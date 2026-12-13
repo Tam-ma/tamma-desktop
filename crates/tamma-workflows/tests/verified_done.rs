@@ -1458,6 +1458,45 @@ fn an_asked_item_still_open_before_merge_goes_back_to_the_implementer_not_to_the
 }
 
 #[test]
+fn a_failing_check_and_an_open_asked_item_go_to_the_one_fix_round_together() {
+    // Seen in a benchmark run: another check failed before merge, so the asked items were not
+    // checked; the one fix round fixed that check only, and the asked item found after it had
+    // no round left. Both must reach the same fix round.
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(OpenItemBeforeMerge::new(1, false));
+    let wf = open_with_chat(&h, chat.clone());
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.implementer.on(
+        ImplementPhase::Fix,
+        &[("src/lib.rs", "pub fn ok() { /* legacy */ }\n")],
+    );
+    // Red fails, green passes, the check before merge fails its commands (and the asked items
+    // are open), the fix round's own run passes, the check before merge passes, then the check
+    // on the landed commit.
+    h.runner.outcomes(&[false, true, false, true, true, true]);
+    let s = start(&h, &wf, &repo, Start::default());
+    all_done(&s);
+    let fixing = h.events_of("WORKFLOW.RUN.FIXING");
+    assert_eq!(fixing.len(), 1, "one automatic round: {fixing:?}");
+    let failed = fixing[0]["failed_checks"].as_array().unwrap().clone();
+    assert!(failed.len() >= 2, "{failed:?}");
+    assert!(failed.contains(&json!("ask_completed")), "{failed:?}");
+    let fixes = fix_turns(&h);
+    assert_eq!(fixes.len(), 1);
+    let diagnosis = fixes[0].diagnosis.clone().unwrap();
+    assert!(
+        diagnosis["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == "check-ask_completed"),
+        "{diagnosis}"
+    );
+    assert!(h.events_of("WORKFLOW.RUN.NOT_DONE").is_empty());
+}
+
+#[test]
 fn an_asked_item_still_open_after_the_fix_round_blocks_the_merge_and_goes_to_the_person() {
     let (h, repo) = Harness::new().with_git();
     let wf = open_with_chat(&h, Arc::new(OpenItemBeforeMerge::new(usize::MAX, false)));
