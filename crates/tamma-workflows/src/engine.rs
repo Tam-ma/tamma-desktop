@@ -2511,8 +2511,8 @@ impl Workflows {
         })?;
         if replay.is_none() {
             if let Some(run_id) = &requirements_run {
-                if fast_path_active && repo_path.is_some() {
-                    if let Err(e) = self.start_investigation(&workflow_id) {
+                if let Some(repo) = repo_path.filter(|_| fast_path_active) {
+                    if let Err(e) = self.start_investigation(&workflow_id, repo) {
                         tracing::debug!(workflow_id, error = %e, "skipping optional code investigation");
                     }
                 }
@@ -3142,6 +3142,7 @@ impl Workflows {
         }
         let mut cancel_guard = CancelInFlightGuard { wf: self, id: None };
         let mut cloud_id = None;
+        let mut cancel_investigation = false;
         // The response and whether this call performed the cancel.
         let (result, performed) = self.tx(|tx| {
             if let Some(cid) = &p.command_id {
@@ -3164,6 +3165,7 @@ impl Workflows {
             if let Some(StageDef::Cloud { playbook }) = wf.graph.get(wf.stage_index) {
                 cloud_id = wf.outputs.get(playbook).and_then(|o| o["run_id"].as_str()).map(str::to_owned);
             }
+            cancel_investigation = wf.params["fast_path"] == true && wf.params["requirements"].is_object();
             let cancelled = cancel_tasks(tx, &wf.workflow_id, &now)?;
             tx.execute(
                 "UPDATE workflows SET status = 'cancelled', generation = generation + 1, updated_at = ?2 WHERE workflow_id = ?1",
@@ -3197,6 +3199,12 @@ impl Workflows {
         }
         // Stop local runs working for this workflow FIRST (before any blocking cloud RPC or
         // filesystem cleanup) so no live turn sees its temp/worktree vanish mid-execution.
+        if cancel_investigation {
+            self.cfg
+                .ports
+                .agent
+                .cancel(&crate::fast_path::investigation::turn_key(&p.workflow_id));
+        }
         self.requirements_cancel_for_work(&p.workflow_id);
         self.devruns_cancel_for_work(&p.workflow_id);
         self.cfg.ports.agent.cancel(&p.workflow_id);
@@ -6400,8 +6408,9 @@ impl Workflows {
                 r.document_id.clone(),
             ));
         }
-        let available = self.available_inputs(wf)?;
         let cwd = self.stage_cwd(wf)?;
+        // The brief can only reuse an investigation once the checkout's base is known.
+        let available = self.available_inputs(wf)?;
         let approval_policy = self.approval_policy(wf)?;
         if let Some(note) = crate::evidence::note(&approval_policy) {
             extra.push(note);
@@ -6741,7 +6750,7 @@ impl Workflows {
         if approved.is_some() {
             out.insert(InputKind::Requirements);
         }
-        if wf.outputs.contains_key(crate::fast_path::investigation::ID) {
+        if self.investigation_matches_checkout(wf) {
             out.insert(InputKind::Investigation);
         }
         for stage in wf.accepted.keys() {

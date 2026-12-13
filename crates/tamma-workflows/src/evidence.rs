@@ -650,7 +650,10 @@ impl Workflows {
             tamma_core::private_dir::list_real_child_names(&self.cfg.dir, &["runs"])
         {
             for name in entries {
-                if terminal.contains(&name) {
+                let owner = name
+                    .strip_prefix(crate::fast_path::investigation::KEY_PREFIX)
+                    .unwrap_or(&name);
+                if terminal.contains(owner) {
                     remove_run_temp_dir(&self.cfg.dir, &name);
                 }
             }

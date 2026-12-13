@@ -547,11 +547,18 @@ fn a_vague_request_asks_then_writes_the_document_and_planning_reads_it() {
 #[derive(Debug)]
 struct HeldPlanner {
     inner: Arc<ScriptedAgent>,
+    on_begin: Arc<Hook>,
     reply: Mutex<mpsc::Receiver<()>>,
     events: mpsc::Sender<(&'static str, String)>,
 }
 
 impl Agent for HeldPlanner {
+    fn begin_drive(&self, key: &str) {
+        if key.starts_with("investigation-") {
+            self.on_begin.run();
+        }
+    }
+
     fn run(&self, req: &AgentRequest) -> std::result::Result<AgentOutput, PortError> {
         let output = self.inner.run(req);
         if req.stage_id.as_deref() == Some("investigation") {
@@ -577,24 +584,39 @@ impl Agent for HeldPlanner {
 }
 
 struct Investigation {
+    on_begin: Arc<Hook>,
     reply: mpsc::Sender<()>,
     events: mpsc::Receiver<(&'static str, String)>,
 }
 
 impl Investigation {
-    fn open(h: &Harness, model: &Arc<Model>) -> (Workflows, Self) {
+    fn held_agent(h: &Harness) -> (Arc<HeldPlanner>, Self) {
         let (reply, hold) = mpsc::channel();
         let (send, events) = mpsc::channel();
+        let on_begin = Arc::<Hook>::default();
         let agent = Arc::new(HeldPlanner {
             inner: h.agent.clone(),
+            on_begin: on_begin.clone(),
             reply: Mutex::new(hold),
             events: send,
         });
+        (
+            agent,
+            Self {
+                on_begin,
+                reply,
+                events,
+            },
+        )
+    }
+
+    fn open(h: &Harness, model: &Arc<Model>) -> (Workflows, Self) {
+        let (agent, investigation) = Self::held_agent(h);
         let wf = open_with_agent(h, model, None, 3, agent);
         set_dial(&wf, 0);
         // Stop after the brief is accepted, before implementation.
         h.faults.arm("workflow.stage.after_commit", 1);
-        (wf, Self { reply, events })
+        (wf, investigation)
     }
 
     fn started(&self) -> String {
@@ -645,6 +667,7 @@ fn the_brief_reuses_code_findings_gathered_while_requirements_are_open() {
     let work = started["workflow_id"].as_str().unwrap();
     let run = started["requirements"]["run_id"].as_str().unwrap();
     assert_eq!(started["requirements"]["stage"], "ask");
+    let key = investigation.started();
     assert_eq!(
         wf.workflow_start(start, "local:test").unwrap()["replayed"],
         true
@@ -658,7 +681,6 @@ fn the_brief_reuses_code_findings_gathered_while_requirements_are_open() {
     assert_eq!(readings.len(), 1, "investigate once before any answers");
     assert_eq!(readings[0]["workflow_id"], work);
     assert_eq!(readings[0]["counts"], json!({"request": 1}));
-    let key = investigation.started();
     assert!(h.events_of("WORKFLOW.INVESTIGATION.SAVED").is_empty());
     investigation.finish(&key);
     let saved = events(&h, "WORKFLOW.INVESTIGATION.SAVED");
@@ -686,6 +708,10 @@ fn the_brief_reuses_code_findings_gathered_while_requirements_are_open() {
     assert!(!append().replayed);
     assert!(append().replayed);
     assert_eq!(status(&wf, work)["outputs"]["investigation"], findings);
+    assert_eq!(
+        status(&wf, work)["outputs"]["investigation_oid"],
+        git(&repo, &["rev-parse", "HEAD"]).trim()
+    );
     let calls = h.agent.calls();
     assert_eq!(calls.len(), 1, "the brief still waits for approval");
     let probe = &calls[0];
@@ -757,12 +783,22 @@ fn an_outbox_error_rolls_back_the_findings_without_blocking_the_brief() {
 
 #[test]
 fn failed_invalid_or_late_investigations_leave_the_normal_brief_intact() {
-    use tamma_workflows::documents::DocumentTypeKey as K;
+    use tamma_workflows::documents::{
+        examples, validate_body, DocumentTypeKey as K, ReferenceSets,
+    };
     use tamma_workflows::ports::Scripted;
 
+    let mut oversized = examples::valid_example(K::Findings);
+    oversized["summary"] = json!("a".repeat(6000));
+    for finding in oversized["findings"].as_array_mut().unwrap() {
+        finding["detail"] = json!("b".repeat(6000));
+    }
+    assert!(validate_body(K::Findings, &oversized, &ReferenceSets::default()).ok);
+    assert!(oversized.to_string().len() > 16 * 1024);
     for reply in [
         Some(Scripted::Fail(PortError::fatal("offline"))),
         Some(Scripted::Body(json!({"findings": "malformed"}))),
+        Some(Scripted::Body(oversized)),
         None, // A valid reply that only arrives after the brief.
     ] {
         let (h, repo) = Harness::new().with_git();
@@ -797,6 +833,191 @@ fn failed_invalid_or_late_investigations_leave_the_normal_brief_intact() {
         assert!(!calls[1].brief.contains("preliminary code findings"));
         assert!(!calls[1].brief.contains("tamma-investigation"));
     }
+}
+
+#[test]
+fn an_investigation_requires_a_finished_tutorial_and_a_workspace() {
+    for tutorial_finished in [false, true] {
+        let (h, repo) = Harness::new().with_git();
+        let (agent, investigation) = Investigation::held_agent(&h);
+        // Registration is synchronous, even though the Git and provider calls are not.
+        investigation
+            .on_begin
+            .set(|| panic!("unexpected investigation"));
+        let mut cfg = h.config();
+        cfg.ports.agent = agent;
+        cfg.ports.requirements = Model::new();
+        if tutorial_finished {
+            cfg.ports.workspace = None;
+        }
+        let wf = Workflows::open(cfg, tamma_workflows::events::null_sink()).unwrap();
+        wf.confirm_caller_test_commands_for_tests();
+        if tutorial_finished {
+            h.seed_finished_tutorial();
+        }
+        let started = wf
+            .workflow_start(export_request(&repo), "local:test")
+            .unwrap();
+        assert!(started["requirements"]["run_id"].is_string());
+    }
+}
+
+#[test]
+fn workflow_cancellation_at_registration_stops_the_investigation_even_if_the_gate_cannot_cancel() {
+    let (h, repo) = Harness::new().with_git();
+    let (wf, investigation) = Investigation::open(&h, &Model::new());
+    let wf = Arc::new(wf);
+    // Simulate a failure of the separate requirements cancellation transaction.
+    rusqlite::Connection::open(h.config().dir.join("workflows.sqlite"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_gate_cancel BEFORE INSERT ON outbox
+             WHEN NEW.event_type = 'REQUIREMENTS.RUN.CANCELLED'
+             BEGIN SELECT RAISE(ABORT, 'cannot cancel requirements'); END;",
+        )
+        .unwrap();
+    let events = h.events.clone();
+    let weak = Arc::downgrade(&wf);
+    investigation.on_begin.set(move || {
+        let work = events
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| e.event_type == "WORKFLOW.RUN.STARTED")
+            .unwrap()
+            .payload["workflow_id"]
+            .clone();
+        weak.upgrade()
+            .unwrap()
+            .workflow_cancel(json!({"workflow_id": work}), "local:test")
+            .unwrap();
+    });
+    let started = wf
+        .workflow_start(export_request(&repo), "local:test")
+        .unwrap();
+    assert_eq!(started["status"], "cancelled");
+    let key = format!("investigation-{}", started["workflow_id"].as_str().unwrap());
+    investigation.wait("cancelled", &key);
+    investigation.wait("finished", &key);
+    assert!(!h
+        .events_of(tamma_workflows::inputs::EVENT)
+        .iter()
+        .any(|e| e["stage_key"] == "investigation"));
+    assert!(h.agent.calls().is_empty());
+}
+
+#[test]
+fn an_investigation_cannot_publish_into_a_reopened_workflow() {
+    let (h, repo) = Harness::new().with_git();
+    let model = Model::new();
+    let (wf, investigation) = Investigation::open(&h, &model);
+    let started = wf
+        .workflow_start(export_request(&repo), "local:test")
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap();
+    let key = investigation.started();
+    let scratch = h.config().dir.join("runs").join(&key).join("tmp");
+    drop(wf);
+    let wf = open(&h, &model, None, 3);
+    assert!(scratch.is_dir(), "startup preserves active scratch folders");
+    investigation.finish(&key);
+    assert!(!scratch.exists());
+    assert!(status(&wf, work)["outputs"]["investigation"].is_null());
+    assert!(h.events_of("WORKFLOW.INVESTIGATION.SAVED").is_empty());
+}
+
+#[test]
+fn changing_the_live_folder_during_the_investigation_discards_the_reply() {
+    for commit in [false, true] {
+        let (h, repo) = Harness::new().with_git();
+        let (wf, investigation) = Investigation::open(&h, &Model::new());
+        let started = wf
+            .workflow_start(export_request(&repo), "local:test")
+            .unwrap();
+        let work = started["workflow_id"].as_str().unwrap();
+        let key = investigation.started();
+        std::fs::write(repo.join("README.md"), "new state").unwrap();
+        if commit {
+            git(&repo, &["commit", "-qam", "updated", "--no-verify"]);
+        }
+        investigation.finish(&key);
+        assert!(status(&wf, work)["outputs"]["investigation"].is_null());
+        assert!(h.events_of("WORKFLOW.INVESTIGATION.SAVED").is_empty());
+    }
+}
+
+#[test]
+fn a_repeated_brief_drops_the_investigation_if_its_checkout_has_changed() {
+    use tamma_workflows::documents::{examples, DocumentTypeKey as K};
+    let (h, repo) = Harness::new().with_git();
+    let (wf, investigation) = Investigation::open(&h, &Model::new());
+    let started = wf
+        .workflow_start(export_request(&repo), "local:test")
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap();
+    investigation.finish(&investigation.started());
+    let mut brief = examples::valid_example(K::WorkBrief);
+    brief["plan"]["acceptanceTests"] = json!([{"criterion": "AC-1", "test": "ac1_is_met"}]);
+    brief["ambiguity"] = json!({
+        "score": 0.75, "threshold": 0.5, "recommendation": "clarify",
+        "ambiguities": [{"id": "amb-q1", "kind": "requirement", "impact": "high",
+            "description": "Which columns should be included?"}]
+    });
+    h.agent.push_body(K::WorkBrief, brief);
+    set_dial(&wf, 100);
+    respond(
+        &wf,
+        started["requirements"]["run_id"].as_str().unwrap(),
+        "approve",
+    );
+    let task = pending_task(&wf, work);
+    assert_eq!(task["kind"], "clarification");
+    let first = &h.agent.calls()[1];
+    assert!(first.brief.contains("tamma-investigation"));
+    std::fs::write(first.cwd.as_ref().unwrap().join("README.md"), "changed").unwrap();
+    let stopped = wf
+        .task_respond(
+            json!({
+                "task_id": task["task_id"], "expected_revision": task["revision"],
+                "command_id": "include-columns", "response": "accept",
+                "answers": [{"questionId": "amb-q1", "answer": "Include every column."}]
+            }),
+            "local:test",
+        )
+        .unwrap_err();
+    assert_eq!(stopped.stable_code(), Some("FAULT.INJECTED"));
+    assert!(status(&wf, work)["accepted"]["brief"].is_string());
+    let calls = h.agent.calls();
+    assert_eq!(calls[2].document_type, K::WorkBrief);
+    assert!(!calls[2].render_prompt().contains("tamma-investigation"));
+    let turns = h.events_of(tamma_workflows::inputs::EVENT);
+    let last = turns.iter().rfind(|e| e["stage_key"] == "brief").unwrap();
+    assert!(last["counts"]["investigation"].is_null());
+}
+
+#[test]
+fn a_dirty_project_skips_the_investigation_and_keeps_the_normal_brief() {
+    let (h, repo) = Harness::new().with_git();
+    std::fs::write(repo.join("export.rs"), "untracked").unwrap();
+    let (wf, investigation) = Investigation::open(&h, &Model::new());
+    let started = wf
+        .workflow_start(export_request(&repo), "local:test")
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap();
+    investigation.wait("finished", &format!("investigation-{work}"));
+    assert!(h.agent.calls().is_empty());
+    assert!(!h
+        .events_of(tamma_workflows::inputs::EVENT)
+        .iter()
+        .any(|e| e["stage_key"] == "investigation"));
+    set_dial(&wf, 100);
+    respond(
+        &wf,
+        started["requirements"]["run_id"].as_str().unwrap(),
+        "approve",
+    );
+    assert!(status(&wf, work)["accepted"]["brief"].is_string());
+    assert!(!h.agent.calls()[0].brief.contains("tamma-investigation"));
 }
 
 #[test]
@@ -4739,4 +4960,96 @@ fn cross_project_orchestrator_cannot_read_another_projects_requirements_draft_vi
         own_status["requirements"]["wait"].is_object(),
         "same-project Orchestrator must read requirements.wait: {own_status}"
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// Review of #784: failing reproductions.
+
+/// The investigation reads the person's own folder, but the brief (and the build) read a
+/// managed checkout made from the run's base. When the two differ, the findings describe code
+/// the run will not have, yet the brief is told to reuse them and read only to "verify changes
+/// since this inspection" — and nothing records which revision was inspected. The brief must
+/// either leave such findings out or name the revision they came from.
+#[test]
+fn findings_read_from_another_revision_than_the_run_builds_on_are_not_presented_as_current() {
+    use tamma_workflows::documents::{examples, DocumentTypeKey as K};
+
+    let (h, repo) = Harness::new().with_git();
+    let model = Model::new();
+    model.push("assess", vague());
+    let (wf, investigation) = Investigation::open(&h, &model);
+    let mut findings = examples::valid_example(K::Findings);
+    findings["summary"] = json!("Invoice rows already have a CSV serializer in export.rs.");
+    h.agent.push_body(K::Findings, findings.clone());
+
+    // The run builds on `base-a`; the person's folder has moved on to a newer commit.
+    git(&repo, &["branch", "base-a"]);
+    std::fs::write(repo.join("export.rs"), "pub fn csv() {}\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "newer"]);
+    let read_at = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    let mut start = export_request(&repo);
+    start["base_ref"] = json!("refs/heads/base-a");
+
+    let started = wf.workflow_start(start, "local:test").unwrap();
+    let work = started["workflow_id"].as_str().unwrap();
+    let run = started["requirements"]["run_id"].as_str().unwrap();
+    let key = investigation.started();
+    investigation.finish(&key);
+    assert_eq!(status(&wf, work)["outputs"]["investigation"], findings);
+
+    answer_all(&wf, run, "Admins only, CSV");
+    set_dial(&wf, 100);
+    respond(&wf, run, "approve");
+    let calls = h.agent.calls();
+    let brief = calls
+        .iter()
+        .find(|c| c.document_type == K::WorkBrief)
+        .expect("the brief ran");
+    let probe = &calls[0];
+    assert_eq!(
+        probe.cwd.as_ref(),
+        Some(&repo),
+        "the read ran in the person's folder"
+    );
+    assert_ne!(
+        brief.cwd.as_ref(),
+        Some(&repo),
+        "the brief runs in the run's own checkout"
+    );
+    let prompt = brief.render_prompt();
+    let reused = prompt.contains(findings["summary"].as_str().unwrap());
+    assert!(
+        !reused || prompt.contains(&read_at),
+        "the brief reuses findings from {read_at}, which the run does not build on, without saying so:\n{prompt}"
+    );
+}
+
+/// An investigation's private scratch folder is named for its turn key, not for its work run,
+/// so the startup sweep (which removes the folders of finished runs by run id) never matches it.
+/// An app quit or crash during the read leaves `runs/investigation-<work>/tmp` behind for good.
+#[test]
+fn the_startup_sweep_removes_an_investigations_scratch_folder_left_by_a_quit() {
+    let (h, repo) = Harness::new().with_git();
+    let model = Model::new();
+    model.push("assess", vague());
+    let (wf, investigation) = Investigation::open(&h, &model);
+    let started = wf
+        .workflow_start(export_request(&repo), "local:test")
+        .unwrap();
+    let run = started["requirements"]["run_id"].as_str().unwrap();
+    let key = investigation.started();
+    wf.requirements_cancel(json!({"run_id": run}), "local:test")
+        .unwrap();
+    investigation.wait("cancelled", &key);
+    investigation.finish(&key);
+
+    // What a quit in the middle of the read leaves: the turn's folder, with its work finished.
+    let dir = h.config().dir;
+    tamma_core::private_dir::ensure_private_dir(&dir, &["runs", &key, "tmp"]).unwrap();
+    let left = dir.join("runs").join(&key).join("tmp");
+    assert!(left.exists());
+    drop(wf);
+    let _wf = open(&h, &model, None, 3);
+    assert!(!left.exists(), "{} is never swept", left.display());
 }
