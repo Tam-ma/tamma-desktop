@@ -37,6 +37,8 @@ pub enum InputKind {
     Answers,
     /// The requirements and acceptance criteria (approved, or the draft being changed).
     Requirements,
+    /// Provisional code findings gathered before requirements approval.
+    Investigation,
     /// Research findings, a bug report or a root cause.
     Findings,
     /// The clarity check.
@@ -67,6 +69,7 @@ impl InputKind {
             InputKind::Request => "request",
             InputKind::Answers => "answers",
             InputKind::Requirements => "requirements",
+            InputKind::Investigation => "investigation",
             InputKind::Findings => "findings",
             InputKind::Ambiguity => "ambiguity",
             InputKind::Plan => "plan",
@@ -154,8 +157,8 @@ pub fn needs(workflow: &str, stage: &str) -> &'static [InputKind] {
     let key = stage_key(stage);
     match (family(workflow), key.as_str()) {
         // --- adl.issue-to-pr, adl.plan, adl.triage -------------------------------------
-        ("adl", "triage") => &[Request],
-        ("adl", "brief") => &[Request, Answers, Requirements],
+        ("adl", "triage" | "investigation") => &[Request],
+        ("adl", "brief") => &[Request, Answers, Requirements, Investigation],
         ("adl", "research") => &[Request, Answers, Requirements],
         ("adl", "ambiguity") => &[Request, Answers, Requirements, Findings],
         ("adl", "plan") => &[
@@ -1093,6 +1096,8 @@ mod tests {
 
     stage_tests! {
         adl_triage: "adl.triage", "triage";
+        adl_investigation: "adl.issue-to-pr", "investigation";
+        adl_brief: "adl.issue-to-pr", "brief";
         adl_research: "adl.issue-to-pr", "research";
         adl_ambiguity: "adl.issue-to-pr", "ambiguity";
         adl_plan: "adl.plan", "plan";

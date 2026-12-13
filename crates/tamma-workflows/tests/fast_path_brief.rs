@@ -1112,7 +1112,8 @@ fn brief_inputs_prompt_label_and_open_points_gate() {
         &[
             InputKind::Request,
             InputKind::Answers,
-            InputKind::Requirements
+            InputKind::Requirements,
+            InputKind::Investigation
         ]
     );
     assert_eq!(of_stage("brief"), Some(InputKind::Plan));

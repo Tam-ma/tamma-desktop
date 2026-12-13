@@ -99,6 +99,24 @@ fn an_orchestrator_turn_tells_the_harness_to_start_no_native_sub_agents() {
 }
 
 #[test]
+fn a_workflow_stage_turn_uses_only_tammas_mcp_servers_and_the_persons_chat_keeps_theirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub) = hub(dir.path());
+    hub.run_turn(turn("orc-shop", "orchestrator")).unwrap();
+    hub.run_turn(turn("wf-1", "planner")).unwrap();
+    let flags: Vec<(String, bool)> = factory
+        .account("a")
+        .requests()
+        .into_iter()
+        .map(|r| (r.workflow_id, r.own_mcp_only))
+        .collect();
+    assert_eq!(
+        flags,
+        [("orc-shop".to_owned(), false), ("wf-1".to_owned(), true)]
+    );
+}
+
+#[test]
 fn a_second_turn_on_a_busy_route_is_refused_as_route_busy() {
     let dir = tempfile::tempdir().unwrap();
     let (factory, hub) = hub(dir.path());

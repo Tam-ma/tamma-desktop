@@ -511,7 +511,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             K::Review,
             "reviewer",
             "review-diff",
-            "Review the exact implementation diff against the plan and test spec.",
+            "Review the exact implementation diff against the plan and test spec. The diff, plan, test spec, and visual check summary are already supplied — only read repository files when surrounding context not in the diff is genuinely needed, and focus findings on real bugs, regressions, or missing requirements. When verdict is request_changes, every entry in issues must include severity (blocking | major | minor | nit).",
             &["plan", "test_spec"],
             0,
         ),
@@ -928,16 +928,18 @@ fn source_generation(wf: &WorkflowRow) -> i64 {
 
 #[allow(clippy::too_many_arguments)]
 fn revisit_implementation_tx(
+    service: &Workflows,
     tx: &rusqlite::Transaction<'_>,
     wf: &WorkflowRow,
     src: &str,
     index: usize,
     round: u64,
-    review: Value,
+    mut review: Value,
     document_id: &str,
     next_settle_rounds: Option<u32>,
     next_budget_from: Option<u64>,
     sendback_reason: &str,
+    wake: &mut Option<String>,
 ) -> Result<bool> {
     let cur = load_workflow(tx, &wf.workflow_id)?;
     if cur.generation != wf.generation
@@ -947,6 +949,23 @@ fn revisit_implementation_tx(
         return Ok(false);
     }
     let mut outputs = cur.outputs.clone();
+    // Only a combined repair spends the automatic check-fix round. Announce it in
+    // the same transaction as the send-back, once even if review revisits the gap.
+    let mut fixing = None;
+    if let Some(issues) = review["issues"].as_array_mut() {
+        if let Some(ask) = service.open_review_ask(tx, &cur, &outputs[src]) {
+            issues.push(fix_issue(&ask));
+            if outputs
+                .get("fix_rounds")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                == 0
+            {
+                outputs.insert("fix_rounds".into(), json!(1));
+                fixing = Some([ask.id]);
+            }
+        }
+    }
     outputs[src]["review_round"] = json!(round + 1);
     if let Some(sr) = next_settle_rounds {
         outputs[src]["settle_rounds"] = json!(sr);
@@ -972,6 +991,16 @@ fn revisit_implementation_tx(
         ],
     )?;
     if changed == 1 {
+        if let Some(failed) = fixing {
+            wf_event(
+                tx,
+                "WORKFLOW.RUN.FIXING",
+                wf,
+                "running",
+                json!({"stage_id": wf.graph[wf.stage_index].id(), "failed_checks": failed, "round": 1}),
+            )?;
+            *wake = crate::orc::run_fixing(tx, wf, &failed, &service.now())?;
+        }
         sub_thread(
             tx,
             wf,
@@ -983,6 +1012,16 @@ fn revisit_implementation_tx(
         return Ok(true);
     }
     Ok(false)
+}
+
+fn fix_issue(check: &crate::completion::Check) -> Value {
+    json!({
+        "id": format!("check-{}", check.id),
+        "severity": "blocking",
+        "category": "verification",
+        "description": check.reason.clone().unwrap_or_else(|| format!("The {} check failed.", check.id)),
+        "proposedAction": format!("Make the {} check pass on this change. Change only what that needs.", check.id),
+    })
 }
 
 /// Start one repair in response to a closed completion card. The new generation gives the
@@ -1277,16 +1316,16 @@ fn with_models(mut v: Value, models: &crate::ports::TurnModels) -> Value {
     v
 }
 
-struct DriveClaim<'a> {
+pub(crate) struct DriveClaim {
     active: bool,
-    wf: &'a Workflows,
+    wf: Workflows,
     id: String,
 }
 
-impl<'a> DriveClaim<'a> {
+impl DriveClaim {
     /// Claims the single driver slot, or records that the active driver must look again
     /// (no lost wake-ups when a decision lands while another thread is driving).
-    fn take(wf: &'a Workflows, id: &str) -> Option<Self> {
+    pub(crate) fn take(wf: &Workflows, id: &str) -> Option<Self> {
         let mut driving = lock(&wf.driving);
         if let Some(rerun) = driving.get_mut(id) {
             *rerun = true;
@@ -1296,7 +1335,7 @@ impl<'a> DriveClaim<'a> {
         driving.insert(id.to_owned(), false);
         Some(DriveClaim {
             active: true,
-            wf,
+            wf: wf.clone(),
             id: id.to_owned(),
         })
     }
@@ -1313,9 +1352,15 @@ impl<'a> DriveClaim<'a> {
         let deferred = lock(&self.wf.deferred_cleanups)
             .remove(&self.id)
             .unwrap_or_default();
+        let checkouts = lock(&self.wf.checkout_cleanups)
+            .remove(&self.id)
+            .unwrap_or_default();
         self.active = false;
         self.wf.drive_done.notify_all();
         drop(driving);
+        for remove in checkouts {
+            remove(&self.wf);
+        }
         for (wf_id, full_cancel) in deferred {
             if full_cancel {
                 self.wf.cancel_cleanup(&wf_id);
@@ -1327,7 +1372,7 @@ impl<'a> DriveClaim<'a> {
     }
 }
 
-impl Drop for DriveClaim<'_> {
+impl Drop for DriveClaim {
     fn drop(&mut self) {
         if self.active {
             self.finish(false);
@@ -1774,6 +1819,50 @@ fn sub_thread_wait_status(gate: &str, waiting_on: Option<&str>) -> &'static str 
     }
 }
 
+/// Updates the active stage sub-thread when a waiting workflow begins or stops waiting on the
+/// person outside a bookmark/coding-run transition (a requirements wait shown to the person, or
+/// an Orchestrator `chat.ask` holding a run's wait while awaiting the person's reply in chat).
+pub(crate) fn set_stage_waiting_on_person(
+    conn: &Connection,
+    workflow_id: Option<&str>,
+    waiting_on_person: bool,
+    resumed_waiting_on: &str,
+) -> Result<()> {
+    let Some(workflow_id) = workflow_id.filter(|id| !id.is_empty()) else {
+        return Ok(());
+    };
+    let Some(wf) = conn
+        .query_row(
+            &format!("{SELECT_WORKFLOW} WHERE workflow_id = ?1"),
+            [workflow_id],
+            row_to_workflow,
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    if wf.status != "waiting" || wf.dry_run {
+        return Ok(());
+    }
+    let Some(stage) = wf.graph.get(wf.stage_index) else {
+        return Ok(());
+    };
+    let (status, waiting_on) = if waiting_on_person {
+        ("waiting", "person")
+    } else {
+        ("running", resumed_waiting_on)
+    };
+    sub_thread_waiting_on(
+        conn,
+        &wf,
+        stage,
+        "SUBTHREAD.STATUS.CHANGED",
+        status,
+        None,
+        Some(waiting_on),
+    )
+}
+
 /// A stopped run's card held for the Orchestrator reached the person ([`crate::orc::asks`]):
 /// the run and its stage now wait on them.
 pub(crate) fn escalation_released(
@@ -1941,7 +2030,7 @@ fn stage_resumes(conn: &Connection, stage_key: &str) -> Result<u32> {
     )?)
 }
 
-fn wf_event(
+pub(crate) fn wf_event(
     conn: &Connection,
     ty: &'static str,
     wf: &WorkflowRow,
@@ -2511,6 +2600,11 @@ impl Workflows {
         })?;
         if replay.is_none() {
             if let Some(run_id) = &requirements_run {
+                if let Some(repo) = repo_path.filter(|_| fast_path_active) {
+                    if let Err(e) = self.start_investigation(&workflow_id, repo) {
+                        tracing::debug!(workflow_id, error = %e, "skipping optional code investigation");
+                    }
+                }
                 self.kick_requirements(run_id);
             } else if p.wait.unwrap_or(true) {
                 self.drive(&workflow_id)?;
@@ -3137,6 +3231,7 @@ impl Workflows {
         }
         let mut cancel_guard = CancelInFlightGuard { wf: self, id: None };
         let mut cloud_id = None;
+        let mut cancel_investigation = false;
         // The response and whether this call performed the cancel.
         let (result, performed) = self.tx(|tx| {
             if let Some(cid) = &p.command_id {
@@ -3159,6 +3254,7 @@ impl Workflows {
             if let Some(StageDef::Cloud { playbook }) = wf.graph.get(wf.stage_index) {
                 cloud_id = wf.outputs.get(playbook).and_then(|o| o["run_id"].as_str()).map(str::to_owned);
             }
+            cancel_investigation = wf.params["fast_path"] == true && wf.params["requirements"].is_object();
             let cancelled = cancel_tasks(tx, &wf.workflow_id, &now)?;
             tx.execute(
                 "UPDATE workflows SET status = 'cancelled', generation = generation + 1, updated_at = ?2 WHERE workflow_id = ?1",
@@ -3192,9 +3288,16 @@ impl Workflows {
         }
         // Stop local runs working for this workflow FIRST (before any blocking cloud RPC or
         // filesystem cleanup) so no live turn sees its temp/worktree vanish mid-execution.
+        if cancel_investigation {
+            self.cfg
+                .ports
+                .agent
+                .cancel(&crate::fast_path::investigation::turn_key(&p.workflow_id));
+        }
         self.requirements_cancel_for_work(&p.workflow_id);
         self.devruns_cancel_for_work(&p.workflow_id);
         self.cfg.ports.agent.cancel(&p.workflow_id);
+        self.cancel_asked_items(&p.workflow_id);
         let cloud_err = if let (Some(cloud), Some(id)) = (self.cloud.get(), cloud_id) {
             cloud.cancel(&id).err()
         } else {
@@ -4107,6 +4210,7 @@ impl Workflows {
     /// Records `wf` as failed and archives its checkout. Returns true when Tamma continues the
     /// run by itself ([`crate::orc::run_failed`]): it is then running again from the archive.
     fn fail_workflow(&self, wf: &WorkflowRow, e: &WorkflowError) -> Result<bool> {
+        self.stop_review_ask(&wf.workflow_id);
         let now = self.now();
         let worktree = self
             .cfg
@@ -4149,7 +4253,7 @@ impl Workflows {
                     capture = Some(payload);
                     local_error["checkpoint_id"] = json!(cp.checkpoint_id);
                     local_error["archived_worktree"] = json!(row);
-                    cleanup = Some((ws, cp, row.worktree_path));
+                    cleanup = Some((ws.clone(), cp, row.worktree_path));
                 }
                 Err(_) => {
                     local_error["worktree_path"] = json!(row.worktree_path);
@@ -4217,15 +4321,16 @@ impl Workflows {
             }
         }
         if let Some((ws, cp, path)) = cleanup {
-            self.tx(|tx| {
-                let current = load_workflow(tx, &wf.workflow_id)?;
+            let workflow_id = wf.workflow_id.clone();
+            self.after_review_ask(&wf.workflow_id, move |service| service.tx(|tx| {
+                let current = load_workflow(tx, &workflow_id)?;
                 if current.status == "failed"
                     && current
                         .escalation
                         .as_ref()
                         .is_some_and(|e| e["checkpoint_id"] == cp.checkpoint_id)
                 {
-                    let removed = self
+                    let removed = service
                         .cfg
                         .faults
                         .hit("workflow.failed.remove")
@@ -4237,7 +4342,7 @@ impl Workflows {
                         tx.execute(
                             "UPDATE workflows SET escalation = json_set(escalation, '$.message', ?2, '$.worktree_path', ?3) WHERE workflow_id = ?1",
                             params![
-                                wf.workflow_id,
+                                workflow_id,
                                 format!(
                                     "{message} Cleanup needs attention at {}: {err}",
                                     path.display()
@@ -4248,7 +4353,7 @@ impl Workflows {
                     }
                 }
                 Ok(())
-            })?;
+            }))?;
         }
         self.cleanup_run_temp(&wf.workflow_id);
         if next != AfterFailure::Continue {
@@ -4493,7 +4598,6 @@ impl Workflows {
         }
     }
 
-    /// Records the cleanup result in the run history (metadata only) and on the run itself.
     fn record_cancel_cleanup(&self, workflow_id: &str, summary: Value) {
         let branch = summary["branch"]
             .as_str()
@@ -4518,24 +4622,35 @@ impl Workflows {
             ),
             _ => "Nothing to clean up.".to_owned(),
         };
+        self.record_checkout_cleanup(workflow_id, summary, &message, None);
+    }
+
+    /// A removal may finish after the run. Keep its actual verdict and record
+    /// cleanup separately. A Git error can contain local paths, so it stays off the event.
+    fn record_checkout_cleanup(
+        &self,
+        workflow_id: &str,
+        summary: Value,
+        message: &str,
+        local_error: Option<&str>,
+    ) {
         let recorded = self.tx(|tx| {
             let wf = load_workflow(tx, workflow_id)?;
-            set_escalation_field(
-                tx,
-                &wf,
-                "cleanup",
-                json!({"outcome": summary["outcome"], "message": message}),
-            )?;
+            let mut cleanup = json!({"outcome": summary["outcome"], "message": message});
+            if let Some(error) = local_error {
+                cleanup["error"] = json!(tamma_core::redact::sanitize(error, 2048));
+            }
+            set_escalation_field(tx, &wf, "cleanup", cleanup)?;
             wf_event(
                 tx,
                 "WORKFLOW.CLEANUP.RECORDED",
                 &wf,
-                "cancelled",
+                &wf.status,
                 json!({"message": message, "cleanup": summary}),
             )
         });
         if let Err(err) = recorded {
-            tracing::error!(error = %err, workflow_id, "cancel cleanup was not recorded");
+            tracing::error!(error = %err, workflow_id, "checkout cleanup was not recorded");
         }
     }
 
@@ -4988,7 +5103,11 @@ impl Workflows {
                         let base = crate::completion::comparison_base(wf, output)
                             .ok_or_else(|| WorkflowError::internal("Missing review base"))?;
                         use crate::inputs::InputKind;
-                        ctx.add_input(InputKind::Diff, &format!("diff:{head}"), format!("Review the exact commit {head} against base {base}. Inspect git diff {base} {head}."));
+                        ctx.add_input(
+                            InputKind::Diff,
+                            &format!("diff:{head}"),
+                            build_review_diff_input(ws.git(), &cwd, base, head),
+                        );
                         // What Tamma's own test and lint run showed, what the implementer said
                         // it did, and on a re-review the issues it answers.
                         if let Some(checks) = implement_checks(output) {
@@ -5104,6 +5223,7 @@ impl Workflows {
                     } else if spec.stage_id == crate::fast_path::STAGE_ID
                         || spec.document_type == DocumentTypeKey::WorkBrief
                     {
+                        crate::fast_path::investigation::add_to_brief(wf, &mut ctx);
                         // The fast path's brief writes the design too: give it what the design
                         // stage gets (design rules, project evidence, and Juice design context),
                         // only when the project has an interface / design files.
@@ -5112,6 +5232,11 @@ impl Workflows {
                         {
                             ctx.brief_extra.extend(extra);
                             ctx.brief_extra.extend(self.design_context(&ctx.project_id));
+                        }
+                    }
+                    if let Some(src) = review_of {
+                        if !ctx.user_reviews && wf.definition_id == "adl.issue-to-pr" {
+                            self.start_review_ask(wf, &wf.outputs[src]);
                         }
                     }
                     let outcome = self.run_stage(&ctx, &spec)?;
@@ -5701,8 +5826,11 @@ impl Workflows {
             .iter()
             .position(|s| matches!(s, StageDef::Implement {stage_id,..} if stage_id == src))
             .ok_or_else(|| WorkflowError::internal("missing implementation stage"))?;
+        self.prepare_review_fix(wf, &wf.outputs[src]);
+        let mut wake = None;
         let revisited = self.tx(|tx| {
             revisit_implementation_tx(
+                self,
                 tx,
                 wf,
                 src,
@@ -5713,11 +5841,13 @@ impl Workflows {
                 next_settle_rounds,
                 next_budget_from,
                 sendback_reason,
+                &mut wake,
             )
         })?;
         if !revisited {
             return Ok(Step::Stale);
         }
+        self.dispatch_fixing(wf, wake)?;
         Ok(Step::RevisitImplementation)
     }
 
@@ -5864,6 +5994,10 @@ impl Workflows {
                         |s| matches!(s, StageDef::Implement { stage_id, .. } if stage_id == src),
                     )
                     .ok_or_else(|| WorkflowError::internal("missing implementation stage"))?;
+                if outcome.answer.choice == settle::Choice::Revise {
+                    self.prepare_review_fix(wf, &wf.outputs[src]);
+                }
+                let mut wake = None;
                 let commit = self.tx(|tx| {
                     let gate = action.map(|a| crate::policy::decide(tx, a)).transpose()?;
                     let needs_person = gate
@@ -5883,6 +6017,7 @@ impl Workflows {
                     let updated =
                         if outcome.answer.choice == settle::Choice::Revise && !needs_person {
                             revisit_implementation_tx(
+                                self,
                                 tx,
                                 wf,
                                 src,
@@ -5893,6 +6028,7 @@ impl Workflows {
                                 Some(settle_rounds + 1),
                                 None,
                                 crate::devruns::coding::SENDBACK_DIFF_REVIEW,
+                                &mut wake,
                             )?
                         } else {
                             let cur = load_workflow(tx, &wf.workflow_id)?;
@@ -5954,6 +6090,7 @@ impl Workflows {
                 match commit {
                     CommitResult::Stale => return Ok(DiffSettleStep::Stop(Step::Stale)),
                     CommitResult::Revisited => {
+                        self.dispatch_fixing(wf, wake)?;
                         self.cfg.faults.hit("engine.diff_settle.after_commit")?;
                         return Ok(DiffSettleStep::Stop(Step::RevisitImplementation));
                     }
@@ -6390,8 +6527,9 @@ impl Workflows {
                 r.document_id.clone(),
             ));
         }
-        let available = self.available_inputs(wf)?;
         let cwd = self.stage_cwd(wf)?;
+        // The brief can only reuse an investigation once the checkout's base is known.
+        let available = self.available_inputs(wf)?;
         let approval_policy = self.approval_policy(wf)?;
         if let Some(note) = crate::evidence::note(&approval_policy) {
             extra.push(note);
@@ -6730,6 +6868,9 @@ impl Workflows {
         }
         if approved.is_some() {
             out.insert(InputKind::Requirements);
+        }
+        if self.investigation_matches_checkout(wf) {
+            out.insert(InputKind::Investigation);
         }
         for stage in wf.accepted.keys() {
             if let Some(kind) = crate::inputs::of_stage(stage) {
@@ -7276,17 +7417,14 @@ impl Workflows {
             .is_some_and(|p| p["revision"] == head && p["passed"] == true);
         if !checked {
             if let Some(mut result) = self.premerge_check_for(&wf, change)? {
-                let applied = crate::completion::apply_overrides_for(
-                    &wf,
-                    Some(result.revision.as_str()),
-                    None,
-                    &mut result.checks,
-                );
+                self.add_premerge_ask(&wf, change, &mut result, false)?;
                 let active_overrides = crate::done_gates::active_overrides_for(
                     &wf,
                     Some(result.revision.as_str()),
                     None,
                 );
+                let applied =
+                    crate::completion::apply_overrides(&active_overrides, &mut result.checks);
                 let passed = result.passed();
                 let now = self.now();
                 let mut premerge_output = json!({
@@ -7700,6 +7838,7 @@ impl Workflows {
         plan_stage: &str,
         test_spec_stage: &str,
     ) -> Result<Step> {
+        self.stop_previous_generation_ask(wf);
         // The test command stage: a run needs a confirmed test command before it implements.
         match self.test_command_gate(wf)? {
             crate::test_command::Stage::Ready => {}
@@ -8438,7 +8577,12 @@ impl Workflows {
             approval_policy: Default::default(),
             text: "Size the fix round".into(),
             prompt,
-            allowed_tools: Some(Vec::new()),
+            // Match `completion.rs` / `orc.rs` chat calls: `allowed_tools: Some([])` fails closed
+            // (`restrictions_unenforced`) on drivers without native tool allowlists (Codex, ACP),
+            // skipping the primary Orchestrator account or surfacing a fallback account's quota
+            // error. `cwd: None`, default approval policy, and `.filter(|r| r.tool_calls.is_empty())`
+            // keep this turn purely advisory.
+            allowed_tools: None,
             // Its own turn key: the project's chat key may be busy with a wake-up about this run.
             workflow_id: Some(format!("{}:fix-size", wf.workflow_id)),
             run_id: Some(wf.workflow_id.clone()),
@@ -9430,6 +9574,37 @@ impl Workflows {
         Ok(None)
     }
 
+    /// A slow reader must neither hold up the run nor lose its checkout. Queue removal
+    /// under the same lock as driver exit so the final reader cannot miss it.
+    fn after_review_ask(
+        &self,
+        workflow_id: &str,
+        remove: impl FnOnce(&Workflows) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        if self.stop_review_ask(workflow_id) {
+            let key = crate::completion::review_ask_key(workflow_id);
+            let driving = lock(&self.driving);
+            if driving.contains_key(&key) {
+                let workflow_id = workflow_id.to_owned();
+                lock(&self.checkout_cleanups)
+                    .entry(key)
+                    .or_default()
+                    .push(Box::new(move |service| {
+                        if let Err(error) = remove(service) {
+                            service.record_checkout_cleanup(
+                                &workflow_id,
+                                json!({"outcome": "kept"}),
+                                "Cleanup needs attention. The run's worktree could not be removed.",
+                                Some(&error.message),
+                            );
+                        }
+                    }));
+                return Ok(());
+            }
+        }
+        remove(self)
+    }
+
     /// Work that waited on its branch and the person has since merged: the checkout and
     /// branch are removed the same way an immediate local merge removes them.
     fn clean_up_merged_branch(&self, wf: &WorkflowRow) {
@@ -9440,22 +9615,16 @@ impl Workflows {
         else {
             return;
         };
-        if let (Some(ws), Some(id), Some(base), Some(head)) = (
-            &self.cfg.ports.workspace,
-            receipt["worktree_id"].as_str(),
-            receipt["base"].as_str(),
-            receipt["head"].as_str(),
-        ) {
-            if let Err(e) = ws.remove_merged(id, &format!("refs/heads/{base}"), head) {
-                tracing::warn!(error = %e, "merged run checkout was not removed");
-            }
+        if let Err(e) = self.remove_merged_checkout(&wf.workflow_id, receipt) {
+            tracing::warn!(error = %e, "merged run checkout was not removed");
         }
     }
 
-    fn finish_effect(&self, result: Value) -> Result<Step> {
-        if result["merged"] == true {
+    fn remove_merged_checkout(&self, workflow_id: &str, receipt: &Value) -> Result<()> {
+        let result = receipt.clone();
+        self.after_review_ask(workflow_id, move |service| {
             if let (Some(ws), Some(id), Some(base), Some(head)) = (
-                &self.cfg.ports.workspace,
+                &service.cfg.ports.workspace,
                 result["worktree_id"].as_str(),
                 result["base"].as_str(),
                 result["head"].as_str(),
@@ -9475,6 +9644,13 @@ impl Workflows {
                     }
                 }
             }
+            Ok(())
+        })
+    }
+
+    fn finish_effect(&self, workflow_id: &str, result: Value) -> Result<Step> {
+        if result["merged"] == true {
+            self.remove_merged_checkout(workflow_id, &result)?;
         }
         Ok(Step::Done {
             capture: None,
@@ -9483,9 +9659,51 @@ impl Workflows {
         })
     }
 
-    /// A governed external effect with an idempotent ledger. A crash after dispatch leaves the
-    /// row `dispatched`; recovery reconciles with the forge by effect key before re-dispatching
-    /// under the same key (never a second logical effect).
+    fn dispatch_fixing(&self, wf: &WorkflowRow, wake: Option<String>) -> Result<()> {
+        if let Some(message_id) = wake {
+            if self.unprompted_work_allowed()? {
+                self.dispatch_wake(&wf.project_id, &message_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// The one automatic repair is available only before any effect and only
+    /// for a check the person hasn't already sent back.
+    fn can_fix_before_merge<'a>(
+        &self,
+        wf: &WorkflowRow,
+        mut failures: impl Iterator<Item = &'a str>,
+    ) -> Result<bool> {
+        let rounds = wf
+            .outputs
+            .get("fix_rounds")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if rounds >= 1 {
+            return Ok(false);
+        }
+        // Any effect already started (even one that failed) may have pushed: the fix round is
+        // only for a change nothing has left this computer for.
+        let effects_started: i64 = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM effects WHERE effect_key LIKE ?1 ESCAPE '\\'",
+                [format!(
+                    "{}:%:g{}",
+                    wf.workflow_id
+                        .replace('\\', "\\\\")
+                        .replace('%', "\\%")
+                        .replace('_', "\\_"),
+                    wf.generation
+                )],
+                |r| r.get(0),
+            )?)
+        })?;
+        let sent_back =
+            self.read(|c| crate::done_gates::person_sent_back_checks(c, &wf.workflow_id))?;
+        Ok(effects_started == 0 && failures.any(|id| !sent_back.contains(id)))
+    }
+
     /// Tamma's own checks on the change before it is pushed or merged (#276 follow-up): the
     /// first push, pull request or merge step of a run runs them on the implementation head,
     /// so a run never merges unverified work. A failure starts one automatic fix round,
@@ -9565,39 +9783,64 @@ impl Workflows {
             self.cleanup_run_temp(&wf.workflow_id);
             return Ok(Some(Some("rejected".into())));
         }
-        let result = match moved {
-            None => self.premerge_check(wf)?,
-            Some(Ok(merged)) => self.premerge_check_for(wf, &merged)?.map(|mut r| {
-                r.revision = head.to_owned();
-                r
-            }),
-            Some(Err(reason)) => Some(crate::completion::Premerge {
+        let change = match &moved {
+            Some(Ok(merged)) => merged,
+            _ => implementation,
+        };
+        let mut result = if let Some(Err(reason)) = &moved {
+            crate::completion::Premerge {
                 revision: head.to_owned(),
                 checks: vec![crate::completion::Check::new(
                     crate::done_gates::DoneGate::BaseCurrent,
-                    Err(reason),
+                    Err(reason.clone()),
                 )],
                 local: json!({}),
                 wire: json!({}),
-            }),
-        };
-        let Some(mut result) = result else {
-            return Ok(None);
+            }
+        } else {
+            let Some(mut measured) = self.premerge_check_for(wf, change)? else {
+                return Ok(None);
+            };
+            measured.revision = head.to_owned();
+            measured
         };
         if let Some(base) = checked_base.as_deref() {
             result.local["base"] = json!(base);
         }
-        let applied = crate::completion::apply_overrides_for(
-            wf,
-            Some(result.revision.as_str()),
-            checked_base.as_deref(),
-            &mut result.checks,
-        );
-        let active_overrides = crate::done_gates::active_overrides_for(
-            wf,
-            Some(result.revision.as_str()),
-            checked_base.as_deref(),
-        );
+        let mut active_overrides =
+            crate::done_gates::active_overrides_for(wf, Some(head), checked_base.as_deref());
+        let exact = crate::done_gates::DoneGate::ExactStrings.id();
+        let accepted = crate::done_gates::override_for(&active_overrides, exact).is_some();
+        let only_exact = crate::completion::only_exact_strings_failed(&result.checks);
+        let candidate = if only_exact && !accepted {
+            crate::done_gates::carryable_exact_override(wf, &result.local)
+        } else {
+            None
+        };
+        // When exact strings alone already require a decision, let a matching
+        // review read continue (or start it now). Consume it only on acceptance.
+        if only_exact
+            && !accepted
+            && candidate.is_none()
+            && (!exact_strings_is_fixable(&result.local)
+                || !self.can_fix_before_merge(wf, std::iter::once(exact))?)
+        {
+            self.start_review_ask(wf, change);
+        } else if !matches!(moved, Some(Err(_))) {
+            self.add_premerge_ask(wf, change, &mut result, accepted)?;
+        }
+        // Reuse requires a positive read on the fixed change. An unreadable
+        // response cannot establish that nothing else failed.
+        let carry = candidate.filter(|_| {
+            result
+                .checks
+                .iter()
+                .any(|c| c.id == crate::done_gates::DoneGate::AskCompleted.id() && c.ok)
+        });
+        if let Some(entry) = &carry {
+            active_overrides.push(entry.clone());
+        }
+        let applied = crate::completion::apply_overrides(&active_overrides, &mut result.checks);
         let now = self.now();
         let stage_id = wf.graph[wf.stage_index].id().to_owned();
         if result.passed() {
@@ -9624,6 +9867,9 @@ impl Workflows {
                 premerge_output["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
                 event_payload["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
             }
+            if let Some(entry) = &carry {
+                premerge_output["carried_from_revision"] = json!(entry.revision);
+            }
             let recorded = self.tx(|tx| {
                 let changed = tx.execute(
                     "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2), '$.done_evidence', json(?3)), updated_at = ?4
@@ -9639,6 +9885,18 @@ impl Workflows {
                 if changed != 1 {
                     return Ok(false);
                 }
+                if let Some(entry) = &carry {
+                    wf_event(tx, crate::completion::OVERRIDE_CARRIED_EVENT, wf, "running", json!({
+                        "stage": "before_merge",
+                        "stage_id": stage_id,
+                        "from_revision": entry.revision,
+                        "revision": head,
+                        "overridden_checks": entry.overridden_checks,
+                        "principal": entry.principal,
+                        "bookmark_id": entry.bookmark_id,
+                        "input_also_holds_sha256": entry.input_also_holds_sha256,
+                    }))?;
+                }
                 wf_event(tx, "WORKFLOW.PREMERGE.CHECKED", wf, "running", event_payload)?;
                 Ok(true)
             })?;
@@ -9650,27 +9908,6 @@ impl Workflows {
             return Ok(Some(Some(status)));
         }
         let failed = result.failed();
-        let rounds = wf
-            .outputs
-            .get("fix_rounds")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        // Any effect already started (even one that failed) may have pushed: the fix round is
-        // only for a change nothing has left this computer for.
-        let effects_started: i64 = self.read(|c| {
-            Ok(c.query_row(
-                "SELECT COUNT(*) FROM effects WHERE effect_key LIKE ?1 ESCAPE '\\'",
-                [format!(
-                    "{}:%:g{}",
-                    wf.workflow_id
-                        .replace('\\', "\\\\")
-                        .replace('%', "\\%")
-                        .replace('_', "\\_"),
-                    wf.generation
-                )],
-                |r| r.get(0),
-            )?)
-        })?;
         // A check that only a person can clear (a changed command waiting for their OK, or a
         // gate skipped behind one) is no work for an agent: it goes straight to the person.
         let needs_person = result.local["needs_confirmation"]
@@ -9702,28 +9939,13 @@ impl Workflows {
             }
         };
         let to_fix: Vec<&crate::completion::Check> = result.checks.iter().filter(fixable).collect();
-        // If a person already sent work back for every check in `to_fix`, do not start another
-        // automatic fix round after a generation bump; escalate directly. A newly failing check
-        // (not in the previously sent-back set) still gets its one automatic fix round.
-        let sent_back =
-            self.read(|c| crate::done_gates::person_sent_back_checks(c, &wf.workflow_id))?;
-        let has_new_failure = to_fix.iter().any(|c| !sent_back.contains(&c.id));
-        if rounds < 1 && effects_started == 0 && !to_fix.is_empty() && has_new_failure {
+        if !to_fix.is_empty()
+            && self.can_fix_before_merge(wf, to_fix.iter().map(|c| c.id.as_str()))?
+        {
             let fixing: Vec<String> = to_fix.iter().map(|c| c.id.clone()).collect();
             // One automatic fix round, limited to the failed checks: the implement stage gets
             // them as review comments, with the evidence excerpts (kept on this computer).
-            let issues: Vec<Value> = to_fix
-                .iter()
-                .map(|c| {
-                    json!({
-                        "id": format!("check-{}", c.id),
-                        "severity": "blocking",
-                        "category": "verification",
-                        "description": c.reason.clone().unwrap_or_else(|| format!("The {} check failed.", c.id)),
-                        "proposedAction": format!("Make the {} check pass on this change. Change only what that needs.", c.id),
-                    })
-                })
-                .collect();
+            let issues: Vec<Value> = to_fix.into_iter().map(fix_issue).collect();
             let review = json!({
                 "verdict": "request_changes",
                 "summary": format!(
@@ -9744,8 +9966,7 @@ impl Workflows {
             outputs[&implement_id]["review_budget_from"] = json!(round + 1);
             outputs[&implement_id]["settle_rounds"] = json!(0);
             outputs[&implement_id]["pending_review"] = review;
-            outputs[&implement_id]["pending_review_id"] =
-                json!(format!("done-check-{}", rounds + 1));
+            outputs[&implement_id]["pending_review_id"] = json!("done-check-1");
             if let Some(state) = outputs[&implement_id].as_object_mut() {
                 state.remove("diff_settle");
                 state.remove("reviewed_checkout");
@@ -9768,7 +9989,7 @@ impl Workflows {
                 result.local["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
                 premerge_output["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
             }
-            outputs.insert("fix_rounds".into(), json!(rounds + 1));
+            outputs.insert("fix_rounds".into(), json!(1));
             outputs.insert("done_evidence".into(), result.local.clone());
             outputs.insert("premerge_check".into(), premerge_output);
             let wake = self.tx(|tx| {
@@ -9787,15 +10008,11 @@ impl Workflows {
                 if changed != 1 {
                     return Ok(None);
                 }
-                wf_event(tx, "WORKFLOW.RUN.FIXING", wf, "running", json!({"stage_id": stage_id, "failed_checks": fixing, "round": rounds + 1, "verification": result.wire}))?;
+                wf_event(tx, "WORKFLOW.RUN.FIXING", wf, "running", json!({"stage_id": stage_id, "failed_checks": fixing, "round": 1, "verification": result.wire}))?;
                 sub_thread(tx, wf, &wf.graph[implement_index], "SUBTHREAD.STATUS.CHANGED", "running", None)?;
                 crate::orc::run_fixing(tx, wf, &fixing, &now)
             })?;
-            if let Some(message_id) = wake {
-                if self.unprompted_work_allowed()? {
-                    self.dispatch_wake(&wf.project_id, &message_id);
-                }
-            }
+            self.dispatch_fixing(wf, wake)?;
             return Ok(Some(None));
         }
         // Still failing after the fix round (or something was already pushed): the run is not
@@ -9855,6 +10072,8 @@ impl Workflows {
         Ok(Some(Some(status)))
     }
 
+    /// A governed external effect with an idempotent ledger. A crash after dispatch leaves the
+    /// row `dispatched`. Recovery reconciles with the forge under the same effect key.
     fn run_effect(&self, wf: &WorkflowRow, stage_id: &str, action_key: &str) -> Result<Step> {
         let implement = wf.graph.iter().find_map(|s| match s {
             StageDef::Implement { stage_id, .. } => wf.outputs.get(stage_id),
@@ -9889,7 +10108,7 @@ impl Workflows {
         })?;
         if let Some((state, Some(result))) = &row {
             if state == "done" {
-                return self.finish_effect(serde_json::from_str(result)?);
+                return self.finish_effect(&wf.workflow_id, serde_json::from_str(result)?);
             }
         }
         let mut req = EffectRequest {
@@ -10031,7 +10250,7 @@ impl Workflows {
             )?;
             wf_event(tx, "WORKFLOW.EFFECT.COMPLETED", wf, "running", json!({"stage_id": stage_id, "action_key": action_key, "effect_key": effect_key, "reconciled": row.is_some(), "local_merge_base": if result["mode"] == "local" && result["merged"] == true {result["base"].as_str()} else {None}, "root_fast_forward": result.get("root_fast_forward")}))
         })?;
-        self.finish_effect(result)
+        self.finish_effect(&wf.workflow_id, result)
     }
 }
 
@@ -10321,6 +10540,62 @@ mod tests {
             {"issueId":"repair-2","response":reply,"review_id":"review-b","original_issue_id":"R9"},
         ]).as_array().unwrap().as_slice());
         assert_eq!(coding_revision_replies(&review, notes, None).len(), 1);
+    }
+
+    #[test]
+    fn saved_investigation_is_offered_only_during_the_brief() {
+        use crate::inputs::InputKind;
+        use tamma_git::{Workspace, WorkspaceConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::sync::Arc::new(
+            Workspace::open(WorkspaceConfig::new(dir.path().join("worktrees"))).unwrap(),
+        );
+        let mut cfg = crate::service::WorkflowsConfig::new(
+            dir.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        cfg.ports.workspace = Some(ws.clone());
+        let runtime = Workflows::open(cfg, std::sync::Arc::new(|_| Ok(()))).unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            ws.git()
+                .cmd(&repo)
+                .args(args)
+                .checkpoint_identity()
+                .run()
+                .unwrap();
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&[
+            "commit",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "--no-verify",
+            "-qm",
+            "base",
+        ]);
+
+        let request = json!({
+            "definition_id": "adl.issue-to-pr", "input": {"size": "small"}, "wait": false
+        });
+        let started = runtime.workflow_start(request, "local:test").unwrap();
+        let id = started["workflow_id"].as_str().unwrap();
+        let mut row = runtime.read(|c| load_workflow(c, id)).unwrap();
+        let oid = workflow_checkout(&ws, &row, &repo, || false)
+            .unwrap()
+            .resolved_base_oid;
+        let findings = json!({"summary": "Found the serializer."});
+        row.outputs.insert("investigation".into(), findings);
+        row.outputs.insert("investigation_oid".into(), json!(oid));
+
+        let offered = |wf: &WorkflowRow| runtime.available_inputs(wf).unwrap();
+        assert_eq!(row.graph[row.stage_index].id(), "brief");
+        assert!(offered(&row).contains(&InputKind::Investigation));
+        row.stage_index += 1;
+        assert_eq!(row.graph[row.stage_index].id(), "implement");
+        assert!(!offered(&row).contains(&InputKind::Investigation));
     }
 
     #[test]
@@ -10722,6 +10997,86 @@ mod tests {
             ]
         })));
         assert!(exact_strings_is_fixable(&json!({})));
+        // A proof without its literal is still only input_also_holds: a person decides.
+        assert!(!exact_strings_is_fixable(&json!({
+            "exact_proofs": [{"exact": "", "verdict": "input_also_holds"}]
+        })));
+        assert!(!exact_strings_is_fixable(&json!({
+            "exact_proofs": [{"verdict": "input_also_holds"}]
+        })));
+    }
+
+    #[test]
+    fn format_review_diff_input_inlines_fenced_diff_and_marks_truncation() {
+        let small = " src/app.js | 2 +-\n@@ -1 +1 @@\n-old\n+new\n";
+        let full = format_review_diff_input("base123", "head456", small, 1024);
+        assert!(full.contains("Complete `git diff --stat --patch base123 head456`"));
+        assert!(full.contains("<tamma-diff untrusted=\"true\">"));
+        assert!(full.contains("+new"));
+        assert!(!full.contains("truncated at"));
+
+        let big = "a".repeat(200);
+        let trunc = format_review_diff_input("base123", "head456", &big, 64);
+        assert!(trunc.contains("truncated at 64 bytes"));
+        assert!(trunc.contains("<tamma-diff untrusted=\"true\">"));
+
+        // Non-git / missing cwd falls back cleanly to the command hint.
+        let git = tamma_git::Git::system().expect("git");
+        let missing = std::path::Path::new("/nonexistent-tamma-review-diff-path");
+        let fallback = build_review_diff_input(&git, missing, "base123", "head456");
+        assert_eq!(
+            fallback,
+            "Review the exact commit head456 against base base123. Inspect git diff base123 head456."
+        );
+    }
+}
+
+/// Builds the `InputKind::Diff` payload for `diff_review`, inlining the bounded unified git diff
+/// directly from `cwd` so the reviewer can inspect normal-sized changes in a single turn without
+/// sequential shell/file-read round trips. Falls back cleanly to the command hint when `git diff`
+/// is unavailable or empty (for example in synthetic unit-test workspaces).
+fn build_review_diff_input(
+    git: &tamma_git::Git,
+    cwd: &std::path::Path,
+    base: &str,
+    head: &str,
+) -> String {
+    const DIFF_INLINE_MAX: usize = 48 * 1024;
+    if let Ok(out) = git
+        .cmd(cwd)
+        .args([
+            "diff",
+            "--stat",
+            "--patch",
+            "--unified=3",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            base,
+            head,
+        ])
+        .run_allow_fail()
+    {
+        if out.success() {
+            let diff = String::from_utf8_lossy(&out.stdout);
+            if !diff.trim().is_empty() {
+                return format_review_diff_input(base, head, &diff, DIFF_INLINE_MAX);
+            }
+        }
+    }
+    format!("Review the exact commit {head} against base {base}. Inspect git diff {base} {head}.")
+}
+
+fn format_review_diff_input(base: &str, head: &str, diff: &str, max_bytes: usize) -> String {
+    let fenced_diff = crate::inputs::fenced("tamma-diff", diff, max_bytes);
+    if diff.len() > max_bytes {
+        format!(
+            "Review the exact commit {head} against base {base}. `git diff --stat --patch {base} {head}` truncated at {max_bytes} bytes (inspect any omitted files with `git diff {base} {head} -- <path>`):\n{fenced_diff}"
+        )
+    } else {
+        format!(
+            "Review the exact commit {head} against base {base}. Complete `git diff --stat --patch {base} {head}` (review directly from this diff without running shell commands or reading repo files unless checking unchanged context):\n{fenced_diff}"
+        )
     }
 }
 

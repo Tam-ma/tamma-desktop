@@ -176,6 +176,23 @@ impl ChatModel for CompletionChat {
             .split_once("Evidence:\n")
             .ok_or_else(|| PortError::fatal("missing Evidence payload"))?;
         let ev: Value = serde_json::from_str(raw).unwrap();
+        // The check before merge: this test is about the completion check after it, so
+        // every asked item reads as done here.
+        if ev.get("change_diff").is_some() {
+            let groups: Vec<Value> = ev["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|_| json!([{"text": "Requested change", "done": true}]))
+                .collect();
+            return Ok(ChatReply {
+                models: Default::default(),
+                text: json!({"sources": groups}).to_string(),
+                tool_calls: vec![],
+                provider_instance_id: None,
+                output_tokens: 1,
+            });
+        }
         let sources = ev["sources"].as_array().unwrap();
         let mut groups: Vec<Vec<Value>> = sources
             .iter()
@@ -539,7 +556,25 @@ impl ChatModel for CompletionRepairChat {
             .prompt
             .split_once("Evidence:\n")
             .ok_or_else(|| PortError::fatal("missing Evidence payload"))?;
-        let evidence: Value = serde_json::from_str(raw).unwrap();
+        let ev: Value = serde_json::from_str(raw).unwrap();
+        // The check before merge: this test is about the completion check after it, so
+        // every asked item reads as done here.
+        if ev.get("change_diff").is_some() {
+            let groups: Vec<Value> = ev["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|_| json!([{"text": "Requested change", "done": true}]))
+                .collect();
+            return Ok(ChatReply {
+                models: Default::default(),
+                text: json!({"sources": groups}).to_string(),
+                tool_calls: vec![],
+                provider_instance_id: None,
+                output_tokens: 1,
+            });
+        }
+        let evidence = ev;
         let diff = evidence["merged_diff"].as_str().unwrap();
         // The second check still sees the first change.
         assert!(diff.contains("pub fn page_count()"), "{diff}");
@@ -1649,19 +1684,23 @@ fn cached_base_test_results_skip_redundant_rerun_until_forced() {
 #[derive(Debug)]
 struct MutatingOnceChat {
     wf: Mutex<std::sync::Weak<Workflows>>,
+    check: &'static str,
     calls: Mutex<usize>,
 }
 
 impl ChatModel for MutatingOnceChat {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        if req.text != self.check {
+            return CompletionChat::all_done().reply(req);
+        }
         let mut count = self.calls.lock().unwrap();
         *count += 1;
         if *count == 1 {
-            // Simulate a mid-check user message arriving while Tamma is checking completion.
-            if let Some(wf) = self.wf.lock().unwrap().upgrade() {
-                wf.record_turn_input(&req.message_id, "mid-check-1", "Also log metrics")
-                    .unwrap();
-            }
+            let wf = self.wf.lock().unwrap().upgrade().unwrap();
+            wf.record_turn_input(&req.message_id, "mid-check-1", "Also log metrics")
+                .unwrap();
+        } else {
+            assert!(req.prompt.contains("Also log metrics"));
         }
         CompletionChat::all_done().reply(req)
     }
@@ -1669,9 +1708,19 @@ impl ChatModel for MutatingOnceChat {
 
 #[test]
 fn drive_loop_persists_test_cache_when_sources_change_mid_completion() {
+    change_sources_during("Completion check");
+}
+
+#[test]
+fn a_new_request_during_review_discards_the_early_verdict() {
+    change_sources_during("Check before merge");
+}
+
+fn change_sources_during(check: &'static str) {
     let (h, repo) = Harness::new().with_git();
     let chat = Arc::new(MutatingOnceChat {
         wf: Mutex::new(std::sync::Weak::new()),
+        check,
         calls: Mutex::new(0),
     });
     let wf = Arc::new(open_with_local_forge(&h, None, Some(chat.clone())));
@@ -2944,7 +2993,10 @@ impl ChatModel for EditedChat {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         let mut reply = CompletionChat::all_done().reply(req)?;
         let mut body: Value = serde_json::from_str(&reply.text).unwrap();
-        (self.0)(&mut body);
+        // Only the completion check after merge is edited; the check before merge passes.
+        if body.get("landing_goal").is_some() {
+            (self.0)(&mut body);
+        }
         reply.text = body.to_string();
         Ok(reply)
     }

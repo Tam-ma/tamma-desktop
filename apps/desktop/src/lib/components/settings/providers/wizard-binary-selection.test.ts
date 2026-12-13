@@ -78,3 +78,43 @@ it("checks the typed binary and saves its validated instance ID and label for si
     instanceId: "project-pi", displayName: "Project tool", driver: "pi", binaryPath: "/alternate/pi",
   }), null));
 });
+
+it("shows app-only CLI status on step 0 and open-folder detail in ToolNotFound", async () => {
+  vi.spyOn(daemon, "request").mockImplementation(async (command, args) => {
+    if (command !== "daemon_call" || !("op" in args)) return [];
+    const op = args.op;
+    switch (op.op) {
+      case "provider_detect":
+        if (op.driver === "antigravity") {
+          return {
+            driver: "antigravity",
+            binary_name: "agy",
+            installed: false,
+            app_installed: true,
+            auth_state: "unknown",
+            auth_detail: "The desktop app is installed, but not its command-line tool `agy`.",
+          };
+        }
+        return {
+          driver: op.driver,
+          binary_name: op.driver === "claudeAgent" ? "claude" : op.driver,
+          installed: false,
+          app_installed: false,
+          auth_state: "unknown",
+          auth_detail: "`claude` is at E:\\MEYWD\\Roaming\\fnm\\claude.cmd, in a folder other accounts on this computer can change, so Tamma doesn't run it from there.",
+        };
+      case "provider_acp_agents": return { agents: [] };
+      case "provider_signins_detect": return { sign_ins: [] };
+      default: return {};
+    }
+  });
+  render(AddProviderInstanceDialog, { open: true, existingIds: new Set<string>(), onCreated: vi.fn() });
+  const agyCard = await screen.findByTestId("wizard-driver-antigravity");
+  await waitFor(() => expect(agyCard).toHaveTextContent(/agy/i));
+  expect(screen.getByTestId("wizard-driver-app-only")).toBeVisible();
+
+  await fireEvent.click(screen.getByTestId("wizard-driver-claudeAgent"));
+  await fireEvent.click(screen.getByTestId("wizard-next-btn"));
+  const detail = await screen.findByTestId("provider-not-found-detail");
+  expect(detail).toHaveTextContent("E:\\MEYWD\\Roaming\\fnm\\claude.cmd");
+});

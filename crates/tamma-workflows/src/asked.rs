@@ -2189,12 +2189,19 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         if reports_the_failure(&text[start..at]) {
             continue;
         }
+        // Commands (`npm run settle`) and HTTP routes (`PATCH /api/groups/:id/expenses/:expenseId`)
+        // are invocations / endpoints rather than program output (see `exact_to_show`'s contract):
+        // do not inherit an output verb from an earlier clause, require a definite output verb
+        // (not `maybe_output` like "writes"/"puts") when governed from before, and require passive
+        // phrasing (`\`npm test\` is shown`) when governed from after.
+        let invocation_or_route = is_command(exact) || is_http_route(exact);
         let mut before = lower_words(&text[from..at]);
         // A clause that starts with the string ("…, `B` and `C`") reads on from the clause
         // before it: the words that govern that one govern this one.
-        if before
-            .iter()
-            .all(|w| matches!(w.as_str(), "or" | "and" | "the" | "a" | "an"))
+        if !invocation_or_route
+            && before
+                .iter()
+                .all(|w| matches!(w.as_str(), "or" | "and" | "the" | "a" | "an"))
         {
             let prev = turns
                 .iter()
@@ -2208,13 +2215,14 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         // the string: after it, "log" in "their `deploy:local` log" names a thing. An output
         // word after the string that the string does ("`npm run calc` must keep showing the
         // same value") shows something else: the string is what shows it, not what is shown.
-        // A command the person runs ("every line `npm run calc` prints") is what prints, not
-        // what is printed, unless the output word after it is passive ("`npm test` is shown").
+        // A command the person runs ("every line `npm run calc` prints") or an HTTP route
+        // ("`PATCH /api/...` returns 200") is what acts, not what is printed, unless the output
+        // word after it is passive ("`npm test` is shown").
         let after = lower_words(&text[end..to]);
-        if asks_output(&before, true)
+        if asks_output(&before, !invocation_or_route)
             || (asks_output(&after, false)
                 && !shows_another(&after)
-                && (!is_command(exact) || output_is_passive(&after)))
+                && (!invocation_or_route || output_is_passive(&after)))
         {
             return true;
         }
@@ -2231,6 +2239,20 @@ fn is_command(exact: &str) -> bool {
     ];
     let mut words = exact.split_whitespace();
     words.next().is_some_and(|w| RUNNERS.contains(&w)) && words.next().is_some()
+}
+
+/// Whether `exact` is an HTTP method + path route (`POST /api/groups/:id/expenses`,
+/// `PATCH /api/groups/:id/expenses/:expenseId`), not a display string.
+fn is_http_route(exact: &str) -> bool {
+    const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+    let mut parts = exact.split_whitespace();
+    let Some(method) = parts.next() else {
+        return false;
+    };
+    let Some(path) = parts.next() else {
+        return false;
+    };
+    METHODS.contains(&method) && path.starts_with('/') && parts.next().is_none()
 }
 
 /// Whether the first output word in `after` is passive ("is shown", "gets printed").
@@ -4076,5 +4098,42 @@ mod tests {
         assert!(exact_to_show(&shown, Some(doc))
             .iter()
             .all(|(s, _)| s != "public, max-age=60"));
+    }
+
+    #[test]
+    fn commands_and_http_routes_are_not_exact_to_show_unless_passive_or_verbatim() {
+        let doc = concat!(
+            "# Requirements\n\n## Acceptance criteria\n",
+            "- AC-5: Expense rows display '€50.00 → $54.25' and '£50.00 → $54.25', and 'npm run settle' prints matching US-dollar balances and settle-up. [asks ASK-1]\n",
+            "- AC-6: 'PATCH /api/groups/:id/expenses/:expenseId' returns 200 with the updated expense or 400 and shows an error on an invalid rate, and SPEC.md writes 'POST /api/groups/:id/expenses' and 'npm run deploy:local'. [asks ASK-1]\n",
+            "- AC-7: The help banner ensures '`npm test`' is shown and prints 'Saved!' verbatim. [asks ASK-1]\n",
+        );
+        let ledger = build(&[]);
+        let asked: Vec<String> = exact_to_show(&ledger, Some(doc))
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert!(asked.contains(&"€50.00 → $54.25".to_owned()), "{asked:?}");
+        assert!(asked.contains(&"£50.00 → $54.25".to_owned()), "{asked:?}");
+        assert!(asked.contains(&"Saved!".to_owned()), "{asked:?}");
+        for not in [
+            "npm run settle",
+            "npm run deploy:local",
+            "PATCH /api/groups/:id/expenses/:expenseId",
+            "POST /api/groups/:id/expenses",
+        ] {
+            assert!(!asked.contains(&not.to_owned()), "{not}: {asked:?}");
+        }
+        assert!(is_http_route("PATCH /api/groups/:id/expenses/:expenseId"));
+        assert!(is_http_route("GET /health"));
+        assert!(!is_http_route("GET /health 200 OK"));
+        assert!(!is_http_route("POST something"));
+        // Passive output phrasing for a command still counts.
+        let passive_doc = "# Requirements\n\n## Acceptance criteria\n- AC-1: `npm test` is shown in the help dialog. [asks ASK-1]\n";
+        let passive: Vec<String> = exact_to_show(&ledger, Some(passive_doc))
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert_eq!(passive, ["npm test"]);
     }
 }

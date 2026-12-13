@@ -250,6 +250,113 @@ fn is_criterion_id(s: &str) -> bool {
         && s.chars().any(|c| c.is_ascii_alphabetic())
 }
 
+/// Whether a criterion states *only* that the project's test suite and/or lint command passes
+/// (for example `` "`npm test` exits successfully. [CONTRIBUTING.md:6] [asks ASK-25]" ``).
+/// Such meta-criteria are verified directly by Tamma's passing test/lint run rather than
+/// requiring a recursive unit test named after the criterion id. Any criterion that also
+/// describes functional behaviour returns `false`.
+fn is_suite_pass_criterion(text: &str) -> bool {
+    // Strip trailing provenance/ask tags like `[CONTRIBUTING.md:6]` or `[asks ASK-25]`.
+    let mut s = text.trim();
+    while let Some(before) = s.strip_suffix(']') {
+        let Some((head, _tag)) = before.rsplit_once('[') else {
+            break;
+        };
+        s = head.trim_end();
+    }
+    let words: Vec<String> = s
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != ':' && c != '-')
+        .map(|w| w.trim_matches(['-', ':']).to_ascii_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() || words.len() > 20 {
+        return false;
+    }
+    const SUBJECT_WORDS: &[&str] = &[
+        "test", "tests", "lint", "linter", "clippy", "pytest", "vitest", "jest", "suite",
+    ];
+    const PASS_WORDS: &[&str] = &[
+        "pass",
+        "passes",
+        "passing",
+        "succeed",
+        "succeeds",
+        "succeeding",
+        "exit",
+        "exits",
+        "exiting",
+        "clean",
+        "cleanly",
+        "successfully",
+        "0",
+    ];
+    const ALLOWED_WORDS: &[&str] = &[
+        "npm",
+        "pnpm",
+        "yarn",
+        "bun",
+        "cargo",
+        "go",
+        "dotnet",
+        "uv",
+        "run",
+        "test",
+        "tests",
+        "lint",
+        "linter",
+        "clippy",
+        "pytest",
+        "vitest",
+        "jest",
+        "suite",
+        "check",
+        "checks",
+        "command",
+        "commands",
+        "script",
+        "scripts",
+        "pass",
+        "passes",
+        "passing",
+        "succeed",
+        "succeeds",
+        "succeeding",
+        "exit",
+        "exits",
+        "exiting",
+        "code",
+        "status",
+        "0",
+        "zero",
+        "no",
+        "without",
+        "error",
+        "errors",
+        "warning",
+        "warnings",
+        "clean",
+        "cleanly",
+        "successfully",
+        "and",
+        "both",
+        "all",
+        "the",
+        "with",
+        "on",
+        "of",
+        "existing",
+        "new",
+        "automated",
+        "project",
+        "landed",
+        "commit",
+        "main",
+    ];
+    let has_subject = words.iter().any(|w| SUBJECT_WORDS.contains(&w.as_str()));
+    let has_pass = words.iter().any(|w| PASS_WORDS.contains(&w.as_str()));
+    has_subject && has_pass && words.iter().all(|w| ALLOWED_WORDS.contains(&w.as_str()))
+}
+
 /// Matches a criterion's id in test code: `AC-1`, `ac_1`, `ac1` (any case), never `ac10`.
 fn criterion_pattern(id: &str) -> Option<Regex> {
     // Runs of letters and of digits: "AC-1" and "AC1" are both ["AC", "1"].
@@ -818,7 +925,10 @@ pub(crate) fn named_run_scripts(texts: &[&str], scripts: &BTreeMap<String, Strin
                 || lower.contains("deploy");
             let long_running = ["start", "dev", "serve", "preview", "watch"]
                 .iter()
-                .any(|p| lower == *p || lower.starts_with(&format!("{p}:")));
+                .any(|p| lower == *p || lower.starts_with(&format!("{p}:")))
+                || scripts
+                    .get(name)
+                    .is_some_and(|body| is_long_running_script_body(body));
             if run_like
                 && !long_running
                 && scripts.contains_key(name)
@@ -829,6 +939,125 @@ pub(crate) fn named_run_scripts(texts: &[&str], scripts: &BTreeMap<String, Strin
         }
     }
     out
+}
+
+/// Whether a `package.json` script body invokes a long-running local server or watch process
+/// (for example `"deploy:local": "wrangler dev --local"`), which never exits 0 on its own and
+/// therefore cannot be verified by the one-shot `run_command` gate.
+fn is_long_running_script_body(body: &str) -> bool {
+    for segment in body.split([';', '&', '|']) {
+        let raw_tokens: Vec<&str> = segment
+            .split_whitespace()
+            .map(|t| t.trim_matches(['"', '\'']))
+            .filter(|t| !t.is_empty())
+            .collect();
+        if raw_tokens.is_empty() {
+            continue;
+        }
+        // Skip leading shell `KEY=VAL` env assignments and `env` / package-runner launchers.
+        let mut idx = 0;
+        while idx < raw_tokens.len() {
+            let tok = raw_tokens[idx];
+            if tok == "env" || (tok.contains('=') && !tok.starts_with('-')) {
+                idx += 1;
+                continue;
+            }
+            let base = tok
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(tok)
+                .to_ascii_lowercase();
+            let base = base
+                .strip_suffix(".cmd")
+                .or_else(|| base.strip_suffix(".exe"))
+                .unwrap_or(&base);
+            if matches!(base, "npx" | "pnpx" | "bunx") {
+                idx += 1;
+                while idx < raw_tokens.len()
+                    && (raw_tokens[idx].starts_with('-') || raw_tokens[idx] == "--")
+                {
+                    idx += 1;
+                }
+                continue;
+            }
+            if matches!(base, "npm" | "pnpm" | "yarn" | "bun")
+                && raw_tokens
+                    .get(idx + 1)
+                    .is_some_and(|next| next.eq_ignore_ascii_case("exec"))
+            {
+                idx += 2;
+                while idx < raw_tokens.len() && raw_tokens[idx] == "--" {
+                    idx += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        let Some(prog_raw) = raw_tokens.get(idx) else {
+            continue;
+        };
+        let prog_lower = prog_raw
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(prog_raw)
+            .to_ascii_lowercase();
+        let prog = prog_lower
+            .strip_suffix(".cmd")
+            .or_else(|| prog_lower.strip_suffix(".exe"))
+            .unwrap_or(&prog_lower);
+        let rest = &raw_tokens[idx + 1..];
+        let first_positional = rest
+            .iter()
+            .copied()
+            .find(|t| !t.starts_with('-'))
+            .map(str::to_ascii_lowercase);
+        let has_watch_flag = rest
+            .iter()
+            .any(|t| matches!(t.to_ascii_lowercase().as_str(), "--watch" | "--serve"));
+        if has_watch_flag {
+            return true;
+        }
+        let is_server = match prog {
+            "wrangler" => matches!(first_positional.as_deref(), Some("dev")),
+            "next" => matches!(first_positional.as_deref(), Some("dev" | "start")),
+            "vite" => matches!(
+                first_positional.as_deref(),
+                None | Some("dev" | "preview" | "serve")
+            ),
+            "nuxt" | "astro" | "svelte-kit" => {
+                matches!(first_positional.as_deref(), Some("dev" | "preview"))
+            }
+            "remix" => matches!(first_positional.as_deref(), Some("dev")),
+            "gatsby" => matches!(first_positional.as_deref(), Some("develop" | "serve")),
+            "webpack" => matches!(first_positional.as_deref(), Some("serve")),
+            "tsx" => matches!(first_positional.as_deref(), Some("watch")),
+            "flask" => matches!(first_positional.as_deref(), Some("run")),
+            "rails" => matches!(first_positional.as_deref(), Some("s" | "server")),
+            "webpack-dev-server" | "nodemon" | "ts-node-dev" | "http-server" | "live-server"
+            | "json-server" | "serve" | "uvicorn" | "gunicorn" => true,
+            "npm" | "pnpm" | "yarn" | "bun" => {
+                let script_arg = if first_positional.as_deref() == Some("run") {
+                    rest.iter()
+                        .copied()
+                        .filter(|t| !t.starts_with('-'))
+                        .nth(1)
+                        .map(str::to_ascii_lowercase)
+                } else {
+                    first_positional
+                };
+                script_arg.as_deref().is_some_and(|s| {
+                    ["start", "dev", "serve", "preview", "watch"]
+                        .iter()
+                        .any(|p| s == *p || s.starts_with(&format!("{p}:")))
+                })
+            }
+            _ => false,
+        };
+        if is_server {
+            return true;
+        }
+    }
+    false
 }
 
 /// The `package.json` scripts (`name → command text`), empty when there is none.
@@ -1135,6 +1364,9 @@ pub(crate) struct CompletionOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
     pub overridden_checks: Vec<String>,
+    /// Only set for an exact-strings decision eligible for the next automatic fix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_also_holds_sha256: Option<String>,
     pub principal: String,
     pub bookmark_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1142,7 +1374,7 @@ pub(crate) struct CompletionOverride {
     pub at: String,
 }
 
-fn current_implementation_head(wf: &WorkflowRow) -> Option<&str> {
+fn current_implementation(wf: &WorkflowRow) -> Option<&Value> {
     wf.graph
         .iter()
         .find_map(|s| match s {
@@ -1150,8 +1382,76 @@ fn current_implementation_head(wf: &WorkflowRow) -> Option<&str> {
             _ => None,
         })
         .or_else(|| wf.outputs.get("implement"))
+}
+
+fn current_implementation_head(wf: &WorkflowRow) -> Option<&str> {
+    current_implementation(wf)
         .and_then(|o| o["head"].as_str())
         .filter(|h| !h.is_empty())
+}
+
+/// All and only the failing literals, independent of proof order. An incomplete
+/// proof or any other kind of failure must never match a person's decision.
+pub(crate) fn input_also_holds(local: &Value) -> Option<Vec<&str>> {
+    let mut literals = Vec::new();
+    for proof in local["exact_proofs"].as_array()? {
+        match proof["verdict"].as_str()? {
+            "proven" => continue,
+            "input_also_holds" => literals.push(proof["exact"].as_str().filter(|s| !s.is_empty())?),
+            _ => return None,
+        }
+    }
+    literals.sort_unstable();
+    (!literals.is_empty()).then_some(literals)
+}
+
+/// Keep the literals local. Bind the digest to the run and comparison base as
+/// well, so it cannot be used for a different change or a moved base.
+fn input_also_holds_digest(wf: &WorkflowRow, local: &Value) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let base = crate::completion::comparison_base(wf, current_implementation(wf)?)?;
+    let literals = input_also_holds(local)?;
+    let bytes = serde_json::to_vec(&(&wf.workflow_id, base, literals))
+        .expect("a tuple of strings always serializes");
+    Some(hex::encode(Sha256::digest(bytes)))
+}
+
+/// This is a candidate until the other checks, including asked items, pass.
+/// Keep it out of active_overrides_for: that lookup can skip proof collection.
+pub(crate) fn carryable_exact_override(
+    wf: &WorkflowRow,
+    local: &Value,
+) -> Option<CompletionOverride> {
+    if wf.outputs.get("fix_rounds")? != 1 || !local["base"].is_null() {
+        return None;
+    }
+    let head = current_implementation_head(wf)?;
+    let last = wf.outputs.get("completion_overrides")?.as_array()?.last()?;
+    let entry: CompletionOverride = serde_json::from_value(last.clone()).ok()?;
+    let original = entry.revision.as_deref().filter(|s| !s.is_empty())?;
+    if entry.generation != wf.generation
+        || !is_person_override_principal(&entry.principal)
+        || entry.stage.as_deref() != Some("before_merge")
+        || entry.overridden_checks != [DoneGate::ExactStrings.id()]
+        || entry.base.is_some()
+        || entry.implementation_head.as_deref() != Some(original)
+        || original == head
+        || entry.input_also_holds_sha256.as_ref()? != &input_also_holds_digest(wf, local)?
+    {
+        return None;
+    }
+    Some(entry)
+}
+
+/// Only the fixed implementation that actually passed premerge with this
+/// decision can reuse it at completion. The landed proofs must still match.
+pub(crate) fn carried_on_head(wf: &WorkflowRow, local: &Value) -> Option<CompletionOverride> {
+    let premerge = wf.outputs.get("premerge_check")?;
+    let original = premerge["carried_from_revision"].as_str()?;
+    if premerge["passed"] != true || premerge["revision"] != current_implementation_head(wf)? {
+        return None;
+    }
+    carryable_exact_override(wf, local).filter(|entry| entry.revision.as_deref() == Some(original))
 }
 
 /// Active person-authorized overrides for `wf`'s current generation, implementation head,
@@ -1299,6 +1599,23 @@ pub(crate) fn record_override(
         .filter(|s| !s.is_empty())
         .map(|s| tamma_core::redact::sanitize(s, 512))
         .filter(|s| !s.is_empty());
+    // The implementation step discards done_evidence when the head changes.
+    // Save the scope of the decision now, while the question and proofs agree.
+    // The decision's stage, checks and base are checked where it is reused
+    // (`carryable_exact_override`); here only the evidence must be this card's.
+    let input_also_holds_sha256 = wf.outputs.get("done_evidence").and_then(|local| {
+        let head = implementation_head.as_deref()?;
+        if bookmark.generation != wf.generation
+            || bookmark.request["revision"] != head
+            || local["revision"] != head
+            || local["stage"] != "before_merge"
+            || !local["base"].is_null()
+            || wf.outputs.contains_key("fix_rounds")
+        {
+            return None;
+        }
+        input_also_holds_digest(wf, local)
+    });
     let entry = CompletionOverride {
         generation: wf.generation,
         revision: revision.clone(),
@@ -1306,6 +1623,7 @@ pub(crate) fn record_override(
         implementation_head,
         stage: stage.clone(),
         overridden_checks: overridden_checks.clone(),
+        input_also_holds_sha256,
         principal: principal.to_owned(),
         bookmark_id: bookmark.bookmark_id.clone(),
         note: note.clone(),
@@ -1335,6 +1653,9 @@ pub(crate) fn record_override(
     });
     if let Some(rev) = revision {
         payload["revision"] = json!(rev);
+    }
+    if let Some(digest) = &entry.input_also_holds_sha256 {
+        payload["input_also_holds_sha256"] = json!(digest);
     }
     if let Some(base) = base {
         payload["base"] = json!(base);
@@ -1573,10 +1894,13 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
             let mut missing = Vec::new();
             for c in &criteria {
                 // A new test whose name names the criterion, in a suite that passed and
-                // whose runner reported the tests it ran.
-                let by_test = inp.tests_passed
-                    && inp.tests_counted.is_some_and(|n| n > 0)
-                    && d.added_cases.iter().any(|l| names_criterion(&c.id, l));
+                // whose runner reported the tests it ran — or a pure meta criterion that
+                // only asserts the test/lint suite itself passes, which `tests_passed`
+                // already proved on this checkout.
+                let suite_verified = inp.tests_passed && inp.tests_counted.is_some_and(|n| n > 0);
+                let by_test = suite_verified
+                    && (d.added_cases.iter().any(|l| names_criterion(&c.id, l))
+                        || is_suite_pass_criterion(&c.text));
                 let by_hand = inp.answers.manual.iter().any(|(id, _, _)| *id == c.id);
                 if !by_test && !by_hand {
                     missing.push(c.id.clone());
@@ -2907,6 +3231,36 @@ mod tests {
     }
 
     #[test]
+    fn pure_test_and_lint_pass_criteria_are_verified_by_passing_suite() {
+        let doc = "\
+## Acceptance criteria
+
+- AC-1: A CSV downloads.
+- AC-2: `npm test` exits successfully. [CONTRIBUTING.md:6] [asks ASK-25]
+- AC-3: `npm run lint` exits successfully. [CONTRIBUTING.md:6] [asks ASK-25]
+- AC-4: EUR expenses convert half-up and `npm test` passes.
+";
+        let only_ac1 = diff(
+            "tests/export.rs",
+            false,
+            &["#[test]", "fn ac1_downloads() {}"],
+            &[],
+        );
+        // AC-2 and AC-3 are covered by the passing suite; AC-4 has functional behaviour so it
+        // still requires its own named test.
+        let o = evaluate(&inputs(&only_ac1, "Export", Some(doc)));
+        assert_eq!(o.criteria_missing, ["AC-4"]);
+
+        // If the suite itself failed, meta test/lint criteria are NOT satisfied.
+        let mut failing = inputs(&only_ac1, "Export", Some(doc));
+        failing.tests_passed = false;
+        assert_eq!(
+            evaluate(&failing).criteria_missing,
+            ["AC-1", "AC-2", "AC-3", "AC-4"]
+        );
+    }
+
+    #[test]
     fn run_commands_are_named_checked_and_confirmed() {
         let scripts = package_scripts(Some(
             r#"{"scripts":{"test":"vitest","deploy:local":"sh d.sh","start":"node s.js","smoke":"node smoke.js"}}"#,
@@ -2957,6 +3311,29 @@ mod tests {
             .clone()
             .unwrap_err()
             .contains("missing"));
+    }
+
+    #[test]
+    fn named_run_scripts_skips_long_running_server_command_bodies() {
+        let scripts = package_scripts(Some(
+            r#"{
+                "scripts": {
+                    "deploy:local": "wrangler dev --local",
+                    "deploy:dry": "wrangler deploy --dry-run",
+                    "run:local": "NODE_ENV=dev npx vite preview --port 4173",
+                    "smoke": "vite build && node smoke.js",
+                    "run:watch": "node --watch src/server.js",
+                    "e2e:once": "vitest run --watch=false"
+                }
+            }"#,
+        ));
+        assert_eq!(
+            named_run_scripts(
+                &["Check `deploy:local`, `deploy:dry`, `run:local`, `smoke`, `run:watch`, and `e2e:once`."],
+                &scripts
+            ),
+            ["deploy:dry", "smoke", "e2e:once"]
+        );
     }
 
     #[test]
@@ -3992,5 +4369,127 @@ mod tests {
             ),
             1
         );
+    }
+
+    mod carry_probes {
+        use super::*;
+        use std::collections::BTreeMap;
+
+        const BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const B: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+        fn local() -> Value {
+            json!({"exact_proofs": [{"exact": "=B4*C4", "verdict": "input_also_holds"}], "base": null})
+        }
+
+        fn wf(rounds: Option<u64>, overrides: Value) -> WorkflowRow {
+            let mut outputs = serde_json::Map::new();
+            outputs.insert("implement".into(), json!({"head": B, "base_oid": BASE}));
+            outputs.insert("completion_overrides".into(), overrides);
+            if let Some(r) = rounds {
+                outputs.insert("fix_rounds".into(), json!(r));
+            }
+            WorkflowRow {
+                workflow_id: "wf-carry".into(),
+                definition_id: "adl.issue-to-pr".into(),
+                definition_version: 1,
+                issue_id: "local-1".into(),
+                project_id: "proj".into(),
+                correlation_id: "c".into(),
+                status: "running".into(),
+                stage_index: 0,
+                generation: 2,
+                dry_run: false,
+                params: json!({}),
+                graph: vec![crate::engine::StageDef::Implement {
+                    stage_id: "implement".into(),
+                    plan_stage: "plan".into(),
+                    test_spec_stage: "test_spec".into(),
+                }],
+                accepted: BTreeMap::new(),
+                outputs,
+                escalation: None,
+                occurrence_id: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            }
+        }
+
+        fn entry(wf: &WorkflowRow, edit: impl FnOnce(&mut Value)) -> Value {
+            let mut v = json!({
+                "generation": 2,
+                "revision": A,
+                "implementation_head": A,
+                "stage": "before_merge",
+                "overridden_checks": ["exact_strings"],
+                "input_also_holds_sha256": input_also_holds_digest(wf, &local()).unwrap(),
+                "principal": "local-uid:501",
+                "bookmark_id": "bm-1",
+                "at": "2026-01-01"
+            });
+            edit(&mut v);
+            v
+        }
+
+        fn carries(rounds: Option<u64>, edit: impl FnOnce(&mut Value)) -> bool {
+            let base = wf(rounds, json!([]));
+            let e = entry(&base, edit);
+            carryable_exact_override(&wf(rounds, json!([e])), &local()).is_some()
+        }
+
+        #[test]
+        fn baseline_carries() {
+            assert!(carries(Some(1), |_| {}));
+        }
+
+        #[test]
+        fn only_after_exactly_one_fix_round() {
+            assert!(!carries(None, |_| {}));
+            assert!(!carries(Some(0), |_| {}));
+            assert!(!carries(Some(2), |_| {}));
+        }
+
+        #[test]
+        fn not_from_another_generation() {
+            assert!(!carries(Some(1), |v| v["generation"] = json!(1)));
+        }
+
+        #[test]
+        fn not_from_a_non_person() {
+            assert!(!carries(Some(1), |v| v["principal"] = json!("agent:judge")));
+        }
+
+        #[test]
+        fn only_a_decision_made_before_merge() {
+            assert!(!carries(Some(1), |v| v["stage"] = json!("after_merge")));
+            assert!(!carries(Some(1), |v| {
+                v.as_object_mut().unwrap().remove("stage");
+            }));
+        }
+
+        #[test]
+        fn not_when_the_decision_covered_other_checks() {
+            assert!(!carries(Some(1), |v| {
+                v["overridden_checks"] = json!(["exact_strings", "ask_completed"]);
+            }));
+        }
+
+        #[test]
+        fn not_on_the_same_head() {
+            assert!(!carries(Some(1), |v| {
+                v["revision"] = json!(B);
+                v["implementation_head"] = json!(B);
+            }));
+        }
+
+        #[test]
+        fn not_with_a_pinned_base_or_a_changed_literal() {
+            assert!(!carries(Some(1), |v| v["base"] = json!(BASE)));
+            let wf1 = wf(Some(1), json!([]));
+            let e = entry(&wf1, |_| {});
+            let other = json!({"exact_proofs": [{"exact": "=B2*C2", "verdict": "input_also_holds"}], "base": null});
+            assert!(carryable_exact_override(&wf(Some(1), json!([e])), &other).is_none());
+        }
     }
 }
