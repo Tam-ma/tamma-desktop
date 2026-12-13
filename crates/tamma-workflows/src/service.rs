@@ -312,7 +312,7 @@ pub struct WorkflowState {
     pub(crate) dev_briefs: Mutex<HashMap<String, String>>,
     /// What Tamma AI steps measured, for the runs' evidence folders: RAM only.
     pub(crate) live_evidence: crate::evidence::LiveEvidence,
-    /// One optional read per run, from diff review until the before-merge check.
+    /// One optional read per run, shared by diff review and the premerge decision.
     pub(crate) review_asks: Mutex<HashMap<String, Arc<crate::completion::ReviewAsk>>>,
     /// Failed or merged checkout removals, keyed by the reader's driver id under `driving`.
     pub(crate) checkout_cleanups: Mutex<HashMap<String, Vec<CheckoutCleanup>>>,

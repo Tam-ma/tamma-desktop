@@ -1364,6 +1364,9 @@ pub(crate) struct CompletionOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
     pub overridden_checks: Vec<String>,
+    /// Only set for an exact-strings decision eligible for the next automatic fix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_also_holds_sha256: Option<String>,
     pub principal: String,
     pub bookmark_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1371,7 +1374,7 @@ pub(crate) struct CompletionOverride {
     pub at: String,
 }
 
-fn current_implementation_head(wf: &WorkflowRow) -> Option<&str> {
+fn current_implementation(wf: &WorkflowRow) -> Option<&Value> {
     wf.graph
         .iter()
         .find_map(|s| match s {
@@ -1379,8 +1382,75 @@ fn current_implementation_head(wf: &WorkflowRow) -> Option<&str> {
             _ => None,
         })
         .or_else(|| wf.outputs.get("implement"))
+}
+
+fn current_implementation_head(wf: &WorkflowRow) -> Option<&str> {
+    current_implementation(wf)
         .and_then(|o| o["head"].as_str())
         .filter(|h| !h.is_empty())
+}
+
+/// All and only the failing literals, independent of proof order. An incomplete
+/// proof or any other kind of failure must never match a person's decision.
+pub(crate) fn input_also_holds(local: &Value) -> Option<Vec<&str>> {
+    let mut literals = Vec::new();
+    for proof in local["exact_proofs"].as_array()? {
+        match proof["verdict"].as_str()? {
+            "proven" => continue,
+            "input_also_holds" => literals.push(proof["exact"].as_str().filter(|s| !s.is_empty())?),
+            _ => return None,
+        }
+    }
+    literals.sort_unstable();
+    (!literals.is_empty()).then_some(literals)
+}
+
+/// Keep the literals local. Bind the digest to the run and comparison base as
+/// well, so it cannot be used for a different change or a moved base.
+fn input_also_holds_digest(wf: &WorkflowRow, local: &Value) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let base = crate::completion::comparison_base(wf, current_implementation(wf)?)?;
+    let literals = input_also_holds(local)?;
+    let bytes = serde_json::to_vec(&(&wf.workflow_id, base, literals)).ok()?;
+    Some(hex::encode(Sha256::digest(bytes)))
+}
+
+/// This is a candidate until the other checks, including asked items, pass.
+/// Keep it out of active_overrides_for: that lookup can skip proof collection.
+pub(crate) fn carryable_exact_override(
+    wf: &WorkflowRow,
+    local: &Value,
+) -> Option<CompletionOverride> {
+    if wf.outputs.get("fix_rounds")? != 1 || !local["base"].is_null() {
+        return None;
+    }
+    let head = current_implementation_head(wf)?;
+    let last = wf.outputs.get("completion_overrides")?.as_array()?.last()?;
+    let entry: CompletionOverride = serde_json::from_value(last.clone()).ok()?;
+    let original = entry.revision.as_deref().filter(|s| !s.is_empty())?;
+    if entry.generation != wf.generation
+        || !is_person_override_principal(&entry.principal)
+        || entry.stage.as_deref() != Some("before_merge")
+        || entry.overridden_checks != [DoneGate::ExactStrings.id()]
+        || entry.base.is_some()
+        || entry.implementation_head.as_deref() != Some(original)
+        || original == head
+        || entry.input_also_holds_sha256.as_ref()? != &input_also_holds_digest(wf, local)?
+    {
+        return None;
+    }
+    Some(entry)
+}
+
+/// Only the fixed implementation that actually passed premerge with this
+/// decision can reuse it at completion. The landed proofs must still match.
+pub(crate) fn carried_on_head(wf: &WorkflowRow, local: &Value) -> Option<CompletionOverride> {
+    let premerge = wf.outputs.get("premerge_check")?;
+    let original = premerge["carried_from_revision"].as_str()?;
+    if premerge["passed"] != true || premerge["revision"] != current_implementation_head(wf)? {
+        return None;
+    }
+    carryable_exact_override(wf, local).filter(|entry| entry.revision.as_deref() == Some(original))
 }
 
 /// Active person-authorized overrides for `wf`'s current generation, implementation head,
@@ -1528,6 +1598,25 @@ pub(crate) fn record_override(
         .filter(|s| !s.is_empty())
         .map(|s| tamma_core::redact::sanitize(s, 512))
         .filter(|s| !s.is_empty());
+    // The implementation step discards done_evidence when the head changes.
+    // Save the scope of the decision now, while the question and proofs agree.
+    let input_also_holds_sha256 = wf.outputs.get("done_evidence").and_then(|local| {
+        let head = implementation_head.as_deref()?;
+        if bookmark.workflow_id != wf.workflow_id
+            || bookmark.generation != wf.generation
+            || stage.as_deref() != Some("before_merge")
+            || overridden_checks != [DoneGate::ExactStrings.id()]
+            || base.is_some()
+            || bookmark.request["revision"] != head
+            || local["revision"] != head
+            || local["stage"] != "before_merge"
+            || !local["base"].is_null()
+            || wf.outputs.contains_key("fix_rounds")
+        {
+            return None;
+        }
+        input_also_holds_digest(wf, local)
+    });
     let entry = CompletionOverride {
         generation: wf.generation,
         revision: revision.clone(),
@@ -1535,6 +1624,7 @@ pub(crate) fn record_override(
         implementation_head,
         stage: stage.clone(),
         overridden_checks: overridden_checks.clone(),
+        input_also_holds_sha256,
         principal: principal.to_owned(),
         bookmark_id: bookmark.bookmark_id.clone(),
         note: note.clone(),
@@ -1564,6 +1654,9 @@ pub(crate) fn record_override(
     });
     if let Some(rev) = revision {
         payload["revision"] = json!(rev);
+    }
+    if let Some(digest) = &entry.input_also_holds_sha256 {
+        payload["input_also_holds_sha256"] = json!(digest);
     }
     if let Some(base) = base {
         payload["base"] = json!(base);
