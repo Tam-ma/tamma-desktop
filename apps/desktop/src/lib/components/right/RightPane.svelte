@@ -15,6 +15,7 @@
   import type { RightTab } from "../../stores/reducer";
   import { isRightTabEnabled, PREVIEW_STORAGE_KEY, ui, type DevicePreset } from "../../stores/ui.svelte";
   import ApprovalCard from "../canvas/ApprovalCard.svelte";
+  import PendingChatQuestions from "../canvas/PendingChatQuestions.svelte";
   import StartProposalCard from "../canvas/StartProposalCard.svelte";
   import DecisionCard from "../lawh/DecisionCard.svelte";
   import SecretRequestCard from "./SecretRequestCard.svelte";
@@ -100,7 +101,7 @@
       .flatMap((thread) => thread.flatMap((item) => (item.kind === "activity" && item.proposalId ? [{ item, proposalId: item.proposalId }] : [])))
       .sort((a, b) => Number(b.item.projectId === daemon.state.activeProjectId) - Number(a.item.projectId === daemon.state.activeProjectId)),
   );
-  const pendingLawhCount = $derived(daemon.pendingDecisions.length + projectSecrets.length + projectApprovals.length + pendingStarts.length);
+  const pendingLawhCount = $derived(daemon.pendingCount + projectSecrets.length + pendingStarts.length);
   // The focused card sorts first, but the pane keeps its scroll position (the browser anchors
   // it to the cards in view), so bring the card into view each time a decision is asked for.
   // The refs are reactive so a request made before its card renders scrolls once it appears.
@@ -317,6 +318,7 @@
             {/each}
           </section>
         {/if}
+        <PendingChatQuestions />
         {#if projectApprovals.length}
           <section class="flex flex-col gap-2" aria-label={i18n.t("reading.approvalsHeading")} data-testid="right-pane-approvals">
             {#each projectApprovals as approval (approval.turnId + "/" + approval.requestId)}
@@ -351,7 +353,7 @@
           {#each projectDecisions as d (d.id)}
             <div bind:this={decisionCards[d.id]}><DecisionCard decision={d} compact highlighted={ui.focusDecision === d.id} /></div>
           {/each}
-        {:else if !projectSecrets.length && !projectApprovals.length && !pendingStarts.length}
+        {:else if !pendingLawhCount}
           <div class="flex flex-col items-center gap-2 py-10 text-center text-xs text-muted">
             <Icon name="vote" size={26} class="text-faint" />
             {i18n.t("right.lawhEmpty")}
@@ -368,7 +370,7 @@
             </div>
           </form>
         {/if}
-        {#if daemon.state.decisions.length || daemon.approvals.length}
+        {#if daemon.state.decisions.length || daemon.pendingCount}
           <button type="button" class="btn btn-sm btn-ghost self-center" onclick={() => ui.openView("inbox")}><Icon name="inbox" size={13} />All decisions in Reading Room</button>
         {/if}
       </div>

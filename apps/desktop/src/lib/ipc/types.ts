@@ -166,6 +166,15 @@ export interface Project {
   currentTask: string;
   activeSubThreads: number;
   pendingDecisions: number;
+  /** The latest unanswered chat.ask. Its thread row id is distinct from the daemon message id. */
+  pendingQuestion?: {
+    id: string;
+    messageId: string | null;
+    inReplyTo: string | null;
+    workflowId: string | null;
+    text: string;
+    at: number;
+  };
   /** Manually flagged by the user; never auto-hidden. */
   completed: boolean;
 }
@@ -367,10 +376,23 @@ export interface PeerMessageItem {
   at: number;
 }
 
+export interface ActivityItem {
+  kind: "activity";
+  id: string;
+  at: number;
+  label: string;
+  projectId: string;
+  proposalId: string | null;
+  details: string[];
+  runId: string | null;
+  /** A workflow that woke the Orchestrator or started in this chat turn. */
+  workflowTurn?: { messageId: string; workflowId: string };
+}
+
 export type OrcItem =
   | ReviewItem
   | RunCompletionItem
-  | { kind: "activity"; id: string; at: number; label: string; projectId: string; proposalId: string | null; details: string[]; runId: string | null }
+  | ActivityItem
   | MessageItem
   | DividerItem
   | InterventionItem

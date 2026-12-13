@@ -712,7 +712,7 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
   const runningRun = runs.find((r) => r.status === "running" || coding(r));
   const waitingSub = activeSubs.some((s) => s.status === "waiting");
 
-  if (waitingRun || proj.pendingDecisions > 0 || waitingSub) {
+  if (proj.pendingQuestion || waitingRun || proj.pendingDecisions > 0 || waitingSub) {
     proj.status = "waiting_decision";
   } else if (runningRun || activeSubs.some((s) => s.status === "running")) {
     proj.status = "running";
@@ -731,6 +731,37 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
   } else if (!activeRun && runs.length > 0 && activeSubs.length === 0) {
     proj.currentTask = "";
   }
+}
+
+// chat.ask names the turn it answers, not its workflow. Join it to the wake-up or
+// workflow.start in that turn, never to an unrelated run in the same project.
+function questionWorkflow(thread: readonly OrcItem[], inReplyTo: string | null): string | null {
+  if (!inReplyTo) return null;
+  for (let i = thread.length - 1; i >= 0; i--) {
+    const row = thread[i];
+    if (row?.kind === "activity" && row.workflowTurn?.messageId === inReplyTo) return row.workflowTurn.workflowId;
+  }
+  return null;
+}
+
+function closeRunQuestion(state: DaemonState, run: WorkflowRunState): void {
+  const project = state.projects.find((p) => p.id === run.projectId);
+  if (project?.pendingQuestion?.workflowId === run.workflowId) delete project.pendingQuestion;
+}
+
+function clearChatQuestion(state: DaemonState, project: Project): void {
+  delete project.pendingQuestion;
+  syncProjectWorkflowStatus(state, project.id);
+}
+
+/** A card and a chat question can outlast each other. Recheck the project when its card count changes. */
+export function syncProjectDecisions(state: DaemonState, projectId: string): void {
+  const project = state.projects.find((p) => p.id === projectId);
+  if (!project) return;
+  const count = state.decisions.filter((d) => d.projectId === projectId && d.status === "pending").length;
+  if (project.pendingDecisions === count) return;
+  project.pendingDecisions = count;
+  syncProjectWorkflowStatus(state, projectId);
 }
 
 const RUN_ORIGINS: readonly RunOrigin[] = ["schedule", "project_added", "project_opened", "agent", "orchestrator", "direct"];
@@ -1279,10 +1310,27 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const label = dryRun
         ? i18n.t("chat.start.dryRun")
         : labels[ev.type] ?? TOOL_ACTIVITY[String(p["tool"])] ?? "Tamma completed an action";
+      const workflowId = eventWorkflow(ev) ?? null;
+      const messageId = str(p, "messageId");
+      const workflowTurn = startRan && messageId && workflowId ? { messageId, workflowId } : null;
+      if (ev.type === "ORC.TOOL.COMPLETED" && workflowId) {
+        const project = ensureProject(state, projectId);
+        const question = project.pendingQuestion;
+        if (workflowTurn && question?.inReplyTo === workflowTurn.messageId) {
+          // A mixed round can ask before the start result, even before a short run finishes.
+          const run = state.workflowRuns[workflowId];
+          if (run && !["running", "waiting", "escalated"].includes(run.status)) clearChatQuestion(state, project);
+          else question.workflowId = workflowId;
+        } else if (question?.workflowId === workflowId && (p["tool"] === "workflow.ask_person" || p["tool"] === "workflow.answer")) {
+          // The run's card took over, or the Orchestrator answered the question itself.
+          clearChatQuestion(state, project);
+        }
+      }
       // The start card is (re)posted below the latest message each time it changes.
       repostThread(state, projectId, {
         kind: "activity", id: proposalId ?? ev.event_id, at: at(ev), label, projectId,
-        proposalId: pending ? proposalId : null, details, runId: str(p, "workflowId"),
+        proposalId: pending ? proposalId : null, details, runId: workflowId,
+        ...(workflowTurn ? { workflowTurn } : {}),
       });
       // A start waiting on you is a decision: the Decisions pane lists it too.
       if (pending && proposalId) effects.push({ type: "attention", tab: "lawh" });
@@ -1333,8 +1381,15 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         : "A wake-up was interrupted by a restart and was not repeated";
       const details = received ? [str(p, "label")].filter((v): v is string => v !== null) : [];
       if (received && p["late"] === true) details.push("Ran late: Tamma was offline at the scheduled time");
+      const messageId = str(p, "messageId");
+      const workflowId = eventWorkflow(ev);
+      const project = ensureProject(state, projectId);
+      if (!received && messageId && project.pendingQuestion?.inReplyTo === messageId) {
+        clearChatQuestion(state, project);
+      }
       pushThread(state, projectId, {
         kind: "activity", id: ev.event_id, at: at(ev), label, projectId, proposalId: null, details, runId: null,
+        ...(received && messageId && workflowId ? { workflowTurn: { messageId, workflowId } } : {}),
       });
       return;
     }
@@ -1372,7 +1427,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     }
     case "ORC.MESSAGE.SUBMITTED":
     case "ORC.MESSAGE.APPENDED": {
-      const projectId = str(p, "projectId");
+      const projectId = str(p, "projectId") ?? tag(ev, "projectId");
+      if (!projectId) return;
       const orc = ev.type === "ORC.MESSAGE.APPENDED";
       const id = (!orc && str(p, "commandId")) || ev.event_id;
       // A message to a thread gathering requirements may omit its text in events; when present
@@ -1380,17 +1436,35 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // falling back to the placeholder.
       const answered = ev.type === "ORC.MESSAGE.SUBMITTED" && str(p, "requirementsRunId") !== null;
       const submittedText = str(p, "text");
-      const existing = projectId ? state.threads[projectId]?.find((row) => row.id === id) : undefined;
+      const existing = state.threads[projectId]?.find((row) => row.id === id);
       const existingText = existing?.kind === "message" && existing.text.trim() ? existing.text : null;
       const text = submittedText?.trim()
         ? submittedText
         : answered
           ? (existingText ?? i18n.t("requirements.thread.sentAnswer"))
           : null;
-      if (projectId && answered) effects.push({ type: "requirements.refresh", projectId });
-      if (!projectId || !text) return;
+      if (answered) effects.push({ type: "requirements.refresh", projectId });
+      // As in the CLI inbox, there is one open question per project. Only a
+      // committed submission counts as a reply. Progress notes and the end of
+      // the provider turn leave the question open.
+      const messageId = str(p, "messageId");
+      const project = state.projects.find((proj) => proj.id === projectId);
+      const replied = !orc && (text || messageId);
+      const withdrawn = orc && p["asks"] === false && messageId && project?.pendingQuestion?.messageId === messageId;
+      if (project?.pendingQuestion && (replied || withdrawn)) clearChatQuestion(state, project);
+      if (!text) return;
       // A provider notice from the Orchestrator reads in the person's language.
       const health = orc ? providerHealthText(p["providerHealth"]) : null;
+      const timestamp = at(ev);
+      if (orc && p["asks"] === true) {
+        const inReplyTo = str(p, "inReplyTo");
+        ensureProject(state, projectId).pendingQuestion = {
+          id, messageId, inReplyTo, text, at: timestamp,
+          workflowId: eventWorkflow(ev) ?? questionWorkflow(state.threads[projectId] ?? [], inReplyTo),
+        };
+        syncProjectWorkflowStatus(state, projectId);
+        effects.push({ type: "attention", tab: "lawh" });
+      }
       pushThread(state, projectId, {
         kind: "message",
         id,
@@ -1399,7 +1473,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         role: orc ? "orc" : "user",
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),
         text: health ?? text,
-        at: at(ev),
+        at: timestamp,
         streaming: false,
       });
       return;
@@ -1830,9 +1904,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       };
       if (existing) Object.assign(existing, d);
       else state.decisions.push(d);
-      const proj = ensureProject(state, projectId);
-      proj.pendingDecisions = state.decisions.filter((x) => x.projectId === projectId && x.status === "pending").length;
       pushThread(state, projectId, { kind: "decision", id: `dc-${id}`, decisionId: id, title: normalizedTitle, severity: d.severity, at: d.at });
+      syncProjectDecisions(state, projectId);
       if (d.status === "pending") effects.push({ type: "attention", tab: "lawh" });
       return;
     }
@@ -1842,8 +1915,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!d || !optionId || !d.options.some((o) => o.id === optionId)) return;
       d.lockedOption = optionId;
       d.status = "decided";
-      const proj = state.projects.find((x) => x.id === d.projectId);
-      if (proj) proj.pendingDecisions = state.decisions.filter((x) => x.projectId === proj.id && x.status === "pending").length;
+      syncProjectDecisions(state, d.projectId);
       return;
     }
     case "TASK.GATE.CANCELLED": {
@@ -1851,8 +1923,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!d) return;
       d.lawhStatus = "withdrawn";
       d.status = "decided";
-      const proj = state.projects.find((x) => x.id === d.projectId);
-      if (proj) proj.pendingDecisions = state.decisions.filter((x) => x.projectId === proj.id && x.status === "pending").length;
+      syncProjectDecisions(state, d.projectId);
       return;
     }
     case "READING_ROOM.DECISION.REVISED": {
@@ -1870,6 +1941,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             d.status = "pending";
             d.lockedOption = null;
           }
+          syncProjectDecisions(state, d.projectId);
         }
       }
       effects.push({ type: "lawh.refresh" });
@@ -1914,6 +1986,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         d.lockedOption = optionId;
         d.status = "decided";
         d.lawhStatus = "answered";
+        syncProjectDecisions(state, d.projectId);
       }
       return;
     }
@@ -2096,6 +2169,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const run = ensureWorkflowRun(state, ev, p, "running");
       if (!run) return;
       run.status = "running";
+      closeRunQuestion(state, run);
       markCompletionClosed(state, run.workflowId);
       delete run.failure;
       delete run.reason;
@@ -2197,6 +2271,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const run = ensureWorkflowRun(state, ev, p, "failed");
       if (!run) return;
       run.status = "failed";
+      closeRunQuestion(state, run);
       clearCodingRun(run);
       const failure =
         parseFailure(p["failure"]) ??
@@ -2235,6 +2310,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const run = ensureWorkflowRun(state, ev, p, targetStatus);
       if (!run) return;
       run.status = targetStatus;
+      closeRunQuestion(state, run);
       markCompletionClosed(state, run.workflowId);
       run.currentStageId = null;
       clearCodingRun(run);

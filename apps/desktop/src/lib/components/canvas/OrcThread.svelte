@@ -26,7 +26,7 @@
   const items = $derived<ChatRow[]>(placeCards([...daemon.activeThread, ...streamItems], cards));
   // The rows waiting on the person. One that newly waits (a card arrives, or a run stops to
   // ask) is brought into view, whatever its time; a card that stops waiting never moves the view.
-  const waiting = $derived(waitingRows(items));
+  const waiting = $derived(waitingRows(items, daemon.activeProject?.pendingQuestion?.id));
   // The docked composer sits below the stream, not over it, so the thread needs only a little
   // breathing room above the composer's divider, not room for the whole box.
   const COMPOSER_CLEARANCE_PX = 24;

@@ -12,6 +12,7 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import ApprovalCard from "../canvas/ApprovalCard.svelte";
+  import PendingChatQuestions from "../canvas/PendingChatQuestions.svelte";
   import DecisionCard from "../lawh/DecisionCard.svelte";
   import LawhFrame from "../lawh/LawhFrame.svelte";
   import Icon from "../primitives/Icon.svelte";
@@ -51,11 +52,9 @@
   }, null));
   const pendingApprovals = $derived(daemon.approvals);
   const showApprovals = $derived(filter !== "decided" && pendingApprovals.length > 0);
-  const counts = $derived({
-    pending: daemon.state.decisions.filter((d) => d.status === "pending").length + pendingApprovals.length,
-    decided: daemon.state.decisions.filter((d) => d.status === "decided").length,
-    all: daemon.state.decisions.length + pendingApprovals.length,
-  });
+  const showQuestions = $derived(filter !== "decided" && daemon.pendingQuestions.length > 0);
+  const decided = $derived(daemon.state.decisions.length - daemon.pendingDecisions.length);
+  const counts = $derived({ pending: daemon.pendingCount, decided, all: daemon.pendingCount + decided });
   const hiddenCount = $derived(snoozed.length + archived.length);
   const FILTERS = [
     { id: "pending", key: "reading.filter.pending" },
@@ -95,6 +94,10 @@
     {/if}
   {/if}
 
+  {#if showQuestions}
+    <PendingChatQuestions />
+  {/if}
+
   {#if showApprovals}
     <section class="flex flex-col gap-2" aria-label={i18n.t("reading.approvalsHeading")} data-testid="reading-approvals">
       {#each pendingApprovals as approval (approval.turnId + "/" + approval.requestId)}
@@ -119,7 +122,7 @@
     {#each decisions as d (d.id)}
       <DecisionCard decision={d} highlighted={ui.focusDecision === d.id} />
     {/each}
-  {:else if !showApprovals}
+  {:else if !showApprovals && !showQuestions}
     <section class="card flex flex-col items-center gap-2 p-10 text-center text-sm text-muted" aria-labelledby="reading-empty-title" data-testid="reading-empty">
       <Icon name="inbox" size={28} class="text-faint" />
       <h2 id="reading-empty-title" class="text-sm font-semibold text-fg">{filter === "pending" ? i18n.t("reading.emptyPendingTitle") : i18n.t("reading.emptyTitle")}</h2>

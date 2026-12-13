@@ -148,10 +148,10 @@ function waitsSince(row: ChatRow): number {
  * order). The chat brings a row into view when it newly appears here or waits again later: a
  * card arriving, or a run stopping to ask. A card that stops waiting never moves the view.
  */
-export function waitingRows(rows: readonly ChatRow[]): { id: string; since: number }[] {
+export function waitingRows(rows: readonly ChatRow[], pendingQuestionId?: string): { id: string; since: number }[] {
   return rows
     .flatMap((row, index) => {
-      const since = waitsSince(row);
+      const since = row.kind === "message" && row.id === pendingQuestionId ? row.at : waitsSince(row);
       return since > -Infinity ? [{ id: row.id, since, index }] : [];
     })
     .sort((a, b) => a.since - b.since || a.index - b.index)
