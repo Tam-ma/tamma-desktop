@@ -169,8 +169,6 @@ export interface Project {
   /** The latest unanswered chat.ask, keyed by its thread row id. */
   pendingQuestion?: {
     id: string;
-    inReplyTo: string | null;
-    workflowId: string | null;
     text: string;
     at: number;
   };
@@ -384,8 +382,6 @@ export interface ActivityItem {
   proposalId: string | null;
   details: string[];
   runId: string | null;
-  /** A run.asks wake-up for a question held by the Orchestrator. */
-  askWake?: { messageId: string; workflowId: string };
 }
 
 export type OrcItem =

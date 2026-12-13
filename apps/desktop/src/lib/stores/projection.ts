@@ -733,26 +733,6 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
   }
 }
 
-// Only run.asks ties a chat question to a workflow. The same turn can start unrelated work.
-function questionWorkflow(thread: readonly OrcItem[], messageId: string | null): string | null {
-  if (!messageId) return null;
-  for (let i = thread.length - 1; i >= 0; i--) {
-    const row = thread[i];
-    if (row?.kind === "activity" && row.askWake?.messageId === messageId) return row.askWake.workflowId;
-  }
-  return null;
-}
-
-function closeRunQuestion(state: DaemonState, run: WorkflowRunState): void {
-  const project = state.projects.find((p) => p.id === run.projectId);
-  if (project?.pendingQuestion?.workflowId === run.workflowId) delete project.pendingQuestion;
-}
-
-function clearChatQuestion(state: DaemonState, project: Project): void {
-  delete project.pendingQuestion;
-  syncProjectWorkflowStatus(state, project.id);
-}
-
 /** A card and a chat question can outlast each other. Recheck the project when its card count changes. */
 export function syncProjectDecisions(state: DaemonState, projectId: string): void {
   const project = state.projects.find((p) => p.id === projectId);
@@ -1309,22 +1289,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const label = dryRun
         ? i18n.t("chat.start.dryRun")
         : labels[ev.type] ?? TOOL_ACTIVITY[String(p["tool"])] ?? "Tamma completed an action";
-      const workflowId = str(p, "workflowId");
-      const answer = p["tool"] === "workflow.answer";
-      if (ev.type === "ORC.TOOL.COMPLETED" && (answer || p["tool"] === "workflow.ask_person")) {
-        const project = ensureProject(state, projectId);
-        const held = project.pendingQuestion?.workflowId;
-        if (held) {
-          // Dev and requirements answers omit workflowId. Prefer the answering wake's
-          // run when known, otherwise the project's one open run question is answered.
-          const target = workflowId ?? questionWorkflow(state.threads[projectId] ?? [], str(p, "messageId"));
-          if (target === held || (answer && !target)) clearChatQuestion(state, project);
-        }
-      }
       // The start card is (re)posted below the latest message each time it changes.
       repostThread(state, projectId, {
         kind: "activity", id: proposalId ?? ev.event_id, at: at(ev), label, projectId,
-        proposalId: pending ? proposalId : null, details, runId: workflowId,
+        proposalId: pending ? proposalId : null, details, runId: str(p, "workflowId"),
       });
       // A start waiting on you is a decision: the Decisions pane lists it too.
       if (pending && proposalId) effects.push({ type: "attention", tab: "lawh" });
@@ -1375,15 +1343,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         : "A wake-up was interrupted by a restart and was not repeated";
       const details = received ? [str(p, "label")].filter((v): v is string => v !== null) : [];
       if (received && p["late"] === true) details.push("Ran late: Tamma was offline at the scheduled time");
-      const messageId = str(p, "messageId");
-      const workflowId = eventWorkflow(ev);
-      const project = ensureProject(state, projectId);
-      if (!received && messageId && project.pendingQuestion?.inReplyTo === messageId) {
-        clearChatQuestion(state, project);
-      }
       pushThread(state, projectId, {
         kind: "activity", id: ev.event_id, at: at(ev), label, projectId, proposalId: null, details, runId: null,
-        ...(received && p["kind"] === "run.asks" && messageId && workflowId ? { askWake: { messageId, workflowId } } : {}),
       });
       return;
     }
@@ -1396,7 +1357,12 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     case "REQUIREMENTS.RUN.HALTED":
     case "REQUIREMENTS.RUN.CANCELLED":
     case "REQUIREMENTS.ROUTE.ASKED":
-    case "REQUIREMENTS.ROUTE.RESOLVED":
+    case "REQUIREMENTS.ROUTE.RESOLVED": {
+      // Events carry ids, stages and counts only: the run itself is read from tammad.
+      const projectId = str(p, "projectId") ?? tag(ev, "projectId");
+      if (projectId) effects.push({ type: "requirements.refresh", projectId });
+      return;
+    }
     case "DEVRUN.RUN.STARTED":
     case "DEVRUN.RUN.STEPPED":
     case "DEVRUN.RUN.WAITING":
@@ -1408,32 +1374,36 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     case "DEVRUN.RUN.STALLED":
     case "DEVRUN.RUN.RETRIED":
     case "DEVRUN.HANDOFF.STARTED": {
-      // A failed wake releases its held wait as a card without a tool completion.
-      // workId identifies the parent workflow that asked, workflowId identifies the child.
+      // Debug and coding runs: events carry ids, stages and counts only; the run is read from tammad.
       const projectId = str(p, "projectId") ?? tag(ev, "projectId");
-      const devrun = ev.type.startsWith("DEVRUN.");
-      if (projectId) {
-        effects.push({ type: devrun ? "devruns.refresh" : "requirements.refresh", projectId });
-        const workId = str(p, "workId");
-        if (workId && (p["askedBy"] === "orchestrator" || p["answeredBy"] === "orchestrator")) {
-          const project = state.projects.find((proj) => proj.id === projectId);
-          if (project?.pendingQuestion?.workflowId === workId) clearChatQuestion(state, project);
-        }
-      }
-      if (devrun) followCodingRun(state, ev.type, p);
+      if (projectId) effects.push({ type: "devruns.refresh", projectId });
+      followCodingRun(state, ev.type, p);
       return;
     }
     case "ORC.MESSAGE.SUBMITTED":
     case "ORC.MESSAGE.APPENDED": {
-      const projectId = str(p, "projectId") ?? tag(ev, "projectId");
-      if (!projectId) return;
+      const projectId = p["projectId"];
+      if (typeof projectId !== "string") return;
       const orc = ev.type === "ORC.MESSAGE.APPENDED";
       const id = (!orc && str(p, "commandId")) || ev.event_id;
+      const timestamp = at(ev);
+      const submittedText = str(p, "text");
+      // Mirror open_questions in crates/tamma-cli/src/chat.rs. Each project keeps its
+      // latest chat.ask until a later submission, even when either event omits text.
+      if (ev.type === "ORC.MESSAGE.SUBMITTED") {
+        const project = state.projects.find((proj) => proj.id === projectId);
+        if (project?.pendingQuestion) {
+          delete project.pendingQuestion;
+          syncProjectWorkflowStatus(state, projectId);
+        }
+      } else if (p["asks"] === true) {
+        ensureProject(state, projectId).pendingQuestion = { id, text: submittedText ?? "", at: timestamp };
+        syncProjectWorkflowStatus(state, projectId);
+      }
       // A message to a thread gathering requirements may omit its text in events; when present
       // render the typed text, otherwise preserve any local echo for the same commandId before
       // falling back to the placeholder.
       const answered = ev.type === "ORC.MESSAGE.SUBMITTED" && str(p, "requirementsRunId") !== null;
-      const submittedText = str(p, "text");
       const existing = state.threads[projectId]?.find((row) => row.id === id);
       const existingText = existing?.kind === "message" && existing.text.trim() ? existing.text : null;
       const text = submittedText?.trim()
@@ -1442,25 +1412,9 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           ? (existingText ?? i18n.t("requirements.thread.sentAnswer"))
           : null;
       if (answered) effects.push({ type: "requirements.refresh", projectId });
-      // As in the CLI inbox, there is one open question per project. Only a
-      // committed submission counts as a reply. Progress notes and the end of
-      // the provider turn leave the question open.
-      if (!orc) {
-        const project = state.projects.find((proj) => proj.id === projectId);
-        if (project?.pendingQuestion) clearChatQuestion(state, project);
-      }
       if (!text) return;
       // A provider notice from the Orchestrator reads in the person's language.
       const health = orc ? providerHealthText(p["providerHealth"]) : null;
-      const timestamp = at(ev);
-      if (orc && p["asks"] === true) {
-        const inReplyTo = str(p, "inReplyTo");
-        ensureProject(state, projectId).pendingQuestion = {
-          id, inReplyTo, text, at: timestamp,
-          workflowId: questionWorkflow(state.threads[projectId] ?? [], inReplyTo),
-        };
-        syncProjectWorkflowStatus(state, projectId);
-      }
       pushThread(state, projectId, {
         kind: "message",
         id,
@@ -2116,8 +2070,6 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const run = ensureWorkflowRun(state, ev, p, isEscalated ? "escalated" : "waiting");
       if (!run) return;
       run.status = isEscalated ? "escalated" : "waiting";
-      // An escalation held for the Orchestrator has been released as a decision card.
-      if (p["asked_by"] === "orchestrator") closeRunQuestion(state, run);
       const stageId = str(p, "stage_id") ?? run.currentStageId;
       const reason = str(p, "reason");
       if (reason) run.reason = reason;
@@ -2167,7 +2119,6 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const run = ensureWorkflowRun(state, ev, p, "running");
       if (!run) return;
       run.status = "running";
-      closeRunQuestion(state, run);
       markCompletionClosed(state, run.workflowId);
       delete run.failure;
       delete run.reason;
@@ -2269,7 +2220,6 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const run = ensureWorkflowRun(state, ev, p, "failed");
       if (!run) return;
       run.status = "failed";
-      closeRunQuestion(state, run);
       clearCodingRun(run);
       const failure =
         parseFailure(p["failure"]) ??
@@ -2308,7 +2258,6 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const run = ensureWorkflowRun(state, ev, p, targetStatus);
       if (!run) return;
       run.status = targetStatus;
-      closeRunQuestion(state, run);
       markCompletionClosed(state, run.workflowId);
       run.currentStageId = null;
       clearCodingRun(run);

@@ -112,6 +112,25 @@ it("counts one question per chat alongside decisions and tool approvals", async 
   expect(screen.getByText("Another?")).toBeVisible();
 });
 
+it("counts the open chat question and a released card separately until each is answered", async () => {
+  const projectId = "project";
+  chatEvent(1, "ORC.TRIGGER.RECEIVED", { projectId, messageId: "wake", workflowId: "work", kind: "run.asks" });
+  chatEvent(2, "ORC.MESSAGE.APPENDED", { projectId, inReplyTo: "wake", text: "Proceed?", asks: true });
+  chatEvent(3, "LAWH.DECISION.PUBLISHED", { projectId, decisionId: "card", taskKind: "escalation", title: "Proceed?", options: [{ id: "yes", label: "Yes" }] });
+  chatEvent(4, "WORKFLOW.RUN.WAITING", { project_id: projectId, workflow_id: "work", gate: "escalation", waiting_on: "person", asked_by: "orchestrator" });
+  render(StatusBar);
+  const flag = screen.getByTestId("escalation-badge");
+  expect(flag).toHaveTextContent("2");
+  expect(screen.getByRole("button", { name: "Waiting on you (2)" })).toBeVisible();
+  chatEvent(5, "LAWH.DECISION.LOCKED", { decisionId: "card", optionId: "yes" });
+  await tick();
+  expect(flag).toHaveTextContent("1");
+  expect(screen.getByRole("button", { name: "Waiting on you (1)" })).toBeVisible();
+  chatEvent(6, "ORC.MESSAGE.SUBMITTED", { projectId, text: "Yes." });
+  await tick();
+  expect(flag).toHaveTextContent("0");
+});
+
 it("opens the oldest pending decision, then updates all three badges when it settles", async () => {
   const newest = decision("more-recent", 20);
   const oldest = decision("oldest", 5);
