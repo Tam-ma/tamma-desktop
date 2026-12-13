@@ -280,7 +280,7 @@ pub trait CloudPlanner: Send + Sync {
 pub(crate) type WakeTargets = (Option<String>, Option<String>);
 
 /// A checkout removal that must wait for the last reader to exit.
-pub(crate) type CheckoutCleanup = Box<dyn FnOnce(&Workflows) -> Result<()> + Send>;
+pub(crate) type CheckoutCleanup = Box<dyn FnOnce(&Workflows) + Send>;
 
 /// The workflow runtime. A background driver holds the same runtime until its exit
 /// hooks have run, even when the foreground drive has already returned.

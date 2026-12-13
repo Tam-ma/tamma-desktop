@@ -1359,9 +1359,7 @@ impl DriveClaim {
         self.wf.drive_done.notify_all();
         drop(driving);
         for remove in checkouts {
-            if let Err(e) = remove(&self.wf) {
-                tracing::warn!(error = %e, "deferred checkout removal failed");
-            }
+            remove(&self.wf);
         }
         for (wf_id, full_cancel) in deferred {
             if full_cancel {
@@ -4543,7 +4541,6 @@ impl Workflows {
         }
     }
 
-    /// Records the cleanup result in the run history (metadata only) and on the run itself.
     fn record_cancel_cleanup(&self, workflow_id: &str, summary: Value) {
         let branch = summary["branch"]
             .as_str()
@@ -4568,24 +4565,35 @@ impl Workflows {
             ),
             _ => "Nothing to clean up.".to_owned(),
         };
+        self.record_checkout_cleanup(workflow_id, summary, &message, None);
+    }
+
+    /// A removal may finish after the run. Keep its actual verdict and record
+    /// cleanup separately. A Git error can contain local paths, so it stays off the event.
+    fn record_checkout_cleanup(
+        &self,
+        workflow_id: &str,
+        summary: Value,
+        message: &str,
+        local_error: Option<&str>,
+    ) {
         let recorded = self.tx(|tx| {
             let wf = load_workflow(tx, workflow_id)?;
-            set_escalation_field(
-                tx,
-                &wf,
-                "cleanup",
-                json!({"outcome": summary["outcome"], "message": message}),
-            )?;
+            let mut cleanup = json!({"outcome": summary["outcome"], "message": message});
+            if let Some(error) = local_error {
+                cleanup["error"] = json!(tamma_core::redact::sanitize(error, 2048));
+            }
+            set_escalation_field(tx, &wf, "cleanup", cleanup)?;
             wf_event(
                 tx,
                 "WORKFLOW.CLEANUP.RECORDED",
                 &wf,
-                "cancelled",
+                &wf.status,
                 json!({"message": message, "cleanup": summary}),
             )
         });
         if let Err(err) = recorded {
-            tracing::error!(error = %err, workflow_id, "cancel cleanup was not recorded");
+            tracing::error!(error = %err, workflow_id, "checkout cleanup was not recorded");
         }
     }
 
@@ -9517,10 +9525,20 @@ impl Workflows {
             let key = crate::completion::review_ask_key(workflow_id);
             let driving = lock(&self.driving);
             if driving.contains_key(&key) {
+                let workflow_id = workflow_id.to_owned();
                 lock(&self.checkout_cleanups)
                     .entry(key)
                     .or_default()
-                    .push(Box::new(remove));
+                    .push(Box::new(move |service| {
+                        if let Err(error) = remove(service) {
+                            service.record_checkout_cleanup(
+                                &workflow_id,
+                                json!({"outcome": "kept"}),
+                                "Cleanup needs attention. The run's worktree could not be removed.",
+                                Some(&error.message),
+                            );
+                        }
+                    }));
                 return Ok(());
             }
         }
