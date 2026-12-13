@@ -733,6 +733,29 @@ fn stream_json_argv_resume_fork_and_mcp_injection() {
 }
 
 #[test]
+fn a_stage_turn_loads_only_tammas_mcp_servers_not_the_persons() {
+    let (_tmp, mut ctx) = context(json!({}));
+    ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+    let mut req = TurnRequest::new("wf", "a", "claude-opus-5-5", "review");
+    req.own_mcp_only = true;
+    let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+    assert!(
+        launch.args.iter().any(|a| a == "--strict-mcp-config"),
+        "{:?}",
+        launch.args
+    );
+    assert!(launch.args.iter().any(|a| a.starts_with("--mcp-config=")));
+
+    let chat = TurnRequest::new("wf", "a", "claude-opus-5-5", "hello");
+    let launch = ClaudeDriver::new().prepare(&ctx, &chat).unwrap();
+    assert!(
+        !launch.args.iter().any(|a| a == "--strict-mcp-config"),
+        "the person's chat keeps their own MCP servers: {:?}",
+        launch.args
+    );
+}
+
+#[test]
 fn an_orchestrator_turn_disallows_claude_native_agents() {
     let (_tmp, ctx) = context(json!({}));
     let mut req = TurnRequest::new("wf", "a", "claude-opus-5-5", "hello");

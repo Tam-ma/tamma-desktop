@@ -98,6 +98,106 @@ fn is_python_raw_prefix(b: &[u8], i: usize) -> bool {
     false
 }
 
+/// Whether `/` at byte index `i` in JS/TS source can begin a regular expression literal (rather
+/// than a division operator), based on the preceding non-whitespace code token.
+fn js_regex_can_start(b: &[u8], class: &[Class], i: usize) -> bool {
+    let mut k = i;
+    while k > 0 {
+        k -= 1;
+        if class[k] == Class::Comment || b[k].is_ascii_whitespace() {
+            continue;
+        }
+        if class[k] != Class::Code {
+            return false;
+        }
+        if matches!(
+            b[k],
+            b'(' | b'['
+                | b'{'
+                | b','
+                | b';'
+                | b':'
+                | b'='
+                | b'!'
+                | b'?'
+                | b'&'
+                | b'|'
+                | b'~'
+                | b'^'
+                | b'+'
+                | b'-'
+                | b'*'
+                | b'%'
+                | b'<'
+                | b'>'
+        ) {
+            return true;
+        }
+        if is_ident(b[k]) {
+            let mut start = k;
+            while start > 0 && class[start - 1] == Class::Code && is_ident(b[start - 1]) {
+                start -= 1;
+            }
+            return matches!(
+                &b[start..=k],
+                b"return"
+                    | b"case"
+                    | b"throw"
+                    | b"typeof"
+                    | b"void"
+                    | b"delete"
+                    | b"in"
+                    | b"of"
+                    | b"instanceof"
+                    | b"new"
+                    | b"yield"
+                    | b"await"
+                    | b"do"
+                    | b"else"
+            );
+        }
+        return false;
+    }
+    true
+}
+
+/// Scans a single-line JS/TS regular expression literal `/pattern/flags` starting at `i` (where
+/// `b[i] == b'/'`), returning the exclusive end byte offset past any flags if a closing `/` is
+/// found before a line break.
+fn scan_js_regex(b: &[u8], i: usize) -> Option<usize> {
+    let n = b.len();
+    let mut j = i + 1;
+    let mut in_class = false;
+    while j < n {
+        match b[j] {
+            b'\n' | b'\r' => return None,
+            b'\\' => {
+                if j + 1 >= n || matches!(b[j + 1], b'\n' | b'\r') {
+                    return None;
+                }
+                j += 2;
+            }
+            b'[' => {
+                in_class = true;
+                j += 1;
+            }
+            b']' => {
+                in_class = false;
+                j += 1;
+            }
+            b'/' if !in_class => {
+                let mut end = j + 1;
+                while end < n && b[end].is_ascii_alphabetic() {
+                    end += 1;
+                }
+                return Some(end);
+            }
+            _ => j += 1,
+        }
+    }
+    None
+}
+
 /// Sorts each byte of `text` into code, string literal or comment.
 fn lex(text: &str, lang: Lang) -> Lexed {
     let b = text.as_bytes();
@@ -151,6 +251,15 @@ fn lex(text: &str, lang: Lang) -> Lexed {
             mark(&mut class, i, j, Class::Comment);
             i = j;
             continue;
+        }
+        // JS/TS regex literal (`/`...`/flags`): skip so quotes, backticks, or braces inside a
+        // regex (e.g. ``/`([^`\n]+)`/g``) never open unclosed strings or corrupt brace pairing.
+        if lang == Lang::Js && c == b'/' && js_regex_can_start(b, &class, i) {
+            if let Some(end) = scan_js_regex(b, i) {
+                mark(&mut class, i, end, Class::Comment);
+                i = end;
+                continue;
+            }
         }
         if hash && c == b'#' {
             let j = line_end(i);
@@ -1190,6 +1299,27 @@ mod tests {
 
         let clean = "test('c', () => {\n  const out = sort({ D2: '=B2*C2' });\n  assert.equal(out.D4, '=B4*C4');\n});\n";
         let classified = expected_places_classified(clean, Lang::Js, "=B4*C4");
+        assert_eq!(classified.clean.len(), 1, "{classified:?}");
+        assert!(classified.tainted_by_input.is_empty(), "{classified:?}");
+    }
+
+    #[test]
+    fn js_regex_literal_with_backticks_does_not_corrupt_sibling_test_scopes() {
+        // Reproduces Tabby i42c: a sibling test containing ``/`([^`\n]+)`/g`` previously opened
+        // an unclosed template string, breaking brace pairing so the sibling's data array fell
+        // out of its test scope and tainted a clean assertion in another test.
+        let src = concat!(
+            "test('ac6_display', async t => {\n",
+            "  const amount = render();\n",
+            "  assert.equal(amount, '€50.00 → $54.25');\n",
+            "  assert.equal(owed / 100, 32.55);\n",
+            "});\n",
+            "test('ac8_spec_spans', () => {\n",
+            "  const spans = [...spec.matchAll(/`([^`\\n]+)`/g)].map(m => m[1]);\n",
+            "  for (const literal of ['€50.00 → $54.25']) assert.equal(spans.find(s => s === literal), literal);\n",
+            "});\n",
+        );
+        let classified = expected_places_classified(src, Lang::Js, "€50.00 → $54.25");
         assert_eq!(classified.clean.len(), 1, "{classified:?}");
         assert!(classified.tainted_by_input.is_empty(), "{classified:?}");
     }

@@ -555,6 +555,9 @@ impl Workflows {
     /// `<workflows_dir>/runs/<workflow_id>/tmp` folder and the scratch folder of any managed
     /// worktree owned by `workflow_id` (even when the worktree checkout itself is retained).
     pub(crate) fn cleanup_run_temp(&self, workflow_id: &str) {
+        if self.stop_review_ask(workflow_id) && self.defer_cleanup_if_driving(workflow_id, false) {
+            return;
+        }
         self.remove_run_temp_dir(workflow_id);
         self.remove_run_baseline_dir(workflow_id);
         if let Some(ws) = self.cfg.ports.workspace.as_ref() {
@@ -567,9 +570,13 @@ impl Workflows {
     }
 
     /// Driver ids in `self.driving` that may still be using `workflow_id`'s temp/scratch folder:
-    /// `workflow_id` itself plus any child devrun owned by it.
+    /// the workflow, its asked-item reads and any child devrun owned by it.
     fn driver_ids_for_run(&self, workflow_id: &str) -> Vec<String> {
-        let mut ids = vec![workflow_id.to_owned()];
+        let mut ids = vec![
+            workflow_id.to_owned(),
+            crate::completion::review_ask_key(workflow_id),
+            crate::completion::premerge_ask_key(workflow_id),
+        ];
         if let Ok(children) = self.read(|c| {
             let mut stmt = c.prepare("SELECT run_id FROM dev_runs WHERE work_workflow_id = ?1")?;
             let rows = stmt
@@ -650,7 +657,10 @@ impl Workflows {
             tamma_core::private_dir::list_real_child_names(&self.cfg.dir, &["runs"])
         {
             for name in entries {
-                if terminal.contains(&name) {
+                let owner = name
+                    .strip_prefix(crate::fast_path::investigation::KEY_PREFIX)
+                    .unwrap_or(&name);
+                if terminal.contains(owner) {
                     remove_run_temp_dir(&self.cfg.dir, &name);
                 }
             }
