@@ -23,38 +23,9 @@ mod more {
     include!("../../../../tamma-decide/tests/fixtures/gridcalc_v0154/asks_more.rs");
 }
 
-/// The recorded asks name fixed ports (3177, 3187, 3197, 3199, 3917, 4791, 8765): deciding one
-/// binds the port for a moment to see that nothing listens there, so two replays at once would
-/// see each other. Every test here that decides one of those asks takes [`fixed_ports`].
-pub(super) static FIXED_PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Holds the fixed ports for one replay: the lock above for this test process, and a lock file
-/// for every other one on the computer. Two checkouts testing at once (a merge queue next to a
-/// local run) replay the same asks, and one's probe of port 3917 made the other read it as an
-/// unknown local service.
-pub(super) struct FixedPorts {
-    _file: std::fs::File,
-    _here: std::sync::MutexGuard<'static, ()>,
-}
-
-pub(super) fn fixed_ports() -> FixedPorts {
-    let here = FIXED_PORTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let path = std::env::temp_dir().join("tamma-gridcalc-fixed-ports.lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
-    file.lock()
-        .unwrap_or_else(|e| panic!("lock {}: {e}", path.display()));
-    FixedPorts {
-        _file: file,
-        _here: here,
-    }
-}
+/// The recorded asks name fixed ports (3177, 3187, 3197, 3199, 3917, 4791, 8765), checked live
+/// when decided: every test here that decides one of those asks takes [`fixed_ports`].
+pub(super) use crate::test_ports::fixed_ports;
 
 /// The previous-folder asks name POSIX paths (`/etc`, `$TMPDIR`) and lean on the shell's `cd`;
 /// elsewhere the rules read them as they must, and these tests say nothing.

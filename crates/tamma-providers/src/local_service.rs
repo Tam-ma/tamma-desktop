@@ -654,6 +654,38 @@ mod tests {
         }
     }
 
+    /// A port nothing is bound to, of no known service, from below every OS's range of
+    /// automatic ports (Linux starts at 32768; macOS and Windows at 49152). A port the OS hands
+    /// out (`bind(…:0)`) and the test then lets go can be handed straight to another test's
+    /// outgoing connection or listener, and the live check then finds it bound. Call it holding
+    /// [`crate::test_ports::fixed_ports`] until the port's last check: another test process
+    /// can pick the same port, and its check binds it for a moment.
+    fn unused_fixed_port() -> u16 {
+        let start = 20_000 + (std::process::id() % 10_000) as u16;
+        (start..30_000)
+            .chain(20_000..start)
+            .find(|&p| {
+                classify_unidentified_port(p, &TammaEndpoints::default()).0
+                    == LocalServiceClass::Unidentified
+                    && port_unbound_now(p)
+            })
+            .expect("a port from 20000 to 29999 with nothing bound")
+    }
+
+    /// A port another process holds is never the one picked: the pick moves on to a free one.
+    #[test]
+    fn an_unused_fixed_port_skips_a_port_another_socket_holds() {
+        let _ports = crate::test_ports::fixed_ports();
+        let first = unused_fixed_port();
+        assert!((20_000..30_000).contains(&first));
+        let held = std::net::TcpListener::bind(("127.0.0.1", first)).unwrap();
+        let next = unused_fixed_port();
+        assert_ne!(next, first);
+        assert!(port_unbound_now(next));
+        assert!(!port_unbound_now(first));
+        drop(held);
+    }
+
     fn pinfo(pid: u32, ppid: u32, uid: u32, start: u64, exe: &str, cwd: &str) -> ProcessInfo {
         ProcessInfo {
             pid,
@@ -676,6 +708,8 @@ mod tests {
 
     #[test]
     fn end_to_end_fake_probe_maps_all_local_service_tiers_to_actions_and_closed_events() {
+        // The live checks below bind ports another test process may be checking too.
+        let _ports = crate::test_ports::fixed_ports();
         let tamma = TammaEndpoints {
             ports: vec![19876],
             state_root: Some(PathBuf::from("/home/dev/.tamma")),
@@ -937,10 +971,7 @@ mod tests {
         // 10. No listener on a free generic port. One plain GET reaches nothing and runs
         // (gridcalc v0.1.54 ask 25); a write, or a request that waits or retries for a server
         // to come up, stays `net.request.internal` (90) with `ident_result = no_listener`.
-        let gone = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .map(|a| a.port())
-            .unwrap();
+        let gone = unused_fixed_port();
         let none = classify_shell_with_probe(
             &probe,
             &format!("curl -s http://127.0.0.1:{gone}/"),
@@ -978,10 +1009,7 @@ mod tests {
 
         // 10b. No listener yet on a port the same line starts its own server on: the run's.
         // A free port of this machine, so the live check finds nothing bound there.
-        let free = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .map(|a| a.port())
-            .unwrap();
+        let free = unused_fixed_port();
         let line_ports = ports_the_line_serves(&format!(
             "PORT={free} node src/server.js > log 2>&1 & PORT=5432 node src/server.js & \
              curl -s http://127.0.0.1:{free}/"
