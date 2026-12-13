@@ -650,6 +650,13 @@ fn export_request(repo: &std::path::Path) -> Value {
     })
 }
 
+fn assert_no_investigation_inputs(h: &Harness) {
+    assert!(!h
+        .events_of(tamma_workflows::inputs::EVENT)
+        .iter()
+        .any(|e| e["stage_key"] == "investigation"));
+}
+
 #[test]
 fn the_brief_reuses_code_findings_gathered_while_requirements_are_open() {
     use tamma_workflows::documents::{examples, DocumentTypeKey as K};
@@ -899,10 +906,7 @@ fn workflow_cancellation_at_registration_stops_the_investigation_even_if_the_gat
     let key = format!("investigation-{}", started["workflow_id"].as_str().unwrap());
     investigation.wait("cancelled", &key);
     investigation.wait("finished", &key);
-    assert!(!h
-        .events_of(tamma_workflows::inputs::EVENT)
-        .iter()
-        .any(|e| e["stage_key"] == "investigation"));
+    assert_no_investigation_inputs(&h);
     assert!(h.agent.calls().is_empty());
 }
 
@@ -996,6 +1000,67 @@ fn a_repeated_brief_drops_the_investigation_if_its_checkout_has_changed() {
 }
 
 #[test]
+fn an_investigation_checks_git_settings_before_running_status_in_the_live_folder() {
+    for setting in ["filter.test.clean", "filter.test.smudge", "core.fsmonitor"] {
+        let (mut h, repo) = Harness::new().with_git();
+        let ws = h.workspace.as_ref().unwrap();
+        // The runner disables the repository's fsmonitor. Supply our own marker only to
+        // the workspace's Git commands and prove that its status probe trips it.
+        let marker = repo.join(".git/status-called");
+        let probe = ws.git().with_defaults([
+            "-c",
+            "core.fsmonitor=echo checked >.git/status-called; exit 1",
+        ]);
+        let workspace = tamma_git::Workspace::open_with(probe, ws.config().clone()).unwrap();
+        assert!(!workspace.is_dirty(&repo).unwrap());
+        std::fs::remove_file(&marker).expect("the control git status should create the marker");
+        h.workspace = Some(Arc::new(workspace));
+        git(&repo, &["config", setting, "cat"]);
+
+        let (wf, investigation) = Investigation::open(&h, &Model::new());
+        let started = wf
+            .workflow_start(export_request(&repo), "local:test")
+            .unwrap();
+        let work = started["workflow_id"].as_str().unwrap();
+        investigation.wait("finished", &format!("investigation-{work}"));
+        assert!(!marker.exists(), "ran git status with {setting}");
+        assert!(h.agent.calls().is_empty(), "started a turn with {setting}");
+        assert_no_investigation_inputs(&h);
+    }
+}
+
+#[test]
+fn an_investigation_starting_after_approval_skips_the_turn_and_its_input_record() {
+    let (h, repo) = Harness::new().with_git();
+    let (wf, investigation) = Investigation::open(&h, &Model::new());
+    let wf = Arc::new(wf);
+    // By the time the worker can dispatch, the run is waiting again at a later gate.
+    let weak = Arc::downgrade(&wf);
+    investigation.on_begin.set(move || {
+        let wf = weak.upgrade().unwrap();
+        let runs = wf.requirements_list(json!({})).unwrap();
+        let run = runs["runs"][0]["run_id"].as_str().unwrap();
+        wf.requirements_drive(run).unwrap();
+        respond(&wf, run, "approve");
+        assert_eq!(get(&wf, run)["status"], "completed");
+    });
+    let started = wf
+        .workflow_start(export_request(&repo), "local:test")
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap();
+    assert_eq!(started["status"], "waiting");
+    let key = format!("investigation-{work}");
+    investigation.wait("cancelled", &key);
+    investigation.wait("finished", &key);
+    assert!(!h
+        .agent
+        .calls()
+        .iter()
+        .any(|req| req.stage_id.as_deref() == Some("investigation")));
+    assert_no_investigation_inputs(&h);
+}
+
+#[test]
 fn a_dirty_project_skips_the_investigation_and_keeps_the_normal_brief() {
     let (h, repo) = Harness::new().with_git();
     std::fs::write(repo.join("export.rs"), "untracked").unwrap();
@@ -1006,10 +1071,7 @@ fn a_dirty_project_skips_the_investigation_and_keeps_the_normal_brief() {
     let work = started["workflow_id"].as_str().unwrap();
     investigation.wait("finished", &format!("investigation-{work}"));
     assert!(h.agent.calls().is_empty());
-    assert!(!h
-        .events_of(tamma_workflows::inputs::EVENT)
-        .iter()
-        .any(|e| e["stage_key"] == "investigation"));
+    assert_no_investigation_inputs(&h);
     set_dial(&wf, 100);
     respond(
         &wf,
@@ -1063,10 +1125,7 @@ fn the_fast_path_without_a_requirements_gate_starts_with_the_normal_brief() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].document_type, K::WorkBrief);
     assert!(!calls[0].brief.contains("tamma-investigation"));
-    assert!(!h
-        .events_of(tamma_workflows::inputs::EVENT)
-        .iter()
-        .any(|e| e["stage_key"] == "investigation"));
+    assert_no_investigation_inputs(&h);
 }
 
 /// The plan reviewer reads what the plan was made from: the approved requirements and

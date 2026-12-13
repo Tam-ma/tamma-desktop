@@ -57,9 +57,8 @@ impl Investigation {
         };
         let open = store.tx(|tx| {
             let current = load_workflow(tx, &wf.workflow_id)?;
-            if current.generation != wf.generation
-                || current.status != "waiting"
-                || current.params["requirements"]["state"] != "gathering"
+            // Approval can finish during the Git check and leave work waiting at a later gate.
+            if current.status != "waiting" || current.params["requirements"]["state"] != "gathering"
             {
                 return Ok(false);
             }
@@ -186,23 +185,18 @@ impl Workflows {
     /// The managed checkout may start from an explicit base, a fetched branch, or a new
     /// revision on a retry. Only offer findings for a brief still reading that same tree.
     pub(crate) fn investigation_matches_checkout(&self, wf: &WorkflowRow) -> bool {
-        if !wf.outputs.contains_key(ID)
-            || wf
-                .graph
-                .get(wf.stage_index)
-                .is_none_or(|s| s.id() != super::STAGE_ID)
-        {
-            return false;
-        }
         let Some(oid) = wf.outputs.get("investigation_oid").and_then(|v| v.as_str()) else {
             return false;
         };
-        let Some(ws) = self.cfg.ports.workspace.as_ref() else {
-            return false;
-        };
-        existing_checkout(ws, wf).ok().flatten().is_some_and(|r| {
-            r.resolved_base_oid == oid && clean_head(ws, &r.worktree_path).as_deref() == Some(oid)
-        })
+        wf.graph
+            .get(wf.stage_index)
+            .is_some_and(|s| s.id() == super::STAGE_ID)
+            && self.cfg.ports.workspace.as_ref().is_some_and(|ws| {
+                existing_checkout(ws, wf).ok().flatten().is_some_and(|r| {
+                    r.resolved_base_oid == oid
+                        && clean_head(ws, &r.worktree_path).as_deref() == Some(oid)
+                })
+            })
     }
 }
 
