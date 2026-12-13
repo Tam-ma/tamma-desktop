@@ -85,6 +85,13 @@ pub fn issue_is_bug(params: &Value) -> bool {
     })
 }
 
+/// Shared by coding runs and the built-in implementer, even with a custom role prompt.
+pub(crate) const KEEP_EXISTING_BEHAVIOUR: &str = "\
+Before editing, check each asked item and acceptance criterion against the current code. \
+Where it already meets the request, leave that code alone. Pin that behaviour with the planned \
+guard test or, if none is listed, an assertion in a test for missing behaviour. \
+Do not rewrite the spec to describe a different outcome.";
+
 /// Built-in prompt cell for `("developer", "implement-tdd")` (one-session TDD coding run).
 ///
 /// Used directly by Desktop's one-session coding stage (`coding::SESSION = "tdd"`, local only).
@@ -96,17 +103,18 @@ Implement the task test-first in a single session.\n\
 \n\
 1. Design: read the surrounding code and repository conventions, then decide error handling \
 (no swallowed errors), structured logging without secrets or personal data, observability, \
-and data safety (state changes only after writes succeed).\n\
-2. Red: write lean, fast, in-process failing tests matching the project's existing test style \
-covering every acceptance criterion (named with its criterion id, e.g. AC-1 -> `ac1_...`), edge \
+and data safety.\n\
+2. Red: write lean, fast, in-process failing tests for missing behaviour in the project's test style. \
+Cover every acceptance criterion (named with its criterion id, e.g. AC-1 -> `ac1_...`), edge \
 cases, invalid input, failure paths, and logs or traces where the project tests them. Test \
 modules, HTTP handlers, Worker fetch/Durable Objects, and UI logic directly via in-process calls \
 or lightweight stubs instead of writing custom headless-browser/CDP harnesses or spawning dev \
 servers (`wrangler dev`, `vite`, etc.) inside unit tests. Tests must not read git history (such \
 as `git show`), the network, or files outside the project; verify existing behaviour by running \
-it. Run the project's test command to confirm every new test fails because the behaviour is \
-missing. Do not commit: the run's git folder is read-only to you. Tamma measures red on the base \
-code plus your new test files and makes the commits itself.\n\
+it. Run the project's test command. The plan's guards must pass before and after the change. \
+Every other new test must fail first for missing behaviour. Do not commit: the run's git folder \
+is read-only to you. Tamma measures red on the base code plus your new test files and makes \
+the commits itself.\n\
 3. Green: implement the change against your design decisions so every test passes. Do not \
 edit the red tests; if a red test is genuinely wrong, explain why in \
 `red_change_reason` so a reviewer can decide.\n\
@@ -1031,6 +1039,67 @@ mod tests {
         let out = compose(Some("You are a developer."), "Reply with JSON.".into());
         assert!(out.starts_with("You are a developer."));
         assert!(out.ends_with("Reply with JSON."));
+    }
+
+    #[test]
+    fn the_plan_and_work_brief_distinguish_working_behaviour_from_missing_behaviour() {
+        for key in [DocumentTypeKey::WorkBrief, DocumentTypeKey::Plan] {
+            let prompt = document_step(key, Some(&pinned("architect", "plan-system-design")));
+            assert!(
+                prompt.contains(
+                    "check each asked item and acceptance criterion against the current code"
+                ),
+                "{key:?}"
+            );
+            assert!(prompt.contains("plan a test in `testIntent`"), "{key:?}");
+            assert!(
+                prompt.contains("the whole criterion already holds"),
+                "{key:?}"
+            );
+            assert!(prompt.contains("`\"constraint\": true`"), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn coding_and_implement_prompts_protect_behaviour_that_already_meets_the_request() {
+        let check = |prompt: &str| {
+            for rule in [
+                "Before editing, check each asked item and acceptance criterion against the current code",
+                "leave that code alone",
+                "Pin that behaviour with the planned guard test",
+                "an assertion in a test for missing behaviour",
+                "Do not rewrite the spec to describe a different outcome",
+            ] {
+                assert!(prompt.contains(rule), "missing {rule} in {prompt}");
+            }
+        };
+        for stage in [coding::SESSION, coding::DESIGN, coding::RED, coding::GREEN] {
+            check(&devrun_step(Kind::Coding, stage, "Project role prompt"));
+        }
+        for phase in [
+            ImplementPhase::Red,
+            ImplementPhase::Green,
+            ImplementPhase::Fix,
+        ] {
+            check(&implement_step(phase, "Project role prompt"));
+        }
+    }
+
+    #[test]
+    fn the_session_prompt_allows_guards_and_distinguishes_committed_state_from_unsaved_work() {
+        let prompt = devrun::prompt(
+            Kind::Coding,
+            coding::SESSION,
+            builtin_cell("developer", "implement-tdd"),
+            &coding::State::initial_session(&[], 0).brief(),
+            &devrun::PromptInputs::default(),
+        );
+        assert!(prompt.contains("committed state changes only after the write succeeds"));
+        assert!(prompt.contains("Preserve existing behaviour for unsaved work"));
+        assert!(prompt.contains("The plan's guards must pass before and after the change"));
+        assert!(!prompt.contains("every new test fails"));
+        assert!(!prompt.contains("(state changes only after writes succeed)"));
+        assert!(!prompt.contains("a write that fails leaves no change visible"));
     }
 
     #[test]
