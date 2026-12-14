@@ -697,15 +697,44 @@ struct Case {
     line: String,
 }
 
-/// The test cases a run of changed lines declares. A Rust `#[test]` takes its name from the
-/// `fn` that follows it; a C#/JVM test attribute (`attributes`: a `.cs`, `.java` or `.kt`
-/// file) from the method after it (`attribute_case_name`), read with comments taken out and a
-/// block comment carried across lines, so a commented-out test declares nothing; other
-/// runners from the marker line (`it("…")`, `def test_…`), where C#/JVM markers start nothing
-/// (`jvm_or_csharp_only_marker`). `hunks`: where each hunk starts in
-/// `lines`. This is a line-based reading: a test inside `#if false`, a raw string or a
-/// template, or inside a block comment opened in unchanged lines, is outside it.
-fn cases(lines: &[String], hunks: &[usize], rust: bool, attributes: bool) -> Vec<Case> {
+/// How a file's test cases are read, by its extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Syntax {
+    /// Rust: `#[test]` and the `fn` after it.
+    Rust,
+    /// C# and the JVM languages (Java, Kotlin, Scala, Groovy): a test attribute or annotation
+    /// and the method after it.
+    Attributes,
+    /// A language where `@Test`, `[Fact]` and `[Theory]` are never tests (a decorator or a
+    /// list): JS/TS, Python, Go, Ruby.
+    NoAttributes,
+    /// Any other file: every marker `trusted::test_markers` knows, from its own line.
+    Other,
+}
+
+impl Syntax {
+    fn of(path: &str) -> Self {
+        let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
+        match ext {
+            "rs" => Self::Rust,
+            "cs" | "java" | "kt" | "kts" | "scala" | "groovy" => Self::Attributes,
+            "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "py" | "go" | "rb" => {
+                Self::NoAttributes
+            }
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The test cases a run of changed lines declares (`syntax`: the file's). A Rust `#[test]`
+/// takes its name from the `fn` that follows it; a C#/JVM test attribute from the method after
+/// it (`attribute_case_name`), read with comments taken out and a block comment carried across
+/// lines, so a commented-out test declares nothing; other runners from the marker line
+/// (`it("…")`, `def test_…`), where in JS/TS, Python, Go and Ruby the C#/JVM markers start
+/// nothing (`jvm_or_csharp_only_marker`). `hunks`: where each hunk starts in `lines`. This is a
+/// line-based reading: a test inside `#if false`, a raw string or a template, or inside a
+/// block comment opened in unchanged lines, is outside it.
+fn cases(lines: &[String], hunks: &[usize], syntax: Syntax) -> Vec<Case> {
     static NAME: OnceLock<Regex> = OnceLock::new();
     let name_re = NAME.get_or_init(|| {
         Regex::new(r#"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)|\bdef\s+(test[A-Za-z0-9_]*)|\bfunc\s+(Test[A-Za-z0-9_]*)|"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`"#)
@@ -719,7 +748,7 @@ fn cases(lines: &[String], hunks: &[usize], rust: bool, attributes: bool) -> Vec
         })
     };
     // C#/JVM lines with their comments out (a byte-order mark too), one state for the run.
-    let code: Vec<String> = if attributes {
+    let code: Vec<String> = if syntax == Syntax::Attributes {
         let mut in_block = false;
         lines
             .iter()
@@ -736,7 +765,7 @@ fn cases(lines: &[String], hunks: &[usize], rust: bool, attributes: bool) -> Vec
             hunk_start = n;
         }
         let t = l.trim_start_matches('\u{feff}').trim_start();
-        if rust {
+        if syntax == Syntax::Rust {
             if rust_marker(t) {
                 out.push(Case {
                     name: None,
@@ -750,7 +779,7 @@ fn cases(lines: &[String], hunks: &[usize], rust: bool, attributes: bool) -> Vec
                     pending = None;
                 }
             }
-        } else if attributes {
+        } else if syntax == Syntax::Attributes {
             let t = &code[n];
             if attribute_marker(t) {
                 // The hunk the marker sits in: its lines either side are the only ones adjacent.
@@ -769,7 +798,9 @@ fn cases(lines: &[String], hunks: &[usize], rust: bool, attributes: bool) -> Vec
                     line: t.clone(),
                 });
             }
-        } else if trusted::test_markers(t) > 0 && !jvm_or_csharp_only_marker(t) {
+        } else if trusted::test_markers(t) > 0
+            && !(syntax == Syntax::NoAttributes && jvm_or_csharp_only_marker(t))
+        {
             out.push(Case {
                 name: name_of(t),
                 line: t.to_owned(),
@@ -780,7 +811,7 @@ fn cases(lines: &[String], hunks: &[usize], rust: bool, attributes: bool) -> Vec
 }
 
 /// A line `trusted::test_markers` counts only for its C#/JVM syntax (`@Test…`, `[Fact…`,
-/// `[Theory…`): outside a `.cs`, `.java` or `.kt` file it is a decorator or a list, not a test.
+/// `[Theory…`): in JS/TS, Python, Go or Ruby it is a decorator or a list, not a test.
 fn jvm_or_csharp_only_marker(t: &str) -> bool {
     ["@Test", "[Fact", "[Theory"]
         .iter()
@@ -1035,10 +1066,10 @@ pub(crate) fn test_diff(diff: &str, base_test_files: &[String]) -> TestDiff {
     let mut per_file: Vec<(Vec<Case>, Vec<Case>)> = Vec::new();
     for (path, f) in &files {
         let rust = path.ends_with(".rs");
-        let attributes = [".cs", ".java", ".kt"].iter().any(|e| path.ends_with(e));
+        let syntax = Syntax::of(path);
         let (added, removed) = (
-            cases(&f.added, &f.added_hunks, rust, attributes),
-            cases(&f.removed, &f.removed_hunks, rust, attributes),
+            cases(&f.added, &f.added_hunks, syntax),
+            cases(&f.removed, &f.removed_hunks, syntax),
         );
         added_names.extend(added.iter().filter_map(|c| c.name.clone()));
         removed_names.extend(removed.iter().filter_map(|c| c.name.clone()));
@@ -4160,6 +4191,43 @@ mod tests {
             assert_eq!(c.len(), 1, "{file}: {c:?}");
             assert!(names_criterion("AC-1", &c[0]), "{file}: {c:?}");
         }
+        // Every JVM language reads its annotations: a removed Scala or Groovy test is still a
+        // removed test, and an added one is named by its method.
+        for (file, decl) in [
+            ("src/test/scala/SortTest.scala", "def ac1Sorts(): Unit = {}"),
+            ("src/test/groovy/SortTest.groovy", "void ac1Sorts() {}"),
+            ("src/test/kotlin/SortTest.kts", "fun ac1Sorts() {}"),
+        ] {
+            let gone = test_diff(&diff(file, false, &[], &["@Test", decl]), &[]);
+            assert_eq!(gone.removed_tests, 1, "{file}: {gone:?}");
+            let c = test_diff(&diff(file, false, &["@Test", decl], &[]), &[]).added_cases;
+            assert_eq!(c.len(), 1, "{file}: {c:?}");
+            assert!(names_criterion("AC-1", &c[0]), "{file}: {c:?}");
+        }
+        // A file of another language keeps every marker, read from its own line (Swift
+        // Testing's `@Test`, say).
+        let gone = test_diff(
+            &diff(
+                "Tests/SortTests.swift",
+                false,
+                &[],
+                &["@Test func sorts() {}"],
+            ),
+            &[],
+        );
+        assert_eq!(gone.removed_tests, 1, "{gone:?}");
+        let c = test_diff(
+            &diff(
+                "Tests/SortTests.swift",
+                false,
+                &["@Test(\"AC-1 sorts\") func sorts() {}"],
+                &[],
+            ),
+            &[],
+        )
+        .added_cases;
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(names_criterion("AC-1", &c[0]), "{c:?}");
         // A Python test under one is one case, named by its `def` (it was two before).
         let c = test_diff(
             &diff(
