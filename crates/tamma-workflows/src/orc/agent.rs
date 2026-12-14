@@ -1615,6 +1615,7 @@ pub(crate) fn gate_routed(conn: &Connection, gate_key: &str) -> Result<bool> {
 /// the shared module for the workflow's project and records it in the agent channel. The
 /// outcome equals the policy read the caller already acts on; this adds the governed audit and
 /// the channel record, once per gate identity (`gate_key`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn route_action_gate(
     tx: &Connection,
     wf: &crate::engine::WorkflowRow,
