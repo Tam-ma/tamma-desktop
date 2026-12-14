@@ -849,7 +849,7 @@ Return a JSON object with:
         }
         let change = match self.reviewed_change(ctx, &w, wf, delivery) {
             Ok(change) => change,
-            Err(outcome) => return outcome,
+            Err(outcome) => return *outcome,
         };
         let effects = if key == "push" {
             tamma_workflows::engine::CloudDelivery::Push
@@ -875,12 +875,12 @@ Return a JSON object with:
         w: &Workflows,
         wf: &WorkflowRow,
         delivery: &mut Delivery,
-    ) -> Result<Value, CallOutcome> {
+    ) -> Result<Value, Box<CallOutcome>> {
         if let Some(change) = &delivery.change {
             return Ok(change.clone());
         }
         if !self.ensure_worktree(ctx) {
-            return Err(CallOutcome::blocked("git_action.no_workspace"));
+            return Err(Box::new(CallOutcome::blocked("git_action.no_workspace")));
         }
         match w.cloud_commit(
             wf,
@@ -891,10 +891,10 @@ Return a JSON object with:
                 Ok(change)
             }
             // A secret file in what the commit records: nothing is committed.
-            Err(e) if e.is_blocked_secret() => Err(CallOutcome::blocked(BLOCKED_SECRET)),
+            Err(e) if e.is_blocked_secret() => Err(Box::new(CallOutcome::blocked(BLOCKED_SECRET))),
             Err(e) => {
                 tracing::warn!(error = %e, "could not commit the reviewed work for delivery");
-                Err(CallOutcome::failed("git_action.failed"))
+                Err(Box::new(CallOutcome::failed("git_action.failed")))
             }
         }
     }
@@ -926,7 +926,7 @@ Return a JSON object with:
                 }
                 let change = match self.reviewed_change(ctx, &w, wf, delivery) {
                     Ok(change) => change,
-                    Err(outcome) => return outcome,
+                    Err(outcome) => return *outcome,
                 };
                 match w.cloud_deliver(wf, &change, || ctx.cancel.is_cancelled()) {
                     Ok(true) => return CallOutcome::default(),
