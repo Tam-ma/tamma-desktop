@@ -207,6 +207,17 @@ fn workflow_checkout(
     })
 }
 
+/// Which effects [`Workflows::cloud_deliver_effects`] runs for a Tamma AI run's change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudDelivery {
+    /// Push, open a pull request, and merge locally when the pull request stays local.
+    PullRequest,
+    /// Push the reviewed branch only (a Tamma AI `push` stage).
+    Push,
+    /// Merge the reviewed change into its base locally (a Tamma AI `merge` stage).
+    LocalMerge,
+}
+
 /// One stage of a workflow definition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -7419,6 +7430,19 @@ impl Workflows {
         change: &Value,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
+        self.cloud_deliver_effects(wf, change, CloudDelivery::PullRequest, cancelled)
+    }
+
+    /// Run one delivery of a Tamma AI run's reviewed change: the push and PR effects (see
+    /// [`Self::cloud_deliver`]), the push alone, or a local merge alone. Each runs the same
+    /// done checks on the delivered commit first and asks through the same effect gates.
+    pub fn cloud_deliver_effects(
+        &self,
+        wf: &WorkflowRow,
+        change: &Value,
+        delivery: CloudDelivery,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool> {
         // The same done checks as a local run, on the delivered commit, before anything is
         // pushed or merged. A failure delivers nothing; the run's completion check then holds
         // it as not done for the person.
@@ -7493,11 +7517,17 @@ impl Workflows {
             }
         }
         let mut previous = None;
-        for (stage_name, action) in [
-            ("push", "effect:git.push"),
-            ("pr", "effect:forge.pr.create"),
-            ("merge", "effect:forge.pr.merge"),
-        ] {
+        let effects: &[(&str, &str)] = match delivery {
+            CloudDelivery::PullRequest => &[
+                ("push", "effect:git.push"),
+                ("pr", "effect:forge.pr.create"),
+                ("merge", "effect:forge.pr.merge"),
+            ],
+            CloudDelivery::Push => &[("push", "effect:git.push")],
+            // With no pull request before it, the merge effect lands the change locally.
+            CloudDelivery::LocalMerge => &[("merge", "effect:forge.pr.merge")],
+        };
+        for &(stage_name, action) in effects {
             let stage = format!(
                 "cloud-{stage_name}-{}",
                 change["head"].as_str().unwrap_or_default()

@@ -1754,3 +1754,109 @@ async fn cloud_sync_never_merges_a_secret_from_the_base_and_brain_reads_blocked_
     let sent = json!(mock.request_bodies()).to_string();
     assert!(!sent.contains(CANARY), "{sent}");
 }
+
+/// Tamma AI Lite (`issue-to-pr` 1.1.0) delivers in stages: `push`, then `open_pr`, with a local
+/// merge as the fallback. In a project with no git remote the push cannot run, so it is
+/// reported `denied` (not `needs_approval`): the run falls back to the local merge and the
+/// change lands on main. It never waits silently on an approval that cannot help.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lite_push_with_no_remote_is_denied_and_falls_back_to_a_local_merge() {
+    use tamma_brain_client::mock::MockBrain;
+    const MARKER: &str = "LITE-NO-REMOTE-MARKER";
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
+    let stages = serde_json::from_str(include_str!("fixtures/issue-to-pr-lite.json")).unwrap();
+    mock.set_playbook("issue-to-pr", stages, MARKER);
+    let home = Home::new();
+    let verify = "const value = require('fs').readFileSync('change.txt','utf8');
+                  require('node:assert/strict').equal(value,'LITE-NO-REMOTE-MARKER');";
+    let repo = project(&home, &[("change.txt", "before"), ("verify.js", verify)]);
+    assert_eq!(git(&repo, &["remote"]), "", "the project has no git remote");
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    let registered = call(&mut c, "project.add", json!({"path":repo})).await;
+    let id = registered["project_id"].as_str().unwrap();
+    fake_provider::register_pair(
+        &mut c,
+        home.dir.path(),
+        id,
+        json!({"rules":[
+            {"match":"## clarify","reply":{"summary":MARKER}},
+            {"match":"## plan","reply":{"summary":MARKER}},
+            {"match":"## implement","files":{"change.txt":MARKER}},
+            {"match":"## verify","reply":{"summary":MARKER}},
+            {"match":"## review","reply":{"verdict":"approve"}}
+        ]}),
+        "claude",
+    )
+    .await;
+    call(&mut c, "brain.configure", json!({"tamma_ai_enabled":true})).await;
+    call(&mut c, "brain.workflow_consent", json!({})).await;
+    call(
+        &mut c,
+        "brain.auth.set_session",
+        json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
+    )
+    .await;
+    call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
+    let started = call(&mut c, "workflow.start", json!({
+        "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Update the project",
+        "wait":false, "test_command":["node","verify.js"], "lint_command":["git","diff","--check"]
+    })).await;
+    let workflow = started["workflow_id"].as_str().unwrap();
+    // Every card the run puts before the person is accepted; the run must still end.
+    let ended = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let inbox = call(&mut c, "task.inbox", json!({"workflow_id":workflow})).await;
+            if let Some(task) = acceptable(&inbox) {
+                accept(
+                    &mut c,
+                    task,
+                    &format!("accept-{}", task["task_id"].as_str().unwrap()),
+                )
+                .await;
+            }
+            let run = status(&mut c, workflow).await;
+            if run["status"] != "running" {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let receipts = mock.receipts();
+    daemon.shutdown().await;
+    let run = ended.unwrap_or_else(|_| panic!("the run hung at delivery: {receipts:?}"));
+    let delivery: Vec<_> = receipts
+        .iter()
+        .filter(|r| r.get("action_key").is_some())
+        .collect();
+    assert!(
+        delivery
+            .iter()
+            .all(|r| r["action_outcome"] != "needs_approval"),
+        "{delivery:?}"
+    );
+    let push = delivery
+        .iter()
+        .find(|r| r["action_key"] == "push")
+        .unwrap_or_else(|| panic!("no push receipt: {receipts:?}"));
+    assert_eq!(push["action_outcome"], "denied", "{push}");
+    assert_eq!(push["notes"], "git_action.no_remote", "{push}");
+    let merge = delivery
+        .iter()
+        .find(|r| r["action_key"] == "merge")
+        .unwrap_or_else(|| panic!("no local merge receipt: {receipts:?}"));
+    assert_eq!(merge["action_outcome"], "done", "{merge}");
+    assert!(
+        delivery
+            .iter()
+            .all(|r| r["action_key"] != "open_pull_request"),
+        "a denied push skips the pull request: {delivery:?}"
+    );
+    assert_eq!(git(&repo, &["show", "main:change.txt"]), MARKER, "{run}");
+}

@@ -32,6 +32,14 @@ use zeroize::Zeroizing;
 
 mod triage;
 
+/// Whether the project at `repo` has a git remote to push to. Unreadable counts as none: a
+/// push that cannot run is reported denied.
+fn has_git_remote(repo: &Path) -> bool {
+    tamma_git::Git::system()
+        .and_then(|git| git.cmd(repo).arg("remote").run())
+        .is_ok_and(|out| !out.text().trim().is_empty())
+}
+
 /// Upper bound for one verification command.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
@@ -792,9 +800,63 @@ Return a JSON object with:
         }
     }
 
+    /// A Tamma AI delivery stage (protocol v2): `push` sends the reviewed branch to its remote,
+    /// `merge` merges it into its base locally (the fallback when a push or pull request is
+    /// denied). The stage always reports what happened to the action: `done`, or `denied` when
+    /// it cannot or may not run (a push with no git remote, a declined gate), so the run takes
+    /// its fallback instead of holding for an approval that cannot help.
+    fn deliver_stage(
+        &self,
+        ctx: &StepContext<'_>,
+        key: &str,
+        delivery: &mut Delivery,
+    ) -> CallOutcome {
+        let denied = |note: &str| CallOutcome {
+            action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Denied),
+            ..CallOutcome::blocked(note)
+        };
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return CallOutcome::blocked("git_action.requires_approval");
+        };
+        if key == "push"
+            && !wf.params["repo_path"]
+                .as_str()
+                .is_some_and(|repo| has_git_remote(Path::new(repo)))
+        {
+            return denied("git_action.no_remote");
+        }
+        if !delivery.verified || !delivery.approved {
+            return CallOutcome::blocked("git_action.requires_approval");
+        }
+        if !self.allowed(
+            ctx,
+            "document-type:review",
+            "Accept the review and deliver this change?",
+        ) {
+            return denied("governance.denied");
+        }
+        let Some(change) = &delivery.change else {
+            return CallOutcome::failed("git_action.failed");
+        };
+        let effects = if key == "push" {
+            tamma_workflows::engine::CloudDelivery::Push
+        } else {
+            tamma_workflows::engine::CloudDelivery::LocalMerge
+        };
+        match w.cloud_deliver_effects(wf, change, effects, || ctx.cancel.is_cancelled()) {
+            Ok(true) => CallOutcome::default(),
+            // The push range holds a secret file: nothing was sent.
+            Err(e) if e.is_blocked_secret() => CallOutcome::blocked(BLOCKED_SECRET),
+            _ => CallOutcome::failed("git_action.failed"),
+        }
+    }
+
     fn git_action(&self, ctx: &StepContext<'_>, key: &str, delivery: &mut Delivery) -> CallOutcome {
         if key == "sync" {
             return self.sync_branch(ctx, delivery);
+        }
+        if matches!(key, "push" | "merge") {
+            return self.deliver_stage(ctx, key, delivery);
         }
         if matches!(
             key,
@@ -1043,7 +1105,11 @@ impl ExactCallExecutor for DaemonExecutor {
             }
             ExactCall::McpTool { .. } => CallOutcome::blocked("mcp_tool.not_approved"),
         };
-        if outcome.status != CallStatus::Succeeded {
+        // A delivery action reported `denied` leaves the review standing: the run's fallback
+        // (the local merge) delivers that same reviewed change.
+        if outcome.status != CallStatus::Succeeded
+            && outcome.action_outcome != Some(tamma_brain_client::protocol::ActionOutcome::Denied)
+        {
             delivery.approved = false;
         }
         outcome

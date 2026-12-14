@@ -437,6 +437,7 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         | "git_action.no_workspace"
         | "git_action.failed"
         | "git_action.sync_conflict"
+        | "git_action.no_remote"
         | "mcp_tool.not_approved"
         | "git_action.no_executor"
         | "verify_gate.no_executor"
