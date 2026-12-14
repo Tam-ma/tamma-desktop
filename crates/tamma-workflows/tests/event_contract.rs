@@ -226,6 +226,9 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
     h.runner.outcomes(&[false, true, false, true, false]);
+    // Its diff review names the worktree with a miscopied id: the run corrects it and emits
+    // WORKFLOW.LIFECYCLE.SUBJECT_ID_CORRECTED (see tests/review_subject_id.rs).
+    h.agent.miscopy_next_subject_id("diff", "wt-miscopied");
     let fixed = wf.workflow_start(json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-FIX", "project_id": "proj", "repo_path": repo_s, "test_command": ["make", "test"]}), "local:test").unwrap();
     assert!(
         h.events

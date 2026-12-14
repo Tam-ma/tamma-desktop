@@ -32,36 +32,6 @@ use zeroize::Zeroizing;
 
 mod triage;
 
-/// Why a delivery did not run. The done checks that run on the commit first (the premerge
-/// check) report their own code, so the Brain sends the change back to repair rather than
-/// retrying a git error. What failed never leaves this computer: the check names, what clears
-/// each and the unmet criteria become the repair turn's check output, and the note the person
-/// sees if the Brain asks them once the repair rounds are spent.
-fn undelivered(
-    w: &Workflows,
-    wf: &WorkflowRow,
-    change: &Value,
-    delivery: &mut Delivery,
-) -> CallOutcome {
-    let Some((failed_checks, note)) = w.cloud_premerge_failure(wf, change) else {
-        return CallOutcome::failed("git_action.failed");
-    };
-    tracing::warn!(
-        ?failed_checks,
-        "the change failed its done checks before delivery"
-    );
-    if let Some(note) = note {
-        if w.keep_live_evidence(&wf.workflow_id, "checks", &note)
-            .is_none()
-        {
-            tracing::warn!("could not keep what the done checks say in the run's evidence");
-        }
-        delivery.check_output = Zeroizing::new(note.clone());
-        delivery.done_checks = Some(Zeroizing::new(note));
-    }
-    CallOutcome::failed("git_action.premerge_failed")
-}
-
 /// Whether the work's project has a git remote to push to. A project git cannot read, or a
 /// run without a project folder, is an error: never taken as "no remote".
 fn project_has_remote(wf: &WorkflowRow) -> Result<bool, String> {
@@ -76,6 +46,44 @@ fn project_has_remote(wf: &WorkflowRow) -> Result<bool, String> {
 /// The reason code of the Brain's question once a delivery's done checks failed and the repair
 /// rounds are spent.
 const DONE_CHECKS_FAILED_WAIT: &str = "done_checks_failed";
+
+/// The receipt for a delivery that ran but delivered nothing. Done checks that ran on the
+/// commit in this delivery and failed report their own code, so the Brain sends the change
+/// back to repair rather than retrying a git error. What failed never leaves this computer:
+/// the check names, what clears each and the unmet criteria become the repair turn's check
+/// output, and the note the person sees if the Brain asks them once the repair rounds are
+/// spent.
+fn undelivered(
+    w: &Workflows,
+    wf: &WorkflowRow,
+    change: &Value,
+    delivery: &mut Delivery,
+    result: tamma_workflows::Result<tamma_workflows::engine::CloudDelivered>,
+) -> CallOutcome {
+    use tamma_workflows::engine::CloudDelivered;
+    match result {
+        Ok(CloudDelivered::Delivered) => CallOutcome::default(),
+        Ok(CloudDelivered::ChecksFailed(failed_checks)) => {
+            tracing::warn!(
+                ?failed_checks,
+                "the change failed its done checks before delivery"
+            );
+            if let Some((_, Some(note))) = w.cloud_premerge_failure(wf, change) {
+                if w.keep_live_evidence(&wf.workflow_id, "checks", &note)
+                    .is_none()
+                {
+                    tracing::warn!("could not keep what the done checks say in the run's evidence");
+                }
+                delivery.check_output = Zeroizing::new(note.clone());
+                delivery.done_checks = Some(Zeroizing::new(note));
+            }
+            CallOutcome::failed("git_action.premerge_failed")
+        }
+        // The push range holds a secret file: nothing was sent.
+        Err(e) if e.is_blocked_secret() => CallOutcome::blocked(BLOCKED_SECRET),
+        _ => CallOutcome::failed("git_action.failed"),
+    }
+}
 
 /// Upper bound for one verification command.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -332,7 +340,6 @@ impl DaemonExecutor {
         }
         if permissions.write || matches!(role, Role::Implementer | Role::Repairer) {
             delivery.change = None;
-            delivery.checked_tree = None;
             delivery.approved = false;
             delivery.verified = false;
             if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
@@ -741,10 +748,12 @@ Return a JSON object with:
                 .as_ref()
                 .is_none_or(|wf| wf.params["lint_command"].is_null())
                 || lint == Some(true));
-        // Only a tree the checks left unchanged can be delivered later; nothing is committed
-        // here, so a checks-only playbook never commits or asks to.
+        // The tree the checks ran on, for a later delivery to commit; nothing is committed
+        // here, so a checks-only playbook never commits or asks to. A check that changed the
+        // worktree (a non-ignored coverage file, say) leaves it unequal to this tree, so that
+        // delivery refuses (`cloud_commit_tree`) instead of committing an unchecked tree.
         if delivery.verified && delivery.change.is_none() {
-            delivery.checked_tree = tree_before.filter(|t| checkout_tree().as_ref() == Some(t));
+            delivery.checked_tree = tree_before;
         }
         CallOutcome {
             status: if ok {
@@ -917,12 +926,13 @@ Return a JSON object with:
         } else {
             tamma_workflows::engine::CloudDelivery::LocalMerge
         };
-        match w.cloud_deliver_effects(wf, &change, effects, || ctx.cancel.is_cancelled()) {
-            Ok(true) => CallOutcome::default(),
-            // The push range holds a secret file: nothing was sent.
-            Err(e) if e.is_blocked_secret() => CallOutcome::blocked(BLOCKED_SECRET),
-            _ => undelivered(&w, wf, &change, delivery),
-        }
+        undelivered(
+            &w,
+            wf,
+            &change,
+            delivery,
+            w.cloud_deliver_effects(wf, &change, effects, || ctx.cancel.is_cancelled()),
+        )
     }
 
     /// The verified, reviewed change to deliver. A recorded commit is delivered as it is (the
@@ -1013,12 +1023,18 @@ Return a JSON object with:
                     Ok(change) => change,
                     Err(outcome) => return *outcome,
                 };
-                return match w.cloud_deliver(wf, &change, || ctx.cancel.is_cancelled()) {
-                    Ok(true) => CallOutcome::default(),
-                    // The push range holds a secret file: nothing was sent.
-                    Err(e) if e.is_blocked_secret() => CallOutcome::blocked(BLOCKED_SECRET),
-                    _ => undelivered(&w, wf, &change, delivery),
-                };
+                return undelivered(
+                    &w,
+                    wf,
+                    &change,
+                    delivery,
+                    w.cloud_deliver_effects(
+                        wf,
+                        &change,
+                        tamma_workflows::engine::CloudDelivery::PullRequest,
+                        || ctx.cancel.is_cancelled(),
+                    ),
+                );
             } else if self.allowed(
                 ctx,
                 "agent-action:implement-task",
@@ -1313,24 +1329,28 @@ impl TurnPermissions {
                 ("agent-action:plan-work", "Plan the requested work?")
             }
         });
+        // The Lite pack names tools `read_file` / `search` / `edit_file`; the full Brain's
+        // Elsa cells name them `read` / `grep` / `glob` / `edit` / `write` / `bash`. Both map
+        // to the same harness tools; any other name fails closed.
         for name in names {
             let tool = match name.as_str() {
-                "read" | "Read" | "read_file" | "Grep" | "search" | "Glob" => {
+                "read" | "Read" | "read_file" | "grep" | "Grep" | "search" | "glob" | "Glob" => {
                     p.require(("tool:file_read", "Read project files?"));
                     match name.as_str() {
                         "read_file" | "read" => "Read",
-                        "search" => "Grep",
+                        "search" | "grep" => "Grep",
+                        "glob" => "Glob",
                         other => other,
                     }
                 }
-                "Write" | "Edit" | "edit_file" | "MultiEdit" => {
+                "write" | "Write" | "edit" | "Edit" | "edit_file" | "MultiEdit" => {
                     p.write = true;
                     p.require(IMPLEMENT);
                     p.require(("tool:file_write", "Edit files in the project worktree?"));
-                    if name == "edit_file" {
-                        "Edit"
-                    } else {
-                        name
+                    match name.as_str() {
+                        "edit_file" | "edit" => "Edit",
+                        "write" => "Write",
+                        other => other,
                     }
                 }
                 "bash" | "Bash" | "run_tests" | "run_lint" => {
@@ -3088,5 +3108,6 @@ mod tests {
         assert!(!note.contains(&spoofed_checkout.display().to_string()));
     }
     mod check_results;
+    mod full_cycle_tools;
     mod triage_run;
 }
