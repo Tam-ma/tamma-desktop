@@ -1117,6 +1117,9 @@ pub struct ScriptedAgent {
     review_check: Mutex<(Option<String>, bool)>,
     /// Per-review overrides of `review_check`, taken one per review in order.
     review_checks: Mutex<VecDeque<(Option<String>, bool)>>,
+    /// The next review of a subject of this kind names it with this id instead (a reviewer
+    /// that miscopied the id), once.
+    miscopied_subject_id: Mutex<Option<(String, String)>>,
     /// The model every turn's provider reports running; `None`: nothing reported.
     reported_model: Mutex<Option<String>>,
     reviewer_model_listed: Mutex<Option<bool>>,
@@ -1135,6 +1138,12 @@ impl ScriptedAgent {
 
     pub fn push(&self, key: DocumentTypeKey, s: Scripted) {
         lock(&self.queues).entry(key).or_default().push_back(s);
+    }
+
+    /// The next review whose subject is of `kind` names it with `id` (the reviewer miscopied
+    /// the subject's id), once; other turns are unchanged.
+    pub fn miscopy_next_subject_id(&self, kind: &str, id: &str) {
+        *lock(&self.miscopied_subject_id) = Some((kind.to_owned(), id.to_owned()));
     }
 
     /// Runs `key`'s turns on `instance_id` and `model`.
@@ -1341,6 +1350,19 @@ impl Agent for ScriptedAgent {
                 (Some(b.clone()), b.to_string())
             }
         };
+        let (mut body, mut raw) = (body, raw);
+        if let Some(b) = body.as_mut().filter(|b| b["subject"].is_object()) {
+            let mut miscopy = lock(&self.miscopied_subject_id);
+            if miscopy
+                .as_ref()
+                .is_some_and(|(kind, _)| b["subject"]["kind"] == kind.as_str())
+            {
+                if let Some((_, id)) = miscopy.take() {
+                    b["subject"]["id"] = json!(id);
+                    raw = b.to_string();
+                }
+            }
+        }
         let review_check = if req.review_authors.is_empty() {
             (None, false)
         } else {
