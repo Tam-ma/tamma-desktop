@@ -438,6 +438,7 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         | "git_action.failed"
         | "git_action.sync_conflict"
         | "git_action.no_remote"
+        | "git_action.premerge_failed"
         | "mcp_tool.not_approved"
         | "git_action.no_executor"
         | "verify_gate.no_executor"
@@ -1310,6 +1311,16 @@ mod tests {
         )]);
         let v = serde_json::to_value(&receipt).unwrap();
         assert_eq!(v["notes"], "git_action.no_remote", "{v}");
+    }
+
+    /// A delivery whose done checks fail on the commit reports `git_action.premerge_failed`.
+    #[test]
+    fn the_premerge_failed_code_is_a_receipt_reason_and_reaches_the_brain() {
+        let receipt = crate::driver::build_receipt(vec![crate::driver::CallOutcome::failed(
+            "git_action.premerge_failed",
+        )]);
+        let v = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(v["notes"], "git_action.premerge_failed", "{v}");
     }
 
     #[test]

@@ -7423,6 +7423,32 @@ impl Workflows {
         })
     }
 
+    /// The tree the run's checkout holds now: `None` with no checkout, or when its snapshot
+    /// is conflicted or incomplete. The same snapshot [`Self::cloud_commit`] records.
+    pub fn cloud_checkout_tree(&self, wf: &WorkflowRow) -> Option<String> {
+        let ws = self.cfg.ports.workspace.as_ref()?;
+        let rec = existing_checkout(ws, wf).ok()??;
+        let git = ws.guarded_git(&rec).ok()?;
+        let path = ws.active_path(&rec.worktree_id).ok()?;
+        let s = ws.snapshot_with_git(&git, &path).ok()?;
+        (!s.conflicted && s.skipped.is_empty()).then_some(s.tree)
+    }
+
+    /// The done checks that failed on this change's commit before delivery (`premerge_check`
+    /// for its head, as last recorded), or `None` when they passed or never ran.
+    pub fn cloud_premerge_failures(&self, wf: &WorkflowRow, change: &Value) -> Option<Vec<String>> {
+        let fresh = self.read(|c| load_workflow(c, &wf.workflow_id)).ok()?;
+        let check = fresh.outputs.get("premerge_check")?;
+        (check["revision"] == change["head"] && check["passed"] == false).then(|| {
+            check["failed_checks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.as_str().map(str::to_owned))
+                .collect()
+        })
+    }
+
     /// Run the ordinary push and PR effects. A local-only PR result goes through the merge gate.
     pub fn cloud_deliver(
         &self,

@@ -34,6 +34,22 @@ mod triage;
 
 /// Whether the work's project has a git remote to push to. A project git cannot read, or a
 /// run without a project folder, is an error: never taken as "no remote".
+/// Why a delivery did not run. The done checks that run on the commit first (the premerge
+/// check) report their own code, so the Brain and the person see that the change failed its
+/// checks rather than a git error; which checks failed stays in this computer's log.
+fn undelivered(w: &Workflows, wf: &WorkflowRow, change: &Value) -> CallOutcome {
+    match w.cloud_premerge_failures(wf, change) {
+        Some(failed_checks) => {
+            tracing::warn!(
+                ?failed_checks,
+                "the change failed its done checks before delivery"
+            );
+            CallOutcome::failed("git_action.premerge_failed")
+        }
+        None => CallOutcome::failed("git_action.failed"),
+    }
+}
+
 fn project_has_remote(wf: &WorkflowRow) -> Result<bool, String> {
     let repo = wf.params["repo_path"]
         .as_str()
@@ -53,6 +69,9 @@ struct Delivery {
     authors: Vec<tamma_providers::model_kinds::TurnAuthor>,
     verified: bool,
     approved: bool,
+    /// With no recorded change, the worktree tree the verify gate checked (unchanged by the
+    /// checks). Delivery commits only this tree.
+    checked_tree: Option<String>,
     check_output: Zeroizing<String>,
 }
 
@@ -290,6 +309,7 @@ impl DaemonExecutor {
         }
         if permissions.write || matches!(role, Role::Implementer | Role::Repairer) {
             delivery.change = None;
+            delivery.checked_tree = None;
             delivery.approved = false;
             delivery.verified = false;
             if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
@@ -600,6 +620,7 @@ Return a JSON object with:
     ) -> CallOutcome {
         delivery.verified = false;
         delivery.approved = false;
+        delivery.checked_tree = None;
         let confirmed = self.commands();
         if checks.is_empty()
             || checks.len() > 16
@@ -613,13 +634,19 @@ Return a JSON object with:
         let Some(root) = self.worktree.get() else {
             return CallOutcome::blocked("verify_gate.no_workspace");
         };
-        let committed = self.commit_for_checks(ctx, delivery);
-        if committed.status != CallStatus::Succeeded {
-            return committed;
-        }
+        // With a recorded change, the checks run on that commit. Without one (a checks-only
+        // playbook, or one like Lite `issue-to-pr` whose implement stage never commits), they
+        // run on the worktree as it is, and its tree is recorded below for a later delivery.
+        let checkout_tree = || {
+            self.workflows
+                .upgrade()
+                .zip(self.workflow.as_ref())
+                .and_then(|(w, wf)| w.cloud_checkout_tree(wf))
+        };
+        let tree_before = delivery.change.is_none().then(checkout_tree).flatten();
         let matches_commit = || match (&delivery.change, self.workflows.upgrade(), &self.workflow) {
             (Some(change), Some(w), Some(wf)) => w.cloud_checkout_matches(wf, change),
-            (None, _, _) => true, // Some playbooks only request checks, with no delivery.
+            (None, _, _) => true,
             _ => false,
         };
         if !matches_commit() {
@@ -689,6 +716,11 @@ Return a JSON object with:
                 .as_ref()
                 .is_none_or(|wf| wf.params["lint_command"].is_null())
                 || lint == Some(true));
+        // Only a tree the checks left unchanged can be delivered later; nothing is committed
+        // here, so a checks-only playbook never commits or asks to.
+        if delivery.verified && delivery.change.is_none() {
+            delivery.checked_tree = tree_before.filter(|t| checkout_tree().as_ref() == Some(t));
+        }
         CallOutcome {
             status: if ok {
                 CallStatus::Succeeded
@@ -851,8 +883,9 @@ Return a JSON object with:
         ) {
             return denied("governance.denied");
         }
-        let Some(change) = self.delivered_change(&w, wf, delivery) else {
-            return CallOutcome::failed("git_action.failed");
+        let change = match self.deliverable_change(ctx, &w, wf, delivery) {
+            Ok(change) => change,
+            Err(outcome) => return *outcome,
         };
         let effects = if key == "push" {
             tamma_workflows::engine::CloudDelivery::Push
@@ -863,66 +896,61 @@ Return a JSON object with:
             Ok(true) => CallOutcome::default(),
             // The push range holds a secret file: nothing was sent.
             Err(e) if e.is_blocked_secret() => CallOutcome::blocked(BLOCKED_SECRET),
-            _ => CallOutcome::failed("git_action.failed"),
+            _ => undelivered(&w, wf, &change),
         }
     }
 
-    /// Commits the worktree before the checks run, when nothing recorded a change yet. A
-    /// playbook whose implement stage never commits (the Lite `issue-to-pr` pack only reads
-    /// `status` and `diff_stat`) otherwise reaches delivery with nothing reviewed to deliver.
-    /// From here the verify gate checks this commit and the review reads it; delivery ships
-    /// only this commit, and only while the worktree still matches it. The commit asks the same
-    /// gate as the explicit `commit` action.
-    fn commit_for_checks(&self, ctx: &StepContext<'_>, delivery: &mut Delivery) -> CallOutcome {
-        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
-            return CallOutcome::default();
+    /// The verified, reviewed change to deliver. A recorded commit is delivered as it is (the
+    /// effect dispatch refuses it if the checkout moved since). With none (the Lite
+    /// `issue-to-pr` implement stage never commits), the worktree is committed here, behind
+    /// the same gate as the explicit `commit` action, and only while it still holds exactly
+    /// the tree the verify gate checked: an edit made after the checks or the review is never
+    /// committed or shipped.
+    fn deliverable_change(
+        &self,
+        ctx: &StepContext<'_>,
+        w: &Workflows,
+        wf: &WorkflowRow,
+        delivery: &mut Delivery,
+    ) -> Result<Value, Box<CallOutcome>> {
+        if let Some(change) = &delivery.change {
+            return Ok(change.clone());
+        }
+        let failed = |why: &str| {
+            tracing::warn!("{why}: nothing is delivered");
+            Box::new(CallOutcome::failed("git_action.failed"))
         };
-        if delivery.change.is_some() {
-            return CallOutcome::default();
+        let Some(checked) = delivery.checked_tree.clone() else {
+            return Err(failed("no verified tree to deliver"));
+        };
+        if w.cloud_checkout_tree(wf).as_deref() != Some(checked.as_str()) {
+            return Err(failed("the worktree changed after its checks"));
         }
         if !self.allowed(
             ctx,
             "agent-action:implement-task",
             "Commit the changes in this worktree?",
         ) {
-            return CallOutcome::blocked("governance.denied");
+            return Err(Box::new(CallOutcome {
+                action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Denied),
+                ..CallOutcome::blocked("governance.denied")
+            }));
         }
         match w.cloud_commit(
             wf,
             &format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq),
         ) {
             Ok(change) => {
-                delivery.change = Some(change);
-                CallOutcome::default()
+                delivery.change = Some(change.clone());
+                Ok(change)
             }
             // A secret file in what the commit records: nothing is committed.
-            Err(e) if e.is_blocked_secret() => CallOutcome::blocked(BLOCKED_SECRET),
+            Err(e) if e.is_blocked_secret() => Err(Box::new(CallOutcome::blocked(BLOCKED_SECRET))),
             Err(e) => {
-                tracing::warn!(error = %e, "could not commit the work before its checks");
-                CallOutcome::failed("git_action.failed")
+                tracing::warn!(error = %e, "could not commit the checked work");
+                Err(Box::new(CallOutcome::failed("git_action.failed")))
             }
         }
-    }
-
-    /// The verified, reviewed change to deliver: the recorded commit, while the worktree still
-    /// matches it. A change made after the review (or no recorded change at all) fails closed;
-    /// it is never committed or shipped here. (The effect dispatch checks the checkout again;
-    /// this check stops before the premerge tests run on a stale change.)
-    fn delivered_change(
-        &self,
-        w: &Workflows,
-        wf: &WorkflowRow,
-        delivery: &Delivery,
-    ) -> Option<Value> {
-        let Some(change) = &delivery.change else {
-            tracing::warn!("delivery has no verified, reviewed commit");
-            return None;
-        };
-        if !w.cloud_checkout_matches(wf, change) {
-            tracing::warn!("the worktree changed after the review: nothing is delivered");
-            return None;
-        }
-        Some(change.clone())
     }
 
     fn git_action(&self, ctx: &StepContext<'_>, key: &str, delivery: &mut Delivery) -> CallOutcome {
@@ -950,15 +978,16 @@ Return a JSON object with:
                 {
                     return CallOutcome::blocked("git_action.requires_approval");
                 }
-                let Some(change) = self.delivered_change(&w, wf, delivery) else {
-                    return CallOutcome::failed("git_action.failed");
+                let change = match self.deliverable_change(ctx, &w, wf, delivery) {
+                    Ok(change) => change,
+                    Err(outcome) => return *outcome,
                 };
-                match w.cloud_deliver(wf, &change, || ctx.cancel.is_cancelled()) {
-                    Ok(true) => return CallOutcome::default(),
+                return match w.cloud_deliver(wf, &change, || ctx.cancel.is_cancelled()) {
+                    Ok(true) => CallOutcome::default(),
                     // The push range holds a secret file: nothing was sent.
-                    Err(e) if e.is_blocked_secret() => return CallOutcome::blocked(BLOCKED_SECRET),
-                    _ => {}
-                }
+                    Err(e) if e.is_blocked_secret() => CallOutcome::blocked(BLOCKED_SECRET),
+                    _ => undelivered(&w, wf, &change),
+                };
             } else if self.allowed(
                 ctx,
                 "agent-action:implement-task",
