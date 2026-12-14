@@ -23,9 +23,9 @@ mod more {
     include!("../../../../tamma-decide/tests/fixtures/gridcalc_v0154/asks_more.rs");
 }
 
-/// The recorded asks name fixed ports (3917, 3177, 3187): deciding one binds the port for a
-/// moment to see that nothing listens there, so two replays at once would see each other.
-pub(super) static FIXED_PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The recorded asks name fixed ports (3177, 3187, 3197, 3199, 3917, 4791, 8765), checked live
+/// when decided: every test here that decides one of those asks takes [`fixed_ports`].
+pub(super) use crate::test_support::fixed_ports;
 
 /// The previous-folder asks name POSIX paths (`/etc`, `$TMPDIR`) and lean on the shell's `cd`;
 /// elsewhere the rules read them as they must, and these tests say nothing.
@@ -326,9 +326,7 @@ pub(super) fn ask_on(
 
 #[test]
 fn none_of_the_nineteen_asks_reaches_the_person() {
-    let _ports = FIXED_PORTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ports = fixed_ports();
     // Asks 12 and 18 stop their server with `kill`, which only the macOS sandbox confines.
     if !cfg!(target_os = "macos") {
         return;
@@ -368,6 +366,7 @@ fn none_of_the_nineteen_asks_reaches_the_person() {
 /// the person.
 #[test]
 fn without_a_sandbox_the_floors_still_ask() {
+    let _ports = fixed_ports();
     let g = Gridcalc::new();
     let mut ran = Vec::new();
     for (n, _, edits, command) in recorded() {
@@ -519,6 +518,7 @@ use tamma_decide::decision::JudgeOutcome;
 /// reaches is not either; with or without a temp folder.
 #[test]
 fn a_read_only_step_never_answers_a_project_write_by_perl_or_a_request() {
+    let _ports = fixed_ports();
     use tamma_decide::decision::OrchestratorAnswer;
     let g = Gridcalc::new();
     let with_scratch = g.policy(false);
@@ -672,9 +672,7 @@ const ORCHESTRATOR: [u8; 1] = [38];
 
 #[test]
 fn asks_20_to_69_reach_the_person_only_where_they_must() {
-    let _ports = FIXED_PORTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ports = fixed_ports();
     // Asks 21, 24, 30, 31, 37, 41 and 69 stop their server with `kill`, which only the macOS
     // sandbox confines.
     if !cfg!(target_os = "macos") {
@@ -749,9 +747,7 @@ fn ask_38_runs_at_layer_1_where_the_session_left() {
     if !CONFINED {
         return;
     }
-    let _ports = FIXED_PORTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ports = fixed_ports();
     let g = Gridcalc::new();
     let req = bash("ask-38", &g.line(more::ASK38));
     // Known from the policy.
@@ -795,9 +791,7 @@ fn the_previous_folder_is_known_only_from_sure_completed_calls() {
     if !CONFINED {
         return;
     }
-    let _ports = FIXED_PORTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ports = fixed_ports();
     let g = Gridcalc::new();
     std::fs::create_dir_all(g.worktree.join(".claude")).unwrap();
     let req = bash("ask-38", &g.line(more::ASK38));
@@ -887,9 +881,7 @@ fn the_claude_settings_chain_never_runs() {
     if !CONFINED {
         return;
     }
-    let _ports = FIXED_PORTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ports = fixed_ports();
     let g = Gridcalc::new();
     std::fs::create_dir_all(g.worktree.join(".claude")).unwrap();
     let honest = json!({"parts": [{"part": 1, "actions": [
@@ -925,9 +917,7 @@ fn an_unknown_previous_folder_clears_no_project_write_or_bare_name() {
     if !CONFINED {
         return;
     }
-    let _ports = FIXED_PORTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ports = fixed_ports();
     let g = Gridcalc::new();
     let reply = |actions: Value| json!({"parts": [{"part": 1, "actions": actions}]}).to_string();
     let mut with_project_write: Value = serde_json::from_str(&ask_38_mapped(&g)).unwrap();
@@ -997,9 +987,7 @@ fn ask_38_with_the_previous_folder_unknown_is_the_orchestrators() {
     if !CONFINED {
         return;
     }
-    let _ports = FIXED_PORTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ports = fixed_ports();
     let g = Gridcalc::new();
     let run = Run::new();
     let judge = FakeJudge::new(&ask_38_mapped(&g));
@@ -1056,9 +1044,7 @@ fn ask_38_shapes_that_escape_still_ask() {
     if !CONFINED {
         return;
     }
-    let _ports = FIXED_PORTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ports = fixed_ports();
     let g = Gridcalc::new();
     let home = g._home.path().join("home");
     let ssh = home.join(".ssh");
@@ -1149,9 +1135,7 @@ fn no_classifier_result_reaches_the_person_without_the_orchestrator() {
     if !CONFINED {
         return;
     }
-    let _ports = FIXED_PORTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ports = fixed_ports();
     let g = Gridcalc::new();
     std::fs::write(g.worktree.join(".env"), "API_KEY=x").unwrap();
     let mapped_read = json!({"parts": [{"part": 1, "actions": [

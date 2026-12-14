@@ -1794,7 +1794,9 @@ pub fn login_shell_path(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0);
-    let Ok(mut child) = cmd.spawn() else {
+    // A shell just installed or replaced can briefly be "busy" on Linux (ETXTBSY): a process
+    // another thread forked while the file was open for writing holds it until its own exec.
+    let Ok(mut child) = cmd.spawn_retrying() else {
         return LoginShell::Failed("the login shell could not start");
     };
     let (send, recv) = std::sync::mpsc::channel();
@@ -2547,12 +2549,12 @@ mod tests {
         turn
     }
 
+    /// Written by a short-lived process ([`crate::spawn_retry::write_executable`]), so no child
+    /// another test forks can inherit a write descriptor and make the program "busy" (ETXTBSY).
     fn write_exec(path: &Path, body: &str) {
         let dir = path.parent().expect("a parent folder");
         std::fs::create_dir_all(dir).expect("create the folder");
-        std::fs::write(path, body).expect("write the program");
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-            .expect("make it runnable");
+        crate::spawn_retry::write_executable(path, body).expect("write the program");
     }
 
     #[test]
@@ -2858,6 +2860,40 @@ mod tests {
         assert_eq!(state.load(Ordering::SeqCst), RUNNING);
     }
 
+    /// A login shell that is still held open for writing when Tamma reads it (Linux refuses to
+    /// run it: ETXTBSY) is read once the writer closes it, instead of counting as failed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_login_shell_busy_being_written_is_read_once_it_is_closed() {
+        use std::io::Write as _;
+        let _turn = one_login_shell_at_a_time();
+        let tmp = neutral_tempdir();
+        let shell = tmp.path().join("busy-shell");
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let mut file = std::fs::File::create(&shell).unwrap();
+        write!(
+            file,
+            "#!/bin/sh\nPATH='{}':/usr/bin\nexport PATH\nexec /bin/sh -c \"$3\"\n",
+            bin.display()
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Still open for writing when the read starts; closed during the retry's first waits.
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(file);
+        });
+        let got = login_shell_path(&shell, tmp.path(), &[], Duration::from_secs(5));
+        closer.join().unwrap();
+        match got {
+            LoginShell::Found(path) => {
+                assert!(path.starts_with(&bin.display().to_string()), "{path}")
+            }
+            other => panic!("the busy login shell was not read: {other:?}"),
+        }
+    }
+
     #[test]
     fn login_shell_failure_falls_back_cleanly() {
         let _turn = one_login_shell_at_a_time();
@@ -2960,7 +2996,12 @@ mod tests {
         set(&old_bin);
         let cache = ToolPathCache::new(test_resolver(tmp.path(), Some(shell.clone())));
         let first = cache.refresh(CACHE_AGE);
-        assert_eq!(first.path.login_shell.outcome(), "found");
+        assert_eq!(
+            first.path.login_shell.outcome(),
+            "found",
+            "{:?}",
+            first.path.login_shell
+        );
         assert!(first.path.entries.contains(&old_bin));
         set(&new_bin);
         // A burst of checks shares one read.

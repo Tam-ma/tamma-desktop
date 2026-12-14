@@ -654,6 +654,40 @@ mod tests {
         }
     }
 
+    /// A port nothing is bound to, of no known service, from 12000–18999: below every OS's
+    /// range of automatic ports (Linux hands them out from 32768, macOS and Windows from
+    /// 49152), and below the blocks Tamma gives each worktree's dev servers
+    /// (`tamma_git::port_base`, 20000–39999). A port the OS hands out (`bind(…:0)`) and the
+    /// test then lets go can be handed straight to another test's outgoing connection or
+    /// listener, and the live check then finds it bound. Call it holding
+    /// [`crate::test_support::fixed_ports`] until the port's last check: another test process
+    /// can pick the same port, and its check binds it for a moment.
+    fn unused_fixed_port() -> u16 {
+        let start = 12_000 + (std::process::id() % 7_000) as u16;
+        (start..19_000)
+            .chain(12_000..start)
+            .find(|&p| {
+                classify_unidentified_port(p, &TammaEndpoints::default()).0
+                    == LocalServiceClass::Unidentified
+                    && port_unbound_now(p)
+            })
+            .expect("a port from 12000 to 18999 with nothing bound")
+    }
+
+    /// A port another process holds is never the one picked: the pick moves on to a free one.
+    #[test]
+    fn an_unused_fixed_port_skips_a_port_another_socket_holds() {
+        let _ports = crate::test_support::fixed_ports();
+        let first = unused_fixed_port();
+        assert!((12_000..19_000).contains(&first));
+        let held = std::net::TcpListener::bind(("127.0.0.1", first)).unwrap();
+        let next = unused_fixed_port();
+        assert_ne!(next, first);
+        assert!(port_unbound_now(next));
+        assert!(!port_unbound_now(first));
+        drop(held);
+    }
+
     fn pinfo(pid: u32, ppid: u32, uid: u32, start: u64, exe: &str, cwd: &str) -> ProcessInfo {
         ProcessInfo {
             pid,
@@ -676,6 +710,8 @@ mod tests {
 
     #[test]
     fn end_to_end_fake_probe_maps_all_local_service_tiers_to_actions_and_closed_events() {
+        // The live checks below bind ports another test process may be checking too.
+        let _ports = crate::test_support::fixed_ports();
         let tamma = TammaEndpoints {
             ports: vec![19876],
             state_root: Some(PathBuf::from("/home/dev/.tamma")),
@@ -937,10 +973,7 @@ mod tests {
         // 10. No listener on a free generic port. One plain GET reaches nothing and runs
         // (gridcalc v0.1.54 ask 25); a write, or a request that waits or retries for a server
         // to come up, stays `net.request.internal` (90) with `ident_result = no_listener`.
-        let gone = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .map(|a| a.port())
-            .unwrap();
+        let gone = unused_fixed_port();
         let none = classify_shell_with_probe(
             &probe,
             &format!("curl -s http://127.0.0.1:{gone}/"),
@@ -978,10 +1011,7 @@ mod tests {
 
         // 10b. No listener yet on a port the same line starts its own server on: the run's.
         // A free port of this machine, so the live check finds nothing bound there.
-        let free = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .map(|a| a.port())
-            .unwrap();
+        let free = unused_fixed_port();
         let line_ports = ports_the_line_serves(&format!(
             "PORT={free} node src/server.js > log 2>&1 & PORT=5432 node src/server.js & \
              curl -s http://127.0.0.1:{free}/"
@@ -1156,12 +1186,14 @@ mod tests {
         assert!(!after_drop.ports.contains(&47821));
 
         // 16. Finding #4 regressions: run/project ownership NEVER leaks across shell segments
-        //     or wrapped commands! Port 44444 is held by a listener the snapshot does not see,
+        //     or wrapped commands! A port is held by a listener the snapshot does not see,
         //     so the live check finds it bound and the request is no "nothing there" read.
-        let _held_44444 = std::net::TcpListener::bind("127.0.0.1:44444");
+        //     The OS picks the port: a fixed one could be taken, or freed, by another process.
+        let held_unowned = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let unowned = held_unowned.local_addr().unwrap().port();
         let wrapped_unowned = classify_shell_with_probe(
             &probe,
-            "curl -s http://127.0.0.1:3000/ && env curl -s http://127.0.0.1:44444/",
+            &format!("curl -s http://127.0.0.1:3000/ && env curl -s http://127.0.0.1:{unowned}/"),
             base_match_ctx(),
             &svc_ctx,
         );
@@ -1183,7 +1215,9 @@ mod tests {
 
         let wrapped_from_project = classify_shell_with_probe(
             &probe,
-            "curl -s http://127.0.0.1:5173/ && timeout 5 curl -s http://127.0.0.1:44444/",
+            &format!(
+                "curl -s http://127.0.0.1:5173/ && timeout 5 curl -s http://127.0.0.1:{unowned}/"
+            ),
             base_match_ctx(),
             &svc_ctx,
         );
@@ -1196,7 +1230,7 @@ mod tests {
         );
 
         // Even if a caller manually passes a blanket `local.service = "run"` fact alongside a
-        // `run_listeners` entry for port 3000, a second URL on port 44444 MUST NOT be lowered!
+        // `run_listeners` entry for port 3000, a second URL on another port MUST NOT be lowered!
         let blanket_ctx = base_match_ctx()
             .with_fact("local.service", "run")
             .with_run_listeners([RunListenerTarget::V4(Ipv4Addr::LOCALHOST, 3000)]);
@@ -1204,7 +1238,9 @@ mod tests {
             shipped_matrix(),
             &blanket_ctx,
             &ToolCall::Bash {
-                command: "curl -s http://127.0.0.1:3000/ && curl -s http://127.0.0.1:44444/".into(),
+                command: format!(
+                    "curl -s http://127.0.0.1:3000/ && curl -s http://127.0.0.1:{unowned}/"
+                ),
             },
             CommandMap::builtin_ref(),
             &ShippedLevels,
