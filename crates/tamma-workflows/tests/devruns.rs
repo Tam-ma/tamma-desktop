@@ -415,6 +415,101 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
 /// allowed can (until the sandbox mounts the run folder read-only). Tamma diffs the worktree
 /// around each read-only step, records what changed as an event, and tells verify and
 /// self-review so they report it. Steps that may edit record nothing.
+/// A verify that could not open a browser or reach a tracer here, and could not run the tests
+/// itself, still passes: Tamma's own test run passed, so no "cannot pass" note is posted for
+/// the tests, `run` and `traces` are skipped with their reasons, self-review is told, and the
+/// run is not reported as fully checked. The reasons stay on this computer.
+#[test]
+fn a_run_whose_optional_checks_could_not_run_here_completes_but_is_not_reported_fully_checked() {
+    const NO_BROWSER: &str = "no browser on this computer to open the page";
+    const NO_TRACER: &str = "no trace collector runs on this computer";
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    agent_green_refactor(&f.agent);
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "checks": [
+            {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+            {"id": "tests", "status": "unavailable", "evidence": "cargo is not on this computer's path"},
+            {"id": "lint", "status": "n/a", "evidence": "the project declares no linter"},
+            {"id": "run", "status": "unavailable", "evidence": NO_BROWSER},
+            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+            {"id": "traces", "status": "unavailable", "evidence": NO_TRACER},
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
+        ]}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::SELF_REVIEW,
+        json!({"status": "succeeded", "review_approved": true, "document": "Diff summary: greet added.", "checks": ok_checks_coding(coding::SELF_REVIEW)}),
+    );
+    f.runner.push(0, PASS4); // before red
+    f.runner.push(101, RED2); // after red
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_past_implement(&wf, &work);
+    assert_eq!(
+        run["summary"]["skipped_checks"],
+        json!([{"stage": "verify", "id": "run"}, {"stage": "verify", "id": "traces"}])
+    );
+    let notes = thread_notes(&f.h);
+    assert!(
+        !notes.iter().any(|n| n.contains("cannot pass without it")),
+        "{notes:?}"
+    );
+    assert!(
+        !notes
+            .iter()
+            .any(|n| n.contains("checked and self-reviewed")),
+        "{notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("could not run on this computer")
+                && n.contains("verify `run`, verify `traces`")),
+        "{notes:?}"
+    );
+    let review = f
+        .agent
+        .calls()
+        .into_iter()
+        .find(|c| c.stage == "self_review")
+        .unwrap();
+    assert!(
+        review
+            .prompt
+            .contains(&format!("verify `run`: {NO_BROWSER}"))
+            && review
+                .prompt
+                .contains(&format!("verify `traces`: {NO_TRACER}")),
+        "{}",
+        review.prompt
+    );
+    assert_no_leaks(&f.h, &[NO_BROWSER, NO_TRACER, "cargo is not on this"]);
+}
+
+fn agent_green_refactor(agent: &ScriptedDevAgent) {
+    agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+}
+
 #[test]
 fn a_read_only_step_that_changes_the_worktree_is_recorded_and_verify_and_self_review_are_told() {
     let f = fx();

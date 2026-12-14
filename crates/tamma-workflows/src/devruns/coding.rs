@@ -257,11 +257,16 @@ pub fn na_needs_check(id: &str) -> bool {
 /// cell: [`may_be_unavailable`] says whether it is sent as `n/a` (skipped) or `failed`.
 pub const UNAVAILABLE: &str = "unavailable";
 
-/// Whether a check that could not run here may be skipped: one that need not be done, and
-/// that is a run-time check (a verify item) or one whose `n/a` Tamma need not check. A design
-/// or review item on error handling, logging or data does not depend on this computer.
+/// The checks a step may skip because this computer lacks what they need: verify's `run` (a
+/// browser, a device or an outside service to run the change against) and `traces` (a tracing
+/// backend to see them in). Every other check stays failed when it could not run: verify's
+/// `data` and `logs` keep Tamma's own n/a check, its tests and lint are run by Tamma, and
+/// nothing outside verify depends on this computer.
+pub const UNAVAILABLE_IDS: &[&str] = &["run", "traces"];
+
+/// Whether a check that could not run here may be skipped ([`UNAVAILABLE_IDS`] at verify).
 pub fn may_be_unavailable(stage: &str, id: &str) -> bool {
-    !must_be_done(stage, id) && (stage == VERIFY || !na_needs_check(id))
+    stage == VERIFY && UNAVAILABLE_IDS.contains(&id)
 }
 
 /// The reply's name for each [`NaReason`] kind.
@@ -3280,9 +3285,16 @@ mod tests {
         );
     }
 
-    /// A verify whose agent could not open a browser for `run` and `data` passes when the
+    /// A verify whose agent could not open a browser for `run` or reach a tracer passes when the
     /// tests and lint pass: the unavailable checks are skipped, not failed, so verify does not
     /// send the work back to green (which would spend green's budget on nothing to change).
+    fn required_checks_all() -> Vec<(&'static str, &'static str)> {
+        STAGE_IDS
+            .iter()
+            .flat_map(|st| required_checks(st).iter().map(move |id| (*st, *id)))
+            .collect()
+    }
+
     #[test]
     fn verify_passes_when_only_checks_that_could_not_run_here_are_missing() {
         use crate::devruns::stages::read_reply;
@@ -3293,8 +3305,8 @@ mod tests {
             {"id": "lint", "status": "done", "evidence": "npm run lint: clean"},
             {"id": "run", "status": "unavailable", "evidence": "no browser to open the page"},
             {"id": "logs", "status": "n/a", "evidence": "the change logs nothing"},
-            {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
-            {"id": "data", "status": "unavailable", "evidence": "localStorage needs a browser"}
+            {"id": "traces", "status": "unavailable", "evidence": "no trace collector here"},
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data"}
         ]})
         .to_string();
         let mut r = read_reply(Kind::Coding, VERIFY, 0, &raw, &Default::default()).receipt;
@@ -3305,9 +3317,13 @@ mod tests {
         }
         let s = at_verify().advance(Some(&r), 0);
         assert_eq!(s.stage, SELF_REVIEW, "{:?}", s.failures);
-        assert!(may_be_unavailable(VERIFY, "run") && may_be_unavailable(VERIFY, "data"));
-        assert!(!may_be_unavailable(VERIFY, "tests"));
-        assert!(!may_be_unavailable(DESIGN, "data") && may_be_unavailable(DESIGN, "conventions"));
+        for (stage, id) in required_checks_all() {
+            assert_eq!(
+                may_be_unavailable(stage, id),
+                stage == VERIFY && matches!(id, "run" | "traces"),
+                "{stage} {id}"
+            );
+        }
     }
 
     #[test]
