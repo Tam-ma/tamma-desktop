@@ -6345,8 +6345,10 @@ mod tests {
             required,
         };
         let before = Facts::default();
-        let mut after = Facts::default();
-        after.unavailable_checks = vec![unavailable("run", false), unavailable("tests", true)];
+        let after = Facts {
+            unavailable_checks: vec![unavailable("run", false), unavailable("tests", true)],
+            ..Facts::default()
+        };
         let notes = unavailable_required_notes(&before, &after);
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
