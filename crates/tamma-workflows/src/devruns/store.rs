@@ -450,6 +450,16 @@ impl MeasuredRecord {
     pub const MAX_KEPT: usize = 32;
 }
 
+/// A coding check a step could not run on this computer, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnavailableCheck {
+    pub stage: String,
+    pub id: String,
+    pub why: String,
+    /// The check must pass for the stage to pass, so it was recorded as failed (not skipped).
+    pub required: bool,
+}
+
 /// What a run keeps on this computer besides its documents: the closed values the UI shows
 /// and the local text the next stages need. Never sent, never in events.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -585,6 +595,10 @@ pub struct Facts {
     pub lint_passed: Option<bool>,
     #[serde(default)]
     pub coding_checks: Vec<(String, String, String)>,
+    /// Checks a coding step said it could not run on this computer (no browser, device or
+    /// service), with why: an optional one was skipped (sent as `n/a`), a required one failed.
+    #[serde(default)]
+    pub unavailable_checks: Vec<UnavailableCheck>,
     #[serde(default)]
     pub red_change_reason: Option<String>,
     /// The debug hand-off's confirmed root cause (for green's next attempt).

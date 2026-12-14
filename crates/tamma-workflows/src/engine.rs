@@ -6947,6 +6947,61 @@ impl Workflows {
         Ok(out)
     }
 
+    /// Posts, once per Tamma AI run (not once per wait), the Orchestrator's chat message that the run paused for
+    /// the person's answer and where to give it. The question itself is not repeated: it is
+    /// never stored on this computer.
+    fn note_cloud_waiting(&self, wf: &WorkflowRow, run_id: &str) -> Result<()> {
+        const KIND: &str = "tamma_ai.waiting";
+        const TEXT: &str = "Tamma AI paused this work and is waiting for your answer. \
+            Answer it in Settings \u{2192} Tamma AI \u{2192} Runs waiting on an answer; \
+            the work carries on once you do.";
+        let project = if wf.project_id.is_empty() {
+            crate::orc::DEFAULT_PROJECT
+        } else {
+            wf.project_id.as_str()
+        };
+        let posted = |c: &Connection| -> Result<bool> {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orc_messages WHERE kind = ?1 AND correlation_id = ?2)",
+                params![KIND, run_id],
+                |r| r.get(0),
+            )?)
+        };
+        // Said already (an earlier drive, or before a restart): no write transaction at all.
+        if self.read(posted)? {
+            return Ok(());
+        }
+        let now = self.now();
+        self.tx(|tx| {
+            // Checked again under the write lock, so two drives never both post.
+            if posted(tx)? {
+                return Ok(());
+            }
+            let orc_id = crate::orc::ensure_orc(tx, project, &now)?;
+            let id = crate::orc::record_message(
+                tx,
+                &crate::orc::OrcMessage {
+                    channel: "chat",
+                    direction: "outbound",
+                    project_id: project,
+                    kind: KIND,
+                    body: json!({"text": TEXT, "run_id": run_id, "workflow_id": wf.workflow_id}),
+                    correlation_id: Some(run_id),
+                    causation_id: None,
+                },
+                &now,
+            )?;
+            ev(
+                "ORC.MESSAGE.APPENDED",
+                json!({"projectId": project, "text": TEXT, "author": "orc", "messageId": id,
+                    "kind": KIND, "runId": run_id, "workflowId": wf.workflow_id}),
+            )
+            .tag("projectId", project)
+            .tag("orcId", &orc_id)
+            .emit(tx)
+        })
+    }
+
     fn drive_cloud(&self, wf: &WorkflowRow, playbook: &str) -> Result<Step> {
         let cloud = self
             .cloud
@@ -7001,6 +7056,9 @@ impl Workflows {
             }
         }
         let mut restarts_this_drive = 0u32;
+        // The run this drive already tried to say is waiting (posted, found posted, or failed):
+        // one attempt per run per drive, so a long wait never polls the store for it.
+        let mut noted_waiting_for: Option<String> = None;
         loop {
             let active = self.read(|c| {
                 Ok(matches!(
@@ -7025,7 +7083,17 @@ impl Workflows {
                     })
                 }
                 "escalated" => return Ok(Step::CloudEscalated { run_id: id }),
-                "running" | "awaiting_children" | "awaiting_human" => {
+                status @ ("running" | "awaiting_children" | "awaiting_human") => {
+                    // The question lives with the Tamma AI run (memory only), not in this
+                    // run's tasks: say once in the chat that the work waits for the person,
+                    // so a paused run is never a silent one.
+                    if status == "awaiting_human" && noted_waiting_for.as_deref() != Some(&id) {
+                        noted_waiting_for = Some(id.clone());
+                        // Warned once per drive; a later drive tries again.
+                        if let Err(e) = self.note_cloud_waiting(wf, &id) {
+                            tracing::warn!(error = %e, "could not say that Tamma AI is waiting");
+                        }
+                    }
                     consecutive_restarts = 0;
                     restarts_this_drive = 0;
                     std::thread::sleep(std::time::Duration::from_millis(250))
