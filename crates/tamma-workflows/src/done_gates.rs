@@ -714,8 +714,10 @@ enum Syntax {
 
 impl Syntax {
     fn of(path: &str) -> Self {
-        let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
-        match ext {
+        let ext = path
+            .rsplit_once('.')
+            .map_or(String::new(), |(_, e)| e.to_ascii_lowercase());
+        match ext.as_str() {
             "rs" => Self::Rust,
             "cs" | "java" | "kt" | "kts" | "scala" | "groovy" => Self::Attributes,
             "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "py" | "go" | "rb" => {
@@ -895,9 +897,9 @@ fn hunk_end(hunks: &[usize], n: usize, len: usize) -> usize {
 /// The test cases a run of changed lines declares (`syntax`: the file's; `hunks`: where each
 /// hunk starts in `lines`). A Rust `#[test]` takes its name from the `fn` that follows it; a
 /// C#/JVM test attribute from the method after it (`attribute_case_name`) and a Spock feature
-/// from its string name, read with comments taken out and a block comment carried across
-/// lines, so a commented-out test declares nothing (any other marker in those files reads as
-/// before); a JS call (`it("…")`, `test(`) from its first argument, which may sit on a later
+/// from its string name, read with comments taken out and a block comment carried across the
+/// lines of a hunk, so a commented-out test declares nothing (any other marker in those files
+/// reads as before, a `test(`/`it(` call as a JS call); a JS call (`it("…")`, `test(`) from its first argument, which may sit on a later
 /// line of the same hunk; other runners from the marker line (`def test_…`, `func Test…`),
 /// where in JS/TS, Python, Go and Ruby the C#/JVM markers start nothing
 /// (`jvm_or_csharp_only_marker`). This is a line-based reading: a test inside `#if false`, a
@@ -921,12 +923,17 @@ fn cases(lines: &[String], hunks: &[usize], syntax: Syntax) -> Vec<Case> {
                 .map(|m| m.as_str().to_owned())
         })
     };
-    // C#/JVM lines with their comments out (a byte-order mark too), one state for the run.
+    // C#/JVM lines with their comments out (a byte-order mark too). A block comment is carried
+    // across lines within a hunk only: the unchanged lines between hunks may close it.
     let code: Vec<String> = if syntax == Syntax::Attributes {
         let mut in_block = false;
         lines
             .iter()
-            .map(|l| {
+            .enumerate()
+            .map(|(n, l)| {
+                if hunks.binary_search(&n).is_ok() {
+                    in_block = false;
+                }
                 strip_comments(l.trim_start_matches('\u{feff}'), &mut in_block, false)
                     .trim()
                     .to_owned()
@@ -966,6 +973,10 @@ fn cases(lines: &[String], hunks: &[usize], syntax: Syntax) -> Vec<Case> {
                     name: attribute_case_name(&code[hunk_start..n], t, &code[n + 1..end]),
                     line: t.clone(),
                 });
+            } else if js_call_marker(t) {
+                // `test(`/`it(` (ScalaTest, Kotest) read as a JS call, as before: named by
+                // its first argument, which may sit on a later line.
+                out.push(js_call_case(lines, hunks, n, t, literal_re));
             } else if let Some(name) = spock_feature(t) {
                 out.push(Case {
                     name: Some(name),
@@ -979,14 +990,7 @@ fn cases(lines: &[String], hunks: &[usize], syntax: Syntax) -> Vec<Case> {
                 });
             }
         } else if js_call_marker(t) {
-            let end = hunk_end(hunks, n, lines.len());
-            // An unnamed call is listed by its callee alone, so an id in its comments, table
-            // or body does not name it either.
-            let callee = t.split('(').next().unwrap_or(t);
-            out.push(Case {
-                name: js_call_name(&lines[n..end], literal_re),
-                line: format!("{callee}("),
-            });
+            out.push(js_call_case(lines, hunks, n, t, literal_re));
         } else if trusted::test_markers(t) > 0
             && !(syntax == Syntax::NoAttributes && jvm_or_csharp_only_marker(t))
         {
@@ -997,6 +1001,18 @@ fn cases(lines: &[String], hunks: &[usize], syntax: Syntax) -> Vec<Case> {
         }
     }
     out
+}
+
+/// The case a JS-style test call on line `n` (`t`, its text) declares: named by its first
+/// argument (`js_call_name`, to the end of its hunk). An unnamed call is listed by its callee
+/// alone, so an id in its comments, table or body does not name it either.
+fn js_call_case(lines: &[String], hunks: &[usize], n: usize, t: &str, literal: &Regex) -> Case {
+    let end = hunk_end(hunks, n, lines.len());
+    let callee = t.split('(').next().unwrap_or(t);
+    Case {
+        name: js_call_name(&lines[n..end], literal),
+        line: format!("{callee}("),
+    }
 }
 
 /// The name of a Spock feature method declared on `t` (`def "AC-1 x"() {`): a method named
@@ -4573,9 +4589,115 @@ mod tests {
             let now = cases(&lines, &[0], syntax).len();
             assert!(now >= before, "{ext}: {now} < {before}");
         }
+        // Split into hunks, with a block comment left open at the end of the first: still at
+        // least as many.
+        let mut split = vec!["/** a summary closed in unchanged lines".to_owned()];
+        split.extend(lines.iter().cloned());
+        let hunks = [0, 1, 1 + lines.len() / 2];
+        for ext in ["cs", "java", "kt", "kts", "scala", "groovy"] {
+            let now = cases(&split, &hunks, Syntax::of(&format!("src/test/T.{ext}"))).len();
+            assert!(now >= before, "{ext} in hunks: {now} < {before}");
+        }
         // Unknown languages read exactly as before.
         let now = cases(&lines, &[0], Syntax::of("Tests/T.swift")).len();
         assert_eq!(now, before);
+    }
+
+    /// A diff of `file` with two added hunks, far apart.
+    fn diff_of_two_hunks(file: &str, first: &[&str], second: &[&str]) -> String {
+        let mut d = format!("diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n");
+        d.push_str(&format!("@@ -1,0 +1,{} @@\n", first.len()));
+        for l in first {
+            d.push_str(&format!("+{l}\n"));
+        }
+        d.push_str(&format!("@@ -40,0 +41,{} @@\n", second.len()));
+        for l in second {
+            d.push_str(&format!("+{l}\n"));
+        }
+        d
+    }
+
+    /// A block comment opened in one hunk does not run into the next: the lines between are
+    /// unchanged, so its close may be among them.
+    #[test]
+    fn a_block_comment_does_not_cross_a_hunk() {
+        assert_eq!(
+            test_diff(
+                &diff_of_two_hunks(
+                    "src/test/java/T.java",
+                    &["/** new summary"],
+                    &["@Test", "void AC_1_x() {}"]
+                ),
+                &[]
+            )
+            .added_tests,
+            1
+        );
+        let c = test_diff(
+            &diff_of_two_hunks(
+                "tests/T.cs",
+                &["/* new summary"],
+                &["[Fact]", "public void AC_1_x() {}"],
+            ),
+            &[],
+        )
+        .added_cases;
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(names_criterion("AC-1", &c[0]), "{c:?}");
+        // Removals the same way.
+        let d = "diff --git a/src/test/java/T.java b/src/test/java/T.java\n\
+                 --- a/src/test/java/T.java\n+++ b/src/test/java/T.java\n\
+                 @@ -1 +0,0 @@\n-/** old summary\n@@ -40,2 +39,0 @@\n-@Test\n-void ac1() {}\n";
+        assert_eq!(test_diff(d, &[]).removed_tests, 1);
+    }
+
+    /// A multi-line `test(` call in a JVM file is named by its first argument, as in JS.
+    #[test]
+    fn a_multi_line_test_call_in_a_jvm_file_is_named_by_its_first_argument() {
+        for file in [
+            "src/test/scala/SortSpec.scala",
+            "src/test/kotlin/SortTest.kt",
+            "src/test/java/SortTest.java",
+        ] {
+            let c = added_case_names(file, &["test(", "  \"AC-1 sorts\"", ") {", "}"]);
+            assert_eq!(c, ["AC-1 sorts"], "{file}");
+        }
+        // A call whose first argument is not a string has no name.
+        let c = added_case_names(
+            "src/test/scala/SortSpec.scala",
+            &["it(describe(\"AC-1\")) {", "}"],
+        );
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(!names_criterion("AC-1", &c[0]), "{c:?}");
+    }
+
+    /// File extensions are read in any case.
+    #[test]
+    fn extensions_are_read_in_any_case() {
+        assert_eq!(Syntax::of("tests/T.CS"), Syntax::Attributes);
+        assert_eq!(Syntax::of("src/test/T.JAVA"), Syntax::Attributes);
+        assert_eq!(Syntax::of("tests/test_a.PY"), Syntax::NoAttributes);
+        assert_eq!(Syntax::of("src/a.RS"), Syntax::Rust);
+        let c = one_case("tests/T.CS", &["[Fact]", "public void AC_1_x() {}"]);
+        assert!(names_criterion("AC-1", &c), "{c:?}");
+    }
+
+    /// `\` escapes inside backticks in a JS template, not in a Kotlin backticked name.
+    #[test]
+    fn backtick_escapes_follow_the_language() {
+        // Kotlin: the name ends at the backtick after `\`, so the `/*` after it is a comment
+        // and the next line is inside it.
+        let c = added_case_names(
+            "src/test/kotlin/T.kt",
+            &["@Test fun `AC-1 x\\`() {} /*", "@Test fun `AC-2 y`() {}"],
+        );
+        assert_eq!(c, ["AC-1 x\\"]);
+        // JS: `\`` stays inside the template table, so `/*` is in it, not a comment.
+        let c = added_case_names(
+            "test/a.test.js",
+            &["test.each`a \\` /* b`('AC-2 y', () => {})"],
+        );
+        assert_eq!(c, ["AC-2 y"]);
     }
 
     #[test]
