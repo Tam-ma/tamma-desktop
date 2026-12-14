@@ -134,34 +134,48 @@ pub(super) fn process_info(pid: u32) -> Option<ProcessInfo> {
     })
 }
 
-fn list_all_pids() -> Result<Vec<i32>, IdentResult> {
-    // SAFETY: passing null buffer with size 0 queries the number of PIDs.
-    let est_bytes = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    if est_bytes <= 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(match err.kind() {
-            std::io::ErrorKind::PermissionDenied => IdentResult::Denied,
-            _ => IdentResult::Error,
-        });
+/// How many times a listing is re-read with a bigger buffer when it filled the last one.
+const LIST_ATTEMPTS: usize = 8;
+
+fn listing_error() -> IdentResult {
+    match std::io::Error::last_os_error().kind() {
+        std::io::ErrorKind::PermissionDenied => IdentResult::Denied,
+        _ => IdentResult::Error,
     }
-    let count = (est_bytes as usize) / size_of::<i32>() + 64;
-    let mut pids = vec![0i32; count];
-    let buf_bytes = (pids.len() * size_of::<i32>()) as c_int;
-    // SAFETY: `pids` is valid writable memory of `buf_bytes` bytes.
-    let actual_bytes =
-        unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast::<c_void>(), buf_bytes) };
-    if actual_bytes <= 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(match err.kind() {
-            std::io::ErrorKind::PermissionDenied => IdentResult::Denied,
-            _ => IdentResult::Error,
-        });
-    }
-    let n = (actual_bytes as usize / size_of::<i32>()).min(pids.len());
-    pids.truncate(n);
-    Ok(pids)
 }
 
+/// Lists every PID. `proc_listallpids` returns a PID *count* (not bytes), and when the buffer is
+/// short it keeps the newest processes and drops the oldest. Processes start between the size
+/// query and the read, so a listing that fills the buffer is read again with a bigger one.
+fn list_all_pids() -> Result<Vec<i32>, IdentResult> {
+    // SAFETY: passing null buffer with size 0 queries the number of PIDs.
+    let est = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if est <= 0 {
+        return Err(listing_error());
+    }
+    let mut capacity = est as usize + 64;
+    for _ in 0..LIST_ATTEMPTS {
+        let mut pids = vec![0i32; capacity];
+        let buf_bytes =
+            c_int::try_from(capacity * size_of::<i32>()).map_err(|_| IdentResult::Error)?;
+        // SAFETY: `pids` is valid writable memory of `buf_bytes` bytes.
+        let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast::<c_void>(), buf_bytes) };
+        if n <= 0 {
+            return Err(listing_error());
+        }
+        let n = n as usize;
+        if n < capacity {
+            pids.truncate(n);
+            return Ok(pids);
+        }
+        capacity *= 2;
+    }
+    Err(IdentResult::Error)
+}
+
+/// Lists `pid`'s open FDs. `proc_pidinfo(PROC_PIDLISTFDS)` returns bytes; when the buffer is short
+/// it drops the highest-numbered FDs, so a listing that fills the buffer is read again with a
+/// bigger one.
 fn list_pid_fds(pid: i32) -> Option<Vec<libc::proc_fdinfo>> {
     // SAFETY: null buffer with size 0 queries the FD buffer size for `pid`.
     let est = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
@@ -169,31 +183,37 @@ fn list_pid_fds(pid: i32) -> Option<Vec<libc::proc_fdinfo>> {
         return None;
     }
     let fd_size = size_of::<libc::proc_fdinfo>();
-    let count = (est as usize) / fd_size + 16;
-    let mut fds = vec![
-        libc::proc_fdinfo {
-            proc_fd: 0,
-            proc_fdtype: 0,
+    let mut capacity = (est as usize) / fd_size + 16;
+    for _ in 0..LIST_ATTEMPTS {
+        let mut fds = vec![
+            libc::proc_fdinfo {
+                proc_fd: 0,
+                proc_fdtype: 0,
+            };
+            capacity
+        ];
+        let buf_bytes = c_int::try_from(capacity * fd_size).ok()?;
+        // SAFETY: `fds` is valid writable memory of `buf_bytes` bytes.
+        let actual = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast::<c_void>(),
+                buf_bytes,
+            )
         };
-        count
-    ];
-    let buf_bytes = (fds.len() * fd_size) as c_int;
-    // SAFETY: `fds` is valid writable memory of `buf_bytes` bytes.
-    let actual = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDLISTFDS,
-            0,
-            fds.as_mut_ptr().cast::<c_void>(),
-            buf_bytes,
-        )
-    };
-    if actual <= 0 {
-        return None;
+        if actual <= 0 {
+            return None;
+        }
+        let n = actual as usize / fd_size;
+        if n < capacity {
+            fds.truncate(n);
+            return Some(fds);
+        }
+        capacity *= 2;
     }
-    let n = (actual as usize / fd_size).min(fds.len());
-    fds.truncate(n);
-    Some(fds)
+    None
 }
 
 fn inspect_tcp_listener_fd(pid: i32, fd: i32) -> Option<(IpAddr, u16)> {
@@ -327,5 +347,24 @@ pub(super) fn snapshot(deadline: Instant) -> ProbeSnapshot {
         result: IdentResult::Ok,
         listeners,
         processes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `proc_listallpids` lists the newest processes first, so a list cut short drops the oldest
+    /// ones: launchd (PID 1) is always the oldest, and a long-running dev server goes with it.
+    #[test]
+    fn pid_list_covers_every_process_from_launchd_to_self() {
+        let pids = list_all_pids().expect("list pids");
+        assert!(
+            pids.contains(&1),
+            "launchd missing from {} pids",
+            pids.len()
+        );
+        let me = std::process::id() as i32;
+        assert!(pids.contains(&me), "self missing from {} pids", pids.len());
     }
 }
