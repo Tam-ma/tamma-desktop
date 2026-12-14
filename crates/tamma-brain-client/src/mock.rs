@@ -48,7 +48,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::device::{access_hash, b64d, now_ms, DpopClaims};
 use crate::protocol::{
-    limits, AwaitHumanDirective, ChildOutcome, ChildRunSummary, Decision, ErrorCode,
+    limits, ActionOutcome, AwaitHumanDirective, ChildOutcome, ChildRunSummary, Decision, ErrorCode,
     EscalationDirective, ExactCall, HumanWaitKind, ModelTier, NextStepRequest, ReceiptStatus,
     RespondRequest, Role, RunSummary, SpawnSubWorkflows, StepDirective, SubWorkflowSpawn,
     WaitOption, DPOP_HEADER, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
@@ -1118,6 +1118,72 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             let e = json!({"kind": "action.outcome", "stage_id": req.stage_id,
                            "action_key": key, "action_outcome": out.as_str()});
             r.event(e);
+        }
+        // Delivery stages route as the cell routes them: `needs_approval` holds the run for
+        // the person, `denied` takes the stage's fallback (a push or pull request falls back
+        // to the local merge; a denied merge ends the run not delivered).
+        // A failed delivery step escalates to the person, as the cell does once the stage's
+        // retries are spent (`on_exhausted`).
+        if r.protocol_v2 && matches!(req.stage_id.as_str(), "push" | "open_pr" | "merge_local") {
+            let failed = req.receipt.status == ReceiptStatus::Failed;
+            match req.receipt.action_outcome {
+                _ if failed || req.receipt.action_outcome == Some(ActionOutcome::NeedsApproval) => {
+                    let (kind, reason, question) = if failed {
+                        (
+                            HumanWaitKind::Escalation,
+                            "stage_exhausted",
+                            "This delivery step failed. What now?",
+                        )
+                    } else {
+                        (
+                            HumanWaitKind::ActionApproval,
+                            "action_needs_approval",
+                            "Approve this delivery action?",
+                        )
+                    };
+                    let wait_id = format!("wait-approve-{}", req.step_seq);
+                    let expires_at_ms = now_ms() + 600_000;
+                    r.waiting = Some((wait_id.clone(), expires_at_ms));
+                    r.event(
+                        json!({"kind": "run.awaiting_human", "stage_id": req.stage_id,
+                                   "wait_id": wait_id}),
+                    );
+                    let token = mint(st, &run_id);
+                    let d = Decision::AwaitHuman(AwaitHumanDirective {
+                        wait_id,
+                        step_seq: req.step_seq + 1,
+                        stage_id: req.stage_id.clone(),
+                        kind,
+                        reason_code: Some(reason.into()),
+                        question: format!("{question} {}", ctx.marker),
+                        options: vec![
+                            WaitOption {
+                                id: "approve".into(),
+                                label: "Approve and run it".into(),
+                            },
+                            WaitOption {
+                                id: "reject".into(),
+                                label: "Deny (use the fallback)".into(),
+                            },
+                        ],
+                        action_key: req.receipt.action_key.clone(),
+                        expires_at_ms,
+                        questions: Vec::new(),
+                    });
+                    return (
+                        200,
+                        json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
+                    );
+                }
+                Some(ActionOutcome::Denied) if req.stage_id == "merge_local" => r.steps.clear(),
+                Some(ActionOutcome::Denied) => {
+                    while r.steps.front().is_some_and(|s| s.stage_id != "merge_local") {
+                        r.steps.pop_front();
+                    }
+                }
+                Some(ActionOutcome::Done) if req.stage_id != "push" => r.steps.clear(),
+                _ => {}
+            }
         }
         if r.human_scenario != 0 && r.protocol_v2 && !r.human_asked && req.stage_id == "plan" {
             r.human_asked = true;
