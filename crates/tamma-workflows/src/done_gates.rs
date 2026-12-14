@@ -3131,6 +3131,51 @@ mod tests {
         &o.checks.iter().find(|(c, _)| c.id() == id).unwrap().1
     }
 
+    /// Gates skipped until earlier checks pass measured nothing: no criterion is reported
+    /// missing (so a person's "I checked AC-1 by hand" waits until the gates run), each
+    /// criterion's evidence says it was not checked, and every measured count is null.
+    #[test]
+    fn skipped_gates_report_nothing_missing_and_counts_as_not_checked() {
+        let one = diff(
+            "tests/export.rs",
+            false,
+            &["#[test]", "fn ac1_downloads() {}"],
+            &[],
+        );
+        let o = evaluate(&Inputs {
+            landed: false,
+            ..inputs(&one, "Export CSV", Some(DOC))
+        });
+        assert_eq!(check(&o, "acceptance"), &Err(SKIPPED.to_owned()));
+        assert!(o.criteria_missing.is_empty(), "{:?}", o.criteria_missing);
+        assert!(o.acceptance_open.is_empty());
+        let evidence: Vec<&str> = o.evidence["criteria"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["evidence"].as_str().unwrap())
+            .collect();
+        assert_eq!(evidence, ["not_checked", "not_checked"]);
+        assert_eq!(o.counts["checked"], false);
+        assert_eq!(o.counts["criteria"], 2);
+        for measured in [
+            "criteria_without_evidence",
+            "added_tests",
+            "removed_tests",
+            "deleted_test_files",
+            "new_skips",
+            "removed_assertions",
+            "tests_counted",
+        ] {
+            assert_eq!(o.counts[measured], Value::Null, "{measured}");
+        }
+        // The same inputs, landed: measured.
+        let landed = evaluate(&inputs(&one, "Export CSV", Some(DOC)));
+        assert_eq!(landed.counts["checked"], true);
+        assert_eq!(landed.counts["criteria_without_evidence"], 1);
+        assert_eq!(landed.criteria_missing, ["AC-2"]);
+    }
+
     #[test]
     fn a_plan_maps_every_criterion_to_a_test_named_with_its_id() {
         let codes = |plan: Value| -> Vec<(String, String)> {

@@ -1377,7 +1377,7 @@ fn open_issue(issue: &Value) -> Value {
     };
     json!({
         "text": tamma_core::redact::sanitize(text.trim(), 300),
-        "severity": issue["severity"].as_str().map(str::to_ascii_lowercase),
+        "severity": issue["severity"].as_str().map(|s| s.trim().to_ascii_lowercase()),
     })
 }
 
@@ -1386,10 +1386,13 @@ fn reviewer_verdict_details(bytes: &[u8]) -> Option<(bool, Vec<Value>)> {
     let text = std::str::from_utf8(bytes).ok()?;
     let doc = tamma_workflows::ports::extract_json_object(text)?;
     let issues = doc["issues"].as_array();
+    // Read as `is_polish_severity` reads polish: any case, surrounding spaces ignored.
     let blocking = |i: &Value| {
-        i["severity"]
-            .as_str()
-            .is_some_and(|s| BLOCKING_SEVERITIES.contains(&s.to_ascii_lowercase().as_str()))
+        i["severity"].as_str().is_some_and(|s| {
+            BLOCKING_SEVERITIES
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(s.trim()))
+        })
     };
     // The pre-audit shape lists blocking findings in `verdict.blockingIssues`: each one is
     // an open comment, and any one blocks approval.
@@ -2327,7 +2330,7 @@ mod tests {
     #[test]
     fn the_open_review_findings_keep_their_text_and_severity() {
         let (approved, open) = reviewer_verdict_details(
-            br#"{"verdict":"approve","issues":[{"severity":"Minor","description":"Rename x."},{"severity":"major","description":"Handle an empty grid."},{"title":"No severity given."}]}"#,
+            br#"{"verdict":"approve","issues":[{"severity":"Minor","description":"Rename x."},{"severity":" MAJOR ","description":"Handle an empty grid."},{"title":"No severity given."}]}"#,
         )
         .unwrap();
         assert!(approved);
@@ -2338,6 +2341,13 @@ mod tests {
                 json!({"text":"No severity given.","severity":null}),
             ]
         );
+        // A padded or capitalised `blocking` still blocks an approval.
+        for severity in [" blocking", "Blocking ", " CRITICAL\n"] {
+            let reply = json!({"verdict":"approve","issues":[{"severity":severity,"description":"Drops rows."}]});
+            let (approved, open) = reviewer_verdict_details(reply.to_string().as_bytes()).unwrap();
+            assert!(!approved, "{severity:?}");
+            assert_eq!(open.len(), 1, "{severity:?}");
+        }
         let (approved, open) = reviewer_verdict_details(
             br#"{"issues":[],"verdict":{"decision":"APPROVE","blockingIssues":["Missing auth check"]}}"#,
         )

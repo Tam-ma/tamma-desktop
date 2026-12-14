@@ -285,6 +285,38 @@ fn a_skipped_acceptance_check_keeps_the_earlier_evidence_and_reports_counts_as_n
     assert_eq!(counts["added_tests"], Value::Null, "{check}");
 }
 
+/// With no earlier evidence, a skipped check still writes its own (not-checked) evidence.
+#[test]
+fn a_first_skipped_acceptance_check_still_records_its_evidence() {
+    let h = common::Harness::new();
+    let wf = h.open();
+    wf.set_kicker(std::sync::Arc::new(|_| {}));
+    let db = Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let run = wf
+        .workflow_start(
+            json!({"definition_id":"adl.plan","wait":false}),
+            "local:test",
+        )
+        .unwrap();
+    let id = run["workflow_id"].as_str().unwrap();
+    let outputs = json!({
+        "cloud_plan":{"tasks":[{"id":"invoice-export"}]},
+        "cloud_review":{"verdict":"request_changes","open_comments":1,
+            "issues":[{"text":"Handle an empty invoice.","severity":"major"}]},
+    });
+    db.execute("UPDATE workflows SET definition_id='tamma-ai.issue-to-pr',graph=?3,stage_index=1,outputs=?2 WHERE workflow_id=?1",
+        params![id,outputs.to_string(),json!([StageDef::Cloud{playbook:"delivery".into()}]).to_string()]).unwrap();
+    wf.drive(id).unwrap();
+    let state = common::status(&h.open(), id);
+    assert_eq!(
+        state["completion_check"]["verification"]["counts"]["checked"], false,
+        "{state}"
+    );
+    let evidence = &state["outputs"]["done_evidence"];
+    assert!(evidence.is_object(), "{state}");
+    assert_eq!(evidence["criteria_missing"], json!([]), "{evidence}");
+}
+
 #[test]
 fn standalone_completion_verifies_the_test_script_that_was_confirmed_for_the_project() {
     let (h, repo) = common::Harness::new().with_git();

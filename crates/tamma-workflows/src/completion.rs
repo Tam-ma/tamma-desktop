@@ -665,7 +665,10 @@ fn ready_to_merge(wf: &WorkflowRow, checks: &[Check], waiting: bool) -> Option<V
 /// this one list, so the same comment never blocks one completion check and passes the other.
 pub const POLISH_SEVERITIES: &[&str] = &["minor", "nit", "suggestion", "style"];
 
-/// Whether `severity` (any case) is in [`POLISH_SEVERITIES`].
+/// Whether `severity` (any case, surrounding spaces ignored) is in [`POLISH_SEVERITIES`].
+/// A local review round can only carry `blocking`, `major`, `minor` or `nit`: the review
+/// document's schema (`documents/schemas.rs`) rejects any other value. `suggestion` and
+/// `style` come only from a cloud reviewer's reply.
 pub fn is_polish_severity(severity: &str) -> bool {
     POLISH_SEVERITIES
         .iter()
@@ -4500,6 +4503,11 @@ mod tests {
         assert_eq!(ids, ["P5", "M1", "B1", "U1"]);
         assert!(POLISH_SEVERITIES.iter().all(|s| is_polish_severity(s)));
         assert!(!is_polish_severity("major") && !is_polish_severity("blocking"));
+        // A reviewer's padding or case does not change what a finding is.
+        for padded in [" minor", "nit ", " Style\n", "\tSUGGESTION"] {
+            assert!(is_polish_severity(padded), "{padded:?}");
+        }
+        assert!(!is_polish_severity(" major ") && !is_polish_severity(""));
     }
 
     #[test]
