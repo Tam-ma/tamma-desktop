@@ -613,6 +613,10 @@ Return a JSON object with:
         let Some(root) = self.worktree.get() else {
             return CallOutcome::blocked("verify_gate.no_workspace");
         };
+        let committed = self.commit_for_checks(ctx, delivery);
+        if committed.status != CallStatus::Succeeded {
+            return committed;
+        }
         let matches_commit = || match (&delivery.change, self.workflows.upgrade(), &self.workflow) {
             (Some(change), Some(w), Some(wf)) => w.cloud_checkout_matches(wf, change),
             (None, _, _) => true, // Some playbooks only request checks, with no delivery.
@@ -847,9 +851,8 @@ Return a JSON object with:
         ) {
             return denied("governance.denied");
         }
-        let change = match self.reviewed_change(ctx, &w, wf, delivery) {
-            Ok(change) => change,
-            Err(outcome) => return *outcome,
+        let Some(change) = self.delivered_change(&w, wf, delivery) else {
+            return CallOutcome::failed("git_action.failed");
         };
         let effects = if key == "push" {
             tamma_workflows::engine::CloudDelivery::Push
@@ -864,39 +867,62 @@ Return a JSON object with:
         }
     }
 
-    /// The change to deliver. A playbook whose implement stage never commits (the Lite
-    /// `issue-to-pr` pack only reads `status` and `diff_stat`) reaches delivery with no
-    /// recorded change: the worktree that passed verify and review is committed here, once.
-    /// The verify and review marks stay: they were earned on this exact tree, and the
-    /// premerge check runs the tests again on the commit.
-    fn reviewed_change(
-        &self,
-        ctx: &StepContext<'_>,
-        w: &Workflows,
-        wf: &WorkflowRow,
-        delivery: &mut Delivery,
-    ) -> Result<Value, Box<CallOutcome>> {
-        if let Some(change) = &delivery.change {
-            return Ok(change.clone());
+    /// Commits the worktree before the checks run, when nothing recorded a change yet. A
+    /// playbook whose implement stage never commits (the Lite `issue-to-pr` pack only reads
+    /// `status` and `diff_stat`) otherwise reaches delivery with nothing reviewed to deliver.
+    /// From here the verify gate checks this commit and the review reads it; delivery ships
+    /// only this commit, and only while the worktree still matches it. The commit asks the same
+    /// gate as the explicit `commit` action.
+    fn commit_for_checks(&self, ctx: &StepContext<'_>, delivery: &mut Delivery) -> CallOutcome {
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return CallOutcome::default();
+        };
+        if delivery.change.is_some() {
+            return CallOutcome::default();
         }
-        if !self.ensure_worktree(ctx) {
-            return Err(Box::new(CallOutcome::blocked("git_action.no_workspace")));
+        if !self.allowed(
+            ctx,
+            "agent-action:implement-task",
+            "Commit the changes in this worktree?",
+        ) {
+            return CallOutcome::blocked("governance.denied");
         }
         match w.cloud_commit(
             wf,
             &format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq),
         ) {
             Ok(change) => {
-                delivery.change = Some(change.clone());
-                Ok(change)
+                delivery.change = Some(change);
+                CallOutcome::default()
             }
             // A secret file in what the commit records: nothing is committed.
-            Err(e) if e.is_blocked_secret() => Err(Box::new(CallOutcome::blocked(BLOCKED_SECRET))),
+            Err(e) if e.is_blocked_secret() => CallOutcome::blocked(BLOCKED_SECRET),
             Err(e) => {
-                tracing::warn!(error = %e, "could not commit the reviewed work for delivery");
-                Err(Box::new(CallOutcome::failed("git_action.failed")))
+                tracing::warn!(error = %e, "could not commit the work before its checks");
+                CallOutcome::failed("git_action.failed")
             }
         }
+    }
+
+    /// The verified, reviewed change to deliver: the recorded commit, while the worktree still
+    /// matches it. A change made after the review (or no recorded change at all) fails closed;
+    /// it is never committed or shipped here. (The effect dispatch checks the checkout again;
+    /// this check stops before the premerge tests run on a stale change.)
+    fn delivered_change(
+        &self,
+        w: &Workflows,
+        wf: &WorkflowRow,
+        delivery: &Delivery,
+    ) -> Option<Value> {
+        let Some(change) = &delivery.change else {
+            tracing::warn!("delivery has no verified, reviewed commit");
+            return None;
+        };
+        if !w.cloud_checkout_matches(wf, change) {
+            tracing::warn!("the worktree changed after the review: nothing is delivered");
+            return None;
+        }
+        Some(change.clone())
     }
 
     fn git_action(&self, ctx: &StepContext<'_>, key: &str, delivery: &mut Delivery) -> CallOutcome {
@@ -924,9 +950,8 @@ Return a JSON object with:
                 {
                     return CallOutcome::blocked("git_action.requires_approval");
                 }
-                let change = match self.reviewed_change(ctx, &w, wf, delivery) {
-                    Ok(change) => change,
-                    Err(outcome) => return *outcome,
+                let Some(change) = self.delivered_change(&w, wf, delivery) else {
+                    return CallOutcome::failed("git_action.failed");
                 };
                 match w.cloud_deliver(wf, &change, || ctx.cancel.is_cancelled()) {
                     Ok(true) => return CallOutcome::default(),

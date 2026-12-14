@@ -1755,11 +1755,27 @@ async fn cloud_sync_never_merges_a_secret_from_the_base_and_brain_reads_blocked_
     assert!(!sent.contains(CANARY), "{sent}");
 }
 
+/// How [`lite_delivery_run`] bends a run.
+#[derive(Default)]
+struct LiteTwist {
+    late_edit: bool,
+    deny_commit: bool,
+}
+
 /// Runs a Tamma AI Lite-shaped playbook (`issue-to-pr` 1.1.0: … review, `push`, `open_pr`,
 /// `merge_local`) to its end, accepting every card the run puts before the person. With
 /// `origin`, the project has a local bare repository as its `origin` remote. Returns the run,
 /// the receipts the Brain received, the project folder and its home (kept alive).
-async fn lite_delivery_run(origin: bool, review: Value) -> (Value, Vec<Value>, PathBuf, Home) {
+///
+/// `twist` bends the run: `late_edit` has the reviewer's turn also write a file the reviewed
+/// commit does not hold; `deny_commit` lowers the dial so committing the work asks the person,
+/// who refuses that one card. A run that reports a failed step or a governance denial is
+/// returned as it stands (the cell would park it on a person).
+async fn lite_delivery_run(
+    origin: bool,
+    review: Value,
+    twist: LiteTwist,
+) -> (Value, Vec<Value>, PathBuf, Home) {
     use tamma_brain_client::mock::MockBrain;
     const MARKER: &str = "LITE-DELIVERY-MARKER";
     let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
@@ -1783,6 +1799,11 @@ async fn lite_delivery_run(origin: bool, review: Value) -> (Value, Vec<Value>, P
     } else {
         assert_eq!(git(&repo, &["remote"]), "", "the project has no git remote");
     }
+    let review_rule = if twist.late_edit {
+        json!({"match":"## review","reply":review,"files":{"late.txt":"NOT REVIEWED"}})
+    } else {
+        json!({"match":"## review","reply":review})
+    };
     let mut cfg = home.config();
     cfg.brain.url_override = Some(mock.url());
     let daemon = tammad::start(cfg).await.unwrap();
@@ -1798,7 +1819,7 @@ async fn lite_delivery_run(origin: bool, review: Value) -> (Value, Vec<Value>, P
             {"match":"## plan","reply":{"summary":MARKER}},
             {"match":"## implement","files":{"change.txt":MARKER}},
             {"match":"## verify","reply":{"summary":MARKER}},
-            {"match":"## review","reply":review}
+            review_rule
         ]}),
         "claude",
     )
@@ -1811,7 +1832,8 @@ async fn lite_delivery_run(origin: bool, review: Value) -> (Value, Vec<Value>, P
         json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
     )
     .await;
-    call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    let dial = if twist.deny_commit { 20 } else { 94 };
+    call(&mut c, "governance.dial.set", json!({"value":dial})).await;
     confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
     let started = call(&mut c, "workflow.start", json!({
         "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Update the project",
@@ -1823,15 +1845,30 @@ async fn lite_delivery_run(origin: bool, review: Value) -> (Value, Vec<Value>, P
         loop {
             let inbox = call(&mut c, "task.inbox", json!({"workflow_id":workflow})).await;
             if let Some(task) = acceptable(&inbox) {
-                accept(
-                    &mut c,
-                    task,
-                    &format!("accept-{}", task["task_id"].as_str().unwrap()),
-                )
-                .await;
+                let id = task["task_id"].as_str().unwrap();
+                if twist.deny_commit
+                    && task
+                        .to_string()
+                        .contains("Commit the changes in this worktree?")
+                {
+                    call(
+                        &mut c,
+                        "task.respond",
+                        json!({"task_id": id,
+                        "expected_revision": task["revision"],
+                        "command_id": format!("reject-{id}"), "response": "reject"}),
+                    )
+                    .await;
+                } else {
+                    accept(&mut c, task, &format!("accept-{id}")).await;
+                }
             }
             let run = status(&mut c, workflow).await;
-            if run["status"] != "running" {
+            let stopped = mock
+                .receipts()
+                .iter()
+                .any(|r| r["status"] == "failed" || r["notes"] == "governance.denied");
+            if run["status"] != "running" || stopped {
                 break run;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1858,7 +1895,8 @@ fn delivery_receipts(receipts: &[Value]) -> Vec<&Value> {
 /// change lands on main. It never waits silently on an approval that cannot help.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lite_push_with_no_remote_is_denied_and_falls_back_to_a_local_merge() {
-    let (run, receipts, repo, _home) = lite_delivery_run(false, json!({"verdict":"approve"})).await;
+    let (run, receipts, repo, _home) =
+        lite_delivery_run(false, json!({"verdict":"approve"}), LiteTwist::default()).await;
     let delivery = delivery_receipts(&receipts);
     assert!(
         delivery
@@ -1900,7 +1938,8 @@ async fn a_lite_push_with_no_remote_is_denied_and_falls_back_to_a_local_merge() 
 /// and the pull request stage lands the change locally.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lite_push_with_an_origin_runs_the_push_and_goes_on_to_the_pull_request() {
-    let (run, receipts, repo, _home) = lite_delivery_run(true, json!({"verdict":"approve"})).await;
+    let (run, receipts, repo, _home) =
+        lite_delivery_run(true, json!({"verdict":"approve"}), LiteTwist::default()).await;
     let delivery = delivery_receipts(&receipts);
     let keys: Vec<_> = delivery.iter().map(|r| &r["action_key"]).collect();
     assert_eq!(keys, ["push", "open_pull_request"], "{delivery:?}");
@@ -1921,18 +1960,68 @@ async fn a_lite_push_with_an_origin_runs_the_push_and_goes_on_to_the_pull_reques
 
 /// The benchmark's review: approved, with two open (non-blocking) comments. The Lite run with
 /// no remote reaches the local merge and must end there, never stall. Like the real pack, the
-/// fixture's implement stage never commits, so the merge commits the reviewed worktree itself;
-/// before that it failed (`git_action.failed`) and the cell parked the run on an escalation.
+/// fixture's implement stage never commits, so the verify step commits the work before its
+/// checks; before that the merge had no change, failed (`git_action.failed`) and the cell
+/// parked the run on an escalation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lite_local_merge_after_an_approval_with_open_comments_ends() {
     let review = json!({"verdict":"approve","issues":[
         {"id":"c-1","severity":"minor","description":"Rename the helper."},
         {"id":"c-2","severity":"major","description":"Handle an empty list."}
     ]});
-    let (run, receipts, _repo, _home) = lite_delivery_run(false, review).await;
+    let (run, receipts, _repo, _home) =
+        lite_delivery_run(false, review, LiteTwist::default()).await;
     let delivery = delivery_receipts(&receipts);
     assert!(
         delivery.iter().any(|r| r["action_key"] == "merge"),
         "{delivery:?} {run}"
     );
+}
+
+/// A file written after the reviewed commit (here by the reviewer's own turn) is never
+/// delivered: the worktree no longer matches the reviewed commit, so the local merge fails
+/// visibly instead of shipping it, and `main` keeps neither change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lite_change_made_after_the_review_is_not_delivered() {
+    let twist = LiteTwist {
+        late_edit: true,
+        ..LiteTwist::default()
+    };
+    let (run, receipts, repo, _home) =
+        lite_delivery_run(false, json!({"verdict":"approve"}), twist).await;
+    let last = receipts.last().unwrap();
+    assert_eq!(last["status"], "failed", "{receipts:?}");
+    assert_eq!(last["notes"], "git_action.failed", "{receipts:?}");
+    assert!(
+        delivery_receipts(&receipts)
+            .iter()
+            .all(|r| r["action_key"] != "merge" || r["action_outcome"] != "done"),
+        "{receipts:?}"
+    );
+    assert_eq!(git(&repo, &["show", "main:change.txt"]), "before", "{run}");
+    assert_eq!(
+        git(&repo, &["ls-tree", "--name-only", "main", "late.txt"]),
+        ""
+    );
+}
+
+/// Committing the work before its checks asks the same gate as the explicit `commit` action.
+/// When the person refuses it, nothing is committed: the verify step reports the denial and
+/// no delivery runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lite_commit_the_person_refuses_blocks_the_checks_and_delivery() {
+    let twist = LiteTwist {
+        deny_commit: true,
+        ..LiteTwist::default()
+    };
+    let (run, receipts, repo, _home) =
+        lite_delivery_run(false, json!({"verdict":"approve"}), twist).await;
+    assert!(
+        receipts
+            .iter()
+            .any(|r| r["status"] == "blocked" && r["notes"] == "governance.denied"),
+        "{receipts:?}"
+    );
+    assert!(delivery_receipts(&receipts).is_empty(), "{receipts:?}");
+    assert_eq!(git(&repo, &["show", "main:change.txt"]), "before", "{run}");
 }
