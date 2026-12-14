@@ -728,8 +728,9 @@ impl Syntax {
 
 /// The test cases a run of changed lines declares (`syntax`: the file's). A Rust `#[test]`
 /// takes its name from the `fn` that follows it; a C#/JVM test attribute from the method after
-/// it (`attribute_case_name`), read with comments taken out and a block comment carried across
-/// lines, so a commented-out test declares nothing; other runners from the marker line
+/// it (`attribute_case_name`) and a Spock feature from its string name, read with comments
+/// taken out and a block comment carried across lines, so a commented-out test declares
+/// nothing (any other marker in those files reads as before); other runners from the marker line
 /// (`it("…")`, `def test_…`), where in JS/TS, Python, Go and Ruby the C#/JVM markers start
 /// nothing (`jvm_or_csharp_only_marker`). `hunks`: where each hunk starts in `lines`. This is a
 /// line-based reading: a test inside `#if false`, a raw string or a template, or inside a
@@ -792,7 +793,13 @@ fn cases(lines: &[String], hunks: &[usize], syntax: Syntax) -> Vec<Case> {
                     name: attribute_case_name(&code[hunk_start..n], t, &code[n + 1..end]),
                     line: t.clone(),
                 });
+            } else if let Some(name) = spock_feature(t) {
+                out.push(Case {
+                    name: Some(name),
+                    line: t.clone(),
+                });
             } else if trusted::test_markers(t) > 0 {
+                // Every other marker reads as before (ScalaTest and Kotest `test("…")`, …).
                 out.push(Case {
                     name: name_of(t),
                     line: t.clone(),
@@ -808,6 +815,19 @@ fn cases(lines: &[String], hunks: &[usize], syntax: Syntax) -> Vec<Case> {
         }
     }
     out
+}
+
+/// The name of a Spock feature method declared on `t` (`def "AC-1 x"() {`): a method named
+/// by a string, which only a Spock specification declares.
+fn spock_feature(t: &str) -> Option<String> {
+    static SPOCK: OnceLock<Regex> = OnceLock::new();
+    let re = SPOCK.get_or_init(|| {
+        Regex::new(r#"^def\s+(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')\s*\("#)
+            .expect("Spock feature pattern")
+    });
+    re.captures(t)
+        .and_then(|c| c.get(1).or_else(|| c.get(2)))
+        .map(|m| m.as_str().to_owned())
 }
 
 /// A line `trusted::test_markers` counts only for its C#/JVM syntax (`@Test…`, `[Fact…`,
@@ -4327,6 +4347,96 @@ mod tests {
             &["\u{feff}[Fact]", "public void AC_1_sorts() {}"],
         );
         assert!(names_criterion("AC-1", &c), "{c:?}");
+    }
+
+    /// JVM test styles without annotations are still read: removing one is a removed test, and
+    /// its name names a criterion.
+    #[test]
+    fn jvm_tests_without_annotations_are_still_counted() {
+        for (file, line) in [
+            (
+                "src/test/scala/SortSpec.scala",
+                "test(\"AC-1 sorts numbers first\") {",
+            ),
+            (
+                "src/test/scala/SortSpec.scala",
+                "it(\"AC-1 sorts numbers first\") {",
+            ),
+            (
+                "src/test/kotlin/SortTest.kt",
+                "test(\"AC-1 sorts numbers first\") {",
+            ),
+            (
+                "src/test/groovy/SortSpec.groovy",
+                "def \"AC-1 sorts numbers first\"() {",
+            ),
+            (
+                "src/test/groovy/SortSpec.groovy",
+                "def 'AC-1 sorts numbers first'() {",
+            ),
+        ] {
+            let gone = test_diff(&diff(file, false, &[], &[line, "}"]), &[]);
+            assert_eq!(gone.removed_tests, 1, "{file} {line}: {gone:?}");
+            let c = test_diff(&diff(file, false, &[line, "}"], &[]), &[]).added_cases;
+            assert_eq!(c.len(), 1, "{file} {line}: {c:?}");
+            assert!(names_criterion("AC-1", &c[0]), "{file} {line}: {c:?}");
+        }
+        // A Spock feature in a comment is not one, nor is a call with a string argument.
+        for line in [
+            "// def \"AC-1 x\"() {",
+            "def x = \"AC-1\"",
+            "log.info(\"AC-1\")",
+        ] {
+            let c = test_diff(
+                &diff("src/test/groovy/SortSpec.groovy", false, &[line], &[]),
+                &[],
+            )
+            .added_cases;
+            assert!(c.is_empty(), "{line}: {c:?}");
+        }
+    }
+
+    /// No C#/JVM file counts fewer tests than reading each line's own marker did before
+    /// (`trusted::test_markers`): attribute reading only adds.
+    #[test]
+    fn attribute_files_count_at_least_the_marker_lines() {
+        let corpus = [
+            "[Fact]",
+            "public void A() {}",
+            "[Theory]",
+            "[InlineData(1)]",
+            "public void B(int n) {}",
+            "[Fact(Skip = \"later\")]",
+            "public void C() {}",
+            "@Test",
+            "void d() {}",
+            "@TestFactory",
+            "Stream<DynamicTest> e() { return null; }",
+            "@Test fun f() {}",
+            "test(\"g\") {",
+            "}",
+            "it(\"h\") {",
+            "}",
+            "it.each([1])(\"i\")",
+            "test.each([1])(\"j\")",
+            "await test(\"k\")",
+            "def test_l(): pass",
+            "func TestM(t *testing.T) {}",
+        ];
+        let lines: Vec<String> = corpus.iter().map(|l| (*l).to_owned()).collect();
+        let before = lines
+            .iter()
+            .filter(|l| trusted::test_markers(l.trim_start()) > 0)
+            .count();
+        for ext in ["cs", "java", "kt", "kts", "scala", "groovy"] {
+            let syntax = Syntax::of(&format!("src/test/T.{ext}"));
+            assert_eq!(syntax, Syntax::Attributes, "{ext}");
+            let now = cases(&lines, &[0], syntax).len();
+            assert!(now >= before, "{ext}: {now} < {before}");
+        }
+        // Unknown languages read exactly as before.
+        let now = cases(&lines, &[0], Syntax::of("Tests/T.swift")).len();
+        assert_eq!(now, before);
     }
 
     #[test]
