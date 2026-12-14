@@ -229,20 +229,34 @@ pub(super) fn relay_stdin() -> std::io::Result<OwnedFd> {
 mod tests {
     use super::*;
 
+    /// A pipe whose ends close at exec. Other tests in this binary start processes: a child
+    /// forked meanwhile holds both ends only until it execs, not for its whole life.
+    fn pipe_closed_at_exec() -> (OwnedFd, OwnedFd) {
+        use nix::fcntl::{fcntl, FcntlArg, FdFlag};
+        let (read, write) = nix::unistd::pipe().unwrap();
+        for fd in [&read, &write] {
+            fcntl(fd.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
+        }
+        (read, write)
+    }
+
     #[test]
     fn stderr_left_in_the_pipe_is_relayed_and_an_unheld_pipe_needs_no_relay() {
-        let (read, write) = nix::unistd::pipe().unwrap();
+        let (read, write) = pipe_closed_at_exec();
         let mut w = std::fs::File::from(write);
         w.write_all(b"x").unwrap();
         drop(w);
-        let stop = AtomicBool::new(true);
+        // Not stopping: the relay waits for the pipe's end instead of polling once. A child
+        // forked while the write end was open holds it until it execs; with `stop` set, a
+        // single empty poll in that window handed the pipe back (seen on Linux CI).
+        let stop = AtomicBool::new(false);
         // Every writer closed: the relay reads to the end, nothing is handed off.
         assert!(relay_until_stopped(read, &stop).is_none());
     }
 
     #[test]
     fn a_pipe_still_held_comes_back_once_stopped() {
-        let (read, write) = nix::unistd::pipe().unwrap();
+        let (read, write) = pipe_closed_at_exec();
         let stop = AtomicBool::new(true);
         let held = relay_until_stopped(read, &stop);
         assert!(held.is_some(), "a writer still holds the pipe");

@@ -1176,6 +1176,8 @@ pub enum Scripted {
     /// A contract-valid Review of the request's exact subject with top-level fields merged from
     /// the given JSON object (e.g. `summary`, `verdict`, `issues`, `acceptedVisualFindings`).
     ReviewPatch(Value),
+    /// The turn panics with this message (a bug in a stage, not a failed provider call).
+    Panic(String),
 }
 
 /// Deterministic agent: per-document-type queues, falling back to contract-valid defaults
@@ -1397,6 +1399,7 @@ impl Agent for ScriptedAgent {
             .and_then(VecDeque::pop_front);
         let (body, raw) = match next {
             Some(Scripted::Fail(e)) => return Err(e),
+            Some(Scripted::Panic(message)) => panic!("{message}"),
             Some(Scripted::Raw(raw)) => (extract_json_object(&raw), raw),
             Some(Scripted::Body(b)) => (Some(b.clone()), b.to_string()),
             Some(Scripted::Review { verdict, issues }) => {
