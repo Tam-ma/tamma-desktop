@@ -92,7 +92,19 @@ pub(super) async fn world() -> World {
     world_with(None).await
 }
 
+/// [`world`] with a workspace for the runs' managed checkouts.
+pub(super) async fn world_with_checkouts() -> World {
+    world_built(None, true).await
+}
+
 async fn world_with(decisions: Option<Arc<dyn tamma_decide::DecisionEngine>>) -> World {
+    world_built(decisions, false).await
+}
+
+async fn world_built(
+    decisions: Option<Arc<dyn tamma_decide::DecisionEngine>>,
+    checkouts: bool,
+) -> World {
     let dir = tempfile::tempdir().unwrap();
     let root = tamma_core::StateRoot::open(&dir.path().join("state")).unwrap();
     let mut cfg = crate::DaemonConfig::new(root);
@@ -105,6 +117,14 @@ async fn world_with(decisions: Option<Arc<dyn tamma_decide::DecisionEngine>>) ->
     cfg.workflows.requirements.gate_work = false;
     if let Some(decisions) = decisions {
         cfg.workflows.ports.decisions = decisions;
+    }
+    if checkouts {
+        cfg.workflows.ports.workspace = Some(Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(
+                dir.path().join("worktrees"),
+            ))
+            .unwrap(),
+        ));
     }
     tamma_workflows::tutorial::testing::seed_finished(&cfg.workflows.dir).unwrap();
     let hub = Arc::new(

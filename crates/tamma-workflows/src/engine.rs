@@ -7162,6 +7162,18 @@ impl Workflows {
         self.authorize_cloud_action_inner(workflow, action, None, title, cancelled)
     }
 
+    /// The project's checks pinned at the run's base commit, as a local stage turn pins them
+    /// ([`Self::approval_policy`]): a confirmed check whose script, hooks or files an agent
+    /// changed since then no longer matches its pin. `None` without a managed checkout.
+    pub fn cloud_check_pin(
+        &self,
+        wf: &WorkflowRow,
+    ) -> Option<tamma_providers::project_checks::ProjectChecks> {
+        let ws = self.cfg.ports.workspace.as_ref()?;
+        let record = existing_checkout(ws, wf).ok().flatten()?;
+        crate::check_pin::for_run(ws, &record)
+    }
+
     /// [`Self::authorize_cloud_action`] for an action the rules classified from what one
     /// concrete call would do, at the level they gave it (a confirmed project check is
     /// `test.run` at 30; an unconfirmed command `shell.run.local` at 85). Every other rule is

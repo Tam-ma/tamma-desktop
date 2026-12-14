@@ -110,6 +110,30 @@ impl DaemonExecutor {
         self.allowed_until(ctx.cancel, action, title)
     }
 
+    /// [`Self::allowed`] for an action the rules classified, at the level they gave it.
+    fn allowed_at_level(
+        &self,
+        ctx: &StepContext<'_>,
+        action: &str,
+        level: u8,
+        title: &str,
+    ) -> bool {
+        self.workflows.upgrade().is_some_and(|w| {
+            w.authorize_cloud_action_at_level(self.workflow.as_ref(), action, level, title, || {
+                ctx.cancel.is_cancelled()
+            })
+            .unwrap_or(false)
+        })
+    }
+
+    /// The project's checks pinned at this run's base commit (`None` without a checkout).
+    fn check_pin(&self) -> Option<tamma_providers::project_checks::ProjectChecks> {
+        match (self.workflows.upgrade(), self.workflow.as_ref()) {
+            (Some(w), Some(wf)) => w.cloud_check_pin(wf),
+            _ => None,
+        }
+    }
+
     fn allowed_until(
         &self,
         cancel: &tokio_util::sync::CancellationToken,
@@ -408,6 +432,9 @@ Return a JSON object with:
             // tool argument against the same path and command rules as local implementation.
             worktree_edits: permissions.write,
             commands,
+            // The project's checks pinned at the run's base commit, as a local stage turn pins
+            // them: a confirmed check whose script the agent changed is no longer `test.run`.
+            project_checks: self.check_pin(),
             // A step's agent never puts itself to sleep.
             workflow_step: true,
             // The secret scan's approved hosts, caller-info lists and this computer's HMACs.
@@ -567,7 +594,7 @@ Return a JSON object with:
         if checks.is_empty()
             || checks.len() > 16
             || confirmed.is_empty()
-            // Only confirmed commands run below: what the rules call `test.run`, gated here.
+            // Each confirmed check is also gated below as what it runs.
             || !self.allowed(ctx, "tool:test_run", "Run the project checks?")
             || !self.ensure_worktree(ctx)
         {
@@ -575,6 +602,13 @@ Return a JSON object with:
         }
         let Some(root) = self.worktree.get() else {
             return CallOutcome::blocked("verify_gate.no_workspace");
+        };
+        // What a check may run, read-only, as the step's own shell calls are read.
+        let check_policy = tamma_providers::approvals::ReadPolicy {
+            commands: confirmed.clone(),
+            project_checks: self.check_pin(),
+            workflow_step: true,
+            ..Default::default()
         };
         let matches_commit = || match (&delivery.change, self.workflows.upgrade(), &self.workflow) {
             (Some(change), Some(w), Some(wf)) => w.cloud_checkout_matches(wf, change),
@@ -608,6 +642,30 @@ Return a JSON object with:
                 return CallOutcome::blocked("verify_gate.unknown_check");
             };
             if !confirmed.contains(&argv) || ctx.cancel.is_cancelled() {
+                return CallOutcome::blocked("governance.denied");
+            }
+            // Gated as what it runs: a confirmed check unchanged since the run's base commit is
+            // `test.run`; a build, or a check whose pinned script or hooks changed, is not.
+            let Some((action, level)) = shlex::try_join(argv.iter().map(String::as_str))
+                .ok()
+                .and_then(|command| {
+                    shell_gate(
+                        &check_policy,
+                        Some(root),
+                        &ApprovalRequest {
+                            request_id: "verify-check".into(),
+                            tool_name: "Bash".into(),
+                            input: serde_json::json!({ "command": command }),
+                            tool_use_id: None,
+                            suggestions: None,
+                            tool_set: None,
+                        },
+                    )
+                })
+            else {
+                return CallOutcome::blocked("governance.denied");
+            };
+            if !self.allowed_at_level(ctx, &action, level, "Run this project check?") {
                 return CallOutcome::blocked("governance.denied");
             }
             let output = run_bounded(root, &argv, ctx, &self.agent_pids);
@@ -1731,41 +1789,38 @@ fn decide_tool_call(
     if policy.sleep_refused(request) {
         return ApprovalDecision::deny(tamma_providers::turns::WORKFLOW_SLEEP_REFUSAL);
     }
-    let Some(classified) =
-        bounded_classification(policy, scope, request).filter(|_| !cancel.is_cancelled())
-    else {
-        return ApprovalDecision::deny("Outside the approved project worktree or commands.");
+    let outside = || ApprovalDecision::deny("Outside the approved project worktree or commands.");
+    if cancel.is_cancelled() {
+        return outside();
+    }
+    // A command is decided at the level of what it is ([`shell_gate`]); an edit or a read at
+    // its tool's action.
+    let (action, level, title) = match request.tool_name.as_str() {
+        "Bash" => match shell_gate(policy, scope, request) {
+            Some((action, level)) => (action, Some(level), "Run this project command?"),
+            None => return outside(),
+        },
+        tool => {
+            if bounded_classification(policy, scope, request).is_none() {
+                return outside();
+            }
+            match tool {
+                "Write" | "Edit" | "MultiEdit" => (
+                    "tool:file_write".to_owned(),
+                    None,
+                    "Apply this edit in the project worktree?",
+                ),
+                _ => ("tool:file_read".to_owned(), None, "Read this project file?"),
+            }
+        }
     };
     let authorized = |w: Arc<Workflows>| {
         let cancelled = || cancel.is_cancelled();
-        match request.tool_name.as_str() {
-            "Write" | "Edit" | "MultiEdit" => w.authorize_cloud_action(
-                workflow,
-                "tool:file_write",
-                "Apply this edit in the project worktree?",
-                cancelled,
-            ),
-            // A command is decided at the level of what it is, as a local turn decides it
-            // (`ReadPolicy::baseline_of`): the rules' winning action for the whole command
-            // line (its highest part), at the level they gave it. A confirmed project check is
-            // `test.run` (30); an unconfirmed command or a script is `shell.run.local` (85).
-            "Bash" => {
-                let winning = tamma_decide::decision::DecisionModule::with_rules(policy.dial)
-                    .preview(&classified);
-                w.authorize_cloud_action_at_level(
-                    workflow,
-                    &winning.action_id,
-                    winning.level,
-                    "Run this project command?",
-                    cancelled,
-                )
+        match level {
+            Some(level) => {
+                w.authorize_cloud_action_at_level(workflow, &action, level, title, cancelled)
             }
-            _ => w.authorize_cloud_action(
-                workflow,
-                "tool:file_read",
-                "Read this project file?",
-                cancelled,
-            ),
+            None => w.authorize_cloud_action(workflow, &action, title, cancelled),
         }
         .unwrap_or(false)
     };
@@ -1799,6 +1854,58 @@ fn within_bounds(
 ) -> bool {
     bounded_classification(policy, scope, request).is_some()
 }
+
+/// The action and level a Tamma AI step's shell call is gated at; `None` outside the step's
+/// bounds ([`bounded_classification`]). It is the rules' winning action for the whole command
+/// line (its highest part) at the level they gave it, as a local turn decides it
+/// (`ReadPolicy::baseline_of`). A confirmed check (`test.run`) keeps its lower level only while
+/// every confirmed command it can be is a pinned project check whose script, hooks and files
+/// are unchanged since the run's base commit: otherwise it may run code the agent wrote, and
+/// it is gated at least at `shell.run`'s level.
+fn shell_gate(
+    policy: &tamma_providers::approvals::ReadPolicy,
+    scope: Option<&std::path::Path>,
+    request: &ApprovalRequest,
+) -> Option<(String, u8)> {
+    use tamma_decide::decision::DecisionModule;
+    use tamma_providers::project_checks::Verdict;
+    let classified = bounded_classification(policy, scope, request)?;
+    let winning = DecisionModule::with_rules(policy.dial).preview(&classified);
+    if winning.action_id != TEST_RUN {
+        return Some((winning.action_id, winning.level));
+    }
+    // The same call with only the confirmed commands that are unchanged pinned checks.
+    let unchanged = |argv: &Vec<String>| {
+        scope
+            .zip(policy.project_checks.as_ref())
+            .and_then(|(root, pin)| pin.verify(root, argv))
+            == Some(Verdict::Unchanged)
+    };
+    let pinned_only = tamma_providers::approvals::ReadPolicy {
+        commands: policy
+            .commands
+            .iter()
+            .filter(|a| unchanged(a))
+            .cloned()
+            .collect(),
+        ..policy.clone()
+    };
+    let strict = DecisionModule::with_rules(policy.dial)
+        .preview(&pinned_only.classify_decision("", "", scope, request));
+    if strict.action_id == TEST_RUN {
+        return Some((strict.action_id, strict.level));
+    }
+    Some(if strict.level >= SHELL_RUN_LEVEL {
+        (strict.action_id, strict.level)
+    } else {
+        ("shell.run".to_owned(), SHELL_RUN_LEVEL)
+    })
+}
+
+/// The matrix action of a confirmed project check.
+const TEST_RUN: &str = "test.run";
+/// `shell.run`'s level: what a command the rules cannot vouch for is gated at.
+const SHELL_RUN_LEVEL: u8 = 85;
 
 /// The rules' classification of a call [`within_bounds`] admits; `None` for any other call.
 fn bounded_classification(
