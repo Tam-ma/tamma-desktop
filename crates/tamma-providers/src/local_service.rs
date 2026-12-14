@@ -937,9 +937,12 @@ mod tests {
         // 10. No listener on a free generic port. One plain GET reaches nothing and runs
         // (gridcalc v0.1.54 ask 25); a write, or a request that waits or retries for a server
         // to come up, stays `net.request.internal` (90) with `ident_result = no_listener`.
-        let gone = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .map(|a| a.port())
+        // Free now and below every OS's ephemeral range (Linux 32768+, macOS and Windows
+        // 49152+), so no other test in this binary is handed it by a `bind(":0")` while this
+        // one runs. A port released from `bind(":0")` was, and the live "free now" check then
+        // found it taken.
+        let gone = (21_000..22_000)
+            .find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
             .unwrap();
         let none = classify_shell_with_probe(
             &probe,
