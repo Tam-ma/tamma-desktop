@@ -614,6 +614,8 @@ Return a JSON object with:
         let mut lint: Option<bool> = None;
         let mut build_ok = true;
         let mut report = String::new();
+        // A gate where every requested check was skipped ran nothing: it proves nothing.
+        let mut ran = false;
         delivery.check_output.clear();
         for check in checks.iter().take(16) {
             let configured = match check.as_str() {
@@ -647,6 +649,7 @@ Return a JSON object with:
             if !confirmed.contains(&argv) || ctx.cancel.is_cancelled() {
                 return CallOutcome::blocked("governance.denied");
             }
+            ran = true;
             let output = run_bounded(root, &argv, ctx, &self.agent_pids);
             let passed = output.passed();
             delivery.check_output.push_str(&output.output_tail);
@@ -669,6 +672,9 @@ Return a JSON object with:
                 &mut tests
             };
             *slot = Some(slot.unwrap_or(true) && passed);
+        }
+        if !ran {
+            return CallOutcome::blocked("verify_gate.nothing_ran");
         }
         if !matches_commit() {
             return CallOutcome::failed("verify_gate.changed_checkout");

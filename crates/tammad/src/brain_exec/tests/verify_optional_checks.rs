@@ -138,8 +138,7 @@ async fn a_check_the_project_cannot_name_still_blocks() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_build_command_that_is_set_must_be_confirmed_and_well_formed() {
-    // Set but not confirmed: denied, as any unconfirmed check.
+async fn a_build_command_that_is_set_but_unconfirmed_is_denied() {
     let mut params = node_checks(&["true", "test"]);
     params["build_command"] = json!(["true", "build"]);
     let (outcome, verified, _) = verify(params, &["build", "test", "lint"]).await;
@@ -148,12 +147,29 @@ async fn a_build_command_that_is_set_must_be_confirmed_and_well_formed() {
         (CallStatus::Blocked, Some("governance.denied"))
     );
     assert!(!verified);
-    // Set but unreadable: not taken for a project without a build step.
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_command_that_is_set_but_unreadable_still_blocks() {
+    // Set, but not an argv: not taken for a project without a build step.
     let mut params = node_checks(&["true", "test"]);
     params["build_command"] = json!("npm run build");
-    let (outcome, _, _) = verify(params, &["build", "test", "lint"]).await;
+    let (outcome, verified, _) = verify(params, &["build", "test", "lint"]).await;
     assert_eq!(
         (outcome.status, outcome.note.as_deref()),
         (CallStatus::Blocked, Some("verify_gate.unknown_check"))
     );
+    assert!(!verified);
+}
+
+/// Shepherd review of #817: a gate whose every requested check was skipped ran nothing and
+/// proves nothing. It blocks, as it did before a build could be skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gate_that_ran_no_check_blocks() {
+    let (outcome, verified, _) = verify(node_checks(&["true", "test"]), &["build"]).await;
+    assert_eq!(
+        (outcome.status, outcome.note.as_deref()),
+        (CallStatus::Blocked, Some("verify_gate.nothing_ran"))
+    );
+    assert!(!verified);
 }
