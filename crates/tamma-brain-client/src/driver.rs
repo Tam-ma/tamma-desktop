@@ -1386,6 +1386,15 @@ mod tests {
         );
         let plain = PendingHuman::from_directive("run-1", wait()).with_local_note(None);
         assert_eq!(plain.question, "Allow one more repair round?");
+        // A note with nothing to show adds nothing, not even the blank line.
+        for blank in ["", " \n\t ", "\u{7}\u{1b}"] {
+            let pending =
+                PendingHuman::from_directive("run-1", wait()).with_local_note(Some(blank));
+            assert_eq!(
+                pending.question, "Allow one more repair round?",
+                "{blank:?}"
+            );
+        }
     }
 
     #[tokio::test]

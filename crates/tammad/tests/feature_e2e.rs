@@ -1821,6 +1821,8 @@ async fn lite_delivery_run(
         stages.truncate(verify + 1);
     }
     mock.set_playbook("issue-to-pr", stages, MARKER);
+    // As `issue-to-pr` 1.1.0 routes it: `verify` sends a failure to `repair`; `max_loops` 4.
+    mock.set_playbook_routes("issue-to-pr", &[("verify", "repair")], 4);
     let home = Home::new();
     let mut verify = "const value = require('fs').readFileSync('change.txt','utf8');
                   require('node:assert/strict').equal(value,'LITE-DELIVERY-MARKER');"
@@ -2179,9 +2181,10 @@ async fn a_lite_change_that_fails_its_done_checks_is_repaired_then_merged() {
     assert!(run.get("brain_pending").is_none(), "{run}");
 }
 
-/// When the repair does not fix it and the checks fail again, the Brain asks the person (the
-/// mock allows one repair round, as the cell's loop budget does). The question the person sees
-/// carries what failed, added on this computer; the Brain never received it.
+/// When the repairs do not fix it and the checks keep failing, the Brain asks the person once
+/// the loop budget is spent (`max_loops` 4: two rounds of two loops each, as the cell counts
+/// them). The question the person sees carries what failed, added on this computer; the Brain
+/// never received it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lite_change_still_failing_its_done_checks_asks_the_person_with_what_failed() {
     let twist = LiteTwist {
@@ -2194,8 +2197,9 @@ async fn a_lite_change_still_failing_its_done_checks_asks_the_person_with_what_f
         .iter()
         .filter(|r| r["notes"] == "git_action.premerge_failed")
         .count();
-    assert_eq!(failures, 2, "{receipts:?}");
-    assert_eq!(repair_prompts(&home).len(), 1);
+    assert_eq!(failures, 3, "{receipts:?}");
+    let repairs = repair_prompts(&home);
+    assert_eq!(repairs.len(), 2);
     assert_eq!(git(&repo, &["show", "main:change.txt"]), "before", "{run}");
     let waits = run["brain_pending"].as_array().cloned().unwrap_or_default();
     assert_eq!(waits.len(), 1, "{run}");

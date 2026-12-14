@@ -43,15 +43,19 @@ fn undelivered(
     change: &Value,
     delivery: &mut Delivery,
 ) -> CallOutcome {
-    let Some(failed_checks) = w.cloud_premerge_failures(wf, change) else {
+    let Some((failed_checks, note)) = w.cloud_premerge_failure(wf, change) else {
         return CallOutcome::failed("git_action.failed");
     };
     tracing::warn!(
         ?failed_checks,
         "the change failed its done checks before delivery"
     );
-    if let Some(note) = w.cloud_premerge_note(wf, change) {
-        let _ = w.keep_live_evidence(&wf.workflow_id, "checks", &note);
+    if let Some(note) = note {
+        if w.keep_live_evidence(&wf.workflow_id, "checks", &note)
+            .is_none()
+        {
+            tracing::warn!("could not keep what the done checks say in the run's evidence");
+        }
         delivery.check_output = Zeroizing::new(note.clone());
         delivery.done_checks = Some(Zeroizing::new(note));
     }
@@ -69,6 +73,10 @@ fn project_has_remote(wf: &WorkflowRow) -> Result<bool, String> {
         .map_err(|e| e.to_string())
 }
 
+/// The reason code of the Brain's question once a delivery's done checks failed and the repair
+/// rounds are spent.
+const DONE_CHECKS_FAILED_WAIT: &str = "done_checks_failed";
+
 /// Upper bound for one verification command.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
@@ -84,7 +92,9 @@ struct Delivery {
     checked_tree: Option<String>,
     check_output: Zeroizing<String>,
     /// What the done checks the last delivery attempt failed say (see [`undelivered`]); `None`
-    /// once new work or another delivery attempt starts.
+    /// once another delivery attempt starts. Shown only under the Brain's
+    /// `done_checks_failed` question (see [`DaemonExecutor::wait_note`]), which follows that
+    /// failed attempt.
     done_checks: Option<Zeroizing<String>>,
 }
 
@@ -322,7 +332,6 @@ impl DaemonExecutor {
         }
         if permissions.write || matches!(role, Role::Implementer | Role::Repairer) {
             delivery.change = None;
-            delivery.done_checks = None;
             delivery.checked_tree = None;
             delivery.approved = false;
             delivery.verified = false;
@@ -635,6 +644,9 @@ Return a JSON object with:
         delivery.verified = false;
         delivery.approved = false;
         delivery.checked_tree = None;
+        // What an earlier check or a failed delivery said is stale from here, even when these
+        // checks do not run: a later reviewer or repairer never reads it as this round's.
+        delivery.check_output.clear();
         let confirmed = self.commands();
         if checks.is_empty()
             || checks.len() > 16
@@ -670,7 +682,6 @@ Return a JSON object with:
         let mut lint: Option<bool> = None;
         let mut build_ok = true;
         let mut report = String::new();
-        delivery.check_output.clear();
         for check in checks.iter().take(16) {
             let configured = match check.as_str() {
                 "test" | "tests" => Some(("tests", "test_command")),
@@ -1166,11 +1177,15 @@ impl DaemonExecutor {
 }
 
 impl ExactCallExecutor for DaemonExecutor {
-    /// When the last delivery failed its done checks, what failed, under the Brain's question.
+    /// Under the Brain's `done_checks_failed` question (it follows a delivery whose done
+    /// checks failed), what failed. No other question gets a note.
     fn wait_note(
         &self,
-        _wait: &tamma_brain_client::protocol::AwaitHumanDirective,
+        wait: &tamma_brain_client::protocol::AwaitHumanDirective,
     ) -> Option<String> {
+        if wait.reason_code.as_deref() != Some(DONE_CHECKS_FAILED_WAIT) {
+            return None;
+        }
         let delivery = self.delivery.lock().ok()?;
         delivery.done_checks.as_ref().map(|n| n.to_string())
     }
@@ -2603,6 +2618,116 @@ mod tests {
                 CallStatus::Succeeded
             );
         }
+    }
+
+    fn lone_step(stage: &str) -> tamma_brain_client::protocol::StepDirective {
+        tamma_brain_client::protocol::StepDirective {
+            step_id: format!("{stage}-1"),
+            step_seq: 1,
+            stage_id: stage.into(),
+            pack_version: "p@1".into(),
+            workflow_version: "1".into(),
+            role: Role::Implementer,
+            recommended_tier: tamma_brain_client::protocol::ModelTier::Balanced,
+            compiled_brief: String::new(),
+            acceptance_checks: vec![],
+            exact_calls: vec![],
+            max_retries: 1,
+            directive_hash: "0".repeat(64),
+            expires_at_ms: 0,
+            watermark_id: String::new(),
+        }
+    }
+
+    /// What failed before delivery shows only under the Brain's `done_checks_failed` question.
+    /// A later question (a commit approval, a failed step) never shows it, and each delivery
+    /// attempt drops it, so a later `done_checks_failed` question never shows an older note.
+    #[test]
+    fn the_done_checks_note_shows_only_under_its_question_and_until_the_next_delivery() {
+        use tamma_brain_client::protocol::{AwaitHumanDirective, HumanWaitKind};
+        let exec = DaemonExecutor::new(
+            None,
+            None,
+            Weak::new(),
+            None,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let wait = |reason: &str| AwaitHumanDirective {
+            wait_id: "w".into(),
+            step_seq: 9,
+            stage_id: "merge_local".into(),
+            kind: HumanWaitKind::Escalation,
+            reason_code: Some(reason.into()),
+            question: "?".into(),
+            options: vec![],
+            action_key: None,
+            expires_at_ms: 0,
+            questions: vec![],
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        for key in ["push", "merge", "open_pull_request"] {
+            let directive = lone_step(key);
+            let ctx = StepContext {
+                run_id: "run-1",
+                depth: 0,
+                directive: &directive,
+                cancel: &cancel,
+            };
+            exec.delivery.lock().unwrap().done_checks = Some(Zeroizing::new("WHAT-FAILED".into()));
+            assert_eq!(
+                exec.wait_note(&wait("done_checks_failed")).as_deref(),
+                Some("WHAT-FAILED")
+            );
+            for other in [
+                "action_needs_approval",
+                "stage_exhausted",
+                "retries_exhausted",
+            ] {
+                assert_eq!(exec.wait_note(&wait(other)), None, "{other}");
+            }
+            let mut no_reason = wait("done_checks_failed");
+            no_reason.reason_code = None;
+            assert_eq!(exec.wait_note(&no_reason), None);
+            exec.execute(
+                &ctx,
+                &ExactCall::GitAction {
+                    action_key: key.into(),
+                },
+            );
+            assert_eq!(exec.wait_note(&wait("done_checks_failed")), None, "{key}");
+        }
+    }
+
+    /// The verify gate drops the earlier check output (a failed delivery's note included) even
+    /// when its checks do not run, so the next reviewer or repairer never reads it as this
+    /// round's.
+    #[test]
+    fn a_verify_gate_that_does_not_run_leaves_no_stale_check_output() {
+        let exec = DaemonExecutor::new(
+            None,
+            None,
+            Weak::new(),
+            None,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let directive = lone_step("verify");
+        let ctx = StepContext {
+            run_id: "run-1",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+        exec.delivery.lock().unwrap().check_output = Zeroizing::new("OLD-NOTE".into());
+        let outcome = exec.execute(
+            &ctx,
+            &ExactCall::VerifyGate {
+                gate_id: "g1".into(),
+                required_checks: vec!["tests".into()],
+            },
+        );
+        assert_eq!(outcome.status, CallStatus::Blocked);
+        assert!(exec.delivery.lock().unwrap().check_output.is_empty());
     }
 
     /// A Lite `push` / `merge` stage delivers nothing before the change is verified and
