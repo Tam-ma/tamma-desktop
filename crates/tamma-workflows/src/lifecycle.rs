@@ -1497,8 +1497,30 @@ fn repair_ended(
         json!({
             "outcome": outcome,
             "step_id": crate::ports::lifecycle_step(op_id, &ctx.workflow_id),
+            // The repair turn that ended: a syntax fix or the step again.
+            "kind": repair_kind(
+                run.context.previous.as_ref(),
+                run.context.previous_cut,
+                &run.context.violations,
+                run.repair_attempt,
+            ),
         }),
     )
+}
+
+/// `"syntax"` for a repair turn that only fixes a reply's JSON syntax, `"full"` for one that
+/// runs the step again ([`crate::ports::syntax_repair_applies`]).
+fn repair_kind(
+    previous: Option<&Value>,
+    previous_cut: bool,
+    violations: &[Violation],
+    attempt: u32,
+) -> &'static str {
+    if crate::ports::syntax_repair_applies(previous, previous_cut, violations, attempt) {
+        "syntax"
+    } else {
+        "full"
+    }
 }
 
 /// Aggregated panel verdict.
@@ -2321,6 +2343,24 @@ impl Workflows {
                 }
                 op_annotate(tx, &op_id, &report.violations, None)?;
                 let codes: Vec<&str> = report.violations.iter().map(|v| v.code.as_str()).collect();
+                // The turn asked for: a syntax fix of this reply, or the step again (a failover
+                // to another account shows it no reply, so it is always the step again).
+                let shown = match &body {
+                    Some(_) => None,
+                    None => output["not_json_reply"]
+                        .as_str()
+                        .map(|reply| Value::String(reply.to_owned())),
+                };
+                let kind = if can_failover {
+                    "full"
+                } else {
+                    repair_kind(
+                        shown.as_ref(),
+                        output["not_json_reply_cut"] == true,
+                        &report.violations,
+                        run.repair_attempt + 1,
+                    )
+                };
                 lifecycle_event(
                     tx,
                     "WORKFLOW.LIFECYCLE.REPAIR_REQUESTED",
@@ -2330,6 +2370,7 @@ impl Workflows {
                     json!({
                         "document_type": spec.document_type.wire(),
                         "violation_codes": codes,
+                        "kind": kind,
                     }),
                 )?;
                 run.repair_attempt += 1;
