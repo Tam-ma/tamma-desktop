@@ -72,11 +72,17 @@ fn commands_accept_an_empty_result_and_surface_decoding_and_disconnect_errors() 
         .contains("timed out"));
     // The browser exits: its end closes, and both directions report it.
     drop(peer);
-    assert!(client
+    // Usually the write fails at once. But other tests in this binary start processes, and a
+    // child forked at this moment holds the pipe's read end until it execs, so the write can
+    // land and the client then sees the browser's output end instead. Either is reported.
+    let gone = client
         .send(None, "Page.enable", json!({}))
         .unwrap_err()
-        .message
-        .contains("write failed"));
+        .message;
+    assert!(
+        gone.contains("write failed") || gone.contains("closed while waiting"),
+        "{gone}"
+    );
     let (mut client, peer) = TestPeer::pair();
     let TestPeer { reader, writer } = peer;
     drop(writer);
@@ -177,4 +183,25 @@ fn paused_requests_get_their_origins_header_and_no_other_does() {
     assert_eq!(sent[2]["params"], json!({"requestId":"other-port"}));
     assert_eq!(sent[3]["params"], json!({"requestId":"other-tab"}));
     assert_eq!(sent[3]["sessionId"], "s2");
+}
+
+/// A write the browser's end refuses is reported as a failed write. Pinned with a writer that
+/// always fails, so no other test's child process can hold a pipe open and change the outcome.
+#[test]
+fn a_refused_write_is_reported_as_a_failed_write() {
+    struct Refuses;
+    impl std::io::Write for Refuses {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut client = CdpClient::over_pipe(std::io::empty(), Refuses);
+    let error = client
+        .send(None, "Page.enable", json!({}))
+        .unwrap_err()
+        .message;
+    assert!(error.contains("write failed"), "{error}");
 }
