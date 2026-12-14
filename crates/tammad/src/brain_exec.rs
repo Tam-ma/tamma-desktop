@@ -32,24 +32,34 @@ use zeroize::Zeroizing;
 
 mod triage;
 
-/// Whether the work's project has a git remote to push to. A project git cannot read, or a
-/// run without a project folder, is an error: never taken as "no remote".
 /// Why a delivery did not run. The done checks that run on the commit first (the premerge
-/// check) report their own code, so the Brain and the person see that the change failed its
-/// checks rather than a git error; which checks failed stays in this computer's log.
-fn undelivered(w: &Workflows, wf: &WorkflowRow, change: &Value) -> CallOutcome {
-    match w.cloud_premerge_failures(wf, change) {
-        Some(failed_checks) => {
-            tracing::warn!(
-                ?failed_checks,
-                "the change failed its done checks before delivery"
-            );
-            CallOutcome::failed("git_action.premerge_failed")
-        }
-        None => CallOutcome::failed("git_action.failed"),
+/// check) report their own code, so the Brain sends the change back to repair rather than
+/// retrying a git error. What failed never leaves this computer: the check names, what clears
+/// each and the unmet criteria become the repair turn's check output, and the note the person
+/// sees if the Brain asks them once the repair rounds are spent.
+fn undelivered(
+    w: &Workflows,
+    wf: &WorkflowRow,
+    change: &Value,
+    delivery: &mut Delivery,
+) -> CallOutcome {
+    let Some(failed_checks) = w.cloud_premerge_failures(wf, change) else {
+        return CallOutcome::failed("git_action.failed");
+    };
+    tracing::warn!(
+        ?failed_checks,
+        "the change failed its done checks before delivery"
+    );
+    if let Some(note) = w.cloud_premerge_note(wf, change) {
+        let _ = w.keep_live_evidence(&wf.workflow_id, "checks", &note);
+        delivery.check_output = Zeroizing::new(note.clone());
+        delivery.done_checks = Some(Zeroizing::new(note));
     }
+    CallOutcome::failed("git_action.premerge_failed")
 }
 
+/// Whether the work's project has a git remote to push to. A project git cannot read, or a
+/// run without a project folder, is an error: never taken as "no remote".
 fn project_has_remote(wf: &WorkflowRow) -> Result<bool, String> {
     let repo = wf.params["repo_path"]
         .as_str()
@@ -73,6 +83,9 @@ struct Delivery {
     /// checks). Delivery commits only this tree.
     checked_tree: Option<String>,
     check_output: Zeroizing<String>,
+    /// What the done checks the last delivery attempt failed say (see [`undelivered`]); `None`
+    /// once new work or another delivery attempt starts.
+    done_checks: Option<Zeroizing<String>>,
 }
 
 pub(crate) struct DaemonExecutor {
@@ -309,6 +322,7 @@ impl DaemonExecutor {
         }
         if permissions.write || matches!(role, Role::Implementer | Role::Repairer) {
             delivery.change = None;
+            delivery.done_checks = None;
             delivery.checked_tree = None;
             delivery.approved = false;
             delivery.verified = false;
@@ -896,7 +910,7 @@ Return a JSON object with:
             Ok(true) => CallOutcome::default(),
             // The push range holds a secret file: nothing was sent.
             Err(e) if e.is_blocked_secret() => CallOutcome::blocked(BLOCKED_SECRET),
-            _ => undelivered(&w, wf, &change),
+            _ => undelivered(&w, wf, &change, delivery),
         }
     }
 
@@ -960,6 +974,9 @@ Return a JSON object with:
         if key == "sync" {
             return self.sync_branch(ctx, delivery);
         }
+        if matches!(key, "push" | "merge" | "open_pull_request") {
+            delivery.done_checks = None;
+        }
         if matches!(key, "push" | "merge") {
             return self.deliver_stage(ctx, key, delivery);
         }
@@ -989,7 +1006,7 @@ Return a JSON object with:
                     Ok(true) => CallOutcome::default(),
                     // The push range holds a secret file: nothing was sent.
                     Err(e) if e.is_blocked_secret() => CallOutcome::blocked(BLOCKED_SECRET),
-                    _ => undelivered(&w, wf, &change),
+                    _ => undelivered(&w, wf, &change, delivery),
                 };
             } else if self.allowed(
                 ctx,
@@ -1149,6 +1166,15 @@ impl DaemonExecutor {
 }
 
 impl ExactCallExecutor for DaemonExecutor {
+    /// When the last delivery failed its done checks, what failed, under the Brain's question.
+    fn wait_note(
+        &self,
+        _wait: &tamma_brain_client::protocol::AwaitHumanDirective,
+    ) -> Option<String> {
+        let delivery = self.delivery.lock().ok()?;
+        delivery.done_checks.as_ref().map(|n| n.to_string())
+    }
+
     fn takes_child(&self, workflow_id: &str) -> bool {
         workflow_id == tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID
             && self.workflows.upgrade().is_some_and(|w| w.devruns_ready())

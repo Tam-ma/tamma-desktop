@@ -7474,6 +7474,18 @@ impl Workflows {
         })
     }
 
+    /// What a Tamma AI repair turn is told about the done checks that failed on this change's
+    /// commit before delivery ([`crate::done_gates::premerge_repair_note`]: check names, what
+    /// clears each, unmet criteria by id and text), or `None` when they passed or never ran.
+    pub fn cloud_premerge_note(&self, wf: &WorkflowRow, change: &Value) -> Option<String> {
+        let fresh = self.read(|c| load_workflow(c, &wf.workflow_id)).ok()?;
+        let check = fresh.outputs.get("premerge_check")?;
+        if check["revision"] != change["head"] {
+            return None;
+        }
+        crate::done_gates::premerge_repair_note(check, &fresh.outputs["done_evidence"])
+    }
+
     /// Run the ordinary push and PR effects. A local-only PR result goes through the merge gate.
     pub fn cloud_deliver(
         &self,

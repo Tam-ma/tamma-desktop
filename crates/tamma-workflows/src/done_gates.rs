@@ -2067,6 +2067,73 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
     }
 }
 
+/// How a Tamma AI run is asked to cover each acceptance criterion: the rule the acceptance
+/// check applies, the same for a local run (its plan names a test per criterion).
+pub(crate) const CRITERION_TEST_RULE: &str = "Each acceptance criterion needs a new passing test whose name contains the criterion's id on the line that starts the test (for example `test('AC-1: …', …)` or `fn ac1_…`). A criterion about process or conventions (following a contributing guide, adding no packages, keeping scripts) needs one too: a test that checks what can be checked, such as the package manifest's dependencies and scripts.";
+
+/// What a Tamma AI repair turn (and the person, once the repair rounds are spent) is told when
+/// the done checks failed on a change before delivery: each failed check with what clears it
+/// and, when the acceptance check failed, the criteria still without evidence by id and text.
+/// Never excerpts, code or command output. `premerge` is `outputs.premerge_check`, `evidence`
+/// `outputs.done_evidence`. `None` when the checks did not fail.
+pub(crate) fn premerge_repair_note(premerge: &Value, evidence: &Value) -> Option<String> {
+    const MAX_CHECKS: usize = 16;
+    const MAX_CRITERIA: usize = 24;
+    const MAX_TEXT: usize = 300;
+    let line = |t: &str, max: usize| {
+        let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+        if t.chars().count() > max {
+            format!("{}…", t.chars().take(max).collect::<String>())
+        } else {
+            t
+        }
+    };
+    if premerge["passed"] != false {
+        return None;
+    }
+    let failed: Vec<&str> = premerge["failed_checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .take(MAX_CHECKS)
+        .collect();
+    if failed.is_empty() {
+        return None;
+    }
+    let mut out = String::from(
+        "Tamma's done checks failed on this change before delivery, so nothing was delivered. Fix only what they need.\nFailed checks:",
+    );
+    for id in &failed {
+        let what = DoneGate::parse(id).map_or("Make this check pass.", |g| g.repair().1);
+        out.push_str(&format!("\n- {}: {what}", line(id, 64)));
+    }
+    if failed.contains(&DoneGate::Acceptance.id()) {
+        let missing: Vec<&str> = evidence["criteria_missing"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(MAX_CRITERIA)
+            .collect();
+        if !missing.is_empty() {
+            out.push_str("\nAcceptance criteria with no evidence yet. ");
+            out.push_str(CRITERION_TEST_RULE);
+            for id in missing {
+                let text = evidence["criteria"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|c| c["id"] == id)
+                    .and_then(|c| c["text"].as_str())
+                    .unwrap_or_default();
+                out.push_str(&format!("\n- {}: {}", line(id, 32), line(text, MAX_TEXT)));
+            }
+        }
+    }
+    Some(out)
+}
+
 /// "Not done: tests_on_base, acceptance".
 pub(crate) fn not_done_message(failed: &[String]) -> String {
     if failed.is_empty() {
@@ -4491,5 +4558,68 @@ mod tests {
             let other = json!({"exact_proofs": [{"exact": "=B2*C2", "verdict": "input_also_holds"}], "base": null});
             assert!(carryable_exact_override(&wf(Some(1), json!([e])), &other).is_none());
         }
+    }
+
+    /// The gridcalc benchmark: 2 of 8 criteria had no evidence at delivery. A Tamma AI repair
+    /// turn (and the person, once repair rounds run out) is told which checks failed, what
+    /// clears each, and the unmet criteria by id and text; never excerpts or command output.
+    #[test]
+    fn premerge_repair_note_names_failed_checks_and_unmet_criteria() {
+        let premerge = json!({"revision": "abc", "passed": false, "failed_checks": ["acceptance"]});
+        let evidence = json!({
+            "criteria": [
+                {"id": "AC-1", "text": "Sort moves whole rows.", "evidence": "test"},
+                {"id": "AC-7", "text": "New regression tests verify that deleting the last row\n shrinks the range.", "evidence": "none"},
+                {"id": "AC-8", "text": "The change follows CONTRIBUTING.md and adds no packages.", "evidence": "none"},
+            ],
+            "criteria_missing": ["AC-7", "AC-8"],
+            "excerpts": [{"excerpt": "SECRET-EXCERPT test output"}],
+            "commands": [{"command": ["npm", "test"], "exit_code": 1}],
+        });
+        let note = premerge_repair_note(&premerge, &evidence).expect("a note");
+        assert!(note.contains("done checks failed"), "{note}");
+        assert!(
+            note.contains(
+                "- acceptance: Add passing tests named for the uncovered acceptance criteria."
+            ),
+            "{note}"
+        );
+        assert!(
+            note.contains(
+                "- AC-7: New regression tests verify that deleting the last row shrinks the range."
+            ),
+            "{note}"
+        );
+        assert!(
+            note.contains("- AC-8: The change follows CONTRIBUTING.md and adds no packages."),
+            "{note}"
+        );
+        assert!(
+            !note.contains("- AC-1"),
+            "a criterion with evidence is not listed: {note}"
+        );
+        assert!(note.contains(CRITERION_TEST_RULE), "{note}");
+        assert!(
+            !note.contains("SECRET-EXCERPT") && !note.contains("npm"),
+            "{note}"
+        );
+
+        // Criteria are listed only when the acceptance check is among the failures (a check
+        // skipped until earlier ones pass also reports every criterion as missing).
+        let tests_only = json!({"passed": false, "failed_checks": ["tests_on_head"]});
+        let note = premerge_repair_note(&tests_only, &evidence).expect("a note");
+        assert!(note.contains("- tests_on_head: "), "{note}");
+        assert!(!note.contains("AC-7"), "{note}");
+
+        // Passed, never run, or nothing named: no note.
+        assert_eq!(
+            premerge_repair_note(&json!({"passed": true}), &evidence),
+            None
+        );
+        assert_eq!(premerge_repair_note(&Value::Null, &evidence), None);
+        assert_eq!(
+            premerge_repair_note(&json!({"passed": false, "failed_checks": []}), &evidence),
+            None
+        );
     }
 }

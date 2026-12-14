@@ -106,6 +106,10 @@ struct RunState {
     scenario_full: bool,
     repeat_turn: bool,
     steps: VecDeque<StepDirective>,
+    /// The installed playbook as the run started (see [`MockBrain::set_playbook`]).
+    playbook: Vec<StepDirective>,
+    /// Repair rounds after a delivery failed its done checks (`git_action.premerge_failed`).
+    premerge_repairs: u8,
     last_verify: Option<StepDirective>,
     last_sync: Option<StepDirective>,
     sync_loops: u8,
@@ -1000,6 +1004,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
         || child_human != 0
         || coding_child.is_some();
     let mut steps = st.playbooks.get(workflow).cloned().unwrap_or_default();
+    let playbook: Vec<StepDirective> = steps.iter().cloned().collect();
     let first = steps.pop_front();
     let last_verify = first.as_ref().filter(|s| s.stage_id == "verify").cloned();
     let last_sync = first.as_ref().filter(|s| s.stage_id == "sync").cloned();
@@ -1013,6 +1018,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             phase: 0,
             scenario_full: full,
             steps,
+            playbook,
             repeat_turn: workflow == "repeat-provider.v1",
             last_verify,
             last_sync,
@@ -1125,8 +1131,66 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         // A failed delivery step escalates to the person, as the cell does once the stage's
         // retries are spent (`on_exhausted`).
         if r.protocol_v2 && matches!(req.stage_id.as_str(), "push" | "open_pr" | "merge_local") {
-            let failed = req.receipt.status == ReceiptStatus::Failed;
+            let mut failed = req.receipt.status == ReceiptStatus::Failed;
+            // A change that failed its done checks goes back to repair, as the cell routes it
+            // (to where its verify stage sends a failure), then on through verify and review
+            // to delivery again. The mock allows one such round; the next failure asks the
+            // person (`done_checks_failed`), as the cell does once the loop budget is spent.
+            let checks_failed =
+                failed && req.receipt.notes.as_deref() == Some("git_action.premerge_failed");
+            if checks_failed && r.premerge_repairs < 1 {
+                r.premerge_repairs += 1;
+                let from = r.playbook.iter().position(|s| s.stage_id == "verify");
+                let mut again: VecDeque<StepDirective> = from
+                    .map(|i| r.playbook[i..].to_vec())
+                    .unwrap_or_default()
+                    .into();
+                again.push_front(directive(&ctx.marker, 0, "repair", Role::Repairer, vec![]));
+                for (i, d) in again.iter_mut().enumerate() {
+                    d.step_seq = req.step_seq + 1 + i as u32;
+                }
+                r.steps = again;
+                failed = false;
+            }
             match req.receipt.action_outcome {
+                _ if checks_failed && failed => {
+                    let wait_id = format!("wait-checks-{}", req.step_seq);
+                    let expires_at_ms = now_ms() + 600_000;
+                    r.waiting = Some((wait_id.clone(), expires_at_ms));
+                    r.event(
+                        json!({"kind": "run.awaiting_human", "stage_id": req.stage_id,
+                                   "wait_id": wait_id}),
+                    );
+                    let token = mint(st, &run_id);
+                    let d = Decision::AwaitHuman(AwaitHumanDirective {
+                        wait_id,
+                        step_seq: req.step_seq + 1,
+                        stage_id: req.stage_id.clone(),
+                        kind: HumanWaitKind::Escalation,
+                        reason_code: Some("done_checks_failed".into()),
+                        question: format!(
+                            "The change still fails Tamma's done checks after the repair rounds this run allows. Allow one more repair round? {}",
+                            ctx.marker
+                        ),
+                        options: vec![
+                            WaitOption {
+                                id: "repair".into(),
+                                label: "Allow one more repair round".into(),
+                            },
+                            WaitOption {
+                                id: "abort".into(),
+                                label: "Cancel request".into(),
+                            },
+                        ],
+                        action_key: None,
+                        expires_at_ms,
+                        questions: Vec::new(),
+                    });
+                    return (
+                        200,
+                        json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
+                    );
+                }
                 _ if failed || req.receipt.action_outcome == Some(ActionOutcome::NeedsApproval) => {
                     let (kind, reason, question) = if failed {
                         (
