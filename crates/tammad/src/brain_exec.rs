@@ -1789,28 +1789,47 @@ fn decide_tool_call(
     if policy.sleep_refused(request) {
         return ApprovalDecision::deny(tamma_providers::turns::WORKFLOW_SLEEP_REFUSAL);
     }
-    let outside = || ApprovalDecision::deny("Outside the approved project worktree or commands.");
+    let refused = || ApprovalDecision::deny(refusal_reason(policy, scope, request));
     if cancel.is_cancelled() {
-        return outside();
+        return ApprovalDecision::deny("the step was cancelled");
     }
-    // A command is decided at the level of what it is ([`shell_gate`]); an edit or a read at
-    // its tool's action.
-    let (action, level, title) = match request.tool_name.as_str() {
-        "Bash" => match shell_gate(policy, scope, request) {
+    // What the call is, whatever the harness names its tool: Claude Code's `Bash`, Codex's
+    // `shell`, OpenCode's and Pi's `bash` and an ACP `execute` tool are all one shell shape.
+    let canonical = tamma_providers::tool_actions::canonical(request);
+    let (action, level, title) = match canonical.tool_name.as_str() {
+        // A command is decided at the level of what it is ([`shell_gate`]).
+        "Bash" | "shell" => match shell_gate(policy, scope, request) {
             Some((action, level)) => (action, Some(level), "Run this project command?"),
-            None => return outside(),
+            None => return refused(),
         },
         tool => {
-            if bounded_classification(policy, scope, request).is_none() {
-                return outside();
-            }
+            let Some(classified) = bounded_classification(policy, scope, request) else {
+                return refused();
+            };
             match tool {
                 "Write" | "Edit" | "MultiEdit" => (
                     "tool:file_write".to_owned(),
                     None,
                     "Apply this edit in the project worktree?",
                 ),
-                _ => ("tool:file_read".to_owned(), None, "Read this project file?"),
+                "Read" | "Grep" | "Glob" => {
+                    ("tool:file_read".to_owned(), None, "Read this project file?")
+                }
+                // Anything else is gated as what the rules say it is; one that carries a
+                // command it does not run as a shell shape is held at least at `shell.run`.
+                _ => {
+                    let winning = tamma_decide::decision::DecisionModule::with_rules(policy.dial)
+                        .preview(&classified);
+                    let carries_command = ["command", "cmd"]
+                        .iter()
+                        .any(|k| request.input.get(*k).is_some());
+                    let (action, level) = if carries_command && winning.level < SHELL_RUN_LEVEL {
+                        ("shell.run".to_owned(), SHELL_RUN_LEVEL)
+                    } else {
+                        (winning.action_id, winning.level)
+                    };
+                    (action, Some(level), "Allow this step's tool call?")
+                }
             }
         }
     };
@@ -1860,8 +1879,11 @@ fn within_bounds(
 /// line (its highest part) at the level they gave it, as a local turn decides it
 /// (`ReadPolicy::baseline_of`). A confirmed check (`test.run`) keeps its lower level only while
 /// every confirmed command it can be is a pinned project check whose script, hooks and files
-/// are unchanged since the run's base commit: otherwise it may run code the agent wrote, and
-/// it is gated at least at `shell.run`'s level.
+/// are unchanged since the run's base commit: otherwise it may run code the agent wrote, and it
+/// is gated as the same call unconfirmed (`shell.run.local`, 85 without a verified sandbox).
+/// Only npm, pnpm and yarn `test`/`lint`/`build` scripts and `cargo test|build|check|clippy`
+/// can be pinned (`ProjectChecks`); any other confirmed command (`make test`, `pytest`) is
+/// gated unconfirmed.
 fn shell_gate(
     policy: &tamma_providers::approvals::ReadPolicy,
     scope: Option<&std::path::Path>,
@@ -1892,20 +1914,58 @@ fn shell_gate(
     };
     let strict = DecisionModule::with_rules(policy.dial)
         .preview(&pinned_only.classify_decision("", "", scope, request));
-    if strict.action_id == TEST_RUN {
-        return Some((strict.action_id, strict.level));
-    }
-    Some(if strict.level >= SHELL_RUN_LEVEL {
-        (strict.action_id, strict.level)
-    } else {
-        ("shell.run".to_owned(), SHELL_RUN_LEVEL)
-    })
+    Some((strict.action_id, strict.level))
 }
 
 /// The matrix action of a confirmed project check.
 const TEST_RUN: &str = "test.run";
-/// `shell.run`'s level: what a command the rules cannot vouch for is gated at.
+/// `shell.run`'s level: what a tool call that carries a command, but is no shell shape, is
+/// held at.
 const SHELL_RUN_LEVEL: u8 = 85;
+
+/// Why a Tamma AI step's call is refused before any gate, for the agent: it may then report
+/// the blocker rather than retry. Checked in order, the first that applies.
+fn refusal_reason(
+    policy: &tamma_providers::approvals::ReadPolicy,
+    scope: Option<&std::path::Path>,
+    request: &ApprovalRequest,
+) -> String {
+    if let Some(review) = policy.check_review(scope, request) {
+        let mut changed: Vec<String> = review
+            .changes
+            .iter()
+            .map(|c| match c.item.strip_prefix("scripts.") {
+                Some(script) => format!("{script} script"),
+                None => c.item.clone(),
+            })
+            .collect();
+        changed.dedup();
+        return format!(
+            "Refused: the project's {} changed in this run, so the confirmed check no longer \
+             runs what was confirmed. Report the change instead of running it.",
+            changed.join(", ")
+        );
+    }
+    let classified = policy.classify_decision("", "", scope, request);
+    let entries: Vec<_> = classified.action.all_entries().collect();
+    if entries.iter().any(|e| e.action_id == "fs.read.secrets") {
+        "Refused: this reads a secret file.".to_owned()
+    } else if policy.refused(scope, request)
+        || policy.floor_holds(scope, request)
+        || entries.iter().any(|e| e.refused)
+    {
+        "Refused by Tamma's rules: Tamma's own data, a blocked site, or a path it cannot check."
+            .to_owned()
+    } else if entries.iter().any(|e| e.force_human || e.is_always_human()) {
+        "Refused: only a person may allow this, and a workflow step cannot ask one. Report it \
+         instead."
+            .to_owned()
+    } else if entries.iter().any(|e| e.level.is_none()) {
+        "Refused: Tamma does not know this tool or command.".to_owned()
+    } else {
+        "Outside the approved project worktree or commands.".to_owned()
+    }
+}
 
 /// The rules' classification of a call [`within_bounds`] admits; `None` for any other call.
 fn bounded_classification(
@@ -2796,6 +2856,7 @@ mod tests {
     }
     mod check_results;
     mod full_cycle_tools;
+    mod probe816;
     mod shell_approvals;
     mod triage_run;
 }

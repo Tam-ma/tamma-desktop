@@ -26,7 +26,7 @@ fn bash(command: &str) -> ApprovalRequest {
 }
 
 /// A Node project whose confirmed checks are `npm run test` and `npm run lint`.
-fn node_worktree() -> (tempfile::TempDir, PathBuf) {
+pub(super) fn node_worktree() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let wt = std::fs::canonicalize(tmp.path()).unwrap();
     std::fs::write(
@@ -61,7 +61,7 @@ fn open_gates(wf: &Workflows, workflow_id: &str) -> usize {
 /// Runs `decide` while watching the run for a gate: when one opens, the person never answers
 /// (the call is cancelled, as when the turn ends). Returns what `decide` answered and whether
 /// a gate opened.
-fn watching_gates<T: Send>(
+pub(super) fn watching_gates<T: Send>(
     wf: &Workflows,
     workflow_id: &str,
     cancel: &CancellationToken,
@@ -376,5 +376,136 @@ async fn the_verify_gate_refuses_a_confirmed_check_whose_pinned_script_changed()
     assert_eq!(
         (outcome.status, outcome.note.as_deref()),
         (CallStatus::Blocked, Some("governance.denied"))
+    );
+}
+
+/// A git repository with a Node project committed, the run's base.
+fn node_repo() -> (tempfile::TempDir, PathBuf) {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = std::fs::canonicalize(repo_dir.path()).unwrap();
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"scripts":{"test":"node -e 0","lint":"node -e 0"}}"#,
+    )
+    .unwrap();
+    let git = tamma_git::Git::system().unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Tamma Test"],
+        &["config", "user.email", "tamma-test@example.invalid"],
+        &["add", "package.json"],
+        &["commit", "-q", "-m", "base"],
+    ] {
+        git.cmd(&repo).args(args.iter().copied()).run().unwrap();
+    }
+    (repo_dir, repo)
+}
+
+/// Shepherd review of #816: the step's own policy, as `execute` builds it, carries the run's
+/// pinned checks. An editing step's agent asks to run the confirmed `npm run test` through
+/// the real provider turn at dial 75: it is `test.run` (30) and runs with no gate. Without the
+/// pin it would be gated as unconfirmed (85) and ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_editing_steps_confirmed_check_runs_through_execute_without_a_gate() {
+    let w = world_with_checkouts().await;
+    w.wf.governance_dial_set(json!({"value": 75}), "desktop")
+        .unwrap();
+    let (_repo_dir, repo) = node_repo();
+    let base = w.executor("acme/gridcalc#8");
+    let mut row = base.workflow.clone().unwrap();
+    row.params["repo_path"] = json!(repo.to_string_lossy());
+    row.params["test_command"] = json!(["npm", "run", "test"]);
+    row.params["lint_command"] = json!(["npm", "run", "lint"]);
+    row.params["confirmed_commands"] = json!([["npm", "run", "test"], ["npm", "run", "lint"]]);
+    let wt = w.wf.cloud_worktree(&row).unwrap();
+    let exec = DaemonExecutor::new(
+        Some(w.hub.clone()),
+        Some(repo.clone()),
+        Arc::downgrade(&w.wf),
+        Some(row.clone()),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    exec.worktree.set(wt).unwrap();
+    let entries = json!([{"instance_id": "local", "model": "opus"}]);
+    w.hub
+        .set_roles(
+            serde_json::from_value(json!({"roles": [
+                {"role": "architect", "entries": entries},
+                {"role": "reviewer", "entries": entries},
+                {"role": "chat", "entries": entries},
+                {"role": "developer", "entries": entries},
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+    w.account
+        .next_interactive_turn(tamma_providers::drivers::scripted::InteractiveTurn {
+            approval_tool: Some("Bash".into()),
+            approval_input: Some(json!({"command": "npm run test"})),
+            text_after: "done".into(),
+            ..Default::default()
+        });
+    let directive = directive("implement", Role::Implementer);
+    let cancel = CancellationToken::new();
+    let ctx = StepContext {
+        run_id: "run-implement-75",
+        depth: 0,
+        directive: &directive,
+        cancel: &cancel,
+    };
+    let call = ExactCall::ProviderTurn {
+        role: Role::Implementer,
+        tier: ModelTier::Balanced,
+        allowed_tools: vec!["read_file".into(), "edit_file".into(), "bash".into()],
+        max_turns: 8,
+    };
+    let (outcome, gated) = tokio::task::block_in_place(|| {
+        watching_gates(&w.wf, &row.workflow_id, &cancel, || {
+            exec.execute(&ctx, &call)
+        })
+    });
+    assert!(!gated, "the confirmed check asked the person: {outcome:?}");
+    assert_eq!(
+        w.account.decisions(),
+        [ApprovalDecision::AllowOnce],
+        "the agent's `npm run test` was not allowed: {outcome:?}"
+    );
+}
+
+/// Shepherd review of #816: each refusal says why, so the agent can report the right blocker.
+#[test]
+fn each_refusal_names_its_reason() {
+    let (_tmp, wt) = node_worktree();
+    let edit = step_policy(true, Some(&wt));
+    let read_only = step_policy(false, Some(&wt));
+    let workflows: Weak<Workflows> = Weak::new();
+    let reason =
+        |policy: &tamma_providers::approvals::ReadPolicy, command: &str| match decide_tool_call(
+            &workflows,
+            None,
+            policy,
+            Some(&wt),
+            &CancellationToken::new(),
+            &bash(command),
+        ) {
+            ApprovalDecision::Deny { reason } => reason,
+            other => panic!("{command}: {other:?}"),
+        };
+    assert!(reason(&edit, "cat .env").contains("secret file"));
+    assert!(reason(&read_only, "cargo test").contains("Outside the approved project"));
+    let elevated = reason(&edit, "sudo ls");
+    assert!(
+        elevated.contains("only a person may allow this"),
+        "{elevated}"
+    );
+    std::fs::write(
+        wt.join("package.json"),
+        r#"{"scripts":{"test":"node other.js","lint":"eslint ."}}"#,
+    )
+    .unwrap();
+    let changed = reason(&edit, "npm run test");
+    assert!(
+        changed.contains("the project's test script changed in this run"),
+        "{changed}"
     );
 }

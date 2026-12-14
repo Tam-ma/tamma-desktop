@@ -7857,6 +7857,7 @@ impl Workflows {
                 wf,
                 stage_id,
                 action_key,
+                level,
                 &resolved,
                 &gate_bookmark,
                 &now,

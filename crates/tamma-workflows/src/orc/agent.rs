@@ -1620,6 +1620,7 @@ pub(crate) fn route_action_gate(
     wf: &crate::engine::WorkflowRow,
     stage_id: &str,
     action_key: &str,
+    level: Option<u8>,
     resolved: &crate::governance::ResolvedThreshold,
     gate_key: &str,
     now: &str,
@@ -1636,8 +1637,14 @@ pub(crate) fn route_action_gate(
         DecisionKind::ToolApproval
     };
     let policy = crate::policy::load_policy(tx)?;
-    let (entry, category, traits) =
+    let (mut entry, category, traits) =
         action_entry_from_catalog(shipped_catalog(), &policy, action_key, resolved.dial);
+    // A gate at a level worked out from what one call does (`decide_at_level`) is decided and
+    // recorded at that level, not the action's catalog level: a script the rules raised to 85
+    // must not be recorded as the catalog's 40.
+    if level.is_some() {
+        entry.level = Some(resolved.min_autonomy);
+    }
     let level = entry.level.unwrap_or(ALWAYS_HUMAN);
     let mut abstract_view = AbstractContext::new(&entry.action_id, category, level);
     abstract_view.traits = traits;
