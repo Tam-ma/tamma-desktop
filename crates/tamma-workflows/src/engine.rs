@@ -6925,7 +6925,7 @@ impl Workflows {
         Ok(out)
     }
 
-    /// Posts, once per Tamma AI run, the Orchestrator's chat message that the run paused for
+    /// Posts, once per Tamma AI run (not once per wait), the Orchestrator's chat message that the run paused for
     /// the person's answer and where to give it. The question itself is not repeated: it is
     /// never stored on this computer.
     fn note_cloud_waiting(&self, wf: &WorkflowRow, run_id: &str) -> Result<()> {
@@ -6938,14 +6938,21 @@ impl Workflows {
         } else {
             wf.project_id.as_str()
         };
-        let now = self.now();
-        self.tx(|tx| {
-            let posted: bool = tx.query_row(
+        let posted = |c: &Connection| -> Result<bool> {
+            Ok(c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM orc_messages WHERE kind = ?1 AND correlation_id = ?2)",
                 params![KIND, run_id],
                 |r| r.get(0),
-            )?;
-            if posted {
+            )?)
+        };
+        // Said already (an earlier drive, or before a restart): no write transaction at all.
+        if self.read(&posted)? {
+            return Ok(());
+        }
+        let now = self.now();
+        self.tx(|tx| {
+            // Checked again under the write lock, so two drives never both post.
+            if posted(tx)? {
                 return Ok(());
             }
             let orc_id = crate::orc::ensure_orc(tx, project, &now)?;
@@ -7027,6 +7034,9 @@ impl Workflows {
             }
         }
         let mut restarts_this_drive = 0u32;
+        // The run this drive already tried to say is waiting (posted, found posted, or failed):
+        // one attempt per run per drive, so a long wait never polls the store for it.
+        let mut noted_waiting_for: Option<String> = None;
         loop {
             let active = self.read(|c| {
                 Ok(matches!(
@@ -7055,7 +7065,9 @@ impl Workflows {
                     // The question lives with the Tamma AI run (memory only), not in this
                     // run's tasks: say once in the chat that the work waits for the person,
                     // so a paused run is never a silent one.
-                    if status == "awaiting_human" {
+                    if status == "awaiting_human" && noted_waiting_for.as_deref() != Some(&id) {
+                        noted_waiting_for = Some(id.clone());
+                        // Warned once per drive; a later drive tries again.
                         if let Err(e) = self.note_cloud_waiting(wf, &id) {
                             tracing::warn!(error = %e, "could not say that Tamma AI is waiting");
                         }
