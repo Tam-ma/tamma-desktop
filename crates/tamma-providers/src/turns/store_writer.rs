@@ -1421,12 +1421,14 @@ mod tests {
     /// coming, and not before each of them.
     #[test]
     fn a_failed_record_is_tried_again_on_its_tick_while_records_keep_coming() {
-        let tries = Arc::new(Mutex::new(HashMap::<u64, usize>::new()));
+        let later = Duration::from_millis(100);
+        // When each try of record 0 started.
+        let tries = Arc::new(Mutex::new(Vec::<Instant>::new()));
         let seen = tries.clone();
         let writer = StoreWriter::spawn(
             Arc::new(move |r: &StoreRecord| {
-                *seen.lock().unwrap().entry(n(r)).or_default() += 1;
                 if n(r) == 0 {
+                    seen.lock().unwrap().push(Instant::now());
                     Err("invalid".into())
                 } else {
                     Ok(())
@@ -1435,20 +1437,32 @@ mod tests {
             None,
             Retry {
                 backoff: Vec::new(),
-                later: Duration::from_millis(100),
+                later,
             },
             quiet(),
         );
         writer.send(event(0));
-        // A record every 10 ms for a second: the channel is never idle for 100 ms.
+        // A record every 10 ms (or as soon after as the machine wakes this thread): the channel
+        // is never idle for 100 ms.
         for i in 1..=100 {
             writer.send(event(i));
             std::thread::sleep(Duration::from_millis(10));
         }
-        let first = tries.lock().unwrap()[&0];
-        // About 10 ticks in a second; one per record would be about 100.
-        assert!((3..=30).contains(&first), "record 0 tried {first} times");
+        let tries = tries.lock().unwrap().clone();
         drop(writer);
+        // Tried again while the records kept coming.
+        assert!(tries.len() >= 3, "record 0 tried {} times", tries.len());
+        // Never sooner than a tick after the try before, however long the machine took over
+        // the sleeps above (under coverage on a busy runner a second of them can take many):
+        // a try before each new record would be about 10 ms after the last.
+        for (i, pair) in tries.windows(2).enumerate() {
+            let gap = pair[1].duration_since(pair[0]);
+            assert!(
+                gap >= later,
+                "record 0 tried again {gap:?} after try {i} of {}",
+                tries.len()
+            );
+        }
     }
 
     /// A writer dropped while it backs off a failing record stops: no more attempts are made
