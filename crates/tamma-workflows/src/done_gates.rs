@@ -701,7 +701,8 @@ struct Case {
 /// `fn` that follows it; a C#/JVM test attribute (`attributes`: a `.cs`, `.java` or `.kt`
 /// file) from the method after it (`attribute_case_name`), read with comments taken out and a
 /// block comment carried across lines, so a commented-out test declares nothing; other
-/// runners from the marker line (`it("…")`, `def test_…`). `hunks`: where each hunk starts in
+/// runners from the marker line (`it("…")`, `def test_…`), where C#/JVM markers start nothing
+/// (`jvm_or_csharp_only_marker`). `hunks`: where each hunk starts in
 /// `lines`. This is a line-based reading: a test inside `#if false`, a raw string or a
 /// template, or inside a block comment opened in unchanged lines, is outside it.
 fn cases(lines: &[String], hunks: &[usize], rust: bool, attributes: bool) -> Vec<Case> {
@@ -768,7 +769,7 @@ fn cases(lines: &[String], hunks: &[usize], rust: bool, attributes: bool) -> Vec
                     line: t.clone(),
                 });
             }
-        } else if trusted::test_markers(t) > 0 {
+        } else if trusted::test_markers(t) > 0 && !jvm_or_csharp_only_marker(t) {
             out.push(Case {
                 name: name_of(t),
                 line: t.to_owned(),
@@ -776,6 +777,14 @@ fn cases(lines: &[String], hunks: &[usize], rust: bool, attributes: bool) -> Vec
         }
     }
     out
+}
+
+/// A line `trusted::test_markers` counts only for its C#/JVM syntax (`@Test…`, `[Fact…`,
+/// `[Theory…`): outside a `.cs`, `.java` or `.kt` file it is a decorator or a list, not a test.
+fn jvm_or_csharp_only_marker(t: &str) -> bool {
+    ["@Test", "[Fact", "[Theory"]
+        .iter()
+        .any(|p| t.starts_with(p))
 }
 
 /// How many lines after a C#/JVM test attribute may hold its method (other attributes,
@@ -4133,6 +4142,24 @@ mod tests {
         .added_cases;
         // A list literal in Python is not a test marker, and `def ac1_x` is not a test.
         assert!(c.is_empty(), "{c:?}");
+        // `@Test`, `[Fact]` and `[Theory]` are C#/JVM syntax: in a JS or Python file they
+        // start no case (they were one more before), so the real test is the one case.
+        for (file, added) in [
+            ("test/a.test.js", &["@Test", "it('AC-1 x', () => {});"][..]),
+            (
+                "test/a.test.ts",
+                &["@Test()", "test('AC-1 x', () => {});"][..],
+            ),
+            ("tests/test_a.py", &["[Fact]", "def test_ac1_x(): pass"][..]),
+            (
+                "tests/test_a.py",
+                &["[Theory, 1]", "def test_ac1_x(): pass"][..],
+            ),
+        ] {
+            let c = test_diff(&diff(file, false, added, &[]), &[]).added_cases;
+            assert_eq!(c.len(), 1, "{file}: {c:?}");
+            assert!(names_criterion("AC-1", &c[0]), "{file}: {c:?}");
+        }
         // A Python test under one is one case, named by its `def` (it was two before).
         let c = test_diff(
             &diff(
