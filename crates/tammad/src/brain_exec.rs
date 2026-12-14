@@ -1789,7 +1789,9 @@ fn decide_tool_call(
 /// rule (so direct `.env` reads fail closed as `fs.read.secrets` (101) before consulting the
 /// generic `tool:file_read` gate), and nothing the environment floor refuses (Tamma's own data,
 /// the labels, a server it must not reach) or puts before a person (paths Tamma can't resolve):
-/// the step has no one to ask.
+/// the step has no one to ask. Calls are decided through [`bounded_classification`]; this
+/// form is the tests'.
+#[cfg(test)]
 fn within_bounds(
     policy: &tamma_providers::approvals::ReadPolicy,
     scope: Option<&std::path::Path>,
