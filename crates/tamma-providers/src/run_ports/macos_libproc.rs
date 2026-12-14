@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
-use std::mem::{size_of, MaybeUninit};
+use std::mem::{size_of, size_of_val, MaybeUninit};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -210,7 +210,7 @@ fn read_listing<T: Copy>(
 
 /// `buf`'s length in bytes. `read_listing` keeps it within `c_int`.
 fn byte_len<T>(buf: &[T]) -> c_int {
-    (buf.len() * size_of::<T>()) as c_int
+    size_of_val(buf) as c_int
 }
 
 /// Lists every PID. `proc_listallpids` returns a PID count (not bytes) and lists the newest
