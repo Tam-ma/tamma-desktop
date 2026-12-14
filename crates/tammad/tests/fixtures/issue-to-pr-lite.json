@@ -27,7 +27,11 @@
       },
       {
         "type": "git_action",
-        "action_key": "commit_work_in_progress"
+        "action_key": "status"
+      },
+      {
+        "type": "git_action",
+        "action_key": "diff_stat"
       }
     ]
   ],

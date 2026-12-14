@@ -1759,7 +1759,7 @@ async fn cloud_sync_never_merges_a_secret_from_the_base_and_brain_reads_blocked_
 /// `merge_local`) to its end, accepting every card the run puts before the person. With
 /// `origin`, the project has a local bare repository as its `origin` remote. Returns the run,
 /// the receipts the Brain received, the project folder and its home (kept alive).
-async fn lite_delivery_run(origin: bool) -> (Value, Vec<Value>, PathBuf, Home) {
+async fn lite_delivery_run(origin: bool, review: Value) -> (Value, Vec<Value>, PathBuf, Home) {
     use tamma_brain_client::mock::MockBrain;
     const MARKER: &str = "LITE-DELIVERY-MARKER";
     let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
@@ -1798,7 +1798,7 @@ async fn lite_delivery_run(origin: bool) -> (Value, Vec<Value>, PathBuf, Home) {
             {"match":"## plan","reply":{"summary":MARKER}},
             {"match":"## implement","files":{"change.txt":MARKER}},
             {"match":"## verify","reply":{"summary":MARKER}},
-            {"match":"## review","reply":{"verdict":"approve"}}
+            {"match":"## review","reply":review}
         ]}),
         "claude",
     )
@@ -1858,7 +1858,7 @@ fn delivery_receipts(receipts: &[Value]) -> Vec<&Value> {
 /// change lands on main. It never waits silently on an approval that cannot help.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lite_push_with_no_remote_is_denied_and_falls_back_to_a_local_merge() {
-    let (run, receipts, repo, _home) = lite_delivery_run(false).await;
+    let (run, receipts, repo, _home) = lite_delivery_run(false, json!({"verdict":"approve"})).await;
     let delivery = delivery_receipts(&receipts);
     assert!(
         delivery
@@ -1878,6 +1878,10 @@ async fn a_lite_push_with_no_remote_is_denied_and_falls_back_to_a_local_merge() 
         .unwrap_or_else(|| panic!("no local merge receipt: {receipts:?}"));
     assert_eq!(merge["action_outcome"], "done", "{merge}");
     assert!(
+        receipts.iter().all(|r| r["status"] != "failed"),
+        "no delivery step fails: {receipts:?}"
+    );
+    assert!(
         delivery
             .iter()
             .all(|r| r["action_key"] != "open_pull_request"),
@@ -1896,7 +1900,7 @@ async fn a_lite_push_with_no_remote_is_denied_and_falls_back_to_a_local_merge() 
 /// and the pull request stage lands the change locally.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lite_push_with_an_origin_runs_the_push_and_goes_on_to_the_pull_request() {
-    let (run, receipts, repo, _home) = lite_delivery_run(true).await;
+    let (run, receipts, repo, _home) = lite_delivery_run(true, json!({"verdict":"approve"})).await;
     let delivery = delivery_receipts(&receipts);
     let keys: Vec<_> = delivery.iter().map(|r| &r["action_key"]).collect();
     assert_eq!(keys, ["push", "open_pull_request"], "{delivery:?}");
@@ -1912,5 +1916,23 @@ async fn a_lite_push_with_an_origin_runs_the_push_and_goes_on_to_the_pull_reques
         git(&repo, &["show", "main:change.txt"]),
         "LITE-DELIVERY-MARKER",
         "{run}"
+    );
+}
+
+/// The benchmark's review: approved, with two open (non-blocking) comments. The Lite run with
+/// no remote reaches the local merge and must end there, never stall. Like the real pack, the
+/// fixture's implement stage never commits, so the merge commits the reviewed worktree itself;
+/// before that it failed (`git_action.failed`) and the cell parked the run on an escalation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lite_local_merge_after_an_approval_with_open_comments_ends() {
+    let review = json!({"verdict":"approve","issues":[
+        {"id":"c-1","severity":"minor","description":"Rename the helper."},
+        {"id":"c-2","severity":"major","description":"Handle an empty list."}
+    ]});
+    let (run, receipts, _repo, _home) = lite_delivery_run(false, review).await;
+    let delivery = delivery_receipts(&receipts);
+    assert!(
+        delivery.iter().any(|r| r["action_key"] == "merge"),
+        "{delivery:?} {run}"
     );
 }

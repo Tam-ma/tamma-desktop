@@ -1122,9 +1122,25 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         // Delivery stages route as the cell routes them: `needs_approval` holds the run for
         // the person, `denied` takes the stage's fallback (a push or pull request falls back
         // to the local merge; a denied merge ends the run not delivered).
+        // A failed delivery step escalates to the person, as the cell does once the stage's
+        // retries are spent (`on_exhausted`).
         if r.protocol_v2 && matches!(req.stage_id.as_str(), "push" | "open_pr" | "merge_local") {
+            let failed = req.receipt.status == ReceiptStatus::Failed;
             match req.receipt.action_outcome {
-                Some(ActionOutcome::NeedsApproval) => {
+                _ if failed || req.receipt.action_outcome == Some(ActionOutcome::NeedsApproval) => {
+                    let (kind, reason, question) = if failed {
+                        (
+                            HumanWaitKind::Escalation,
+                            "stage_exhausted",
+                            "This delivery step failed. What now?",
+                        )
+                    } else {
+                        (
+                            HumanWaitKind::ActionApproval,
+                            "action_needs_approval",
+                            "Approve this delivery action?",
+                        )
+                    };
                     let wait_id = format!("wait-approve-{}", req.step_seq);
                     let expires_at_ms = now_ms() + 600_000;
                     r.waiting = Some((wait_id.clone(), expires_at_ms));
@@ -1137,9 +1153,9 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         wait_id,
                         step_seq: req.step_seq + 1,
                         stage_id: req.stage_id.clone(),
-                        kind: HumanWaitKind::ActionApproval,
-                        reason_code: Some("action_needs_approval".into()),
-                        question: format!("Approve this delivery action? {}", ctx.marker),
+                        kind,
+                        reason_code: Some(reason.into()),
+                        question: format!("{question} {}", ctx.marker),
                         options: vec![
                             WaitOption {
                                 id: "approve".into(),

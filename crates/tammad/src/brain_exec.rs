@@ -847,19 +847,55 @@ Return a JSON object with:
         ) {
             return denied("governance.denied");
         }
-        let Some(change) = &delivery.change else {
-            return CallOutcome::failed("git_action.failed");
+        let change = match self.reviewed_change(ctx, &w, wf, delivery) {
+            Ok(change) => change,
+            Err(outcome) => return outcome,
         };
         let effects = if key == "push" {
             tamma_workflows::engine::CloudDelivery::Push
         } else {
             tamma_workflows::engine::CloudDelivery::LocalMerge
         };
-        match w.cloud_deliver_effects(wf, change, effects, || ctx.cancel.is_cancelled()) {
+        match w.cloud_deliver_effects(wf, &change, effects, || ctx.cancel.is_cancelled()) {
             Ok(true) => CallOutcome::default(),
             // The push range holds a secret file: nothing was sent.
             Err(e) if e.is_blocked_secret() => CallOutcome::blocked(BLOCKED_SECRET),
             _ => CallOutcome::failed("git_action.failed"),
+        }
+    }
+
+    /// The change to deliver. A playbook whose implement stage never commits (the Lite
+    /// `issue-to-pr` pack only reads `status` and `diff_stat`) reaches delivery with no
+    /// recorded change: the worktree that passed verify and review is committed here, once.
+    /// The verify and review marks stay: they were earned on this exact tree, and the
+    /// premerge check runs the tests again on the commit.
+    fn reviewed_change(
+        &self,
+        ctx: &StepContext<'_>,
+        w: &Workflows,
+        wf: &WorkflowRow,
+        delivery: &mut Delivery,
+    ) -> Result<Value, CallOutcome> {
+        if let Some(change) = &delivery.change {
+            return Ok(change.clone());
+        }
+        if !self.ensure_worktree(ctx) {
+            return Err(CallOutcome::blocked("git_action.no_workspace"));
+        }
+        match w.cloud_commit(
+            wf,
+            &format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq),
+        ) {
+            Ok(change) => {
+                delivery.change = Some(change.clone());
+                Ok(change)
+            }
+            // A secret file in what the commit records: nothing is committed.
+            Err(e) if e.is_blocked_secret() => Err(CallOutcome::blocked(BLOCKED_SECRET)),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not commit the reviewed work for delivery");
+                Err(CallOutcome::failed("git_action.failed"))
+            }
         }
     }
 
@@ -888,15 +924,15 @@ Return a JSON object with:
                 {
                     return CallOutcome::blocked("git_action.requires_approval");
                 }
-                if let Some(change) = &delivery.change {
-                    match w.cloud_deliver(wf, change, || ctx.cancel.is_cancelled()) {
-                        Ok(true) => return CallOutcome::default(),
-                        // The push range holds a secret file: nothing was sent.
-                        Err(e) if e.is_blocked_secret() => {
-                            return CallOutcome::blocked(BLOCKED_SECRET)
-                        }
-                        _ => {}
-                    }
+                let change = match self.reviewed_change(ctx, &w, wf, delivery) {
+                    Ok(change) => change,
+                    Err(outcome) => return outcome,
+                };
+                match w.cloud_deliver(wf, &change, || ctx.cancel.is_cancelled()) {
+                    Ok(true) => return CallOutcome::default(),
+                    // The push range holds a secret file: nothing was sent.
+                    Err(e) if e.is_blocked_secret() => return CallOutcome::blocked(BLOCKED_SECRET),
+                    _ => {}
                 }
             } else if self.allowed(
                 ctx,
