@@ -1776,6 +1776,8 @@ struct LiteTwist {
     /// Lowers the dial like `deny_commit`, but while the commit card waits, writes a file into
     /// the run's worktree, then accepts the card.
     edit_at_commit_card: bool,
+    /// The project's test also writes a non-ignored file (like coverage output).
+    check_writes_file: bool,
 }
 
 /// The run worktrees under a test home (`worktrees/<id>/wf-…`).
@@ -1828,6 +1830,9 @@ async fn lite_delivery_run(
             .push_str("require('node:assert/strict').ok(require('fs').existsSync('local.flag'));");
         files.push((".gitignore", "local.flag\n"));
         implemented["local.flag"] = json!("x");
+    }
+    if twist.check_writes_file {
+        verify.push_str("require('fs').writeFileSync('coverage.txt','lines: 100%');");
     }
     files.push(("verify.js", verify.as_str()));
     let repo = project(&home, &files);
@@ -2155,4 +2160,32 @@ async fn a_lite_edit_made_while_the_commit_card_waits_is_not_committed() {
             "{branch} holds the unchecked file"
         );
     }
+}
+
+/// A check that writes a non-ignored file (coverage output, say) changes the worktree after
+/// the tree it ran on. Verify still passes, but the local merge refuses to commit a tree that
+/// was never checked: it fails with `git_action.failed` and nothing lands. It refuses before
+/// the commit card, so the person (who here refuses every commit card) is never asked to
+/// approve a commit that could not be made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lite_check_that_writes_a_file_is_not_delivered() {
+    let twist = LiteTwist {
+        check_writes_file: true,
+        deny_commit: true,
+        ..LiteTwist::default()
+    };
+    let (run, receipts, repo, _home) =
+        lite_delivery_run(false, json!({"verdict":"approve"}), twist).await;
+    assert!(
+        receipts.iter().any(|r| r["tests_passed"] == true),
+        "{receipts:?}"
+    );
+    let last = receipts.last().unwrap();
+    assert_eq!(last["status"], "failed", "{receipts:?}");
+    assert_eq!(last["notes"], "git_action.failed", "{receipts:?}");
+    assert_eq!(git(&repo, &["show", "main:change.txt"]), "before", "{run}");
+    assert_eq!(
+        git(&repo, &["ls-tree", "--name-only", "main", "coverage.txt"]),
+        ""
+    );
 }

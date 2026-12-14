@@ -34,22 +34,6 @@ mod triage;
 
 /// Whether the work's project has a git remote to push to. A project git cannot read, or a
 /// run without a project folder, is an error: never taken as "no remote".
-/// Why a delivery did not run. The done checks that run on the commit first (the premerge
-/// check) report their own code, so the Brain and the person see that the change failed its
-/// checks rather than a git error; which checks failed stays in this computer's log.
-fn undelivered(w: &Workflows, wf: &WorkflowRow, change: &Value) -> CallOutcome {
-    match w.cloud_premerge_failures(wf, change) {
-        Some(failed_checks) => {
-            tracing::warn!(
-                ?failed_checks,
-                "the change failed its done checks before delivery"
-            );
-            CallOutcome::failed("git_action.premerge_failed")
-        }
-        None => CallOutcome::failed("git_action.failed"),
-    }
-}
-
 fn project_has_remote(wf: &WorkflowRow) -> Result<bool, String> {
     let repo = wf.params["repo_path"]
         .as_str()
@@ -57,6 +41,29 @@ fn project_has_remote(wf: &WorkflowRow) -> Result<bool, String> {
     tamma_git::Git::system()
         .and_then(|git| crate::workflow_forge::has_git_remote(&git, Path::new(repo)))
         .map_err(|e| e.to_string())
+}
+
+/// The receipt for a delivery that ran but delivered nothing. Done checks that ran on the
+/// commit in this delivery and failed report their own code, so the Brain and the person see
+/// that the change failed its checks rather than a git error; which checks failed stays in
+/// this computer's log.
+fn undelivered(
+    result: tamma_workflows::Result<tamma_workflows::engine::CloudDelivered>,
+) -> CallOutcome {
+    use tamma_workflows::engine::CloudDelivered;
+    match result {
+        Ok(CloudDelivered::Delivered) => CallOutcome::default(),
+        Ok(CloudDelivered::ChecksFailed(failed_checks)) => {
+            tracing::warn!(
+                ?failed_checks,
+                "the change failed its done checks before delivery"
+            );
+            CallOutcome::failed("git_action.premerge_failed")
+        }
+        // The push range holds a secret file: nothing was sent.
+        Err(e) if e.is_blocked_secret() => CallOutcome::blocked(BLOCKED_SECRET),
+        _ => CallOutcome::failed("git_action.failed"),
+    }
 }
 
 /// Upper bound for one verification command.
@@ -309,7 +316,6 @@ impl DaemonExecutor {
         }
         if permissions.write || matches!(role, Role::Implementer | Role::Repairer) {
             delivery.change = None;
-            delivery.checked_tree = None;
             delivery.approved = false;
             delivery.verified = false;
             if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
@@ -716,10 +722,12 @@ Return a JSON object with:
                 .as_ref()
                 .is_none_or(|wf| wf.params["lint_command"].is_null())
                 || lint == Some(true));
-        // Only a tree the checks left unchanged can be delivered later; nothing is committed
-        // here, so a checks-only playbook never commits or asks to.
+        // The tree the checks ran on, for a later delivery to commit; nothing is committed
+        // here, so a checks-only playbook never commits or asks to. A check that changed the
+        // worktree (a non-ignored coverage file, say) leaves it unequal to this tree, so that
+        // delivery refuses (`cloud_commit_tree`) instead of committing an unchecked tree.
         if delivery.verified && delivery.change.is_none() {
-            delivery.checked_tree = tree_before.filter(|t| checkout_tree().as_ref() == Some(t));
+            delivery.checked_tree = tree_before;
         }
         CallOutcome {
             status: if ok {
@@ -892,12 +900,7 @@ Return a JSON object with:
         } else {
             tamma_workflows::engine::CloudDelivery::LocalMerge
         };
-        match w.cloud_deliver_effects(wf, &change, effects, || ctx.cancel.is_cancelled()) {
-            Ok(true) => CallOutcome::default(),
-            // The push range holds a secret file: nothing was sent.
-            Err(e) if e.is_blocked_secret() => CallOutcome::blocked(BLOCKED_SECRET),
-            _ => undelivered(&w, wf, &change),
-        }
+        undelivered(w.cloud_deliver_effects(wf, &change, effects, || ctx.cancel.is_cancelled()))
     }
 
     /// The verified, reviewed change to deliver. A recorded commit is delivered as it is (the
@@ -985,12 +988,12 @@ Return a JSON object with:
                     Ok(change) => change,
                     Err(outcome) => return *outcome,
                 };
-                return match w.cloud_deliver(wf, &change, || ctx.cancel.is_cancelled()) {
-                    Ok(true) => CallOutcome::default(),
-                    // The push range holds a secret file: nothing was sent.
-                    Err(e) if e.is_blocked_secret() => CallOutcome::blocked(BLOCKED_SECRET),
-                    _ => undelivered(&w, wf, &change),
-                };
+                return undelivered(w.cloud_deliver_effects(
+                    wf,
+                    &change,
+                    tamma_workflows::engine::CloudDelivery::PullRequest,
+                    || ctx.cancel.is_cancelled(),
+                ));
             } else if self.allowed(
                 ctx,
                 "agent-action:implement-task",

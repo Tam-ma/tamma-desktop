@@ -208,6 +208,17 @@ fn workflow_checkout(
 }
 
 /// Which effects [`Workflows::cloud_deliver_effects`] runs for a Tamma AI run's change.
+/// What [`Workflows::cloud_deliver_effects`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudDelivered {
+    /// Every effect ran (or a real pull request was opened).
+    Delivered,
+    /// The done checks ran on the commit in this call and failed: nothing was delivered.
+    ChecksFailed(Vec<String>),
+    /// An effect gate was declined, an effect failed, or the run was cancelled.
+    NotDelivered,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloudDelivery {
     /// Push, open a pull request, and merge locally when the pull request stays local.
@@ -7459,21 +7470,6 @@ impl Workflows {
         (!s.conflicted && s.skipped.is_empty()).then_some(s.tree)
     }
 
-    /// The done checks that failed on this change's commit before delivery (`premerge_check`
-    /// for its head, as last recorded), or `None` when they passed or never ran.
-    pub fn cloud_premerge_failures(&self, wf: &WorkflowRow, change: &Value) -> Option<Vec<String>> {
-        let fresh = self.read(|c| load_workflow(c, &wf.workflow_id)).ok()?;
-        let check = fresh.outputs.get("premerge_check")?;
-        (check["revision"] == change["head"] && check["passed"] == false).then(|| {
-            check["failed_checks"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|c| c.as_str().map(str::to_owned))
-                .collect()
-        })
-    }
-
     /// Run the ordinary push and PR effects. A local-only PR result goes through the merge gate.
     pub fn cloud_deliver(
         &self,
@@ -7481,7 +7477,10 @@ impl Workflows {
         change: &Value,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
-        self.cloud_deliver_effects(wf, change, CloudDelivery::PullRequest, cancelled)
+        Ok(
+            self.cloud_deliver_effects(wf, change, CloudDelivery::PullRequest, cancelled)?
+                == CloudDelivered::Delivered,
+        )
     }
 
     /// Run one delivery of a Tamma AI run's reviewed change: the push and PR effects (see
@@ -7493,7 +7492,7 @@ impl Workflows {
         change: &Value,
         delivery: CloudDelivery,
         cancelled: impl Fn() -> bool,
-    ) -> Result<bool> {
+    ) -> Result<CloudDelivered> {
         // The same done checks as a local run, on the delivered commit, before anything is
         // pushed or merged. A failure delivers nothing; the run's completion check then holds
         // it as not done for the person.
@@ -7563,7 +7562,7 @@ impl Workflows {
                     wf_event(tx, "WORKFLOW.PREMERGE.CHECKED", &wf, &wf.status, event_payload)
                 })?;
                 if !passed {
-                    return Ok(false);
+                    return Ok(CloudDelivered::ChecksFailed(result.failed()));
                 }
             }
         }
@@ -7585,7 +7584,7 @@ impl Workflows {
             );
             loop {
                 if cancelled() {
-                    return Ok(false);
+                    return Ok(CloudDelivered::NotDelivered);
                 }
                 match self.run_effect_for(&wf, &stage, action, Some(change), previous.clone())? {
                     Step::Waiting { .. } => {
@@ -7597,16 +7596,16 @@ impl Workflows {
                     } => {
                         self.save_stage_state(&wf.workflow_id, stage_name, &result)?;
                         if action == "effect:forge.pr.create" && result["mode"] != "local" {
-                            return Ok(true);
+                            return Ok(CloudDelivered::Delivered);
                         }
                         previous = Some(result);
                         break;
                     }
-                    _ => return Ok(false),
+                    _ => return Ok(CloudDelivered::NotDelivered),
                 }
             }
         }
-        Ok(true)
+        Ok(CloudDelivered::Delivered)
     }
 
     /// Opens (or re-reads) a governed approval gate for `action_key` on this stage. Returns
