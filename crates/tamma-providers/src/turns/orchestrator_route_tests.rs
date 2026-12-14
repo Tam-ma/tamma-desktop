@@ -108,10 +108,11 @@ impl Run {
         edits: bool,
         commands: Vec<Vec<String>>,
     ) -> (Arc<LiveTurn>, TurnExecutionContext) {
-        self.step_at(workflow, stage, edits, commands, 75)
+        self.step_at(workflow, stage, edits, commands, 75, Duration::from_secs(2))
     }
 
-    /// [`Self::step_with`] at `dial`.
+    /// [`Self::step_with`] at `dial`. An ask put to the person is denied as timed out once
+    /// `person_wait` passes with no answer.
     fn step_at(
         &self,
         workflow: &str,
@@ -119,6 +120,7 @@ impl Run {
         edits: bool,
         commands: Vec<Vec<String>>,
         dial: u8,
+        person_wait: Duration,
     ) -> (Arc<LiveTurn>, TurnExecutionContext) {
         let mut spec = serde_json::from_value::<TurnStartSpec>(json!({
             "workflow_id": workflow, "project_id": "proj", "input": "step",
@@ -143,7 +145,7 @@ impl Run {
                 &spec,
                 Some(&format!("{workflow}:{stage}")),
                 true,
-                Duration::from_secs(2),
+                person_wait,
                 None,
                 None,
             )
