@@ -508,4 +508,53 @@ fn each_refusal_names_its_reason() {
         changed.contains("the project's test script changed in this run"),
         "{changed}"
     );
+
+    // Any call, not only `Bash`.
+    let reason_of = |input: serde_json::Value,
+                     tool: &str,
+                     set: Option<tamma_providers::tool_actions::ToolSet>| {
+        let request = ApprovalRequest {
+            tool_name: tool.into(),
+            input: input.clone(),
+            tool_set: set,
+            ..bash("")
+        };
+        match decide_tool_call(
+            &workflows,
+            None,
+            &edit,
+            Some(&wt),
+            &CancellationToken::new(),
+            &request,
+        ) {
+            ApprovalDecision::Deny { reason } => reason,
+            other => panic!("{tool} {input}: {other:?}"),
+        }
+    };
+    use tamma_providers::tool_actions::ToolSet;
+    let unknown = reason_of(json!({"command": "ls"}), "run_command", None);
+    assert_eq!(
+        unknown,
+        "Refused: Tamma does not know this tool or command."
+    );
+    let rules = reason(&edit, RULES_REFUSED);
+    assert_eq!(
+        rules,
+        "Refused by Tamma's rules: Tamma's own data, a blocked site, or a path it cannot check."
+    );
+    for input in [
+        json!({"argv": ["npm", "run", "test"]}),
+        json!({"script": "npm run test"}),
+        json!({"input": "npm run test"}),
+        json!({"command": ""}),
+    ] {
+        let none = reason_of(input.clone(), "shell", Some(ToolSet::Codex));
+        assert!(
+            none.starts_with("Refused: no command found in the call"),
+            "{input}: {none}"
+        );
+    }
 }
+
+/// A command Tamma's own rules refuse in a step (not a secret, not out of scope).
+const RULES_REFUSED: &str = "cat ~/.tamma/workflows.sqlite";

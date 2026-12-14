@@ -1797,6 +1797,8 @@ fn decide_tool_call(
     // `shell`, OpenCode's and Pi's `bash` and an ACP `execute` tool are all one shell shape.
     let canonical = tamma_providers::tool_actions::canonical(request);
     let (action, level, title) = match canonical.tool_name.as_str() {
+        // A shell call whose command Tamma cannot read runs nothing it can judge: refused.
+        "Bash" | "shell" if shell_without_command(request) => return refused(),
         // A command is decided at the level of what it is ([`shell_gate`]).
         "Bash" | "shell" => match shell_gate(policy, scope, request) {
             Some((action, level)) => (action, Some(level), "Run this project command?"),
@@ -1815,20 +1817,17 @@ fn decide_tool_call(
                 "Read" | "Grep" | "Glob" => {
                     ("tool:file_read".to_owned(), None, "Read this project file?")
                 }
-                // Anything else is gated as what the rules say it is; one that carries a
-                // command it does not run as a shell shape is held at least at `shell.run`.
+                // Anything else in bounds (Codex's `apply_patch`) is gated as what the rules
+                // say it is, at their level. A tool no harness defines never gets here:
+                // `bounded_classification` refuses it, whatever it carries.
                 _ => {
                     let winning = tamma_decide::decision::DecisionModule::with_rules(policy.dial)
                         .preview(&classified);
-                    let carries_command = ["command", "cmd"]
-                        .iter()
-                        .any(|k| request.input.get(*k).is_some());
-                    let (action, level) = if carries_command && winning.level < SHELL_RUN_LEVEL {
-                        ("shell.run".to_owned(), SHELL_RUN_LEVEL)
-                    } else {
-                        (winning.action_id, winning.level)
-                    };
-                    (action, Some(level), "Allow this step's tool call?")
+                    (
+                        winning.action_id,
+                        Some(winning.level),
+                        "Allow this step's tool call?",
+                    )
                 }
             }
         }
@@ -1919,9 +1918,6 @@ fn shell_gate(
 
 /// The matrix action of a confirmed project check.
 const TEST_RUN: &str = "test.run";
-/// `shell.run`'s level: what a tool call that carries a command, but is no shell shape, is
-/// held at.
-const SHELL_RUN_LEVEL: u8 = 85;
 
 /// Why a Tamma AI step's call is refused before any gate, for the agent: it may then report
 /// the blocker rather than retry. Checked in order, the first that applies.
@@ -1946,6 +1942,11 @@ fn refusal_reason(
             changed.join(", ")
         );
     }
+    if shell_without_command(request) {
+        return "Refused: no command found in the call, so Tamma cannot tell what it would run. \
+                Report it instead."
+            .to_owned();
+    }
     let classified = policy.classify_decision("", "", scope, request);
     let entries: Vec<_> = classified.action.all_entries().collect();
     if entries.iter().any(|e| e.action_id == "fs.read.secrets") {
@@ -1965,6 +1966,30 @@ fn refusal_reason(
     } else {
         "Outside the approved project worktree or commands.".to_owned()
     }
+}
+
+/// Whether `request` is a harness's shell tool whose command Tamma cannot read: the harness
+/// sent no `command` (or its other command fields), only an argv, a script, an input or, for
+/// Pi, the confirm dialog's `title` and `message`.
+fn shell_without_command(request: &ApprovalRequest) -> bool {
+    use tamma_providers::tool_actions::canonical;
+    let is_shell = |name: &str| matches!(name, "Bash" | "shell");
+    let call = canonical(request);
+    if is_shell(&call.tool_name) {
+        // A native shell tool (Claude Code's `Bash`, Codex's `shell`) as the harness sent it.
+        let command = &call.input["command"];
+        let readable = command.as_str().is_some_and(|c| !c.trim().is_empty())
+            || command
+                .as_array()
+                .is_some_and(|argv| !argv.is_empty() && argv.iter().all(|w| w.is_string()));
+        return !readable;
+    }
+    // Another harness's shell tool: the same tool with a command it can read is a shell shape.
+    let with_command = ApprovalRequest {
+        input: serde_json::json!({ "command": "true" }),
+        ..request.clone()
+    };
+    is_shell(&canonical(&with_command).tool_name)
 }
 
 /// The rules' classification of a call [`within_bounds`] admits; `None` for any other call.
