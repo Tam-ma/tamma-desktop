@@ -697,30 +697,148 @@ struct Case {
     line: String,
 }
 
-/// How many lines after a bare `test(` may hold its name (Prettier's multi-line call).
+/// How many lines after the one that opens a test call may hold its name (Prettier's
+/// multi-line call puts it on the next line).
 const NAME_LOOKAHEAD: usize = 8;
 
-/// The name of a call left open on its marker line (`test(`, `it(`, `test.each(…)(`): the
-/// string literal that starts the next line of code in the same hunk, at most
-/// `NAME_LOOKAHEAD` lines on. Blank lines and comments are skipped; any other code first
-/// means the call has no name (its first argument is not a string).
-fn name_on_next_line(next: &[String], literal: &Regex) -> Option<String> {
+/// How many lines a `test.each([…])(` table may span before its call opens.
+const TABLE_LOOKAHEAD: usize = 64;
+
+/// A JS test call (`test(`, `it(`, `await test(`, `await t.test(`, `test.each(…)(`): its name
+/// is its first argument, when that is a string literal.
+fn js_call_marker(t: &str) -> bool {
+    [
+        "it(",
+        "test(",
+        "await test(",
+        "await t.test(",
+        "it.each",
+        "test.each",
+    ]
+    .iter()
+    .any(|m| t.starts_with(m))
+}
+
+/// `line` with its comments blanked out: string literals are kept whole, so `//` inside one is
+/// not a comment. `in_block` carries a `/* … */` left open across lines.
+fn strip_comments(line: &str, in_block: &mut bool) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        if *in_block {
+            if c == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                *in_block = false;
+            }
+            out.push(' ');
+            continue;
+        }
+        if let Some(q) = quote {
+            out.push(c);
+            if c == '\\' {
+                if let Some(e) = chars.next() {
+                    out.push(e);
+                }
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' | '`' => {
+                quote = Some(c);
+                out.push(c);
+            }
+            '/' if chars.peek() == Some(&'/') => break,
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                *in_block = true;
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Where the test call opens in `code` (the marker line and the rest of its hunk, comments
+/// blanked): the row and byte offset just after its `(`. A `.each` call first skips its table
+/// argument, `([…])` or a tagged template, which may span lines.
+fn call_open(code: &[String]) -> Option<(usize, usize)> {
+    let first = code.first()?;
+    let Some(each) = first.find(".each") else {
+        return first.find('(').map(|i| (0, i + 1));
+    };
+    let (mut row, mut col) = (0, each + ".each".len());
+    let mut depth = 0u32;
+    let mut quote: Option<char> = None;
+    let mut started = false;
+    while row < code.len() && row <= TABLE_LOOKAHEAD {
+        let line = &code[row];
+        let mut it = line[col..].char_indices().peekable();
+        while let Some((i, c)) = it.next() {
+            if let Some(q) = quote {
+                if c == '\\' {
+                    it.next();
+                } else if c == q {
+                    quote = None;
+                    if q == '`' && depth == 0 {
+                        started = true;
+                    }
+                }
+                continue;
+            }
+            if started && depth == 0 {
+                if c.is_whitespace() {
+                    continue;
+                }
+                return (c == '(').then_some((row, col + i + 1));
+            }
+            match c {
+                '\'' | '"' | '`' => quote = Some(c),
+                '(' | '[' | '{' => {
+                    depth += 1;
+                    started = true;
+                }
+                ')' | ']' | '}' => {
+                    depth = depth.checked_sub(1)?;
+                }
+                c if c.is_whitespace() => {}
+                _ if !started => return None,
+                _ => {}
+            }
+        }
+        // A string left open at the end of a line is not carried on (but a template table is).
+        if quote != Some('`') {
+            quote = None;
+        }
+        row += 1;
+        col = 0;
+    }
+    None
+}
+
+/// The name of the JS test call that `lines[0]` opens (`lines` runs to the end of its hunk):
+/// the string literal that is the call's first argument, on the line that opens the call or
+/// at most `NAME_LOOKAHEAD` lines on. Comments are skipped; any other code first means the
+/// call has no name (its first argument is not a string).
+fn js_call_name(lines: &[String], literal: &Regex) -> Option<String> {
     let mut in_block = false;
-    for l in next.iter().take(NAME_LOOKAHEAD) {
-        let t = l.trim();
-        if in_block {
-            in_block = !t.contains("*/");
-            continue;
-        }
-        if t.is_empty() || t.starts_with("//") {
-            continue;
-        }
-        if let Some(rest) = t.strip_prefix("/*") {
-            in_block = !rest.contains("*/");
+    let code: Vec<String> = lines
+        .iter()
+        .take(1 + TABLE_LOOKAHEAD + NAME_LOOKAHEAD)
+        .map(|l| strip_comments(l, &mut in_block))
+        .collect();
+    let (opened, mut col) = call_open(&code)?;
+    for line in code.iter().skip(opened).take(1 + NAME_LOOKAHEAD) {
+        let rest = line[col..].trim_start();
+        col = 0;
+        if rest.is_empty() {
             continue;
         }
         return literal
-            .captures(t)
+            .captures(rest)
             .filter(|c| c.get(0).is_some_and(|m| m.start() == 0))
             .and_then(|c| (1..=3).find_map(|i| c.get(i)))
             .map(|m| m.as_str().to_owned());
@@ -729,9 +847,11 @@ fn name_on_next_line(next: &[String], literal: &Regex) -> Option<String> {
 }
 
 /// The test cases a run of changed lines declares. A Rust `#[test]` takes its name from the
-/// `fn` that follows it; other runners from the marker line (`it("…")`, `def test_…`), or,
-/// when the marker line ends with the open call (`test(`), from a string literal starting the
-/// next line of code in the same hunk (`hunks`: where each hunk starts in `lines`).
+/// `fn` that follows it; a JS call (`it("…")`, `test(`) from its first argument, which may sit
+/// on a later line of the same hunk (`hunks`: where each hunk starts in `lines`; the hunk is
+/// the boundary because the done gates read `-U0` diffs, see `completion.rs`, so lines either
+/// side of it are not adjacent in the file); other runners from the marker line
+/// (`def test_…`, `func Test…`).
 fn cases(lines: &[String], hunks: &[usize], rust: bool) -> Vec<Case> {
     static LITERAL: OnceLock<Regex> = OnceLock::new();
     let literal_re = LITERAL.get_or_init(|| {
@@ -768,20 +888,22 @@ fn cases(lines: &[String], hunks: &[usize], rust: bool) -> Vec<Case> {
                     pending = None;
                 }
             }
-        } else if trusted::test_markers(t) > 0 {
-            let open_call = t.trim_end().ends_with('(');
-            let name = name_of(t).or_else(|| {
-                let hunk_end = hunks
-                    .iter()
-                    .copied()
-                    .find(|&h| h > n)
-                    .unwrap_or(lines.len());
-                open_call
-                    .then(|| name_on_next_line(&lines[n + 1..hunk_end], literal_re))
-                    .flatten()
-            });
+        } else if js_call_marker(t) {
+            let hunk_end = hunks
+                .iter()
+                .copied()
+                .find(|&h| h > n)
+                .unwrap_or(lines.len());
+            // An unnamed call is listed by its callee alone, so an id in its comments, table
+            // or body does not name it either.
+            let callee = t.split('(').next().unwrap_or(t);
             out.push(Case {
-                name,
+                name: js_call_name(&lines[n..hunk_end], literal_re),
+                line: format!("{callee}("),
+            });
+        } else if trusted::test_markers(t) > 0 {
+            out.push(Case {
+                name: name_of(t),
                 line: t.to_owned(),
             });
         }
@@ -3668,11 +3790,15 @@ mod tests {
         let c = open(&["test(", "  name, 'AC-1',", "  () => {},", ");"]);
         assert!(!names_criterion("AC-1", &c), "{c:?}");
         // A string beyond the look-ahead is not the name.
-        let mut far = vec!["test("];
-        far.extend([""; NAME_LOOKAHEAD]);
-        far.extend(["  'AC-1',", "  () => {},", ");"]);
-        let c = open(&far);
-        assert!(!names_criterion("AC-1", &c), "{c:?}");
+        // The look-ahead is 8 lines: a name 8 lines after the call is read, 9 is not.
+        let at = |blanks: usize| {
+            let mut lines = vec!["test("];
+            lines.extend(vec![""; blanks]);
+            lines.extend(["  'AC-1',", "  () => {},", ");"]);
+            open(&lines)
+        };
+        assert!(names_criterion("AC-1", &at(7)), "{:?}", at(7));
+        assert!(!names_criterion("AC-1", &at(8)), "{:?}", at(8));
         // The table of a multi-line `test.each([` is not a name.
         let c = open(&["test.each([", "  'AC-1',", "])('exports %s', () => {});"]);
         assert!(!names_criterion("AC-1", &c), "{c:?}");
@@ -3701,6 +3827,194 @@ mod tests {
             evaluate(&inputs(&d, "Export", Some(DOC))).criteria_missing,
             ["AC-2"]
         );
+    }
+
+    fn named(added: &[&str], id: &str) -> bool {
+        js_cases(added).iter().any(|l| names_criterion(id, l))
+    }
+
+    #[test]
+    fn a_string_after_commented_code_is_not_the_name() {
+        assert!(!named(
+            &[
+                "test(",
+                "  /* title */ titleVar,",
+                "  'AC-1: not the name',",
+                "  () => {},",
+                ");"
+            ],
+            "AC-1"
+        ));
+        assert!(!named(
+            &[
+                "test(",
+                "  /* a",
+                "  */ titleVar,",
+                "  'AC-1: not the name',",
+                "  () => {},",
+                ");"
+            ],
+            "AC-1"
+        ));
+    }
+
+    #[test]
+    fn a_name_after_a_block_comment_on_its_line_is_read() {
+        assert!(named(
+            &["test(", "  /* why */ 'AC-1: real',", "  () => {},", ");"],
+            "AC-1"
+        ));
+        assert!(named(
+            &["test(", "  /* a", "  */ 'AC-1: real',", "  () => {},", ");"],
+            "AC-1"
+        ));
+    }
+
+    #[test]
+    fn an_open_call_with_a_trailing_comment_is_still_open() {
+        assert!(named(
+            &["test( // export", "  'AC-1: real',", "  () => {},", ");"],
+            "AC-1"
+        ));
+        assert!(named(
+            &["test( /* export */", "  'AC-1: real',", "  () => {},", ");"],
+            "AC-1"
+        ));
+        // `//` inside a string is not a comment.
+        assert!(named(&["it('AC-1 see http://x', () => {});"], "AC-1"));
+    }
+
+    #[test]
+    fn an_id_in_a_comment_or_table_on_the_marker_line_is_not_a_name() {
+        assert!(!named(
+            &["test( // 'AC-1'", "  name,", "  () => {},", ");"],
+            "AC-1"
+        ));
+        assert!(!named(
+            &[
+                "test.each([['AC-1']])(",
+                "  'exports %s',",
+                "  () => {},",
+                ");"
+            ],
+            "AC-1"
+        ));
+        // Nor a string after the first argument.
+        assert!(!named(&["test(name, 'AC-1', () => {});"], "AC-1"));
+    }
+
+    /// Prettier's multi-line `test.each([` table: the call opens on the `])(` line.
+    #[test]
+    fn a_multi_line_each_table_is_skipped_to_the_call_name() {
+        assert!(named(
+            &[
+                "test.each([",
+                "  [1],",
+                "  [2],",
+                "])(",
+                "  'AC-1: x %d',",
+                "  () => {},",
+                ");"
+            ],
+            "AC-1"
+        ));
+        assert!(named(
+            &["it.each([", "  ['a', 1],", "])('AC-1: x %s', () => {});"],
+            "AC-1"
+        ));
+        assert!(named(
+            &[
+                "test.each`",
+                "  a | b",
+                "  ${1} | ${2}",
+                "`('AC-1: $a', () => {});"
+            ],
+            "AC-1"
+        ));
+        // A table value is not the name, whichever line it is on.
+        assert!(!named(
+            &[
+                "test.each([",
+                "  ['AC-1'],",
+                "])(",
+                "  name,",
+                "  () => {},",
+                ");"
+            ],
+            "AC-1"
+        ));
+        assert!(!named(
+            &["test.each([", "  'AC-1',", "])('exports %s', () => {});"],
+            "AC-1"
+        ));
+    }
+
+    /// Cases that already held: they stay as they are.
+    #[test]
+    fn removed_crlf_hunk_and_non_name_strings_keep_their_reading() {
+        // Removed lines declare no new test.
+        let removed = diff(
+            "test/ops.test.js",
+            false,
+            &[],
+            &["test(", "  'AC-1: x',", "  () => {},", ");"],
+        );
+        assert!(test_diff(&removed, &[]).added_cases.is_empty());
+        // A removed call left open at the end of a hunk takes no name from the next hunk: it
+        // is a removed test, not one moved to the file that adds `AC-1: x`.
+        let split = format!(
+            "diff --git a/test/a.test.js b/test/a.test.js\n--- a/test/a.test.js\n+++ b/test/a.test.js\n\
+             @@ -1 +0,0 @@\n-test(\n@@ -40 +39,0 @@\n-  'AC-1: x',\n{}",
+            diff("test/b.test.js", false, &["test('AC-1: x', () => {});"], &[])
+        );
+        let t = test_diff(&split, &[]);
+        assert_eq!((t.added_tests, t.removed_tests), (1, 1), "{t:?}");
+        // CRLF line endings.
+        let crlf = "diff --git a/test/a.test.js b/test/a.test.js\r\n--- a/test/a.test.js\r\n\
+             +++ b/test/a.test.js\r\n@@ -0,0 +1,4 @@\r\n+test(\r\n+  'AC-1: x',\r\n+  () => {},\r\n+);\r\n";
+        let c = test_diff(crlf, &[]).added_cases;
+        assert!(c.iter().any(|l| names_criterion("AC-1", l)), "{c:?}");
+        // A hunk header inside the look-ahead ends it.
+        let split = "diff --git a/test/a.test.js b/test/a.test.js\n--- a/test/a.test.js\n\
+             +++ b/test/a.test.js\n@@ -0,0 +1,2 @@\n+test(\n+\n@@ -9,0 +12 @@\n+  'AC-1: x',\n";
+        let c = test_diff(split, &[]).added_cases;
+        assert!(!c.iter().any(|l| names_criterion("AC-1", l)), "{c:?}");
+        // describe, a variable, a call and a template over a variable do not name a test.
+        assert!(!named(
+            &[
+                "describe(",
+                "  'AC-1: export',",
+                "  () => {",
+                "    test('downloads', () => {});",
+                "  },",
+                ");"
+            ],
+            "AC-1"
+        ));
+        assert!(!named(
+            &[
+                "const title = 'AC-1: export';",
+                "test(",
+                "  title,",
+                "  () => {},",
+                ");"
+            ],
+            "AC-1"
+        ));
+        assert!(!named(
+            &["test(", "  fmt('AC-1'),", "  () => {},", ");"],
+            "AC-1"
+        ));
+        assert!(!named(
+            &[
+                "const id = 'AC-1';",
+                "test(",
+                "  `${id} exports`,",
+                "  () => {},",
+                ");"
+            ],
+            "AC-1"
+        ));
     }
 
     #[test]
