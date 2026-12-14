@@ -681,6 +681,9 @@ struct FileDiff {
     deleted: bool,
     added: Vec<String>,
     removed: Vec<String>,
+    /// Where each hunk starts in `added` and `removed`: lines either side are not adjacent.
+    added_hunks: Vec<usize>,
+    removed_hunks: Vec<usize>,
 }
 
 fn rust_marker(t: &str) -> bool {
@@ -694,9 +697,47 @@ struct Case {
     line: String,
 }
 
+/// How many lines after a bare `test(` may hold its name (Prettier's multi-line call).
+const NAME_LOOKAHEAD: usize = 8;
+
+/// The name of a call left open on its marker line (`test(`, `it(`, `test.each(…)(`): the
+/// string literal that starts the next line of code in the same hunk, at most
+/// `NAME_LOOKAHEAD` lines on. Blank lines and comments are skipped; any other code first
+/// means the call has no name (its first argument is not a string).
+fn name_on_next_line(next: &[String], literal: &Regex) -> Option<String> {
+    let mut in_block = false;
+    for l in next.iter().take(NAME_LOOKAHEAD) {
+        let t = l.trim();
+        if in_block {
+            in_block = !t.contains("*/");
+            continue;
+        }
+        if t.is_empty() || t.starts_with("//") {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("/*") {
+            in_block = !rest.contains("*/");
+            continue;
+        }
+        return literal
+            .captures(t)
+            .filter(|c| c.get(0).is_some_and(|m| m.start() == 0))
+            .and_then(|c| (1..=3).find_map(|i| c.get(i)))
+            .map(|m| m.as_str().to_owned());
+    }
+    None
+}
+
 /// The test cases a run of changed lines declares. A Rust `#[test]` takes its name from the
-/// `fn` that follows it; other runners from the marker line (`it("…")`, `def test_…`).
-fn cases(lines: &[String], rust: bool) -> Vec<Case> {
+/// `fn` that follows it; other runners from the marker line (`it("…")`, `def test_…`), or,
+/// when the marker line ends with the open call (`test(`), from a string literal starting the
+/// next line of code in the same hunk (`hunks`: where each hunk starts in `lines`).
+fn cases(lines: &[String], hunks: &[usize], rust: bool) -> Vec<Case> {
+    static LITERAL: OnceLock<Regex> = OnceLock::new();
+    let literal_re = LITERAL.get_or_init(|| {
+        Regex::new(r#""((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`"#)
+            .expect("string literal pattern")
+    });
     static NAME: OnceLock<Regex> = OnceLock::new();
     let name_re = NAME.get_or_init(|| {
         Regex::new(r#"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)|\bdef\s+(test[A-Za-z0-9_]*)|\bfunc\s+(Test[A-Za-z0-9_]*)|"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`"#)
@@ -711,7 +752,7 @@ fn cases(lines: &[String], rust: bool) -> Vec<Case> {
     };
     let mut out: Vec<Case> = Vec::new();
     let mut pending: Option<usize> = None;
-    for l in lines {
+    for (n, l) in lines.iter().enumerate() {
         let t = l.trim_start();
         if rust {
             if rust_marker(t) {
@@ -728,8 +769,19 @@ fn cases(lines: &[String], rust: bool) -> Vec<Case> {
                 }
             }
         } else if trusted::test_markers(t) > 0 {
+            let open_call = t.trim_end().ends_with('(');
+            let name = name_of(t).or_else(|| {
+                let hunk_end = hunks
+                    .iter()
+                    .copied()
+                    .find(|&h| h > n)
+                    .unwrap_or(lines.len());
+                open_call
+                    .then(|| name_on_next_line(&lines[n + 1..hunk_end], literal_re))
+                    .flatten()
+            });
             out.push(Case {
-                name: name_of(t),
+                name,
                 line: t.to_owned(),
             });
         }
@@ -778,6 +830,12 @@ pub(crate) fn test_diff(diff: &str, base_test_files: &[String]) -> TestDiff {
         if line.starts_with("+++") || line.starts_with("---") {
             continue;
         }
+        if line.starts_with("@@") {
+            let f = files.entry(file.clone()).or_default();
+            f.added_hunks.push(f.added.len());
+            f.removed_hunks.push(f.removed.len());
+            continue;
+        }
         if let Some(text) = line.strip_prefix('+') {
             files
                 .entry(file.clone())
@@ -802,7 +860,10 @@ pub(crate) fn test_diff(diff: &str, base_test_files: &[String]) -> TestDiff {
     let mut per_file: Vec<(Vec<Case>, Vec<Case>)> = Vec::new();
     for (path, f) in &files {
         let rust = path.ends_with(".rs");
-        let (added, removed) = (cases(&f.added, rust), cases(&f.removed, rust));
+        let (added, removed) = (
+            cases(&f.added, &f.added_hunks, rust),
+            cases(&f.removed, &f.removed_hunks, rust),
+        );
         added_names.extend(added.iter().filter_map(|c| c.name.clone()));
         removed_names.extend(removed.iter().filter_map(|c| c.name.clone()));
         let tests_here = trusted::is_test_path(path)
@@ -3518,6 +3579,128 @@ mod tests {
         let mut uncounted = inputs(&named, "Export", Some(DOC));
         uncounted.tests_counted = None;
         assert_eq!(evaluate(&uncounted).criteria_missing, ["AC-1", "AC-2"]);
+    }
+
+    /// The names of the JS cases a diff adds.
+    fn js_cases(added: &[&str]) -> Vec<String> {
+        test_diff(&diff("test/ops.test.js", false, added, &[]), &[]).added_cases
+    }
+
+    /// Prettier puts a long test name on the line after `test(`: the name is still read.
+    #[test]
+    fn a_test_name_on_the_line_after_the_call_is_read() {
+        // The real shape (gridcalc-sort, `test/ops.test.js`).
+        let real = js_cases(&[
+            "test(",
+            "  'AC-7 ASK-8 ASK-18: \"When I delete the last item of a list, the total under it turns into ' +",
+            "    '#CYCLE!. Deleting an item in the middle is fine.\"',",
+            "  () => {",
+            "    assert.equal(values(last).A3, '3');",
+            "  },",
+            ");",
+        ]);
+        assert_eq!(real.len(), 1, "{real:?}");
+        assert!(names_criterion("AC-7", &real[0]), "{real:?}");
+        // Double quotes, template literals, `it(`, `await test(` and `test.each(…)(`.
+        for (open, name) in [
+            ("test(", "  \"AC-1: a CSV downloads\","),
+            ("it(", "  `AC-1: a CSV downloads`,"),
+            ("await test(", "  'AC-1: a CSV downloads',"),
+            ("await t.test(", "  'AC-1: a CSV downloads',"),
+            ("test.each([[1], [2]])(", "  'AC-1: a CSV downloads %d',"),
+        ] {
+            let c = js_cases(&[
+                open,
+                name,
+                "  () => {",
+                "    expect(1).toBe(1);",
+                "  },",
+                ");",
+            ]);
+            assert_eq!(c.len(), 1, "{open}: {c:?}");
+            assert!(names_criterion("AC-1", &c[0]), "{open}: {c:?}");
+        }
+        // Blank lines and comments between the call and the name.
+        let commented = js_cases(&[
+            "test(",
+            "",
+            "  // the export case",
+            "  /* spans",
+            "     two lines */",
+            "  'AC-1: a CSV downloads',",
+            "  () => {},",
+            ");",
+        ]);
+        assert!(names_criterion("AC-1", &commented[0]), "{commented:?}");
+        // A name on the call line is read as before.
+        let inline = js_cases(&["it('AC-2: admins export', () => {", "});"]);
+        assert!(names_criterion("AC-2", &inline[0]), "{inline:?}");
+    }
+
+    /// Only the call's first argument names a test: an id in a comment, in the body or on a
+    /// later line still does not count.
+    #[test]
+    fn a_multi_line_test_is_named_only_by_its_first_argument() {
+        let open = |added: &[&str]| {
+            let c = js_cases(added);
+            assert_eq!(c.len(), 1, "{c:?}");
+            c[0].clone()
+        };
+        // An id only in a comment before the name.
+        let c = open(&[
+            "test(",
+            "  // AC-1",
+            "  'exports a file',",
+            "  () => {},",
+            ");",
+        ]);
+        assert!(!names_criterion("AC-1", &c), "{c:?}");
+        // An id only in the body of a test whose first argument is a function.
+        let c = open(&[
+            "test(",
+            "  () => {",
+            "    expect(run('AC-1')).toBe(true);",
+            "  },",
+            ");",
+        ]);
+        assert!(!names_criterion("AC-1", &c), "{c:?}");
+        // A string only after other code on the next line is not the name.
+        let c = open(&["test(", "  name, 'AC-1',", "  () => {},", ");"]);
+        assert!(!names_criterion("AC-1", &c), "{c:?}");
+        // A string beyond the look-ahead is not the name.
+        let mut far = vec!["test("];
+        far.extend([""; NAME_LOOKAHEAD]);
+        far.extend(["  'AC-1',", "  () => {},", ");"]);
+        let c = open(&far);
+        assert!(!names_criterion("AC-1", &c), "{c:?}");
+        // The table of a multi-line `test.each([` is not a name.
+        let c = open(&["test.each([", "  'AC-1',", "])('exports %s', () => {});"]);
+        assert!(!names_criterion("AC-1", &c), "{c:?}");
+        // Another hunk's added line does not name a call left open at the end of a hunk.
+        let split = "diff --git a/test/ops.test.js b/test/ops.test.js\n\
+             --- a/test/ops.test.js\n+++ b/test/ops.test.js\n\
+             @@ -1 +1 @@\n+test(\n@@ -40 +40 @@\n+  'AC-1: a CSV downloads',\n";
+        let c = test_diff(split, &[]).added_cases;
+        assert!(!c.iter().any(|l| names_criterion("AC-1", l)), "{c:?}");
+        // End to end: a criterion named only in the body stays missing; one named on the
+        // line after the call is met.
+        let d = diff(
+            "test/export.test.js",
+            false,
+            &[
+                "test(",
+                "  'AC-1: a CSV downloads',",
+                "  () => {",
+                "    // AC-2 is covered elsewhere",
+                "  },",
+                ");",
+            ],
+            &[],
+        );
+        assert_eq!(
+            evaluate(&inputs(&d, "Export", Some(DOC))).criteria_missing,
+            ["AC-2"]
+        );
     }
 
     #[test]
