@@ -936,9 +936,12 @@ Return a JSON object with:
                 ..CallOutcome::blocked("governance.denied")
             }));
         }
-        match w.cloud_commit(
+        // The commit card can wait for the person: the commit itself checks the tree it
+        // records against the checked tree, so an edit made meanwhile is never committed.
+        match w.cloud_commit_tree(
             wf,
             &format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq),
+            &checked,
         ) {
             Ok(change) => {
                 delivery.change = Some(change.clone());

@@ -7190,6 +7190,26 @@ impl Workflows {
 
     /// Seal a local snapshot, using the same reviewed-object pin as the ADL implementation.
     pub fn cloud_commit(&self, wf: &WorkflowRow, turn: &str) -> Result<Value> {
+        self.cloud_commit_checked(wf, turn, None)
+    }
+
+    /// [`Self::cloud_commit`], refusing (a conflict, nothing committed) when the snapshot it
+    /// records, new or reused, is not `expected_tree`: the tree the checks ran on.
+    pub fn cloud_commit_tree(
+        &self,
+        wf: &WorkflowRow,
+        turn: &str,
+        expected_tree: &str,
+    ) -> Result<Value> {
+        self.cloud_commit_checked(wf, turn, Some(expected_tree))
+    }
+
+    fn cloud_commit_checked(
+        &self,
+        wf: &WorkflowRow,
+        turn: &str,
+        expected_tree: Option<&str>,
+    ) -> Result<Value> {
         let ws = self
             .cfg
             .ports
@@ -7239,6 +7259,11 @@ impl Workflows {
         };
         if snap.conflicted || !snap.skipped.is_empty() {
             return Err(WorkflowError::conflict("Incomplete snapshot"));
+        }
+        if expected_tree.is_some_and(|t| t != snap.tree) {
+            return Err(WorkflowError::conflict(
+                "The worktree changed after its checks; nothing was committed.",
+            ));
         }
         let parent = snap.head.as_deref().unwrap_or(&rec.resolved_base_oid);
         let head = if let Some(head) = &cp.reviewed_commit {

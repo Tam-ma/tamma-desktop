@@ -1773,6 +1773,21 @@ struct LiteTwist {
     /// The project's test also needs an ignored file the implementer writes, so it passes in
     /// the run's worktree but fails on the clean commit the premerge check tests.
     fail_premerge: bool,
+    /// Lowers the dial like `deny_commit`, but while the commit card waits, writes a file into
+    /// the run's worktree, then accepts the card.
+    edit_at_commit_card: bool,
+}
+
+/// The run worktrees under a test home (`worktrees/<id>/wf-…`).
+fn run_worktrees(home: &Home) -> Vec<PathBuf> {
+    let Ok(ids) = std::fs::read_dir(home.dir.path().join("worktrees")) else {
+        return Vec::new();
+    };
+    ids.flatten()
+        .filter_map(|id| std::fs::read_dir(id.path()).ok())
+        .flat_map(|runs| runs.flatten().map(|r| r.path()))
+        .filter(|p| p.join("change.txt").is_file())
+        .collect()
 }
 
 /// Runs a Tamma AI Lite-shaped playbook (`issue-to-pr` 1.1.0: … review, `push`, `open_pr`,
@@ -1861,7 +1876,11 @@ async fn lite_delivery_run(
         json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
     )
     .await;
-    let dial = if twist.deny_commit { 20 } else { 94 };
+    let dial = if twist.deny_commit || twist.edit_at_commit_card {
+        20
+    } else {
+        94
+    };
     call(&mut c, "governance.dial.set", json!({"value":dial})).await;
     confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
     let started = call(&mut c, "workflow.start", json!({
@@ -1875,11 +1894,17 @@ async fn lite_delivery_run(
             let inbox = call(&mut c, "task.inbox", json!({"workflow_id":workflow})).await;
             if let Some(task) = acceptable(&inbox) {
                 let id = task["task_id"].as_str().unwrap();
-                if twist.deny_commit
-                    && task
-                        .to_string()
-                        .contains("Commit the changes in this worktree?")
-                {
+                let commit_card = task
+                    .to_string()
+                    .contains("Commit the changes in this worktree?");
+                if twist.edit_at_commit_card && commit_card {
+                    let worktrees = run_worktrees(&home);
+                    assert!(!worktrees.is_empty(), "no run worktree under the home");
+                    for w in worktrees {
+                        std::fs::write(w.join("late.txt"), "NOT CHECKED").unwrap();
+                    }
+                }
+                if twist.deny_commit && commit_card {
                     call(
                         &mut c,
                         "task.respond",
@@ -2101,4 +2126,33 @@ async fn a_lite_merge_whose_done_checks_fail_reports_why() {
     assert_eq!(last["status"], "failed", "{receipts:?}");
     assert_eq!(last["notes"], "git_action.premerge_failed", "{receipts:?}");
     assert_eq!(git(&repo, &["show", "main:change.txt"]), "before", "{run}");
+}
+
+/// The commit card can wait for the person. A file written into the worktree while it waits is
+/// never committed: the commit compares the tree it records with the checked tree, refuses,
+/// and the local merge fails visibly with nothing landed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lite_edit_made_while_the_commit_card_waits_is_not_committed() {
+    let twist = LiteTwist {
+        edit_at_commit_card: true,
+        ..LiteTwist::default()
+    };
+    let (run, receipts, repo, _home) =
+        lite_delivery_run(false, json!({"verdict":"approve"}), twist).await;
+    let last = receipts.last().unwrap();
+    assert_eq!(last["status"], "failed", "{receipts:?}");
+    assert_eq!(last["notes"], "git_action.failed", "{receipts:?}");
+    assert_eq!(git(&repo, &["show", "main:change.txt"]), "before", "{run}");
+    assert_eq!(
+        git(&repo, &["ls-tree", "--name-only", "main", "late.txt"]),
+        ""
+    );
+    let run_branches = git(&repo, &["branch", "--list", "--format=%(refname:short)"]);
+    for branch in run_branches.lines() {
+        assert_eq!(
+            git(&repo, &["ls-tree", "--name-only", branch, "late.txt"]),
+            "",
+            "{branch} holds the unchecked file"
+        );
+    }
 }
