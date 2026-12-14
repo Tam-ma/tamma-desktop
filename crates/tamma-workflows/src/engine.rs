@@ -6946,7 +6946,7 @@ impl Workflows {
             )?)
         };
         // Said already (an earlier drive, or before a restart): no write transaction at all.
-        if self.read(&posted)? {
+        if self.read(posted)? {
             return Ok(());
         }
         let now = self.now();
