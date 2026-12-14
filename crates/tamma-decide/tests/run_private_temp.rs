@@ -344,9 +344,10 @@ fn only_this_runs_own_scratch_counts_for_the_check_redirect() {
             "npm test > //tmp/./x 2>&1; grep ok /tmp/x".to_owned(),
         ] {
             let (id, level) = classify_bash(&ctx, &cmd);
-            // Where the system temp folder is `/tmp` itself (Linux), its quoted spelling is the
-            // same mounted private `/tmp` as the plain one.
-            let shared_is_tmp = shared.to_string() == "/tmp"
+            // Where the system temp folder is `/tmp` itself (Linux, or `TMPDIR=/tmp`, which on
+            // macOS canonicalizes to `/private/tmp`), its quoted spelling is the same mounted
+            // private `/tmp` as the plain one: the classifier treats both roots as it.
+            let shared_is_tmp = ["/tmp", "/private/tmp"].contains(&shared.to_string().as_str())
                 && cmd
                     == format!("npm test > '{shared}/test.log' 2>&1; grep ok '{shared}/test.log'");
             let private_tmp = mounted
