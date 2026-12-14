@@ -18,7 +18,7 @@ use std::time::Duration;
 use tamma_providers::driver::{ApprovalDecision, ApprovalRequest, FnApprovals};
 use tamma_workflows::{engine::WorkflowRow, Workflows};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use tamma_brain_client::protocol::{DocumentKind, ExactCall, Role};
 use tamma_brain_client::{Artifact, CallOutcome, CallStatus, ExactCallExecutor, StepContext};
 use tamma_providers::driver::{valid_tool_name, MAX_ALLOWED_TOOLS};
@@ -282,7 +282,7 @@ impl DaemonExecutor {
             delivery.approved = false;
             delivery.verified = false;
             if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
-                let _ = w.record_cloud_review(wf, false, 0);
+                let _ = w.record_cloud_review(wf, false, &[]);
             }
         }
         // Without a local work run the change and the checks still reach their roles.
@@ -491,8 +491,13 @@ Return a JSON object with:
                     }
                     let review_details =
                         (role == Role::Reviewer).then(|| reviewer_verdict_details(&output));
-                    let verdict = review_details.map(|d| d.map(|(approved, _)| approved));
-                    let open_comments = review_details.flatten().map_or(0, |(_, count)| count);
+                    let verdict = review_details
+                        .as_ref()
+                        .map(|d| d.as_ref().map(|(approved, _)| *approved));
+                    let open_issues = review_details
+                        .flatten()
+                        .map(|(_, open)| open)
+                        .unwrap_or_default();
                     delivery.approved = verdict == Some(Some(true));
                     // A plan this computer could not save would leave the run's tasks unverified
                     // at its completion check: the planning step fails instead of passing.
@@ -508,7 +513,7 @@ Return a JSON object with:
                             &String::from_utf8_lossy(&output),
                         );
                         if role == Role::Reviewer {
-                            let _ = w.record_cloud_review(wf, delivery.approved, open_comments);
+                            let _ = w.record_cloud_review(wf, delivery.approved, &open_issues);
                         } else if plans {
                             let tasks = serde_json::from_slice::<Value>(&output)
                                 .ok()
@@ -754,7 +759,7 @@ Return a JSON object with:
                 if changed {
                     delivery.verified = false;
                     delivery.approved = false;
-                    let _ = w.record_cloud_review(wf, false, 0);
+                    let _ = w.record_cloud_review(wf, false, &[]);
                 }
                 CallOutcome {
                     status: CallStatus::Succeeded,
@@ -1359,38 +1364,68 @@ fn review_approved(doc: &Value) -> Option<bool> {
 
 /// Severities that block delivery whatever the decision says.
 const BLOCKING_SEVERITIES: &[&str] = &["blocking", "critical"];
-/// The lowest severity of each review shape: optional polish on a review that approved.
-const POLISH_SEVERITIES: &[&str] = &["nit", "suggestion", "style"];
 
-fn reviewer_verdict_details(bytes: &[u8]) -> Option<(bool, usize)> {
+/// One open review finding as the completion check keeps it: its text and severity, so the
+/// run's next step can name what to address.
+fn open_issue(issue: &Value) -> Value {
+    let text = match issue {
+        Value::String(s) => s.as_str(),
+        _ => ["description", "text", "title", "message", "summary"]
+            .iter()
+            .find_map(|k| issue[*k].as_str())
+            .unwrap_or_default(),
+    };
+    json!({
+        "text": tamma_core::redact::sanitize(text.trim(), 300),
+        "severity": issue["severity"].as_str().map(str::to_ascii_lowercase),
+    })
+}
+
+/// The review's decision and the findings that still need a response.
+fn reviewer_verdict_details(bytes: &[u8]) -> Option<(bool, Vec<Value>)> {
     let text = std::str::from_utf8(bytes).ok()?;
     let doc = tamma_workflows::ports::extract_json_object(text)?;
     let issues = doc["issues"].as_array();
-    let severity_in = |i: &Value, set: &[&str]| {
+    let blocking = |i: &Value| {
         i["severity"]
             .as_str()
-            .is_some_and(|s| set.contains(&s.to_ascii_lowercase().as_str()))
+            .is_some_and(|s| BLOCKING_SEVERITIES.contains(&s.to_ascii_lowercase().as_str()))
     };
     // The pre-audit shape lists blocking findings in `verdict.blockingIssues`: each one is
     // an open comment, and any one blocks approval.
-    let blocking_listed = doc["verdict"]["blockingIssues"]
+    let blocking_listed: Vec<Value> = doc["verdict"]["blockingIssues"]
         .as_array()
-        .map_or(0, Vec::len);
-    if blocking_listed > 0
-        || issues.is_some_and(|list| list.iter().any(|i| severity_in(i, BLOCKING_SEVERITIES)))
-    {
-        return Some((false, issues.map_or(0, Vec::len) + blocking_listed));
-    }
-    let approved = review_approved(&doc)?;
-    // A nit on a review that approved is accepted as optional polish, as in a local run's
-    // completion check. Every other issue, and any issue on a review that did not approve,
-    // still needs a response.
-    let open_comments = issues
         .into_iter()
         .flatten()
-        .filter(|i| !(approved && severity_in(i, POLISH_SEVERITIES)))
-        .count();
-    Some((approved, open_comments))
+        .map(|i| {
+            let mut issue = open_issue(i);
+            if issue["severity"].is_null() {
+                issue["severity"] = json!("blocking");
+            }
+            issue
+        })
+        .collect();
+    if !blocking_listed.is_empty() || issues.is_some_and(|list| list.iter().any(blocking)) {
+        let mut open: Vec<Value> = issues.into_iter().flatten().map(open_issue).collect();
+        open.extend(blocking_listed);
+        return Some((false, open));
+    }
+    let approved = review_approved(&doc)?;
+    // Polish on a review that approved is optional, with the same severities a local run's
+    // completion check accepts (`tamma_workflows::completion::POLISH_SEVERITIES`). Every
+    // other issue, and any issue on a review that did not approve, still needs a response.
+    let open = issues
+        .into_iter()
+        .flatten()
+        .filter(|i| {
+            !(approved
+                && i["severity"]
+                    .as_str()
+                    .is_some_and(tamma_workflows::completion::is_polish_severity))
+        })
+        .map(open_issue)
+        .collect();
+    Some((approved, open))
 }
 
 #[cfg(test)]
@@ -2140,13 +2175,15 @@ mod tests {
             reviewer_verdict_details(
                 br#"{"verdict":"approve","issues":[{"severity":"minor","description":"nit"}]}"#
             ),
-            Some((true, 1))
+            Some((true, vec![]))
         );
     }
 
     #[test]
     fn the_audited_review_shapes_are_read_and_the_old_ones_still_are() {
-        let details = |json: &str| reviewer_verdict_details(json.as_bytes());
+        let details = |json: &str| {
+            reviewer_verdict_details(json.as_bytes()).map(|(approved, open)| (approved, open.len()))
+        };
         // plan-review and the triage reviews: the Review shape.
         assert_eq!(
             details(
@@ -2175,7 +2212,7 @@ mod tests {
             details(
                 r#"{"issues":[{"severity":"style"},{"severity":"minor"}],"summary":{"decision":"APPROVE","text":"t"}}"#
             ),
-            Some((true, 1))
+            Some((true, 0))
         );
         assert_eq!(
             details(r#"{"issues":[],"summary":{"decision":"REQUEST_CHANGES","text":"t"}}"#),
@@ -2199,7 +2236,9 @@ mod tests {
 
     #[test]
     fn a_review_approves_only_when_every_decision_it_states_approves() {
-        let details = |json: &str| reviewer_verdict_details(json.as_bytes());
+        let details = |json: &str| {
+            reviewer_verdict_details(json.as_bytes()).map(|(approved, open)| (approved, open.len()))
+        };
         // The step sends both the compiled brief and the appended contract, so a reply can
         // carry several decision slots. Disagreement or an unknown value is no decision.
         for conflicting in [
@@ -2233,7 +2272,9 @@ mod tests {
 
     #[test]
     fn pre_audit_blocking_issues_block_and_count_as_open_comments() {
-        let details = |json: &str| reviewer_verdict_details(json.as_bytes());
+        let details = |json: &str| {
+            reviewer_verdict_details(json.as_bytes()).map(|(approved, open)| (approved, open.len()))
+        };
         assert_eq!(
             details(
                 r#"{"issues":[],"verdict":{"decision":"APPROVE","blockingIssues":["Missing auth check"]}}"#
@@ -2255,17 +2296,20 @@ mod tests {
 
     #[test]
     fn a_nit_on_an_approved_review_is_not_an_open_comment() {
-        let details = |json: &str| reviewer_verdict_details(json.as_bytes());
+        let details = |json: &str| {
+            reviewer_verdict_details(json.as_bytes()).map(|(approved, open)| (approved, open.len()))
+        };
         assert_eq!(
             details(r#"{"verdict":"approve","issues":[{"id":"ISSUE-1","severity":"nit"}]}"#),
             Some((true, 0))
         );
-        // Every other issue next to it still counts, including an unlabelled one.
+        // Every other issue next to it still counts, including an unlabelled one. `minor`
+        // is polish too, as in a local run's completion check.
         assert_eq!(
             details(
                 r#"{"verdict":"approve","issues":[{"severity":"nit"},{"severity":"minor"},{"severity":"major"},{"description":"no severity"}]}"#
             ),
-            Some((true, 3))
+            Some((true, 2))
         );
         // A nit on a review that did not approve still needs a response.
         assert_eq!(
@@ -2277,6 +2321,31 @@ mod tests {
                 r#"{"verdict":"approve","issues":[{"severity":"nit"},{"severity":"blocking"}]}"#
             ),
             Some((false, 2))
+        );
+    }
+
+    #[test]
+    fn the_open_review_findings_keep_their_text_and_severity() {
+        let (approved, open) = reviewer_verdict_details(
+            br#"{"verdict":"approve","issues":[{"severity":"Minor","description":"Rename x."},{"severity":"major","description":"Handle an empty grid."},{"title":"No severity given."}]}"#,
+        )
+        .unwrap();
+        assert!(approved);
+        assert_eq!(
+            open,
+            vec![
+                json!({"text":"Handle an empty grid.","severity":"major"}),
+                json!({"text":"No severity given.","severity":null}),
+            ]
+        );
+        let (approved, open) = reviewer_verdict_details(
+            br#"{"issues":[],"verdict":{"decision":"APPROVE","blockingIssues":["Missing auth check"]}}"#,
+        )
+        .unwrap();
+        assert!(!approved);
+        assert_eq!(
+            open,
+            vec![json!({"text":"Missing auth check","severity":"blocking"})]
         );
     }
 

@@ -2117,12 +2117,8 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
                 criteria.iter().map(|c| c.id.clone()).collect(),
             )
         }
-        _ => (
-            skipped(),
-            skipped(),
-            skipped(),
-            criteria.iter().map(|c| c.id.clone()).collect(),
-        ),
+        // Not checked: nothing landed to measure, so no criterion is reported missing.
+        _ => (skipped(), skipped(), skipped(), Vec::new()),
     };
     if criteria.is_empty() {
         missing.clear();
@@ -2216,7 +2212,9 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
             json!({
                 "id": c.id,
                 "text": c.text,
-                "evidence": if !missing.contains(&c.id) {
+                "evidence": if !inp.landed {
+                    "not_checked"
+                } else if !missing.contains(&c.id) {
                     if inp.answers.manual.iter().any(|(id, _, _)| *id == c.id) { "manual" } else { "test" }
                 } else { "none" },
             })
@@ -2231,18 +2229,22 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
         "run_commands": inp.run_commands,
         "exact_proofs": inp.exact_proofs,
     });
+    // Counts measured over the landed change are null when the gates were skipped: "not
+    // checked", never "0 found" or "every criterion missing".
+    let measured = |n: Option<usize>| n.filter(|_| inp.landed);
     let counts = json!({
+        "checked": inp.landed,
         "criteria": criteria.len(),
-        "criteria_without_evidence": missing.len(),
+        "criteria_without_evidence": measured(Some(missing.len())),
         "manual_checks": inp.answers.manual.len(),
         "required_new_tests": need,
-        "added_tests": diff.as_ref().map(|d| d.added_tests),
-        "removed_tests": diff.as_ref().map(|d| d.removed_tests),
-        "deleted_test_files": diff.as_ref().map(|d| d.deleted_test_files.len()),
-        "new_skips": diff.as_ref().map(|d| d.new_skips),
-        "removed_assertions": diff.as_ref().map(|d| d.removed_assertions),
+        "added_tests": measured(diff.as_ref().map(|d| d.added_tests as usize)),
+        "removed_tests": measured(diff.as_ref().map(|d| d.removed_tests as usize)),
+        "deleted_test_files": measured(diff.as_ref().map(|d| d.deleted_test_files.len())),
+        "new_skips": measured(diff.as_ref().map(|d| d.new_skips as usize)),
+        "removed_assertions": measured(diff.as_ref().map(|d| d.removed_assertions as usize)),
         "run_commands": inp.run_commands.len(),
-        "tests_counted": inp.tests_counted,
+        "tests_counted": inp.tests_counted.filter(|_| inp.landed),
     });
     Outcome {
         checks: vec![
