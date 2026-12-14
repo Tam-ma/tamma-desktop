@@ -763,14 +763,23 @@ fn strip_comments(line: &str, in_block: &mut bool) -> String {
 }
 
 /// Where the test call opens in `code` (the marker line and the rest of its hunk, comments
-/// blanked): the row and byte offset just after its `(`. A `.each` call first skips its table
-/// argument, `([…])` or a tagged template, which may span lines.
+/// blanked): the row and byte offset just after its `(`. When the callee (the text before the
+/// first `(` or backtick, so a `.each` in the title or body does not count) is `it.each` or
+/// `test.each`, the call first skips any TS generic (`it.each<[number]>(…)`) and its table
+/// argument, `([…])` or a tagged template, which may span lines. Known limit: a backtick nested inside
+/// a tagged-template table (`${`x`}`) closes the table early, and the call then has no name.
 fn call_open(code: &[String]) -> Option<(usize, usize)> {
     let first = code.first()?;
-    let Some(each) = first.find(".each") else {
+    let callee_end = first.find(['(', '`'])?;
+    let base = first[..callee_end]
+        .split('<')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    if base != "it.each" && base != "test.each" {
         return first.find('(').map(|i| (0, i + 1));
-    };
-    let (mut row, mut col) = (0, each + ".each".len());
+    }
+    let (mut row, mut col) = (0, callee_end);
     let mut depth = 0u32;
     let mut quote: Option<char> = None;
     let mut started = false;
@@ -802,10 +811,10 @@ fn call_open(code: &[String]) -> Option<(usize, usize)> {
                     started = true;
                 }
                 ')' | ']' | '}' => {
-                    depth = depth.checked_sub(1)?;
+                    // The scan starts on the opening `(` or backtick and stops when it closes,
+                    // so depth never drops below zero.
+                    depth = depth.saturating_sub(1);
                 }
-                c if c.is_whitespace() => {}
-                _ if !started => return None,
                 _ => {}
             }
         }
@@ -3947,6 +3956,84 @@ mod tests {
             &["test.each([", "  'AC-1',", "])('exports %s', () => {});"],
             "AC-1"
         ));
+    }
+
+    #[test]
+    fn each_elsewhere_on_the_marker_line_does_not_unname_the_test() {
+        for l in [
+            "test('AC-1 supports test.each', () => {})",
+            "it('AC-1 rows', () => { $('li').each(f); });",
+            "it('AC-1 rows', () => rows.each((r) => r.ok()))",
+            "it.each<[number]>([1])('AC-1 %s', (n) => {})",
+        ] {
+            assert!(named(&[l], "AC-1"), "{l}");
+        }
+    }
+
+    #[test]
+    fn escaped_quote_in_a_name_is_read() {
+        assert!(named(&["it('it\\'s AC-1', () => {})"], "AC-1"));
+        // The escaped quote does not end the string, so the `//` after it is not a comment.
+        assert!(named(&["it('it\\'s // AC-1', () => {})"], "AC-1"));
+    }
+
+    #[test]
+    fn non_ascii_around_the_name_does_not_panic() {
+        assert!(named(
+            &[
+                "test.each([",
+                "  ['é中'],",
+                "])(",
+                "  'AC-1 😀',",
+                "  () => {}",
+                ")"
+            ],
+            "AC-1"
+        ));
+        assert!(named(&["test(/* é */ 'AC-1', () => {})"], "AC-1"));
+    }
+
+    /// The table scan keeps strings whole: an escaped quote does not end one, and a quote left
+    /// open at the end of a line (a regex literal) ends there.
+    #[test]
+    fn strings_in_an_each_table_are_skipped_whole() {
+        assert!(named(
+            &[
+                "test.each([",
+                "  ['a\\'b', 'c'],",
+                "])(",
+                "  'AC-1 %s',",
+                "  () => {},",
+                ");"
+            ],
+            "AC-1"
+        ));
+        assert!(named(
+            &[
+                "test.each([",
+                "  [1], /'/,",
+                "])(",
+                "  'AC-1 %s',",
+                "  () => {},",
+                ");"
+            ],
+            "AC-1"
+        ));
+    }
+
+    /// A table that does not balance, or is not followed by the call, gives no name.
+    #[test]
+    fn a_broken_or_unfollowed_each_table_gives_no_name() {
+        assert!(!named(&["test.each)('x')('AC-1', () => {})"], "AC-1"));
+        assert!(!named(
+            &["test.each([1]).foo(", "  'AC-1',", "  () => {},", ");"],
+            "AC-1"
+        ));
+        assert!(!named(
+            &["test.each([1]),", "  'AC-1',", "  () => {},", ");"],
+            "AC-1"
+        ));
+        assert!(!named(&["test.each([1]) + 'AC-1';"], "AC-1"));
     }
 
     /// Cases that already held: they stay as they are.
