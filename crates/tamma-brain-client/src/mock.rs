@@ -1222,6 +1222,8 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             .flatten();
             let checks_failed = route.is_some();
             if let Some((mut again, loops)) = route {
+                // Not modelled: the cell's `loop_count` decrement when the person answers
+                // "retry" to a `loop_budget_exhausted` wait.
                 if r.loop_count < r.routes.max_loops {
                     r.loop_count += loops;
                     for (i, d) in again.iter_mut().enumerate() {

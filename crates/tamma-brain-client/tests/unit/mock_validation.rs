@@ -197,3 +197,54 @@ fn failed_done_checks_without_a_verify_route_are_an_ordinary_failed_delivery() {
         assert_eq!(stop["body"]["reason_code"], "stage_exhausted", "{stop}");
     }
 }
+
+/// A target the playbook lists after its verify stage costs two loops a round, as `repair`
+/// does in the cell (its pass jumps back to verify): `max_loops` 4 allows two rounds. The
+/// stage is reissued as the playbook has it.
+#[test]
+fn a_target_after_its_verify_stage_costs_two_loops_a_round() {
+    let repair_calls = vec![ExactCall::GitAction {
+        action_key: "status".into(),
+    }];
+    let stages = [
+        ("implement", Role::Implementer, vec![]),
+        ("verify", Role::Tester, vec![]),
+        ("repair", Role::Repairer, repair_calls.clone()),
+        ("review", Role::Reviewer, vec![]),
+        ("merge_local", Role::Implementer, vec![]),
+    ];
+    let (ran, stop) = failing_deliveries(&stages, &[("verify", "repair")], 4, 0);
+    let rounds = ran.iter().filter(|s| s.stage_id == "merge_local").count();
+    assert_eq!(rounds, 2, "{:?}", ids(&ran));
+    assert_eq!(ran[0].stage_id, "repair");
+    assert_eq!(ran[0].exact_calls, repair_calls);
+    assert_eq!(stop["body"]["reason_code"], "done_checks_failed", "{stop}");
+}
+
+/// As the cell, the last verify stage before the delivery decides where the change goes, not
+/// an earlier one.
+#[test]
+fn the_last_verify_stage_before_the_delivery_routes_it() {
+    let stages = [
+        ("implement", Role::Implementer, vec![]),
+        ("check", Role::Tester, vec![]),
+        ("verify", Role::Tester, vec![]),
+        ("merge_local", Role::Implementer, vec![]),
+    ];
+    let (ran, _) = failing_deliveries(&stages, &[("check", "fix"), ("verify", "repair")], 2, 0);
+    assert_eq!(ids(&ran)[..3], ["repair", "verify", "merge_local"]);
+}
+
+/// A target the playbook does not list is made as a repair turn under the name the verify
+/// stage routes to.
+#[test]
+fn an_unlisted_target_keeps_its_own_name() {
+    let stages = [
+        ("reproduce", Role::Implementer, vec![]),
+        ("check", Role::Tester, vec![]),
+        ("merge_local", Role::Implementer, vec![]),
+    ];
+    let (ran, _) = failing_deliveries(&stages, &[("check", "fix")], 2, 0);
+    assert_eq!(ids(&ran)[..3], ["fix", "check", "merge_local"]);
+    assert_eq!(ran[0].role, Role::Repairer);
+}

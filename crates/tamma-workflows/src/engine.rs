@@ -11003,6 +11003,22 @@ mod tests {
         assert!(service
             .cloud_premerge_failure(&wf, &json!({"head": "head-old"}))
             .is_none());
+        // Checks that passed on this head: a delivery that failed after them failed for
+        // another reason (a push that lost the network), never for its done checks.
+        let passed =
+            json!({"revision": "head-new", "passed": true, "failed_checks": ["tests_on_head"]});
+        service
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2)) WHERE workflow_id = ?1",
+                    params![id, passed.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(service
+            .cloud_premerge_failure(&wf, &json!({"head": "head-new"}))
+            .is_none());
     }
 
     /// Tamma resumes a run only while it is failed with its mark: a run the person cancelled
