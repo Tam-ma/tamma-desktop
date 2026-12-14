@@ -67,7 +67,9 @@
       if (stopped) return false;
       const latest = Array.isArray(turns) ? turns.map(obj).filter((t) => t["sub_thread_id"] === id && t["project_id"] === project).at(-1) : undefined;
       if (!latest || typeof latest["turn_id"] !== "string") {
-        outputGone = !liveText;
+        // Only mark output unavailable once the sub-agent has actually finished without output;
+        // a sub-agent waiting on the user before starting its first turn has not lost any output.
+        outputGone = finished && !liveText;
         return !finished;
       }
       if (turn !== latest["turn_id"]) {
@@ -139,7 +141,8 @@
     {/snippet}
   </VirtualStream>
   {#if liveText && !reviewKind}<pre class="min-h-0 max-h-48 overflow-auto whitespace-pre-wrap px-4 text-xs">{readableOutput(liveText, true)}</pre>{/if}
-  {#if outputGone && sub.lines.length === 0 && sub.status !== "running"}<p class="shrink-0 px-4 py-2 text-xs text-muted" role="status" data-testid="subthread-output-gone">{i18n.t("dock.outputGone")}</p>{/if}
+  {#if sub.status === "waiting" && sub.lines.length === 0 && !liveText && !reviewKind}<p class="shrink-0 px-4 py-2 text-xs text-muted" role="status" data-testid="subthread-waiting-start">{i18n.t("dock.waitingBeforeStart")}</p>{/if}
+  {#if outputGone && sub.lines.length === 0 && (sub.status === "done" || sub.status === "error")}<p class="shrink-0 px-4 py-2 text-xs text-muted" role="status" data-testid="subthread-output-gone">{i18n.t("dock.outputGone")}</p>{/if}
   {#if delivered || status}<p class="shrink-0 px-4 pb-1 text-xs text-muted" role="status">{delivered ? i18n.t("chat.delivered") : status}</p>{/if}
   {#if error}<p class="shrink-0 px-4 pb-1 text-2xs text-danger" role="alert">{error}</p>{/if}
   <form

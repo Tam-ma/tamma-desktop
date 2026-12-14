@@ -469,7 +469,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
         K::Findings,
         "researcher",
         "research-context",
-        "Gather evidence-cited findings for the issue.",
+        "Gather concise, evidence-cited findings for the issue. Batch repository inspection into 1–2 parallel reads rather than one file per turn, and keep findings compact (3–5 crisp bullets citing key files and behaviors).",
         &[],
         0,
     );
@@ -488,7 +488,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             K::Plan,
             "planner",
             "plan-work",
-            "Plan the change as ordered, testable tasks.",
+            "Plan the change as ordered, testable tasks from the supplied research and requirements without redundant re-reads. Keep the JSON compact: a 1–2 sentence summary, concise task titles (<=200 chars), and crisp <=25-word testIntent per task targeting fast in-process tests.",
             &["research", "ambiguity"],
             1,
         ),
@@ -501,7 +501,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
         K::TestSpec,
         "tester",
         "plan-work",
-        "Bind at least one test case to every planned task.",
+        "Bind at least one concise test case to every planned task directly from the supplied plan and requirements (avoid redundant file reads; omit optional given/when fields unless essential, keeping behavior and expected to <=20 words each and targeting fast in-process unit/handler tests).",
         &["plan"],
         0,
     );
@@ -1378,6 +1378,20 @@ impl Drop for DriveClaim {
             self.finish(false);
         }
     }
+}
+
+/// The error a panic inside a stage becomes, with the panic's message.
+fn stage_panicked(wf: &WorkflowRow, panic: &(dyn std::any::Any + Send)) -> WorkflowError {
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("no message");
+    let stage = wf.graph.get(wf.stage_index).map_or("", |s| s.id());
+    tracing::error!(workflow_id = %wf.workflow_id, stage, message, "a workflow stage panicked");
+    WorkflowError::internal(format!(
+        "The {stage} stage stopped on an internal error: {message}"
+    ))
 }
 
 /// Upper bound a synchronous caller waits for another thread's drive of the same workflow.
@@ -3374,7 +3388,12 @@ impl Workflows {
             if !matches!(wf.status.as_str(), "running" | "waiting" | "escalated") {
                 return Ok(wf.status);
             }
-            match self.drive_step(&wf) {
+            // A bug that panics inside a stage fails the run like any other error; uncaught,
+            // it would end this drive and leave the run "running" with nothing driving it.
+            let step =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drive_step(&wf)))
+                    .unwrap_or_else(|panic| Err(stage_panicked(&wf, panic.as_ref())));
+            match step {
                 Ok(Some(status))
                     if matches!(status.as_str(), "waiting" | "escalated")
                         && !claim.finish(true) => {}

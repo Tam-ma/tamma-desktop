@@ -1630,7 +1630,8 @@ export const ar: Record<MessageKey, string> = {
   "dock.error.fallback": "تحتاج هذه الخطوة إلى متابعة",
   "dock.error.contextTooSmall": "توقفت: الطلب أطول من أن يقرأه أي نموذج متاح",
   "dock.error.weakerModelOnly": "توقفت: لم يبقَ إلا نموذج أضعف بكثير",
-  "dock.outputGone": "لم تعد مخرجات هذا الوكيل متاحة. يحتفظ بها Tamma للأدوار الأخيرة فقط، ولا يحتفظ بها بعد إعادة تشغيله.",
+  "dock.waitingBeforeStart": "بانتظار ردّك قبل البدء.",
+  "dock.outputGone": "لم تُسجَّل مخرجات متدفّقة لهذه الخطوة.",
 
   "message.status.queued": "في الانتظار",
   "message.status.delivered": "تم التسليم فورًا",
