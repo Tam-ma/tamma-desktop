@@ -1296,6 +1296,22 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A Lite push in a project with no git remote reports `git_action.no_remote`: the code is
+    /// on the allowlist, so the Brain receives it (an unknown code drops every note).
+    #[test]
+    fn the_no_remote_code_is_a_receipt_reason_and_reaches_the_brain() {
+        assert_eq!(
+            receipt_reason("git_action.no_remote"),
+            Some("git_action.no_remote")
+        );
+        assert_eq!(receipt_reason("git_action.no_remote_x"), None);
+        let receipt = crate::driver::build_receipt(vec![crate::driver::CallOutcome::blocked(
+            "git_action.no_remote",
+        )]);
+        let v = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(v["notes"], "git_action.no_remote", "{v}");
+    }
+
     #[test]
     fn evaluation_omits_free_text_from_receipt_metadata() {
         let marker = "synthetic-provider-output";

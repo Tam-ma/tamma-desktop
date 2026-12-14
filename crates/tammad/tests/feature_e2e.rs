@@ -1755,14 +1755,13 @@ async fn cloud_sync_never_merges_a_secret_from_the_base_and_brain_reads_blocked_
     assert!(!sent.contains(CANARY), "{sent}");
 }
 
-/// Tamma AI Lite (`issue-to-pr` 1.1.0) delivers in stages: `push`, then `open_pr`, with a local
-/// merge as the fallback. In a project with no git remote the push cannot run, so it is
-/// reported `denied` (not `needs_approval`): the run falls back to the local merge and the
-/// change lands on main. It never waits silently on an approval that cannot help.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_lite_push_with_no_remote_is_denied_and_falls_back_to_a_local_merge() {
+/// Runs a Tamma AI Lite-shaped playbook (`issue-to-pr` 1.1.0: … review, `push`, `open_pr`,
+/// `merge_local`) to its end, accepting every card the run puts before the person. With
+/// `origin`, the project has a local bare repository as its `origin` remote. Returns the run,
+/// the receipts the Brain received, the project folder and its home (kept alive).
+async fn lite_delivery_run(origin: bool) -> (Value, Vec<Value>, PathBuf, Home) {
     use tamma_brain_client::mock::MockBrain;
-    const MARKER: &str = "LITE-NO-REMOTE-MARKER";
+    const MARKER: &str = "LITE-DELIVERY-MARKER";
     let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
         .await
         .unwrap();
@@ -1770,9 +1769,20 @@ async fn a_lite_push_with_no_remote_is_denied_and_falls_back_to_a_local_merge() 
     mock.set_playbook("issue-to-pr", stages, MARKER);
     let home = Home::new();
     let verify = "const value = require('fs').readFileSync('change.txt','utf8');
-                  require('node:assert/strict').equal(value,'LITE-NO-REMOTE-MARKER');";
+                  require('node:assert/strict').equal(value,'LITE-DELIVERY-MARKER');";
     let repo = project(&home, &[("change.txt", "before"), ("verify.js", verify)]);
-    assert_eq!(git(&repo, &["remote"]), "", "the project has no git remote");
+    if origin {
+        let bare = home.dir.path().join("origin.git");
+        git(
+            home.dir.path(),
+            &["init", "-q", "--bare", bare.to_str().unwrap()],
+        );
+        git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git(&repo, &["push", "-q", "origin", "main"]);
+        assert_eq!(git(&repo, &["remote"]), "origin");
+    } else {
+        assert_eq!(git(&repo, &["remote"]), "", "the project has no git remote");
+    }
     let mut cfg = home.config();
     cfg.brain.url_override = Some(mock.url());
     let daemon = tammad::start(cfg).await.unwrap();
@@ -1831,10 +1841,25 @@ async fn a_lite_push_with_no_remote_is_denied_and_falls_back_to_a_local_merge() 
     let receipts = mock.receipts();
     daemon.shutdown().await;
     let run = ended.unwrap_or_else(|_| panic!("the run hung at delivery: {receipts:?}"));
-    let delivery: Vec<_> = receipts
+    (run, receipts, repo, home)
+}
+
+/// The receipts of delivery stages (those that report an action), in order.
+fn delivery_receipts(receipts: &[Value]) -> Vec<&Value> {
+    receipts
         .iter()
         .filter(|r| r.get("action_key").is_some())
-        .collect();
+        .collect()
+}
+
+/// Tamma AI Lite (`issue-to-pr` 1.1.0) delivers in stages: `push`, then `open_pr`, with a local
+/// merge as the fallback. In a project with no git remote the push cannot run, so it is
+/// reported `denied` (not `needs_approval`): the run falls back to the local merge and the
+/// change lands on main. It never waits silently on an approval that cannot help.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lite_push_with_no_remote_is_denied_and_falls_back_to_a_local_merge() {
+    let (run, receipts, repo, _home) = lite_delivery_run(false).await;
+    let delivery = delivery_receipts(&receipts);
     assert!(
         delivery
             .iter()
@@ -1858,5 +1883,34 @@ async fn a_lite_push_with_no_remote_is_denied_and_falls_back_to_a_local_merge() 
             .all(|r| r["action_key"] != "open_pull_request"),
         "a denied push skips the pull request: {delivery:?}"
     );
-    assert_eq!(git(&repo, &["show", "main:change.txt"]), MARKER, "{run}");
+    assert_eq!(
+        git(&repo, &["show", "main:change.txt"]),
+        "LITE-DELIVERY-MARKER",
+        "{run}"
+    );
+}
+
+/// With an `origin` remote the Lite push stage runs the push effect and reports `done`, so the
+/// run goes on to `open_pr` and never takes the local-merge fallback. The remote here is a
+/// plain (non-GitHub) bare repository: the push effect records it as `mode: local`, as before,
+/// and the pull request stage lands the change locally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lite_push_with_an_origin_runs_the_push_and_goes_on_to_the_pull_request() {
+    let (run, receipts, repo, _home) = lite_delivery_run(true).await;
+    let delivery = delivery_receipts(&receipts);
+    let keys: Vec<_> = delivery.iter().map(|r| &r["action_key"]).collect();
+    assert_eq!(keys, ["push", "open_pull_request"], "{delivery:?}");
+    assert!(
+        delivery.iter().all(|r| r["action_outcome"] == "done"),
+        "{delivery:?}"
+    );
+    // The push stage ran the push effect itself (not a skip for a missing remote).
+    let push = &run["outputs"]["push"];
+    assert_eq!(push["skipped"], "effect:git.push", "{run}");
+    assert_ne!(push["reason"], "skipped — no remote", "{run}");
+    assert_eq!(
+        git(&repo, &["show", "main:change.txt"]),
+        "LITE-DELIVERY-MARKER",
+        "{run}"
+    );
 }

@@ -32,12 +32,15 @@ use zeroize::Zeroizing;
 
 mod triage;
 
-/// Whether the project at `repo` has a git remote to push to. Unreadable counts as none: a
-/// push that cannot run is reported denied.
-fn has_git_remote(repo: &Path) -> bool {
+/// Whether the work's project has a git remote to push to. A project git cannot read, or a
+/// run without a project folder, is an error: never taken as "no remote".
+fn project_has_remote(wf: &WorkflowRow) -> Result<bool, String> {
+    let repo = wf.params["repo_path"]
+        .as_str()
+        .ok_or_else(|| "the work has no project folder".to_owned())?;
     tamma_git::Git::system()
-        .and_then(|git| git.cmd(repo).arg("remote").run())
-        .is_ok_and(|out| !out.text().trim().is_empty())
+        .and_then(|git| crate::workflow_forge::has_git_remote(&git, Path::new(repo)))
+        .map_err(|e| e.to_string())
 }
 
 /// Upper bound for one verification command.
@@ -802,9 +805,14 @@ Return a JSON object with:
 
     /// A Tamma AI delivery stage (protocol v2): `push` sends the reviewed branch to its remote,
     /// `merge` merges it into its base locally (the fallback when a push or pull request is
-    /// denied). The stage always reports what happened to the action: `done`, or `denied` when
-    /// it cannot or may not run (a push with no git remote, a declined gate), so the run takes
-    /// its fallback instead of holding for an approval that cannot help.
+    /// denied). What the stage reports:
+    /// * `denied`: a push in a project with no git remote, or the person refused the review
+    ///   ("Accept the review and deliver this change?"). The run takes its fallback instead of
+    ///   holding for an approval that cannot help.
+    /// * `needs_approval`: the change is not verified and approved yet.
+    /// * `done`: the effect ran.
+    /// * failed (no outcome): the project's remotes could not be read, the effect failed, or
+    ///   its own gate (push / merge) was declined; the run's retry and escalation apply.
     fn deliver_stage(
         &self,
         ctx: &StepContext<'_>,
@@ -818,12 +826,16 @@ Return a JSON object with:
         let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
             return CallOutcome::blocked("git_action.requires_approval");
         };
-        if key == "push"
-            && !wf.params["repo_path"]
-                .as_str()
-                .is_some_and(|repo| has_git_remote(Path::new(repo)))
-        {
-            return denied("git_action.no_remote");
+        if key == "push" {
+            match project_has_remote(wf) {
+                Ok(true) => {}
+                Ok(false) => return denied("git_action.no_remote"),
+                Err(e) => {
+                    // The cause stays in this computer's log; the Brain hears the code only.
+                    tracing::warn!(error = %e, "could not read the project's git remotes");
+                    return CallOutcome::failed("git_action.failed");
+                }
+            }
         }
         if !delivery.verified || !delivery.approved {
             return CallOutcome::blocked("git_action.requires_approval");
@@ -2472,6 +2484,149 @@ mod tests {
                 CallStatus::Succeeded
             );
         }
+    }
+
+    /// A Lite `push` / `merge` stage delivers nothing before the change is verified and
+    /// approved (`needs_approval`, and neither a gate nor an effect is reached). A push in a
+    /// project whose remotes git cannot read fails; it is never taken as "no remote". A push
+    /// in a project with no remote is `denied`, so the run takes its local-merge fallback.
+    #[test]
+    fn delivery_stages_refuse_unready_work_and_unreadable_remotes() {
+        use tamma_brain_client::protocol::ActionOutcome;
+        let dir = tempfile::tempdir().unwrap();
+        let wf = Arc::new(
+            tamma_workflows::Workflows::open(
+                tamma_workflows::WorkflowsConfig::new(
+                    dir.path().into(),
+                    tamma_core::agent_pids::AgentPidRegistry::new(),
+                ),
+                Arc::new(|_| Ok(())),
+            )
+            .unwrap(),
+        );
+        tamma_workflows::tutorial::testing::seed_finished(dir.path()).unwrap();
+        wf.governance_dial_set(serde_json::json!({"value": 100}), "test")
+            .unwrap();
+        let git = |repo: &Path, args: &[&str]| {
+            tamma_git::Git::system()
+                .unwrap()
+                .cmd(repo)
+                .args(args)
+                .run()
+                .unwrap();
+        };
+        let with_remote = tempfile::tempdir().unwrap();
+        git(with_remote.path(), &["init", "-q"]);
+        git(
+            with_remote.path(),
+            &["remote", "add", "origin", "/nowhere/origin.git"],
+        );
+        let no_remote = tempfile::tempdir().unwrap();
+        git(no_remote.path(), &["init", "-q"]);
+        let not_a_repo = tempfile::tempdir().unwrap();
+        let exec_for = |repo_path: Value| {
+            let row = WorkflowRow {
+                workflow_id: "wf-1".into(),
+                definition_id: "tamma-ai.issue-to-pr".into(),
+                definition_version: 1,
+                issue_id: "issue-1".into(),
+                project_id: "project-1".into(),
+                correlation_id: "c-1".into(),
+                status: "running".into(),
+                stage_index: 0,
+                generation: 1,
+                dry_run: false,
+                params: serde_json::json!({ "repo_path": repo_path }),
+                graph: Vec::new(),
+                accepted: Default::default(),
+                outputs: Default::default(),
+                escalation: None,
+                occurrence_id: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            };
+            DaemonExecutor::new(
+                None,
+                None,
+                Arc::downgrade(&wf),
+                Some(row),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let directive = tamma_brain_client::protocol::StepDirective {
+            step_id: "push-1".into(),
+            step_seq: 1,
+            stage_id: "push".into(),
+            pack_version: "p@1".into(),
+            workflow_version: "1".into(),
+            role: Role::Implementer,
+            recommended_tier: tamma_brain_client::protocol::ModelTier::Fast,
+            compiled_brief: String::new(),
+            acceptance_checks: vec![],
+            exact_calls: vec![],
+            max_retries: 1,
+            directive_hash: "0".repeat(64),
+            expires_at_ms: 0,
+            watermark_id: String::new(),
+        };
+        let ctx = StepContext {
+            run_id: "run-1",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+        let call = |key: &str| ExactCall::GitAction {
+            action_key: key.into(),
+        };
+        let repo_json = |p: &Path| serde_json::json!(p.to_str().unwrap());
+
+        // Not verified, not approved, or neither: nothing is delivered, and the person's
+        // review gate is never asked (it would report `governance.denied`).
+        for (verified, approved) in [(false, false), (true, false), (false, true)] {
+            for key in ["push", "merge"] {
+                let exec = exec_for(repo_json(with_remote.path()));
+                {
+                    let mut d = exec.delivery.lock().unwrap();
+                    d.verified = verified;
+                    d.approved = approved;
+                }
+                let out = exec.execute(&ctx, &call(key));
+                assert_eq!(
+                    out.status,
+                    CallStatus::Blocked,
+                    "{key} {verified} {approved}"
+                );
+                assert_eq!(
+                    out.note.as_deref(),
+                    Some("git_action.requires_approval"),
+                    "{key} {verified} {approved}"
+                );
+                assert_eq!(
+                    tamma_brain_client::derive_action_outcome(&out),
+                    Some(ActionOutcome::NeedsApproval),
+                    "{key} {verified} {approved}"
+                );
+            }
+        }
+
+        // Remotes git cannot read (not a repository, or no project folder): the push fails.
+        for repo_path in [repo_json(not_a_repo.path()), Value::Null] {
+            let out = exec_for(repo_path.clone()).execute(&ctx, &call("push"));
+            assert_eq!(out.status, CallStatus::Failed, "{repo_path}");
+            assert_eq!(
+                out.note.as_deref(),
+                Some("git_action.failed"),
+                "{repo_path}"
+            );
+            assert_eq!(out.action_outcome, None, "{repo_path}");
+        }
+
+        // No remote: denied, so the run falls back to the local merge.
+        let out = exec_for(repo_json(no_remote.path())).execute(&ctx, &call("push"));
+        assert_eq!(out.status, CallStatus::Blocked);
+        assert_eq!(out.note.as_deref(), Some("git_action.no_remote"));
+        assert_eq!(out.action_outcome, Some(ActionOutcome::Denied));
     }
 
     #[test]
