@@ -102,6 +102,15 @@ pub(super) fn ask_in(
     ask_at(run, workflow, stage, edits, req, 75)
 }
 
+/// How long [`ask_at`]'s step lets an ask wait for the person. `ask_at` answers the card the
+/// moment it is up, so on a working path this never runs out: it only stops a hang. It must not
+/// be short. The turn bounds the whole decision by this wait plus 2 s
+/// (`with_approval_timeout`), and that bound also counts the rules reading the request before
+/// the card goes up: a 300 KB command (`shell.oversize`) takes 1.6-3.3 s to read in a debug
+/// build on a busy machine. With a 2 s wait, the bound ran out first: the ask came back
+/// "approval timed out" with no audit recorded yet, in 15-98% of runs under load.
+const ANSWERED_ASK_BOUND: Duration = Duration::from_secs(120);
+
 /// [`ask_in`] at `dial`.
 pub(super) fn ask_at(
     run: &Run,
@@ -111,7 +120,7 @@ pub(super) fn ask_at(
     req: &ApprovalRequest,
     dial: u8,
 ) -> (Arc<LiveTurn>, ApprovalDecision, Value) {
-    let (turn, exec) = run.step_at(workflow, stage, edits, Vec::new(), dial);
+    let (turn, exec) = run.step_at(workflow, stage, edits, Vec::new(), dial, ANSWERED_ASK_BOUND);
     let before = run.audits().len();
     let decision = std::thread::scope(|s| {
         let asked = s.spawn(|| exec.decide(req));
