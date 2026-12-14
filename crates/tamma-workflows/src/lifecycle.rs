@@ -2058,6 +2058,13 @@ impl Workflows {
             .filter(|b| b.is_object())
             .cloned()
             .map(|b| crate::documents::semantic::settle_rankings(spec.document_type, b));
+        let (body, subject_id_named) = match body {
+            Some(b) => {
+                let (b, named) = settle_subject_id(spec.subject.as_ref(), b);
+                (Some(b), named)
+            }
+            None => (None, None),
+        };
         let failed_now = if body.is_none() {
             failed_output_account_ids(&output, run.repair_attempt < self.cfg.limits.max_repairs)
         } else {
@@ -2149,6 +2156,23 @@ impl Workflows {
                         )]);
                     }
                 }
+            }
+            // The stored review carries the id it was given; the id the reviewer wrote is kept
+            // here, so the record shows the correction.
+            if let (Some(named), Some(subject)) = (&subject_id_named, &spec.subject) {
+                lifecycle_event(
+                    tx,
+                    "WORKFLOW.LIFECYCLE.SUBJECT_ID_CORRECTED",
+                    ctx,
+                    &run,
+                    "running",
+                    json!({
+                        "document_type": spec.document_type.wire(),
+                        "subject": subject.key(),
+                        "named_id": named,
+                        "op_id": op_id,
+                    }),
+                )?;
             }
             // The draft is a well-formed document of its type (it failed only the checks
             // below, on what it says): the person may approve it as it is once repairs run out.
@@ -4936,9 +4960,80 @@ fn acceptance_summary(key: DocumentTypeKey, body: &Value) -> String {
     }
 }
 
+/// A diff review that names its subject with the exact head revision but a miscopied worktree
+/// id reviewed that diff: the id is a long generated `wt-…` string the reviewer copies by
+/// hand (one character off in a benchmark run), while the revision is the full commit id,
+/// compared exactly. The id is set to the one the review was given, instead of rerunning the
+/// whole review over a typo, and the id the reviewer wrote is returned for the record.
+///
+/// Only diffs: a document's revision is a small number ("1") that the request and the source
+/// documents shown to the reviewer share, so a document review naming another id may have
+/// judged another document; it keeps `REVIEW.SUBJECT_MISMATCH`.
+fn settle_subject_id(subject: Option<&Subject>, mut body: Value) -> (Value, Option<String>) {
+    let Some(subject) = subject.filter(|s| s.kind == "diff") else {
+        return (body, None);
+    };
+    let named = &body["subject"];
+    if !(named.is_object()
+        && named["kind"] == subject.kind.as_str()
+        && named["revision"] == subject.revision.as_str()
+        && named["id"] != subject.id.as_str())
+    {
+        return (body, None);
+    }
+    let named_id = match &named["id"] {
+        Value::String(id) => id.clone(),
+        other => other.to_string(),
+    };
+    body["subject"]["id"] = Value::String(subject.id.clone());
+    (body, Some(named_id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A diff review that names its subject with the exact revision but a miscopied id has the
+    /// id corrected, and the id it wrote is returned for the record. Any other difference, and
+    /// any document review, is left for `REVIEW.SUBJECT_MISMATCH`.
+    #[test]
+    fn a_diff_review_subject_with_only_a_miscopied_id_is_corrected() {
+        let subject = |kind: &str, revision: &str| Subject {
+            kind: kind.into(),
+            id: "wt-01a27166-9194".into(),
+            revision: revision.into(),
+        };
+        let diff = subject("diff", "a1a0d446fe7642c9de9b615ff4f4faa797d16819");
+        let review = |kind: &str, id: &str, revision: &str| json!({"verdict": "approve", "subject": {"kind": kind, "id": id, "revision": revision}});
+        let (fixed, named) = settle_subject_id(
+            Some(&diff),
+            review("diff", "wt-01a27164-9194", &diff.revision),
+        );
+        assert_eq!(fixed["subject"], diff.to_value());
+        assert_eq!(fixed["verdict"], "approve");
+        assert_eq!(named.as_deref(), Some("wt-01a27164-9194"));
+        // The id already right: nothing to correct, nothing recorded.
+        let exact = review("diff", &diff.id, &diff.revision);
+        assert_eq!(settle_subject_id(Some(&diff), exact.clone()), (exact, None));
+        for other in [
+            review("diff", "wt-01a27164-9194", "b2b2b2b2"),
+            review("plan", "wt-01a27164-9194", &diff.revision),
+            json!({"verdict": "approve"}),
+            json!({"verdict": "approve", "subject": "diff:wt-01a27164-9194@a1a0d446"}),
+        ] {
+            assert_eq!(settle_subject_id(Some(&diff), other.clone()), (other, None));
+        }
+        // A document review naming another document at the same small revision is not
+        // re-bound: it may have judged that document.
+        let doc = subject("document", "1");
+        let other_doc = review("document", "requirements-doc", "1");
+        assert_eq!(
+            settle_subject_id(Some(&doc), other_doc.clone()),
+            (other_doc, None)
+        );
+        let any = review("diff", "x", &diff.revision);
+        assert_eq!(settle_subject_id(None, any.clone()), (any, None));
+    }
 
     /// A reply that is not JSON is kept for its repair whole up to 64 KiB, and past that cut at
     /// a character boundary and flagged as cut.

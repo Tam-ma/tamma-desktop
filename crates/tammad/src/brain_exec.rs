@@ -1101,24 +1101,28 @@ impl TurnPermissions {
                 ("agent-action:plan-work", "Plan the requested work?")
             }
         });
+        // The Lite pack names tools `read_file` / `search` / `edit_file`; the full Brain's
+        // Elsa cells name them `read` / `grep` / `glob` / `edit` / `write` / `bash`. Both map
+        // to the same harness tools; any other name fails closed.
         for name in names {
             let tool = match name.as_str() {
-                "read" | "Read" | "read_file" | "Grep" | "search" | "Glob" => {
+                "read" | "Read" | "read_file" | "grep" | "Grep" | "search" | "glob" | "Glob" => {
                     p.require(("tool:file_read", "Read project files?"));
                     match name.as_str() {
                         "read_file" | "read" => "Read",
-                        "search" => "Grep",
+                        "search" | "grep" => "Grep",
+                        "glob" => "Glob",
                         other => other,
                     }
                 }
-                "Write" | "Edit" | "edit_file" | "MultiEdit" => {
+                "write" | "Write" | "edit" | "Edit" | "edit_file" | "MultiEdit" => {
                     p.write = true;
                     p.require(IMPLEMENT);
                     p.require(("tool:file_write", "Edit files in the project worktree?"));
-                    if name == "edit_file" {
-                        "Edit"
-                    } else {
-                        name
+                    match name.as_str() {
+                        "edit_file" | "edit" => "Edit",
+                        "write" => "Write",
+                        other => other,
                     }
                 }
                 "bash" | "Bash" | "run_tests" | "run_lint" => {
@@ -2623,5 +2627,6 @@ mod tests {
         assert!(!note.contains(&spoofed_checkout.display().to_string()));
     }
     mod check_results;
+    mod full_cycle_tools;
     mod triage_run;
 }
