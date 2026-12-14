@@ -530,6 +530,56 @@ fn devrun_event(
         .emit(tx)
 }
 
+/// The thread note for a run that escalated at `stage_id`. A run of its own waits for the
+/// person. An issue cycle's coding child (`cycle_child`) waits for no one: Tamma AI decides how
+/// the work goes on, and the changes so far stay in the checkout.
+fn escalation_note(
+    cycle_child: bool,
+    stage_id: &str,
+    reason_code: &str,
+    detail: Option<&str>,
+) -> String {
+    match (cycle_child, detail) {
+        (true, Some(text)) => format!(
+            "The coding step stopped at {stage_id}: {}. Tamma AI decides how the work goes on; the changes so far stay in the checkout.",
+            clip(text, 400)
+        ),
+        (true, None) => format!(
+            "The coding step stopped at {stage_id} ({reason_code}). Tamma AI decides how the work goes on; the changes so far stay in the checkout."
+        ),
+        (false, Some(text)) => format!(
+            "The {stage_id} stage paused and needs input: {}",
+            clip(text, 400)
+        ),
+        (false, None) => format!("The {stage_id} stage paused ({reason_code}) and needs input."),
+    }
+}
+
+/// One note for each required check a step reported it could not run here that `before` did
+/// not already hold (so a later attempt that reports it again adds none).
+fn unavailable_required_notes(before: &Facts, after: &Facts) -> Vec<String> {
+    after
+        .unavailable_checks
+        .iter()
+        .filter(|u| {
+            u.required
+                && !before
+                    .unavailable_checks
+                    .iter()
+                    .any(|b| b.required && b.stage == u.stage && b.id == u.id)
+        })
+        .map(|u| {
+            format!(
+                "The {} check `{}` could not run on this computer ({}), and the {} stage cannot pass without it.",
+                u.stage,
+                u.id,
+                clip(&u.why, 200),
+                u.stage
+            )
+        })
+        .collect()
+}
+
 /// A fixed-text Tamma message in the project's thread (never the bug report, the task or a
 /// document).
 fn thread_note(tx: &Connection, row: &DevRunRow, text: &str, now: &str) -> Result<()> {
@@ -2768,6 +2818,8 @@ impl Workflows {
             &mut parsed.receipt,
             StepReceipt::with_status(Status::Failed),
         );
+        // A required check the step could not run here is said once, when first reported.
+        let unavailable_notes = unavailable_required_notes(&facts, &parsed.facts);
         let mut facts = parsed.facts.clone();
         facts.shell_failures = shell_streak;
         if let Some(id) = reply.provider_instance_id.clone() {
@@ -2815,6 +2867,7 @@ impl Workflows {
             )?,
         }
         let now_ms = self.now_ms();
+        let now = self.now();
         self.tx(|tx| {
             let mut r = store::load(tx, &row.run_id)?;
             if r.status != status::ACTIVE
@@ -2863,6 +2916,9 @@ impl Workflows {
             r.pending_receipt = Some(serde_json::to_string(&receipt)?);
             r.updated_at_ms = now_ms;
             store::save(tx, &r)?;
+            for note in &unavailable_notes {
+                thread_note(tx, &r, note, &now)?;
+            }
             facts.pending_work_ms = now_ms.saturating_sub(turn_started_ms).max(0);
             store::save_facts(tx, &row.run_id, &facts)?;
             Ok(Some(receipt))
@@ -4438,17 +4494,17 @@ impl Workflows {
                         &row,
                         json!({"code": reason_code, "stageId": stage_id}),
                     )?;
-                    let note_text = match detail {
-                        Some(text) => format!(
-                            "The {} stage paused and needs input: {}",
-                            stage_id,
-                            clip(&text, 400)
-                        ),
-                        None => format!(
-                            "The {} stage paused ({}) and needs input.",
-                            stage_id, reason_code
-                        ),
-                    };
+                    // An issue cycle's coding child waits for no one: Tamma AI decides.
+                    let cycle_child = row
+                        .work_stage
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("child/"));
+                    let note_text = escalation_note(
+                        cycle_child,
+                        &stage_id,
+                        &reason_code,
+                        detail.as_deref(),
+                    );
                     thread_note(tx, &row, &note_text, &now)?;
                     after = wake;
                 }
@@ -6251,6 +6307,54 @@ pub(crate) fn red_hash(root: &Path, facts: &Facts) -> Option<String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// An issue cycle's coding child that escalates does not wait for anyone: its note says
+    /// Tamma AI decides how the work goes on and the changes so far stay. A run of its own
+    /// still says it needs input.
+    #[test]
+    fn a_cycle_childs_escalation_note_does_not_claim_it_needs_input() {
+        let child = escalation_note(
+            true,
+            coding::GREEN,
+            coding::DEBUG_ESCALATED,
+            Some("ran out"),
+        );
+        assert!(!child.contains("needs input"), "{child}");
+        assert!(child.contains("Tamma AI decides"), "{child}");
+        assert!(child.contains("changes so far stay"), "{child}");
+        assert!(child.contains("ran out"), "{child}");
+        let child = escalation_note(true, coding::GREEN, "needs_debug", None);
+        assert!(
+            !child.contains("needs input") && child.contains("needs_debug"),
+            "{child}"
+        );
+        let own = escalation_note(false, coding::GREEN, "needs_debug", Some("ran out"));
+        assert_eq!(own, "The green stage paused and needs input: ran out");
+        let own = escalation_note(false, coding::GREEN, "needs_debug", None);
+        assert_eq!(own, "The green stage paused (needs_debug) and needs input.");
+    }
+
+    /// A required check the step could not run here is said once: a later attempt that
+    /// reports it again adds no note; an optional one that was skipped is never a note.
+    #[test]
+    fn a_required_check_that_could_not_run_is_said_once() {
+        let unavailable = |id: &str, required: bool| store::UnavailableCheck {
+            stage: coding::VERIFY.into(),
+            id: id.into(),
+            why: "no browser here".into(),
+            required,
+        };
+        let before = Facts::default();
+        let mut after = Facts::default();
+        after.unavailable_checks = vec![unavailable("run", false), unavailable("tests", true)];
+        let notes = unavailable_required_notes(&before, &after);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("`tests`") && notes[0].contains("no browser here"),
+            "{notes:?}"
+        );
+        assert!(unavailable_required_notes(&after, &after.clone()).is_empty());
+    }
 
     /// The snapshot the run is held to (a change the reviewer accepted) is never pruned, nor
     /// red's or the newest; the oldest other one goes.

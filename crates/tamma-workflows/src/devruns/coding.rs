@@ -253,6 +253,17 @@ pub fn na_needs_check(id: &str) -> bool {
     matches!(id, "error_handling" | "logging" | "logs" | "data")
 }
 
+/// The reply status for a check the step could not run on this computer. It never reaches the
+/// cell: [`may_be_unavailable`] says whether it is sent as `n/a` (skipped) or `failed`.
+pub const UNAVAILABLE: &str = "unavailable";
+
+/// Whether a check that could not run here may be skipped: one that need not be done, and
+/// that is a run-time check (a verify item) or one whose `n/a` Tamma need not check. A design
+/// or review item on error handling, logging or data does not depend on this computer.
+pub fn may_be_unavailable(stage: &str, id: &str) -> bool {
+    !must_be_done(stage, id) && (stage == VERIFY || !na_needs_check(id))
+}
+
 /// The reply's name for each [`NaReason`] kind.
 pub const NA_NO_WRITE_OR_FAIL_PATH: &str = "no_write_or_fail_path";
 pub const NA_REPO_RULE: &str = "repo_rule";
@@ -3267,6 +3278,36 @@ mod tests {
             s.advance(Some(&r), 0).reason_code.as_deref(),
             Some("action_denied")
         );
+    }
+
+    /// A verify whose agent could not open a browser for `run` and `data` passes when the
+    /// tests and lint pass: the unavailable checks are skipped, not failed, so verify does not
+    /// send the work back to green (which would spend green's budget on nothing to change).
+    #[test]
+    fn verify_passes_when_only_checks_that_could_not_run_here_are_missing() {
+        use crate::devruns::stages::read_reply;
+        use crate::devruns::Kind;
+        let raw = serde_json::json!({"status": "succeeded", "checks": [
+            {"id": "build", "status": "done", "evidence": "npm run build: ok"},
+            {"id": "tests", "status": "done", "evidence": "npm test: 46 passed"},
+            {"id": "lint", "status": "done", "evidence": "npm run lint: clean"},
+            {"id": "run", "status": "unavailable", "evidence": "no browser to open the page"},
+            {"id": "logs", "status": "n/a", "evidence": "the change logs nothing"},
+            {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+            {"id": "data", "status": "unavailable", "evidence": "localStorage needs a browser"}
+        ]})
+        .to_string();
+        let mut r = read_reply(Kind::Coding, VERIFY, 0, &raw, &Default::default()).receipt;
+        r.tests_passed = Some(true);
+        r.lint_passed = Some(true);
+        if let Some(c) = r.coding.as_mut() {
+            c.red_tests_sha256 = Some(SHA.into());
+        }
+        let s = at_verify().advance(Some(&r), 0);
+        assert_eq!(s.stage, SELF_REVIEW, "{:?}", s.failures);
+        assert!(may_be_unavailable(VERIFY, "run") && may_be_unavailable(VERIFY, "data"));
+        assert!(!may_be_unavailable(VERIFY, "tests"));
+        assert!(!may_be_unavailable(DESIGN, "data") && may_be_unavailable(DESIGN, "conventions"));
     }
 
     #[test]
