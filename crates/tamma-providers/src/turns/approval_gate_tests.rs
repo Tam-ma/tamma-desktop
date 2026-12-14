@@ -451,30 +451,32 @@ fn thread_cpu_time() -> Duration {
     Duration::from_nanos((hundreds_of_ns(kernel) + hundreds_of_ns(user)) * 100)
 }
 
-/// What each of `n` approvals of g46-2 costs, sorted: the CPU time the approval takes on the
-/// thread that decides it (its own reading of the request and its looks at the disk), and the
-/// `git` processes it starts. Each approval is asked and answered on this thread
-/// ([`decide_here`]), so the clock counts its work and nothing else.
-fn g46_2_costs(n: usize) -> (Vec<Duration>, usize) {
+/// What each of `n` approvals of g46-2 costs, each sorted: the CPU time the approval takes on
+/// the thread that decides it (its own reading of the request and its looks at the disk), and
+/// its wall time from the ask to the answer. Each approval is asked and answered on this thread
+/// ([`decide_here`]), so the CPU clock counts its work and nothing else.
+fn g46_2_costs(n: usize) -> (Vec<Duration>, Vec<Duration>) {
     let run = PinnedRun::new();
     let exec = run.verify_turn("wf-delay");
-    let mut most_spawns = 0;
-    let mut costs: Vec<Duration> = (0..n)
+    let (mut cpu, mut wall): (Vec<Duration>, Vec<Duration>) = (0..n)
         .map(|i| {
             let req = run.checks_request(&format!("g46-2-{i}"));
-            let started = thread_cpu_time();
-            let (decision, spawns) = approve(&exec, &req);
-            let cost = thread_cpu_time().saturating_sub(started);
+            let (cpu_started, wall_started) = (thread_cpu_time(), Instant::now());
+            let (decision, _) = approve(&exec, &req);
+            let costs = (
+                thread_cpu_time().saturating_sub(cpu_started),
+                wall_started.elapsed(),
+            );
             assert!(
                 matches!(decision, ApprovalDecision::AllowOnce),
                 "{decision:?}"
             );
-            most_spawns = most_spawns.max(spawns);
-            cost
+            costs
         })
-        .collect();
-    costs.sort();
-    (costs, most_spawns)
+        .unzip();
+    cpu.sort();
+    wall.sort();
+    (cpu, wall)
 }
 
 /// How long each of `n` approvals of g46-2 takes, from the ask to the answer, sorted.
@@ -498,17 +500,23 @@ fn g46_2_delays(n: usize) -> Vec<Duration> {
 }
 
 /// The debug build's bound, kept on a machine of any load: the approval of g46-2 does at most
-/// a median of 250 ms of its own work over 21 approvals, none a second or more, and starts at
-/// most four `git` processes (the checkout check, [`each_approval_checks_the_checkout_once`]).
+/// a median of 250 ms of its own work over 21 approvals, none a second or more, and the
+/// quickest of them is answered within a second of wall time.
 ///
-/// It counts the CPU time of the thread that decides, not the wall time. On a loaded machine
+/// The work is the CPU time of the thread that decides, not the wall time. On a loaded machine
 /// (load 100-200 on 28 cores) the wall time of the same approvals measured a 250-500 ms median,
 /// because the thread waits to be run and the disk answers slowly; their CPU time stayed at a
 /// 42-48 ms median (slowest 93-104 ms) over 28 runs at once. The CPU clock does not count those
 /// waits, so a busy machine cannot fail this test, and a change that makes the approval do more
-/// (more reading, more looks at the disk, a slower check) still does. What CPU time cannot see
-/// is a new wait (a sleep, a lock, a process): the `git` count bounds the processes, and the
-/// release bound below, measured in wall time nightly, catches the rest.
+/// (more reading, more looks at the disk, a slower check) still does.
+///
+/// What CPU time cannot see is a new wait (a sleep, a lock, a process). The wall-time guard is
+/// on the quickest approval: load moves the median and the slowest more than the quickest,
+/// while a wait in every approval raises the quickest by the whole wait. Quiet, the quickest
+/// takes 65-75 ms. A 1 s sleep in `RegistryApprovals::decide` fails the guard (quickest 1.08 s);
+/// a 300 ms one does not (quickest 376 ms), since a tighter bound would fail again under load
+/// (median 250-500 ms at load 100-200). The release bound below, measured in wall time nightly,
+/// catches the smaller waits.
 ///
 /// On Windows the median is 500 ms. The approval takes about a hundred looks at the disk (each
 /// path once per decision), and each costs several times what it does on macOS or Linux: a
@@ -517,16 +525,17 @@ fn g46_2_delays(n: usize) -> Vec<Duration> {
 #[test]
 fn an_approval_the_rules_run_is_answered_quickly() {
     let median = Duration::from_millis(if cfg!(windows) { 500 } else { 250 });
-    let (costs, most_spawns) = g46_2_costs(21);
+    let (cpu, wall) = g46_2_costs(21);
     assert!(
-        costs[10] <= median && costs[20] < Duration::from_secs(1),
+        cpu[10] <= median && cpu[20] < Duration::from_secs(1),
         "CPU time of the approvals: median {:?}, slowest {:?}",
-        costs[10],
-        costs[20]
+        cpu[10],
+        cpu[20]
     );
     assert!(
-        most_spawns <= 4,
-        "{most_spawns} git processes for one approval"
+        wall[0] < Duration::from_secs(1),
+        "the quickest approval took {:?} of wall time: something in every approval waits",
+        wall[0]
     );
 }
 
