@@ -59,7 +59,7 @@ fn answer(req: &TurnRequest) -> TurnOutcome {
 }
 
 /// A finished turn that answered `output`.
-fn reply(output: String) -> TurnOutcome {
+pub(super) fn reply(output: String) -> TurnOutcome {
     TurnOutcome {
         output,
         native_thread_id: None,
@@ -75,11 +75,11 @@ fn reply(output: String) -> TurnOutcome {
     }
 }
 
-struct World {
+pub(super) struct World {
     _dir: tempfile::TempDir,
-    wf: Arc<Workflows>,
-    hub: Arc<ProviderHub>,
-    account: Arc<ScriptedAccount>,
+    pub(super) wf: Arc<Workflows>,
+    pub(super) hub: Arc<ProviderHub>,
+    pub(super) account: Arc<ScriptedAccount>,
     issues: Arc<RecordingIssues>,
     mock: MockBrain,
     svc: BrainService,
@@ -88,7 +88,7 @@ struct World {
     pids: tamma_core::agent_pids::AgentPidRegistry,
 }
 
-async fn world() -> World {
+pub(super) async fn world() -> World {
     world_with(None).await
 }
 
@@ -237,7 +237,7 @@ impl World {
         }
     }
 
-    fn executor(&self, reference: &str) -> Arc<DaemonExecutor> {
+    pub(super) fn executor(&self, reference: &str) -> Arc<DaemonExecutor> {
         let exec = DaemonExecutor::new(
             Some(self.hub.clone()),
             Some(self.checkout.clone()),
