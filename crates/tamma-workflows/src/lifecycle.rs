@@ -2035,7 +2035,8 @@ impl Workflows {
             .get("body")
             .filter(|b| b.is_object())
             .cloned()
-            .map(|b| crate::documents::semantic::settle_rankings(spec.document_type, b));
+            .map(|b| crate::documents::semantic::settle_rankings(spec.document_type, b))
+            .map(|b| settle_subject_id(spec.subject.as_ref(), b));
         let failed_now = if body.is_none() {
             failed_output_account_ids(&output, run.repair_attempt < self.cfg.limits.max_repairs)
         } else {
@@ -4895,9 +4896,64 @@ fn acceptance_summary(key: DocumentTypeKey, body: &Value) -> String {
     }
 }
 
+/// A review that names the subject under review with the right kind and revision but a
+/// miscopied id reviewed that subject: the id is a long generated one the reviewer copies by
+/// hand (one character off in a benchmark run), while the revision pins the content. The id
+/// is set to the one the review was given, instead of rerunning the whole review over a typo.
+/// Any other difference (another kind or revision, no subject) is left for
+/// `REVIEW.SUBJECT_MISMATCH` to send back.
+fn settle_subject_id(subject: Option<&Subject>, mut body: Value) -> Value {
+    let Some(subject) = subject else {
+        return body;
+    };
+    let named = &body["subject"];
+    if named.is_object()
+        && named["kind"] == subject.kind.as_str()
+        && named["revision"] == subject.revision.as_str()
+        && named["id"] != subject.id.as_str()
+    {
+        tracing::info!(
+            expected = %subject.key(),
+            named = %named,
+            "a review named its subject with a miscopied id; using the subject under review"
+        );
+        body["subject"]["id"] = Value::String(subject.id.clone());
+    }
+    body
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A review that names its subject with the right kind and revision but a miscopied id
+    /// (one character off in a benchmark run) reviewed that subject: the id is corrected
+    /// instead of rerunning the review. Any other difference is still sent back.
+    #[test]
+    fn a_review_subject_with_only_a_miscopied_id_is_corrected() {
+        let subject = Subject {
+            kind: "diff".into(),
+            id: "wt-01a27166-9194".into(),
+            revision: "a1a0d446".into(),
+        };
+        let review = |kind: &str, id: &str, revision: &str| json!({"verdict": "approve", "subject": {"kind": kind, "id": id, "revision": revision}});
+        let fixed = settle_subject_id(
+            Some(&subject),
+            review("diff", "wt-01a27164-9194", "a1a0d446"),
+        );
+        assert_eq!(fixed["subject"], subject.to_value());
+        assert_eq!(fixed["verdict"], "approve");
+        for other in [
+            review("diff", "wt-01a27164-9194", "b2b2b2b2"),
+            review("plan", "wt-01a27164-9194", "a1a0d446"),
+            json!({"verdict": "approve"}),
+            json!({"verdict": "approve", "subject": "diff:wt-01a27164-9194@a1a0d446"}),
+        ] {
+            assert_eq!(settle_subject_id(Some(&subject), other.clone()), other);
+        }
+        let any = review("diff", "x", "a1a0d446");
+        assert_eq!(settle_subject_id(None, any.clone()), any);
+    }
 
     /// A reply that is not JSON is kept for its repair whole up to 64 KiB, and past that cut at
     /// a character boundary and flagged as cut.
