@@ -11262,10 +11262,9 @@ mod tests {
         use crate::completion::{Check, Premerge, MAX_ASK_ITEM_CHARS, MAX_ASK_OPEN_ITEMS};
         use crate::done_gates::DoneGate;
         let long = format!("Handle\n  wrapped {}", "x".repeat(2000));
-        let mut open = vec![
-            long,
-            "Use ghp_abcdefghijklmnopqrstuvwxyz0123456789 nowhere".into(),
-        ];
+        // A fake token, built at runtime so no literal looks like a credential.
+        let token = format!("ghp_{}", "x1".repeat(18));
+        let mut open = vec![long, format!("Use {token} nowhere")];
         open.extend((0..40).map(|i| format!("item {i}")));
         let result = Premerge {
             revision: "r".into(),
@@ -11283,7 +11282,7 @@ mod tests {
             241,
             "240 characters and an ellipsis"
         );
-        assert!(!items[1].contains("ghp_abcdefghij"), "{}", items[1]);
+        assert!(!items[1].contains(&token[..12]), "{}", items[1]);
         let record = result.record(false);
         assert_eq!(
             record["ask_open_items"].as_array().unwrap().len(),

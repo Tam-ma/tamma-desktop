@@ -6362,13 +6362,15 @@ mod tests {
     #[test]
     fn an_ask_reply_reason_is_redacted() {
         let open = ["Use the token"];
+        // A fake token, built at runtime so no literal looks like a credential.
+        let token = format!("ghp_{}", "x1".repeat(18));
         let replies = ask_replies(
-            "Already met: Use the token -- it reads ghp_abcdefghijklmnopqrstuvwxyz0123456789 from env",
+            &format!("Already met: Use the token -- it reads {token} from env"),
             &open,
         );
         assert_eq!(replies.len(), 1);
         let why = replies[0]["why"].as_str().unwrap();
-        assert!(!why.contains("ghp_abcdefghij"), "{why}");
+        assert!(!why.contains(&token[..12]), "{why}");
         assert!(why.starts_with("it reads "), "{why}");
     }
 
