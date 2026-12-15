@@ -496,6 +496,11 @@ mod tests {
                 action_outcome: Some(actions[i % actions.len()]),
                 debug: Some(debug.clone()),
                 coding: Some(coding.clone()),
+                review_issues: Some(vec![tamma_workflows::devruns::receipt::ReviewIssue {
+                    id: "nan-sort".into(),
+                    severity: "major".into(),
+                    category: "edge_case".into(),
+                }]),
                 turn_stopped: i % 2 == 0,
                 // A missing program's name and reason stay on this computer.
                 missing_tool: Some(tamma_workflows::devruns::receipt::MissingTool {
@@ -522,6 +527,11 @@ mod tests {
             assert_eq!(
                 serde_json::to_value(&r).unwrap()["status"],
                 serde_json::to_value(&wire).unwrap()["status"]
+            );
+            // The self-review's findings reach the cell as sent.
+            assert_eq!(
+                serde_json::to_value(&wire).unwrap()["review_issues"],
+                json!([{"id": "nan-sort", "severity": "major", "category": "edge_case"}])
             );
         }
     }
