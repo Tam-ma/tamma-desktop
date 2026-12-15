@@ -25,8 +25,9 @@ use crate::Workflows;
 
 /// The stage that writes the files (its output is what the delivery steps push).
 pub const STAGE_ID: &str = "docs";
-/// The governed action of writing the files into the run's worktree.
-pub const ACTION_KEY: &str = "effect:worktree.create";
+/// The governed action: the step commits model-written (reviewed and accepted) text on the
+/// run's branch, so it is a repository commit (`repo.commit`), asked at that level.
+pub const ACTION_KEY: &str = crate::git_commit_push::COMMIT_KEY;
 
 /// Where the spec flow writes its files, relative to the repository root.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,6 +283,10 @@ impl Workflows {
             Ok(self.read(|c| require_document(c, id))?.envelope.body)
         };
         let (epic, stories) = (body("epic")?, body("stories")?);
+        // Writing and committing the files follows the automation dial like any commit.
+        if let Some(step) = self.action_gate(wf, stage_id, ACTION_KEY, "Commit the spec files?")? {
+            return Ok(step);
+        }
         let git_err = WorkflowError::from_git;
         let rec =
             crate::engine::workflow_checkout(&ws, wf, repo, || self.start_from_origin(wf, repo))

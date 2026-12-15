@@ -11551,7 +11551,7 @@ mod tests {
             }
         ));
         assert!(def.stages[3].mutating(), "a dry run stops before the files");
-        assert_eq!(def.stages[3].action_key(), "effect:worktree.create");
+        assert_eq!(def.stages[3].action_key(), "effect:repo.commit");
         assert_eq!(
             def.stages[4..],
             definition("adl.issue-to-pr").unwrap().stages[7..],
