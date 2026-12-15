@@ -379,6 +379,98 @@ async fn the_verify_gate_refuses_a_confirmed_check_whose_pinned_script_changed()
     );
 }
 
+/// The `decision.route` records of a run's gates: (action, decision, level).
+fn routes(w: &super::triage_run::World) -> Vec<(String, String, i64)> {
+    let conn = rusqlite::Connection::open(&w.workflows_db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT body FROM orc_messages WHERE channel = 'agent' AND kind = 'decision.route' ORDER BY rowid")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|b| serde_json::from_str::<serde_json::Value>(&b.unwrap()).unwrap())
+        .collect::<Vec<_>>();
+    rows.iter()
+        .map(|b| {
+            (
+                b["action_key"].as_str().unwrap_or_default().to_owned(),
+                b["decision"].as_str().unwrap_or_default().to_owned(),
+                b["threshold"].as_i64().unwrap_or(-1),
+            )
+        })
+        .collect()
+}
+
+/// Shepherd review of #816 after #809 and #817 landed: one verify gate with every piece of
+/// the merged `verify_gate`. A project with no build step (#817's skip), a test and a lint
+/// check that each go through #816's per-check gate at their own level and run, and
+/// #817's `nothing_ran` that must not fire because they ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_verify_gate_skips_the_missing_build_and_gates_and_runs_each_check_at_its_level() {
+    let w = world_with_checkouts().await;
+    w.wf.governance_dial_set(json!({"value": 75}), "desktop")
+        .unwrap();
+    let (_repo_dir, repo) = node_repo();
+    let base = w.executor("acme/gridcalc#9");
+    let mut row = base.workflow.clone().unwrap();
+    row.params["repo_path"] = json!(repo.to_string_lossy());
+    row.params["test_command"] = json!(["npm", "run", "test"]);
+    row.params["lint_command"] = json!(["npm", "run", "lint"]);
+    row.params["confirmed_commands"] = json!([["npm", "run", "test"], ["npm", "run", "lint"]]);
+    assert!(row.params["build_command"].is_null());
+    let wt = w.wf.cloud_worktree(&row).unwrap();
+    let exec = DaemonExecutor::new(
+        Some(w.hub.clone()),
+        Some(repo.clone()),
+        Arc::downgrade(&w.wf),
+        Some(row.clone()),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    exec.worktree.set(wt).unwrap();
+    let directive = directive("verify", Role::Tester);
+    let cancel = CancellationToken::new();
+    let ctx = StepContext {
+        run_id: "run-verify-all",
+        depth: 0,
+        directive: &directive,
+        cancel: &cancel,
+    };
+    let call = ExactCall::VerifyGate {
+        gate_id: "verify".into(),
+        required_checks: vec!["build".into(), "test".into(), "lint".into()],
+    };
+    let (outcome, gated) = tokio::task::block_in_place(|| {
+        watching_gates(&w.wf, &row.workflow_id, &cancel, || {
+            exec.execute(&ctx, &call)
+        })
+    });
+    let report = outcome
+        .artifacts
+        .first()
+        .map(|a| String::from_utf8_lossy(&a.bytes).into_owned())
+        .unwrap_or_default();
+    assert!(!gated, "the verify gate asked the person: {outcome:?}");
+    assert_ne!(outcome.note.as_deref(), Some("verify_gate.nothing_ran"));
+    assert_eq!(
+        outcome.status,
+        CallStatus::Succeeded,
+        "{outcome:?} {report}"
+    );
+    assert_eq!(
+        (outcome.tests_passed, outcome.lint_passed),
+        (Some(true), Some(true)),
+        "{report}"
+    );
+    assert_eq!(report, "build: not configured\ntest: pass\nlint: pass\n");
+    // The step's upfront `tool:test_run`, then each check that ran gated as what it runs:
+    // a pinned, unchanged confirmed check is `test.run` at 30. The skipped build has none.
+    let gate = |action: &str| (action.to_owned(), "self_approve".to_owned(), 30);
+    assert_eq!(
+        routes(&w),
+        [gate("tool:test_run"), gate("test.run"), gate("test.run")]
+    );
+}
+
 /// A git repository with a Node project committed, the run's base.
 fn node_repo() -> (tempfile::TempDir, PathBuf) {
     let repo_dir = tempfile::tempdir().unwrap();

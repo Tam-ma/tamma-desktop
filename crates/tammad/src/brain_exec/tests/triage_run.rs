@@ -77,6 +77,8 @@ pub(super) fn reply(output: String) -> TurnOutcome {
 
 pub(super) struct World {
     _dir: tempfile::TempDir,
+    /// The run store's database, for reading what a gate recorded.
+    pub(super) workflows_db: PathBuf,
     pub(super) wf: Arc<Workflows>,
     pub(super) hub: Arc<ProviderHub>,
     pub(super) account: Arc<ScriptedAccount>,
@@ -127,6 +129,7 @@ async fn world_built(
         ));
     }
     tamma_workflows::tutorial::testing::seed_finished(&cfg.workflows.dir).unwrap();
+    let workflows_db = cfg.workflows.dir.join("workflows.sqlite");
     let hub = Arc::new(
         ProviderHub::open(
             cfg.providers,
@@ -210,6 +213,7 @@ async fn world_built(
     std::fs::write(checkout.join("README.md"), "person's file\n").unwrap();
     World {
         _dir: dir,
+        workflows_db,
         wf,
         hub,
         account,
