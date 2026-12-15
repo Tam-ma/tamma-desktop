@@ -2138,6 +2138,13 @@ async fn serve(
     if let Some(context) = state.context.clone() {
         let _ = tokio::task::spawn_blocking(move || context.shutdown()).await;
     }
+    // Last of the drain's work, so nothing above loses a save. The provider hub's background
+    // work (a model refresh after an account change) finishes or is left behind, and the hub
+    // stops saving: once this daemon releases the folder, the next one owns `state.json`.
+    if let Some(hub) = state.providers.clone() {
+        let timeout = config.drain_timeout;
+        let _ = tokio::task::spawn_blocking(move || hub.close(timeout)).await;
+    }
     close_act_sink(act_sink).await;
     close_store(&state).await;
     listener.cleanup();
