@@ -1178,7 +1178,10 @@ fn a_writer_that_cannot_watch_its_pipe_keeps_its_end_longer() {
     // Once the hook has swapped the name, the writer has its end open: reads no longer end.
     let deadline = Instant::now() + Duration::from_secs(10);
     while other.exists() {
-        assert!(Instant::now() < deadline, "the writer never opened the pipe");
+        assert!(
+            Instant::now() < deadline,
+            "the writer never opened the pipe"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     let mut got = Vec::new();
@@ -1352,7 +1355,10 @@ fn after_a_failed_delete_the_next_sweep_lets_a_waiting_command_go() {
         let got = read
             .recv_timeout(Duration::from_secs(10))
             .expect("the sweep left the waiting command blocked");
-        assert!(!path.exists(), "this service's sweep did not retry the delete");
+        assert!(
+            !path.exists(),
+            "this service's sweep did not retry the delete"
+        );
         match got {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             other => return assert_eq!(other.unwrap(), ""),
