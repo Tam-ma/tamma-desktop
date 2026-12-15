@@ -7540,6 +7540,30 @@ impl Workflows {
         (!s.conflicted && s.skipped.is_empty()).then_some(s.tree)
     }
 
+    /// The done checks that failed on this change's commit before delivery, and what a Tamma AI
+    /// repair turn is told about them ([`crate::done_gates::premerge_repair_note`]: check
+    /// names, what clears each, unmet criteria by id and text). `None` when they passed, never
+    /// ran, or last ran on another commit than `change`'s head.
+    pub fn cloud_premerge_failure(
+        &self,
+        wf: &WorkflowRow,
+        change: &Value,
+    ) -> Option<(Vec<String>, Option<String>)> {
+        let fresh = self.read(|c| load_workflow(c, &wf.workflow_id)).ok()?;
+        let check = fresh.outputs.get("premerge_check")?;
+        if check["revision"] != change["head"] || check["passed"] != false {
+            return None;
+        }
+        let failed = check["failed_checks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str().map(str::to_owned))
+            .collect();
+        let note = crate::done_gates::premerge_repair_note(check, &fresh.outputs["done_evidence"]);
+        Some((failed, note))
+    }
+
     /// Run the ordinary push and PR effects. A local-only PR result goes through the merge gate.
     pub fn cloud_deliver(
         &self,
@@ -11028,6 +11052,57 @@ mod tests {
                 ))
             })
             .unwrap()
+    }
+
+    /// What failed before delivery is read from what the delivery's done checks stored, the
+    /// unmet criteria by id and text included, and only for the commit they ran on: a change
+    /// with another head gets neither the failed checks nor the note.
+    #[test]
+    fn a_premerge_failure_is_read_only_for_the_commit_it_checked() {
+        let (_dir, service) = service();
+        let id = run_in(&service, "running", &Value::Null);
+        let check = json!({"revision": "head-new", "passed": false,
+                           "failed_checks": ["tests_on_head", "acceptance"]});
+        let evidence = json!({
+            "criteria": [{"id": "AC-1", "text": "Sorting keeps rows whole.", "evidence": "none"}],
+            "criteria_missing": ["AC-1"],
+        });
+        service
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2), '$.done_evidence', json(?3)) WHERE workflow_id = ?1",
+                    params![id, check.to_string(), evidence.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let wf = service.read(|c| load_workflow(c, &id)).unwrap();
+        let (failed, note) = service
+            .cloud_premerge_failure(&wf, &json!({"head": "head-new"}))
+            .expect("the checked commit's failure");
+        assert_eq!(failed, ["tests_on_head", "acceptance"]);
+        let note = note.expect("a note");
+        assert!(note.contains("- tests_on_head: "), "{note}");
+        assert!(note.contains("- AC-1: Sorting keeps rows whole."), "{note}");
+        assert!(service
+            .cloud_premerge_failure(&wf, &json!({"head": "head-old"}))
+            .is_none());
+        // Checks that passed on this head: a delivery that failed after them failed for
+        // another reason (a push that lost the network), never for its done checks.
+        let passed =
+            json!({"revision": "head-new", "passed": true, "failed_checks": ["tests_on_head"]});
+        service
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2)) WHERE workflow_id = ?1",
+                    params![id, passed.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(service
+            .cloud_premerge_failure(&wf, &json!({"head": "head-new"}))
+            .is_none());
     }
 
     /// Tamma resumes a run only while it is failed with its mark: a run the person cancelled
