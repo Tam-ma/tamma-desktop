@@ -60,17 +60,44 @@ fn open_gates(wf: &Workflows, workflow_id: &str) -> usize {
 
 /// Runs `decide` while watching the run for a gate: when one opens, the person never answers
 /// (the call is cancelled, as when the turn ends). Returns what `decide` answered and whether
-/// a gate opened.
+/// a gate opened. A decision alone runs nothing, so it has 20 s to finish or open a gate.
 pub(super) fn watching_gates<T: Send>(
     wf: &Workflows,
     workflow_id: &str,
     cancel: &CancellationToken,
     decide: impl FnOnce() -> T + Send,
 ) -> (T, bool) {
+    watching_gates_for(wf, workflow_id, cancel, DECISION_DEADLINE, decide)
+}
+
+/// [`watching_gates`] for a verify gate that also runs its checks (`npm run test`). On a fresh
+/// Windows CI runner the first `npm` start under the parallel suite took 36 s to exit (its
+/// output closed with it; later starts took under 2 s), so 20 s would fail a check that runs
+/// and passes. A check's own limit is `CHECK_TIMEOUT`; this deadline only stops a test that
+/// would otherwise wait for it.
+pub(super) fn watching_gates_running_checks<T: Send>(
+    wf: &Workflows,
+    workflow_id: &str,
+    cancel: &CancellationToken,
+    decide: impl FnOnce() -> T + Send,
+) -> (T, bool) {
+    watching_gates_for(wf, workflow_id, cancel, CHECKS_DEADLINE, decide)
+}
+
+const DECISION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+const CHECKS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(180);
+
+fn watching_gates_for<T: Send>(
+    wf: &Workflows,
+    workflow_id: &str,
+    cancel: &CancellationToken,
+    within: std::time::Duration,
+    decide: impl FnOnce() -> T + Send,
+) -> (T, bool) {
     let before = open_gates(wf, workflow_id);
     std::thread::scope(|s| {
         let handle = s.spawn(decide);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + within;
         let mut opened = false;
         while !handle.is_finished() {
             if open_gates(wf, workflow_id) > before {
@@ -136,11 +163,7 @@ async fn a_confirmed_check_in_a_step_runs_at_dial_75_without_a_gate() {
     ];
     for (case, decision, gated) in decide_at_75(&cases).await {
         assert!(!gated, "{case} asked the person");
-        assert!(
-            decision.is_allow(),
-            "{case}: allowed={}",
-            decision.is_allow()
-        );
+        assert!(decision.is_allow(), "{case} was not allowed");
     }
 }
 
@@ -189,11 +212,7 @@ async fn a_changed_confirmed_check_is_refused_and_an_unpinned_one_asks() {
     }
     for (case, decision, gated) in decide_at_75_after(&cases, false, |_| {}).await {
         assert!(gated, "{case} with no pin did not ask the person");
-        assert!(
-            !decision.is_allow(),
-            "{case}: allowed={}",
-            decision.is_allow()
-        );
+        assert!(!decision.is_allow(), "{case} was allowed");
     }
 }
 
@@ -209,11 +228,7 @@ async fn a_step_command_above_the_dial_still_asks_the_person() {
     ];
     for (case, decision, gated) in decide_at_75(&cases).await {
         assert!(gated, "{case} did not ask the person");
-        assert!(
-            !decision.is_allow(),
-            "{case}: allowed={}",
-            decision.is_allow()
-        );
+        assert!(!decision.is_allow(), "{case} was allowed");
     }
 }
 
@@ -231,11 +246,7 @@ async fn a_refused_or_out_of_scope_step_command_is_denied_without_a_gate() {
     ];
     for (case, decision, gated) in decide_at_75(&cases).await {
         assert!(!gated, "{case} asked the person");
-        assert!(
-            !decision.is_allow(),
-            "{case}: allowed={}",
-            decision.is_allow()
-        );
+        assert!(!decision.is_allow(), "{case} was allowed");
     }
 }
 
@@ -281,12 +292,11 @@ async fn a_tester_step_with_a_shell_starts_at_dial_75_without_a_gate() {
             exec.execute(&ctx, &call)
         })
     });
+    assert!(!gated, "the tester step asked the person");
     assert!(
-        !gated,
-        "the tester step asked the person: {:?}",
-        outcome.status
+        outcome.note.as_deref() != Some("governance.denied"),
+        "the tester step was denied"
     );
-    assert_ne!(outcome.note.as_deref(), Some("governance.denied"));
 }
 
 fn directive(stage: &str, role: Role) -> StepDirective {
@@ -364,7 +374,7 @@ async fn verify_at_75(change: impl Fn(&Path)) -> (CallOutcome, bool) {
         required_checks: vec!["test".into()],
     };
     tokio::task::block_in_place(|| {
-        watching_gates(&w.wf, &row.workflow_id, &cancel, || {
+        watching_gates_running_checks(&w.wf, &row.workflow_id, &cancel, || {
             exec.execute(&ctx, &call)
         })
     })
@@ -375,13 +385,15 @@ async fn verify_at_75(change: impl Fn(&Path)) -> (CallOutcome, bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_verify_gate_runs_an_unchanged_confirmed_check_at_dial_75_without_asking() {
     let (outcome, gated) = verify_at_75(|_| {}).await;
+    assert!(!gated, "the verify gate asked the person");
     assert!(
-        !gated,
-        "the verify gate asked the person: {:?}",
-        outcome.status
+        outcome.note.as_deref() != Some("governance.denied"),
+        "the verify gate was denied"
     );
-    assert_ne!(outcome.note.as_deref(), Some("governance.denied"));
-    assert_ne!(outcome.status, CallStatus::Blocked, "{:?}", outcome.note);
+    assert!(
+        outcome.status != CallStatus::Blocked,
+        "the verify gate was blocked"
+    );
 }
 
 /// Security review: the verify gate's action must match what runs. A confirmed check whose
@@ -396,14 +408,11 @@ async fn the_verify_gate_refuses_a_confirmed_check_whose_pinned_script_changed()
         .unwrap();
     })
     .await;
+    assert!(!gated, "a changed check reached a gate");
     assert!(
-        !gated,
-        "a changed check reached a gate: {:?}",
-        outcome.status
-    );
-    assert_eq!(
-        (outcome.status, outcome.note.as_deref()),
-        (CallStatus::Blocked, Some("governance.denied"))
+        outcome.status == CallStatus::Blocked
+            && outcome.note.as_deref() == Some("governance.denied"),
+        "a changed check was not blocked as denied"
     );
 }
 
@@ -468,7 +477,7 @@ async fn a_verify_gate_skips_the_missing_build_and_gates_and_runs_each_check_at_
         required_checks: vec!["build".into(), "test".into(), "lint".into()],
     };
     let (outcome, gated) = tokio::task::block_in_place(|| {
-        watching_gates(&w.wf, &row.workflow_id, &cancel, || {
+        watching_gates_running_checks(&w.wf, &row.workflow_id, &cancel, || {
             exec.execute(&ctx, &call)
         })
     });
@@ -477,30 +486,29 @@ async fn a_verify_gate_skips_the_missing_build_and_gates_and_runs_each_check_at_
         .first()
         .map(|a| String::from_utf8_lossy(&a.bytes).into_owned())
         .unwrap_or_default();
+    assert!(!gated, "the verify gate asked the person");
     assert!(
-        !gated,
-        "the verify gate asked the person: {:?}",
-        outcome.status
+        outcome.note.as_deref() != Some("verify_gate.nothing_ran"),
+        "the verify gate ran nothing"
     );
-    assert_ne!(outcome.note.as_deref(), Some("verify_gate.nothing_ran"));
-    assert_eq!(
-        outcome.status,
-        CallStatus::Succeeded,
-        "{:?} {report}",
-        outcome.note
+    assert!(
+        outcome.status == CallStatus::Succeeded,
+        "the verify gate did not succeed"
     );
-    assert_eq!(
-        (outcome.tests_passed, outcome.lint_passed),
-        (Some(true), Some(true)),
-        "{report}"
+    assert!(
+        outcome.tests_passed == Some(true) && outcome.lint_passed == Some(true),
+        "the tests or the lint did not pass"
     );
-    assert_eq!(report, "build: not configured\ntest: pass\nlint: pass\n");
+    assert!(
+        report == "build: not configured\ntest: pass\nlint: pass\n",
+        "the report is not: build not configured, test pass, lint pass"
+    );
     // The step's upfront `tool:test_run`, then each check that ran gated as what it runs:
     // a pinned, unchanged confirmed check is `test.run` at 30. The skipped build has none.
     let gate = |action: &str| (action.to_owned(), "self_approve".to_owned(), 30);
-    assert_eq!(
-        routes(&w),
-        [gate("tool:test_run"), gate("test.run"), gate("test.run")]
+    assert!(
+        routes(&w) == [gate("tool:test_run"), gate("test.run"), gate("test.run")],
+        "the gates are not tool:test_run, test.run, test.run, each self-approved at 30"
     );
 }
 
@@ -584,21 +592,15 @@ async fn an_editing_steps_confirmed_check_runs_through_execute_without_a_gate() 
         allowed_tools: vec!["read_file".into(), "edit_file".into(), "bash".into()],
         max_turns: 8,
     };
-    let (outcome, gated) = tokio::task::block_in_place(|| {
+    let (_, gated) = tokio::task::block_in_place(|| {
         watching_gates(&w.wf, &row.workflow_id, &cancel, || {
             exec.execute(&ctx, &call)
         })
     });
+    assert!(!gated, "the confirmed check asked the person");
     assert!(
-        !gated,
-        "the confirmed check asked the person: {:?}",
-        outcome.status
-    );
-    assert_eq!(
-        w.account.decisions(),
-        [ApprovalDecision::AllowOnce],
-        "the agent's confirmed check was not allowed: {:?}",
-        outcome.status
+        w.account.decisions() == [ApprovalDecision::AllowOnce],
+        "the agent's confirmed check was not allowed once"
     );
 }
 
@@ -665,14 +667,15 @@ fn each_refusal_names_its_reason() {
     };
     use tamma_providers::tool_actions::ToolSet;
     let unknown = reason_of(json!({"command": "ls"}), "run_command", None);
-    assert_eq!(
-        unknown,
-        "Refused: Tamma does not know this tool or command."
+    assert!(
+        unknown == "Refused: Tamma does not know this tool or command.",
+        "an unknown tool was refused for another reason"
     );
     let rules = reason(&edit, RULES_REFUSED);
-    assert_eq!(
-        rules,
-        "Refused by Tamma's rules: Tamma's own data, a blocked site, or a path it cannot check."
+    assert!(
+        rules
+            == "Refused by Tamma's rules: Tamma's own data, a blocked site, or a path it cannot check.",
+        "a command the rules refuse was refused for another reason"
     );
     for (i, input) in [
         json!({"argv": ["npm", "run", "test"]}),

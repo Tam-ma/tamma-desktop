@@ -106,13 +106,39 @@ fn level_of(gated: &str) -> u8 {
 /// names the row by its number, never by the command text: a failure message carries no
 /// command.
 fn assert_lite(case: &str, lite: &str, local: &str, expected: &str) {
-    assert_eq!(lite, expected, "{case}: lite {lite}, local {local}");
+    assert!(
+        lite == expected,
+        "{case}: lite {}, expected {}, local {}",
+        level_name(lite),
+        level_name(expected),
+        level_name(local)
+    );
     if lite != "refused" {
         assert!(
             level_of(lite) >= level_of(local),
-            "{case}: lite {lite} is looser than local {local}"
+            "{case}: lite {} is looser than local {}",
+            level_name(lite),
+            level_name(local)
         );
     }
+}
+
+/// The levels the tables name. A failure message shows one of these fixed strings, never a
+/// level read back from a command, so no command-derived text reaches a message.
+const LEVELS: [&str; 6] = [
+    "refused",
+    "fs.read@0",
+    "fs.write@25",
+    "test.run@30",
+    "shell.run.local@85",
+    "shell.run@85",
+];
+
+fn level_name(level: &str) -> &'static str {
+    LEVELS
+        .into_iter()
+        .find(|known| *known == level)
+        .unwrap_or("a level the tables do not name")
 }
 
 /// Shepherd review of #816: the reviewer's level table. Columns: an editing step with the
@@ -458,13 +484,22 @@ fn assert_shell_tool(tool: &str, set: Option<tamma_providers::tool_actions::Tool
         *gated,
         "{case}: an unconfirmed script did not ask the person"
     );
-    assert!(!d.is_allow(), "{case}: allowed={}", d.is_allow());
+    assert!(
+        !d.is_allow(),
+        "{case}: the decision was not the expected one"
+    );
     let (case, d, gated) = &got[1];
     assert!(!*gated, "{case}: a pinned confirmed check asked the person");
-    assert!(d.is_allow(), "{case}: allowed={}", d.is_allow());
+    assert!(
+        d.is_allow(),
+        "{case}: the decision was not the expected one"
+    );
     let (case, d, gated) = &got[2];
     assert!(!*gated, "{case}: a refused command reached a gate");
-    assert!(!d.is_allow(), "{case}: allowed={}", d.is_allow());
+    assert!(
+        !d.is_allow(),
+        "{case}: the decision was not the expected one"
+    );
 }
 
 #[cfg(unix)]
@@ -531,10 +566,16 @@ async fn codex_apply_patch_is_gated_as_a_worktree_write_at_level_25() {
     };
     let (case, d, gated) = decide_at_dial(24, patch).await.remove(0);
     assert!(gated, "{case}: a level-25 write did not ask at dial 24");
-    assert!(!d.is_allow(), "{case}: allowed={}", d.is_allow());
+    assert!(
+        !d.is_allow(),
+        "{case}: the decision was not the expected one"
+    );
     let (case, d, gated) = decide_at_dial(25, patch).await.remove(0);
     assert!(!gated, "{case}: a level-25 write asked at dial 25");
-    assert!(d.is_allow(), "{case}: allowed={}", d.is_allow());
+    assert!(
+        d.is_allow(),
+        "{case}: the decision was not the expected one"
+    );
 }
 
 /// An `apply_patch` with no `changes` names nothing it writes: refused, with no gate.
@@ -556,7 +597,10 @@ async fn codex_apply_patch_without_changes_is_refused() {
     .await;
     for (case, d, gated) in got {
         assert!(!gated, "{case}: reached a gate");
-        assert!(!d.is_allow(), "{case}: allowed={}", d.is_allow());
+        assert!(
+            !d.is_allow(),
+            "{case}: the decision was not the expected one"
+        );
     }
 }
 
@@ -585,6 +629,9 @@ async fn an_unknown_tool_that_carries_a_command_is_refused() {
     ];
     for (case, d, gated) in tool_name_cases(&cases).await {
         assert!(!gated, "{case}: an unknown tool reached a gate");
-        assert!(!d.is_allow(), "{case}: allowed={}", d.is_allow());
+        assert!(
+            !d.is_allow(),
+            "{case}: the decision was not the expected one"
+        );
     }
 }
