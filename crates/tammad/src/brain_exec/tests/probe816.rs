@@ -1,3 +1,8 @@
+// The level tables and the non-`Bash` shell tools below read commands with the POSIX grammar.
+// On Windows a generic shell tool is never split into parts (it asks) and `/tmp`, `~` and
+// symlinks read differently, so those tests run on Unix only; their helpers go unused there.
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use super::triage_run::world;
 use super::*;
 use serde_json::json;
@@ -36,6 +41,7 @@ fn worktree() -> (tempfile::TempDir, PathBuf) {
     std::fs::write(wt.join("Makefile"), "test:\n\techo hi\n").unwrap();
     std::fs::create_dir_all(wt.join("node_modules/.bin")).unwrap();
     std::fs::write(wt.join("node_modules/.bin/x"), "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink("/etc", wt.join("link")).unwrap();
     (tmp, wt)
 }
@@ -110,6 +116,7 @@ fn assert_lite(case: &str, lite: &str, local: &str, expected: &str) {
 /// Shepherd review of #816: the reviewer's level table. Columns: an editing step with the
 /// checks pinned, a read-only step pinned, an editing step with no pin. `make test` is
 /// confirmed in every column, but no pin covers it, so it is never `test.run`.
+#[cfg(unix)]
 #[test]
 fn probe_levels() {
     let expected: &[(&str, [&str; 3])] = &[
@@ -228,6 +235,7 @@ fn probe_levels() {
 /// script, hook or package-manager config is refused; `make test` (never pinned) is gated
 /// unconfirmed. The pin does not hash a Makefile, the files a script runs, `.git/config` or
 /// scripts it does not run, so those stay `test.run`, as in local mode (Linear TAM-110).
+#[cfg(unix)]
 #[test]
 fn probe_changed_inputs() {
     let expected: &[(&str, &str, &str)] = &[
@@ -446,11 +454,13 @@ fn assert_shell_tool(tool: &str, set: Option<tamma_providers::tool_actions::Tool
     assert!(!d.is_allow(), "{case}: {d:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn codex_shell_is_gated_as_the_command_it_runs() {
     assert_shell_tool("shell", Some(tamma_providers::tool_actions::ToolSet::Codex));
 }
 
+#[cfg(unix)]
 #[test]
 fn opencode_bash_is_gated_as_the_command_it_runs() {
     assert_shell_tool(
@@ -535,6 +545,7 @@ async fn codex_apply_patch_without_changes_is_refused() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn an_acp_execute_tool_is_gated_as_the_command_it_runs() {
     assert_shell_tool(
