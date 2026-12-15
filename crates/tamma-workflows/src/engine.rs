@@ -207,6 +207,28 @@ fn workflow_checkout(
     })
 }
 
+/// Which effects [`Workflows::cloud_deliver_effects`] runs for a Tamma AI run's change.
+/// What [`Workflows::cloud_deliver_effects`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudDelivered {
+    /// Every effect ran (or a real pull request was opened).
+    Delivered,
+    /// The done checks ran on the commit in this call and failed: nothing was delivered.
+    ChecksFailed(Vec<String>),
+    /// An effect gate was declined, an effect failed, or the run was cancelled.
+    NotDelivered,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudDelivery {
+    /// Push, open a pull request, and merge locally when the pull request stays local.
+    PullRequest,
+    /// Push the reviewed branch only (a Tamma AI `push` stage).
+    Push,
+    /// Merge the reviewed change into its base locally (a Tamma AI `merge` stage).
+    LocalMerge,
+}
+
 /// One stage of a workflow definition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -7247,6 +7269,26 @@ impl Workflows {
 
     /// Seal a local snapshot, using the same reviewed-object pin as the ADL implementation.
     pub fn cloud_commit(&self, wf: &WorkflowRow, turn: &str) -> Result<Value> {
+        self.cloud_commit_checked(wf, turn, None)
+    }
+
+    /// [`Self::cloud_commit`], refusing (a conflict, nothing committed) when the snapshot it
+    /// records, new or reused, is not `expected_tree`: the tree the checks ran on.
+    pub fn cloud_commit_tree(
+        &self,
+        wf: &WorkflowRow,
+        turn: &str,
+        expected_tree: &str,
+    ) -> Result<Value> {
+        self.cloud_commit_checked(wf, turn, Some(expected_tree))
+    }
+
+    fn cloud_commit_checked(
+        &self,
+        wf: &WorkflowRow,
+        turn: &str,
+        expected_tree: Option<&str>,
+    ) -> Result<Value> {
         let ws = self
             .cfg
             .ports
@@ -7296,6 +7338,11 @@ impl Workflows {
         };
         if snap.conflicted || !snap.skipped.is_empty() {
             return Err(WorkflowError::conflict("Incomplete snapshot"));
+        }
+        if expected_tree.is_some_and(|t| t != snap.tree) {
+            return Err(WorkflowError::conflict(
+                "The worktree changed after its checks; nothing was committed.",
+            ));
         }
         let parent = snap.head.as_deref().unwrap_or(&rec.resolved_base_oid);
         let head = if let Some(head) = &cp.reviewed_commit {
@@ -7482,6 +7529,17 @@ impl Workflows {
         })
     }
 
+    /// The tree the run's checkout holds now: `None` with no checkout, or when its snapshot
+    /// is conflicted or incomplete. The same snapshot [`Self::cloud_commit`] records.
+    pub fn cloud_checkout_tree(&self, wf: &WorkflowRow) -> Option<String> {
+        let ws = self.cfg.ports.workspace.as_ref()?;
+        let rec = existing_checkout(ws, wf).ok()??;
+        let git = ws.guarded_git(&rec).ok()?;
+        let path = ws.active_path(&rec.worktree_id).ok()?;
+        let s = ws.snapshot_with_git(&git, &path).ok()?;
+        (!s.conflicted && s.skipped.is_empty()).then_some(s.tree)
+    }
+
     /// Run the ordinary push and PR effects. A local-only PR result goes through the merge gate.
     pub fn cloud_deliver(
         &self,
@@ -7489,6 +7547,22 @@ impl Workflows {
         change: &Value,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
+        Ok(
+            self.cloud_deliver_effects(wf, change, CloudDelivery::PullRequest, cancelled)?
+                == CloudDelivered::Delivered,
+        )
+    }
+
+    /// Run one delivery of a Tamma AI run's reviewed change: the push and PR effects (see
+    /// [`Self::cloud_deliver`]), the push alone, or a local merge alone. Each runs the same
+    /// done checks on the delivered commit first and asks through the same effect gates.
+    pub fn cloud_deliver_effects(
+        &self,
+        wf: &WorkflowRow,
+        change: &Value,
+        delivery: CloudDelivery,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<CloudDelivered> {
         // The same done checks as a local run, on the delivered commit, before anything is
         // pushed or merged. A failure delivers nothing; the run's completion check then holds
         // it as not done for the person.
@@ -7558,23 +7632,29 @@ impl Workflows {
                     wf_event(tx, "WORKFLOW.PREMERGE.CHECKED", &wf, &wf.status, event_payload)
                 })?;
                 if !passed {
-                    return Ok(false);
+                    return Ok(CloudDelivered::ChecksFailed(result.failed()));
                 }
             }
         }
         let mut previous = None;
-        for (stage_name, action) in [
-            ("push", "effect:git.push"),
-            ("pr", "effect:forge.pr.create"),
-            ("merge", "effect:forge.pr.merge"),
-        ] {
+        let effects: &[(&str, &str)] = match delivery {
+            CloudDelivery::PullRequest => &[
+                ("push", "effect:git.push"),
+                ("pr", "effect:forge.pr.create"),
+                ("merge", "effect:forge.pr.merge"),
+            ],
+            CloudDelivery::Push => &[("push", "effect:git.push")],
+            // With no pull request before it, the merge effect lands the change locally.
+            CloudDelivery::LocalMerge => &[("merge", "effect:forge.pr.merge")],
+        };
+        for &(stage_name, action) in effects {
             let stage = format!(
                 "cloud-{stage_name}-{}",
                 change["head"].as_str().unwrap_or_default()
             );
             loop {
                 if cancelled() {
-                    return Ok(false);
+                    return Ok(CloudDelivered::NotDelivered);
                 }
                 match self.run_effect_for(&wf, &stage, action, Some(change), previous.clone())? {
                     Step::Waiting { .. } => {
@@ -7586,16 +7666,16 @@ impl Workflows {
                     } => {
                         self.save_stage_state(&wf.workflow_id, stage_name, &result)?;
                         if action == "effect:forge.pr.create" && result["mode"] != "local" {
-                            return Ok(true);
+                            return Ok(CloudDelivered::Delivered);
                         }
                         previous = Some(result);
                         break;
                     }
-                    _ => return Ok(false),
+                    _ => return Ok(CloudDelivered::NotDelivered),
                 }
             }
         }
-        Ok(true)
+        Ok(CloudDelivered::Delivered)
     }
 
     /// Opens (or re-reads) a governed approval gate for `action_key` on this stage. Returns

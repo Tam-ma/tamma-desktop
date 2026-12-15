@@ -697,6 +697,37 @@ struct Case {
     line: String,
 }
 
+/// How a file's test cases are read, by its extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Syntax {
+    /// Rust: `#[test]` and the `fn` after it.
+    Rust,
+    /// C# and the JVM languages (Java, Kotlin, Scala, Groovy): a test attribute or annotation
+    /// and the method after it.
+    Attributes,
+    /// A language where `@Test`, `[Fact]` and `[Theory]` are never tests (a decorator or a
+    /// list): JS/TS, Python, Go, Ruby.
+    NoAttributes,
+    /// Any other file: every marker `trusted::test_markers` knows, from its own line.
+    Other,
+}
+
+impl Syntax {
+    fn of(path: &str) -> Self {
+        let ext = path
+            .rsplit_once('.')
+            .map_or(String::new(), |(_, e)| e.to_ascii_lowercase());
+        match ext.as_str() {
+            "rs" => Self::Rust,
+            "cs" | "java" | "kt" | "kts" | "scala" | "groovy" => Self::Attributes,
+            "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "py" | "go" | "rb" => {
+                Self::NoAttributes
+            }
+            _ => Self::Other,
+        }
+    }
+}
+
 /// How many lines after the one that opens a test call may hold its name (Prettier's
 /// multi-line call puts it on the next line).
 const NAME_LOOKAHEAD: usize = 8;
@@ -720,8 +751,9 @@ fn js_call_marker(t: &str) -> bool {
 }
 
 /// `line` with its comments blanked out: string literals are kept whole, so `//` inside one is
-/// not a comment. `in_block` carries a `/* … */` left open across lines.
-fn strip_comments(line: &str, in_block: &mut bool) -> String {
+/// not a comment. `in_block` carries a `/* … */` left open across lines. `backtick_escapes`:
+/// whether `\` escapes inside backticks (a JS template does; a Kotlin backticked name does not).
+fn strip_comments(line: &str, in_block: &mut bool, backtick_escapes: bool) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
     let mut quote: Option<char> = None;
@@ -736,7 +768,7 @@ fn strip_comments(line: &str, in_block: &mut bool) -> String {
         }
         if let Some(q) = quote {
             out.push(c);
-            if c == '\\' {
+            if c == '\\' && (q != '`' || backtick_escapes) {
                 if let Some(e) = chars.next() {
                     out.push(e);
                 }
@@ -837,7 +869,7 @@ fn js_call_name(lines: &[String], literal: &Regex) -> Option<String> {
     let code: Vec<String> = lines
         .iter()
         .take(1 + TABLE_LOOKAHEAD + NAME_LOOKAHEAD)
-        .map(|l| strip_comments(l, &mut in_block))
+        .map(|l| strip_comments(l, &mut in_block, true))
         .collect();
     let (opened, mut col) = call_open(&code)?;
     for line in code.iter().skip(opened).take(1 + NAME_LOOKAHEAD) {
@@ -855,13 +887,25 @@ fn js_call_name(lines: &[String], literal: &Regex) -> Option<String> {
     None
 }
 
-/// The test cases a run of changed lines declares. A Rust `#[test]` takes its name from the
-/// `fn` that follows it; a JS call (`it("…")`, `test(`) from its first argument, which may sit
-/// on a later line of the same hunk (`hunks`: where each hunk starts in `lines`; the hunk is
-/// the boundary because the done gates read `-U0` diffs, see `completion.rs`, so lines either
-/// side of it are not adjacent in the file); other runners from the marker line
-/// (`def test_…`, `func Test…`).
-fn cases(lines: &[String], hunks: &[usize], rust: bool) -> Vec<Case> {
+/// The single hunk end: where the hunk holding line `n` of `len` lines ends (`hunks`: where
+/// each hunk starts). The done gates read `-U0` diffs (see `completion.rs`), so lines either
+/// side of a hunk boundary are not adjacent in the file.
+fn hunk_end(hunks: &[usize], n: usize, len: usize) -> usize {
+    hunks.iter().copied().find(|&h| h > n).unwrap_or(len)
+}
+
+/// The test cases a run of changed lines declares (`syntax`: the file's; `hunks`: where each
+/// hunk starts in `lines`). A Rust `#[test]` takes its name from the `fn` that follows it; a
+/// C#/JVM test attribute from the method after it (`attribute_case_name`) and a Spock feature
+/// from its string name, read with comments taken out and a block comment carried across the
+/// lines of a hunk, so a commented-out test declares nothing (any other marker in those files
+/// reads as before, a `test(`/`it(` call as a JS call); a JS call (`it("…")`, `test(`) from its first argument, which may sit on a later
+/// line of the same hunk; other runners from the marker line (`def test_…`, `func Test…`),
+/// where in JS/TS, Python, Go and Ruby the C#/JVM markers start nothing
+/// (`jvm_or_csharp_only_marker`). This is a line-based reading: a test inside `#if false`, a
+/// raw string or a template, or inside a block comment opened in unchanged lines, is outside
+/// it.
+fn cases(lines: &[String], hunks: &[usize], syntax: Syntax) -> Vec<Case> {
     static LITERAL: OnceLock<Regex> = OnceLock::new();
     let literal_re = LITERAL.get_or_init(|| {
         Regex::new(r#""((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`"#)
@@ -879,11 +923,34 @@ fn cases(lines: &[String], hunks: &[usize], rust: bool) -> Vec<Case> {
                 .map(|m| m.as_str().to_owned())
         })
     };
+    // C#/JVM lines with their comments out (a byte-order mark too). A block comment is carried
+    // across lines within a hunk only: the unchanged lines between hunks may close it.
+    let code: Vec<String> = if syntax == Syntax::Attributes {
+        let mut in_block = false;
+        lines
+            .iter()
+            .enumerate()
+            .map(|(n, l)| {
+                if hunks.binary_search(&n).is_ok() {
+                    in_block = false;
+                }
+                strip_comments(l.trim_start_matches('\u{feff}'), &mut in_block, false)
+                    .trim()
+                    .to_owned()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut out: Vec<Case> = Vec::new();
     let mut pending: Option<usize> = None;
+    let mut hunk_start = 0;
     for (n, l) in lines.iter().enumerate() {
-        let t = l.trim_start();
-        if rust {
+        if hunks.binary_search(&n).is_ok() {
+            hunk_start = n;
+        }
+        let t = l.trim_start_matches('\u{feff}').trim_start();
+        if syntax == Syntax::Rust {
             if rust_marker(t) {
                 out.push(Case {
                     name: None,
@@ -897,20 +964,36 @@ fn cases(lines: &[String], hunks: &[usize], rust: bool) -> Vec<Case> {
                     pending = None;
                 }
             }
+        } else if syntax == Syntax::Attributes {
+            let t = &code[n];
+            if attribute_marker(t) {
+                // The hunk the marker sits in: its lines either side are the only ones adjacent.
+                let end = hunk_end(hunks, n, lines.len());
+                out.push(Case {
+                    name: attribute_case_name(&code[hunk_start..n], t, &code[n + 1..end]),
+                    line: t.clone(),
+                });
+            } else if js_call_marker(t) {
+                // `test(`/`it(` (ScalaTest, Kotest) read as a JS call, as before: named by
+                // its first argument, which may sit on a later line.
+                out.push(js_call_case(lines, hunks, n, t, literal_re));
+            } else if let Some(name) = spock_feature(t) {
+                out.push(Case {
+                    name: Some(name),
+                    line: t.clone(),
+                });
+            } else if trusted::test_markers(t) > 0 {
+                // Every other marker reads as before (ScalaTest and Kotest `test("…")`, …).
+                out.push(Case {
+                    name: name_of(t),
+                    line: t.clone(),
+                });
+            }
         } else if js_call_marker(t) {
-            let hunk_end = hunks
-                .iter()
-                .copied()
-                .find(|&h| h > n)
-                .unwrap_or(lines.len());
-            // An unnamed call is listed by its callee alone, so an id in its comments, table
-            // or body does not name it either.
-            let callee = t.split('(').next().unwrap_or(t);
-            out.push(Case {
-                name: js_call_name(&lines[n..hunk_end], literal_re),
-                line: format!("{callee}("),
-            });
-        } else if trusted::test_markers(t) > 0 {
+            out.push(js_call_case(lines, hunks, n, t, literal_re));
+        } else if trusted::test_markers(t) > 0
+            && !(syntax == Syntax::NoAttributes && jvm_or_csharp_only_marker(t))
+        {
             out.push(Case {
                 name: name_of(t),
                 line: t.to_owned(),
@@ -918,6 +1001,173 @@ fn cases(lines: &[String], hunks: &[usize], rust: bool) -> Vec<Case> {
         }
     }
     out
+}
+
+/// The case a JS-style test call on line `n` (`t`, its text) declares: named by its first
+/// argument (`js_call_name`, to the end of its hunk). An unnamed call is listed by its callee
+/// alone, so an id in its comments, table or body does not name it either.
+fn js_call_case(lines: &[String], hunks: &[usize], n: usize, t: &str, literal: &Regex) -> Case {
+    let end = hunk_end(hunks, n, lines.len());
+    let callee = t.split('(').next().unwrap_or(t);
+    Case {
+        name: js_call_name(&lines[n..end], literal),
+        line: format!("{callee}("),
+    }
+}
+
+/// The name of a Spock feature method declared on `t` (`def "AC-1 x"() {`): a method named
+/// by a string, which only a Spock specification declares.
+fn spock_feature(t: &str) -> Option<String> {
+    static SPOCK: OnceLock<Regex> = OnceLock::new();
+    let re = SPOCK.get_or_init(|| {
+        Regex::new(r#"^def\s+(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')\s*\("#)
+            .expect("Spock feature pattern")
+    });
+    re.captures(t)
+        .and_then(|c| c.get(1).or_else(|| c.get(2)))
+        .map(|m| m.as_str().to_owned())
+}
+
+/// A line `trusted::test_markers` counts only for its C#/JVM syntax (`@Test…`, `[Fact…`,
+/// `[Theory…`): in JS/TS, Python, Go or Ruby it is a decorator or a list, not a test.
+fn jvm_or_csharp_only_marker(t: &str) -> bool {
+    ["@Test", "[Fact", "[Theory"]
+        .iter()
+        .any(|p| t.starts_with(p))
+}
+
+/// How many lines after a C#/JVM test attribute may hold its method (other attributes,
+/// comments and blank lines between).
+const ATTRIBUTE_LOOKAHEAD: usize = 8;
+
+/// A C# or JVM test attribute that starts a test case on the following method: xUnit
+/// (`[Fact]`, `[Theory]`), NUnit (`[Test]`, `[TestCase(…)]`, `[TestCaseSource(…)]`), MSTest
+/// (`[TestMethod]`, `[DataTestMethod]`) and JUnit or Kotlin (`@Test`, `@ParameterizedTest`,
+/// `@RepeatedTest`).
+fn attribute_marker(t: &str) -> bool {
+    // The attribute's name ends at `]`, `(` or `,` (C#) or at `(`, a space or the line's end.
+    let named = |prefix: &str, ends: &[char]| {
+        t.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(ends))
+    };
+    let cs = [
+        "[Fact",
+        "[Theory",
+        "[Test",
+        "[TestCase",
+        "[TestCaseSource",
+        "[TestMethod",
+        "[DataTestMethod",
+    ];
+    let jvm = ["@Test", "@ParameterizedTest", "@RepeatedTest"];
+    cs.iter().any(|p| named(p, &[']', '(', ','])) || jvm.iter().any(|p| named(p, &['(', ' ', '\t']))
+}
+
+/// The attributes or annotations that start `t` (`[A, B(…)]`, `@A @B(…)`), taken off: their
+/// text, and the rest of the line. `None` when an attribute does not close on the line.
+fn strip_attributes(t: &str) -> Option<(&str, &str)> {
+    static ATTR: OnceLock<Regex> = OnceLock::new();
+    let re = ATTR.get_or_init(|| {
+        Regex::new(
+            r#"^(?:\s*(?:\[(?:[^\]"]|"(?:[^"\\]|\\.)*")*\]|@[A-Za-z_][\w.]*(?:\s*\((?:[^()"]|"(?:[^"\\]|\\.)*"|\((?:[^()"]|"(?:[^"\\]|\\.)*")*\))*\))?))*\s*"#,
+        )
+        .expect("attribute pattern")
+    });
+    let end = re.find(t).expect("an empty run matches").end();
+    let rest = &t[end..];
+    // An attribute left open (`[InlineData(1,` or `@ValueSource(ints = {`) is not read on.
+    if rest.starts_with('[') || rest.starts_with('@') {
+        return None;
+    }
+    Some((&t[..end], rest))
+}
+
+/// The display name an attribute run gives its test: `DisplayName = "…"` (xUnit) or
+/// `@DisplayName("…")` (JUnit). An empty one (`""`, or the start of a `"""` text block) is
+/// none.
+fn display_name(attributes: &str) -> Option<String> {
+    static DISPLAY: OnceLock<Regex> = OnceLock::new();
+    let re = DISPLAY.get_or_init(|| {
+        Regex::new(r#"\bDisplayName\s*(?:=|\()\s*"((?:[^"\\]|\\.)*)""#)
+            .expect("display name pattern")
+    });
+    first_nonempty(re, attributes)
+}
+
+/// The name a test attribute gives its own case: a display name, MSTest's
+/// `[TestMethod("…")]` / `[DataTestMethod("…")]` or NUnit's `TestName = "…"`.
+fn own_name(marker_attributes: &str) -> Option<String> {
+    static OWN: OnceLock<Regex> = OnceLock::new();
+    let re = OWN.get_or_init(|| {
+        Regex::new(
+            r#"(?:\bTestName\s*=|(?:^|[\[,])\s*(?:Data)?TestMethod\s*\()\s*"((?:[^"\\]|\\.)*)""#,
+        )
+        .expect("test name argument pattern")
+    });
+    first_nonempty(re, marker_attributes).or_else(|| display_name(marker_attributes))
+}
+
+/// The first non-empty string `re` captures in `text`.
+fn first_nonempty(re: &Regex, text: &str) -> Option<String> {
+    re.captures_iter(text)
+        .map(|c| c[1].to_owned())
+        .find(|s| !s.is_empty())
+}
+
+/// The name a method declaration on `t` declares (`public async Task AC_1_x(`,
+/// `void ac1X(`, `fun \`AC-1 x\`(`), or `None` when `t` is not a declaration.
+fn declared_method(t: &str) -> Option<String> {
+    static DECL: OnceLock<Regex> = OnceLock::new();
+    let re = DECL.get_or_init(|| {
+        Regex::new(r"^((?:[\w<>\[\],.?]+\s+)+)([A-Za-z_]\w*|`[^`]+`)\s*(?:<[^>()]*>\s*)?\(")
+            .expect("method declaration pattern")
+    });
+    const NOT_A_DECLARATION: [&str; 16] = [
+        "return", "await", "throw", "new", "var", "val", "let", "if", "while", "for", "foreach",
+        "switch", "using", "yield", "else", "case",
+    ];
+    let c = re.captures(t)?;
+    let before: Vec<&str> = c[1].split_whitespace().collect();
+    if before.iter().any(|w| NOT_A_DECLARATION.contains(w)) {
+        return None;
+    }
+    Some(c[2].trim_matches('`').to_owned())
+}
+
+/// The name of the C#/JVM test whose attribute is `marker`: the name its own attribute gives
+/// (`own_name`), else a display name in the attribute lines just above it or between it and
+/// the method, else the method declared on the marker's line or on the next line of code
+/// (`after`, at most `ATTRIBUTE_LOOKAHEAD` lines). Blank lines and other attributes are passed
+/// over; any other code first means the attribute names nothing. No other attribute argument
+/// names the test. `before`, `marker` and `after` are the hunk's lines with comments out.
+fn attribute_case_name(before: &[String], marker: &str, after: &[String]) -> Option<String> {
+    let (attrs, rest) = strip_attributes(marker)?;
+    let own = own_name(attrs);
+    let mut display: Option<String> = None;
+    // The attribute run just above (another test's attributes end at its declaration).
+    for t in before.iter().rev().take(ATTRIBUTE_LOOKAHEAD) {
+        match strip_attributes(t) {
+            _ if t.is_empty() => {}
+            Some((attrs, "")) => display = display_name(attrs).or(display),
+            _ => break,
+        }
+    }
+    let mut decl = (!rest.is_empty()).then_some(rest);
+    if decl.is_none() {
+        for t in after.iter().take(ATTRIBUTE_LOOKAHEAD) {
+            if t.is_empty() {
+                continue;
+            }
+            let (attrs, rest) = strip_attributes(t)?;
+            display = display_name(attrs).or(display);
+            if !rest.is_empty() {
+                decl = Some(rest);
+                break;
+            }
+        }
+    }
+    let method = declared_method(decl?)?;
+    Some(own.or(display).unwrap_or(method))
 }
 
 /// The paths a `git diff` touches, on either side of a rename.
@@ -991,9 +1241,10 @@ pub(crate) fn test_diff(diff: &str, base_test_files: &[String]) -> TestDiff {
     let mut per_file: Vec<(Vec<Case>, Vec<Case>)> = Vec::new();
     for (path, f) in &files {
         let rust = path.ends_with(".rs");
+        let syntax = Syntax::of(path);
         let (added, removed) = (
-            cases(&f.added, &f.added_hunks, rust),
-            cases(&f.removed, &f.removed_hunks, rust),
+            cases(&f.added, &f.added_hunks, syntax),
+            cases(&f.removed, &f.removed_hunks, syntax),
         );
         added_names.extend(added.iter().filter_map(|c| c.name.clone()));
         removed_names.extend(removed.iter().filter_map(|c| c.name.clone()));
@@ -3721,6 +3972,779 @@ mod tests {
             test_diff(&inline, &["src/lib.rs".to_owned()]).removed_assertions,
             1
         );
+    }
+
+    /// The names of the cases a diff adds to `file`.
+    fn added_case_names(file: &str, added: &[&str]) -> Vec<String> {
+        test_diff(&diff(file, false, added, &[]), &[]).added_cases
+    }
+
+    /// The one case a diff adds to `file`, asserted to be one.
+    fn one_case(file: &str, added: &[&str]) -> String {
+        let c = added_case_names(file, added);
+        assert_eq!(c.len(), 1, "{file}: {c:?}");
+        c[0].clone()
+    }
+
+    /// xUnit, NUnit and MSTest put the attribute on its own line and the method after it:
+    /// the method's name names the test.
+    #[test]
+    fn a_csharp_test_is_named_by_the_method_under_its_attribute() {
+        for marker in [
+            "[Fact]",
+            "[Theory]",
+            "[Test]",
+            "[TestCase(1, 2)]",
+            "[TestCaseSource(nameof(Cases))]",
+            "[TestMethod]",
+            "[DataTestMethod]",
+            "[Fact(Timeout = 500)]",
+        ] {
+            let c = one_case(
+                "tests/SortTests.cs",
+                &[
+                    marker,
+                    "public void AC_1_sorts_numbers_first()",
+                    "{",
+                    "    Assert.Equal(1, 1);",
+                    "}",
+                ],
+            );
+            assert!(names_criterion("AC-1", &c), "{marker}: {c:?}");
+        }
+        // Async, other attributes, comments and blank lines between; generic return types.
+        let c = one_case(
+            "tests/SortTests.cs",
+            &[
+                "[Theory]",
+                "[InlineData(1)]",
+                "[InlineData(2)]",
+                "",
+                "// numbers before words",
+                "/// <summary>Sorts.</summary>",
+                "[Trait(\"Category\", \"Sort\")]",
+                "public async Task<IReadOnlyList<int>> Ac1SortsNumbersFirst(int n)",
+                "{",
+                "}",
+            ],
+        );
+        assert!(names_criterion("AC-1", &c), "{c:?}");
+        // Attribute and method on one line, and stacked attributes in one bracket.
+        let c = one_case(
+            "tests/SortTests.cs",
+            &["[Fact] public async Task AC1_Sorts() { }"],
+        );
+        assert!(names_criterion("AC-1", &c), "{c:?}");
+        let c = one_case(
+            "tests/SortTests.cs",
+            &[
+                "[Fact, Trait(\"x\", \"y\")]",
+                "internal void ac_1_sorts() {}",
+            ],
+        );
+        assert!(names_criterion("AC-1", &c), "{c:?}");
+        // A declaration after a closed block comment is read; `//` in a string is not a comment.
+        let c = one_case(
+            "tests/SortTests.cs",
+            &["[Fact]", "/* numbers first */ public void AC_1_sorts() {}"],
+        );
+        assert!(names_criterion("AC-1", &c), "{c:?}");
+        let c = one_case(
+            "tests/SortTests.cs",
+            &[
+                "[Fact(DisplayName = \"AC-2 see http://x\")] // note",
+                "public void Exports() {}",
+            ],
+        );
+        assert!(names_criterion("AC-2", &c), "{c:?}");
+        // A display name is the name the runner reports.
+        let c = one_case(
+            "tests/SortTests.cs",
+            &[
+                "[Fact(DisplayName = \"AC-2: admins export\")]",
+                "public void Exports() {}",
+            ],
+        );
+        assert!(names_criterion("AC-2", &c), "{c:?}");
+        // Each NUnit `[TestCase]` is its own case, all named by the method.
+        let c = added_case_names(
+            "tests/SortTests.cs",
+            &[
+                "[TestCase(1)]",
+                "[TestCase(2)]",
+                "public void AC_1_sorts(int n) {}",
+            ],
+        );
+        assert_eq!(c.len(), 2, "{c:?}");
+        assert!(c.iter().all(|l| names_criterion("AC-1", l)), "{c:?}");
+    }
+
+    /// JUnit and Kotlin: the method under `@Test` names the test, or its `@DisplayName`.
+    #[test]
+    fn a_java_or_kotlin_test_is_named_by_its_method_or_display_name() {
+        for (file, marker, decl) in [
+            (
+                "src/test/java/SortTest.java",
+                "@Test",
+                "void ac1SortsNumbersFirst() {",
+            ),
+            (
+                "src/test/java/SortTest.java",
+                "@ParameterizedTest",
+                "public void ac1SortsNumbersFirst(int n) throws Exception {",
+            ),
+            (
+                "src/test/java/SortTest.java",
+                "@RepeatedTest(3)",
+                "void AC_1_sortsNumbersFirst() {",
+            ),
+            (
+                "src/test/kotlin/SortTest.kt",
+                "@Test",
+                "fun ac1SortsNumbersFirst() = runTest {",
+            ),
+            (
+                "src/test/kotlin/SortTest.kt",
+                "@Test",
+                "fun `AC-1 sorts numbers first`() {",
+            ),
+            (
+                "src/test/kotlin/SortTest.kt",
+                "@Test",
+                "suspend fun ac1SortsNumbersFirst() {",
+            ),
+        ] {
+            let c = one_case(file, &[marker, "@Timeout(5)", decl, "}"]);
+            assert!(names_criterion("AC-1", &c), "{marker} {decl}: {c:?}");
+        }
+        // `@DisplayName` after or before the marker, and on the marker's line.
+        for added in [
+            &[
+                "@Test",
+                "@DisplayName(\"AC-2: admins export\")",
+                "void exports() {}",
+            ][..],
+            &[
+                "@DisplayName(\"AC-2: admins export\")",
+                "@Test",
+                "void exports() {}",
+            ][..],
+            &[
+                "@ParameterizedTest",
+                "@ValueSource(ints = {1, 2})",
+                "@DisplayName(\"AC-2 admins\")",
+                "void exports(int n) {}",
+            ][..],
+            &[
+                "@Test @DisplayName(\"AC-2: admins export\")",
+                "void exports() {}",
+            ][..],
+            &["@Test void ac2AdminsExport() {}"][..],
+        ] {
+            let c = one_case("src/test/java/ExportTest.java", added);
+            assert!(names_criterion("AC-2", &c), "{added:?}: {c:?}");
+        }
+    }
+
+    /// Only the declaration (or its display name) names a C#/JVM test: an id in a comment, in
+    /// the body, in a data row, past the look-ahead or in another hunk does not count.
+    #[test]
+    fn a_csharp_or_java_test_is_named_only_by_its_declaration() {
+        let none = |file: &str, added: &[&str]| {
+            let c = one_case(file, added);
+            assert!(!names_criterion("AC-1", &c), "{added:?}: {c:?}");
+        };
+        // A comment between the attribute and the method.
+        none(
+            "tests/SortTests.cs",
+            &["[Fact]", "// AC-1", "public void Sorts() {}"],
+        );
+        none(
+            "src/test/java/SortTest.java",
+            &[
+                "@Test",
+                "/* AC-1",
+                "   still the comment */",
+                "void sorts() {}",
+            ],
+        );
+        // The body.
+        none(
+            "tests/SortTests.cs",
+            &[
+                "[Fact]",
+                "public void Sorts()",
+                "{",
+                "    var ac1 = Run(\"AC-1\");",
+                "}",
+            ],
+        );
+        none(
+            "src/test/java/SortTest.java",
+            &[
+                "@Test",
+                "void sorts() {",
+                "  assertEquals(\"AC-1\", run());",
+                "}",
+            ],
+        );
+        // A data row or another attribute's argument is not the name.
+        none(
+            "tests/SortTests.cs",
+            &[
+                "[Theory]",
+                "[InlineData(\"AC-1\")]",
+                "public void Sorts(string s) {}",
+            ],
+        );
+        none(
+            "tests/SortTests.cs",
+            &["[TestCase(\"AC-1\")]", "public void Sorts(string s) {}"],
+        );
+        none(
+            "tests/SortTests.cs",
+            &["[Fact(Skip = \"AC-1 later\")]", "public void Sorts() {}"],
+        );
+        none(
+            "src/test/java/SortTest.java",
+            &[
+                "@ParameterizedTest",
+                "@ValueSource(strings = {\"AC-1\"})",
+                "void sorts(String s) {}",
+            ],
+        );
+        // Unrelated code first: the attribute is not read as naming what follows.
+        none(
+            "tests/SortTests.cs",
+            &["[Fact]", "var AC_1 = 1;", "public void AC_1_sorts() {}"],
+        );
+        none(
+            "src/test/java/SortTest.java",
+            &["@Test", "return ac1Sorts();", "void ac1Sorts() {}"],
+        );
+        // The look-ahead is 8 lines: a method on the 8th line after the attribute is read,
+        // one on the 9th is not.
+        let mut near = vec!["[Fact]"];
+        near.extend([""; 7]);
+        near.push("public void AC_1_sorts() {}");
+        let c = one_case("tests/SortTests.cs", &near);
+        assert!(names_criterion("AC-1", &c), "{c:?}");
+        let mut far = vec!["[Fact]"];
+        far.extend([""; 8]);
+        far.push("public void AC_1_sorts() {}");
+        none("tests/SortTests.cs", &far);
+        // A comment on the attribute's line is not the name; the method after it still is.
+        for (file, added) in [
+            (
+                "tests/SortTests.cs",
+                &["[Fact] // AC-1", "public void Sorts() {}"][..],
+            ),
+            (
+                "tests/SortTests.cs",
+                &["[Fact] /* AC-1 */ public void Sorts() {}"][..],
+            ),
+            (
+                "tests/SortTests.cs",
+                &[
+                    "[Fact(DisplayName = \"sorts\")] // DisplayName = \"AC-1\"",
+                    "public void Sorts() {}",
+                ][..],
+            ),
+            (
+                "src/test/java/SortTest.java",
+                &["@Test // see AC-1", "void sorts() {}"][..],
+            ),
+            (
+                "src/test/java/SortTest.java",
+                &["@Test /* AC-1", "*/ void sorts() {}"][..],
+            ),
+        ] {
+            let c = one_case(file, added);
+            assert!(!names_criterion("AC-1", &c), "{added:?}: {c:?}");
+            assert!(c.eq_ignore_ascii_case("sorts"), "{added:?}: {c:?}");
+        }
+        // A display name in a comment above the test is not its name.
+        for commented in ["// @DisplayName(\"AC-1\")", "/* @DisplayName(\"AC-1\") */"] {
+            none(
+                "src/test/java/SortTest.java",
+                &[commented, "@Test", "void sorts() {}"],
+            );
+        }
+        none(
+            "src/test/java/SortTest.java",
+            &[
+                "/*",
+                "@DisplayName(\"AC-1\")",
+                "*/",
+                "@Test",
+                "void sorts() {}",
+            ],
+        );
+        // Code after a block comment is code: unrelated code there ends the look-ahead.
+        none(
+            "tests/SortTests.cs",
+            &[
+                "[Fact]",
+                "/* setup",
+                "*/ var AC_1 = 1;",
+                "public void AC_1_sorts() {}",
+            ],
+        );
+        // A display name in an earlier method's annotations is not this test's.
+        let c = added_case_names(
+            "src/test/java/SortTest.java",
+            &[
+                "@DisplayName(\"AC-1 first\")",
+                "@Test",
+                "void first() {}",
+                "@Test",
+                "void second() {}",
+            ],
+        );
+        assert_eq!(c.len(), 2, "{c:?}");
+        assert!(
+            names_criterion("AC-1", &c[0]) && !names_criterion("AC-1", &c[1]),
+            "{c:?}"
+        );
+        // Another hunk's method does not name an attribute that ends a hunk, nor does another
+        // hunk's display name.
+        for split in [
+            "diff --git a/tests/SortTests.cs b/tests/SortTests.cs\n\
+             --- a/tests/SortTests.cs\n+++ b/tests/SortTests.cs\n\
+             @@ -1 +1 @@\n+[Fact]\n@@ -40 +40 @@\n+public void AC_1_sorts() {}\n",
+            "diff --git a/src/test/java/SortTest.java b/src/test/java/SortTest.java\n\
+             --- a/src/test/java/SortTest.java\n+++ b/src/test/java/SortTest.java\n\
+             @@ -1 +1 @@\n+@DisplayName(\"AC-1\")\n@@ -40 +40 @@\n+@Test\n+void sorts() {}\n",
+        ] {
+            let c = test_diff(split, &[]).added_cases;
+            assert!(!c.iter().any(|l| names_criterion("AC-1", l)), "{c:?}");
+        }
+        // End to end: a criterion named by a C# method is met; one only in its body is not.
+        let d = diff(
+            "tests/ExportTests.cs",
+            false,
+            &[
+                "[Fact]",
+                "public async Task AC_1_a_csv_downloads()",
+                "{",
+                "    // AC-2 is covered elsewhere",
+                "}",
+            ],
+            &[],
+        );
+        assert_eq!(
+            evaluate(&inputs(&d, "Export", Some(DOC))).criteria_missing,
+            ["AC-2"]
+        );
+        let d = diff(
+            "src/test/java/ExportTest.java",
+            false,
+            &[
+                "@Test",
+                "void ac1ACsvDownloads() {}",
+                "@Test",
+                "@DisplayName(\"AC-2: admins get a file\")",
+                "void adminsExport() {}",
+            ],
+            &[],
+        );
+        assert!(evaluate(&inputs(&d, "Export", Some(DOC)))
+            .criteria_missing
+            .is_empty());
+    }
+
+    #[test]
+    fn a_commented_out_test_names_nothing() {
+        for (file, added) in [
+            (
+                "tests/T.cs",
+                &["/*", "[Fact]", "public void AC_1_x() {}", "*/"][..],
+            ),
+            (
+                "src/test/java/T.java",
+                &["/*", "@Test", "void AC_1_x() {}", "*/"][..],
+            ),
+        ] {
+            let c = test_diff(&diff(file, false, added, &[]), &[]).added_cases;
+            assert!(
+                !c.iter().any(|l| names_criterion("AC-1", l)),
+                "{added:?} {c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_display_name_falls_back_to_the_method() {
+        for dn in ["\"\"", "\"\"\"x\"\"\""] {
+            let m = format!("[Fact(DisplayName = {dn})]");
+            let c = test_diff(
+                &diff("tests/T.cs", false, &[&m, "public void AC_1_x() {}"], &[]),
+                &[],
+            )
+            .added_cases;
+            assert!(names_criterion("AC-1", &c[0]), "{dn}: {c:?}");
+        }
+    }
+
+    #[test]
+    fn attribute_markers_are_only_read_in_cs_java_kt_files() {
+        let c = test_diff(
+            &diff("tests/a.py", false, &["[Test]", "def ac1_x(): pass"], &[]),
+            &[],
+        )
+        .added_cases;
+        // A list literal in Python is not a test marker, and `def ac1_x` is not a test.
+        assert!(c.is_empty(), "{c:?}");
+        // `@Test`, `[Fact]` and `[Theory]` are C#/JVM syntax: in a JS or Python file they
+        // start no case (they were one more before), so the real test is the one case.
+        for (file, added) in [
+            ("test/a.test.js", &["@Test", "it('AC-1 x', () => {});"][..]),
+            (
+                "test/a.test.ts",
+                &["@Test()", "test('AC-1 x', () => {});"][..],
+            ),
+            ("tests/test_a.py", &["[Fact]", "def test_ac1_x(): pass"][..]),
+            (
+                "tests/test_a.py",
+                &["[Theory, 1]", "def test_ac1_x(): pass"][..],
+            ),
+        ] {
+            let c = test_diff(&diff(file, false, added, &[]), &[]).added_cases;
+            assert_eq!(c.len(), 1, "{file}: {c:?}");
+            assert!(names_criterion("AC-1", &c[0]), "{file}: {c:?}");
+        }
+        // Every JVM language reads its annotations: a removed Scala or Groovy test is still a
+        // removed test, and an added one is named by its method.
+        for (file, decl) in [
+            ("src/test/scala/SortTest.scala", "def ac1Sorts(): Unit = {}"),
+            ("src/test/groovy/SortTest.groovy", "void ac1Sorts() {}"),
+            ("src/test/kotlin/SortTest.kts", "fun ac1Sorts() {}"),
+        ] {
+            let gone = test_diff(&diff(file, false, &[], &["@Test", decl]), &[]);
+            assert_eq!(gone.removed_tests, 1, "{file}: {gone:?}");
+            let c = test_diff(&diff(file, false, &["@Test", decl], &[]), &[]).added_cases;
+            assert_eq!(c.len(), 1, "{file}: {c:?}");
+            assert!(names_criterion("AC-1", &c[0]), "{file}: {c:?}");
+        }
+        // A file of another language keeps every marker, read from its own line (Swift
+        // Testing's `@Test`, say).
+        let gone = test_diff(
+            &diff(
+                "Tests/SortTests.swift",
+                false,
+                &[],
+                &["@Test func sorts() {}"],
+            ),
+            &[],
+        );
+        assert_eq!(gone.removed_tests, 1, "{gone:?}");
+        let c = test_diff(
+            &diff(
+                "Tests/SortTests.swift",
+                false,
+                &["@Test(\"AC-1 sorts\") func sorts() {}"],
+                &[],
+            ),
+            &[],
+        )
+        .added_cases;
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(names_criterion("AC-1", &c[0]), "{c:?}");
+        // A Python test under one is one case, named by its `def` (it was two before).
+        let c = test_diff(
+            &diff(
+                "tests/test_a.py",
+                false,
+                &["[Test]", "def test_ac1_x(): pass"],
+                &[],
+            ),
+            &[],
+        )
+        .added_cases;
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(names_criterion("AC-1", &c[0]), "{c:?}");
+    }
+
+    #[test]
+    fn comment_between_display_name_and_marker_is_skipped() {
+        let c = test_diff(
+            &diff(
+                "src/test/java/T.java",
+                false,
+                &[
+                    "@DisplayName(\"AC-1 x\")",
+                    "// note",
+                    "@Test",
+                    "void m() {}",
+                ],
+                &[],
+            ),
+            &[],
+        )
+        .added_cases;
+        assert!(names_criterion("AC-1", &c[0]), "{c:?}");
+    }
+
+    #[test]
+    fn backtick_names_may_hold_comment_marks_and_backslashes() {
+        for l in [
+            "@Test fun `AC-1 fetches http://x`() {}",
+            "@Test fun `AC-1 /* x`() {}",
+            "@Test fun `AC-1 a\\ b`() {}",
+        ] {
+            let c = test_diff(&diff("src/test/kotlin/T.kt", false, &[l], &[]), &[]).added_cases;
+            assert!(names_criterion("AC-1", &c[0]), "{l}: {c:?}");
+        }
+    }
+
+    #[test]
+    fn an_attribute_left_open_names_nothing() {
+        let c = test_diff(
+            &diff(
+                "tests/T.cs",
+                false,
+                &[
+                    "[Theory]",
+                    "[InlineData(1,",
+                    "  2)]",
+                    "public void AC_1(int a, int b) {}",
+                ],
+                &[],
+            ),
+            &[],
+        )
+        .added_cases;
+        assert!(!names_criterion("AC-1", &c[0]), "{c:?}");
+    }
+
+    /// MSTest's `[TestMethod("…")]` and NUnit's `TestName = "…"` name the test as the runner
+    /// reports it; a `TestName` names only its own case. A leading byte-order mark is not part
+    /// of the line.
+    #[test]
+    fn mstest_and_nunit_naming_arguments_and_a_bom_are_read() {
+        for marker in [
+            "[TestMethod(\"AC-1 sorts\")]",
+            "[DataTestMethod(\"AC-1 sorts\")]",
+            "[TestCase(1, TestName = \"AC-1 sorts\")]",
+            "[Test(TestName = \"AC-1 sorts\")]",
+        ] {
+            let c = one_case("tests/T.cs", &[marker, "public void Sorts() {}"]);
+            assert!(names_criterion("AC-1", &c), "{marker}: {c:?}");
+        }
+        let c = added_case_names(
+            "tests/T.cs",
+            &[
+                "[TestCase(1, TestName = \"AC-1 one\")]",
+                "[TestCase(2)]",
+                "public void Sorts(int n) {}",
+            ],
+        );
+        assert_eq!(c.len(), 2, "{c:?}");
+        assert!(
+            names_criterion("AC-1", &c[0]) && !names_criterion("AC-1", &c[1]),
+            "{c:?}"
+        );
+        let c = one_case(
+            "tests/T.cs",
+            &["\u{feff}[Fact]", "public void AC_1_sorts() {}"],
+        );
+        assert!(names_criterion("AC-1", &c), "{c:?}");
+    }
+
+    /// JVM test styles without annotations are still read: removing one is a removed test, and
+    /// its name names a criterion.
+    #[test]
+    fn jvm_tests_without_annotations_are_still_counted() {
+        for (file, line) in [
+            (
+                "src/test/scala/SortSpec.scala",
+                "test(\"AC-1 sorts numbers first\") {",
+            ),
+            (
+                "src/test/scala/SortSpec.scala",
+                "it(\"AC-1 sorts numbers first\") {",
+            ),
+            (
+                "src/test/kotlin/SortTest.kt",
+                "test(\"AC-1 sorts numbers first\") {",
+            ),
+            (
+                "src/test/groovy/SortSpec.groovy",
+                "def \"AC-1 sorts numbers first\"() {",
+            ),
+            (
+                "src/test/groovy/SortSpec.groovy",
+                "def 'AC-1 sorts numbers first'() {",
+            ),
+        ] {
+            let gone = test_diff(&diff(file, false, &[], &[line, "}"]), &[]);
+            assert_eq!(gone.removed_tests, 1, "{file} {line}: {gone:?}");
+            let c = test_diff(&diff(file, false, &[line, "}"], &[]), &[]).added_cases;
+            assert_eq!(c.len(), 1, "{file} {line}: {c:?}");
+            assert!(names_criterion("AC-1", &c[0]), "{file} {line}: {c:?}");
+        }
+        // A Spock feature in a comment is not one, nor is a call with a string argument.
+        for line in [
+            "// def \"AC-1 x\"() {",
+            "def x = \"AC-1\"",
+            "log.info(\"AC-1\")",
+        ] {
+            let c = test_diff(
+                &diff("src/test/groovy/SortSpec.groovy", false, &[line], &[]),
+                &[],
+            )
+            .added_cases;
+            assert!(c.is_empty(), "{line}: {c:?}");
+        }
+    }
+
+    /// No C#/JVM file counts fewer tests than reading each line's own marker did before
+    /// (`trusted::test_markers`): attribute reading only adds.
+    #[test]
+    fn attribute_files_count_at_least_the_marker_lines() {
+        let corpus = [
+            "[Fact]",
+            "public void A() {}",
+            "[Theory]",
+            "[InlineData(1)]",
+            "public void B(int n) {}",
+            "[Fact(Skip = \"later\")]",
+            "public void C() {}",
+            "@Test",
+            "void d() {}",
+            "@TestFactory",
+            "Stream<DynamicTest> e() { return null; }",
+            "@Test fun f() {}",
+            "test(\"g\") {",
+            "}",
+            "it(\"h\") {",
+            "}",
+            "it.each([1])(\"i\")",
+            "test.each([1])(\"j\")",
+            "await test(\"k\")",
+            "def test_l(): pass",
+            "func TestM(t *testing.T) {}",
+        ];
+        let lines: Vec<String> = corpus.iter().map(|l| (*l).to_owned()).collect();
+        let before = lines
+            .iter()
+            .filter(|l| trusted::test_markers(l.trim_start()) > 0)
+            .count();
+        for ext in ["cs", "java", "kt", "kts", "scala", "groovy"] {
+            let syntax = Syntax::of(&format!("src/test/T.{ext}"));
+            assert_eq!(syntax, Syntax::Attributes, "{ext}");
+            let now = cases(&lines, &[0], syntax).len();
+            assert!(now >= before, "{ext}: {now} < {before}");
+        }
+        // Split into hunks, with a block comment left open at the end of the first: still at
+        // least as many.
+        let mut split = vec!["/** a summary closed in unchanged lines".to_owned()];
+        split.extend(lines.iter().cloned());
+        let hunks = [0, 1, 1 + lines.len() / 2];
+        for ext in ["cs", "java", "kt", "kts", "scala", "groovy"] {
+            let now = cases(&split, &hunks, Syntax::of(&format!("src/test/T.{ext}"))).len();
+            assert!(now >= before, "{ext} in hunks: {now} < {before}");
+        }
+        // Unknown languages read exactly as before.
+        let now = cases(&lines, &[0], Syntax::of("Tests/T.swift")).len();
+        assert_eq!(now, before);
+    }
+
+    /// A diff of `file` with two added hunks, far apart.
+    fn diff_of_two_hunks(file: &str, first: &[&str], second: &[&str]) -> String {
+        let mut d = format!("diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n");
+        d.push_str(&format!("@@ -1,0 +1,{} @@\n", first.len()));
+        for l in first {
+            d.push_str(&format!("+{l}\n"));
+        }
+        d.push_str(&format!("@@ -40,0 +41,{} @@\n", second.len()));
+        for l in second {
+            d.push_str(&format!("+{l}\n"));
+        }
+        d
+    }
+
+    /// A block comment opened in one hunk does not run into the next: the lines between are
+    /// unchanged, so its close may be among them.
+    #[test]
+    fn a_block_comment_does_not_cross_a_hunk() {
+        assert_eq!(
+            test_diff(
+                &diff_of_two_hunks(
+                    "src/test/java/T.java",
+                    &["/** new summary"],
+                    &["@Test", "void AC_1_x() {}"]
+                ),
+                &[]
+            )
+            .added_tests,
+            1
+        );
+        let c = test_diff(
+            &diff_of_two_hunks(
+                "tests/T.cs",
+                &["/* new summary"],
+                &["[Fact]", "public void AC_1_x() {}"],
+            ),
+            &[],
+        )
+        .added_cases;
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(names_criterion("AC-1", &c[0]), "{c:?}");
+        // Removals the same way.
+        let d = "diff --git a/src/test/java/T.java b/src/test/java/T.java\n\
+                 --- a/src/test/java/T.java\n+++ b/src/test/java/T.java\n\
+                 @@ -1 +0,0 @@\n-/** old summary\n@@ -40,2 +39,0 @@\n-@Test\n-void ac1() {}\n";
+        assert_eq!(test_diff(d, &[]).removed_tests, 1);
+    }
+
+    /// A multi-line `test(` call in a JVM file is named by its first argument, as in JS.
+    #[test]
+    fn a_multi_line_test_call_in_a_jvm_file_is_named_by_its_first_argument() {
+        for file in [
+            "src/test/scala/SortSpec.scala",
+            "src/test/kotlin/SortTest.kt",
+            "src/test/java/SortTest.java",
+        ] {
+            let c = added_case_names(file, &["test(", "  \"AC-1 sorts\"", ") {", "}"]);
+            assert_eq!(c, ["AC-1 sorts"], "{file}");
+        }
+        // A call whose first argument is not a string has no name.
+        let c = added_case_names(
+            "src/test/scala/SortSpec.scala",
+            &["it(describe(\"AC-1\")) {", "}"],
+        );
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(!names_criterion("AC-1", &c[0]), "{c:?}");
+    }
+
+    /// File extensions are read in any case.
+    #[test]
+    fn extensions_are_read_in_any_case() {
+        assert_eq!(Syntax::of("tests/T.CS"), Syntax::Attributes);
+        assert_eq!(Syntax::of("src/test/T.JAVA"), Syntax::Attributes);
+        assert_eq!(Syntax::of("tests/test_a.PY"), Syntax::NoAttributes);
+        assert_eq!(Syntax::of("src/a.RS"), Syntax::Rust);
+        let c = one_case("tests/T.CS", &["[Fact]", "public void AC_1_x() {}"]);
+        assert!(names_criterion("AC-1", &c), "{c:?}");
+    }
+
+    /// `\` escapes inside backticks in a JS template, not in a Kotlin backticked name.
+    #[test]
+    fn backtick_escapes_follow_the_language() {
+        // Kotlin: the name ends at the backtick after `\`, so the `/*` after it is a comment
+        // and the next line is inside it.
+        let c = added_case_names(
+            "src/test/kotlin/T.kt",
+            &["@Test fun `AC-1 x\\`() {} /*", "@Test fun `AC-2 y`() {}"],
+        );
+        assert_eq!(c, ["AC-1 x\\"]);
+        // JS: `\`` stays inside the template table, so `/*` is in it, not a comment.
+        let c = added_case_names(
+            "test/a.test.js",
+            &["test.each`a \\` /* b`('AC-2 y', () => {})"],
+        );
+        assert_eq!(c, ["AC-2 y"]);
     }
 
     #[test]
