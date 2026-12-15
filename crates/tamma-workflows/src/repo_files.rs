@@ -889,13 +889,25 @@ mod tests {
         mode("locked", 0o000);
         mode("docs/a.md", 0o000);
         let mut log = WriteLog::detached();
-        // A folder that cannot be looked into, then a file that cannot be read.
-        let looked = write_doc_files(root, &files(&[("locked/x/a.md", "x")]), never, &mut log);
-        let read = write_doc_files(root, &files(&[("docs/a.md", "x")]), |_, _| true, &mut log);
+        // A folder that cannot be looked into, then a file that cannot be read, each after a
+        // file that could be written: the check refuses before anything is.
+        let looked = write_doc_files(
+            root,
+            &files(&[("first/a.md", "1"), ("locked/x/a.md", "x")]),
+            never,
+            &mut log,
+        );
+        let read = write_doc_files(
+            root,
+            &files(&[("first/a.md", "1"), ("docs/a.md", "x")]),
+            |_, _| true,
+            &mut log,
+        );
         mode("locked", 0o755);
         mode("docs/a.md", 0o644);
         assert_eq!((looked, read), (Err(Refused::Io), Err(Refused::Io)));
         assert!(log.wrote().is_empty());
+        assert!(!root.join("first").exists());
     }
 
     fn open_run() -> (
