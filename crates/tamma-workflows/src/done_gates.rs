@@ -2592,7 +2592,43 @@ pub(crate) fn premerge_repair_note(premerge: &Value, evidence: &Value) -> Option
 }
 
 /// Heads the requested items the pre-merge ask check read as not done, in the repair note.
-pub(crate) const ASK_ITEMS_HEADER: &str = "Requested items the pre-merge check read as not done yet. Make the change do each one.";
+pub(crate) const ASK_ITEMS_HEADER: &str = "Requested items the pre-merge check read as not done yet. Make the change do each one. If you find the change already does one as the person meant it, leave that code as it is and end your reply with a line `Already met: <item exactly as listed> -- <why>` for it; the next check weighs your explanation against the change.";
+
+/// The most `Already met:` replies a repair turn may leave for the next ask check, and the
+/// longest each part may be.
+const MAX_ASK_REPLIES: usize = 12;
+const MAX_ASK_REPLY_CHARS: usize = 400;
+
+/// The repairer's `Already met: <item> -- <why>` lines (see [`ASK_ITEMS_HEADER`]): each item it
+/// concluded the change already does, with its reason. Bounded, one line each, redacted. A line
+/// without a reason is not a reply.
+pub fn ask_replies(output: &str) -> Vec<Value> {
+    output
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim().trim_start_matches(['-', '*', ' ']).trim_start();
+            let prefix = l.get(..12)?;
+            if !prefix.eq_ignore_ascii_case("already met:") {
+                return None;
+            }
+            let rest = l[12..].trim();
+            let (item, why) = rest
+                .split_once(" -- ")
+                .or_else(|| rest.split_once(" — "))
+                .or_else(|| rest.split_once(" – "))?;
+            let item = crate::completion::one_line(
+                &tamma_core::redact::redact(item.trim().trim_matches('`')),
+                crate::completion::MAX_ASK_ITEM_CHARS,
+            );
+            let why = crate::completion::one_line(
+                &tamma_core::redact::redact(why.trim()),
+                MAX_ASK_REPLY_CHARS,
+            );
+            (!item.is_empty() && !why.is_empty()).then(|| json!({"item": item, "why": why}))
+        })
+        .take(MAX_ASK_REPLIES)
+        .collect()
+}
 
 /// "Not done: tests_on_base, acceptance".
 pub(crate) fn not_done_message(failed: &[String]) -> String {
@@ -6228,6 +6264,29 @@ mod tests {
             let other = json!({"exact_proofs": [{"exact": "=B2*C2", "verdict": "input_also_holds"}], "base": null});
             assert!(carryable_exact_override(&wf(Some(1), json!([e])), &other).is_none());
         }
+    }
+
+    /// A repair turn's `Already met:` lines become replies only with a reason; they are
+    /// bounded, one line each, and redacted.
+    #[test]
+    fn ask_replies_need_a_reason_and_are_bounded() {
+        let out = "Done.\n- Already met: Blank first row stays -- a blank row is not a text header.\nalready met: no reason here\nALREADY MET: `Sort descending` — the sort takes a direction flag.\nAlready met: Token ghp_abcdefghijklmnopqrstuvwxyz0123456789 -- why";
+        let replies = ask_replies(out);
+        assert_eq!(replies.len(), 3, "{replies:?}");
+        assert_eq!(replies[0]["item"], "Blank first row stays");
+        assert_eq!(replies[0]["why"], "a blank row is not a text header.");
+        assert_eq!(replies[1]["item"], "Sort descending");
+        assert!(!replies[2].to_string().contains("ghp_abcdefghij"));
+        let many: String = (0..30)
+            .map(|i| format!("Already met: item {i} -- {}\n", "y".repeat(1000)))
+            .collect();
+        let replies = ask_replies(&many);
+        assert_eq!(replies.len(), MAX_ASK_REPLIES);
+        assert_eq!(
+            replies[0]["why"].as_str().unwrap().chars().count(),
+            MAX_ASK_REPLY_CHARS + 1
+        );
+        assert!(ask_replies("No replies.").is_empty());
     }
 
     /// The acceptance path is as it was: the same note, word for word, for a failed acceptance

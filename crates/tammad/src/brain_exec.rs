@@ -581,6 +581,14 @@ Return a JSON object with:
                         );
                         if role == Role::Reviewer {
                             let _ = w.record_cloud_review(wf, delivery.approved, &open_issues);
+                        } else if role == Role::Repairer {
+                            // Items the repairer found already met, with why: the next pre-merge
+                            // ask check reads them with the change.
+                            if let Err(e) =
+                                w.record_ask_replies(wf, &String::from_utf8_lossy(&output))
+                            {
+                                tracing::warn!(error = %e, "could not keep the repair's replies to the ask check");
+                            }
                         } else if plans {
                             let tasks = serde_json::from_slice::<Value>(&output)
                                 .ok()

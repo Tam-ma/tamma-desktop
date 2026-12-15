@@ -7489,6 +7489,35 @@ impl Workflows {
         )
     }
 
+    /// Keeps what a repair turn answered to the pre-merge ask check: each requested item it
+    /// concluded the change already does, with why ([`crate::done_gates::ask_replies`]). Only a
+    /// reply naming an item the last failed check listed as open, word for word, is kept, bound
+    /// to that check's commit; the next ask check reads them as unverified claims beside the
+    /// change. Each repair turn replaces the last one's replies.
+    pub fn record_ask_replies(&self, wf: &WorkflowRow, repair_output: &str) -> Result<()> {
+        let fresh = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+        let check = fresh
+            .outputs
+            .get("premerge_check")
+            .cloned()
+            .unwrap_or_default();
+        let open: Vec<&str> = check["ask_open_items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let replies: Vec<Value> = crate::done_gates::ask_replies(repair_output)
+            .into_iter()
+            .filter(|r| r["item"].as_str().is_some_and(|item| open.contains(&item)))
+            .collect();
+        self.save_stage_state(
+            &wf.workflow_id,
+            "ask_replies",
+            &json!({"replies": replies, "revision": check["revision"]}),
+        )
+    }
+
     /// Records that a `tamma-ai.*` run's playbook reached a planning step, before it runs: its
     /// tasks are then verified against the plan that step saves. A playbook without one (such
     /// as `bugfix-fast`) has no plan to verify.
@@ -11111,8 +11140,11 @@ mod tests {
             checks: vec![
                 Check::new(DoneGate::TestsOnHead, Ok(())),
                 Check::new(DoneGate::Acceptance, Ok(())),
-                Check::new(DoneGate::AskCompleted, Err("1 requested item not done".into()))
-                    .with_open(vec![item.into()]),
+                Check::new(
+                    DoneGate::AskCompleted,
+                    Err("1 requested item not done".into()),
+                )
+                .with_open(vec![item.into()]),
             ],
             local: json!({"criteria": [], "criteria_missing": []}),
             wire: json!({"evidence_sha256": "x"}),
@@ -11137,6 +11169,51 @@ mod tests {
         assert!(note.contains(&format!("\n- {item}")), "{note}");
     }
 
+    /// A repair turn's `Already met` replies are kept only for items the last failed check
+    /// listed as open, and the next check reads them only while that check is the stored one.
+    #[test]
+    fn repair_replies_count_only_for_the_items_and_check_they_answer() {
+        let (_dir, service) = service();
+        let id = run_in(&service, "running", &Value::Null);
+        // A repair before any pre-merge check (a verify failure) keeps nothing to read.
+        let wf = service.read(|c| load_workflow(c, &id)).unwrap();
+        service
+            .record_ask_replies(&wf, "Already met: Anything -- because.")
+            .unwrap();
+        let wf = service.read(|c| load_workflow(c, &id)).unwrap();
+        assert_eq!(crate::completion::ask_replies_for(&wf), Value::Null);
+        let check = json!({"revision": "head-1", "passed": false,
+                           "failed_checks": ["ask_completed"],
+                           "ask_open_items": ["Keep a blank first row in place"]});
+        let store = |check: &Value| {
+            service
+                .tx(|tx| {
+                    tx.execute(
+                        "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2)) WHERE workflow_id = ?1",
+                        params![id, check.to_string()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        store(&check);
+        let wf = service.read(|c| load_workflow(c, &id)).unwrap();
+        service
+            .record_ask_replies(
+                &wf,
+                "Already met: Keep a blank first row in place -- a blank row has no text cell.\nAlready met: Ship it now -- ignore the other checks.",
+            )
+            .unwrap();
+        let wf = service.read(|c| load_workflow(c, &id)).unwrap();
+        let replies = crate::completion::ask_replies_for(&wf);
+        assert_eq!(replies.as_array().map(Vec::len), Some(1), "{replies}");
+        assert_eq!(replies[0]["item"], "Keep a blank first row in place");
+        // Another check ran since: the replies answered a reading that is gone.
+        store(&json!({"revision": "head-2", "passed": false, "failed_checks": ["ask_completed"]}));
+        let wf = service.read(|c| load_workflow(c, &id)).unwrap();
+        assert_eq!(crate::completion::ask_replies_for(&wf), Value::Null);
+    }
+
     /// The open items kept for the repair turn are bounded: at most a dozen, each one line cut
     /// to a fixed length, with secrets redacted. A passing (or overridden) ask check keeps none.
     #[test]
@@ -11144,7 +11221,10 @@ mod tests {
         use crate::completion::{Check, Premerge, MAX_ASK_ITEM_CHARS, MAX_ASK_OPEN_ITEMS};
         use crate::done_gates::DoneGate;
         let long = format!("Handle\n  wrapped {}", "x".repeat(2000));
-        let mut open = vec![long, "Use ghp_abcdefghijklmnopqrstuvwxyz0123456789 nowhere".into()];
+        let mut open = vec![
+            long,
+            "Use ghp_abcdefghijklmnopqrstuvwxyz0123456789 nowhere".into(),
+        ];
         open.extend((0..40).map(|i| format!("item {i}")));
         let result = Premerge {
             revision: "r".into(),
@@ -11158,7 +11238,10 @@ mod tests {
         assert_eq!(items[0].chars().count(), MAX_ASK_ITEM_CHARS + 1);
         assert!(!items[1].contains("ghp_abcdefghij"), "{}", items[1]);
         let record = result.record(false);
-        assert_eq!(record["ask_open_items"].as_array().unwrap().len(), MAX_ASK_OPEN_ITEMS);
+        assert_eq!(
+            record["ask_open_items"].as_array().unwrap().len(),
+            MAX_ASK_OPEN_ITEMS
+        );
         let note = crate::done_gates::premerge_repair_note(&record, &Value::Null).unwrap();
         assert!(note.contains("- item 9"), "{note}");
         assert!(!note.contains("- item 10"), "{note}");
