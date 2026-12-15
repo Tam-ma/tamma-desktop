@@ -689,6 +689,8 @@ Return a JSON object with:
         let mut lint: Option<bool> = None;
         let mut build_ok = true;
         let mut report = String::new();
+        // A gate where every requested check was skipped ran nothing: it proves nothing.
+        let mut ran = false;
         for check in checks.iter().take(16) {
             let configured = match check.as_str() {
                 "test" | "tests" => Some(("tests", "test_command")),
@@ -705,11 +707,23 @@ Return a JSON object with:
                     .map(|argv| (family, argv))
             });
             let Some((family, argv)) = configured.or_else(|| check_command(root, check)) else {
+                // A build step is optional: a project without one (a plain Node package) names
+                // no `build_command`, and no default build applies. Nothing runs and nothing
+                // passes: the report says so, and the tests still decide the result. A set but
+                // unreadable command, and every other check, still blocks.
+                if optional_check_unset(check, self.workflow.as_ref()) {
+                    report.push_str(&format!("{}: not configured\n", sanitize_id(check)));
+                    delivery
+                        .check_output
+                        .push_str(&format!("{}: not configured\n", sanitize_id(check)));
+                    continue;
+                }
                 return CallOutcome::blocked("verify_gate.unknown_check");
             };
             if !confirmed.contains(&argv) || ctx.cancel.is_cancelled() {
                 return CallOutcome::blocked("governance.denied");
             }
+            ran = true;
             let output = run_bounded(root, &argv, ctx, &self.agent_pids);
             let passed = output.passed();
             delivery.check_output.push_str(&output.output_tail);
@@ -732,6 +746,9 @@ Return a JSON object with:
                 &mut tests
             };
             *slot = Some(slot.unwrap_or(true) && passed);
+        }
+        if !ran {
+            return CallOutcome::blocked("verify_gate.nothing_ran");
         }
         if !matches_commit() {
             return CallOutcome::failed("verify_gate.changed_checkout");
@@ -1521,6 +1538,18 @@ fn sanitize_id(s: &str) -> String {
 }
 
 /// Fixed check table. Returns the check family (`tests` | `lint`) and argv.
+/// The checks a project may not have: only `build` (many projects, a plain Node package or a
+/// script folder, build nothing). Tests always must run; lint already has a default for the
+/// projects the gate knows; any other name is the cell's to get right.
+const OPTIONAL_CHECKS: [&str; 1] = ["build"];
+
+/// Whether `check` is optional and the run names no command for it at all (the parameter is
+/// absent, not merely unreadable).
+fn optional_check_unset(check: &str, wf: Option<&WorkflowRow>) -> bool {
+    OPTIONAL_CHECKS.contains(&check)
+        && wf.is_some_and(|wf| wf.params[format!("{check}_command")].is_null())
+}
+
 fn check_command(root: &Path, check: &str) -> Option<(&'static str, Vec<String>)> {
     let rust = root.join("Cargo.toml").is_file();
     let node = root.join("package.json").is_file();
@@ -3110,4 +3139,5 @@ mod tests {
     mod check_results;
     mod full_cycle_tools;
     mod triage_run;
+    mod verify_optional_checks;
 }
