@@ -25,3 +25,8 @@ ace3d90d1ac25760c004dd9cc3c49cd7bdc7e599:crates/tamma-workflows/src/devruns/driv
 # Synthetic GitHub PAT fixtures in PR #617's serve.rs tests (replaced with runtime-built strings on the branch)
 70e5eee58394eedba3efdd380621c0bd5cda3711:crates/tamma-shell-reader/tests/serve.rs:github-pat:151
 70e5eee58394eedba3efdd380621c0bd5cda3711:crates/tamma-shell-reader/tests/serve.rs:github-pat:200
+# Fake GitHub token fixtures (not real keys) in #820's redaction tests (branch commits); replaced with runtime-built values in a later commit.
+af0f2574c7a8c012419357291fcd2c6ad72d2b42:crates/tamma-workflows/src/engine.rs:github-pat:11147
+ed525fb4dd8c6c0cbc9a35f8444ec6a6787e151d:crates/tamma-workflows/src/engine.rs:github-pat:11226
+ed525fb4dd8c6c0cbc9a35f8444ec6a6787e151d:crates/tamma-workflows/src/done_gates.rs:github-pat:6273
+fecbd736a44cf8360b96d30ac6ca5df56e8c07b2:crates/tamma-workflows/src/done_gates.rs:github-pat:6366
