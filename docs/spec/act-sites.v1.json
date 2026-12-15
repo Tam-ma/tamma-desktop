@@ -6776,7 +6776,7 @@
         "WORKFLOW.PREMERGE.CHECKED"
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "cloud_deliver",
+      "function": "cloud_deliver_effects",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -7001,7 +7001,8 @@
     {
       "count": 1,
       "events": [
-        "SUBTHREAD.STATUS.CHANGED"
+        "SUBTHREAD.STATUS.CHANGED",
+        "WORKFLOW.RUN.FIXING"
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
       "function": "revisit_implementation_tx",
@@ -7248,6 +7249,16 @@
       "function": "prove",
       "kind": "fs_write",
       "site": "std::fs::write(file()?, &original).map_err(|_| {"
+    },
+    {
+      "count": 1,
+      "events": [
+        "WORKFLOW.INVESTIGATION.SAVED"
+      ],
+      "file": "crates/tamma-workflows/src/fast_path/investigation.rs",
+      "function": "save_findings",
+      "kind": "durable_state",
+      "site": "let saved = tx.execute("
     },
     {
       "count": 1,
@@ -7943,6 +7954,30 @@
       "function": "implement",
       "kind": "fs_write",
       "site": "std::fs::write(&path, contents).map_err(|e| PortError::fatal(e.to_string()))?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/repo_files.rs",
+      "function": "folder",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir(&at).map_err(|_| Refused::Io)?;"
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-workflows/src/repo_files.rs",
+      "function": "write_new",
+      "kind": "fs_write",
+      "site": "let mut opts = OpenOptions::new();"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/repo_files.rs",
+      "function": "write_new",
+      "kind": "fs_write",
+      "site": "std::fs::remove_file(&target).map_err(|_| Refused::Io)?;"
     },
     {
       "count": 1,
