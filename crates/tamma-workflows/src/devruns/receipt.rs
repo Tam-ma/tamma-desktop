@@ -194,7 +194,7 @@ pub const TIED_CATEGORIES: &[&str] = &["acceptance", "plan", "regression"];
 /// A security finding blocks at any severity.
 pub const SECURITY_CATEGORY: &str = "security";
 /// Categories the last attempt's settle never waives, however often they repeat.
-pub const NEVER_SETTLED_CATEGORIES: &[&str] = &["acceptance", SECURITY_CATEGORY];
+pub const NEVER_SETTLED_CATEGORIES: &[&str] = &["acceptance", "regression", SECURITY_CATEGORY];
 
 impl ReviewIssue {
     /// Major: any severity but the closed ones (an unknown severity counts as major).
@@ -209,7 +209,8 @@ impl ReviewIssue {
             || (self.is_major() && TIED_CATEGORIES.contains(&self.category.as_str()))
     }
 
-    /// May settle on the last attempt when it repeats: not acceptance, not security.
+    /// May settle on the last attempt when it repeats: only a tied `plan` finding (never
+    /// acceptance, regression or security), as the cell's `SelfReviewNeverSettled`.
     pub fn may_settle(&self) -> bool {
         !NEVER_SETTLED_CATEGORIES.contains(&self.category.as_str())
     }

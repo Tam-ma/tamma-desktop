@@ -1689,7 +1689,7 @@ impl State {
     /// - No finding list: approved completes, anything else goes back to green, as before.
     /// - Nothing blocks ([`ReviewIssue::is_blocking`]): complete, the findings kept as notes.
     /// - The last attempt, and every blocking finding repeats one of the first rejection's and
-    ///   is not acceptance or security: settle, complete with the findings noted.
+    ///   is not acceptance, regression or security: settle, complete with the findings noted.
     /// - Otherwise back to green with the blocking findings named.
     ///
     /// Failing tests never get here: they send the step back to green first.
@@ -4282,8 +4282,8 @@ mod tests {
     }
 
     #[test]
-    fn acceptance_and_security_findings_never_settle() {
-        for category in ["acceptance", "security"] {
+    fn acceptance_regression_and_security_findings_never_settle() {
+        for category in ["acceptance", "regression", "security"] {
             let f = vec![issue("f1", "major", category)];
             let s = rounds(&[(false, f.clone()), (false, f.clone()), (false, f)]);
             assert_ne!(s.stage, COMPLETE, "{category}");
@@ -4364,5 +4364,34 @@ mod tests {
             rerun(&s),
             (Some("self_review_blocking"), Some(SELF_REVIEW), 1)
         );
+    }
+
+    /// #739's final rule: a regression never settles, however often it repeats. A repeated
+    /// major regression with the tests green is still blocking on the last attempt.
+    #[test]
+    fn a_repeated_major_regression_with_green_tests_blocks_on_the_last_attempt() {
+        let f = vec![issue("r1", "major", "regression")];
+        let mut s = at_self_review();
+        for round in 1..=3 {
+            if round > 1 {
+                s = back_to_self_review(s);
+            }
+            assert_eq!(s.attempts.get(SELF_REVIEW).copied().unwrap_or(0) + 1, round);
+            s = s.advance(Some(&self_review(false, f.clone())), 0);
+            assert_eq!(s.stage, GREEN, "round {round}");
+            assert_eq!(
+                s.failures[SELF_REVIEW].last().map(String::as_str),
+                Some("self_review_blocking")
+            );
+        }
+        // The third round was the last attempt: no settle, the person is asked.
+        assert!(!s.review_settled);
+        assert_ne!(s.stage, COMPLETE);
+        assert!(s.pending.is_some());
+        // A repeated plan finding is the one that settles.
+        let p = vec![issue("p1", "major", "plan")];
+        let s = rounds(&[(false, p.clone()), (false, p.clone()), (false, p)]);
+        assert_eq!(s.stage, COMPLETE);
+        assert!(s.review_settled);
     }
 }
