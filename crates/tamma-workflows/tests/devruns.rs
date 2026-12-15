@@ -8953,7 +8953,8 @@ fn file_issue_approval(step_seq: u32) -> tamma_workflows::devruns::DevDecision {
 }
 
 /// A root run on Tamma AI: the server asks the person to approve a filing at the run's card.
-/// Only their `approve` there files the step the server sends again.
+/// Only their `approve` there files the step the server sends again; the Orchestrator cannot
+/// approve it.
 #[test]
 fn only_the_persons_approval_on_this_computer_files_a_resent_step() {
     let f = fx();
@@ -8985,6 +8986,19 @@ fn only_the_persons_approval_on_this_computer_files_a_resent_step() {
         "{q}"
     );
     assert!(issues.creates().is_empty());
+
+    // The Orchestrator cannot approve a filing, and its try changes nothing.
+    let e = wf
+        .devruns_answer_as_orchestrator_for_tests(
+            json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "approve"}),
+        )
+        .unwrap_err();
+    assert!(
+        e.message.contains("Only the person can approve filing"),
+        "{}",
+        e.message
+    );
+    assert_eq!(get(&wf, &id)["wait"]["wait_id"], r["wait"]["wait_id"]);
 
     // The person approves at the card: the step sent again files the issue once.
     brain.respond_with.lock().unwrap().push(file_issue_step(3));
@@ -9026,6 +9040,36 @@ fn a_resent_file_issue_step_without_a_local_approval_is_denied() {
     assert_eq!(r.len(), 2, "{r:?}");
     assert_eq!(r[0]["action_outcome"], "needs_approval");
     assert_eq!(r[1]["action_outcome"], "denied");
+    assert!(issues.creates().is_empty());
+}
+
+/// An action the policy denies is never asked about or filed, whatever the dial.
+#[test]
+fn a_denied_file_issue_action_is_never_filed() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let issues = tamma_workflows::issues::RecordingIssues::new();
+    issues.set_serves(tamma_workflows::issues::Tracker::Linear, false);
+    wf.set_issue_tracker(issues.clone());
+    wf.block_action_for_tests("file_issue");
+    spawn_child(
+        &f,
+        &wf,
+        &brains[1],
+        "run-1-coding-fd",
+        Inject::Then(
+            Box::new(Inject::Decide(file_issue_step(2))),
+            Box::new(Inject::Decide(halt())),
+        ),
+    )
+    .unwrap();
+    let r = file_issue_receipts(&sent);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0]["action_outcome"], "denied");
+    assert_eq!(r[0]["notes"], "governance.denied");
     assert!(issues.creates().is_empty());
 }
 

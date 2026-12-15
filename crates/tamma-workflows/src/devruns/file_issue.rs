@@ -96,7 +96,7 @@ impl Workflows {
         let project_id = row.project_id.clone();
         let cmd = command_id(&row.run_id, &issue.title);
         let mut data = self.read(|c| store::data(c, &row.run_id))?;
-        let decision = self.read(|c| Ok(crate::policy::decide(c, ACTION_KEY)?.decision))?;
+        let decision = self.action_decision(ACTION_KEY)?;
         if decision == Decision::Denied {
             return Ok(StepReceipt {
                 action_outcome: Some(ActionOutcome::Denied),
