@@ -11,7 +11,22 @@ use common::{git, status, Harness, LocalMergeForge};
 use serde_json::{json, Value};
 use tamma_workflows::documents::examples::invalid_example;
 use tamma_workflows::documents::{validate_body, DocumentTypeKey as K, ReferenceSets};
+use tamma_workflows::ports::ChatReply;
 use tamma_workflows::{WorkflowEvent, Workflows};
+
+const BRIEF: &str = "Admins export the invoices of a date range as CSV.";
+
+/// The completion check's reply: the brief is met by the committed spec files.
+fn done(h: &Harness) {
+    h.chat.push(ChatReply {
+        text: json!({"landing_goal": "local_merge", "sources": [[{"text": BRIEF, "done": true}]], "tasks": []})
+            .to_string(),
+        models: Default::default(),
+        tool_calls: Vec::new(),
+        provider_instance_id: None,
+        output_tokens: 8,
+    });
+}
 
 fn open(h: &Harness) -> Workflows {
     let mut cfg = h.config();
@@ -39,7 +54,7 @@ fn start(wf: &Workflows, repo: &std::path::Path, dry_run: bool) -> Value {
             "project_id": "proj",
             "repo_path": repo.to_string_lossy(),
             "title": "Invoice export",
-            "brief": "Admins export the invoices of a date range as CSV.",
+            "brief": BRIEF,
             "dry_run": dry_run,
         }),
         "local:test",
@@ -80,9 +95,12 @@ fn the_spec_flow_reviews_repairs_and_lands_the_epic_and_story_files() {
     // The first stories draft names a story that is not listed: it is sent back for repair.
     let (bad, code) = invalid_example(K::Stories);
     h.agent.push_body(K::Stories, bad);
+    done(&h);
     let s = start(&wf, &repo, false);
     let id = s["workflow_id"].as_str().unwrap().to_owned();
     let run = status(&wf, &id);
+    // A docs-only run is done once its documents are reviewed and its commit has landed.
+    assert_eq!(run["status"], "completed", "{run}");
 
     // Stage order: research, then the epic (and its review), then the stories (and theirs).
     let calls = h.agent.calls();

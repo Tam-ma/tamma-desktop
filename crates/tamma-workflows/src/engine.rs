@@ -151,6 +151,27 @@ pub(crate) fn existing_checkout(
         .find(|r| r.workflow_id == wf.workflow_id))
 }
 
+/// The branch a run's checkout lands on: the person's current branch when the run started
+/// from their `HEAD` (not from a fresh origin fetch), otherwise the resolved base ref. Implement
+/// and the docs step record it as `base_branch`, which the landing checks compare with the
+/// merge receipt.
+pub(crate) fn checkout_base_branch(
+    ws: &tamma_git::Workspace,
+    repo: &std::path::Path,
+    rec: &tamma_git::WorktreeRecord,
+) -> tamma_git::Result<Value> {
+    if rec.requested_base_ref == "HEAD" && !rec.started_from_origin {
+        let branch = ws
+            .git()
+            .cmd(repo)
+            .args(["symbolic-ref", "--quiet", "HEAD"])
+            .run_allow_fail()?;
+        Ok(json!(branch.success().then(|| branch.text())))
+    } else {
+        Ok(json!(rec.resolved_base_ref))
+    }
+}
+
 pub(crate) fn workflow_checkout(
     ws: &tamma_git::Workspace,
     wf: &WorkflowRow,
@@ -8200,17 +8221,7 @@ impl Workflows {
                 state["worktree_id"] = json!(rec.worktree_id);
                 state["branch"] = json!(rec.branch);
                 state["base_branch"] =
-                    if rec.requested_base_ref == "HEAD" && !rec.started_from_origin {
-                        let branch = ws
-                            .git()
-                            .cmd(&repo_path)
-                            .args(["symbolic-ref", "--quiet", "HEAD"])
-                            .run_allow_fail()
-                            .map_err(git_err)?;
-                        json!(branch.success().then(|| branch.text()))
-                    } else {
-                        json!(rec.resolved_base_ref)
-                    };
+                    checkout_base_branch(&ws, &repo_path, &rec).map_err(git_err)?;
                 state["base_oid"] = json!(rec.resolved_base_oid);
                 self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
                 let now = self.now();

@@ -58,6 +58,7 @@ pub mod ports;
 pub mod provider_health;
 pub mod read_only_watch;
 pub(crate) mod remote_cancel;
+pub(crate) mod repo_files;
 pub mod repo_hygiene;
 pub mod requirements;
 mod review_history;

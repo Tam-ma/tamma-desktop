@@ -4,15 +4,27 @@
 //!
 //! Where the files go follows the project, in this order:
 //! 1. `.tamma/config.json` `docs.epics` / `docs.stories` (relative folders);
-//! 2. a folder ending in `epics` / `stories` that `AGENTS.md` or `CLAUDE.md` names;
+//! 2. an explicit line in `AGENTS.md` or `CLAUDE.md`: `epics folder: <path>` or
+//!    `stories folder: <path>` (prose that merely mentions a folder never counts);
 //! 3. `doc/` when the project has one and no `docs/`;
 //! 4. `docs/epics` and `docs/stories`.
 //!
+//! A configured or declared folder is used only when it is a plain relative path outside every
+//! dot-folder (`.git`, `.github`, `.tamma`, …) with no device name
+//! ([`crate::repo_files::safe_relative`]); otherwise the default applies.
+//!
 //! The epic is `<epics>/<epic>.md`; story `n` (1-based, in the accepted order) is
 //! `<stories>/<epic>-<n>-<story>.md`. Slugs are checked by the document contract
-//! (`[a-z0-9]+(-[a-z0-9]+)*`), so a file name never leaves its folder.
+//! (`[a-z0-9]+(-[a-z0-9]+)*`, never a device name), so a file name never leaves its folder.
+//!
+//! Files are written through [`crate::repo_files::write_new`]: never through a link, never
+//! outside the worktree, never over a file Tamma did not write. A re-run of the spec for the
+//! same epic replaces a file only when it is still exactly what an earlier docs step wrote
+//! (its SHA-256 is recorded in that step's output); a file someone changed or wrote by hand
+//! stops the step with `DOCS.FILE_EXISTS`.
 
-use std::path::{Component, Path};
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -38,34 +50,47 @@ pub struct DocsLayout {
     pub stories: String,
 }
 
-/// A relative folder that stays inside the repository: plain names only (no `..`, no root).
+/// A folder Tamma may write documents' files into (see the module docs).
 fn relative_folder(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.contains('\\') {
-        return None;
-    }
-    let path = Path::new(trimmed);
-    path.components()
-        .all(|c| matches!(c, Component::Normal(_)))
-        .then(|| trimmed.to_owned())
+    (trimmed.len() <= 256 && crate::repo_files::safe_relative(trimmed)).then(|| trimmed.to_owned())
 }
 
-/// A folder ending in `kind` (`epics` or `stories`) that a conventions file names.
+/// The folder a conventions file declares for `kind` (`epics` or `stories`) on a line of its
+/// own: `epics folder: docs/product/epics` (a list marker and backticks are allowed).
 fn named_folder(text: &str, kind: &str) -> Option<String> {
     static FOLDER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?:^|[\s`'(\[])((?:[A-Za-z0-9_.-]+/)*(?:epics|stories))/?(?:[\s`')\].,:;]|$)")
-            .expect("conventions folder regex compiles")
+        Regex::new(
+            r"(?im)^[ \t]*(?:[-*][ \t]+)?(epics|stories|design) folder:[ \t]*`?([^`\s]+)`?[ \t]*$",
+        )
+        .expect("conventions folder regex compiles")
     });
     FOLDER
         .captures_iter(text)
-        .filter_map(|c| c.get(1).map(|m| m.as_str()))
-        .filter(|p| p.ends_with(kind))
-        .find_map(relative_folder)
+        .filter(|c| c[1].eq_ignore_ascii_case(kind))
+        .find_map(|c| relative_folder(&c[2]))
 }
 
-/// A file could not be written (the error names no path).
-fn write_failed() -> WorkflowError {
-    WorkflowError::conflict("Could not write the spec files in the run's worktree.")
+/// Codes of a docs step that refused to write.
+pub const PATH_REFUSED: &str = "DOCS.PATH_REFUSED";
+pub const FILE_EXISTS: &str = "DOCS.FILE_EXISTS";
+
+/// A file was not written (the error names no path: it can reach events).
+fn refused(why: crate::repo_files::Refused) -> WorkflowError {
+    use crate::repo_files::Refused;
+    match why {
+        Refused::Unsafe | Refused::Outside => WorkflowError::coded(
+            tamma_core::ErrorCode::Conflict,
+            PATH_REFUSED,
+            "A document's file would be written through a link, into a tool folder or outside the repository, so nothing was written.",
+        ),
+        Refused::Exists => WorkflowError::coded(
+            tamma_core::ErrorCode::Conflict,
+            FILE_EXISTS,
+            "A file this step would write already exists and Tamma did not write it as it is now. Move or rename that file, or give the epic another name, then try again.",
+        ),
+        Refused::Io => WorkflowError::conflict("Could not write the documents' files in the run's worktree."),
+    }
 }
 
 /// The project's layout for epic and story files (see the module docs for the order).
@@ -252,11 +277,63 @@ pub fn files(layout: &DocsLayout, epic: &Value, stories: &Value) -> Vec<(String,
     out
 }
 
+/// What one docs step writes: its files, its commit message, the event it emits and the
+/// approval card it asks with.
+pub(crate) struct DocsCommit {
+    pub files: Vec<(String, String)>,
+    pub message: String,
+    pub event: &'static str,
+    pub question: &'static str,
+}
+
+/// The commit trailer every docs commit carries.
+pub(crate) const TRAILER: &str = "Co-authored-by: Tamma <tamma@tamma.invalid>";
+
+/// The spec step's commit: the epic and one file per story.
+fn spec_commit(layout: &DocsLayout, epic: &Value, stories: &Value) -> DocsCommit {
+    let files = files(layout, epic, stories);
+    let message = format!(
+        "docs: spec for {}\n\nThe epic and its {} stories, as accepted.\n\n{TRAILER}\n",
+        one_line(str_of(epic, "title")),
+        files.len().saturating_sub(1)
+    );
+    DocsCommit {
+        files,
+        message,
+        event: WRITTEN_EVENT,
+        question: "Commit the spec files?",
+    }
+}
+
+/// The (path, SHA-256) of every file an earlier docs step of the project wrote: the only files
+/// a docs step may replace.
+fn recorded_hashes(
+    c: &rusqlite::Connection,
+    project_id: &str,
+) -> Result<BTreeSet<(String, String)>> {
+    let mut stmt = c.prepare("SELECT outputs FROM workflows WHERE project_id = ?1")?;
+    let rows = stmt.query_map([project_id], |r| r.get::<_, String>(0))?;
+    let mut out = BTreeSet::new();
+    for raw in rows {
+        let outputs: Value = serde_json::from_str(&raw?).unwrap_or(Value::Null);
+        for stage in outputs.as_object().into_iter().flat_map(|m| m.values()) {
+            for (path, hash) in stage["hashes"].as_object().into_iter().flatten() {
+                if let Some(hash) = hash.as_str() {
+                    out.insert((path.clone(), hash.to_owned()));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 impl Workflows {
-    /// The `docs` step: writes the accepted epic and stories into the run's worktree and seals
-    /// them as one commit on its branch. Its output has the shape an implement stage's has
-    /// (worktree, branch, base, head, tree), so push, pull request and merge deliver it.
-    pub(crate) fn write_spec_docs(&self, wf: &WorkflowRow, stage_id: &str) -> Result<Step> {
+    /// A docs step (the spec flow's `docs`): writes the accepted documents' files into the
+    /// run's worktree and seals them as one commit on its branch. It shows the exact files
+    /// before it asks, and writes nothing until the answer allows it. Its output has the shape
+    /// an implement stage's has (worktree, branch, base, head, tree), so push, pull request
+    /// and merge deliver it, plus each file's SHA-256 (`hashes`).
+    pub(crate) fn write_docs(&self, wf: &WorkflowRow, stage_id: &str) -> Result<Step> {
         if let Some(done) = wf.outputs.get(stage_id).filter(|o| o["head"].is_string()) {
             return Ok(Step::Done {
                 capture: None,
@@ -264,10 +341,9 @@ impl Workflows {
                 output: Some(done.clone()),
             });
         }
-        let ws =
-            self.cfg.ports.workspace.clone().ok_or_else(|| {
-                WorkflowError::conflict("Writing the spec files needs a workspace.")
-            })?;
+        let ws = self.cfg.ports.workspace.clone().ok_or_else(|| {
+            WorkflowError::conflict("Writing the documents' files needs a workspace.")
+        })?;
         let repo = wf.params["repo_path"]
             .as_str()
             .map(Path::new)
@@ -284,26 +360,68 @@ impl Workflows {
             })?;
             Ok(self.read(|c| require_document(c, id))?.envelope.body)
         };
-        let (epic, stories) = (body("epic")?, body("stories")?);
-        // Writing and committing the files follows the automation dial like any commit.
-        if let Some(step) = self.action_gate(wf, stage_id, ACTION_KEY, "Commit the spec files?")? {
-            return Ok(step);
+        if stage_id != STAGE_ID {
+            return Err(WorkflowError::invalid(format!(
+                "`{stage_id}` is not a step that writes documents' files"
+            )));
         }
+        let (epic, stories) = (body("epic")?, body("stories")?);
+        // The run's own worktree (never the person's checkout) tells where the files go: the
+        // question shows the exact paths before anything is written.
         let git_err = WorkflowError::from_git;
         let rec =
             crate::engine::workflow_checkout(&ws, wf, repo, || self.start_from_origin(wf, repo))
                 .map_err(git_err)?;
         let root = ws.active_path(&rec.worktree_id).map_err(git_err)?;
-        let layout = layout(&root);
-        let written = files(&layout, &epic, &stories);
-        for (path, content) in &written {
-            let target = crate::ports::contained(&root, path).ok_or_else(|| {
-                WorkflowError::invalid("A spec file would be written outside the repository.")
-            })?;
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|_| write_failed())?;
-            }
-            std::fs::write(&target, content).map_err(|_| write_failed())?;
+        let base_branch = crate::engine::checkout_base_branch(&ws, repo, &rec).map_err(git_err)?;
+        let commit = spec_commit(&layout(&root), &epic, &stories);
+        let hashes: serde_json::Map<String, Value> = commit
+            .files
+            .iter()
+            .map(|(p, c)| (p.clone(), json!(crate::repo_files::digest(c.as_bytes()))))
+            .collect();
+        let paths: Vec<&str> = commit.files.iter().map(|(p, _)| p.as_str()).collect();
+        // Writing and committing the files follows the automation dial like any commit. The
+        // answer holds for exactly these files and contents.
+        let fingerprint = crate::repo_files::digest(serde_json::to_string(&hashes)?.as_bytes());
+        let summary = format!(
+            "Tamma will write {} on the run's own branch and commit {}:\n{}",
+            if paths.len() == 1 {
+                "this file"
+            } else {
+                "these files"
+            },
+            if paths.len() == 1 { "it" } else { "them" },
+            paths
+                .iter()
+                .map(|p| format!("- {p}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let subject = json!({
+            "kind": "docs",
+            "id": stage_id,
+            "action_key": ACTION_KEY,
+            "workflow_id": wf.workflow_id,
+            "files": paths,
+        });
+        if let Some(step) = self.action_gate_at_revision(
+            wf,
+            stage_id,
+            ACTION_KEY,
+            commit.question,
+            &summary,
+            subject,
+            &fingerprint,
+        )? {
+            return Ok(step);
+        }
+        let recorded = self.read(|c| recorded_hashes(c, &wf.project_id))?;
+        for (path, content) in &commit.files {
+            crate::repo_files::write_new(&root, path, content.as_bytes(), |current| {
+                recorded.contains(&(path.clone(), crate::repo_files::digest(current)))
+            })
+            .map_err(refused)?;
         }
         let git = ws.guarded_git(&rec).map_err(git_err)?;
         let snap = ws.snapshot_with_git(&git, &root).map_err(git_err)?;
@@ -311,43 +429,39 @@ impl Workflows {
             .head
             .clone()
             .ok_or_else(|| WorkflowError::conflict("The run's worktree has no commit."))?;
+        // The staged-secret guard sees exactly the tree this commit records.
         tamma_git::hygiene::guard(
             &tamma_git::hygiene::committed(&git, &root, Some(&base), &snap.tree)
                 .map_err(git_err)?,
             tamma_git::hygiene::Guarded::Commit,
         )
         .map_err(git_err)?;
-        let title = str_of(&epic, "title");
-        let message = format!(
-            "docs: spec for {}\n\nThe epic and its {} stories, as accepted.\n\nCo-authored-by: Tamma <tamma@tamma.invalid>\n",
-            one_line(title),
-            written.len().saturating_sub(1)
-        );
         let head = git
             .cmd(&root)
             .repository_identity()
             .map_err(git_err)?
             .args(["commit-tree", &snap.tree, "-p", &base, "-F", "-"])
-            .stdin(message.into_bytes())
+            .stdin(commit.message.into_bytes())
             .run()
             .map_err(git_err)?
             .text();
         let output = json!({
             "worktree_id": rec.worktree_id,
             "branch": rec.branch,
-            "base_branch": rec.resolved_base_ref,
+            "base_branch": base_branch,
             "base_oid": base,
             "head": head,
             "tree": snap.tree,
-            "files": written.iter().map(|(p, _)| p).collect::<Vec<_>>(),
+            "files": paths,
+            "hashes": hashes,
         });
         self.tx(|tx| {
             crate::engine::wf_event(
                 tx,
-                WRITTEN_EVENT,
+                commit.event,
                 wf,
                 "running",
-                json!({"stage_id": stage_id, "files": written.len(), "worktree_id": rec.worktree_id}),
+                json!({"stage_id": stage_id, "files": commit.files.len(), "worktree_id": rec.worktree_id}),
             )
         })?;
         Ok(Step::Done {
@@ -376,14 +490,26 @@ mod tests {
         );
         std::fs::create_dir(root.join("doc")).unwrap();
         assert_eq!(layout(root).stories, "doc/stories");
+        // Prose that mentions a folder is not a declaration.
         std::fs::write(
             root.join("CLAUDE.md"),
-            "Stories live in `planning/stories/`; see ../escape/epics for nothing.\n",
+            "Write good user stories. Keep epics small.\nDo not put things in .github/workflows/epics or src/stories.\n",
+        )
+        .unwrap();
+        assert_eq!(layout(root).epics, "doc/epics");
+        assert_eq!(layout(root).stories, "doc/stories");
+        // Only an explicit line counts, and never one into a tool folder or out of the repo.
+        std::fs::write(
+            root.join("CLAUDE.md"),
+            "# Conventions\n- stories folder: `planning/stories`\nepics folder: ../escape/epics\nEpics folder: .github/epics\n",
         )
         .unwrap();
         let l = layout(root);
         assert_eq!(l.stories, "planning/stories");
-        assert_eq!(l.epics, "doc/epics", "a path with .. is never used");
+        assert_eq!(
+            l.epics, "doc/epics",
+            "a path with .. or a dot folder is never used"
+        );
         std::fs::create_dir(root.join(".tamma")).unwrap();
         std::fs::write(
             root.join(".tamma/config.json"),
@@ -396,6 +522,17 @@ mod tests {
             l.stories, "planning/stories",
             "an absolute folder is never used"
         );
+        std::fs::write(
+            root.join(".tamma/config.json"),
+            r#"{"docs": {"epics": ".github/workflows", "stories": "docs/con"}}"#,
+        )
+        .unwrap();
+        let l = layout(root);
+        assert_eq!(
+            l.epics, "doc/epics",
+            "a tool folder from config is never used"
+        );
+        assert_eq!(l.stories, "planning/stories", "nor a device name");
     }
 
     #[test]

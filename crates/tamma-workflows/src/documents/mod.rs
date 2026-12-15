@@ -881,6 +881,7 @@ fn type_rules(key: DocumentTypeKey) -> Vec<String> {
         K::Epic => &[
             "slug is lower-case words joined by single hyphens (it names the epic's files).",
             "No item is both in inScope and outOfScope (EPIC.SCOPE_OVERLAP).",
+            "slug is never a Windows device name: con, prn, aux, nul, com1…com9, lpt1…lpt9 (EPIC.SLUG_RESERVED).",
             "touchesUi is true when the epic adds or changes anything a person sees or uses on screen.",
         ],
         K::Stories => &[
@@ -1055,6 +1056,15 @@ mod tests {
         let mut epic = examples::valid_example(K::Epic);
         epic["slug"] = json!("Invoice Export");
         assert!(codes(K::Epic, &epic).contains(&"SHAPE.INVALID_FORMAT".to_owned()));
+        for slug in ["con", "aux", "nul", "com1", "lpt9", "prn"] {
+            epic["slug"] = json!(slug);
+            assert!(
+                codes(K::Epic, &epic).contains(&"EPIC.SLUG_RESERVED".to_owned()),
+                "{slug}"
+            );
+        }
+        epic["slug"] = json!("console");
+        assert!(codes(K::Epic, &epic).is_empty());
         let mut stories = examples::valid_example(K::Stories);
         let criterion = stories["stories"][1]["acceptanceCriteria"][0].clone();
         stories["stories"][1]["slug"] = json!("export-csv");

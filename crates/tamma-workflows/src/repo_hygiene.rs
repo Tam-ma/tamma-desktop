@@ -186,7 +186,7 @@ impl Workflows {
             LocalOp::HygieneApprove => self.hygiene_approve(wf, stage_id),
             LocalOp::HygieneApply => self.hygiene_apply(wf),
             LocalOp::HygieneReport => self.hygiene_report(wf, stage_id),
-            LocalOp::WriteDocs => self.write_spec_docs(wf, stage_id),
+            LocalOp::WriteDocs => self.write_docs(wf, stage_id),
             _ => self.run_commit_push(wf, stage_id, op),
         }
     }

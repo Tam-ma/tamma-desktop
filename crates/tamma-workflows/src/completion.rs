@@ -1384,6 +1384,47 @@ fn plan_tasks_of(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
         .unwrap_or_default())
 }
 
+/// The run's committed change: the `implement` stage's output, or, in a run whose only
+/// repository change is a docs step (`adl.spec`), that step's commit. Both carry the same
+/// `head`, `base_branch` and `base_oid` fields, so the landing checks read either one.
+pub(crate) fn change_output(wf: &WorkflowRow) -> &Value {
+    if let Some(found) = wf.outputs.get("implement") {
+        return found;
+    }
+    wf.graph
+        .iter()
+        .rev()
+        .find_map(|s| match s {
+            StageDef::Local {
+                stage_id,
+                op: crate::repo_hygiene::LocalOp::WriteDocs,
+            } => wf.outputs.get(stage_id),
+            _ => None,
+        })
+        .unwrap_or(&Value::Null)
+}
+
+/// A run whose only repository change is documents Tamma wrote from accepted lifecycle
+/// documents: no code stage, and a docs step. Its review is the document reviews, not a
+/// diff review.
+fn is_docs_only_definition(wf: &WorkflowRow) -> bool {
+    let docs = wf.graph.iter().any(|s| {
+        matches!(
+            s,
+            StageDef::Local {
+                op: crate::repo_hygiene::LocalOp::WriteDocs,
+                ..
+            }
+        )
+    });
+    docs && !wf.graph.iter().any(|s| {
+        matches!(
+            s,
+            StageDef::Implement { .. } | StageDef::VisualVerify { .. } | StageDef::Cloud { .. }
+        )
+    })
+}
+
 fn is_read_only_definition(wf: &WorkflowRow) -> bool {
     !wf.graph.iter().any(|s| {
         matches!(
@@ -3062,7 +3103,7 @@ impl Workflows {
     }
 
     fn verified_pr<'a>(&self, wf: &'a WorkflowRow) -> Option<&'a Value> {
-        let implementation = wf.outputs.get("implement").unwrap_or(&Value::Null);
+        let implementation = change_output(wf);
         let candidate = wf
             .outputs
             .get("merge")
@@ -3087,7 +3128,7 @@ impl Workflows {
             return None;
         }
         let receipt = wf.outputs.get("merge").unwrap_or(&Value::Null);
-        let implementation = wf.outputs.get("implement").unwrap_or(&Value::Null);
+        let implementation = change_output(wf);
         let repo = Path::new(wf.params["repo_path"].as_str()?);
         let ws = self.cfg.ports.workspace.as_ref()?;
         let git = ws.git();
@@ -3150,7 +3191,7 @@ impl Workflows {
         let mut evidence = BaseEvidence::default();
         let mut verify = || -> std::result::Result<(), String> {
             let receipt = wf.outputs.get("merge").unwrap_or(&Value::Null);
-            let implementation = wf.outputs.get("implement").unwrap_or(&Value::Null);
+            let implementation = change_output(wf);
             let missing = || "No verified merge into the requested base branch.".to_string();
             let repo = Path::new(wf.params["repo_path"].as_str().ok_or_else(missing)?);
             let ws = self.cfg.ports.workspace.as_ref().ok_or_else(missing)?;
@@ -3480,6 +3521,23 @@ impl Workflows {
             Err(format!(
                 "{open_comments} review comments still need a response."
             ))
+        } else if is_docs_only_definition(wf) {
+            // Its review is each reviewed document stage: a stage is accepted only after its
+            // reviews settle, so every reviewed stage must have an accepted document.
+            let unreviewed = wf.graph.iter().find_map(|s| match s {
+                StageDef::Lifecycle { spec, .. }
+                    if spec.reviewers > 0 && !wf.accepted.contains_key(&spec.stage_id) =>
+                {
+                    Some(spec.stage_id.clone())
+                }
+                _ => None,
+            });
+            match unreviewed {
+                None => Ok(()),
+                Some(stage) => Err(format!(
+                    "The {stage} document has not been reviewed and accepted."
+                )),
+            }
         } else if read_only {
             if !requires_review_in_graph || reviews.last().is_some_and(approved) {
                 Ok(())
@@ -3661,7 +3719,7 @@ impl Workflows {
                 ctx.texts.push(doc.clone());
             }
             let (base, mut base_tests) = self.base_evidence(wf, cheap_checks_ok, &ctx);
-            let implementation = wf.outputs.get("implement").unwrap_or(&Value::Null);
+            let implementation = change_output(wf);
             let pr = self.verified_pr(wf);
             landed = base.landed_local || base.pr_open || base.pr_merged;
             waiting_for_local_merge = base.waiting_for_local_merge;

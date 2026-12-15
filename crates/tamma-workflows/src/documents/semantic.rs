@@ -368,6 +368,15 @@ pub fn check_semantics(key: DocumentTypeKey, d: &Value) -> Vec<Violation> {
                     );
                 }
             }
+            // The slug names the epic's file (and in later flows its folder).
+            let slug = s(d, "slug");
+            if crate::repo_files::reserved_name(slug) {
+                c.v(
+                    "EPIC.SLUG_RESERVED",
+                    format!("'{slug}' is a Windows device name and cannot name a file"),
+                    root().key("slug"),
+                );
+            }
         }
         K::Stories => {
             let stories = a(d, "stories");
