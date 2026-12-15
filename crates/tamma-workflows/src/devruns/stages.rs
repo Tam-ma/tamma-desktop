@@ -584,7 +584,7 @@ fn reply_contract(kind: Kind, stage: &str, direct_fix: bool) -> String {
         (Kind::Coding, coding::RED) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"checks\": [{\"id\": \"acceptance\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\"}]",
         (Kind::Coding, coding::GREEN | coding::REFACTOR) => ", \"red_change_reason\": \"only when you had to change a red test: why\", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
         (Kind::Coding, coding::RED_REVIEW) => ", \"review_approved\": true | false, \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
-        (Kind::Coding, coding::SELF_REVIEW) => ", \"review_approved\": true | false, \"review_issues\": [{\"id\": \"a short stable id (letters, digits, _ or -)\", \"severity\": \"blocking\" | \"major\" | \"minor\" | \"nit\", \"category\": \"acceptance\" | \"plan\" | \"regression\" | \"security\" | \"edge_case\" | \"test\" | \"maintainability\" | \"style\" | \"documentation\" | \"performance\" | \"other\"}], \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
+        (Kind::Coding, coding::SELF_REVIEW) => ", \"review_approved\": true | false, \"review_issues\": [{\"id\": \"a short stable id (letters, digits, _ or -)\", \"severity\": \"blocking\" | \"major\" | \"minor\" | \"nit\", \"category\": \"acceptance\" | \"plan\" | \"regression\" | \"security\" | \"edge_case\" | \"test\" | \"maintainability\" | \"style\" | \"documentation\" | \"performance\" | \"other\", \"assessment\": {\"impact\": \"data_loss\" | \"wrong_results\" | \"broken_feature\" | \"degraded\" | \"cosmetic\" | \"internal\", \"probability\": \"common\" | \"specific_inputs\" | \"rare\" | \"theoretical\", \"severity\": \"critical\" | \"major\" | \"minor\" | \"trivial\", \"workaround\": true | false, \"detectable\": true | false, \"reversible\": true | false, \"by_design\": true | false, \"impact_reason\": \"...\", \"probability_reason\": \"...\", \"severity_reason\": \"...\"}}], \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
         (Kind::Coding, coding::DESIGN) => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
         (Kind::Coding, coding::VERIFY) => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"unavailable\" (only run or traces) | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
         (Kind::Coding, _) => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
@@ -2329,6 +2329,7 @@ mod tests {
                 id: "nan-sort".into(),
                 severity: "major".into(),
                 category: "edge_case".into(),
+                assessment: None,
             }])
         );
         // Other stages do not report findings.
@@ -2336,6 +2337,10 @@ mod tests {
         assert!(p.receipt.review_issues.is_none());
         let contract = reply_contract(Kind::Coding, coding::SELF_REVIEW, false);
         assert!(contract.contains("\"review_issues\""), "{contract}");
+        assert!(
+            contract.contains("\"probability_reason\"") && contract.contains("\"by_design\""),
+            "{contract}"
+        );
         assert!(guidance_mapping(Kind::Coding, coding::SELF_REVIEW).contains("`review_issues`"));
         assert!(!guidance_mapping(Kind::Coding, coding::RED_REVIEW).contains("`review_issues`"));
     }

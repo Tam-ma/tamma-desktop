@@ -466,6 +466,8 @@ mod tests {
             head_red_tests_sha256: Some("c".repeat(64)),
             red_change_reason: Some("spec_changed".into()),
             already_passing: Some(vec!["test/sort.test.js > ac3 sorts".into()]),
+            tests_total: Some(44),
+            change_sha256: Some("d".repeat(64)),
         };
         let kinds = [
             DocKind::Plan,
@@ -500,6 +502,18 @@ mod tests {
                     id: "nan-sort".into(),
                     severity: "major".into(),
                     category: "edge_case".into(),
+                    assessment: Some(tamma_workflows::devruns::review_loop::Assessment {
+                        impact: "broken_feature".into(),
+                        probability: "rare".into(),
+                        severity: "major".into(),
+                        workaround: None,
+                        detectable: None,
+                        reversible: None,
+                        by_design: false,
+                        impact_reason: "RISK_REASON_STAYS_HERE".into(),
+                        probability_reason: String::new(),
+                        severity_reason: String::new(),
+                    }),
                 }]),
                 turn_stopped: i % 2 == 0,
                 // A missing program's name and reason stay on this computer.
@@ -518,6 +532,11 @@ mod tests {
             assert!(!wire_json.contains("already_passing"), "{wire_json}");
             assert!(!wire_json.contains("head_red_tests_sha256"), "{wire_json}");
             assert!(!wire_json.contains("ac3 sorts"), "{wire_json}");
+            // The risk assessment stays on this computer; the progress measures go to the cell.
+            assert!(!wire_json.contains("RISK_REASON_STAYS_HERE"), "{wire_json}");
+            let wc = wire.coding.as_ref().unwrap();
+            assert_eq!(wc.tests_total, coding.tests_total);
+            assert_eq!(wc.change_sha256, coding.change_sha256);
             assert_eq!(wire.documents.len(), kinds.len());
             assert_eq!(wire.debug.as_ref().unwrap().sections, debug.sections);
             assert_eq!(

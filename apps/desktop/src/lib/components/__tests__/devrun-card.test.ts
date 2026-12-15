@@ -270,6 +270,36 @@ describe("DevRunCard", () => {
     expect(sent.filter((o) => o.op === "devruns_respond")[0]).toMatchObject({ choice: "retry" });
   });
 
+  it("lets the person settle a stuck self-review as a known issue or tech debt", async () => {
+    const run = {
+      run_id: "cod-r",
+      kind: "coding",
+      project_id: "shop",
+      thread_id: "orc:shop",
+      status: "active",
+      stage: "self_review",
+      waiting_for: "human",
+      waiting_for_you: true,
+      wait: {
+        wait_id: "wait-review-1",
+        stage_id: "self_review",
+        kind: "escalation",
+        reason_code: "stuck",
+        question: "The self-review is stuck on sum-fp.",
+        options: [{ id: "known_issue_fix_next" }, { id: "known_issue" }, { id: "retry" }, { id: "tech_debt_fix_next" }, { id: "tech_debt" }, { id: "abort" }],
+        questions: [],
+      },
+    };
+    const sent = serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(run)! } });
+    const choices = screen.getAllByTestId("devrun-choice");
+    expect(choices.map((b) => b.dataset["choice"]).sort()).toEqual(["abort", "known_issue", "known_issue_fix_next", "retry", "tech_debt", "tech_debt_fix_next"]);
+    const fixNext = choices.find((b) => b.dataset["choice"] === "known_issue_fix_next")!;
+    expect(fixNext).toHaveTextContent(en["devruns.choice.known_issue_fix_next"]);
+    await userEvent.click(fixNext);
+    expect(sent.filter((o) => o.op === "devruns_respond")[0]).toMatchObject({ choice: "known_issue_fix_next" });
+  });
+
   it("asks once what to do about a program Tamma could not install: skip its checks, an alternative, or stop", async () => {
     const question = "Fixing the cause: this needs wrangler, and Tamma could not install it because a global install was refused. How should it go on: skip the checks that need wrangler, use an alternative (say which), or stop?";
     const run = {

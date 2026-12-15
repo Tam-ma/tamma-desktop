@@ -2067,6 +2067,10 @@ const DEVRUNS_CHOICES: &[&str] = &[
     "escalate",
     "retry",
     "abort",
+    "known_issue",
+    "known_issue_fix_next",
+    "tech_debt",
+    "tech_debt_fix_next",
 ];
 
 fn bad(message: impl Into<String>) -> CommandError {

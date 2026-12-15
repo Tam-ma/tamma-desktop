@@ -27,6 +27,7 @@ pub mod debug;
 pub(crate) mod driver;
 pub mod missing_tool;
 pub mod receipt;
+pub mod review_loop;
 pub mod runner_report;
 pub mod shell;
 pub mod stages;
@@ -53,6 +54,10 @@ pub const RESPOND_CHOICES: &[&str] = &[
     debug::CHOICE_ESCALATE,
     coding::CHOICE_RETRY,
     coding::CHOICE_ABORT,
+    coding::CHOICE_KNOWN_ISSUE,
+    coding::CHOICE_KNOWN_ISSUE_FIX_NEXT,
+    coding::CHOICE_TECH_DEBT,
+    coding::CHOICE_TECH_DEBT_FIX_NEXT,
 ];
 pub use store::DevRunRow;
 
@@ -300,6 +305,8 @@ pub trait DevBackend: Send + Sync + std::fmt::Debug {
 pub struct LocalBackend {
     pub kind: Kind,
     pub wait_secs: u64,
+    /// Self-review rounds before the runaway guard ([`coding::DEFAULT_REVIEW_ROUND_CAP`]).
+    pub review_round_cap: u32,
 }
 
 fn unreadable() -> crate::WorkflowError {
@@ -365,6 +372,7 @@ impl DevBackend for LocalBackend {
                     (false, None) => coding::State::initial(&spec.labels, self.wait_secs),
                 };
                 s.tools = spec.answered_tools.clone();
+                s.max_review_rounds = review_loop::clamp_max_rounds(self.review_round_cap);
                 Self::advance_coding(&s)
             }
         }

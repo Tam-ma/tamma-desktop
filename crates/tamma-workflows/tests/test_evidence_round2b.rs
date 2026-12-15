@@ -68,6 +68,7 @@ fn the_local_backend_accepts_a_red_test_change_reason_only_within_the_review_lim
     let backend = LocalBackend {
         kind: Kind::Coding,
         wait_secs: 60,
+        review_round_cap: tamma_workflows::devruns::coding::DEFAULT_REVIEW_ROUND_CAP,
     };
     let mut green = coding::State::initial(&[], 0);
     green.stage = coding::GREEN.into();

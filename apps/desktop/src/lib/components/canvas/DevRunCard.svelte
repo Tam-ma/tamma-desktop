@@ -183,6 +183,10 @@
     escalate: "devruns.choice.escalate",
     retry: "devruns.choice.retry",
     abort: "devruns.choice.abort",
+    known_issue: "devruns.choice.known_issue",
+    known_issue_fix_next: "devruns.choice.known_issue_fix_next",
+    tech_debt: "devruns.choice.tech_debt",
+    tech_debt_fix_next: "devruns.choice.tech_debt_fix_next",
   };
   const extraChoices = $derived((Object.keys(CHOICE_KEYS) as Exclude<DevChoice, "answer">[]).filter((c) => offers.has(c)));
 </script>

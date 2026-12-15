@@ -49,6 +49,9 @@ pub struct DevRunsConfig {
     pub debug_wait_secs: u64,
     /// How long a coding run waits for its debug hand-off (seconds; the local engine).
     pub coding_wait_secs: u64,
+    /// Self-review rounds before the runaway guard asks for a decision (the local engine; kept to
+    /// 1–50). A last resort, not the normal stop: the loop goes on while each round makes progress.
+    pub review_round_cap: u32,
 }
 
 impl Default for DevRunsConfig {
@@ -57,6 +60,7 @@ impl Default for DevRunsConfig {
             enabled: true,
             debug_wait_secs: debug::DEFAULT_WAIT_SECS,
             coding_wait_secs: 86_400,
+            review_round_cap: coding::DEFAULT_REVIEW_ROUND_CAP,
         }
     }
 }
@@ -851,6 +855,7 @@ impl Workflows {
                 Kind::Debug => self.cfg.devruns.debug_wait_secs,
                 Kind::Coding => self.cfg.devruns.coding_wait_secs,
             },
+            review_round_cap: self.cfg.devruns.review_round_cap,
         }
     }
 
@@ -3481,6 +3486,14 @@ impl Workflows {
                 facts.last_test_output = Some(output.clone());
                 facts.tests_passed = run.is_some().then_some(passed);
                 receipt.tests_passed = Some(passed);
+                // The progress measures, Tamma's own: the test count and the change so far, so
+                // a fix round that lost tests or changed nothing shows (here and in the cell).
+                let base = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
+                let c = receipt.coding.get_or_insert_with(Default::default);
+                c.tests_total = run.as_ref().and_then(|o| trusted::parse_counts(o).total);
+                c.change_sha256 = git
+                    .and_then(|g| trusted::diff_against(g, root, &base))
+                    .map(|d| crate::requirements::stages::sha256_hex(d.as_bytes()));
                 // A test the plan marks as a guard must still pass after the step.
                 let guards = self.plan_guards(work);
                 let failing_guards = match &run {
@@ -4301,7 +4314,12 @@ impl Workflows {
             row.pending_answer = None;
             row.choice_at_ms = None;
             row.choice_command_id = None;
+            let before = local_coding_state(&row);
             row.bookmark_token = Some(advance.token.clone());
+            // The self-review loop's rounds and decisions, as the cell reports them.
+            if let (Some(before), Some(after)) = (before, local_coding_state(&row)) {
+                review_loop_events(tx, &row, &before, &after)?;
+            }
             if let Some(id) = &advance.remote_run_id {
                 row.remote_run_id = Some(id.clone());
             }
@@ -4802,8 +4820,30 @@ impl Workflows {
             if row.phase != phase::HUMAN {
                 return Err(WorkflowError::conflict("Tamma is no longer waiting for this answer."));
             }
-            if !wait.options.iter().any(|o| o.id == choice) {
+            let review_decision = coding::is_review_decision(wait.reason_code.as_deref());
+            let by_orchestrator = by == crate::orc::asks::BY;
+            // A re-design is the Orchestrator's choice only; it is not on the person's card.
+            let orc_replan = review_decision && by_orchestrator && choice == coding::CHOICE_REPLAN;
+            if !orc_replan && !wait.options.iter().any(|o| o.id == choice) {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
+            }
+            if review_decision {
+                // The Orchestrator decides a stuck review only within its authority (the cell's
+                // settle rules); either way the policy learns who answered.
+                let Some(mut state) = local_coding_state(&row) else {
+                    return Err(WorkflowError::invalid("This review decision is not this computer's to answer."));
+                };
+                if by_orchestrator {
+                    state
+                        .orchestrator_may_decide(&choice, p.note.as_deref())
+                        .map_err(WorkflowError::invalid)?;
+                }
+                state.review_answer_by = Some(
+                    if by_orchestrator { coding::BY_ORCHESTRATOR } else { coding::BY_PERSON }.into(),
+                );
+                row.bookmark_token = Some(
+                    serde_json::to_string(&state).map_err(|e| WorkflowError::invalid(e.to_string()))?,
+                );
             }
             if wait.reason_code.as_deref() == Some(coding::NEEDS_DEBUG) && choice != coding::CHOICE_ABORT {
                 return Err(WorkflowError::invalid("Tamma retries with the root cause once debugging finds it. You can stop the run."));
@@ -4839,7 +4879,13 @@ impl Workflows {
             let reason = wait.reason_code.as_deref();
             let stop_wait = matches!(
                 reason,
-                Some(debug::REPEATING | shell::CANNOT_RUN_COMMANDS | missing_tool::MISSING_TOOL)
+                Some(
+                    debug::REPEATING
+                        | shell::CANNOT_RUN_COMMANDS
+                        | missing_tool::MISSING_TOOL
+                        | coding::REVIEW_STUCK
+                        | coding::ROUND_CAP_REACHED
+                )
             );
             let mut cancel_root = None;
             row.choice_at_ms = Some(now_ms);
@@ -4849,6 +4895,17 @@ impl Workflows {
             row.updated_at_ms = now_ms;
             crate::orc::asks::settled(tx, crate::orc::asks::DEVRUN, &p.run_id)?;
             if stop_wait && choice == coding::CHOICE_ABORT {
+                if review_decision {
+                    // A cancel ends the run without the policy seeing it: recorded here.
+                    let open = local_coding_state(&row).map(|st| st.review_open).unwrap_or_default();
+                    devrun_event(
+                        tx,
+                        "REVIEW.LOOP.RESOLVED",
+                        &row,
+                        json!({"stage": coding::SELF_REVIEW, "on": reason, "decision": "cancel",
+                            "decidedBy": coding::BY_PERSON, "findings": open}),
+                    )?;
+                }
                 cancel_root = Some(root_run_id(tx, &row)?);
             } else if reason == Some(shell::CANNOT_RUN_COMMANDS) {
                 let mut d = store::data(tx, &p.run_id)?;
@@ -4861,7 +4918,10 @@ impl Workflows {
             } else {
                 row.phase = phase::RESPOND.into();
                 row.pending_choice = Some(choice.clone());
-                let forwards = choice == coding::CHOICE_RETRY || choice == coding::CHOICE_MORE_INFO;
+                // A review decision's text is the direction, or the reason for deferring.
+                let forwards = choice == coding::CHOICE_RETRY
+                    || choice == coding::CHOICE_MORE_INFO
+                    || review_decision;
                 if forwards && reason != Some(coding::NEEDS_DEBUG) {
                     row.pending_answer = forwarded_answer;
                 }
@@ -4917,6 +4977,14 @@ impl Workflows {
         let Some(wait) = row.wait.as_ref() else {
             return Ok(false);
         };
+        // A stuck review the Orchestrator can do nothing with (its one direction given, and the
+        // findings only a person may accept) goes to the person at once.
+        if row.kind == "coding"
+            && coding::is_review_decision(wait.reason_code.as_deref())
+            && local_coding_state(row).is_some_and(|s| !s.orchestrator_can_settle())
+        {
+            return Ok(false);
+        }
         let Some(wf) =
             crate::orc::asks::mediating_run(tx, self.has_waker(), row.work_workflow_id.as_deref())?
         else {
@@ -6350,6 +6418,60 @@ pub(crate) fn red_hash(root: &Path, facts: &Facts) -> Option<String> {
             trusted::red_tests_sha256(root, files)
         }
     })
+}
+
+/// The self-review loop's events between two states of a local coding run, named as the cell's
+/// (Tamma PR #743): `REVIEW.LOOP.ROUND_JUDGED` per judged round, `REVIEW.LOOP.RESOLVED` per
+/// decision on a stuck or capped loop, with who decided and what.
+fn review_loop_events(
+    tx: &Connection,
+    row: &DevRunRow,
+    before: &coding::State,
+    after: &coding::State,
+) -> Result<()> {
+    for r in after.review_tried.iter().skip(before.review_tried.len()) {
+        devrun_event(
+            tx,
+            "REVIEW.LOOP.ROUND_JUDGED",
+            row,
+            json!({
+                "stage": coding::SELF_REVIEW, "round": r.round, "verdict": r.verdict,
+                "reason": r.reason, "repeated": r.repeated,
+                "testsCountCheck": r.tests_count_check, "changeCheck": r.change_check,
+            }),
+        )?;
+    }
+    for r in after
+        .review_resolutions
+        .iter()
+        .skip(before.review_resolutions.len())
+    {
+        let deferred = after.review_decision.as_ref().filter(|_| {
+            matches!(
+                r.decision.as_str(),
+                coding::CHOICE_KNOWN_ISSUE | coding::CHOICE_TECH_DEBT
+            )
+        });
+        devrun_event(
+            tx,
+            "REVIEW.LOOP.RESOLVED",
+            row,
+            json!({
+                "stage": coding::SELF_REVIEW,
+                "on": r.on,
+                "decision": r.decision,
+                "decidedBy": r.by,
+                "direction": r.direction,
+                "findings": before.review_open,
+                "tried": before.review_tried,
+                "fixWhen": deferred.map(|d| &d.fix_when),
+                "priority": deferred.and_then(|d| d.priority.as_ref()),
+                "reason": deferred.and_then(|d| d.reason.as_ref()),
+                "assessment": deferred.map(|d| &d.assessment),
+            }),
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
