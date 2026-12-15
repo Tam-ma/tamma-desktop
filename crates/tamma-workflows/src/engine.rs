@@ -207,6 +207,28 @@ fn workflow_checkout(
     })
 }
 
+/// Which effects [`Workflows::cloud_deliver_effects`] runs for a Tamma AI run's change.
+/// What [`Workflows::cloud_deliver_effects`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudDelivered {
+    /// Every effect ran (or a real pull request was opened).
+    Delivered,
+    /// The done checks ran on the commit in this call and failed: nothing was delivered.
+    ChecksFailed(Vec<String>),
+    /// An effect gate was declined, an effect failed, or the run was cancelled.
+    NotDelivered,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudDelivery {
+    /// Push, open a pull request, and merge locally when the pull request stays local.
+    PullRequest,
+    /// Push the reviewed branch only (a Tamma AI `push` stage).
+    Push,
+    /// Merge the reviewed change into its base locally (a Tamma AI `merge` stage).
+    LocalMerge,
+}
+
 /// One stage of a workflow definition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -7289,6 +7311,26 @@ impl Workflows {
 
     /// Seal a local snapshot, using the same reviewed-object pin as the ADL implementation.
     pub fn cloud_commit(&self, wf: &WorkflowRow, turn: &str) -> Result<Value> {
+        self.cloud_commit_checked(wf, turn, None)
+    }
+
+    /// [`Self::cloud_commit`], refusing (a conflict, nothing committed) when the snapshot it
+    /// records, new or reused, is not `expected_tree`: the tree the checks ran on.
+    pub fn cloud_commit_tree(
+        &self,
+        wf: &WorkflowRow,
+        turn: &str,
+        expected_tree: &str,
+    ) -> Result<Value> {
+        self.cloud_commit_checked(wf, turn, Some(expected_tree))
+    }
+
+    fn cloud_commit_checked(
+        &self,
+        wf: &WorkflowRow,
+        turn: &str,
+        expected_tree: Option<&str>,
+    ) -> Result<Value> {
         let ws = self
             .cfg
             .ports
@@ -7338,6 +7380,11 @@ impl Workflows {
         };
         if snap.conflicted || !snap.skipped.is_empty() {
             return Err(WorkflowError::conflict("Incomplete snapshot"));
+        }
+        if expected_tree.is_some_and(|t| t != snap.tree) {
+            return Err(WorkflowError::conflict(
+                "The worktree changed after its checks; nothing was committed.",
+            ));
         }
         let parent = snap.head.as_deref().unwrap_or(&rec.resolved_base_oid);
         let head = if let Some(head) = &cp.reviewed_commit {
@@ -7465,19 +7512,21 @@ impl Workflows {
         Ok((outcome, updated))
     }
 
-    /// Records the latest local reviewer verdict and open issue count for a `tamma-ai.*` run.
+    /// Records the latest local reviewer verdict for a `tamma-ai.*` run, with the findings that
+    /// still need a response (each `{text, severity}`), so the completion check can name them.
     pub fn record_cloud_review(
         &self,
         wf: &WorkflowRow,
         approved: bool,
-        open_comments: usize,
+        open_issues: &[Value],
     ) -> Result<()> {
         self.save_stage_state(
             &wf.workflow_id,
             "cloud_review",
             &json!({
                 "verdict": if approved { "approve" } else { "request_changes" },
-                "open_comments": open_comments,
+                "open_comments": open_issues.len(),
+                "issues": open_issues,
             }),
         )
     }
@@ -7522,6 +7571,41 @@ impl Workflows {
         })
     }
 
+    /// The tree the run's checkout holds now: `None` with no checkout, or when its snapshot
+    /// is conflicted or incomplete. The same snapshot [`Self::cloud_commit`] records.
+    pub fn cloud_checkout_tree(&self, wf: &WorkflowRow) -> Option<String> {
+        let ws = self.cfg.ports.workspace.as_ref()?;
+        let rec = existing_checkout(ws, wf).ok()??;
+        let git = ws.guarded_git(&rec).ok()?;
+        let path = ws.active_path(&rec.worktree_id).ok()?;
+        let s = ws.snapshot_with_git(&git, &path).ok()?;
+        (!s.conflicted && s.skipped.is_empty()).then_some(s.tree)
+    }
+
+    /// The done checks that failed on this change's commit before delivery, and what a Tamma AI
+    /// repair turn is told about them ([`crate::done_gates::premerge_repair_note`]: check
+    /// names, what clears each, unmet criteria by id and text). `None` when they passed, never
+    /// ran, or last ran on another commit than `change`'s head.
+    pub fn cloud_premerge_failure(
+        &self,
+        wf: &WorkflowRow,
+        change: &Value,
+    ) -> Option<(Vec<String>, Option<String>)> {
+        let fresh = self.read(|c| load_workflow(c, &wf.workflow_id)).ok()?;
+        let check = fresh.outputs.get("premerge_check")?;
+        if check["revision"] != change["head"] || check["passed"] != false {
+            return None;
+        }
+        let failed = check["failed_checks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str().map(str::to_owned))
+            .collect();
+        let note = crate::done_gates::premerge_repair_note(check, &fresh.outputs["done_evidence"]);
+        Some((failed, note))
+    }
+
     /// Run the ordinary push and PR effects. A local-only PR result goes through the merge gate.
     pub fn cloud_deliver(
         &self,
@@ -7529,6 +7613,22 @@ impl Workflows {
         change: &Value,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
+        Ok(
+            self.cloud_deliver_effects(wf, change, CloudDelivery::PullRequest, cancelled)?
+                == CloudDelivered::Delivered,
+        )
+    }
+
+    /// Run one delivery of a Tamma AI run's reviewed change: the push and PR effects (see
+    /// [`Self::cloud_deliver`]), the push alone, or a local merge alone. Each runs the same
+    /// done checks on the delivered commit first and asks through the same effect gates.
+    pub fn cloud_deliver_effects(
+        &self,
+        wf: &WorkflowRow,
+        change: &Value,
+        delivery: CloudDelivery,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<CloudDelivered> {
         // The same done checks as a local run, on the delivered commit, before anything is
         // pushed or merged. A failure delivers nothing; the run's completion check then holds
         // it as not done for the person.
@@ -7598,23 +7698,29 @@ impl Workflows {
                     wf_event(tx, "WORKFLOW.PREMERGE.CHECKED", &wf, &wf.status, event_payload)
                 })?;
                 if !passed {
-                    return Ok(false);
+                    return Ok(CloudDelivered::ChecksFailed(result.failed()));
                 }
             }
         }
         let mut previous = None;
-        for (stage_name, action) in [
-            ("push", "effect:git.push"),
-            ("pr", "effect:forge.pr.create"),
-            ("merge", "effect:forge.pr.merge"),
-        ] {
+        let effects: &[(&str, &str)] = match delivery {
+            CloudDelivery::PullRequest => &[
+                ("push", "effect:git.push"),
+                ("pr", "effect:forge.pr.create"),
+                ("merge", "effect:forge.pr.merge"),
+            ],
+            CloudDelivery::Push => &[("push", "effect:git.push")],
+            // With no pull request before it, the merge effect lands the change locally.
+            CloudDelivery::LocalMerge => &[("merge", "effect:forge.pr.merge")],
+        };
+        for &(stage_name, action) in effects {
             let stage = format!(
                 "cloud-{stage_name}-{}",
                 change["head"].as_str().unwrap_or_default()
             );
             loop {
                 if cancelled() {
-                    return Ok(false);
+                    return Ok(CloudDelivered::NotDelivered);
                 }
                 match self.run_effect_for(&wf, &stage, action, Some(change), previous.clone())? {
                     Step::Waiting { .. } => {
@@ -7626,16 +7732,16 @@ impl Workflows {
                     } => {
                         self.save_stage_state(&wf.workflow_id, stage_name, &result)?;
                         if action == "effect:forge.pr.create" && result["mode"] != "local" {
-                            return Ok(true);
+                            return Ok(CloudDelivered::Delivered);
                         }
                         previous = Some(result);
                         break;
                     }
-                    _ => return Ok(false),
+                    _ => return Ok(CloudDelivered::NotDelivered),
                 }
             }
         }
-        Ok(true)
+        Ok(CloudDelivered::Delivered)
     }
 
     /// Opens (or re-reads) a governed approval gate for `action_key` on this stage. Returns
@@ -10989,6 +11095,57 @@ mod tests {
                 ))
             })
             .unwrap()
+    }
+
+    /// What failed before delivery is read from what the delivery's done checks stored, the
+    /// unmet criteria by id and text included, and only for the commit they ran on: a change
+    /// with another head gets neither the failed checks nor the note.
+    #[test]
+    fn a_premerge_failure_is_read_only_for_the_commit_it_checked() {
+        let (_dir, service) = service();
+        let id = run_in(&service, "running", &Value::Null);
+        let check = json!({"revision": "head-new", "passed": false,
+                           "failed_checks": ["tests_on_head", "acceptance"]});
+        let evidence = json!({
+            "criteria": [{"id": "AC-1", "text": "Sorting keeps rows whole.", "evidence": "none"}],
+            "criteria_missing": ["AC-1"],
+        });
+        service
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2), '$.done_evidence', json(?3)) WHERE workflow_id = ?1",
+                    params![id, check.to_string(), evidence.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let wf = service.read(|c| load_workflow(c, &id)).unwrap();
+        let (failed, note) = service
+            .cloud_premerge_failure(&wf, &json!({"head": "head-new"}))
+            .expect("the checked commit's failure");
+        assert_eq!(failed, ["tests_on_head", "acceptance"]);
+        let note = note.expect("a note");
+        assert!(note.contains("- tests_on_head: "), "{note}");
+        assert!(note.contains("- AC-1: Sorting keeps rows whole."), "{note}");
+        assert!(service
+            .cloud_premerge_failure(&wf, &json!({"head": "head-old"}))
+            .is_none());
+        // Checks that passed on this head: a delivery that failed after them failed for
+        // another reason (a push that lost the network), never for its done checks.
+        let passed =
+            json!({"revision": "head-new", "passed": true, "failed_checks": ["tests_on_head"]});
+        service
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2)) WHERE workflow_id = ?1",
+                    params![id, passed.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(service
+            .cloud_premerge_failure(&wf, &json!({"head": "head-new"}))
+            .is_none());
     }
 
     /// Tamma resumes a run only while it is failed with its mark: a run the person cancelled

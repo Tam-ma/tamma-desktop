@@ -18,7 +18,7 @@ use std::time::Duration;
 use tamma_providers::driver::{ApprovalDecision, ApprovalRequest, FnApprovals};
 use tamma_workflows::{engine::WorkflowRow, Workflows};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use tamma_brain_client::protocol::{DocumentKind, ExactCall, Role};
 use tamma_brain_client::{Artifact, CallOutcome, CallStatus, ExactCallExecutor, StepContext};
 use tamma_providers::driver::{valid_tool_name, MAX_ALLOWED_TOOLS};
@@ -32,6 +32,59 @@ use zeroize::Zeroizing;
 
 mod triage;
 
+/// Whether the work's project has a git remote to push to. A project git cannot read, or a
+/// run without a project folder, is an error: never taken as "no remote".
+fn project_has_remote(wf: &WorkflowRow) -> Result<bool, String> {
+    let repo = wf.params["repo_path"]
+        .as_str()
+        .ok_or_else(|| "the work has no project folder".to_owned())?;
+    tamma_git::Git::system()
+        .and_then(|git| crate::workflow_forge::has_git_remote(&git, Path::new(repo)))
+        .map_err(|e| e.to_string())
+}
+
+/// The reason code of the Brain's question once a delivery's done checks failed and the repair
+/// rounds are spent.
+const DONE_CHECKS_FAILED_WAIT: &str = "done_checks_failed";
+
+/// The receipt for a delivery that ran but delivered nothing. Done checks that ran on the
+/// commit in this delivery and failed report their own code, so the Brain sends the change
+/// back to repair rather than retrying a git error. What failed never leaves this computer:
+/// the check names, what clears each and the unmet criteria become the repair turn's check
+/// output, and the note the person sees if the Brain asks them once the repair rounds are
+/// spent.
+fn undelivered(
+    w: &Workflows,
+    wf: &WorkflowRow,
+    change: &Value,
+    delivery: &mut Delivery,
+    result: tamma_workflows::Result<tamma_workflows::engine::CloudDelivered>,
+) -> CallOutcome {
+    use tamma_workflows::engine::CloudDelivered;
+    match result {
+        Ok(CloudDelivered::Delivered) => CallOutcome::default(),
+        Ok(CloudDelivered::ChecksFailed(failed_checks)) => {
+            tracing::warn!(
+                ?failed_checks,
+                "the change failed its done checks before delivery"
+            );
+            if let Some((_, Some(note))) = w.cloud_premerge_failure(wf, change) {
+                if w.keep_live_evidence(&wf.workflow_id, "checks", &note)
+                    .is_none()
+                {
+                    tracing::warn!("could not keep what the done checks say in the run's evidence");
+                }
+                delivery.check_output = Zeroizing::new(note.clone());
+                delivery.done_checks = Some(Zeroizing::new(note));
+            }
+            CallOutcome::failed("git_action.premerge_failed")
+        }
+        // The push range holds a secret file: nothing was sent.
+        Err(e) if e.is_blocked_secret() => CallOutcome::blocked(BLOCKED_SECRET),
+        _ => CallOutcome::failed("git_action.failed"),
+    }
+}
+
 /// Upper bound for one verification command.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
@@ -42,7 +95,15 @@ struct Delivery {
     authors: Vec<tamma_providers::model_kinds::TurnAuthor>,
     verified: bool,
     approved: bool,
+    /// With no recorded change, the worktree tree the verify gate checked (unchanged by the
+    /// checks). Delivery commits only this tree.
+    checked_tree: Option<String>,
     check_output: Zeroizing<String>,
+    /// What the done checks the last delivery attempt failed say (see [`undelivered`]); `None`
+    /// once another delivery attempt starts. Shown only under the Brain's
+    /// `done_checks_failed` question (see [`DaemonExecutor::wait_note`]), which follows that
+    /// failed attempt.
+    done_checks: Option<Zeroizing<String>>,
 }
 
 pub(crate) struct DaemonExecutor {
@@ -306,7 +367,7 @@ impl DaemonExecutor {
             delivery.approved = false;
             delivery.verified = false;
             if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
-                let _ = w.record_cloud_review(wf, false, 0);
+                let _ = w.record_cloud_review(wf, false, &[]);
             }
         }
         // Without a local work run the change and the checks still reach their roles.
@@ -492,8 +553,13 @@ Return a JSON object with:
                     }
                     let review_details =
                         (role == Role::Reviewer).then(|| reviewer_verdict_details(&output));
-                    let verdict = review_details.map(|d| d.map(|(approved, _)| approved));
-                    let open_comments = review_details.flatten().map_or(0, |(_, count)| count);
+                    let verdict = review_details
+                        .as_ref()
+                        .map(|d| d.as_ref().map(|(approved, _)| *approved));
+                    let open_issues = review_details
+                        .flatten()
+                        .map(|(_, open)| open)
+                        .unwrap_or_default();
                     delivery.approved = verdict == Some(Some(true));
                     // A plan this computer could not save would leave the run's tasks unverified
                     // at its completion check: the planning step fails instead of passing.
@@ -509,7 +575,7 @@ Return a JSON object with:
                             &String::from_utf8_lossy(&output),
                         );
                         if role == Role::Reviewer {
-                            let _ = w.record_cloud_review(wf, delivery.approved, open_comments);
+                            let _ = w.record_cloud_review(wf, delivery.approved, &open_issues);
                         } else if plans {
                             let tasks = serde_json::from_slice::<Value>(&output)
                                 .ok()
@@ -590,6 +656,10 @@ Return a JSON object with:
     ) -> CallOutcome {
         delivery.verified = false;
         delivery.approved = false;
+        delivery.checked_tree = None;
+        // What an earlier check or a failed delivery said is stale from here, even when these
+        // checks do not run: a later reviewer or repairer never reads it as this round's.
+        delivery.check_output.clear();
         let confirmed = self.commands();
         if checks.is_empty()
             || checks.len() > 16
@@ -603,6 +673,16 @@ Return a JSON object with:
         let Some(root) = self.worktree.get() else {
             return CallOutcome::blocked("verify_gate.no_workspace");
         };
+        // With a recorded change, the checks run on that commit. Without one (a checks-only
+        // playbook, or one like Lite `issue-to-pr` whose implement stage never commits), they
+        // run on the worktree as it is, and its tree is recorded below for a later delivery.
+        let checkout_tree = || {
+            self.workflows
+                .upgrade()
+                .zip(self.workflow.as_ref())
+                .and_then(|(w, wf)| w.cloud_checkout_tree(wf))
+        };
+        let tree_before = delivery.change.is_none().then(checkout_tree).flatten();
         // What a check may run, read-only, as the step's own shell calls are read.
         let check_policy = tamma_providers::approvals::ReadPolicy {
             commands: confirmed.clone(),
@@ -612,7 +692,7 @@ Return a JSON object with:
         };
         let matches_commit = || match (&delivery.change, self.workflows.upgrade(), &self.workflow) {
             (Some(change), Some(w), Some(wf)) => w.cloud_checkout_matches(wf, change),
-            (None, _, _) => true, // Some playbooks only request checks, with no delivery.
+            (None, _, _) => true,
             _ => false,
         };
         if !matches_commit() {
@@ -622,7 +702,8 @@ Return a JSON object with:
         let mut lint: Option<bool> = None;
         let mut build_ok = true;
         let mut report = String::new();
-        delivery.check_output.clear();
+        // A gate where every requested check was skipped ran nothing: it proves nothing.
+        let mut ran = false;
         for check in checks.iter().take(16) {
             let configured = match check.as_str() {
                 "test" | "tests" => Some(("tests", "test_command")),
@@ -639,6 +720,17 @@ Return a JSON object with:
                     .map(|argv| (family, argv))
             });
             let Some((family, argv)) = configured.or_else(|| check_command(root, check)) else {
+                // A build step is optional: a project without one (a plain Node package) names
+                // no `build_command`, and no default build applies. Nothing runs and nothing
+                // passes: the report says so, and the tests still decide the result. A set but
+                // unreadable command, and every other check, still blocks.
+                if optional_check_unset(check, self.workflow.as_ref()) {
+                    report.push_str(&format!("{}: not configured\n", sanitize_id(check)));
+                    delivery
+                        .check_output
+                        .push_str(&format!("{}: not configured\n", sanitize_id(check)));
+                    continue;
+                }
                 return CallOutcome::blocked("verify_gate.unknown_check");
             };
             if !confirmed.contains(&argv) || ctx.cancel.is_cancelled() {
@@ -668,6 +760,7 @@ Return a JSON object with:
             if !self.allowed_at_level(ctx, &action, level, "Run this project check?") {
                 return CallOutcome::blocked("governance.denied");
             }
+            ran = true;
             let output = run_bounded(root, &argv, ctx, &self.agent_pids);
             let passed = output.passed();
             delivery.check_output.push_str(&output.output_tail);
@@ -691,6 +784,9 @@ Return a JSON object with:
             };
             *slot = Some(slot.unwrap_or(true) && passed);
         }
+        if !ran {
+            return CallOutcome::blocked("verify_gate.nothing_ran");
+        }
         if !matches_commit() {
             return CallOutcome::failed("verify_gate.changed_checkout");
         }
@@ -706,6 +802,13 @@ Return a JSON object with:
                 .as_ref()
                 .is_none_or(|wf| wf.params["lint_command"].is_null())
                 || lint == Some(true));
+        // The tree the checks ran on, for a later delivery to commit; nothing is committed
+        // here, so a checks-only playbook never commits or asks to. A check that changed the
+        // worktree (a non-ignored coverage file, say) leaves it unequal to this tree, so that
+        // delivery refuses (`cloud_commit_tree`) instead of committing an unchecked tree.
+        if delivery.verified && delivery.change.is_none() {
+            delivery.checked_tree = tree_before;
+        }
         CallOutcome {
             status: if ok {
                 CallStatus::Succeeded
@@ -786,7 +889,7 @@ Return a JSON object with:
                 if changed {
                     delivery.verified = false;
                     delivery.approved = false;
-                    let _ = w.record_cloud_review(wf, false, 0);
+                    let _ = w.record_cloud_review(wf, false, &[]);
                 }
                 CallOutcome {
                     status: CallStatus::Succeeded,
@@ -824,9 +927,133 @@ Return a JSON object with:
         }
     }
 
+    /// A Tamma AI delivery stage (protocol v2): `push` sends the reviewed branch to its remote,
+    /// `merge` merges it into its base locally (the fallback when a push or pull request is
+    /// denied). What the stage reports:
+    /// * `denied`: a push in a project with no git remote, or the person refused the review
+    ///   ("Accept the review and deliver this change?"). The run takes its fallback instead of
+    ///   holding for an approval that cannot help.
+    /// * `needs_approval`: the change is not verified and approved yet.
+    /// * `done`: the effect ran.
+    /// * failed (no outcome): the project's remotes could not be read, the effect failed, or
+    ///   its own gate (push / merge) was declined; the run's retry and escalation apply.
+    fn deliver_stage(
+        &self,
+        ctx: &StepContext<'_>,
+        key: &str,
+        delivery: &mut Delivery,
+    ) -> CallOutcome {
+        let denied = |note: &str| CallOutcome {
+            action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Denied),
+            ..CallOutcome::blocked(note)
+        };
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return CallOutcome::blocked("git_action.requires_approval");
+        };
+        if key == "push" {
+            match project_has_remote(wf) {
+                Ok(true) => {}
+                Ok(false) => return denied("git_action.no_remote"),
+                Err(e) => {
+                    // The cause stays in this computer's log; the Brain hears the code only.
+                    tracing::warn!(error = %e, "could not read the project's git remotes");
+                    return CallOutcome::failed("git_action.failed");
+                }
+            }
+        }
+        if !delivery.verified || !delivery.approved {
+            return CallOutcome::blocked("git_action.requires_approval");
+        }
+        if !self.allowed(
+            ctx,
+            "document-type:review",
+            "Accept the review and deliver this change?",
+        ) {
+            return denied("governance.denied");
+        }
+        let change = match self.deliverable_change(ctx, &w, wf, delivery) {
+            Ok(change) => change,
+            Err(outcome) => return *outcome,
+        };
+        let effects = if key == "push" {
+            tamma_workflows::engine::CloudDelivery::Push
+        } else {
+            tamma_workflows::engine::CloudDelivery::LocalMerge
+        };
+        undelivered(
+            &w,
+            wf,
+            &change,
+            delivery,
+            w.cloud_deliver_effects(wf, &change, effects, || ctx.cancel.is_cancelled()),
+        )
+    }
+
+    /// The verified, reviewed change to deliver. A recorded commit is delivered as it is (the
+    /// effect dispatch refuses it if the checkout moved since). With none (the Lite
+    /// `issue-to-pr` implement stage never commits), the worktree is committed here, behind
+    /// the same gate as the explicit `commit` action, and only while it still holds exactly
+    /// the tree the verify gate checked: an edit made after the checks or the review is never
+    /// committed or shipped.
+    fn deliverable_change(
+        &self,
+        ctx: &StepContext<'_>,
+        w: &Workflows,
+        wf: &WorkflowRow,
+        delivery: &mut Delivery,
+    ) -> Result<Value, Box<CallOutcome>> {
+        if let Some(change) = &delivery.change {
+            return Ok(change.clone());
+        }
+        let failed = |why: &str| {
+            tracing::warn!("{why}: nothing is delivered");
+            Box::new(CallOutcome::failed("git_action.failed"))
+        };
+        let Some(checked) = delivery.checked_tree.clone() else {
+            return Err(failed("no verified tree to deliver"));
+        };
+        if w.cloud_checkout_tree(wf).as_deref() != Some(checked.as_str()) {
+            return Err(failed("the worktree changed after its checks"));
+        }
+        if !self.allowed(
+            ctx,
+            "agent-action:implement-task",
+            "Commit the changes in this worktree?",
+        ) {
+            return Err(Box::new(CallOutcome {
+                action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Denied),
+                ..CallOutcome::blocked("governance.denied")
+            }));
+        }
+        // The commit card can wait for the person: the commit itself checks the tree it
+        // records against the checked tree, so an edit made meanwhile is never committed.
+        match w.cloud_commit_tree(
+            wf,
+            &format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq),
+            &checked,
+        ) {
+            Ok(change) => {
+                delivery.change = Some(change.clone());
+                Ok(change)
+            }
+            // A secret file in what the commit records: nothing is committed.
+            Err(e) if e.is_blocked_secret() => Err(Box::new(CallOutcome::blocked(BLOCKED_SECRET))),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not commit the checked work");
+                Err(Box::new(CallOutcome::failed("git_action.failed")))
+            }
+        }
+    }
+
     fn git_action(&self, ctx: &StepContext<'_>, key: &str, delivery: &mut Delivery) -> CallOutcome {
         if key == "sync" {
             return self.sync_branch(ctx, delivery);
+        }
+        if matches!(key, "push" | "merge" | "open_pull_request") {
+            delivery.done_checks = None;
+        }
+        if matches!(key, "push" | "merge") {
+            return self.deliver_stage(ctx, key, delivery);
         }
         if matches!(
             key,
@@ -846,16 +1073,22 @@ Return a JSON object with:
                 {
                     return CallOutcome::blocked("git_action.requires_approval");
                 }
-                if let Some(change) = &delivery.change {
-                    match w.cloud_deliver(wf, change, || ctx.cancel.is_cancelled()) {
-                        Ok(true) => return CallOutcome::default(),
-                        // The push range holds a secret file: nothing was sent.
-                        Err(e) if e.is_blocked_secret() => {
-                            return CallOutcome::blocked(BLOCKED_SECRET)
-                        }
-                        _ => {}
-                    }
-                }
+                let change = match self.deliverable_change(ctx, &w, wf, delivery) {
+                    Ok(change) => change,
+                    Err(outcome) => return *outcome,
+                };
+                return undelivered(
+                    &w,
+                    wf,
+                    &change,
+                    delivery,
+                    w.cloud_deliver_effects(
+                        wf,
+                        &change,
+                        tamma_workflows::engine::CloudDelivery::PullRequest,
+                        || ctx.cancel.is_cancelled(),
+                    ),
+                );
             } else if self.allowed(
                 ctx,
                 "agent-action:implement-task",
@@ -1014,6 +1247,19 @@ impl DaemonExecutor {
 }
 
 impl ExactCallExecutor for DaemonExecutor {
+    /// Under the Brain's `done_checks_failed` question (it follows a delivery whose done
+    /// checks failed), what failed. No other question gets a note.
+    fn wait_note(
+        &self,
+        wait: &tamma_brain_client::protocol::AwaitHumanDirective,
+    ) -> Option<String> {
+        if wait.reason_code.as_deref() != Some(DONE_CHECKS_FAILED_WAIT) {
+            return None;
+        }
+        let delivery = self.delivery.lock().ok()?;
+        delivery.done_checks.as_ref().map(|n| n.to_string())
+    }
+
     fn takes_child(&self, workflow_id: &str) -> bool {
         workflow_id == tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID
             && self.workflows.upgrade().is_some_and(|w| w.devruns_ready())
@@ -1075,7 +1321,11 @@ impl ExactCallExecutor for DaemonExecutor {
             }
             ExactCall::McpTool { .. } => CallOutcome::blocked("mcp_tool.not_approved"),
         };
-        if outcome.status != CallStatus::Succeeded {
+        // A delivery action reported `denied` leaves the review standing: the run's fallback
+        // (the local merge) delivers that same reviewed change.
+        if outcome.status != CallStatus::Succeeded
+            && outcome.action_outcome != Some(tamma_brain_client::protocol::ActionOutcome::Denied)
+        {
             delivery.approved = false;
         }
         outcome
@@ -1331,6 +1581,18 @@ fn sanitize_id(s: &str) -> String {
 }
 
 /// Fixed check table. Returns the check family (`tests` | `lint`) and argv.
+/// The checks a project may not have: only `build` (many projects, a plain Node package or a
+/// script folder, build nothing). Tests always must run; lint already has a default for the
+/// projects the gate knows; any other name is the cell's to get right.
+const OPTIONAL_CHECKS: [&str; 1] = ["build"];
+
+/// Whether `check` is optional and the run names no command for it at all (the parameter is
+/// absent, not merely unreadable).
+fn optional_check_unset(check: &str, wf: Option<&WorkflowRow>) -> bool {
+    OPTIONAL_CHECKS.contains(&check)
+        && wf.is_some_and(|wf| wf.params[format!("{check}_command")].is_null())
+}
+
 fn check_command(root: &Path, check: &str) -> Option<(&'static str, Vec<String>)> {
     let rust = root.join("Cargo.toml").is_file();
     let node = root.join("package.json").is_file();
@@ -1397,38 +1659,71 @@ fn review_approved(doc: &Value) -> Option<bool> {
 
 /// Severities that block delivery whatever the decision says.
 const BLOCKING_SEVERITIES: &[&str] = &["blocking", "critical"];
-/// The lowest severity of each review shape: optional polish on a review that approved.
-const POLISH_SEVERITIES: &[&str] = &["nit", "suggestion", "style"];
 
-fn reviewer_verdict_details(bytes: &[u8]) -> Option<(bool, usize)> {
+/// One open review finding as the completion check keeps it: its text and severity, so the
+/// run's next step can name what to address.
+fn open_issue(issue: &Value) -> Value {
+    let text = match issue {
+        Value::String(s) => s.as_str(),
+        _ => ["description", "text", "title", "message", "summary"]
+            .iter()
+            .find_map(|k| issue[*k].as_str())
+            .unwrap_or_default(),
+    };
+    json!({
+        "text": tamma_core::redact::sanitize(text.trim(), 300),
+        "severity": issue["severity"].as_str().map(|s| s.trim().to_ascii_lowercase()),
+    })
+}
+
+/// The review's decision and the findings that still need a response.
+fn reviewer_verdict_details(bytes: &[u8]) -> Option<(bool, Vec<Value>)> {
     let text = std::str::from_utf8(bytes).ok()?;
     let doc = tamma_workflows::ports::extract_json_object(text)?;
     let issues = doc["issues"].as_array();
-    let severity_in = |i: &Value, set: &[&str]| {
-        i["severity"]
-            .as_str()
-            .is_some_and(|s| set.contains(&s.to_ascii_lowercase().as_str()))
+    // Read as `is_polish_severity` reads polish: any case, surrounding spaces ignored.
+    let blocking = |i: &Value| {
+        i["severity"].as_str().is_some_and(|s| {
+            BLOCKING_SEVERITIES
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(s.trim()))
+        })
     };
     // The pre-audit shape lists blocking findings in `verdict.blockingIssues`: each one is
     // an open comment, and any one blocks approval.
-    let blocking_listed = doc["verdict"]["blockingIssues"]
+    let blocking_listed: Vec<Value> = doc["verdict"]["blockingIssues"]
         .as_array()
-        .map_or(0, Vec::len);
-    if blocking_listed > 0
-        || issues.is_some_and(|list| list.iter().any(|i| severity_in(i, BLOCKING_SEVERITIES)))
-    {
-        return Some((false, issues.map_or(0, Vec::len) + blocking_listed));
-    }
-    let approved = review_approved(&doc)?;
-    // A nit on a review that approved is accepted as optional polish, as in a local run's
-    // completion check. Every other issue, and any issue on a review that did not approve,
-    // still needs a response.
-    let open_comments = issues
         .into_iter()
         .flatten()
-        .filter(|i| !(approved && severity_in(i, POLISH_SEVERITIES)))
-        .count();
-    Some((approved, open_comments))
+        .map(|i| {
+            let mut issue = open_issue(i);
+            if issue["severity"].is_null() {
+                issue["severity"] = json!("blocking");
+            }
+            issue
+        })
+        .collect();
+    if !blocking_listed.is_empty() || issues.is_some_and(|list| list.iter().any(blocking)) {
+        let mut open: Vec<Value> = issues.into_iter().flatten().map(open_issue).collect();
+        open.extend(blocking_listed);
+        return Some((false, open));
+    }
+    let approved = review_approved(&doc)?;
+    // Polish on a review that approved is optional, with the same severities a local run's
+    // completion check accepts (`tamma_workflows::completion::POLISH_SEVERITIES`). Every
+    // other issue, and any issue on a review that did not approve, still needs a response.
+    let open = issues
+        .into_iter()
+        .flatten()
+        .filter(|i| {
+            !(approved
+                && i["severity"]
+                    .as_str()
+                    .is_some_and(tamma_workflows::completion::is_polish_severity))
+        })
+        .map(open_issue)
+        .collect();
+    Some((approved, open))
 }
 
 #[cfg(test)]
@@ -2387,13 +2682,15 @@ mod tests {
             reviewer_verdict_details(
                 br#"{"verdict":"approve","issues":[{"severity":"minor","description":"nit"}]}"#
             ),
-            Some((true, 1))
+            Some((true, vec![]))
         );
     }
 
     #[test]
     fn the_audited_review_shapes_are_read_and_the_old_ones_still_are() {
-        let details = |json: &str| reviewer_verdict_details(json.as_bytes());
+        let details = |json: &str| {
+            reviewer_verdict_details(json.as_bytes()).map(|(approved, open)| (approved, open.len()))
+        };
         // plan-review and the triage reviews: the Review shape.
         assert_eq!(
             details(
@@ -2422,7 +2719,7 @@ mod tests {
             details(
                 r#"{"issues":[{"severity":"style"},{"severity":"minor"}],"summary":{"decision":"APPROVE","text":"t"}}"#
             ),
-            Some((true, 1))
+            Some((true, 0))
         );
         assert_eq!(
             details(r#"{"issues":[],"summary":{"decision":"REQUEST_CHANGES","text":"t"}}"#),
@@ -2446,7 +2743,9 @@ mod tests {
 
     #[test]
     fn a_review_approves_only_when_every_decision_it_states_approves() {
-        let details = |json: &str| reviewer_verdict_details(json.as_bytes());
+        let details = |json: &str| {
+            reviewer_verdict_details(json.as_bytes()).map(|(approved, open)| (approved, open.len()))
+        };
         // The step sends both the compiled brief and the appended contract, so a reply can
         // carry several decision slots. Disagreement or an unknown value is no decision.
         for conflicting in [
@@ -2480,7 +2779,9 @@ mod tests {
 
     #[test]
     fn pre_audit_blocking_issues_block_and_count_as_open_comments() {
-        let details = |json: &str| reviewer_verdict_details(json.as_bytes());
+        let details = |json: &str| {
+            reviewer_verdict_details(json.as_bytes()).map(|(approved, open)| (approved, open.len()))
+        };
         assert_eq!(
             details(
                 r#"{"issues":[],"verdict":{"decision":"APPROVE","blockingIssues":["Missing auth check"]}}"#
@@ -2502,17 +2803,20 @@ mod tests {
 
     #[test]
     fn a_nit_on_an_approved_review_is_not_an_open_comment() {
-        let details = |json: &str| reviewer_verdict_details(json.as_bytes());
+        let details = |json: &str| {
+            reviewer_verdict_details(json.as_bytes()).map(|(approved, open)| (approved, open.len()))
+        };
         assert_eq!(
             details(r#"{"verdict":"approve","issues":[{"id":"ISSUE-1","severity":"nit"}]}"#),
             Some((true, 0))
         );
-        // Every other issue next to it still counts, including an unlabelled one.
+        // Every other issue next to it still counts, including an unlabelled one. `minor`
+        // is polish too, as in a local run's completion check.
         assert_eq!(
             details(
                 r#"{"verdict":"approve","issues":[{"severity":"nit"},{"severity":"minor"},{"severity":"major"},{"description":"no severity"}]}"#
             ),
-            Some((true, 3))
+            Some((true, 2))
         );
         // A nit on a review that did not approve still needs a response.
         assert_eq!(
@@ -2524,6 +2828,38 @@ mod tests {
                 r#"{"verdict":"approve","issues":[{"severity":"nit"},{"severity":"blocking"}]}"#
             ),
             Some((false, 2))
+        );
+    }
+
+    #[test]
+    fn the_open_review_findings_keep_their_text_and_severity() {
+        let (approved, open) = reviewer_verdict_details(
+            br#"{"verdict":"approve","issues":[{"severity":"Minor","description":"Rename x."},{"severity":" MAJOR ","description":"Handle an empty grid."},{"title":"No severity given."}]}"#,
+        )
+        .unwrap();
+        assert!(approved);
+        assert_eq!(
+            open,
+            vec![
+                json!({"text":"Handle an empty grid.","severity":"major"}),
+                json!({"text":"No severity given.","severity":null}),
+            ]
+        );
+        // A padded or capitalised `blocking` still blocks an approval.
+        for severity in [" blocking", "Blocking ", " CRITICAL\n"] {
+            let reply = json!({"verdict":"approve","issues":[{"severity":severity,"description":"Drops rows."}]});
+            let (approved, open) = reviewer_verdict_details(reply.to_string().as_bytes()).unwrap();
+            assert!(!approved, "{severity:?}");
+            assert_eq!(open.len(), 1, "{severity:?}");
+        }
+        let (approved, open) = reviewer_verdict_details(
+            br#"{"issues":[],"verdict":{"decision":"APPROVE","blockingIssues":["Missing auth check"]}}"#,
+        )
+        .unwrap();
+        assert!(!approved);
+        assert_eq!(
+            open,
+            vec![json!({"text":"Missing auth check","severity":"blocking"})]
         );
     }
 
@@ -2657,6 +2993,259 @@ mod tests {
                 CallStatus::Succeeded
             );
         }
+    }
+
+    fn lone_step(stage: &str) -> tamma_brain_client::protocol::StepDirective {
+        tamma_brain_client::protocol::StepDirective {
+            step_id: format!("{stage}-1"),
+            step_seq: 1,
+            stage_id: stage.into(),
+            pack_version: "p@1".into(),
+            workflow_version: "1".into(),
+            role: Role::Implementer,
+            recommended_tier: tamma_brain_client::protocol::ModelTier::Balanced,
+            compiled_brief: String::new(),
+            acceptance_checks: vec![],
+            exact_calls: vec![],
+            max_retries: 1,
+            directive_hash: "0".repeat(64),
+            expires_at_ms: 0,
+            watermark_id: String::new(),
+        }
+    }
+
+    /// What failed before delivery shows only under the Brain's `done_checks_failed` question.
+    /// A later question (a commit approval, a failed step) never shows it, and each delivery
+    /// attempt drops it, so a later `done_checks_failed` question never shows an older note.
+    #[test]
+    fn the_done_checks_note_shows_only_under_its_question_and_until_the_next_delivery() {
+        use tamma_brain_client::protocol::{AwaitHumanDirective, HumanWaitKind};
+        let exec = DaemonExecutor::new(
+            None,
+            None,
+            Weak::new(),
+            None,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let wait = |reason: &str| AwaitHumanDirective {
+            wait_id: "w".into(),
+            step_seq: 9,
+            stage_id: "merge_local".into(),
+            kind: HumanWaitKind::Escalation,
+            reason_code: Some(reason.into()),
+            question: "?".into(),
+            options: vec![],
+            action_key: None,
+            expires_at_ms: 0,
+            questions: vec![],
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        for key in ["push", "merge", "open_pull_request"] {
+            let directive = lone_step(key);
+            let ctx = StepContext {
+                run_id: "run-1",
+                depth: 0,
+                directive: &directive,
+                cancel: &cancel,
+            };
+            exec.delivery.lock().unwrap().done_checks = Some(Zeroizing::new("WHAT-FAILED".into()));
+            assert_eq!(
+                exec.wait_note(&wait("done_checks_failed")).as_deref(),
+                Some("WHAT-FAILED")
+            );
+            for other in [
+                "action_needs_approval",
+                "stage_exhausted",
+                "retries_exhausted",
+            ] {
+                assert_eq!(exec.wait_note(&wait(other)), None, "{other}");
+            }
+            let mut no_reason = wait("done_checks_failed");
+            no_reason.reason_code = None;
+            assert_eq!(exec.wait_note(&no_reason), None);
+            exec.execute(
+                &ctx,
+                &ExactCall::GitAction {
+                    action_key: key.into(),
+                },
+            );
+            assert_eq!(exec.wait_note(&wait("done_checks_failed")), None, "{key}");
+        }
+    }
+
+    /// The verify gate drops the earlier check output (a failed delivery's note included) even
+    /// when its checks do not run, so the next reviewer or repairer never reads it as this
+    /// round's.
+    #[test]
+    fn a_verify_gate_that_does_not_run_leaves_no_stale_check_output() {
+        let exec = DaemonExecutor::new(
+            None,
+            None,
+            Weak::new(),
+            None,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let directive = lone_step("verify");
+        let ctx = StepContext {
+            run_id: "run-1",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+        exec.delivery.lock().unwrap().check_output = Zeroizing::new("OLD-NOTE".into());
+        let outcome = exec.execute(
+            &ctx,
+            &ExactCall::VerifyGate {
+                gate_id: "g1".into(),
+                required_checks: vec!["tests".into()],
+            },
+        );
+        assert_eq!(outcome.status, CallStatus::Blocked);
+        assert!(exec.delivery.lock().unwrap().check_output.is_empty());
+    }
+
+    /// A Lite `push` / `merge` stage delivers nothing before the change is verified and
+    /// approved (`needs_approval`, and neither a gate nor an effect is reached). A push in a
+    /// project whose remotes git cannot read fails; it is never taken as "no remote". A push
+    /// in a project with no remote is `denied`, so the run takes its local-merge fallback.
+    #[test]
+    fn delivery_stages_refuse_unready_work_and_unreadable_remotes() {
+        use tamma_brain_client::protocol::ActionOutcome;
+        let dir = tempfile::tempdir().unwrap();
+        let wf = Arc::new(
+            tamma_workflows::Workflows::open(
+                tamma_workflows::WorkflowsConfig::new(
+                    dir.path().into(),
+                    tamma_core::agent_pids::AgentPidRegistry::new(),
+                ),
+                Arc::new(|_| Ok(())),
+            )
+            .unwrap(),
+        );
+        tamma_workflows::tutorial::testing::seed_finished(dir.path()).unwrap();
+        wf.governance_dial_set(serde_json::json!({"value": 100}), "test")
+            .unwrap();
+        let git = |repo: &Path, args: &[&str]| {
+            tamma_git::Git::system()
+                .unwrap()
+                .cmd(repo)
+                .args(args)
+                .run()
+                .unwrap();
+        };
+        let with_remote = tempfile::tempdir().unwrap();
+        git(with_remote.path(), &["init", "-q"]);
+        git(
+            with_remote.path(),
+            &["remote", "add", "origin", "/nowhere/origin.git"],
+        );
+        let no_remote = tempfile::tempdir().unwrap();
+        git(no_remote.path(), &["init", "-q"]);
+        let not_a_repo = tempfile::tempdir().unwrap();
+        let exec_for = |repo_path: Value| {
+            let row = WorkflowRow {
+                workflow_id: "wf-1".into(),
+                definition_id: "tamma-ai.issue-to-pr".into(),
+                definition_version: 1,
+                issue_id: "issue-1".into(),
+                project_id: "project-1".into(),
+                correlation_id: "c-1".into(),
+                status: "running".into(),
+                stage_index: 0,
+                generation: 1,
+                dry_run: false,
+                params: serde_json::json!({ "repo_path": repo_path }),
+                graph: Vec::new(),
+                accepted: Default::default(),
+                outputs: Default::default(),
+                escalation: None,
+                occurrence_id: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            };
+            DaemonExecutor::new(
+                None,
+                None,
+                Arc::downgrade(&wf),
+                Some(row),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let directive = tamma_brain_client::protocol::StepDirective {
+            step_id: "push-1".into(),
+            step_seq: 1,
+            stage_id: "push".into(),
+            pack_version: "p@1".into(),
+            workflow_version: "1".into(),
+            role: Role::Implementer,
+            recommended_tier: tamma_brain_client::protocol::ModelTier::Fast,
+            compiled_brief: String::new(),
+            acceptance_checks: vec![],
+            exact_calls: vec![],
+            max_retries: 1,
+            directive_hash: "0".repeat(64),
+            expires_at_ms: 0,
+            watermark_id: String::new(),
+        };
+        let ctx = StepContext {
+            run_id: "run-1",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+        let call = |key: &str| ExactCall::GitAction {
+            action_key: key.into(),
+        };
+        let repo_json = |p: &Path| serde_json::json!(p.to_str().unwrap());
+
+        // Not verified, not approved, or neither: nothing is delivered, and the person's
+        // review gate is never asked (it would report `governance.denied`).
+        for (verified, approved) in [(false, false), (true, false), (false, true)] {
+            for key in ["push", "merge"] {
+                let exec = exec_for(repo_json(with_remote.path()));
+                {
+                    let mut d = exec.delivery.lock().unwrap();
+                    d.verified = verified;
+                    d.approved = approved;
+                }
+                let out = exec.execute(&ctx, &call(key));
+                assert_eq!(
+                    out.status,
+                    CallStatus::Blocked,
+                    "{key} {verified} {approved}"
+                );
+                assert_eq!(
+                    out.note.as_deref(),
+                    Some("git_action.requires_approval"),
+                    "{key} {verified} {approved}"
+                );
+                assert_eq!(
+                    tamma_brain_client::derive_action_outcome(&out),
+                    Some(ActionOutcome::NeedsApproval),
+                    "{key} {verified} {approved}"
+                );
+            }
+        }
+
+        // Remotes git cannot read (not a repository, or no project folder): the push fails.
+        for repo_path in [repo_json(not_a_repo.path()), Value::Null] {
+            let out = exec_for(repo_path.clone()).execute(&ctx, &call("push"));
+            assert_eq!(out.status, CallStatus::Failed, "{repo_path}");
+            assert_eq!(
+                out.note.as_deref(),
+                Some("git_action.failed"),
+                "{repo_path}"
+            );
+            assert_eq!(out.action_outcome, None, "{repo_path}");
+        }
+
+        // No remote: denied, so the run falls back to the local merge.
+        let out = exec_for(repo_json(no_remote.path())).execute(&ctx, &call("push"));
+        assert_eq!(out.status, CallStatus::Blocked);
+        assert_eq!(out.note.as_deref(), Some("git_action.no_remote"));
+        assert_eq!(out.action_outcome, Some(ActionOutcome::Denied));
     }
 
     #[test]
@@ -2884,4 +3473,5 @@ mod tests {
     mod probe816;
     mod shell_approvals;
     mod triage_run;
+    mod verify_optional_checks;
 }

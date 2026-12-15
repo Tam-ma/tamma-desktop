@@ -660,6 +660,36 @@ fn ready_to_merge(wf: &WorkflowRow, checks: &[Check], waiting: bool) -> Option<V
     })
 }
 
+/// Review severities that are optional polish: a finding at one of these needs no response
+/// (unless it was escalated). Local review rounds and a `tamma-ai.*` run's cloud reviewer read
+/// this one list, so the same comment never blocks one completion check and passes the other.
+pub const POLISH_SEVERITIES: &[&str] = &["minor", "nit", "suggestion", "style"];
+
+/// Whether `severity` (any case, surrounding spaces ignored) is in [`POLISH_SEVERITIES`].
+/// A local review round can only carry `blocking`, `major`, `minor` or `nit`: the review
+/// document's schema (`documents/schemas.rs`) rejects any other value. `suggestion` and
+/// `style` come only from a cloud reviewer's reply.
+pub fn is_polish_severity(severity: &str) -> bool {
+    POLISH_SEVERITIES
+        .iter()
+        .any(|polish| polish.eq_ignore_ascii_case(severity.trim()))
+}
+
+/// One open review finding as a line: its text, then its severity when it has one.
+fn review_issue_line(issue: &Value) -> String {
+    let text = ["text", "description", "title", "message"]
+        .iter()
+        .find_map(|k| issue[*k].as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or("A review comment with no text");
+    let line = match issue["severity"].as_str() {
+        Some(severity) => format!("{text} ({severity})"),
+        None => text.to_owned(),
+    };
+    tamma_core::redact::sanitize(&line, 300)
+}
+
 /// Findings without a substantive reply, excluding follow-ups and rounds the person
 /// or settler superseded by accepting a later review of the same stage.
 pub(crate) fn unanswered_review_issues(reviews: &[Value]) -> Vec<(&Value, &Value)> {
@@ -688,7 +718,7 @@ pub(crate) fn unanswered_review_issues(reviews: &[Value]) -> Vec<(&Value, &Value
             continue;
         }
         for issue in review["issues"].as_array().into_iter().flatten().rev() {
-            let requires_response = !matches!(issue["severity"].as_str(), Some("minor" | "nit"))
+            let requires_response = !issue["severity"].as_str().is_some_and(is_polish_severity)
                 || issue["escalated"] == true;
             if requires_response
                 && !review["responses"]
@@ -1154,10 +1184,14 @@ pub(crate) fn commit_decision(
         if !skipped_due_to_override.is_empty() {
             local["skipped_due_to_override"] = json!(skipped_due_to_override);
         }
+        // Gates skipped until earlier checks pass measured nothing: they never replace the
+        // evidence an earlier check measured.
+        let checked = verification["counts"]["checked"] != false;
         payload["verification"] = verification;
         tx.execute(
-            "UPDATE workflows SET outputs = json_set(outputs, '$.done_evidence', json(?2)) WHERE workflow_id = ?1",
-            params![wf.workflow_id, local.to_string()],
+            "UPDATE workflows SET outputs = json_set(outputs, '$.done_evidence', json(?2))
+             WHERE workflow_id = ?1 AND (?3 OR json_extract(outputs, '$.done_evidence') IS NULL)",
+            params![wf.workflow_id, local.to_string(), checked],
         )?;
     }
     record(tx, wf, &payload)?;
@@ -3312,11 +3346,25 @@ impl Workflows {
             ))
         })?;
         let reviews = history.as_array().map(Vec::as_slice).unwrap_or_default();
-        let mut open_comments = unanswered_review_issues(reviews).len();
+        let unanswered = unanswered_review_issues(reviews);
+        let mut open_comments = unanswered.len();
+        // What each open comment says, so the next step names the work: a local round's
+        // findings, then the findings a `tamma-ai.*` run's cloud reviewer left open.
+        let mut review_open: Vec<String> = unanswered
+            .iter()
+            .map(|(_, issue)| review_issue_line(issue))
+            .collect();
         let cloud_open_comments = if wf.definition_id.starts_with("tamma-ai.") && reviews.is_empty()
         {
-            wf.outputs
-                .get("cloud_review")
+            let cloud = wf.outputs.get("cloud_review");
+            review_open.extend(
+                cloud
+                    .and_then(|r| r["issues"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .map(review_issue_line),
+            );
+            cloud
                 .and_then(|r| r["open_comments"].as_u64())
                 .and_then(|n| usize::try_from(n).ok())
                 .unwrap_or(0)
@@ -3792,7 +3840,7 @@ impl Workflows {
                 check(end, "A stage was skipped or still has active work."),
             ),
             Check::new(DoneGate::Tasks, tasks).with_open(tasks_open),
-            Check::new(DoneGate::Review, review),
+            Check::new(DoneGate::Review, review).with_open(review_open),
             Check::new(DoneGate::TestsOnBase, tests),
             Check::new(DoneGate::Landed, check(landed, &landed_reason)),
             Check::new(
@@ -4436,6 +4484,30 @@ mod tests {
             .map(|(_, issue)| issue["id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, ["unknown", "missing"]);
+    }
+
+    #[test]
+    fn polish_findings_need_no_response_whatever_the_reviewer_called_them() {
+        // The cloud reviewer's polish list and this one are the same list.
+        let reviews = vec![
+            json!({"kind": "diff", "stage": "diff_review", "verdict": "approve",
+            "issues": [{"id":"P1","severity":"minor"}, {"id":"P2","severity":"Nit"},
+                {"id":"P3","severity":"suggestion"}, {"id":"P4","severity":"style"},
+                {"id":"P5","severity":"style","escalated":true}, {"id":"M1","severity":"major"},
+                {"id":"B1","severity":"blocking"}, {"id":"U1"}]}),
+        ];
+        let ids: Vec<_> = unanswered_review_issues(&reviews)
+            .into_iter()
+            .map(|(_, i)| i["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["P5", "M1", "B1", "U1"]);
+        assert!(POLISH_SEVERITIES.iter().all(|s| is_polish_severity(s)));
+        assert!(!is_polish_severity("major") && !is_polish_severity("blocking"));
+        // A reviewer's padding or case does not change what a finding is.
+        for padded in [" minor", "nit ", " Style\n", "\tSUGGESTION"] {
+            assert!(is_polish_severity(padded), "{padded:?}");
+        }
+        assert!(!is_polish_severity(" major ") && !is_polish_severity(""));
     }
 
     #[test]

@@ -53,3 +53,198 @@ fn cycle_fan_in_distinguishes_an_unfinished_child_from_a_terminal_halt() {
         assert_eq!(child_ended_short(&state, "child"), short);
     }
 }
+
+/// A v2 run of `stages` whose delivery (`merge_local`, last) fails its done checks every time,
+/// routed by `on_fail` and `max_loops` and starting with `loops` backward jumps already spent.
+/// Returns the stages the mock sent the run through, and the decision it stopped on.
+fn failing_deliveries(
+    stages: &[(&str, Role, Vec<ExactCall>)],
+    on_fail: &[(&str, &str)],
+    max_loops: u32,
+    loops: u32,
+) -> (Vec<StepDirective>, Value) {
+    let ctx = Ctx {
+        ledger: SeatLedger::default(),
+        marker: Arc::new("M".into()),
+        state: Arc::new(Mutex::new(State::default())),
+    };
+    let mut st = State::default();
+    let playbook: Vec<StepDirective> = stages
+        .iter()
+        .enumerate()
+        .map(|(i, (stage, role, calls))| directive("M", i as u32 + 1, stage, *role, calls.clone()))
+        .collect();
+    let routes = PlaybookRoutes {
+        on_fail: on_fail
+            .iter()
+            .map(|(v, t)| ((*v).to_owned(), (*t).to_owned()))
+            .collect(),
+        max_loops,
+    };
+    st.runs.insert(
+        "run".into(),
+        RunState {
+            token: "tok".into(),
+            protocol_v2: true,
+            playbook,
+            routes,
+            loop_count: loops,
+            ..RunState::default()
+        },
+    );
+    let mut ran = Vec::new();
+    let (mut stage, mut seq) = ("merge_local".to_owned(), stages.len() as u32);
+    for _ in 0..64 {
+        let receipt = if stage == "merge_local" {
+            json!({"status":"failed","notes":"git_action.premerge_failed","action_key":"merge"})
+        } else {
+            json!({"status":"succeeded"})
+        };
+        let token = st.runs["run"].token.clone();
+        let body = json!({"run_token":token,"step_seq":seq,"stage_id":stage,"receipt":receipt});
+        let (code, reply) = next_step(&ctx, &mut st, &body);
+        assert_eq!(code, 200, "{reply}");
+        let decision = reply["decision"].clone();
+        if decision["kind"] != "execute" {
+            return (ran, decision);
+        }
+        let step: StepDirective = serde_json::from_value(decision["body"].clone()).unwrap();
+        (stage, seq) = (step.stage_id.clone(), step.step_seq);
+        ran.push(step);
+    }
+    panic!("the run never stopped: {ran:?}");
+}
+
+fn ids(steps: &[StepDirective]) -> Vec<&str> {
+    steps.iter().map(|s| s.stage_id.as_str()).collect()
+}
+
+/// As the cell (tamma-brain #42): `issue-to-pr` sends a change that failed its done checks to
+/// `repair`, where its `verify` stage sends a failure. Each round costs two loops (back to
+/// repair, and repair's pass back to verify), so `max_loops` 4 allows two rounds; the third
+/// failure asks the person.
+#[test]
+fn failed_done_checks_go_where_verify_sends_failures_until_max_loops() {
+    let stages = [
+        ("implement", Role::Implementer, vec![]),
+        ("verify", Role::Tester, vec![]),
+        ("review", Role::Reviewer, vec![]),
+        ("merge_local", Role::Implementer, vec![]),
+    ];
+    let (ran, stop) = failing_deliveries(&stages, &[("verify", "repair")], 4, 0);
+    assert_eq!(
+        ids(&ran),
+        [
+            "repair",
+            "verify",
+            "review",
+            "merge_local",
+            "repair",
+            "verify",
+            "review",
+            "merge_local"
+        ]
+    );
+    assert_eq!(ran[0].role, Role::Repairer);
+    assert_eq!(stop["kind"], "await_human", "{stop}");
+    assert_eq!(stop["body"]["reason_code"], "done_checks_failed", "{stop}");
+    // Loops the run spent earlier count against the same budget.
+    let (ran, stop) = failing_deliveries(&stages, &[("verify", "repair")], 4, 3);
+    assert_eq!(ids(&ran), ["repair", "verify", "review", "merge_local"]);
+    assert_eq!(stop["body"]["reason_code"], "done_checks_failed", "{stop}");
+    let (ran, stop) = failing_deliveries(&stages, &[("verify", "repair")], 4, 4);
+    assert!(ran.is_empty(), "{ran:?}");
+    assert_eq!(stop["body"]["reason_code"], "done_checks_failed", "{stop}");
+}
+
+/// `bugfix-fast` sends it to `fix`, its own stage before `check`: the round reissues that
+/// stage as the playbook has it and costs one loop, so `max_loops` 3 allows three rounds.
+#[test]
+fn failed_done_checks_in_bugfix_fast_go_back_to_fix() {
+    let fix_calls = vec![ExactCall::GitAction {
+        action_key: "commit".into(),
+    }];
+    let stages = [
+        ("reproduce", Role::Implementer, vec![]),
+        ("fix", Role::Implementer, fix_calls.clone()),
+        ("check", Role::Tester, vec![]),
+        ("merge_local", Role::Implementer, vec![]),
+    ];
+    let (ran, stop) = failing_deliveries(&stages, &[("check", "fix")], 3, 0);
+    assert_eq!(ids(&ran), ["fix", "check", "merge_local"].repeat(3));
+    assert_eq!(ran[0].role, Role::Implementer);
+    assert_eq!(ran[0].exact_calls, fix_calls);
+    assert_eq!(stop["body"]["reason_code"], "done_checks_failed", "{stop}");
+}
+
+/// With no verify stage that routes a failure back, failed done checks are an ordinary failed
+/// delivery: the person is asked as for any other, and no repair stage is made up.
+#[test]
+fn failed_done_checks_without_a_verify_route_are_an_ordinary_failed_delivery() {
+    let stages = [
+        ("implement", Role::Implementer, vec![]),
+        ("verify", Role::Tester, vec![]),
+        ("merge_local", Role::Implementer, vec![]),
+    ];
+    // No routes at all, and a route whose verify stage is not before the delivery.
+    for (stages, on_fail) in [
+        (&stages[..], &[][..]),
+        (&stages[2..], &[("verify", "repair")][..]),
+    ] {
+        let (ran, stop) = failing_deliveries(stages, on_fail, 4, 0);
+        assert!(ran.is_empty(), "{ran:?}");
+        assert_eq!(stop["kind"], "await_human", "{stop}");
+        assert_eq!(stop["body"]["reason_code"], "stage_exhausted", "{stop}");
+    }
+}
+
+/// A target the playbook lists after its verify stage costs two loops a round, as `repair`
+/// does in the cell (its pass jumps back to verify): `max_loops` 4 allows two rounds. The
+/// stage is reissued as the playbook has it.
+#[test]
+fn a_target_after_its_verify_stage_costs_two_loops_a_round() {
+    let repair_calls = vec![ExactCall::GitAction {
+        action_key: "status".into(),
+    }];
+    let stages = [
+        ("implement", Role::Implementer, vec![]),
+        ("verify", Role::Tester, vec![]),
+        ("repair", Role::Repairer, repair_calls.clone()),
+        ("review", Role::Reviewer, vec![]),
+        ("merge_local", Role::Implementer, vec![]),
+    ];
+    let (ran, stop) = failing_deliveries(&stages, &[("verify", "repair")], 4, 0);
+    let rounds = ran.iter().filter(|s| s.stage_id == "merge_local").count();
+    assert_eq!(rounds, 2, "{:?}", ids(&ran));
+    assert_eq!(ran[0].stage_id, "repair");
+    assert_eq!(ran[0].exact_calls, repair_calls);
+    assert_eq!(stop["body"]["reason_code"], "done_checks_failed", "{stop}");
+}
+
+/// As the cell, the last verify stage before the delivery decides where the change goes, not
+/// an earlier one.
+#[test]
+fn the_last_verify_stage_before_the_delivery_routes_it() {
+    let stages = [
+        ("implement", Role::Implementer, vec![]),
+        ("check", Role::Tester, vec![]),
+        ("verify", Role::Tester, vec![]),
+        ("merge_local", Role::Implementer, vec![]),
+    ];
+    let (ran, _) = failing_deliveries(&stages, &[("check", "fix"), ("verify", "repair")], 2, 0);
+    assert_eq!(ids(&ran)[..3], ["repair", "verify", "merge_local"]);
+}
+
+/// A target the playbook does not list is made as a repair turn under the name the verify
+/// stage routes to.
+#[test]
+fn an_unlisted_target_keeps_its_own_name() {
+    let stages = [
+        ("reproduce", Role::Implementer, vec![]),
+        ("check", Role::Tester, vec![]),
+        ("merge_local", Role::Implementer, vec![]),
+    ];
+    let (ran, _) = failing_deliveries(&stages, &[("check", "fix")], 2, 0);
+    assert_eq!(ids(&ran)[..3], ["fix", "check", "merge_local"]);
+    assert_eq!(ran[0].role, Role::Repairer);
+}
