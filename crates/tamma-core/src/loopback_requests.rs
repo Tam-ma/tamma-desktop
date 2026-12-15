@@ -8,9 +8,9 @@
 //! bounded without dropping a request that has arrived:
 //!
 //! * Its own thread accepts connections as they come, so a burst never fills the kernel's
-//!   backlog (which macOS caps at 128) and refuses the browser's connect. On Unix it sleeps in
-//!   `poll` until a connection is waiting, so the kernel wakes it for the first one of a burst;
-//!   it never naps on a timer that a busy computer stretches (Windows naps a millisecond). A pass takes at most
+//!   backlog (which macOS caps at 128) and refuses the browser's connect. On Unix it waits in
+//!   `poll`, so the kernel wakes it for the first connection of a burst rather than a timer
+//!   that a busy computer stretches (Windows naps a millisecond). A pass takes at most
 //!   [`ACCEPTS_PER_PASS`] of them, so a flood can't keep a pass from ending, and the caller's stop
 //!   flag and deadline are looked at between passes.
 //! * Every connection held is read before any is let go, so a request sent whole is handed back
@@ -44,9 +44,14 @@ pub const MAX_HEAD_BYTES: usize = 8192;
 /// The listen backlog asked for (the system may give less: macOS caps it at 128).
 pub const BACKLOG: i32 = 1024;
 
-/// How long the accepting thread naps when every place in the budget is taken, or (on Windows,
-/// which has no wait here) when nothing is waiting.
+/// How long the accepting thread naps when every place in the budget is taken, after an accept
+/// or `poll` error, or (on Windows, which has no wait here) when nothing is waiting.
 const ACCEPT_NAP: Duration = Duration::from_millis(1);
+
+/// On Unix, the longest the accepting thread waits in `poll` before it looks at its stop flag
+/// again, and so the longest a drop waits for it. A connection ends the wait at once.
+#[cfg(unix)]
+const STOP_CHECK_MS: u16 = 50;
 
 /// Accepted connections waiting for a pass; past this the accepting thread waits, and new
 /// connections wait in the kernel's backlog. The shared budget bounds them too, with every other
@@ -129,30 +134,37 @@ impl Held {
 /// The thread that accepts connections for a [`RequestHeads`], and how to stop it.
 struct Acceptor {
     stop: Arc<AtomicBool>,
-    /// Dropping it hangs up the thread's end, waking it from its wait for a connection.
-    #[cfg(unix)]
-    wake: Option<std::os::unix::net::UnixStream>,
     thread: Option<JoinHandle<()>>,
 }
 
-/// Waits until a connection is waiting on `listener` or `woken` is hung up (or readable).
-/// Blocking in `poll`, the thread is woken by the kernel when the first connection of a burst
-/// arrives, however busy the computer is with other work; a timed nap is not (macOS coalesces
-/// short timers and the scheduler may run the thread late), and a burst then fills the backlog.
+/// Waits until a connection is waiting on `listener`, or at most [`STOP_CHECK_MS`]. Blocking in
+/// `poll`, the thread is woken by the kernel when the first connection of a burst arrives,
+/// however busy the computer is with other work; a timed nap is not (macOS coalesces short
+/// timers and the scheduler may run the thread late), and a burst then fills the backlog.
 #[cfg(unix)]
-fn wait_for_connection(listener: &TcpListener, woken: &std::os::unix::net::UnixStream) {
+fn wait_for_connection(listener: &TcpListener) {
     use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
     use std::os::fd::AsFd;
-    let mut fds = [
-        PollFd::new(listener.as_fd(), PollFlags::POLLIN),
-        PollFd::new(woken.as_fd(), PollFlags::POLLIN),
-    ];
-    // An error (EINTR, say) returns to the loop, which looks at the stop flag and tries again.
-    let _ = poll(&mut fds, PollTimeout::NONE);
+    let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+    let polled = poll(&mut fds, PollTimeout::from(STOP_CHECK_MS));
+    if let Some(nap) = nap_after_poll(polled) {
+        std::thread::sleep(nap);
+    }
+}
+
+/// What the thread does after `poll` returns, before it looks at its stop flag and accepts
+/// again: a connection, the timeout and a signal (`EINTR`) go straight back; any other error
+/// naps [`ACCEPT_NAP`] first, so an error that persists can't spin the thread.
+#[cfg(unix)]
+fn nap_after_poll(polled: nix::Result<i32>) -> Option<Duration> {
+    match polled {
+        Ok(_) | Err(nix::errno::Errno::EINTR) => None,
+        Err(_) => Some(ACCEPT_NAP),
+    }
 }
 
 #[cfg(not(unix))]
-fn wait_for_connection(_listener: &TcpListener, _woken: &()) {
+fn wait_for_connection(_listener: &TcpListener) {
     std::thread::sleep(ACCEPT_NAP);
 }
 
@@ -193,16 +205,13 @@ impl RequestHeads {
         cap: usize,
         budget: Arc<Budget>,
     ) -> std::io::Result<Self> {
-        // Not blocking, so the thread looks at its stop flag at least every `ACCEPT_NAP`, and a
-        // drop never waits on a connection that may not come.
+        // Not blocking, so the thread never waits in `accept` for a connection that may not
+        // come: it waits in `wait_for_connection`, which ends within `STOP_CHECK_MS` on Unix
+        // (`ACCEPT_NAP` elsewhere), and then looks at its stop flag.
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, accepted) = sync_channel(ACCEPTED_QUEUE);
         let stopped = stop.clone();
-        #[cfg(unix)]
-        let (wake, woken) = std::os::unix::net::UnixStream::pair()?;
-        #[cfg(not(unix))]
-        let woken = ();
         let thread = std::thread::Builder::new()
             .name("loopback-accept".into())
             .spawn(move || {
@@ -223,7 +232,7 @@ impl RequestHeads {
                         // budget can use it, and wait for the next connection.
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             drop(taken);
-                            wait_for_connection(&listener, &woken);
+                            wait_for_connection(&listener);
                         }
                         // Out of descriptors, say: release the place and nap briefly.
                         Err(_) => {
@@ -240,8 +249,6 @@ impl RequestHeads {
             accepted,
             acceptor: Acceptor {
                 stop,
-                #[cfg(unix)]
-                wake: Some(wake),
                 thread: Some(thread),
             },
         })
@@ -310,14 +317,11 @@ impl RequestHeads {
 impl Drop for RequestHeads {
     fn drop(&mut self) {
         self.acceptor.stop.store(true, Ordering::SeqCst);
-        // Hangs up the thread's end of the pair: a thread waiting for a connection wakes.
-        #[cfg(unix)]
-        drop(self.acceptor.wake.take());
         // A sender blocked on a full queue sees the queue gone.
         let (_, empty) = sync_channel(0);
         drop(std::mem::replace(&mut self.accepted, empty));
-        // The accepting thread sees the stop flag once woken (or within a nap) and closes the
-        // listener.
+        // The accepting thread sees the stop flag once its wait ends (within `STOP_CHECK_MS`
+        // on Unix, a nap elsewhere) and closes the listener.
         let _ = self.acceptor.thread.take().map(JoinHandle::join);
     }
 }
@@ -667,8 +671,8 @@ mod tests {
         );
     }
 
-    /// The accepting thread waits for a connection with no timeout (on Unix): a drop with none
-    /// ever coming must still wake it, or the drop never returns.
+    /// The accepting thread waits in `poll` for a connection that never comes: a drop still
+    /// ends it (the wait gives up within `STOP_CHECK_MS` and the thread sees the stop flag).
     #[test]
     fn dropping_wakes_a_thread_waiting_for_a_connection_that_never_comes() {
         let (l, _addr) = listener();
@@ -684,6 +688,19 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(10)).is_ok(),
             "the drop is still waiting for the accepting thread"
         );
+    }
+
+    /// After `poll`: a connection, the timeout or a signal go straight back to the loop; any
+    /// other error naps first, so one that persists can't spin the accepting thread.
+    #[cfg(unix)]
+    #[test]
+    fn a_poll_error_other_than_a_signal_naps_before_the_next_try() {
+        use nix::errno::Errno;
+        assert_eq!(nap_after_poll(Ok(1)), None);
+        assert_eq!(nap_after_poll(Ok(0)), None);
+        assert_eq!(nap_after_poll(Err(Errno::EINTR)), None);
+        assert_eq!(nap_after_poll(Err(Errno::EBADF)), Some(ACCEPT_NAP));
+        assert_eq!(nap_after_poll(Err(Errno::ENOMEM)), Some(ACCEPT_NAP));
     }
 
     #[test]
