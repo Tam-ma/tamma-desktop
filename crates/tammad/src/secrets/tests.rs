@@ -219,6 +219,20 @@ async fn deliver_file(f: &Fx, who: Caller, value: &str) -> PathBuf {
     PathBuf::from(out["file"].as_str().unwrap())
 }
 
+/// Reads a delivery pipe the way one command does, on its own thread and with a deadline: a
+/// read that never ends fails the test instead of hanging it (and the runtime's shutdown).
+#[cfg(unix)]
+async fn read_pipe(path: PathBuf) -> std::io::Result<String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::fs::read_to_string(path));
+    });
+    tokio::time::timeout(Duration::from_secs(30), rx)
+        .await
+        .expect("the read of the delivery pipe never ended")
+        .unwrap()
+}
+
 async fn deleted_soon(path: &Path) -> bool {
     for _ in 0..200 {
         if std::fs::symlink_metadata(path).is_err() {
@@ -255,10 +269,7 @@ async fn file_is_owner_only_read_once_and_gone_right_after() {
         0o300
     );
     // The one consuming command reads it ...
-    let p = path.clone();
-    let read = tokio::task::spawn_blocking(move || std::fs::read_to_string(p))
-        .await
-        .unwrap();
+    let read = read_pipe(path.clone()).await;
     assert_eq!(read.unwrap(), "file-marker-value-0001");
     // ... and it is gone at once: a second command gets nothing.
     assert!(deleted_soon(&path).await);
@@ -292,10 +303,7 @@ async fn without_a_turn_the_file_is_gone_right_after_its_one_read() {
     who.turn_id = None;
     who.owner = format!("agent:attempt-1@{}", root("m1"));
     let path = deliver_file(&f, who, "no-turn-marker-value-03").await;
-    let p = path.clone();
-    let read = tokio::task::spawn_blocking(move || std::fs::read_to_string(p))
-        .await
-        .unwrap();
+    let read = read_pipe(path.clone()).await;
     assert_eq!(read.unwrap(), "no-turn-marker-value-03");
     assert!(
         deleted_soon(&path).await,
@@ -791,4 +799,103 @@ fn a_failed_delete_is_retried_by_the_sweep() {
     f.svc.sweep();
     assert!(!path.exists());
     assert!(!stuck().lock().unwrap().iter().any(|p| p == &path));
+}
+
+/// Runs `give_up` against a delivery pipe while a command is already blocked opening it, and
+/// returns what that command read. The read runs on its own thread with a deadline, so a reader
+/// left waiting fails the test instead of hanging it. A reader that arrives only after the pipe
+/// is gone (a slow thread) proves nothing, so that round is run again.
+#[cfg(unix)]
+fn read_while_given_up(give_up: impl Fn(&Path)) -> String {
+    for _ in 0..20 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pipe");
+        fifo::create(&path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(std::fs::read_to_string(p));
+        });
+        // Let the reader reach its blocking open first.
+        std::thread::sleep(Duration::from_millis(200));
+        give_up(&path);
+        let read = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a command already waiting on the pipe was left blocked");
+        assert!(
+            std::fs::symlink_metadata(&path).is_err(),
+            "the pipe is gone afterwards"
+        );
+        match read {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            other => return other.unwrap(),
+        }
+    }
+    panic!("the reader never reached the pipe before it was removed");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_waiting_command_gets_end_of_file_when_the_writer_gives_up() {
+    // The writer's time is up before it ever opened the pipe: the command that is already
+    // waiting gets end-of-file and nothing else, never the value and never a hang.
+    let read = read_while_given_up(|path| {
+        fifo::serve(
+            path.to_path_buf(),
+            SecretValue::new("given-up-marker-value-04").unwrap(),
+            Instant::now(),
+        );
+    });
+    assert_eq!(read, "");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_waiting_command_gets_end_of_file_when_the_delivery_is_withdrawn() {
+    // Release, turn end, the consuming call finishing and the sweep all delete through
+    // `remove`: a command already waiting on the pipe must be let go, with nothing to read.
+    let read = read_while_given_up(remove);
+    assert_eq!(read, "");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_withdrawn_delivery_is_never_written_even_to_a_reader_that_opened_meanwhile() {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    // The writer is waiting for a reader. The delivery is withdrawn, and while it is being
+    // deleted the pipe has a reader (as `remove` holds one): the writer may open it then, but
+    // must close it without writing the value.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pipe");
+    fifo::create(&path).unwrap();
+    fifo::serve(
+        path.clone(),
+        SecretValue::new("withdrawn-marker-value-05").unwrap(),
+        Instant::now() + Duration::from_secs(60),
+    );
+    fifo::withdraw(&path);
+    let mut reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+        .unwrap();
+    // The writer opens it within its 20 ms poll, then deletes the name.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::symlink_metadata(&path).is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "the writer never opened the pipe"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Give a writer that would write the time to do it, then look.
+    std::thread::sleep(Duration::from_millis(300));
+    let mut got = Vec::new();
+    match reader.read_to_end(&mut got) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        Err(e) => panic!("{e}"),
+    }
+    assert!(got.is_empty(), "a withdrawn delivery was written");
 }
