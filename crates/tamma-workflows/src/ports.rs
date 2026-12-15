@@ -2274,15 +2274,12 @@ pub fn resolve_program(program: &str, cwd: &Path, path: &str) -> Result<PathBuf,
         return allowed(as_path);
     }
     #[cfg(windows)]
-    let exts: Vec<String> = {
-        let mut e = vec![String::new()];
-        e.extend(tool_path::launchable_pathext(
-            tool_path::var_os("PATHEXT")
-                .as_deref()
-                .and_then(std::ffi::OsStr::to_str),
-        ));
-        e
-    };
+    let exts = windows_exts(
+        program,
+        tool_path::var_os("PATHEXT")
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str),
+    );
     #[cfg(not(windows))]
     let exts: Vec<String> = vec![String::new()];
     // A folder of the path that holds a program it may not run is skipped, and the search goes
@@ -2317,6 +2314,28 @@ pub fn resolve_program(program: &str, cwd: &Path, path: &str) -> Result<PathBuf,
         }
     }
     Err(refused.unwrap_or_else(|| format!("`{program}` was not found on the system path")))
+}
+
+/// The suffixes a Windows search tries after a program's name, in order, as `cmd.exe` does. A
+/// name without a launchable extension never matches as it is: Node puts an extension-less
+/// `npm` shell script next to `npm.cmd`, and Windows cannot start that script.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_exts(program: &str, pathext: Option<&str>) -> Vec<String> {
+    let launchable = tamma_core::tool_path::launchable_pathext(pathext);
+    let has_ext = Path::new(program)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|ext| {
+            launchable
+                .iter()
+                .any(|l| l.trim_start_matches('.').eq_ignore_ascii_case(ext))
+        });
+    let mut exts = Vec::new();
+    if has_ext {
+        exts.push(String::new());
+    }
+    exts.extend(launchable);
+    exts
 }
 
 #[cfg(unix)]
@@ -4591,6 +4610,25 @@ mod tests {
         // Named, a program only in such a folder on the path is refused, not reported missing.
         assert!(resolve_program("tool", &other, &open.display().to_string())
             .is_err_and(|e| e.starts_with("refused") && e.contains("anyone can write")));
+    }
+
+    /// On Windows a check that names `npm` runs `npm.cmd`, never the extension-less shell
+    /// script Node installs beside it; a name that has a launchable extension is tried as it is.
+    #[test]
+    fn a_windows_search_never_tries_a_name_without_a_launchable_extension() {
+        let pathext = Some(".COM;.EXE;.BAT;.CMD");
+        let exts = windows_exts("npm", pathext);
+        assert!(!exts.iter().any(String::is_empty), "{exts:?}");
+        assert_eq!(exts.first().map(String::as_str), Some(".com"));
+        assert!(exts.iter().any(|e| e == ".cmd"), "{exts:?}");
+        for named in ["npm.cmd", "node.EXE"] {
+            let exts = windows_exts(named, pathext);
+            assert_eq!(exts.first().map(String::as_str), Some(""), "{named}");
+        }
+        // A dot in a name is not an extension unless Windows can launch it.
+        assert!(!windows_exts("my.tool", pathext)
+            .iter()
+            .any(String::is_empty));
     }
 
     #[test]

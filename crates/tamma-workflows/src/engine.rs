@@ -7181,9 +7181,51 @@ impl Workflows {
         title: &str,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
+        self.authorize_cloud_action_inner(workflow, action, None, title, cancelled)
+    }
+
+    /// The project's checks pinned at the run's base commit, as a local stage turn pins them
+    /// ([`Self::approval_policy`]): a confirmed check whose script, hooks or files an agent
+    /// changed since then no longer matches its pin. `None` without a managed checkout.
+    pub fn cloud_check_pin(
+        &self,
+        wf: &WorkflowRow,
+    ) -> Option<tamma_providers::project_checks::ProjectChecks> {
+        let ws = self.cfg.ports.workspace.as_ref()?;
+        let record = existing_checkout(ws, wf).ok().flatten()?;
+        crate::check_pin::for_run(ws, &record)
+    }
+
+    /// [`Self::authorize_cloud_action`] for an action the rules classified from what one
+    /// concrete call would do, at the level they gave it (a confirmed project check is
+    /// `test.run` at 30; an unconfirmed command `shell.run.local` at 85). Every other rule is
+    /// the action's own, as in [`crate::policy::decide_at_level`]: the dial, the tutorial, a
+    /// locked action or a floor, and a level at `ALWAYS_HUMAN` always asks.
+    pub fn authorize_cloud_action_at_level(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        action: &str,
+        level: u8,
+        title: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool> {
+        self.authorize_cloud_action_inner(workflow, action, Some(level), title, cancelled)
+    }
+
+    fn authorize_cloud_action_inner(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        action: &str,
+        level: Option<u8>,
+        title: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool> {
+        let decide = |c: &Connection| match level {
+            None => crate::policy::decide(c, action),
+            Some(level) => crate::policy::decide_at_level(c, action, level),
+        };
         let Some(wf) = workflow else {
-            return self
-                .read(|c| Ok(crate::policy::decide(c, action)?.decision == Decision::Automated));
+            return self.read(|c| Ok(decide(c)?.decision == Decision::Automated));
         };
         if cancelled()
             || !self.read(|c| {
@@ -7194,7 +7236,9 @@ impl Workflows {
             return Ok(false);
         }
         // Locally generated per invocation: an approval cannot authorize a second child or step.
-        match self.action_gate(wf, &new_id(), action, title)? {
+        let gate =
+            self.action_gate_inner(wf, &new_id(), action, title, None, None, false, None, level)?;
+        match gate {
             None => Ok(true),
             Some(Step::Waiting { bookmark_id, .. }) => loop {
                 if cancelled() {
@@ -7207,9 +7251,7 @@ impl Workflows {
                     }
                     Some(b) => {
                         return Ok(b.response.is_some_and(|r| r["decision"] == "accept")
-                            && self.read(|c| {
-                                Ok(crate::policy::decide(c, action)?.decision != Decision::Denied)
-                            })?)
+                            && self.read(|c| Ok(decide(c)?.decision != Decision::Denied))?)
                     }
                     None => return Ok(false),
                 }
@@ -7950,6 +7992,7 @@ impl Workflows {
                 wf,
                 stage_id,
                 action_key,
+                level,
                 &resolved,
                 &gate_bookmark,
                 &now,
