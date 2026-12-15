@@ -704,6 +704,13 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         1,
         "{result}"
     );
+    // The spec flow commits the epic and story files: WORKFLOW.SPEC_DOCS.WRITTEN.
+    let spec = wf.workflow_start(json!({"definition_id": "adl.spec", "issue_id": "ISSUE-SPEC", "project_id": "proj", "repo_path": repo_s, "title": "Invoice export"}), "local:test").unwrap();
+    assert_eq!(
+        h.events_of(tamma_workflows::spec_docs::WRITTEN_EVENT).len(),
+        1,
+        "{spec}"
+    );
     drop(wf);
     // The wake was recorded with no host to run it; mark it as cut off mid-turn.
     rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite"))

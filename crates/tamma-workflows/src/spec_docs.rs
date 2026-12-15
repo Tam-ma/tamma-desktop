@@ -27,6 +27,8 @@ use crate::Workflows;
 pub const STAGE_ID: &str = "docs";
 /// The governed action: the step commits model-written (reviewed and accepted) text on the
 /// run's branch, so it is a repository commit (`repo.commit`), asked at that level.
+/// Emitted once the epic and story files are committed.
+pub const WRITTEN_EVENT: &str = "WORKFLOW.SPEC_DOCS.WRITTEN";
 pub const ACTION_KEY: &str = crate::git_commit_push::COMMIT_KEY;
 
 /// Where the spec flow writes its files, relative to the repository root.
@@ -342,7 +344,7 @@ impl Workflows {
         self.tx(|tx| {
             crate::engine::wf_event(
                 tx,
-                "WORKFLOW.SPEC_DOCS.WRITTEN",
+                WRITTEN_EVENT,
                 wf,
                 "running",
                 json!({"stage_id": stage_id, "files": written.len(), "worktree_id": rec.worktree_id}),
