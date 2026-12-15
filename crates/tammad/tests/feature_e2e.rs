@@ -1814,6 +1814,9 @@ struct LiteTwist {
     /// Lowers the dial like `deny_commit`, but while the commit card waits, writes a file into
     /// the run's worktree, then accepts the card.
     edit_at_commit_card: bool,
+    /// The repair turn's edits (a change sent back from delivery is repaired). Without them the
+    /// repair turn changes nothing.
+    repair_files: Option<Value>,
     /// The project's test also writes a non-ignored file (like coverage output).
     check_writes_file: bool,
 }
@@ -1839,7 +1842,8 @@ fn run_worktrees(home: &Home) -> Vec<PathBuf> {
 /// checks; `deny_commit` lowers the dial so committing the work asks the person, who refuses
 /// that card; `checks_only` drops every stage after `verify`. A run that reports a failed step
 /// or a governance denial, or that the completion check holds as not done, is returned as it
-/// stands (the cell or the person would settle it).
+/// stands (the cell or the person would settle it). A run the Brain holds for the person is
+/// returned too, with the waits shown to the person under `brain_pending`.
 async fn lite_delivery_run(
     origin: bool,
     review: Value,
@@ -1857,6 +1861,8 @@ async fn lite_delivery_run(
         stages.truncate(verify + 1);
     }
     mock.set_playbook("issue-to-pr", stages, MARKER);
+    // As `issue-to-pr` 1.1.0 routes it: `verify` sends a failure to `repair`; `max_loops` 4.
+    mock.set_playbook_routes("issue-to-pr", &[("verify", "repair")], 4);
     let home = Home::new();
     let mut verify = "const value = require('fs').readFileSync('change.txt','utf8');
                   require('node:assert/strict').equal(value,'LITE-DELIVERY-MARKER');"
@@ -1897,11 +1903,16 @@ async fn lite_delivery_run(
     let mut c = client(&daemon).await;
     let registered = call(&mut c, "project.add", json!({"path":repo})).await;
     let id = registered["project_id"].as_str().unwrap();
+    let repair_rule = match &twist.repair_files {
+        Some(files) => json!({"match":"## repair","files":files}),
+        None => json!({"match":"## repair","reply":{"summary":MARKER}}),
+    };
     fake_provider::register_pair(
         &mut c,
         home.dir.path(),
         id,
         json!({"rules":[
+            repair_rule,
             {"match":"## clarify","reply":{"summary":MARKER}},
             {"match":"## plan","reply":{"summary":MARKER}},
             {"match":"## implement","files":implemented},
@@ -1960,18 +1971,24 @@ async fn lite_delivery_run(
                     accept(&mut c, task, &format!("accept-{id}")).await;
                 }
             }
-            let run = status(&mut c, workflow).await;
-            let stopped = mock
-                .receipts()
-                .iter()
-                .any(|r| r["status"] == "failed" || r["notes"] == "governance.denied");
+            let mut run = status(&mut c, workflow).await;
+            // A change that failed its done checks is sent back to repair: not a stop.
+            let stopped = mock.receipts().iter().any(|r| {
+                (r["status"] == "failed" && r["notes"] != "git_action.premerge_failed")
+                    || r["notes"] == "governance.denied"
+            });
+            let pending = call(&mut c, "brain.run.pending", json!({})).await;
+            let waiting = pending["count"].as_u64().unwrap_or(0) > 0;
+            if waiting {
+                run["brain_pending"] = pending["pending"].clone();
+            }
             // The completion check's "not done" card is the person's: the run stops there.
             let held = inbox["tasks"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|t| t["subject"]["kind"] == "not_done");
-            if run["status"] != "running" || stopped || held {
+            if run["status"] != "running" || stopped || held || waiting {
                 break run;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2154,21 +2171,99 @@ async fn a_checks_only_playbook_never_commits_or_asks_to() {
     assert!(delivery_receipts(&receipts).is_empty(), "{receipts:?}");
 }
 
+/// The repair turns of a run, from the fake provider's call log.
+fn repair_prompts(home: &Home) -> Vec<String> {
+    std::fs::read_to_string(home.dir.path().join("calls.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|c| c["prompt"].as_str().map(str::to_owned))
+        .filter(|p| p.contains("## repair\nConfidential brief"))
+        .collect()
+}
+
 /// The done checks run again on the commit before the local merge. When they fail (here the
 /// project's test needs a file the commit leaves out), nothing lands and the merge reports
-/// that true reason, `git_action.premerge_failed`, not a generic git failure.
+/// that true reason, `git_action.premerge_failed`. The run does not stop for the person: the
+/// Brain sends it back to repair, whose turn reads what failed (the check names and what
+/// clears each, never command output), and the repaired change is verified, reviewed and
+/// merged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_lite_merge_whose_done_checks_fail_reports_why() {
+async fn a_lite_change_that_fails_its_done_checks_is_repaired_then_merged() {
+    let twist = LiteTwist {
+        fail_premerge: true,
+        // The repair tracks the file the clean commit was missing.
+        repair_files: Some(json!({".gitignore": ""})),
+        ..LiteTwist::default()
+    };
+    let (run, receipts, repo, home) =
+        lite_delivery_run(false, json!({"verdict":"approve"}), twist).await;
+    assert!(
+        receipts
+            .iter()
+            .any(|r| r["status"] == "failed" && r["notes"] == "git_action.premerge_failed"),
+        "{receipts:?}"
+    );
+    let delivery = delivery_receipts(&receipts);
+    let last = delivery.last().unwrap();
+    assert_eq!(last["action_key"], "merge", "{receipts:?}");
+    assert_eq!(last["action_outcome"], "done", "{receipts:?}");
+    assert_eq!(
+        git(&repo, &["show", "main:change.txt"]),
+        "LITE-DELIVERY-MARKER",
+        "{run}"
+    );
+    let repairs = repair_prompts(&home);
+    assert_eq!(repairs.len(), 1, "{repairs:?}");
+    let note = &repairs[0];
+    assert!(
+        note.contains("Tamma's done checks failed on this change before delivery"),
+        "{note}"
+    );
+    assert!(note.contains("- tests_on_head: "), "{note}");
+    assert!(run.get("brain_pending").is_none(), "{run}");
+}
+
+/// When the repairs do not fix it and the checks keep failing, the Brain asks the person once
+/// the loop budget is spent (`max_loops` 4: two rounds of two loops each, as the cell counts
+/// them). The question the person sees carries what failed, added on this computer; the Brain
+/// never received it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lite_change_still_failing_its_done_checks_asks_the_person_with_what_failed() {
     let twist = LiteTwist {
         fail_premerge: true,
         ..LiteTwist::default()
     };
-    let (run, receipts, repo, _home) =
+    let (run, receipts, repo, home) =
         lite_delivery_run(false, json!({"verdict":"approve"}), twist).await;
-    let last = receipts.last().unwrap();
-    assert_eq!(last["status"], "failed", "{receipts:?}");
-    assert_eq!(last["notes"], "git_action.premerge_failed", "{receipts:?}");
+    let failures = receipts
+        .iter()
+        .filter(|r| r["notes"] == "git_action.premerge_failed")
+        .count();
+    assert_eq!(failures, 3, "{receipts:?}");
+    let repairs = repair_prompts(&home);
+    assert_eq!(repairs.len(), 2);
     assert_eq!(git(&repo, &["show", "main:change.txt"]), "before", "{run}");
+    let waits = run["brain_pending"].as_array().cloned().unwrap_or_default();
+    assert_eq!(waits.len(), 1, "{run}");
+    assert_eq!(waits[0]["reason_code"], "done_checks_failed", "{run}");
+    let question = waits[0]["question"].as_str().unwrap();
+    assert!(
+        question.contains("Allow one more repair round?"),
+        "{question}"
+    );
+    assert!(
+        question.contains("Tamma's done checks failed on this change before delivery"),
+        "{question}"
+    );
+    assert!(question.contains("- tests_on_head: "), "{question}");
+    // What failed stayed on this computer: no receipt carries it.
+    assert!(
+        receipts
+            .iter()
+            .all(|r| !r.to_string().contains("tests_on_head")),
+        "{receipts:?}"
+    );
 }
 
 /// The commit card can wait for the person. A file written into the worktree while it waits is
