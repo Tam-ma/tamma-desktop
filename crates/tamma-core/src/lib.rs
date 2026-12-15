@@ -39,6 +39,7 @@ pub mod tamma_ports;
 pub mod tool_folders;
 pub mod tool_path;
 pub mod unattended;
+pub mod version_check;
 pub mod win_path;
 
 pub use agent_pids::AGENT_SESSION_ENV;
