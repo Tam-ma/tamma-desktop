@@ -110,7 +110,7 @@ async fn decide_at_75_after(
     change(&wt);
     let workflows = Arc::downgrade(&w.wf);
     let mut out = Vec::new();
-    for &(edits, command) in cases {
+    for (i, &(edits, command)) in cases.iter().enumerate() {
         let cancel = CancellationToken::new();
         let policy = &policies[usize::from(edits)];
         let request = bash(command);
@@ -119,7 +119,7 @@ async fn decide_at_75_after(
                 decide_tool_call(&workflows, Some(&row), policy, Some(&wt), &cancel, &request)
             })
         });
-        out.push((format!("{command} (edits={edits})"), decision, gated));
+        out.push((format!("case #{i} (edits={edits})"), decision, gated));
     }
     out
 }
@@ -136,7 +136,11 @@ async fn a_confirmed_check_in_a_step_runs_at_dial_75_without_a_gate() {
     ];
     for (case, decision, gated) in decide_at_75(&cases).await {
         assert!(!gated, "{case} asked the person");
-        assert!(decision.is_allow(), "{case}: {decision:?}");
+        assert!(
+            decision.is_allow(),
+            "{case}: allowed={}",
+            decision.is_allow()
+        );
     }
 }
 
@@ -185,7 +189,11 @@ async fn a_changed_confirmed_check_is_refused_and_an_unpinned_one_asks() {
     }
     for (case, decision, gated) in decide_at_75_after(&cases, false, |_| {}).await {
         assert!(gated, "{case} with no pin did not ask the person");
-        assert!(!decision.is_allow(), "{case}: {decision:?}");
+        assert!(
+            !decision.is_allow(),
+            "{case}: allowed={}",
+            decision.is_allow()
+        );
     }
 }
 
@@ -201,7 +209,11 @@ async fn a_step_command_above_the_dial_still_asks_the_person() {
     ];
     for (case, decision, gated) in decide_at_75(&cases).await {
         assert!(gated, "{case} did not ask the person");
-        assert!(!decision.is_allow(), "{case}: {decision:?}");
+        assert!(
+            !decision.is_allow(),
+            "{case}: allowed={}",
+            decision.is_allow()
+        );
     }
 }
 
@@ -219,7 +231,11 @@ async fn a_refused_or_out_of_scope_step_command_is_denied_without_a_gate() {
     ];
     for (case, decision, gated) in decide_at_75(&cases).await {
         assert!(!gated, "{case} asked the person");
-        assert!(!decision.is_allow(), "{case}: {decision:?}");
+        assert!(
+            !decision.is_allow(),
+            "{case}: allowed={}",
+            decision.is_allow()
+        );
     }
 }
 
@@ -265,7 +281,11 @@ async fn a_tester_step_with_a_shell_starts_at_dial_75_without_a_gate() {
             exec.execute(&ctx, &call)
         })
     });
-    assert!(!gated, "the tester step asked the person: {outcome:?}");
+    assert!(
+        !gated,
+        "the tester step asked the person: {:?}",
+        outcome.status
+    );
     assert_ne!(outcome.note.as_deref(), Some("governance.denied"));
 }
 
@@ -355,9 +375,13 @@ async fn verify_at_75(change: impl Fn(&Path)) -> (CallOutcome, bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_verify_gate_runs_an_unchanged_confirmed_check_at_dial_75_without_asking() {
     let (outcome, gated) = verify_at_75(|_| {}).await;
-    assert!(!gated, "the verify gate asked the person: {outcome:?}");
+    assert!(
+        !gated,
+        "the verify gate asked the person: {:?}",
+        outcome.status
+    );
     assert_ne!(outcome.note.as_deref(), Some("governance.denied"));
-    assert_ne!(outcome.status, CallStatus::Blocked, "{outcome:?}");
+    assert_ne!(outcome.status, CallStatus::Blocked, "{:?}", outcome.note);
 }
 
 /// Security review: the verify gate's action must match what runs. A confirmed check whose
@@ -372,7 +396,11 @@ async fn the_verify_gate_refuses_a_confirmed_check_whose_pinned_script_changed()
         .unwrap();
     })
     .await;
-    assert!(!gated, "a changed check reached a gate: {outcome:?}");
+    assert!(
+        !gated,
+        "a changed check reached a gate: {:?}",
+        outcome.status
+    );
     assert_eq!(
         (outcome.status, outcome.note.as_deref()),
         (CallStatus::Blocked, Some("governance.denied"))
@@ -449,12 +477,17 @@ async fn a_verify_gate_skips_the_missing_build_and_gates_and_runs_each_check_at_
         .first()
         .map(|a| String::from_utf8_lossy(&a.bytes).into_owned())
         .unwrap_or_default();
-    assert!(!gated, "the verify gate asked the person: {outcome:?}");
+    assert!(
+        !gated,
+        "the verify gate asked the person: {:?}",
+        outcome.status
+    );
     assert_ne!(outcome.note.as_deref(), Some("verify_gate.nothing_ran"));
     assert_eq!(
         outcome.status,
         CallStatus::Succeeded,
-        "{outcome:?} {report}"
+        "{:?} {report}",
+        outcome.note
     );
     assert_eq!(
         (outcome.tests_passed, outcome.lint_passed),
@@ -556,11 +589,16 @@ async fn an_editing_steps_confirmed_check_runs_through_execute_without_a_gate() 
             exec.execute(&ctx, &call)
         })
     });
-    assert!(!gated, "the confirmed check asked the person: {outcome:?}");
+    assert!(
+        !gated,
+        "the confirmed check asked the person: {:?}",
+        outcome.status
+    );
     assert_eq!(
         w.account.decisions(),
         [ApprovalDecision::AllowOnce],
-        "the agent's `npm run test` was not allowed: {outcome:?}"
+        "the agent's confirmed check was not allowed: {:?}",
+        outcome.status
     );
 }
 
@@ -581,14 +619,14 @@ fn each_refusal_names_its_reason() {
             &bash(command),
         ) {
             ApprovalDecision::Deny { reason } => reason,
-            other => panic!("{command}: {other:?}"),
+            ApprovalDecision::AllowOnce => panic!("a command expected to be refused was allowed"),
         };
     assert!(reason(&edit, "cat .env").contains("secret file"));
     assert!(reason(&read_only, "cargo test").contains("Outside the approved project"));
     let elevated = reason(&edit, "sudo ls");
     assert!(
         elevated.contains("only a person may allow this"),
-        "{elevated}"
+        "an elevated command was refused for another reason"
     );
     std::fs::write(
         wt.join("package.json"),
@@ -598,7 +636,7 @@ fn each_refusal_names_its_reason() {
     let changed = reason(&edit, "npm run test");
     assert!(
         changed.contains("the project's test script changed in this run"),
-        "{changed}"
+        "a changed check was refused for another reason"
     );
 
     // Any call, not only `Bash`.
@@ -620,7 +658,9 @@ fn each_refusal_names_its_reason() {
             &request,
         ) {
             ApprovalDecision::Deny { reason } => reason,
-            other => panic!("{tool} {input}: {other:?}"),
+            ApprovalDecision::AllowOnce => {
+                panic!("a `{tool}` call expected to be refused was allowed")
+            }
         }
     };
     use tamma_providers::tool_actions::ToolSet;
@@ -634,16 +674,19 @@ fn each_refusal_names_its_reason() {
         rules,
         "Refused by Tamma's rules: Tamma's own data, a blocked site, or a path it cannot check."
     );
-    for input in [
+    for (i, input) in [
         json!({"argv": ["npm", "run", "test"]}),
         json!({"script": "npm run test"}),
         json!({"input": "npm run test"}),
         json!({"command": ""}),
-    ] {
-        let none = reason_of(input.clone(), "shell", Some(ToolSet::Codex));
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let none = reason_of(input, "shell", Some(ToolSet::Codex));
         assert!(
             none.starts_with("Refused: no command found in the call"),
-            "{input}: {none}"
+            "input #{i}: refused for another reason"
         );
     }
 }
