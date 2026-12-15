@@ -1342,6 +1342,30 @@ mod fifo {
         Ok(())
     }
 
+    /// Diagnostics for the tests (never values): each writer's descriptor number and the flags
+    /// it was opened with, by pipe.
+    #[cfg(test)]
+    pub(super) fn writer_records() -> &'static std::sync::Mutex<Vec<(PathBuf, String)>> {
+        static RECORDS: std::sync::OnceLock<std::sync::Mutex<Vec<(PathBuf, String)>>> =
+            std::sync::OnceLock::new();
+        RECORDS.get_or_init(Default::default)
+    }
+
+    #[cfg(test)]
+    fn record_writer(path: &Path, fd: &std::os::fd::OwnedFd) {
+        use std::os::fd::AsRawFd as _;
+        let line = format!(
+            "writer fd {} status flags {:?} descriptor flags {:?}",
+            fd.as_raw_fd(),
+            rustix::fs::fcntl_getfl(fd),
+            rustix::io::fcntl_getfd(fd),
+        );
+        writer_records()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((path.to_path_buf(), line));
+    }
+
     /// Waits (off the async runtime) for the one reader, writes the value, then deletes the
     /// pipe. Ends early when the pipe is removed (release, turn end, sweep) or at `deadline`.
     /// How long the one reader has to take the value once it opened the pipe.
@@ -1369,6 +1393,8 @@ mod fifo {
                     }
                 }
             };
+            #[cfg(test)]
+            record_writer(&path, &fd);
             // One reader has it open: no one else can get the value after this.
             super::remove(&path);
             // The reader must take the value promptly; a stalled reader gets nothing more.

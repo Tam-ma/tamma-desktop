@@ -219,6 +219,143 @@ async fn deliver_file(f: &Fx, who: Caller, value: &str) -> PathBuf {
     PathBuf::from(out["file"].as_str().unwrap())
 }
 
+/// DIAGNOSTIC: reads a delivery pipe the way one command does, on its own thread with a
+/// 30 s deadline. A read that never ends (seen rarely in full-suite runs: the reader had the
+/// whole value and waited for end-of-file with no writer in any other process) dumps what
+/// holds the pipe in this process before the test fails. Never prints a value.
+#[cfg(unix)]
+async fn read_pipe(path: PathBuf) -> std::io::Result<String> {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+    let reader_fd = Arc::new(AtomicI32::new(-1));
+    let got = Arc::new(AtomicUsize::new(0));
+    let (fd_slot, count) = (reader_fd.clone(), got.clone());
+    let p = path.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let read = (|| {
+            let mut f = std::fs::File::open(p)?;
+            fd_slot.store(f.as_raw_fd(), Ordering::SeqCst);
+            let mut out = Vec::new();
+            let mut buf = [0u8; 256];
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                count.fetch_add(n, Ordering::SeqCst);
+                out.extend_from_slice(&buf[..n]);
+            }
+            String::from_utf8(out).map_err(std::io::Error::other)
+        })();
+        let _ = tx.send(read);
+    });
+    match tokio::time::timeout(Duration::from_secs(30), rx).await {
+        Ok(read) => read.unwrap(),
+        Err(_) => {
+            let fd = reader_fd.load(Ordering::SeqCst);
+            eprintln!(
+                "{}",
+                pipe_report(&path, (fd >= 0).then_some(fd), got.load(Ordering::SeqCst))
+            );
+            panic!("the read of the delivery pipe never ended (DIAGNOSTIC report above)");
+        }
+    }
+}
+
+/// What holds the pipe at `path`: the reader's state, every descriptor of this process on the
+/// same pipe (with its access mode and close-on-exec flag), the writer's recorded flags and
+/// `lsof` for this process and system-wide. Metadata only.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+// `st_dev`/`st_ino` widths differ between platforms.
+#[allow(clippy::unnecessary_cast)]
+fn pipe_report(path: &Path, reader_fd: Option<std::os::fd::RawFd>, bytes: usize) -> String {
+    use std::fmt::Write as _;
+    use std::os::fd::{BorrowedFd, RawFd};
+    use std::os::unix::fs::MetadataExt as _;
+    let mut out = String::from("=== DIAGNOSTIC: delivery pipe read never ended ===\n");
+    let _ = writeln!(
+        out,
+        "reader: {} ; bytes read {bytes}",
+        match reader_fd {
+            Some(fd) => format!("opened, fd {fd} (blocked in read)"),
+            None => "still blocked in open".into(),
+        }
+    );
+    // The pipe's identity: from the reader's descriptor (the name is usually gone by now).
+    let stat_fd = |fd: RawFd| {
+        // SAFETY: only `fstat` on a number this process lists as open; the borrow ends here.
+        rustix::fs::fstat(unsafe { BorrowedFd::borrow_raw(fd) })
+    };
+    let id = match reader_fd.map(stat_fd) {
+        Some(Ok(st)) => Some((st.st_dev as u64, st.st_ino as u64)),
+        _ => std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino())),
+    };
+    let _ = writeln!(out, "pipe dev/ino: {id:?}");
+    if let Some((dev, ino)) = id {
+        let _ = writeln!(
+            out,
+            "descriptors of this process (pid {}) on it:",
+            std::process::id()
+        );
+        let mut fds: Vec<RawFd> = std::fs::read_dir("/dev/fd")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse().ok())
+            .collect();
+        fds.sort_unstable();
+        for fd in fds {
+            let Ok(st) = stat_fd(fd) else { continue };
+            if (st.st_dev as u64, st.st_ino as u64) != (dev, ino) {
+                continue;
+            }
+            // SAFETY: as above.
+            let b = unsafe { BorrowedFd::borrow_raw(fd) };
+            let _ = writeln!(
+                out,
+                "  fd {fd}: status flags {:?} (access {:?}) descriptor flags {:?}",
+                rustix::fs::fcntl_getfl(b),
+                rustix::fs::fcntl_getfl(b).map(|f| f & rustix::fs::OFlags::RWMODE),
+                rustix::io::fcntl_getfd(b),
+            );
+        }
+        let lsof = |args: &[&str]| {
+            std::process::Command::new("lsof")
+                .args(args)
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_else(|e| format!("lsof failed: {e}\n"))
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let matches = |text: String| -> String {
+            text.lines()
+                .filter(|l| l.contains(&name) || l.split_whitespace().any(|w| w == ino.to_string()))
+                .map(|l| format!("  {l}\n"))
+                .collect()
+        };
+        let pid = std::process::id().to_string();
+        let _ = write!(
+            out,
+            "lsof -p {pid}:\n{}",
+            matches(lsof(&["-n", "-P", "-p", &pid]))
+        );
+        let _ = write!(out, "lsof system-wide:\n{}", matches(lsof(&["-n", "-P"])));
+    }
+    let records = fifo::writer_records()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    for (p, line) in records.iter().filter(|(p, _)| p == path) {
+        let _ = writeln!(out, "{}: {line}", p.display());
+    }
+    out
+}
+
 async fn deleted_soon(path: &Path) -> bool {
     for _ in 0..200 {
         if std::fs::symlink_metadata(path).is_err() {
@@ -255,10 +392,7 @@ async fn file_is_owner_only_read_once_and_gone_right_after() {
         0o300
     );
     // The one consuming command reads it ...
-    let p = path.clone();
-    let read = tokio::task::spawn_blocking(move || std::fs::read_to_string(p))
-        .await
-        .unwrap();
+    let read = read_pipe(path.clone()).await;
     assert_eq!(read.unwrap(), "file-marker-value-0001");
     // ... and it is gone at once: a second command gets nothing.
     assert!(deleted_soon(&path).await);
@@ -292,10 +426,7 @@ async fn without_a_turn_the_file_is_gone_right_after_its_one_read() {
     who.turn_id = None;
     who.owner = format!("agent:attempt-1@{}", root("m1"));
     let path = deliver_file(&f, who, "no-turn-marker-value-03").await;
-    let p = path.clone();
-    let read = tokio::task::spawn_blocking(move || std::fs::read_to_string(p))
-        .await
-        .unwrap();
+    let read = read_pipe(path.clone()).await;
     assert_eq!(read.unwrap(), "no-turn-marker-value-03");
     assert!(
         deleted_soon(&path).await,
@@ -791,4 +922,31 @@ fn a_failed_delete_is_retried_by_the_sweep() {
     f.svc.sweep();
     assert!(!path.exists());
     assert!(!stuck().lock().unwrap().iter().any(|p| p == &path));
+}
+
+/// The DIAGNOSTIC report names a write end this process holds on the pipe, with its flags.
+#[cfg(unix)]
+#[test]
+fn the_pipe_report_finds_a_write_end_held_in_this_process() {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pipe");
+    fifo::create(&path).unwrap();
+    let read = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+        .unwrap();
+    let write = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let report = pipe_report(&path, Some(read.as_raw_fd()), 0);
+    let line = report
+        .lines()
+        .find(|l| l.starts_with(&format!("  fd {}:", write.as_raw_fd())))
+        .unwrap_or_else(|| panic!("no line for the write end in:\n{report}"));
+    assert!(line.contains("WRONLY"), "{line}");
+    assert!(
+        report.contains(&format!("  fd {}:", read.as_raw_fd())),
+        "{report}"
+    );
 }
