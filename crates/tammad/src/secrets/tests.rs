@@ -846,7 +846,9 @@ fn a_waiting_command_gets_end_of_file_when_the_writer_gives_up() {
 fn a_waiting_command_gets_end_of_file_when_the_delivery_is_withdrawn() {
     // Release, turn end, the consuming call finishing and the sweep all delete through
     // `remove`: a command already waiting on the pipe must be let go, with nothing to read.
-    let read = read_while_given_up(remove);
+    let read = read_while_given_up(|path| {
+        remove(path);
+    });
     assert_eq!(read, "");
 }
 
@@ -890,4 +892,330 @@ fn a_withdrawn_delivery_is_never_written_even_to_a_reader_that_opened_meanwhile(
         Err(e) => panic!("{e}"),
     }
     assert!(got.is_empty(), "a withdrawn delivery was written");
+}
+
+/// Opens the one reader of `path` without waiting for a writer, with blocking reads from then
+/// on. Read it only once a writer has it open: a pipe no writer has opened yet reads as ended.
+#[cfg(unix)]
+fn reader_present(path: &Path) -> std::fs::File {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .unwrap();
+    rustix::fs::fcntl_setfl(&f, rustix::fs::OFlags::empty()).unwrap();
+    f
+}
+
+/// Reads `f` to end-of-file on its own thread; the receiver yields what it read.
+#[cfg(unix)]
+fn read_in_thread(mut f: std::fs::File) -> std::sync::mpsc::Receiver<std::io::Result<String>> {
+    use std::io::Read as _;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = tx.send(f.read_to_string(&mut out).map(|_| out));
+    });
+    rx
+}
+
+/// A command blocked opening `path` (a pipe) on its own thread; the receiver yields its read.
+#[cfg(unix)]
+fn reader_waiting(path: &Path) -> std::sync::mpsc::Receiver<std::io::Result<String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = path.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::fs::read_to_string(p));
+    });
+    rx
+}
+
+#[cfg(unix)]
+#[test]
+fn a_delivery_withdrawn_before_its_writer_commits_is_never_written() {
+    // The writer has opened the pipe for its reader; the delivery is withdrawn (through
+    // `remove`, as release and turn end do) before the writer commits.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pipe");
+    fifo::create(&path).unwrap();
+    let reader = reader_present(&path);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = path.clone();
+    fifo::hooks::before_commit(
+        &path,
+        Box::new(move || {
+            let _ = tx.send(remove(&p));
+        }),
+    );
+    fifo::serve(
+        path.clone(),
+        SecretValue::new("withdrawn-first-marker-06").unwrap(),
+        Instant::now() + Duration::from_secs(60),
+    );
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+        Removal::Withdrawn
+    );
+    // The writer has the pipe open now (the hook ran): read it.
+    let read = read_in_thread(reader);
+    let got = read.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    assert_eq!(got, "", "a withdrawn delivery was written");
+    assert!(std::fs::symlink_metadata(&path).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_delivery_withdrawn_after_its_writer_committed_is_reported_already_delivered() {
+    // Once committed to the reader that opened it, the value is written; the withdrawal says so
+    // instead of claiming it was revoked.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pipe");
+    fifo::create(&path).unwrap();
+    let reader = reader_present(&path);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = path.clone();
+    fifo::hooks::after_commit(
+        &path,
+        Box::new(move || {
+            let _ = tx.send(remove(&p));
+        }),
+    );
+    fifo::serve(
+        path.clone(),
+        SecretValue::new("committed-marker-07").unwrap(),
+        Instant::now() + Duration::from_secs(60),
+    );
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+        Removal::AlreadyDelivered
+    );
+    // The writer has the pipe open now (the hook ran): read it.
+    let read = read_in_thread(reader);
+    let got = read.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    assert_eq!(got, "committed-marker-07");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_start_up_sweep_lets_a_command_waiting_on_a_left_pipe_go() {
+    // A pipe left by an earlier run, with a command still blocked opening it.
+    let f = fx();
+    let files_dir = f.dir.path().join("secrets/delivery");
+    for _ in 0..20 {
+        let left = files_dir.join("leftdir");
+        std::fs::create_dir_all(&left).unwrap();
+        let path = left.join("p");
+        fifo::create(&path).unwrap();
+        let read = reader_waiting(&path);
+        // Let the command reach its blocking open first.
+        std::thread::sleep(Duration::from_millis(200));
+        let _restarted = restart(&f);
+        let got = read
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a command waiting on a left pipe was left blocked");
+        assert!(!left.exists(), "the left folder is cleared");
+        match got {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            other => return assert_eq!(other.unwrap(), ""),
+        }
+    }
+    panic!("the reader never reached the pipe before the sweep");
+}
+
+/// A second service on the same delivery folder, as after a restart (runs the start-up sweep).
+fn restart(f: &Fx) -> SecretRequests {
+    let registry = Arc::new(
+        SecretRegistry::new(vec![Arc::new(KeychainProvider::new(f.mem.clone(), "t"))]).unwrap(),
+    );
+    SecretRequests::new(
+        f.dir.path().join("secrets/delivery"),
+        f.store.clone(),
+        registry,
+        f.runner.clone(),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_real_pipe_is_held_never_a_file_or_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    // A regular file: not opened (its content is untouched either way, but it is not held).
+    let file = dir.path().join("file");
+    std::fs::write(&file, "x").unwrap();
+    assert!(fifo::hold_open(&file).is_none());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+    // A link to a pipe a command is waiting on: not followed, so that command stays waiting.
+    let target = dir.path().join("target");
+    fifo::create(&target).unwrap();
+    let read = reader_waiting(&target);
+    std::thread::sleep(Duration::from_millis(200));
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(fifo::hold_open(&link).is_none());
+    assert!(
+        read.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the link was followed"
+    );
+    // Release that command ourselves.
+    drop(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .unwrap(),
+    );
+    assert_eq!(
+        read.recv_timeout(Duration::from_secs(10)).unwrap().unwrap(),
+        ""
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_start_up_sweep_never_follows_links() {
+    let f = fx();
+    let files_dir = f.dir.path().join("secrets/delivery");
+    std::fs::create_dir_all(&files_dir).unwrap();
+    // Outside the delivery folder: a folder with a file and a pipe a command is waiting on,
+    // and another such pipe on its own.
+    let outside = tempfile::tempdir().unwrap();
+    let kept = outside.path().join("kept");
+    std::fs::create_dir(&kept).unwrap();
+    std::fs::write(kept.join("file"), "x").unwrap();
+    let in_kept = kept.join("pipe");
+    fifo::create(&in_kept).unwrap();
+    let lone = outside.path().join("lone");
+    fifo::create(&lone).unwrap();
+    let reads = [reader_waiting(&in_kept), reader_waiting(&lone)];
+    std::thread::sleep(Duration::from_millis(200));
+    // Inside: a link to that folder, and a left folder holding a link to the lone pipe.
+    std::os::unix::fs::symlink(&kept, files_dir.join("linkdir")).unwrap();
+    let left = files_dir.join("leftdir");
+    std::fs::create_dir(&left).unwrap();
+    std::os::unix::fs::symlink(&lone, left.join("p")).unwrap();
+    let _restarted = restart(&f);
+    assert!(!left.exists());
+    assert!(std::fs::symlink_metadata(files_dir.join("linkdir")).is_err());
+    assert_eq!(std::fs::read_to_string(kept.join("file")).unwrap(), "x");
+    assert!(in_kept.exists() && lone.exists());
+    for read in &reads {
+        assert!(
+            read.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a link was followed to a pipe outside"
+        );
+    }
+    for (pipe, read) in [in_kept, lone].iter().zip(&reads) {
+        drop(std::fs::OpenOptions::new().write(true).open(pipe).unwrap());
+        assert_eq!(
+            read.recv_timeout(Duration::from_secs(10)).unwrap().unwrap(),
+            ""
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn open_errors_that_can_pass_are_retried_and_others_end_the_delivery() {
+    use rustix::io::Errno;
+    for e in [
+        Errno::NXIO,
+        Errno::INTR,
+        Errno::AGAIN,
+        Errno::MFILE,
+        Errno::NFILE,
+        Errno::NOMEM,
+    ] {
+        assert!(fifo::is_transient(e), "{e:?}");
+    }
+    for e in [Errno::ACCESS, Errno::NOENT, Errno::LOOP, Errno::ISDIR] {
+        assert!(!fifo::is_transient(e), "{e:?}");
+    }
+    // A writer that can't open its pipe for good removes it at once, not at its deadline.
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pipe");
+    fifo::create(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    fifo::serve(
+        path.clone(),
+        SecretValue::new("unopenable-marker-08").unwrap(),
+        Instant::now() + Duration::from_secs(60),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::symlink_metadata(&path).is_ok() {
+        assert!(Instant::now() < deadline, "the writer kept retrying");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn after_a_failed_delete_the_next_sweep_lets_a_waiting_command_go() {
+    // Known limit: when a delete fails, the hold ends while the pipe still exists. A command
+    // that opens it then waits until the next sweep retries the delete, which lets it go.
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = fx();
+    for _ in 0..20 {
+        let folder = f.dir.path().join(format!("undeletable-{}", random_hex()));
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("pipe");
+        fifo::create(&path).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let _ = remove(&path);
+        assert!(path.exists(), "the delete failed");
+        let read = reader_waiting(&path);
+        std::thread::sleep(Duration::from_millis(200));
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        f.svc.sweep();
+        let got = read
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the sweep left the waiting command blocked");
+        // Another test's sweep may be the one finishing it: give that a moment.
+        let gone_by = Instant::now() + Duration::from_secs(5);
+        while path.exists() {
+            assert!(Instant::now() < gone_by, "the pipe is still there");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        match got {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            other => return assert_eq!(other.unwrap(), ""),
+        }
+    }
+    panic!("the reader never reached the pipe before the sweep");
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(unsafe_code)]
+fn the_pipe_is_owner_only_under_any_umask() {
+    use std::os::unix::fs::PermissionsExt as _;
+    const PROBE: &str = "TAMMA_SECRETS_UMASK_PROBE";
+    const DIR: &str = "TAMMA_SECRETS_UMASK_DIR";
+    // In a child process of its own: the umask is process-wide.
+    if let (Ok(mask), Some(dir)) = (std::env::var(PROBE), std::env::var_os(DIR)) {
+        let mask = libc::mode_t::from_str_radix(&mask, 8).unwrap();
+        // SAFETY: only this single-test child process changes its umask.
+        unsafe { libc::umask(mask) };
+        let path = Path::new(&dir).join("pipe");
+        fifo::create(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "umask {mask:o}");
+        return;
+    }
+    for mask in ["077", "777"] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "secrets::tests::the_pipe_is_owner_only_under_any_umask",
+                "--exact",
+                "--test-threads=1",
+            ])
+            .env(PROBE, mask)
+            .env(DIR, dir.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "umask {mask}: {stdout}");
+        assert!(stdout.contains("1 passed"), "umask {mask}: {stdout}");
+    }
 }
