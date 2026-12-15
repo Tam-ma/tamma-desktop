@@ -105,6 +105,22 @@ fn find(dir: &Path, name: &str) -> Vec<PathBuf> {
     out
 }
 
+/// Every file and folder under `dir`.
+fn find_all(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(path.clone());
+            }
+            out.push(path);
+        }
+    }
+    out
+}
+
 #[cfg(unix)]
 #[test]
 fn probe_1_a_linked_docs_folder_is_never_written_through() {
@@ -253,6 +269,149 @@ fn approve(wf: &Workflows, task: &Value) {
     respond(wf, task, "accept", json!({}));
 }
 
+/// The docs step's file events, in order: (type, payload).
+fn doc_events(h: &Harness) -> Vec<(String, Value)> {
+    h.events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            e.event_type.starts_with("WORKFLOW.DOCS.")
+                || e.event_type == "WORKFLOW.SPEC_DOCS.WRITTEN"
+                || (e.event_type == "WORKFLOW.STAGE.FAILED" && e.payload["stage_id"] == "docs")
+        })
+        .map(|e| (e.event_type.clone(), e.payload.clone()))
+        .collect()
+}
+
+fn types(events: &[(String, Value)]) -> Vec<&str> {
+    events.iter().map(|(t, _)| t.as_str()).collect()
+}
+
+const STORY_1: &str = "docs/stories/invoice-export-1-export-csv.md";
+const STORY_2: &str = "docs/stories/invoice-export-2-admins-only.md";
+
+#[test]
+fn every_folder_and_file_is_recorded_as_it_lands_and_the_written_event_names_them() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open(&h, 100);
+    done(&h);
+    let run = start(&wf, &repo);
+    assert_eq!(run["status"], "completed", "{run}");
+    let events = doc_events(&h);
+    let landed: Vec<(&str, &str)> = events
+        .iter()
+        .filter(|(t, _)| t == "WORKFLOW.DOCS.PATH_WRITTEN")
+        .map(|(_, p)| (p["path"].as_str().unwrap(), p["kind"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        landed,
+        [
+            ("docs", "folder"),
+            ("docs/epics", "folder"),
+            (EPIC, "file"),
+            ("docs/stories", "folder"),
+            (STORY_1, "file"),
+            (STORY_2, "file"),
+        ]
+    );
+    let (last, written) = events.last().unwrap();
+    assert_eq!(last, "WORKFLOW.SPEC_DOCS.WRITTEN");
+    assert_eq!(written["committed"], true);
+    assert_eq!(
+        written["paths"],
+        json!(["docs", "docs/epics", EPIC, "docs/stories", STORY_1, STORY_2])
+    );
+    assert!(!types(&events).contains(&"WORKFLOW.DOCS.ROLLED_BACK"));
+}
+
+#[test]
+fn a_hand_written_second_story_means_nothing_is_written_and_nothing_is_deleted() {
+    let (h, repo) = Harness::new().with_git();
+    // The epic and the first story could be written; the second story's file is a person's.
+    std::fs::create_dir_all(repo.join("docs/stories")).unwrap();
+    std::fs::write(repo.join(STORY_2), "HUMAN WORK\n").unwrap();
+    commit_all(&repo);
+    let wf = open(&h, 100);
+    let run = start(&wf, &repo);
+    assert_eq!(code(&run), "DOCS.FILE_EXISTS", "{run}");
+    // Every path was checked first: not one was written, so nothing was rolled back.
+    let events = doc_events(&h);
+    assert_eq!(
+        types(&events),
+        ["WORKFLOW.DOCS.ROLLED_BACK", "WORKFLOW.STAGE.FAILED"],
+        "{events:?}"
+    );
+    let rolled = &events[0].1;
+    assert_eq!(rolled["error_code"], "DOCS.FILE_EXISTS");
+    assert_eq!(rolled["written"], json!([]));
+    assert_eq!(rolled["rolled_back"], json!([]));
+    // The failed run's worktree was saved and removed; the person's checkout is untouched.
+    assert!(!repo.join("docs/epics").exists());
+    assert!(!repo.join(STORY_1).exists());
+    assert_eq!(
+        std::fs::read_to_string(repo.join(STORY_2)).unwrap(),
+        "HUMAN WORK\n"
+    );
+}
+
+#[test]
+fn files_a_failed_try_recorded_are_replaced_by_the_next_try_not_refused() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open(&h, 39);
+    let (id, task) = to_the_docs_question(&h, &wf, &repo);
+    let worktree = run_worktree(&h);
+    // The first try writes every file, then the commit stops on a secret-named file.
+    std::fs::write(worktree.join("credentials"), "[default]\n").unwrap();
+    approve(&wf, &task);
+    let run = status(&wf, &id);
+    assert_eq!(code(&run), tamma_git::hygiene::BLOCKED_SECRET_CODE, "{run}");
+    // Each file's hash was recorded as it landed, in the step's own output.
+    let hashes = run["outputs"]["docs"]["hashes"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let mut recorded: Vec<&str> = hashes.keys().map(String::as_str).collect();
+    recorded.sort_unstable();
+    assert_eq!(recorded, [EPIC, STORY_1, STORY_2], "{run}");
+    // As if the process had stopped before its rollback: the next try (here a new run in the
+    // same project, at its own docs question) finds those very bytes in its worktree.
+    h.events.lock().unwrap().clear();
+    let (next, task) = to_the_docs_question(&h, &wf, &repo);
+    let worktree = run_worktree(&h);
+    let rendered = tamma_workflows::spec_docs::files(
+        &tamma_workflows::spec_docs::layout(&worktree),
+        &valid_example(K::Epic),
+        &valid_example(K::Stories),
+    );
+    for (path, content) in &rendered {
+        std::fs::create_dir_all(worktree.join(path).parent().unwrap()).unwrap();
+        std::fs::write(worktree.join(path), content).unwrap();
+    }
+    // It replaces them: they are exactly what a docs step recorded writing.
+    approve(&wf, &task);
+    let run = status(&wf, &next);
+    assert_ne!(code(&run), "DOCS.FILE_EXISTS", "{run}");
+    assert!(run["outputs"]["docs"]["head"].is_string(), "{run}");
+    let replaced: Vec<String> = doc_events(&h)
+        .into_iter()
+        .filter(|(t, p)| t == "WORKFLOW.DOCS.PATH_WRITTEN" && p["kind"] == "replaced")
+        .map(|(_, p)| p["path"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(replaced, [EPIC, STORY_1, STORY_2], "{run}");
+}
+
+/// The run's own worktree: the one folder under the harness holding a `.git` file.
+fn run_worktree(h: &Harness) -> PathBuf {
+    let worktrees: Vec<PathBuf> = find(&h.base, ".git")
+        .into_iter()
+        .filter(|p| p.is_file())
+        .filter_map(|p| p.parent().map(Path::to_path_buf))
+        .collect();
+    assert_eq!(worktrees.len(), 1, "{worktrees:?}");
+    worktrees[0].clone()
+}
+
 #[test]
 fn below_the_commit_level_the_docs_step_asks_with_the_exact_files_and_writes_nothing() {
     let (h, repo) = Harness::new().with_git();
@@ -288,19 +447,54 @@ fn a_secret_named_file_in_the_worktree_stops_the_docs_commit() {
     let (id, task) = to_the_docs_question(&h, &wf, &repo);
     // The run's worktree exists (the question was asked from it): something left a secret
     // file there.
-    let worktrees: Vec<PathBuf> = find(&h.base, ".git")
-        .into_iter()
-        .filter(|p| p.is_file())
-        .filter_map(|p| p.parent().map(Path::to_path_buf))
-        .collect();
-    assert_eq!(worktrees.len(), 1, "{worktrees:?}");
-    std::fs::write(worktrees[0].join("credentials"), "[default]\n").unwrap();
+    let worktree = run_worktree(&h);
+    std::fs::write(worktree.join("credentials"), "[default]\n").unwrap();
     approve(&wf, &task);
     let run = status(&wf, &id);
     assert_ne!(run["status"], "completed", "{run}");
     assert_eq!(code(&run), tamma_git::hygiene::BLOCKED_SECRET_CODE, "{run}");
     assert!(run["outputs"]["docs"]["head"].is_null(), "no commit: {run}");
     assert!(!repo.join("docs").exists());
+    // Every file was written before the commit failed: the written event comes first, then
+    // the rollback, then the stage's failure.
+    let events = doc_events(&h);
+    let order: Vec<&str> = types(&events)
+        .into_iter()
+        .filter(|t| *t != "WORKFLOW.DOCS.PATH_WRITTEN")
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "WORKFLOW.SPEC_DOCS.WRITTEN",
+            "WORKFLOW.DOCS.ROLLED_BACK",
+            "WORKFLOW.STAGE.FAILED"
+        ],
+        "{events:?}"
+    );
+    let all = json!(["docs", "docs/epics", EPIC, "docs/stories", STORY_1, STORY_2]);
+    let written = &events
+        .iter()
+        .find(|(t, _)| t == "WORKFLOW.SPEC_DOCS.WRITTEN")
+        .unwrap()
+        .1;
+    assert_eq!(written["committed"], false);
+    assert_eq!(written["paths"], all);
+    let rolled = &events
+        .iter()
+        .find(|(t, _)| t == "WORKFLOW.DOCS.ROLLED_BACK")
+        .unwrap()
+        .1;
+    assert_eq!(
+        rolled["error_code"],
+        tamma_git::hygiene::BLOCKED_SECRET_CODE
+    );
+    assert_eq!(rolled["written"], all);
+    assert_eq!(rolled["kept"], json!([]));
+    // Every path it wrote was undone, newest first.
+    assert_eq!(
+        rolled["rolled_back"],
+        json!([STORY_2, STORY_1, "docs/stories", EPIC, "docs/epics", "docs"])
+    );
 }
 
 #[test]

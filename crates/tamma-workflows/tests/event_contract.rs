@@ -711,6 +711,24 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         1,
         "{spec}"
     );
+    assert!(
+        !h.events_of(tamma_workflows::repo_files::PATH_WRITTEN_EVENT)
+            .is_empty(),
+        "{spec}"
+    );
+    // A person's own epic file at the same path: the next spec run stops before writing it
+    // and records its rollback: WORKFLOW.DOCS.ROLLED_BACK.
+    std::fs::create_dir_all(repo.join("docs/epics")).unwrap();
+    std::fs::write(repo.join("docs/epics/invoice-export.md"), "HUMAN EPIC\n").unwrap();
+    common::git(repo, &["add", "-A"]);
+    common::git(repo, &["commit", "-q", "-m", "a person's epic"]);
+    let again = wf.workflow_start(json!({"definition_id": "adl.spec", "issue_id": "ISSUE-SPEC-2", "project_id": "proj", "repo_path": repo_s, "title": "Invoice export"}), "local:test").unwrap();
+    assert_eq!(
+        h.events_of(tamma_workflows::repo_files::ROLLED_BACK_EVENT)
+            .len(),
+        1,
+        "{again}"
+    );
     drop(wf);
     // The wake was recorded with no host to run it; mark it as cut off mid-turn.
     rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite"))

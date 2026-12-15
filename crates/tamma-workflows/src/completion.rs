@@ -1384,12 +1384,15 @@ fn plan_tasks_of(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
         .unwrap_or_default())
 }
 
-/// The run's committed change: the `implement` stage's output, or, in a run whose only
+/// The run's committed change: the `implement` stage's output, or, only in a run whose sole
 /// repository change is a docs step (`adl.spec`), that step's commit. Both carry the same
 /// `head`, `base_branch` and `base_oid` fields, so the landing checks read either one.
 pub(crate) fn change_output(wf: &WorkflowRow) -> &Value {
     if let Some(found) = wf.outputs.get("implement") {
         return found;
+    }
+    if !is_docs_only_definition(wf) {
+        return &Value::Null;
     }
     wf.graph
         .iter()
@@ -4604,6 +4607,58 @@ mod tests {
             deliverable_stage_for(&wf),
             Some(("plan".to_owned(), DocumentTypeKey::Plan))
         );
+    }
+
+    #[test]
+    fn only_a_docs_only_run_reads_its_change_from_the_docs_step() {
+        let run = |definition: &str, extra_docs: bool, outputs: &[(&str, Value)]| {
+            let mut graph = crate::engine::definition(definition).unwrap().stages;
+            if extra_docs {
+                graph.push(StageDef::Local {
+                    stage_id: "docs".into(),
+                    op: crate::repo_hygiene::LocalOp::WriteDocs,
+                });
+            }
+            WorkflowRow {
+                workflow_id: "wf-1".into(),
+                definition_id: definition.into(),
+                definition_version: 1,
+                issue_id: "issue-1".into(),
+                project_id: "shop".into(),
+                correlation_id: "corr-1".into(),
+                status: "running".into(),
+                stage_index: graph.len(),
+                generation: 1,
+                dry_run: false,
+                params: json!({}),
+                graph,
+                accepted: Default::default(),
+                outputs: outputs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                    .collect(),
+                escalation: None,
+                occurrence_id: None,
+                created_at: "2026-06-01T12:00:00.000Z".into(),
+                updated_at: "2026-06-01T12:00:00.000Z".into(),
+            }
+        };
+        let docs = json!({"head": "d".repeat(40)});
+        let implement = json!({"head": "i".repeat(40)});
+        // The spec flow: its change is the docs commit.
+        let spec = run("adl.spec", false, &[("docs", docs.clone())]);
+        assert!(is_docs_only_definition(&spec));
+        assert_eq!(change_output(&spec), &docs);
+        // A coding flow that also writes docs: never the docs commit, only implement's.
+        let both = run("adl.issue-to-pr", true, &[("docs", docs.clone())]);
+        assert!(!is_docs_only_definition(&both));
+        assert_eq!(change_output(&both), &Value::Null);
+        let both = run(
+            "adl.issue-to-pr",
+            true,
+            &[("docs", docs), ("implement", implement.clone())],
+        );
+        assert_eq!(change_output(&both), &implement);
     }
 
     fn local_ready_run() -> WorkflowRow {

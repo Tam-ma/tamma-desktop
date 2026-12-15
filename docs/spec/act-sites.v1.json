@@ -6284,7 +6284,9 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-workflows/src/design_snapshot.rs",
       "function": "acquire",
       "kind": "fs_write",
@@ -6292,7 +6294,9 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-workflows/src/design_snapshot.rs",
       "function": "acquire",
       "kind": "fs_write",
@@ -6348,7 +6352,9 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-workflows/src/design_snapshot.rs",
       "function": "write_entry",
       "kind": "fs_write",
@@ -6356,7 +6362,9 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-workflows/src/design_snapshot.rs",
       "function": "write_entry",
       "kind": "fs_write",
@@ -6607,7 +6615,9 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-workflows/src/devruns/test_report.rs",
       "function": "save_full_output_non_unix",
       "kind": "fs_write",
@@ -6615,7 +6625,9 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-workflows/src/devruns/test_report.rs",
       "function": "write_atomic_non_unix",
       "kind": "fs_write",
@@ -6623,7 +6635,9 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-workflows/src/devruns/test_report.rs",
       "function": "write_atomic_non_unix",
       "kind": "fs_write",
@@ -6631,7 +6645,9 @@
     },
     {
       "count": 3,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-workflows/src/devruns/test_report.rs",
       "function": "write_atomic_non_unix",
       "kind": "fs_write",
@@ -6639,7 +6655,9 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-workflows/src/devruns/test_report.rs",
       "function": "write_atomic_non_unix",
       "kind": "fs_write",
@@ -7148,7 +7166,9 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-workflows/src/evidence.rs",
       "function": "fill",
       "kind": "fs_write",
@@ -7212,7 +7232,9 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-workflows/src/evidence.rs",
       "function": "write_folder",
       "kind": "fs_write",
@@ -7220,7 +7242,9 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-workflows/src/evidence.rs",
       "function": "write_folder",
       "kind": "fs_write",
@@ -7228,7 +7252,9 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-workflows/src/evidence.rs",
       "function": "write_folder",
       "kind": "fs_write",
@@ -7957,27 +7983,83 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-workflows/src/repo_files.rs",
-      "function": "folder",
+      "function": "put_over",
       "kind": "fs_write",
-      "site": "std::fs::create_dir(&at).map_err(|_| Refused::Io)?;"
+      "site": "if written.is_err() || std::fs::rename(&temp, target).is_err() {"
     },
     {
-      "count": 2,
-      "events": [],
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-workflows/src/repo_files.rs",
-      "function": "write_new",
+      "function": "put_over",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_file(&temp);"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/repo_files.rs",
+      "function": "put_over",
       "kind": "fs_write",
       "site": "let mut opts = OpenOptions::new();"
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-workflows/src/repo_files.rs",
-      "function": "write_new",
+      "function": "record_doc_write",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/repo_files.rs",
+      "function": "roll_back",
       "kind": "fs_write",
-      "site": "std::fs::remove_file(&target).map_err(|_| Refused::Io)?;"
+      "site": "&& std::fs::remove_dir(&at).is_ok()"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/repo_files.rs",
+      "function": "roll_back",
+      "kind": "fs_write",
+      "site": "&& std::fs::remove_file(&at).is_ok()"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/repo_files.rs",
+      "function": "write_planned",
+      "kind": "fs_write",
+      "site": "let mut opts = OpenOptions::new();"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/repo_files.rs",
+      "function": "write_planned",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir(&at).map_err(|_| Refused::Io)?;"
     },
     {
       "count": 1,

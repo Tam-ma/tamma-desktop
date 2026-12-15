@@ -17,11 +17,19 @@
 //! `<stories>/<epic>-<n>-<story>.md`. Slugs are checked by the document contract
 //! (`[a-z0-9]+(-[a-z0-9]+)*`, never a device name), so a file name never leaves its folder.
 //!
-//! Files are written through [`crate::repo_files::write_new`]: never through a link, never
-//! outside the worktree, never over a file Tamma did not write. A re-run of the spec for the
-//! same epic replaces a file only when it is still exactly what an earlier docs step wrote
-//! (its SHA-256 is recorded in that step's output); a file someone changed or wrote by hand
-//! stops the step with `DOCS.FILE_EXISTS`.
+//! Files are written through [`crate::repo_files::write_all`], all or nothing: every path is
+//! checked first, and none is written unless all pass. Never through a link, never outside the
+//! worktree, never over a file Tamma did not write. A re-run of the spec for the same epic
+//! replaces a file only when it is still exactly what a docs step wrote (each file's SHA-256
+//! is recorded in that step's output as it lands); a file someone changed or wrote by hand
+//! stops the step with `DOCS.FILE_EXISTS` before anything is written.
+//!
+//! Each folder and file the step creates is recorded as it lands
+//! (`WORKFLOW.DOCS.PATH_WRITTEN`). If the step fails, it rolls back what it wrote (files, then
+//! the folders it made, and the old bytes of a file it replaced) and records one
+//! `WORKFLOW.DOCS.ROLLED_BACK` naming every path, so its worktree is as it found it and a
+//! retry starts clean. A failure after every file is written (the commit's secret guard, the
+//! snapshot, the commit) records `WORKFLOW.SPEC_DOCS.WRITTEN` (`committed: false`) first.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -60,10 +68,8 @@ fn relative_folder(raw: &str) -> Option<String> {
 /// own: `epics folder: docs/product/epics` (a list marker and backticks are allowed).
 fn named_folder(text: &str, kind: &str) -> Option<String> {
     static FOLDER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"(?im)^[ \t]*(?:[-*][ \t]+)?(epics|stories|design) folder:[ \t]*`?([^`\s]+)`?[ \t]*$",
-        )
-        .expect("conventions folder regex compiles")
+        Regex::new(r"(?im)^[ \t]*(?:[-*][ \t]+)?(epics|stories) folder:[ \t]*`?([^`\s]+)`?[ \t]*$")
+            .expect("conventions folder regex compiles")
     });
     FOLDER
         .captures_iter(text)
@@ -417,53 +423,84 @@ impl Workflows {
             return Ok(step);
         }
         let recorded = self.read(|c| recorded_hashes(c, &wf.project_id))?;
-        for (path, content) in &commit.files {
-            crate::repo_files::write_new(&root, path, content.as_bytes(), |current| {
-                recorded.contains(&(path.clone(), crate::repo_files::digest(current)))
-            })
-            .map_err(refused)?;
-        }
-        let git = ws.guarded_git(&rec).map_err(git_err)?;
-        let snap = ws.snapshot_with_git(&git, &root).map_err(git_err)?;
-        let base = snap
-            .head
-            .clone()
-            .ok_or_else(|| WorkflowError::conflict("The run's worktree has no commit."))?;
-        // The staged-secret guard sees exactly the tree this commit records.
-        tamma_git::hygiene::guard(
-            &tamma_git::hygiene::committed(&git, &root, Some(&base), &snap.tree)
-                .map_err(git_err)?,
-            tamma_git::hygiene::Guarded::Commit,
+        // Every path is checked before any is written; each folder and file lands with its
+        // own event and hash. A failure partway rolls the step's own changes back (a retry
+        // then starts clean) and records one event naming them.
+        let mut log = crate::repo_files::WriteLog::new(self, wf, stage_id);
+        let written = crate::repo_files::write_all(
+            &root,
+            &commit.files,
+            |path, current| {
+                recorded.contains(&(path.to_owned(), crate::repo_files::digest(current)))
+            },
+            &mut log,
         )
-        .map_err(git_err)?;
-        let head = git
-            .cmd(&root)
-            .repository_identity()
-            .map_err(git_err)?
-            .args(["commit-tree", &snap.tree, "-p", &base, "-F", "-"])
-            .stdin(commit.message.into_bytes())
-            .run()
-            .map_err(git_err)?
-            .text();
-        let output = json!({
-            "worktree_id": rec.worktree_id,
-            "branch": rec.branch,
-            "base_branch": base_branch,
-            "base_oid": base,
-            "head": head,
-            "tree": snap.tree,
-            "files": paths,
-            "hashes": hashes,
-        });
+        .map_err(refused);
+        if let Err(e) = written {
+            log.roll_back(&root, e.stable_code().unwrap_or("DOCS.WRITE_FAILED"));
+            return Err(e);
+        }
+        let paths_written = log.paths();
+        let sealed = (|| -> Result<(String, String, String)> {
+            let git = ws.guarded_git(&rec).map_err(git_err)?;
+            let snap = ws.snapshot_with_git(&git, &root).map_err(git_err)?;
+            let base = snap
+                .head
+                .clone()
+                .ok_or_else(|| WorkflowError::conflict("The run's worktree has no commit."))?;
+            // The staged-secret guard sees exactly the tree this commit records.
+            tamma_git::hygiene::guard(
+                &tamma_git::hygiene::committed(&git, &root, Some(&base), &snap.tree)
+                    .map_err(git_err)?,
+                tamma_git::hygiene::Guarded::Commit,
+            )
+            .map_err(git_err)?;
+            let head = git
+                .cmd(&root)
+                .repository_identity()
+                .map_err(git_err)?
+                .args(["commit-tree", &snap.tree, "-p", &base, "-F", "-"])
+                .stdin(commit.message.clone().into_bytes())
+                .run()
+                .map_err(git_err)?
+                .text();
+            Ok((base, head, snap.tree))
+        })();
+        // The files are on disk either way: the written event comes first, then (on a
+        // failure) the rollback and the stage's failure.
+        let committed = sealed.is_ok();
         self.tx(|tx| {
             crate::engine::wf_event(
                 tx,
                 commit.event,
                 wf,
                 "running",
-                json!({"stage_id": stage_id, "files": commit.files.len(), "worktree_id": rec.worktree_id}),
+                json!({
+                    "stage_id": stage_id,
+                    "files": commit.files.len(),
+                    "paths": paths_written,
+                    "committed": committed,
+                    "worktree_id": rec.worktree_id,
+                }),
             )
         })?;
+        let (base, head, tree) = match sealed {
+            Ok(done) => done,
+            Err(e) => {
+                log.roll_back(&root, e.stable_code().unwrap_or("DOCS.COMMIT_FAILED"));
+                return Err(e);
+            }
+        };
+        let output = json!({
+            "worktree_id": rec.worktree_id,
+            "branch": rec.branch,
+            "base_branch": base_branch,
+            "base_oid": base,
+            "head": head,
+            "tree": tree,
+            "files": paths,
+            "hashes": hashes,
+        });
         Ok(Step::Done {
             capture: None,
             document_id: None,
