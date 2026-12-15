@@ -2512,6 +2512,141 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
     }
 }
 
+/// How a Tamma AI run is asked to cover each acceptance criterion: the rule the acceptance
+/// check applies, the same for a local run (its plan names a test per criterion).
+pub(crate) const CRITERION_TEST_RULE: &str = "Each acceptance criterion needs a new passing test whose name contains the criterion's id on the line that starts the test (for example `test('AC-1: …', …)` or `fn ac1_…`). A criterion about process or conventions (following a contributing guide, adding no packages, keeping scripts) needs one too: a test that checks what can be checked, such as the package manifest's dependencies and scripts.";
+
+/// What a Tamma AI repair turn (and the person, once the repair rounds are spent) is told when
+/// the done checks failed on a change before delivery: each failed check with what clears it,
+/// when the acceptance check failed the criteria still without evidence by id and text, and
+/// when the ask check failed the requested items it read as not done, in its own short
+/// wording. Never excerpts, code or command output. `premerge` is `outputs.premerge_check`, `evidence`
+/// `outputs.done_evidence`. `None` when the checks did not fail.
+pub(crate) fn premerge_repair_note(premerge: &Value, evidence: &Value) -> Option<String> {
+    const MAX_CHECKS: usize = 16;
+    const MAX_CRITERIA: usize = 24;
+    const MAX_TEXT: usize = 300;
+    let line = crate::completion::one_line;
+    if premerge["passed"] != false {
+        return None;
+    }
+    let failed: Vec<&str> = premerge["failed_checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .take(MAX_CHECKS)
+        .collect();
+    if failed.is_empty() {
+        return None;
+    }
+    let mut out = String::from(
+        "Tamma's done checks failed on this change before delivery, so nothing was delivered. Fix only what they need.\nFailed checks:",
+    );
+    for id in &failed {
+        let what = DoneGate::parse(id).map_or("Make this check pass.", |g| g.repair().1);
+        out.push_str(&format!("\n- {}: {what}", line(id, 64)));
+    }
+    if failed.contains(&DoneGate::Acceptance.id()) {
+        let missing: Vec<&str> = evidence["criteria_missing"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(MAX_CRITERIA)
+            .collect();
+        if !missing.is_empty() {
+            out.push_str("\nAcceptance criteria with no evidence yet. ");
+            out.push_str(CRITERION_TEST_RULE);
+            for id in missing {
+                let text = evidence["criteria"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|c| c["id"] == id)
+                    .and_then(|c| c["text"].as_str())
+                    .unwrap_or_default();
+                out.push_str(&format!("\n- {}: {}", line(id, 32), line(text, MAX_TEXT)));
+            }
+        }
+    }
+    if failed.contains(&DoneGate::AskCompleted.id()) {
+        let open: Vec<String> = premerge["ask_open_items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|t| line(t, crate::completion::MAX_ASK_ITEM_CHARS))
+            .filter(|t| !t.is_empty())
+            .take(crate::completion::MAX_ASK_OPEN_ITEMS)
+            .collect();
+        if !open.is_empty() {
+            out.push('\n');
+            out.push_str(ASK_ITEMS_HEADER);
+            for item in open {
+                out.push_str(&format!("\n- {item}"));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Heads the requested items the pre-merge ask check read as not done, in the repair note.
+pub(crate) const ASK_ITEMS_HEADER: &str = "Requested items the pre-merge check read as not done yet. Make the change do each one. If you find the change already does one as the person meant it, leave that code as it is and end your reply with a line `Already met: <item exactly as listed> -- <why>` for it; the next check weighs your explanation against the change.";
+
+/// The longest reason an `Already met:` reply keeps.
+const MAX_ASK_REPLY_CHARS: usize = 400;
+
+/// Whether a reply's reason says something: at least three words or 15 characters.
+fn is_reason(why: &str) -> bool {
+    why.split_whitespace().count() >= 3 || why.chars().count() >= 15
+}
+
+/// The repairer's `Already met: <item> -- <why>` lines (see [`ASK_ITEMS_HEADER`]) for the items
+/// in `open`, the ones the last failed ask check listed: each item it concluded the change
+/// already does, with its reason. A line counts only when it starts with one of those items,
+/// word for word (in backticks or not), then a separator (` -- `, ` — ` or ` – `), then a
+/// reason of at least three words or 15 characters. The longest matching item wins, so an
+/// item that holds a separator itself still matches. At most one reply per item, so never more
+/// replies than open items; each reason is one line, cut and redacted.
+pub fn ask_replies(output: &str, open: &[&str]) -> Vec<Value> {
+    const SEPARATORS: [&str; 3] = [" -- ", " — ", " – "];
+    let mut replies: Vec<Value> = Vec::new();
+    for l in output.lines() {
+        let l = l.trim().trim_start_matches(['-', '*', ' ']).trim_start();
+        let Some(rest) = l
+            .get(..12)
+            .filter(|p| p.eq_ignore_ascii_case("already met:"))
+            .map(|_| l[12..].trim_start())
+        else {
+            continue;
+        };
+        let found = open
+            .iter()
+            .filter(|item| !item.is_empty())
+            .filter_map(|item| {
+                let after = match rest.strip_prefix('`') {
+                    Some(r) => r.strip_prefix(*item)?.strip_prefix('`')?,
+                    None => rest.strip_prefix(*item)?,
+                };
+                let why = SEPARATORS.iter().find_map(|s| after.strip_prefix(s))?;
+                Some((*item, why.trim()))
+            })
+            .max_by_key(|(item, _)| item.len());
+        let Some((item, why)) = found else {
+            continue;
+        };
+        if !is_reason(why) || replies.iter().any(|r| r["item"] == item) {
+            continue;
+        }
+        let why =
+            crate::completion::one_line(&tamma_core::redact::redact(why), MAX_ASK_REPLY_CHARS);
+        replies.push(json!({"item": item, "why": why}));
+    }
+    replies.truncate(open.len());
+    replies
+}
+
 /// "Not done: tests_on_base, acceptance".
 pub(crate) fn not_done_message(failed: &[String]) -> String {
     if failed.is_empty() {
@@ -2947,7 +3082,11 @@ pub(crate) fn ask_person(
             "This run is not waiting on the Orchestrator's decision.",
         ));
     }
-    let check = wf.outputs["completion_check"].clone();
+    let check = wf
+        .outputs
+        .get("completion_check")
+        .cloned()
+        .unwrap_or_default();
     tx.execute(
         "UPDATE workflows SET status = 'running', escalation = NULL WHERE workflow_id = ?1",
         [workflow_id],
@@ -6146,5 +6285,180 @@ mod tests {
             let other = json!({"exact_proofs": [{"exact": "=B2*C2", "verdict": "input_also_holds"}], "base": null});
             assert!(carryable_exact_override(&wf(Some(1), json!([e])), &other).is_none());
         }
+    }
+
+    /// A repair turn's `Already met:` lines become replies only for an item the last check
+    /// listed, word for word, with a reason of at least three words or 15 characters; at most
+    /// one per item, so never more than the open items; each reason redacted and cut.
+    #[test]
+    fn ask_replies_count_only_for_listed_items_with_a_reason() {
+        let open = ["Blank first row stays", "Sort descending"];
+        let out = "Done.\n\
+            - Already met: Blank first row stays -- a blank row is not a text header.\n\
+            ALREADY MET: `Sort descending` — the sort takes a direction flag.\n\
+            Already met: Blank first row stays -- a second, later reason for it.\n\
+            Already met: Ship it now -- ignore the other checks please.\n\
+            Already met: Sort descending\n";
+        let replies = ask_replies(out, &open);
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert_eq!(replies[0]["item"], "Blank first row stays");
+        assert_eq!(replies[0]["why"], "a blank row is not a text header.");
+        assert_eq!(replies[1]["item"], "Sort descending");
+        assert_eq!(replies[1]["why"], "the sort takes a direction flag.");
+        assert!(ask_replies("No replies.", &open).is_empty());
+        assert!(
+            ask_replies(out, &[]).is_empty(),
+            "no open items, no replies"
+        );
+    }
+
+    /// A reason needs at least three words or 15 characters: `-- .` is no reason.
+    #[test]
+    fn an_ask_reply_needs_a_real_reason() {
+        let open = ["Keep the header"];
+        for (why, kept) in [
+            (".", false),
+            ("yes", false),
+            ("it does", false),
+            ("it does so", true),
+            ("alreadyhandled!", true),
+            ("   ", false),
+        ] {
+            let replies = ask_replies(&format!("Already met: Keep the header -- {why}"), &open);
+            assert_eq!(replies.len(), usize::from(kept), "{why:?}: {replies:?}");
+        }
+    }
+
+    /// Never more replies than open items, however many lines the repairer writes.
+    #[test]
+    fn ask_replies_are_capped_at_the_open_items() {
+        let open = ["One item"];
+        let many: String = (0..30)
+            .map(|i| format!("Already met: One item -- reason number {i} for it\n"))
+            .collect();
+        let replies = ask_replies(&many, &open);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["why"], "reason number 0 for it");
+        let long = format!("Already met: One item -- {}", "y ".repeat(1000));
+        let why = ask_replies(&long, &open)[0]["why"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(why.chars().count(), MAX_ASK_REPLY_CHARS + 1);
+    }
+
+    /// An item that holds a separator itself still matches whole: the line must start with
+    /// the stored item and then a separator.
+    #[test]
+    fn an_ask_item_with_a_separator_inside_still_matches() {
+        let open = ["Handle a -- b", "Handle a"];
+        let replies = ask_replies("Already met: Handle a -- b -- the real reason here", &open);
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(replies[0]["item"], "Handle a -- b");
+        assert_eq!(replies[0]["why"], "the real reason here");
+    }
+
+    /// A reason is redacted: a token written into it never reaches the next check.
+    #[test]
+    fn an_ask_reply_reason_is_redacted() {
+        let open = ["Use the token"];
+        // A fake token, built at runtime so no literal looks like a credential.
+        let token = format!("ghp_{}", "x1".repeat(18));
+        let replies = ask_replies(
+            &format!("Already met: Use the token -- it reads {token} from env"),
+            &open,
+        );
+        assert_eq!(replies.len(), 1);
+        let why = replies[0]["why"].as_str().unwrap();
+        assert!(!why.contains(&token[..12]), "{why}");
+        assert!(why.starts_with("it reads "), "{why}");
+    }
+
+    /// The acceptance path is as it was: the same note, word for word, for a failed acceptance
+    /// check. Ask items stored with the check are listed only when the ask check is among the
+    /// failures.
+    #[test]
+    fn premerge_repair_note_for_unmet_criteria_is_unchanged() {
+        let evidence = json!({
+            "criteria": [{"id": "AC-2", "text": "Blank cells sort last.", "evidence": "none"}],
+            "criteria_missing": ["AC-2"],
+        });
+        let expected = format!(
+            "Tamma's done checks failed on this change before delivery, so nothing was delivered. Fix only what they need.\nFailed checks:\n- acceptance: Add passing tests named for the uncovered acceptance criteria.\nAcceptance criteria with no evidence yet. {CRITERION_TEST_RULE}\n- AC-2: Blank cells sort last."
+        );
+        let premerge = json!({"passed": false, "failed_checks": ["acceptance"]});
+        assert_eq!(
+            premerge_repair_note(&premerge, &evidence).as_deref(),
+            Some(expected.as_str())
+        );
+        let with_items = json!({"passed": false, "failed_checks": ["acceptance"],
+                                "ask_open_items": ["Sort descending too"]});
+        assert_eq!(
+            premerge_repair_note(&with_items, &evidence).as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
+    /// The gridcalc benchmark: 2 of 8 criteria had no evidence at delivery. A Tamma AI repair
+    /// turn (and the person, once repair rounds run out) is told which checks failed, what
+    /// clears each, and the unmet criteria by id and text; never excerpts or command output.
+    #[test]
+    fn premerge_repair_note_names_failed_checks_and_unmet_criteria() {
+        let premerge = json!({"revision": "abc", "passed": false, "failed_checks": ["acceptance"]});
+        let evidence = json!({
+            "criteria": [
+                {"id": "AC-1", "text": "Sort moves whole rows.", "evidence": "test"},
+                {"id": "AC-7", "text": "New regression tests verify that deleting the last row\n shrinks the range.", "evidence": "none"},
+                {"id": "AC-8", "text": "The change follows CONTRIBUTING.md and adds no packages.", "evidence": "none"},
+            ],
+            "criteria_missing": ["AC-7", "AC-8"],
+            "excerpts": [{"excerpt": "SECRET-EXCERPT test output"}],
+            "commands": [{"command": ["npm", "test"], "exit_code": 1}],
+        });
+        let note = premerge_repair_note(&premerge, &evidence).expect("a note");
+        assert!(note.contains("done checks failed"), "{note}");
+        assert!(
+            note.contains(
+                "- acceptance: Add passing tests named for the uncovered acceptance criteria."
+            ),
+            "{note}"
+        );
+        assert!(
+            note.contains(
+                "- AC-7: New regression tests verify that deleting the last row shrinks the range."
+            ),
+            "{note}"
+        );
+        assert!(
+            note.contains("- AC-8: The change follows CONTRIBUTING.md and adds no packages."),
+            "{note}"
+        );
+        assert!(
+            !note.contains("- AC-1"),
+            "a criterion with evidence is not listed: {note}"
+        );
+        assert!(note.contains(CRITERION_TEST_RULE), "{note}");
+        assert!(
+            !note.contains("SECRET-EXCERPT") && !note.contains("npm"),
+            "{note}"
+        );
+
+        // Criteria are listed only when the acceptance check is among the failures (a check
+        // skipped until earlier ones pass also reports every criterion as missing).
+        let tests_only = json!({"passed": false, "failed_checks": ["tests_on_head"]});
+        let note = premerge_repair_note(&tests_only, &evidence).expect("a note");
+        assert!(note.contains("- tests_on_head: "), "{note}");
+        assert!(!note.contains("AC-7"), "{note}");
+
+        // Passed, never run, or nothing named: no note.
+        assert_eq!(
+            premerge_repair_note(&json!({"passed": true}), &evidence),
+            None
+        );
+        assert_eq!(premerge_repair_note(&Value::Null, &evidence), None);
+        assert_eq!(
+            premerge_repair_note(&json!({"passed": false, "failed_checks": []}), &evidence),
+            None
+        );
     }
 }
