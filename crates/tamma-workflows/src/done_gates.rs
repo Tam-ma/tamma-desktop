@@ -2368,12 +2368,8 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
                 criteria.iter().map(|c| c.id.clone()).collect(),
             )
         }
-        _ => (
-            skipped(),
-            skipped(),
-            skipped(),
-            criteria.iter().map(|c| c.id.clone()).collect(),
-        ),
+        // Not checked: nothing landed to measure, so no criterion is reported missing.
+        _ => (skipped(), skipped(), skipped(), Vec::new()),
     };
     if criteria.is_empty() {
         missing.clear();
@@ -2467,7 +2463,9 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
             json!({
                 "id": c.id,
                 "text": c.text,
-                "evidence": if !missing.contains(&c.id) {
+                "evidence": if !inp.landed {
+                    "not_checked"
+                } else if !missing.contains(&c.id) {
                     if inp.answers.manual.iter().any(|(id, _, _)| *id == c.id) { "manual" } else { "test" }
                 } else { "none" },
             })
@@ -2482,18 +2480,22 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
         "run_commands": inp.run_commands,
         "exact_proofs": inp.exact_proofs,
     });
+    // Counts measured over the landed change are null when the gates were skipped: "not
+    // checked", never "0 found" or "every criterion missing".
+    let measured = |n: Option<usize>| n.filter(|_| inp.landed);
     let counts = json!({
+        "checked": inp.landed,
         "criteria": criteria.len(),
-        "criteria_without_evidence": missing.len(),
+        "criteria_without_evidence": measured(Some(missing.len())),
         "manual_checks": inp.answers.manual.len(),
         "required_new_tests": need,
-        "added_tests": diff.as_ref().map(|d| d.added_tests),
-        "removed_tests": diff.as_ref().map(|d| d.removed_tests),
-        "deleted_test_files": diff.as_ref().map(|d| d.deleted_test_files.len()),
-        "new_skips": diff.as_ref().map(|d| d.new_skips),
-        "removed_assertions": diff.as_ref().map(|d| d.removed_assertions),
+        "added_tests": measured(diff.as_ref().map(|d| d.added_tests as usize)),
+        "removed_tests": measured(diff.as_ref().map(|d| d.removed_tests as usize)),
+        "deleted_test_files": measured(diff.as_ref().map(|d| d.deleted_test_files.len())),
+        "new_skips": measured(diff.as_ref().map(|d| d.new_skips as usize)),
+        "removed_assertions": measured(diff.as_ref().map(|d| d.removed_assertions as usize)),
         "run_commands": inp.run_commands.len(),
-        "tests_counted": inp.tests_counted,
+        "tests_counted": inp.tests_counted.filter(|_| inp.landed),
     });
     Outcome {
         checks: vec![
@@ -3378,6 +3380,51 @@ mod tests {
 
     fn check<'o>(o: &'o Outcome, id: &str) -> &'o std::result::Result<(), String> {
         &o.checks.iter().find(|(c, _)| c.id() == id).unwrap().1
+    }
+
+    /// Gates skipped until earlier checks pass measured nothing: no criterion is reported
+    /// missing (so a person's "I checked AC-1 by hand" waits until the gates run), each
+    /// criterion's evidence says it was not checked, and every measured count is null.
+    #[test]
+    fn skipped_gates_report_nothing_missing_and_counts_as_not_checked() {
+        let one = diff(
+            "tests/export.rs",
+            false,
+            &["#[test]", "fn ac1_downloads() {}"],
+            &[],
+        );
+        let o = evaluate(&Inputs {
+            landed: false,
+            ..inputs(&one, "Export CSV", Some(DOC))
+        });
+        assert_eq!(check(&o, "acceptance"), &Err(SKIPPED.to_owned()));
+        assert!(o.criteria_missing.is_empty(), "{:?}", o.criteria_missing);
+        assert!(o.acceptance_open.is_empty());
+        let evidence: Vec<&str> = o.evidence["criteria"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["evidence"].as_str().unwrap())
+            .collect();
+        assert_eq!(evidence, ["not_checked", "not_checked"]);
+        assert_eq!(o.counts["checked"], false);
+        assert_eq!(o.counts["criteria"], 2);
+        for measured in [
+            "criteria_without_evidence",
+            "added_tests",
+            "removed_tests",
+            "deleted_test_files",
+            "new_skips",
+            "removed_assertions",
+            "tests_counted",
+        ] {
+            assert_eq!(o.counts[measured], Value::Null, "{measured}");
+        }
+        // The same inputs, landed: measured.
+        let landed = evaluate(&inputs(&one, "Export CSV", Some(DOC)));
+        assert_eq!(landed.counts["checked"], true);
+        assert_eq!(landed.counts["criteria_without_evidence"], 1);
+        assert_eq!(landed.criteria_missing, ["AC-2"]);
     }
 
     #[test]

@@ -1045,18 +1045,18 @@ async fn cloud_run_with_review(review: Value) -> (Value, Vec<Value>, Vec<Value>)
     (run, calls, mock.receipts())
 }
 
+/// An approving cloud review whose comments are all minor is done, as a local run is: the
+/// completion check and the cloud reviewer read one polish list (benchmark cmp6, setup 2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cloud_reviewer_prompt_requests_issues_and_minor_comments_block_stamp() {
+async fn cloud_reviewer_prompt_requests_issues_and_an_approval_with_minor_comments_is_done() {
     let (run, calls, _) = cloud_run_with_review(
         json!({"verdict":"approve","issues":[{"id":"minor-1","severity":"minor","description":"Clarify error message."}]}),
     )
     .await;
     common::assert_ended(&run);
+    assert_eq!(run["outputs"]["cloud_review"]["open_comments"], 0, "{run}");
     let check = &run["completion_check"];
-    assert_eq!(check["verdict"], "not_finished", "{check}");
-    assert_eq!(check["summary"], "1 review comment still needs a response.");
-    assert_eq!(check["next_step"]["action"], "address_review");
-    assert_eq!(check["next_step"]["label"], "Address 1 review comment");
+    assert_eq!(check["verdict"], "all_done", "{check}");
 
     // Verify the cloud reviewer prompt actually asked for the `issues` schema.
     let review_call = calls
@@ -1086,6 +1086,44 @@ async fn cloud_review_approved_with_a_nit_reaches_all_done() {
     assert_eq!(run["outputs"]["cloud_review"]["open_comments"], 0, "{run}");
     let check = &run["completion_check"];
     assert_eq!(check["verdict"], "all_done", "{check}");
+}
+
+/// A blocking comment still fails `review`, even next to an approval, and the check names
+/// the comment so the next step can address it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blocking_cloud_review_comment_still_fails_review_and_is_named() {
+    let (run, _, _) = cloud_run_with_review(json!({"verdict":"approve","issues":[
+        {"id":"B1","severity":"blocking","description":"Sorting drops rows with equal keys."},
+        {"id":"N1","severity":"minor","description":"Rename the helper."}
+    ]}))
+    .await;
+    common::assert_ended(&run);
+    let review = &run["outputs"]["cloud_review"];
+    assert_eq!(review["verdict"], "request_changes", "{run}");
+    assert_eq!(review["open_comments"], 2, "{run}");
+    assert_eq!(
+        review["issues"][0],
+        json!({"text":"Sorting drops rows with equal keys.","severity":"blocking"})
+    );
+    let check = &run["completion_check"];
+    assert_eq!(check["verdict"], "not_finished", "{check}");
+    assert_eq!(check["summary"], "2 review comments still need a response.");
+    assert_eq!(check["next_step"]["label"], "Address 2 review comments");
+    let failed = check["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "review")
+        .unwrap();
+    assert_eq!(failed["ok"], false, "{check}");
+    assert_eq!(
+        failed["open"],
+        json!([
+            "Sorting drops rows with equal keys. (blocking)",
+            "Rename the helper. (minor)"
+        ]),
+        "{check}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

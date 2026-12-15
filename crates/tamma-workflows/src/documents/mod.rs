@@ -1187,6 +1187,45 @@ mod tests {
 
     /// The roombook-move diff review (Sonnet) as it replied: the `code-review.md` shape. Every
     /// difference from the review contract is a violation the contract's rules now name.
+    /// A local review round can only carry `blocking`, `major`, `minor` or `nit`; the cloud
+    /// reviewer's `suggestion` and `style` never reach a local completion check.
+    #[test]
+    fn a_local_review_rejects_any_severity_outside_its_four() {
+        let review = |severity: &str| {
+            serde_json::json!({
+                "subject": {"kind": "diff", "id": "d1", "revision": "r1"},
+                "verdict": "request_changes",
+                "summary": "Checked the sort.",
+                "issues": [{"id": "R1", "severity": severity, "category": "style",
+                    "description": "Rename the helper.", "proposedAction": "Rename it."}]
+            })
+        };
+        let at = |severity: &str| -> Vec<(String, String)> {
+            validate_body(
+                DocumentTypeKey::Review,
+                &review(severity),
+                &ReferenceSets::default(),
+            )
+            .violations
+            .into_iter()
+            .map(|v| (v.code, v.pointer))
+            .collect()
+        };
+        for allowed in ["blocking", "major", "minor", "nit"] {
+            assert_eq!(at(allowed), [], "{allowed}");
+        }
+        for other in ["style", "suggestion", "Minor", " nit"] {
+            assert_eq!(
+                at(other),
+                [(
+                    "SHAPE.INVALID_VALUE".to_owned(),
+                    "/issues/0/severity".to_owned()
+                )],
+                "{other}"
+            );
+        }
+    }
+
     #[test]
     fn the_roombook_review_reply_breaks_only_rules_the_contract_states() {
         let reply = serde_json::json!({

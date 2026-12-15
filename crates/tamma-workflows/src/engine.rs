@@ -7470,19 +7470,21 @@ impl Workflows {
         Ok((outcome, updated))
     }
 
-    /// Records the latest local reviewer verdict and open issue count for a `tamma-ai.*` run.
+    /// Records the latest local reviewer verdict for a `tamma-ai.*` run, with the findings that
+    /// still need a response (each `{text, severity}`), so the completion check can name them.
     pub fn record_cloud_review(
         &self,
         wf: &WorkflowRow,
         approved: bool,
-        open_comments: usize,
+        open_issues: &[Value],
     ) -> Result<()> {
         self.save_stage_state(
             &wf.workflow_id,
             "cloud_review",
             &json!({
                 "verdict": if approved { "approve" } else { "request_changes" },
-                "open_comments": open_comments,
+                "open_comments": open_issues.len(),
+                "issues": open_issues,
             }),
         )
     }
