@@ -1151,7 +1151,7 @@ impl SecretRequests {
 
     /// Deletes expired refs and files (safety net).
     pub fn sweep(&self) {
-        retry_stuck();
+        retry_stuck(&self.files_dir);
         let now = Instant::now();
         let mut inner = self.lock();
         inner.refs.retain(|_, r| r.expires > now);
@@ -1271,7 +1271,8 @@ fn input_mentions_path(input: &Value, path: &Path) -> bool {
     any(input, &|s| path_key(s).contains(&wanted))
 }
 
-/// Deliveries whose deletion failed; retried by every sweep (and cleared at start-up).
+/// Deliveries whose deletion failed; each is retried by the sweep of the service whose delivery
+/// folder holds it (and cleared at start-up).
 fn stuck() -> &'static Mutex<Vec<PathBuf>> {
     static STUCK: std::sync::OnceLock<Mutex<Vec<PathBuf>>> = std::sync::OnceLock::new();
     STUCK.get_or_init(Mutex::default)
@@ -1375,10 +1376,17 @@ enum Removal {
     AlreadyDelivered,
 }
 
-/// Retries deliveries whose deletion failed earlier.
-fn retry_stuck() {
-    let pending: Vec<PathBuf> =
-        std::mem::take(&mut *stuck().lock().unwrap_or_else(|p| p.into_inner()));
+/// Retries the deliveries under `root` whose deletion failed earlier. Those of another delivery
+/// folder stay listed for that folder's own service.
+fn retry_stuck(root: &Path) {
+    let pending: Vec<PathBuf> = {
+        let mut list = stuck().lock().unwrap_or_else(|p| p.into_inner());
+        let (mine, others) = std::mem::take(&mut *list)
+            .into_iter()
+            .partition(|p| p.starts_with(root));
+        *list = others;
+        mine
+    };
     for path in pending {
         remove(&path);
     }
@@ -1451,6 +1459,10 @@ mod fifo {
     /// hold that showed no loss. Linux pipes do not lose end-of-file this way; there this is
     /// only a delay before it.
     pub(super) const LINGER: Duration = Duration::from_millis(100);
+
+    /// How long a writer keeps its end after writing when it has no read end to watch the
+    /// value being taken: ten times `LINGER`, for a reader that is slow to start reading.
+    pub(super) const UNWATCHED_HOLD: Duration = Duration::from_secs(1);
 
     /// Keeps `held` (pipe ends) open for `LINGER`, then closes it, without blocking the caller.
     /// If no thread can be started it is closed at once.
@@ -1599,6 +1611,11 @@ mod fifo {
         };
         #[cfg(test)]
         hooks::run_before(path);
+        // A read end of our own, never read, to see when the reader has taken the value: only
+        // the very pipe this writer opened. Opened before the commit, so a name deleted before
+        // it means a withdrawal; once committed it is missing only if the name was swapped or
+        // no descriptor was free.
+        let watch = open_pipe(path, OFlags::RDONLY).filter(|r| same_pipe(r, &fd));
         // Withdrawn before this point (its deletion's hold may be what let the open succeed):
         // close it unwritten, so a reader already waiting gets end-of-file.
         if !commit(path) {
@@ -1614,9 +1631,6 @@ mod fifo {
         // of time: its reader had the pipe open and may hold part of the value, so `remove`
         // reports it already delivered; calling it withdrawn would claim more than is true.
         //
-        // A read end of our own, never read, to see when the reader has taken the value. Only
-        // the very pipe this writer opened.
-        let watch = open_pipe(path, OFlags::RDONLY).filter(|r| same_pipe(r, &fd));
         // One reader has it open: no one else can get the value after this.
         super::remove(path);
         // The reader must take the value promptly; a stalled reader gets nothing more.
@@ -1633,15 +1647,31 @@ mod fifo {
         }
         // Close only once the reader has taken every byte (so it is out of `open`), and
         // `LINGER` after that, so this close never races its next `read`. A reader that stops
-        // reading costs this thread `WRITE_TIMEOUT` at most.
-        if let Some(watch) = &watch {
-            while Instant::now() < write_deadline
-                && rustix::io::ioctl_fionread(watch).is_ok_and(|n| n > 0)
-            {
-                std::thread::sleep(Duration::from_millis(5));
+        // reading costs this thread `WRITE_TIMEOUT` at most. Without a read end to watch, there
+        // is no telling when the value was taken: the end is kept `UNWATCHED_HOLD` instead.
+        match &watch {
+            Some(watch) => {
+                while Instant::now() < write_deadline
+                    && rustix::io::ioctl_fionread(watch).is_ok_and(|n| n > 0)
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(LINGER);
+            }
+            None => {
+                // Metadata only: the folder name is random and carries nothing about the secret.
+                let folder = path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                tracing::warn!(
+                    delivery = %folder,
+                    "a secret delivery pipe could not be watched; closing it after a longer fixed hold"
+                );
+                std::thread::sleep(UNWATCHED_HOLD);
             }
         }
-        std::thread::sleep(LINGER);
     }
 
     /// Test hooks, run on the writer thread right before and right after the commit.

@@ -775,7 +775,7 @@ fn the_consuming_call_is_found_for_windows_style_paths() {
 #[test]
 fn a_failed_delete_is_retried_by_the_sweep() {
     let f = fx();
-    let dir = f.dir.path().join("stuck-check");
+    let dir = f.dir.path().join("secrets/delivery/stuck-check");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("value");
     // Something that can't be deleted as a file right now: a non-empty directory at the path.
@@ -788,13 +788,13 @@ fn a_failed_delete_is_retried_by_the_sweep() {
     // Once it can be deleted, the next sweep finishes the job.
     std::fs::remove_dir_all(&path).unwrap();
     std::fs::write(&path, "x").unwrap();
+    // Another service's sweep leaves it alone: it is not in that service's folder.
+    fx().svc.sweep();
+    assert!(path.exists(), "another service's sweep took it");
+    assert!(stuck().lock().unwrap().iter().any(|p| p == &path));
+    // This service's own sweep retries it, before it returns.
     f.svc.sweep();
-    // The retry list is shared: another test's sweep may be the one finishing it.
-    let gone_by = Instant::now() + Duration::from_secs(5);
-    while path.exists() {
-        assert!(Instant::now() < gone_by, "the sweep never retried it");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert!(!path.exists(), "this service's sweep did not retry it");
     assert!(!stuck().lock().unwrap().iter().any(|p| p == &path));
 }
 
@@ -1156,6 +1156,56 @@ fn a_delivered_value_ends_only_once_read_and_a_moment_after() {
     ends_soon(&mut probe);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_writer_that_cannot_watch_its_pipe_keeps_its_end_longer() {
+    // The pipe's name is swapped for another pipe right after the writer opened it, so the
+    // read end it opens to watch is not its own pipe. It still writes the value to the reader
+    // that opened it, then keeps its end `UNWATCHED_HOLD`, well past `LINGER`.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pipe");
+    fifo::create(&path).unwrap();
+    let mut probe = reader_probe(&path);
+    let other = dir.path().join("other");
+    fifo::create(&other).unwrap();
+    let (p, o) = (path.clone(), other.clone());
+    fifo::hooks::before_commit(&path, Box::new(move || std::fs::rename(&o, &p).unwrap()));
+    fifo::serve(
+        path.clone(),
+        SecretValue::new("unwatched-marker-10").unwrap(),
+        Instant::now() + Duration::from_secs(60),
+    );
+    // Once the hook has swapped the name, the writer has its end open: reads no longer end.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while other.exists() {
+        assert!(Instant::now() < deadline, "the writer never opened the pipe");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut got = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while got.len() < "unwatched-marker-10".len() {
+        match read_now(&mut probe) {
+            Some(b) => {
+                assert!(!b.is_empty(), "ended before the value was read");
+                got.extend(b);
+            }
+            None => {
+                assert!(Instant::now() < deadline, "the value never came");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    let read_at = Instant::now();
+    assert_eq!(got, b"unwatched-marker-10");
+    // Well past `LINGER`, still inside `UNWATCHED_HOLD`.
+    std::thread::sleep(fifo::LINGER * 3);
+    let now = read_now(&mut probe);
+    if read_at.elapsed() < fifo::UNWATCHED_HOLD {
+        assert_eq!(now, None, "closed after LINGER without a watch");
+    }
+    ends_soon(&mut probe);
+}
+
 /// A second service on the same delivery folder, as after a restart (runs the start-up sweep).
 #[cfg(unix)]
 fn restart(f: &Fx) -> SecretRequests {
@@ -1285,8 +1335,11 @@ fn after_a_failed_delete_the_next_sweep_lets_a_waiting_command_go() {
     use std::os::unix::fs::PermissionsExt as _;
     let f = fx();
     for _ in 0..20 {
-        let folder = f.dir.path().join(format!("undeletable-{}", random_hex()));
-        std::fs::create_dir(&folder).unwrap();
+        let folder = f
+            .dir
+            .path()
+            .join(format!("secrets/delivery/undeletable-{}", random_hex()));
+        std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("pipe");
         fifo::create(&path).unwrap();
         std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -1299,12 +1352,7 @@ fn after_a_failed_delete_the_next_sweep_lets_a_waiting_command_go() {
         let got = read
             .recv_timeout(Duration::from_secs(10))
             .expect("the sweep left the waiting command blocked");
-        // Another test's sweep may be the one finishing it: give that a moment.
-        let gone_by = Instant::now() + Duration::from_secs(5);
-        while path.exists() {
-            assert!(Instant::now() < gone_by, "the pipe is still there");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        assert!(!path.exists(), "this service's sweep did not retry the delete");
         match got {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             other => return assert_eq!(other.unwrap(), ""),
