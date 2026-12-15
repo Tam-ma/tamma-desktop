@@ -1465,52 +1465,6 @@ mod fifo {
         }
     }
 
-    /// Test hooks, run on the writer thread right before and right after the commit.
-    #[cfg(test)]
-    pub(super) mod hooks {
-        use std::collections::HashMap;
-        use std::path::{Path, PathBuf};
-        use std::sync::{Mutex, OnceLock};
-
-        pub(in crate::secrets) type Hook = Box<dyn FnOnce() + Send>;
-
-        #[derive(Default)]
-        struct Hooks {
-            before: HashMap<PathBuf, Hook>,
-            after: HashMap<PathBuf, Hook>,
-        }
-
-        fn hooks() -> std::sync::MutexGuard<'static, Hooks> {
-            static HOOKS: OnceLock<Mutex<Hooks>> = OnceLock::new();
-            HOOKS
-                .get_or_init(Mutex::default)
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-        }
-
-        pub(in crate::secrets) fn before_commit(path: &Path, hook: Hook) {
-            hooks().before.insert(path.to_path_buf(), hook);
-        }
-
-        pub(in crate::secrets) fn after_commit(path: &Path, hook: Hook) {
-            hooks().after.insert(path.to_path_buf(), hook);
-        }
-
-        pub(super) fn run_before(path: &Path) {
-            let hook = hooks().before.remove(path);
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
-
-        pub(super) fn run_after(path: &Path) {
-            let hook = hooks().after.remove(path);
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
-    }
-
     /// How long the one reader has to take the value once it opened the pipe.
     const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1586,6 +1540,52 @@ mod fifo {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(_) => break,
+            }
+        }
+    }
+
+    /// Test hooks, run on the writer thread right before and right after the commit.
+    #[cfg(test)]
+    pub(super) mod hooks {
+        use std::collections::HashMap;
+        use std::path::{Path, PathBuf};
+        use std::sync::{Mutex, OnceLock};
+
+        pub(in crate::secrets) type Hook = Box<dyn FnOnce() + Send>;
+
+        #[derive(Default)]
+        struct Hooks {
+            before: HashMap<PathBuf, Hook>,
+            after: HashMap<PathBuf, Hook>,
+        }
+
+        fn hooks() -> std::sync::MutexGuard<'static, Hooks> {
+            static HOOKS: OnceLock<Mutex<Hooks>> = OnceLock::new();
+            HOOKS
+                .get_or_init(Mutex::default)
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+        }
+
+        pub(in crate::secrets) fn before_commit(path: &Path, hook: Hook) {
+            hooks().before.insert(path.to_path_buf(), hook);
+        }
+
+        pub(in crate::secrets) fn after_commit(path: &Path, hook: Hook) {
+            hooks().after.insert(path.to_path_buf(), hook);
+        }
+
+        pub(super) fn run_before(path: &Path) {
+            let hook = hooks().before.remove(path);
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+
+        pub(super) fn run_after(path: &Path) {
+            let hook = hooks().after.remove(path);
+            if let Some(hook) = hook {
+                hook();
             }
         }
     }
