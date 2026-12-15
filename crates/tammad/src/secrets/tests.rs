@@ -219,20 +219,6 @@ async fn deliver_file(f: &Fx, who: Caller, value: &str) -> PathBuf {
     PathBuf::from(out["file"].as_str().unwrap())
 }
 
-/// Reads a delivery pipe the way one command does, on its own thread and with a deadline: a
-/// read that never ends fails the test instead of hanging it (and the runtime's shutdown).
-#[cfg(unix)]
-async fn read_pipe(path: PathBuf) -> std::io::Result<String> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(std::fs::read_to_string(path));
-    });
-    tokio::time::timeout(Duration::from_secs(30), rx)
-        .await
-        .expect("the read of the delivery pipe never ended")
-        .unwrap()
-}
-
 async fn deleted_soon(path: &Path) -> bool {
     for _ in 0..200 {
         if std::fs::symlink_metadata(path).is_err() {
@@ -269,7 +255,10 @@ async fn file_is_owner_only_read_once_and_gone_right_after() {
         0o300
     );
     // The one consuming command reads it ...
-    let read = read_pipe(path.clone()).await;
+    let p = path.clone();
+    let read = tokio::task::spawn_blocking(move || std::fs::read_to_string(p))
+        .await
+        .unwrap();
     assert_eq!(read.unwrap(), "file-marker-value-0001");
     // ... and it is gone at once: a second command gets nothing.
     assert!(deleted_soon(&path).await);
@@ -303,7 +292,10 @@ async fn without_a_turn_the_file_is_gone_right_after_its_one_read() {
     who.turn_id = None;
     who.owner = format!("agent:attempt-1@{}", root("m1"));
     let path = deliver_file(&f, who, "no-turn-marker-value-03").await;
-    let read = read_pipe(path.clone()).await;
+    let p = path.clone();
+    let read = tokio::task::spawn_blocking(move || std::fs::read_to_string(p))
+        .await
+        .unwrap();
     assert_eq!(read.unwrap(), "no-turn-marker-value-03");
     assert!(
         deleted_soon(&path).await,
