@@ -2872,6 +2872,83 @@ mod tests {
         assert!(exec.delivery.lock().unwrap().check_output.is_empty());
     }
 
+    /// Done checks that failed but left no repair note (their record was not stored for this
+    /// commit: another write won the run's generation, or it was cleared) still fail the
+    /// delivery as `git_action.premerge_failed`, leave the repair turn's check output and the
+    /// person's note empty, and say so in the log.
+    #[test]
+    fn checks_failed_without_a_repair_note_warns() {
+        use std::io::Write;
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let w = tamma_workflows::Workflows::open(
+            tamma_workflows::WorkflowsConfig::new(
+                dir.path().into(),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            ),
+            Arc::new(|_| Ok(())),
+        )
+        .unwrap();
+        // A run with no stored pre-merge check.
+        let row = WorkflowRow {
+            workflow_id: "wf-none".into(),
+            definition_id: "tamma-ai.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "issue-1".into(),
+            project_id: "project-1".into(),
+            correlation_id: "c-1".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: serde_json::json!({}),
+            graph: Vec::new(),
+            accepted: Default::default(),
+            outputs: Default::default(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        let mut delivery = Delivery::default();
+        let outcome = tracing::subscriber::with_default(subscriber, || {
+            undelivered(
+                &w,
+                &row,
+                &serde_json::json!({"head": "head-1"}),
+                &mut delivery,
+                Ok(tamma_workflows::engine::CloudDelivered::ChecksFailed(vec![
+                    "ask_completed".into(),
+                ])),
+            )
+        });
+        assert_eq!(outcome.status, CallStatus::Failed);
+        assert_eq!(outcome.note.as_deref(), Some("git_action.premerge_failed"));
+        assert!(delivery.check_output.is_empty());
+        assert!(delivery.done_checks.is_none());
+        let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("the done checks failed before delivery but left no repair note"),
+            "{logs}"
+        );
+    }
+
     /// A Lite `push` / `merge` stage delivers nothing before the change is verified and
     /// approved (`needs_approval`, and neither a gate nor an effect is reached). A push in a
     /// project whose remotes git cannot read fails; it is never taken as "no remote". A push

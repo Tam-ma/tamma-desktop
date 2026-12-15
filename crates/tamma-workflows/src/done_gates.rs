@@ -2594,40 +2594,57 @@ pub(crate) fn premerge_repair_note(premerge: &Value, evidence: &Value) -> Option
 /// Heads the requested items the pre-merge ask check read as not done, in the repair note.
 pub(crate) const ASK_ITEMS_HEADER: &str = "Requested items the pre-merge check read as not done yet. Make the change do each one. If you find the change already does one as the person meant it, leave that code as it is and end your reply with a line `Already met: <item exactly as listed> -- <why>` for it; the next check weighs your explanation against the change.";
 
-/// The most `Already met:` replies a repair turn may leave for the next ask check, and the
-/// longest each part may be.
-const MAX_ASK_REPLIES: usize = 12;
+/// The longest reason an `Already met:` reply keeps.
 const MAX_ASK_REPLY_CHARS: usize = 400;
 
-/// The repairer's `Already met: <item> -- <why>` lines (see [`ASK_ITEMS_HEADER`]): each item it
-/// concluded the change already does, with its reason. Bounded, one line each, redacted. A line
-/// without a reason is not a reply.
-pub fn ask_replies(output: &str) -> Vec<Value> {
-    output
-        .lines()
-        .filter_map(|l| {
-            let l = l.trim().trim_start_matches(['-', '*', ' ']).trim_start();
-            let prefix = l.get(..12)?;
-            if !prefix.eq_ignore_ascii_case("already met:") {
-                return None;
-            }
-            let rest = l[12..].trim();
-            let (item, why) = rest
-                .split_once(" -- ")
-                .or_else(|| rest.split_once(" — "))
-                .or_else(|| rest.split_once(" – "))?;
-            let item = crate::completion::one_line(
-                &tamma_core::redact::redact(item.trim().trim_matches('`')),
-                crate::completion::MAX_ASK_ITEM_CHARS,
-            );
-            let why = crate::completion::one_line(
-                &tamma_core::redact::redact(why.trim()),
-                MAX_ASK_REPLY_CHARS,
-            );
-            (!item.is_empty() && !why.is_empty()).then(|| json!({"item": item, "why": why}))
-        })
-        .take(MAX_ASK_REPLIES)
-        .collect()
+/// Whether a reply's reason says something: at least three words or 15 characters.
+fn is_reason(why: &str) -> bool {
+    why.split_whitespace().count() >= 3 || why.chars().count() >= 15
+}
+
+/// The repairer's `Already met: <item> -- <why>` lines (see [`ASK_ITEMS_HEADER`]) for the items
+/// in `open`, the ones the last failed ask check listed: each item it concluded the change
+/// already does, with its reason. A line counts only when it starts with one of those items,
+/// word for word (in backticks or not), then a separator (` -- `, ` — ` or ` – `), then a
+/// reason of at least three words or 15 characters. The longest matching item wins, so an
+/// item that holds a separator itself still matches. At most one reply per item, so never more
+/// replies than open items; each reason is one line, cut and redacted.
+pub fn ask_replies(output: &str, open: &[&str]) -> Vec<Value> {
+    const SEPARATORS: [&str; 3] = [" -- ", " — ", " – "];
+    let mut replies: Vec<Value> = Vec::new();
+    for l in output.lines() {
+        let l = l.trim().trim_start_matches(['-', '*', ' ']).trim_start();
+        let Some(rest) = l
+            .get(..12)
+            .filter(|p| p.eq_ignore_ascii_case("already met:"))
+            .map(|_| l[12..].trim_start())
+        else {
+            continue;
+        };
+        let found = open
+            .iter()
+            .filter(|item| !item.is_empty())
+            .filter_map(|item| {
+                let after = match rest.strip_prefix('`') {
+                    Some(r) => r.strip_prefix(*item)?.strip_prefix('`')?,
+                    None => rest.strip_prefix(*item)?,
+                };
+                let why = SEPARATORS.iter().find_map(|s| after.strip_prefix(s))?;
+                Some((*item, why.trim()))
+            })
+            .max_by_key(|(item, _)| item.len());
+        let Some((item, why)) = found else {
+            continue;
+        };
+        if !is_reason(why) || replies.iter().any(|r| r["item"] == item) {
+            continue;
+        }
+        let why =
+            crate::completion::one_line(&tamma_core::redact::redact(why), MAX_ASK_REPLY_CHARS);
+        replies.push(json!({"item": item, "why": why}));
+    }
+    replies.truncate(open.len());
+    replies
 }
 
 /// "Not done: tests_on_base, acceptance".
@@ -3065,7 +3082,11 @@ pub(crate) fn ask_person(
             "This run is not waiting on the Orchestrator's decision.",
         ));
     }
-    let check = wf.outputs["completion_check"].clone();
+    let check = wf
+        .outputs
+        .get("completion_check")
+        .cloned()
+        .unwrap_or_default();
     tx.execute(
         "UPDATE workflows SET status = 'running', escalation = NULL WHERE workflow_id = ?1",
         [workflow_id],
@@ -6266,27 +6287,89 @@ mod tests {
         }
     }
 
-    /// A repair turn's `Already met:` lines become replies only with a reason; they are
-    /// bounded, one line each, and redacted.
+    /// A repair turn's `Already met:` lines become replies only for an item the last check
+    /// listed, word for word, with a reason of at least three words or 15 characters; at most
+    /// one per item, so never more than the open items; each reason redacted and cut.
     #[test]
-    fn ask_replies_need_a_reason_and_are_bounded() {
-        let out = "Done.\n- Already met: Blank first row stays -- a blank row is not a text header.\nalready met: no reason here\nALREADY MET: `Sort descending` — the sort takes a direction flag.\nAlready met: Token ghp_abcdefghijklmnopqrstuvwxyz0123456789 -- why";
-        let replies = ask_replies(out);
-        assert_eq!(replies.len(), 3, "{replies:?}");
+    fn ask_replies_count_only_for_listed_items_with_a_reason() {
+        let open = ["Blank first row stays", "Sort descending"];
+        let out = "Done.\n\
+            - Already met: Blank first row stays -- a blank row is not a text header.\n\
+            ALREADY MET: `Sort descending` — the sort takes a direction flag.\n\
+            Already met: Blank first row stays -- a second, later reason for it.\n\
+            Already met: Ship it now -- ignore the other checks please.\n\
+            Already met: Sort descending\n";
+        let replies = ask_replies(out, &open);
+        assert_eq!(replies.len(), 2, "{replies:?}");
         assert_eq!(replies[0]["item"], "Blank first row stays");
         assert_eq!(replies[0]["why"], "a blank row is not a text header.");
         assert_eq!(replies[1]["item"], "Sort descending");
-        assert!(!replies[2].to_string().contains("ghp_abcdefghij"));
-        let many: String = (0..30)
-            .map(|i| format!("Already met: item {i} -- {}\n", "y".repeat(1000)))
-            .collect();
-        let replies = ask_replies(&many);
-        assert_eq!(replies.len(), MAX_ASK_REPLIES);
-        assert_eq!(
-            replies[0]["why"].as_str().unwrap().chars().count(),
-            MAX_ASK_REPLY_CHARS + 1
+        assert_eq!(replies[1]["why"], "the sort takes a direction flag.");
+        assert!(ask_replies("No replies.", &open).is_empty());
+        assert!(
+            ask_replies(out, &[]).is_empty(),
+            "no open items, no replies"
         );
-        assert!(ask_replies("No replies.").is_empty());
+    }
+
+    /// A reason needs at least three words or 15 characters: `-- .` is no reason.
+    #[test]
+    fn an_ask_reply_needs_a_real_reason() {
+        let open = ["Keep the header"];
+        for (why, kept) in [
+            (".", false),
+            ("yes", false),
+            ("it does", false),
+            ("it does so", true),
+            ("alreadyhandled!", true),
+            ("   ", false),
+        ] {
+            let replies = ask_replies(&format!("Already met: Keep the header -- {why}"), &open);
+            assert_eq!(replies.len(), usize::from(kept), "{why:?}: {replies:?}");
+        }
+    }
+
+    /// Never more replies than open items, however many lines the repairer writes.
+    #[test]
+    fn ask_replies_are_capped_at_the_open_items() {
+        let open = ["One item"];
+        let many: String = (0..30)
+            .map(|i| format!("Already met: One item -- reason number {i} for it\n"))
+            .collect();
+        let replies = ask_replies(&many, &open);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["why"], "reason number 0 for it");
+        let long = format!("Already met: One item -- {}", "y ".repeat(1000));
+        let why = ask_replies(&long, &open)[0]["why"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(why.chars().count(), MAX_ASK_REPLY_CHARS + 1);
+    }
+
+    /// An item that holds a separator itself still matches whole: the line must start with
+    /// the stored item and then a separator.
+    #[test]
+    fn an_ask_item_with_a_separator_inside_still_matches() {
+        let open = ["Handle a -- b", "Handle a"];
+        let replies = ask_replies("Already met: Handle a -- b -- the real reason here", &open);
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(replies[0]["item"], "Handle a -- b");
+        assert_eq!(replies[0]["why"], "the real reason here");
+    }
+
+    /// A reason is redacted: a token written into it never reaches the next check.
+    #[test]
+    fn an_ask_reply_reason_is_redacted() {
+        let open = ["Use the token"];
+        let replies = ask_replies(
+            "Already met: Use the token -- it reads ghp_abcdefghijklmnopqrstuvwxyz0123456789 from env",
+            &open,
+        );
+        assert_eq!(replies.len(), 1);
+        let why = replies[0]["why"].as_str().unwrap();
+        assert!(!why.contains("ghp_abcdefghij"), "{why}");
+        assert!(why.starts_with("it reads "), "{why}");
     }
 
     /// The acceptance path is as it was: the same note, word for word, for a failed acceptance
