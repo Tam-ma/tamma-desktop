@@ -789,7 +789,12 @@ fn a_failed_delete_is_retried_by_the_sweep() {
     std::fs::remove_dir_all(&path).unwrap();
     std::fs::write(&path, "x").unwrap();
     f.svc.sweep();
-    assert!(!path.exists());
+    // The retry list is shared: another test's sweep may be the one finishing it.
+    let gone_by = Instant::now() + Duration::from_secs(5);
+    while path.exists() {
+        assert!(Instant::now() < gone_by, "the sweep never retried it");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(!stuck().lock().unwrap().iter().any(|p| p == &path));
 }
 
@@ -1023,6 +1028,134 @@ fn the_start_up_sweep_lets_a_command_waiting_on_a_left_pipe_go() {
     panic!("the reader never reached the pipe before the sweep");
 }
 
+/// Lets a command waiting on `pipe` go the way the daemon does: both ends held, then closed a
+/// moment later. Opening the write end and closing it at once is not enough on macOS: a reader
+/// still on its way out of `open` or into `read` can lose that end-of-file and wait forever.
+#[cfg(unix)]
+fn let_go(pipe: &Path) {
+    fifo::release_later(fifo::hold_open(pipe).expect("a pipe"));
+}
+
+/// A reader of `path` opened without waiting for a writer, left non-blocking: reading it says
+/// whether a write end is still open (`WouldBlock`) or not (end-of-file).
+#[cfg(unix)]
+fn reader_probe(path: &Path) -> std::fs::File {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .unwrap()
+}
+
+/// Reads what `probe` has now: `None` while a write end is open and nothing is waiting.
+#[cfg(unix)]
+fn read_now(probe: &mut std::fs::File) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut buf = [0u8; 256];
+    match probe.read(&mut buf) {
+        Ok(n) => Some(buf[..n].to_vec()),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// Waits (at most 10 s) for `probe` to read end-of-file.
+#[cfg(unix)]
+fn ends_soon(probe: &mut std::fs::File) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match read_now(probe) {
+            Some(b) if b.is_empty() => return,
+            Some(b) => panic!("unexpected bytes after the end: {}", b.len()),
+            None => {
+                assert!(Instant::now() < deadline, "the write end was never closed");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_withdrawal_keeps_the_write_end_open_a_moment_after_the_delete() {
+    // A waiting command must be settled in `read` before the last write end closes, so the
+    // hold outlives the delete by `LINGER`, then ends. Only a close inside `LINGER` is a
+    // failure; a thread that ran late proves nothing either way.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pipe");
+    fifo::create(&path).unwrap();
+    let mut probe = reader_probe(&path);
+    let start = Instant::now();
+    assert_eq!(remove(&path), Removal::Withdrawn);
+    let now = read_now(&mut probe);
+    if start.elapsed() < fifo::LINGER {
+        assert_eq!(now, None, "the write end closed with the delete");
+    }
+    ends_soon(&mut probe);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_start_up_sweep_keeps_the_write_end_open_a_moment() {
+    let f = fx();
+    let left = f.dir.path().join("secrets/delivery/leftdir");
+    std::fs::create_dir_all(&left).unwrap();
+    let path = left.join("p");
+    fifo::create(&path).unwrap();
+    let mut probe = reader_probe(&path);
+    let start = Instant::now();
+    let _restarted = restart(&f);
+    let now = read_now(&mut probe);
+    if start.elapsed() < fifo::LINGER {
+        assert_eq!(now, None, "the write end closed with the sweep");
+    }
+    assert!(!left.exists());
+    ends_soon(&mut probe);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_delivered_value_ends_only_once_read_and_a_moment_after() {
+    // The writer keeps its end until the reader has taken every byte (so it is out of `open`),
+    // then `LINGER` more, so its close never races the reader's next `read`. A reader that
+    // takes its time still gets the value and then end-of-file.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pipe");
+    fifo::create(&path).unwrap();
+    let mut probe = reader_probe(&path);
+    fifo::serve(
+        path.clone(),
+        SecretValue::new("lingering-marker-09").unwrap(),
+        Instant::now() + Duration::from_secs(60),
+    );
+    // A slow reader: the value has long been written when it starts reading.
+    std::thread::sleep(fifo::LINGER * 3);
+    let mut got = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while got.len() < "lingering-marker-09".len() {
+        match read_now(&mut probe) {
+            Some(b) => {
+                assert!(!b.is_empty(), "ended before the value was read");
+                got.extend(b);
+            }
+            None => {
+                assert!(Instant::now() < deadline, "the value never came");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    let read_at = Instant::now();
+    assert_eq!(got, b"lingering-marker-09");
+    // Past the writer's check that the value was taken, still inside `LINGER`.
+    std::thread::sleep(fifo::LINGER / 2);
+    let now = read_now(&mut probe);
+    if read_at.elapsed() < fifo::LINGER {
+        assert_eq!(now, None, "the writer closed before the value was read");
+    }
+    ends_soon(&mut probe);
+}
+
 /// A second service on the same delivery folder, as after a restart (runs the start-up sweep).
 #[cfg(unix)]
 fn restart(f: &Fx) -> SecretRequests {
@@ -1059,12 +1192,7 @@ fn only_a_real_pipe_is_held_never_a_file_or_a_link() {
         "the link was followed"
     );
     // Release that command ourselves.
-    drop(
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&target)
-            .unwrap(),
-    );
+    let_go(&target);
     assert_eq!(
         read.recv_timeout(Duration::from_secs(10)).unwrap().unwrap(),
         ""
@@ -1106,7 +1234,7 @@ fn the_start_up_sweep_never_follows_links() {
         );
     }
     for (pipe, read) in [in_kept, lone].iter().zip(&reads) {
-        drop(std::fs::OpenOptions::new().write(true).open(pipe).unwrap());
+        let_go(pipe);
         assert_eq!(
             read.recv_timeout(Duration::from_secs(10)).unwrap().unwrap(),
             ""
