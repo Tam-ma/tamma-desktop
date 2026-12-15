@@ -2517,22 +2517,16 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
 pub(crate) const CRITERION_TEST_RULE: &str = "Each acceptance criterion needs a new passing test whose name contains the criterion's id on the line that starts the test (for example `test('AC-1: …', …)` or `fn ac1_…`). A criterion about process or conventions (following a contributing guide, adding no packages, keeping scripts) needs one too: a test that checks what can be checked, such as the package manifest's dependencies and scripts.";
 
 /// What a Tamma AI repair turn (and the person, once the repair rounds are spent) is told when
-/// the done checks failed on a change before delivery: each failed check with what clears it
-/// and, when the acceptance check failed, the criteria still without evidence by id and text.
-/// Never excerpts, code or command output. `premerge` is `outputs.premerge_check`, `evidence`
+/// the done checks failed on a change before delivery: each failed check with what clears it,
+/// when the acceptance check failed the criteria still without evidence by id and text, and
+/// when the ask check failed the requested items it read as not done, in its own short
+/// wording. Never excerpts, code or command output. `premerge` is `outputs.premerge_check`, `evidence`
 /// `outputs.done_evidence`. `None` when the checks did not fail.
 pub(crate) fn premerge_repair_note(premerge: &Value, evidence: &Value) -> Option<String> {
     const MAX_CHECKS: usize = 16;
     const MAX_CRITERIA: usize = 24;
     const MAX_TEXT: usize = 300;
-    let line = |t: &str, max: usize| {
-        let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
-        if t.chars().count() > max {
-            format!("{}…", t.chars().take(max).collect::<String>())
-        } else {
-            t
-        }
-    };
+    let line = crate::completion::one_line;
     if premerge["passed"] != false {
         return None;
     }
@@ -2576,8 +2570,29 @@ pub(crate) fn premerge_repair_note(premerge: &Value, evidence: &Value) -> Option
             }
         }
     }
+    if failed.contains(&DoneGate::AskCompleted.id()) {
+        let open: Vec<String> = premerge["ask_open_items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|t| line(t, crate::completion::MAX_ASK_ITEM_CHARS))
+            .filter(|t| !t.is_empty())
+            .take(crate::completion::MAX_ASK_OPEN_ITEMS)
+            .collect();
+        if !open.is_empty() {
+            out.push('\n');
+            out.push_str(ASK_ITEMS_HEADER);
+            for item in open {
+                out.push_str(&format!("\n- {item}"));
+            }
+        }
+    }
     Some(out)
 }
+
+/// Heads the requested items the pre-merge ask check read as not done, in the repair note.
+pub(crate) const ASK_ITEMS_HEADER: &str = "Requested items the pre-merge check read as not done yet. Make the change do each one.";
 
 /// "Not done: tests_on_base, acceptance".
 pub(crate) fn not_done_message(failed: &[String]) -> String {
@@ -6213,6 +6228,31 @@ mod tests {
             let other = json!({"exact_proofs": [{"exact": "=B2*C2", "verdict": "input_also_holds"}], "base": null});
             assert!(carryable_exact_override(&wf(Some(1), json!([e])), &other).is_none());
         }
+    }
+
+    /// The acceptance path is as it was: the same note, word for word, for a failed acceptance
+    /// check. Ask items stored with the check are listed only when the ask check is among the
+    /// failures.
+    #[test]
+    fn premerge_repair_note_for_unmet_criteria_is_unchanged() {
+        let evidence = json!({
+            "criteria": [{"id": "AC-2", "text": "Blank cells sort last.", "evidence": "none"}],
+            "criteria_missing": ["AC-2"],
+        });
+        let expected = format!(
+            "Tamma's done checks failed on this change before delivery, so nothing was delivered. Fix only what they need.\nFailed checks:\n- acceptance: Add passing tests named for the uncovered acceptance criteria.\nAcceptance criteria with no evidence yet. {CRITERION_TEST_RULE}\n- AC-2: Blank cells sort last."
+        );
+        let premerge = json!({"passed": false, "failed_checks": ["acceptance"]});
+        assert_eq!(
+            premerge_repair_note(&premerge, &evidence).as_deref(),
+            Some(expected.as_str())
+        );
+        let with_items = json!({"passed": false, "failed_checks": ["acceptance"],
+                                "ask_open_items": ["Sort descending too"]});
+        assert_eq!(
+            premerge_repair_note(&with_items, &evidence).as_deref(),
+            Some(expected.as_str())
+        );
     }
 
     /// The gridcalc benchmark: 2 of 8 criteria had no evidence at delivery. A Tamma AI repair

@@ -609,6 +609,11 @@ const PREMERGE_ASK_PROMPT: &str = concat!(
     "Mark an item false only when a real requested capability, behavior, bug fix or explicit ",
     "requirement is missing or broken in the change, including existing behavior the request ",
     "says must keep working that the change breaks. ",
+    "Read the person's rules the way they mean them, not to the letter: judge each item by ",
+    "the evident intent of the request. Never mark an item false on a literal edge-case reading ",
+    "that contradicts that intent. For example, a rule about a header row \"whose non-blank ",
+    "cells are all text\" means a row with at least one text cell; an entirely blank row is ",
+    "not a text header row. A requested feature that is genuinely missing or broken is still false. ",
     "For each source, in order, return a nonempty, concise list of `{text,done}` items (one short ",
     "phrase per item, grouping related sub-points). Missing, partial, uncertain or deferred work is false. ",
     "For each plan task in `plan_tasks`, in order, return a boolean: done in the change. ",
@@ -1648,6 +1653,21 @@ impl ReviewAsk {
     }
 }
 
+/// The most requested items a failed ask check keeps for the repair turn, and the longest
+/// each may be: the check's own short wording, never its whole reply.
+pub(crate) const MAX_ASK_OPEN_ITEMS: usize = 12;
+pub(crate) const MAX_ASK_ITEM_CHARS: usize = 240;
+
+/// `text` on one line, cut to `max` characters with an ellipsis.
+pub(crate) fn one_line(text: &str, max: usize) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() > max {
+        format!("{}…", text.chars().take(max).collect::<String>())
+    } else {
+        text
+    }
+}
+
 /// Tamma's own checks on a change before it is pushed and merged: the result of
 /// [`Workflows::premerge_check_for`].
 #[derive(Debug, Clone)]
@@ -1672,6 +1692,37 @@ impl Premerge {
             .filter(|c| !c.ok)
             .map(|c| c.id.clone())
             .collect()
+    }
+
+    /// The requested items the ask check read as still open in this change, in the check's own
+    /// short wording: at most [`MAX_ASK_OPEN_ITEMS`], each one line of at most
+    /// [`MAX_ASK_ITEM_CHARS`] characters. Empty when that check passed (or was overridden).
+    pub(crate) fn ask_open_items(&self) -> Vec<String> {
+        self.checks
+            .iter()
+            .filter(|c| c.id == DoneGate::AskCompleted.id() && !c.ok)
+            .flat_map(|c| &c.open)
+            .map(|text| one_line(&tamma_core::redact::redact(text), MAX_ASK_ITEM_CHARS))
+            .filter(|text| !text.is_empty())
+            .take(MAX_ASK_OPEN_ITEMS)
+            .collect()
+    }
+
+    /// What `outputs.premerge_check` keeps of this result: the commit, whether it passed, the
+    /// failed checks, the counts and digest, and the ask check's open items
+    /// ([`Self::ask_open_items`]) when it failed, so a repair turn is told which ones.
+    pub(crate) fn record(&self, passed: bool) -> Value {
+        let mut record = json!({
+            "revision": self.revision,
+            "passed": passed,
+            "failed_checks": self.failed(),
+            "verification": self.wire,
+        });
+        let open = self.ask_open_items();
+        if !open.is_empty() {
+            record["ask_open_items"] = json!(open);
+        }
+        record
     }
 
     /// The not-done check as `hold` reads it.

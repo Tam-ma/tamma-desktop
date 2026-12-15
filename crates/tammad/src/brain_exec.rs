@@ -76,6 +76,12 @@ fn undelivered(
                 }
                 delivery.check_output = Zeroizing::new(note.clone());
                 delivery.done_checks = Some(Zeroizing::new(note));
+            } else {
+                // The repair turn then gets no account of what failed.
+                tracing::warn!(
+                    ?failed_checks,
+                    "the done checks failed before delivery but left no repair note"
+                );
             }
             CallOutcome::failed("git_action.premerge_failed")
         }

@@ -7614,12 +7614,7 @@ impl Workflows {
                     crate::completion::apply_overrides(&active_overrides, &mut result.checks);
                 let passed = result.passed();
                 let now = self.now();
-                let mut premerge_output = json!({
-                    "revision": result.revision,
-                    "passed": passed,
-                    "failed_checks": result.failed(),
-                    "verification": result.wire,
-                });
+                let mut premerge_output = result.record(passed);
                 let mut event_payload = json!({
                     "stage_id": "cloud-deliver",
                     "passed": passed,
@@ -10165,13 +10160,8 @@ impl Workflows {
                 state.remove("reviewed_checkout");
                 state.remove("sendback_reason");
             }
-            let mut premerge_output = json!({
-                "revision": result.revision,
-                "base": checked_base,
-                "passed": false,
-                "failed_checks": failed,
-                "verification": result.wire,
-            });
+            let mut premerge_output = result.record(false);
+            premerge_output["base"] = json!(checked_base);
             if !applied.overridden.is_empty() {
                 let evidence = crate::done_gates::override_evidence(&active_overrides);
                 result.local["overrides"] = json!(evidence);
@@ -11103,6 +11093,82 @@ mod tests {
         assert!(service
             .cloud_premerge_failure(&wf, &json!({"head": "head-new"}))
             .is_none());
+    }
+
+    /// Benchmark cmp7 (Lite): the pre-merge ask check failed three times on the same item,
+    /// but the repair turn was told only "Complete the missing parts of the original request."
+    /// What the delivery stores of a failed ask check carries its open items, and the repair
+    /// note lists each in the check's own words.
+    #[test]
+    fn a_failed_ask_check_tells_the_repair_turn_which_items_are_open() {
+        use crate::completion::{Check, Premerge};
+        use crate::done_gates::DoneGate;
+        let (_dir, service) = service();
+        let id = run_in(&service, "running", &Value::Null);
+        let item = "Keep an entirely blank first row in place when a number is below it";
+        let result = Premerge {
+            revision: "head-new".into(),
+            checks: vec![
+                Check::new(DoneGate::TestsOnHead, Ok(())),
+                Check::new(DoneGate::Acceptance, Ok(())),
+                Check::new(DoneGate::AskCompleted, Err("1 requested item not done".into()))
+                    .with_open(vec![item.into()]),
+            ],
+            local: json!({"criteria": [], "criteria_missing": []}),
+            wire: json!({"evidence_sha256": "x"}),
+        };
+        let record = result.record(result.passed());
+        service
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2), '$.done_evidence', json(?3)) WHERE workflow_id = ?1",
+                    params![id, record.to_string(), result.local.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let wf = service.read(|c| load_workflow(c, &id)).unwrap();
+        let (failed, note) = service
+            .cloud_premerge_failure(&wf, &json!({"head": "head-new"}))
+            .expect("the checked commit's failure");
+        assert_eq!(failed, ["ask_completed"]);
+        let note = note.expect("a note");
+        assert!(note.contains("- ask_completed: "), "{note}");
+        assert!(note.contains(&format!("\n- {item}")), "{note}");
+    }
+
+    /// The open items kept for the repair turn are bounded: at most a dozen, each one line cut
+    /// to a fixed length, with secrets redacted. A passing (or overridden) ask check keeps none.
+    #[test]
+    fn the_ask_items_kept_for_a_repair_are_bounded() {
+        use crate::completion::{Check, Premerge, MAX_ASK_ITEM_CHARS, MAX_ASK_OPEN_ITEMS};
+        use crate::done_gates::DoneGate;
+        let long = format!("Handle\n  wrapped {}", "x".repeat(2000));
+        let mut open = vec![long, "Use ghp_abcdefghijklmnopqrstuvwxyz0123456789 nowhere".into()];
+        open.extend((0..40).map(|i| format!("item {i}")));
+        let result = Premerge {
+            revision: "r".into(),
+            checks: vec![Check::new(DoneGate::AskCompleted, Err("open".into())).with_open(open)],
+            local: Value::Null,
+            wire: Value::Null,
+        };
+        let items = result.ask_open_items();
+        assert_eq!(items.len(), MAX_ASK_OPEN_ITEMS);
+        assert!(items[0].starts_with("Handle wrapped xxx"), "{}", items[0]);
+        assert_eq!(items[0].chars().count(), MAX_ASK_ITEM_CHARS + 1);
+        assert!(!items[1].contains("ghp_abcdefghij"), "{}", items[1]);
+        let record = result.record(false);
+        assert_eq!(record["ask_open_items"].as_array().unwrap().len(), MAX_ASK_OPEN_ITEMS);
+        let note = crate::done_gates::premerge_repair_note(&record, &Value::Null).unwrap();
+        assert!(note.contains("- item 9"), "{note}");
+        assert!(!note.contains("- item 10"), "{note}");
+
+        let passed = Premerge {
+            checks: vec![Check::new(DoneGate::AskCompleted, Ok(())).with_open(vec!["x".into()])],
+            ..result
+        };
+        assert!(passed.ask_open_items().is_empty());
+        assert!(passed.record(true).get("ask_open_items").is_none());
     }
 
     /// Tamma resumes a run only while it is failed with its mark: a run the person cancelled
