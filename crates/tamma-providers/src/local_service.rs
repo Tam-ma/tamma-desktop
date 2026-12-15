@@ -69,7 +69,7 @@ pub fn ports_the_line_serves(command: &str) -> Vec<u16> {
 /// Windows lets a wildcard bind share the port with a socket bound to one address
 /// (`127.0.0.1:port`), so the loopback addresses a local request reaches are bound too.
 /// `false` whenever that cannot be shown; an IPv6 stack that is not there holds nothing.
-fn port_unbound_now(port: u16) -> bool {
+pub(crate) fn port_unbound_now(port: u16) -> bool {
     use socket2::{Domain, Socket, Type};
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
     let free = |domain: Domain, addr: SocketAddr| -> Option<bool> {
@@ -228,7 +228,7 @@ fn classify_loopback_url(
             && lookup.listeners.is_empty()
             && svc == LocalServiceClass::Unidentified
             && ctx.line_ports.contains(&port)
-            && port_unbound_now(port);
+            && probe.port_unbound_now(port);
         if own_server {
             return (LocalServiceClass::Run, None, lookup.backend, lookup.result);
         }
@@ -244,7 +244,7 @@ fn classify_loopback_url(
             && matches!(lookup.result, IdentResult::Ok | IdentResult::NoListener)
             && lookup.listeners.is_empty()
             && svc == LocalServiceClass::Unidentified
-            && port_unbound_now(port);
+            && probe.port_unbound_now(port);
         if nothing_there {
             return (LocalServiceClass::Run, None, lookup.backend, lookup.result);
         }
@@ -654,38 +654,56 @@ mod tests {
         }
     }
 
-    /// A port nothing is bound to, of no known service, from 12000–18999: below every OS's
-    /// range of automatic ports (Linux hands them out from 32768, macOS and Windows from
-    /// 49152), and below the blocks Tamma gives each worktree's dev servers
-    /// (`tamma_git::port_base`, 20000–39999). A port the OS hands out (`bind(…:0)`) and the
-    /// test then lets go can be handed straight to another test's outgoing connection or
-    /// listener, and the live check then finds it bound. Call it holding
-    /// [`crate::test_support::fixed_ports`] until the port's last check: another test process
-    /// can pick the same port, and its check binds it for a moment.
-    fn unused_fixed_port() -> u16 {
-        let start = 12_000 + (std::process::id() % 7_000) as u16;
-        (start..19_000)
-            .chain(12_000..start)
-            .find(|&p| {
-                classify_unidentified_port(p, &TammaEndpoints::default()).0
-                    == LocalServiceClass::Unidentified
-                    && port_unbound_now(p)
-            })
-            .expect("a port from 12000 to 18999 with nothing bound")
+    /// Ports of no known service that the end-to-end test's fake probe has no socket on (its live
+    /// check finds them free) or holds with a socket its snapshot does not list.
+    const NO_LISTENER_PORT: u16 = 4100;
+    const OWN_SERVER_PORT: u16 = 4101;
+    const UNSEEN_SOCKET_PORT: u16 = 4102;
+
+    #[test]
+    fn the_test_ports_are_of_no_known_service() {
+        for port in [NO_LISTENER_PORT, OWN_SERVER_PORT, UNSEEN_SOCKET_PORT] {
+            assert_eq!(
+                classify_unidentified_port(port, &TammaEndpoints::default()).0,
+                LocalServiceClass::Unidentified,
+                "{port}"
+            );
+        }
     }
 
-    /// A port another process holds is never the one picked: the pick moves on to a free one.
+    /// The live check finds a port bound whichever local address a socket holds it on; an IPv6
+    /// loopback socket is seen after both IPv4 binds succeed. Each socket is held through its
+    /// check, so no other socket on the computer can change the answer.
     #[test]
-    fn an_unused_fixed_port_skips_a_port_another_socket_holds() {
-        let _ports = crate::test_support::fixed_ports();
-        let first = unused_fixed_port();
-        assert!((12_000..19_000).contains(&first));
-        let held = std::net::TcpListener::bind(("127.0.0.1", first)).unwrap();
-        let next = unused_fixed_port();
-        assert_ne!(next, first);
-        assert!(port_unbound_now(next));
-        assert!(!port_unbound_now(first));
-        drop(held);
+    fn a_held_port_is_never_unbound_whichever_local_address_holds_it() {
+        use crate::run_ports::{ListenerProbe, OsListenerProbe};
+        for addr in ["127.0.0.1:0", "0.0.0.0:0", "[::1]:0", "[::]:0"] {
+            // A host without IPv6 has no such socket to hold.
+            let Ok(held) = std::net::TcpListener::bind(addr) else {
+                assert!(addr.starts_with('['), "bind {addr}");
+                continue;
+            };
+            let port = held.local_addr().unwrap().port();
+            assert!(!port_unbound_now(port), "{addr}");
+            assert!(!OsListenerProbe.port_unbound_now(port), "{addr}");
+            drop(held);
+        }
+    }
+
+    /// The fake probe answers the live check from its own table, never from the computer's
+    /// sockets: a port is bound when one of its listeners or unseen sockets holds it.
+    #[test]
+    fn the_fake_probes_live_check_reads_its_own_listeners_and_unseen_sockets() {
+        use crate::run_ports::ListenerProbe;
+        let probe = FakeProbe::new(IdentBackend::Libproc)
+            .with_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), 3000, 200)
+            .with_unseen_socket(UNSEEN_SOCKET_PORT);
+        assert!(!probe.port_unbound_now(3000));
+        assert!(!probe.port_unbound_now(UNSEEN_SOCKET_PORT));
+        assert!(probe.port_unbound_now(NO_LISTENER_PORT));
+        // A port this computer holds is still free to the fake.
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(probe.port_unbound_now(held.local_addr().unwrap().port()));
     }
 
     fn pinfo(pid: u32, ppid: u32, uid: u32, start: u64, exe: &str, cwd: &str) -> ProcessInfo {
@@ -710,8 +728,6 @@ mod tests {
 
     #[test]
     fn end_to_end_fake_probe_maps_all_local_service_tiers_to_actions_and_closed_events() {
-        // The live checks below bind ports another test process may be checking too.
-        let _ports = crate::test_support::fixed_ports();
         let tamma = TammaEndpoints {
             ports: vec![19876],
             state_root: Some(PathBuf::from("/home/dev/.tamma")),
@@ -820,7 +836,10 @@ mod tests {
             .with_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), 16379, 400)
             .with_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), 4444, 500)
             .with_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), 3009, 600)
-            .with_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), 19876, 50);
+            .with_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), 19876, 50)
+            // A listener the snapshot does not see (macOS `libproc` is refused another user's or
+            // root's sockets, and the snapshot is cached): only the live check finds it.
+            .with_unseen_socket(UNSEEN_SOCKET_PORT);
 
         // 1. Run's own dev server: GET -> 35, POST -> 55.
         let r_get = classify_shell_with_probe(
@@ -973,7 +992,7 @@ mod tests {
         // 10. No listener on a free generic port. One plain GET reaches nothing and runs
         // (gridcalc v0.1.54 ask 25); a write, or a request that waits or retries for a server
         // to come up, stays `net.request.internal` (90) with `ident_result = no_listener`.
-        let gone = unused_fixed_port();
+        let gone = NO_LISTENER_PORT;
         let none = classify_shell_with_probe(
             &probe,
             &format!("curl -s http://127.0.0.1:{gone}/"),
@@ -1010,8 +1029,8 @@ mod tests {
         }
 
         // 10b. No listener yet on a port the same line starts its own server on: the run's.
-        // A free port of this machine, so the live check finds nothing bound there.
-        let free = unused_fixed_port();
+        // A port the probe has no socket on, so the live check finds nothing bound there.
+        let free = OWN_SERVER_PORT;
         let line_ports = ports_the_line_serves(&format!(
             "PORT={free} node src/server.js > log 2>&1 & PORT=5432 node src/server.js & \
              curl -s http://127.0.0.1:{free}/"
@@ -1045,8 +1064,7 @@ mod tests {
         // 10c. PR #625 review, blocking 2: a listener the snapshot does not see (macOS
         // `libproc` is refused another user's or root's sockets, and the snapshot is cached)
         // still holds the port: checked live, the request is not the line's own server's.
-        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let held_port = held.local_addr().unwrap().port();
+        let held_port = UNSEEN_SOCKET_PORT;
         let held_ports = [held_port];
         let blind_ctx = ServiceCheckContext {
             line_ports: &held_ports,
@@ -1059,7 +1077,6 @@ mod tests {
             &blind_ctx,
         );
         assert!(blind.level > 75, "{} {}", blind.action_id, blind.level);
-        drop(held);
         // The spoofed launches serve no port: run for their version, or after `false &&`.
         for line in [
             "PORT=8080 node --version; curl -s -X POST http://127.0.0.1:8080/admin",
@@ -1188,9 +1205,7 @@ mod tests {
         // 16. Finding #4 regressions: run/project ownership NEVER leaks across shell segments
         //     or wrapped commands! A port is held by a listener the snapshot does not see,
         //     so the live check finds it bound and the request is no "nothing there" read.
-        //     The OS picks the port: a fixed one could be taken, or freed, by another process.
-        let held_unowned = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let unowned = held_unowned.local_addr().unwrap().port();
+        let unowned = UNSEEN_SOCKET_PORT;
         let wrapped_unowned = classify_shell_with_probe(
             &probe,
             &format!("curl -s http://127.0.0.1:3000/ && env curl -s http://127.0.0.1:{unowned}/"),
