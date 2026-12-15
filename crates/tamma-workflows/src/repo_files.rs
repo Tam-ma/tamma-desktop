@@ -306,6 +306,7 @@ impl<'a> WriteLog<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn wrote(&self) -> &[Wrote] {
         &self.wrote
     }

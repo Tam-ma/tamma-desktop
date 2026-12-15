@@ -105,22 +105,6 @@ fn find(dir: &Path, name: &str) -> Vec<PathBuf> {
     out
 }
 
-/// Every file and folder under `dir`.
-fn find_all(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if entry.file_type().unwrap().is_dir() {
-                stack.push(path.clone());
-            }
-            out.push(path);
-        }
-    }
-    out
-}
-
 #[cfg(unix)]
 #[test]
 fn probe_1_a_linked_docs_folder_is_never_written_through() {
