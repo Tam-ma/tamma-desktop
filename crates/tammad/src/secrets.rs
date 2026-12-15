@@ -1350,6 +1350,8 @@ fn remove(path: &Path) -> Removal {
 
 /// What deleting a delivery did to its value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Windows deliveries are files with no writer thread: never already delivered.
+#[cfg_attr(not(unix), allow(dead_code))]
 enum Removal {
     /// Not handed out: nothing will be written to it.
     Withdrawn,

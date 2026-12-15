@@ -1024,6 +1024,7 @@ fn the_start_up_sweep_lets_a_command_waiting_on_a_left_pipe_go() {
 }
 
 /// A second service on the same delivery folder, as after a restart (runs the start-up sweep).
+#[cfg(unix)]
 fn restart(f: &Fx) -> SecretRequests {
     let registry = Arc::new(
         SecretRegistry::new(vec![Arc::new(KeychainProvider::new(f.mem.clone(), "t"))]).unwrap(),
