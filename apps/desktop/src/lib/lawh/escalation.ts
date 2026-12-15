@@ -84,6 +84,8 @@ const text = (value: unknown): string | null => sOrNull(value)?.trim() || null;
 const PLAIN_STAGE_SUBJECTS: Record<string, string> = {
   brief: "work brief",
   "work-brief": "work brief",
+  epic: "epic",
+  stories: "stories",
   work_brief: "work brief",
   workbrief: "work brief",
   plan: "plan",

@@ -350,6 +350,40 @@ const REGISTRY: &[DocType] = &[
             s("ux", "UX design brief", Object, false),
         ],
     },
+    DocType {
+        wire: "epic",
+        name: "Epic",
+        surface: "An epic's goal, scope and success measures",
+        sections: &[
+            s("title", "Title", Text, false),
+            s("goal", "Goal", Text, true),
+            s("context", "Context", Long, true),
+            s("inScope", "In scope", Object, true),
+            s("outOfScope", "Out of scope", Object, false),
+            s("successMeasures", "Success measures", Object, true),
+        ],
+    },
+    DocType {
+        wire: "stories",
+        name: "Stories",
+        surface: "User stories with their acceptance criteria",
+        sections: &[s(
+            "stories",
+            "Stories",
+            Items(
+                "id",
+                &[
+                    "title",
+                    "asA",
+                    "iWant",
+                    "soThat",
+                    "acceptanceCriteria",
+                    "dependsOn",
+                ],
+            ),
+            true,
+        )],
+    },
 ];
 
 /// Every supported wire key (contract order).

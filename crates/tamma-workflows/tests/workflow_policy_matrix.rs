@@ -476,7 +476,7 @@ fn each_catalog_stage_can_only_read_outputs_from_preceding_stages_of_the_right_t
                 StageDef::Local { op, .. } => (
                     None,
                     match op {
-                        HygieneApply | CommitRun | CommitPush => true,
+                        HygieneApply | CommitRun | CommitPush | WriteDocs => true,
                         HygieneCheck | HygienePropose | HygieneApprove | HygieneReport
                         | CommitStage | CommitCheck | CommitApprove | CommitReport => false,
                     },

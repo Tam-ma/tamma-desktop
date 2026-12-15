@@ -21,6 +21,8 @@ static RELATIVE_PATH_RE: LazyLock<Regex> =
     LazyLock::new(|| re(&format!("^{PATH_SEGMENT}(?:/{PATH_SEGMENT})*$")));
 static CRITERION_ID_RE: LazyLock<Regex> = LazyLock::new(|| re(r"^AC-[1-9][0-9]{0,3}$"));
 static SHA256_RE: LazyLock<Regex> = LazyLock::new(|| re(r"^sha256:[0-9a-f]{64}$"));
+/// A file-name part: lower-case words joined by single hyphens (an epic's or story's slug).
+pub(crate) static SLUG_RE: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z0-9]+(?:-[a-z0-9]+)*$"));
 
 /// Maximum Prose body length in UTF-16 code units.
 pub const MAX_PROSE_BODY_CHARS: usize = 65_536;
@@ -267,6 +269,56 @@ fn design() -> Shape {
             ]),
         ),
     ])
+}
+
+fn slug() -> Shape {
+    bounded_pattern(&SLUG_RE, 1, 64)
+}
+
+/// Desktop-only (the spec flow): one epic, written to the repository as a file.
+fn epic() -> Shape {
+    obj(vec![
+        req("slug", slug()),
+        req("title", title()),
+        req("goal", short_text()),
+        req("context", long_text()),
+        req("inScope", arr(text(1000), 1, 64)),
+        req("outOfScope", arr(text(1000), 0, 64)),
+        req("successMeasures", arr(text(1000), 1, 32)),
+        req("touchesUi", Shape::Bool),
+    ])
+}
+
+/// Desktop-only (the spec flow): the epic's stories, each written to its own file.
+fn stories() -> Shape {
+    obj(vec![req(
+        "stories",
+        arr(
+            obj(vec![
+                req("id", stable_id()),
+                req("slug", slug()),
+                req("title", title()),
+                req("asA", text(500)),
+                req("iWant", text(1000)),
+                req("soThat", text(1000)),
+                req(
+                    "acceptanceCriteria",
+                    arr(
+                        obj(vec![
+                            req("id", pattern(&CRITERION_ID_RE)),
+                            req("statement", short_text()),
+                            req("observableOutcome", short_text()),
+                        ]),
+                        1,
+                        64,
+                    ),
+                ),
+                req("dependsOn", id_list()),
+            ]),
+            1,
+            64,
+        ),
+    )])
 }
 
 fn review() -> Shape {
@@ -776,6 +828,8 @@ pub fn body_shape(key: DocumentTypeKey) -> &'static Shape {
                 DocumentTypeKey::UxSpec => ux_spec(),
                 DocumentTypeKey::Prose => prose(),
                 DocumentTypeKey::WorkBrief => work_brief(),
+                DocumentTypeKey::Epic => epic(),
+                DocumentTypeKey::Stories => stories(),
             })
             .collect()
     });

@@ -2401,7 +2401,7 @@ traits   = { group = "review-and-acceptance", scope = "tamma", undo = "hard", af
 app      = "tamma"
 verb     = ["write"]
 where    = ["tamma"]
-aliases  = ["document-type:acceptance-criteria"]
+aliases  = ["document-type:acceptance-criteria", "document-type:epic", "document-type:stories"]
 renamed_from = "doc.accept.design"       # id in the v1 proposal
 
 [[action]]
