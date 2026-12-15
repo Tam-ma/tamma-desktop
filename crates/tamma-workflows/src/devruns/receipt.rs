@@ -172,6 +172,112 @@ pub struct CodingReceipt {
     pub already_passing: Option<Vec<String>>,
 }
 
+/// One self-review finding as the cell reads it (`StepReceipt.review_issues`, Tamma PR #739):
+/// its id and two closed values, never its description. The id is written by the model, so it is
+/// the one free-form part, cleaned to the cell's shape: `id` matches `^[A-Za-z0-9_-]{1,32}$` and is kept
+/// across rounds for the same finding; `severity` and `category` are lower-case `[a-z_-]` tokens
+/// of at most 32 characters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewIssue {
+    pub id: String,
+    pub severity: String,
+    pub category: String,
+}
+
+/// The most findings a receipt carries (the cell refuses a longer list).
+pub const MAX_REVIEW_ISSUES: usize = 32;
+/// The longest id, severity or category (the cell refuses a longer one).
+pub const MAX_REVIEW_TOKEN_CHARS: usize = 32;
+/// Severities that do not block (any other, an unknown one included, is major).
+pub const CLOSED_SEVERITIES: &[&str] = &["minor", "nit", "suggestion", "style", "info"];
+/// Categories whose major findings block: an acceptance criterion, the plan, a regression.
+pub const TIED_CATEGORIES: &[&str] = &["acceptance", "plan", "regression"];
+/// A security finding blocks at any severity.
+pub const SECURITY_CATEGORY: &str = "security";
+/// Categories the last attempt's settle never waives, however often they repeat.
+pub const NEVER_SETTLED_CATEGORIES: &[&str] = &["acceptance", "regression", SECURITY_CATEGORY];
+
+impl ReviewIssue {
+    /// Major: any severity but the closed ones (an unknown severity counts as major).
+    pub fn is_major(&self) -> bool {
+        !CLOSED_SEVERITIES.contains(&self.severity.as_str())
+    }
+
+    /// Blocks the self-review: a security finding, or a major finding tied to an acceptance
+    /// criterion, the plan or a regression (the cell's `IsBlockingSelfReviewFinding`).
+    pub fn is_blocking(&self) -> bool {
+        self.category == SECURITY_CATEGORY
+            || (self.is_major() && TIED_CATEGORIES.contains(&self.category.as_str()))
+    }
+
+    /// May settle on the last attempt when it repeats: only a tied `plan` finding (never
+    /// acceptance, regression or security), as the cell's `SelfReviewNeverSettled`.
+    pub fn may_settle(&self) -> bool {
+        !NEVER_SETTLED_CATEGORIES.contains(&self.category.as_str())
+    }
+}
+
+/// An id as the cell takes it: other characters become `-`, at most 32 kept.
+fn review_id(raw: &str) -> Option<String> {
+    let id: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(MAX_REVIEW_TOKEN_CHARS)
+        .collect();
+    (!id.trim_matches('-').is_empty()).then_some(id)
+}
+
+/// A severity or category as the cell takes it: lower case, spaces as `_`, `[a-z_-]` only.
+fn review_token(raw: &str) -> Option<String> {
+    let t: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_whitespace() { '_' } else { c })
+        .filter(|c| c.is_ascii_lowercase() || *c == '_' || *c == '-')
+        .take(MAX_REVIEW_TOKEN_CHARS)
+        .collect();
+    (!t.is_empty()).then_some(t)
+}
+
+/// Reads a reply's `review_issues` into the shape the cell accepts. `None` when it is missing,
+/// not a list, or an item lacks an id, a severity or a category: the cell then treats the
+/// review as giving no finding list (the old rule), as Tamma's own policy does. A repeated id
+/// keeps one entry, the blocking one if either blocks; past 32 entries the blocking ones are
+/// kept first.
+pub fn read_review_issues(v: &serde_json::Value) -> Option<Vec<ReviewIssue>> {
+    let list = v.as_array()?;
+    let mut out: Vec<ReviewIssue> = Vec::new();
+    for item in list {
+        let field = |k: &str| item[k].as_str();
+        let issue = ReviewIssue {
+            id: field("id").and_then(review_id)?,
+            severity: field("severity").and_then(review_token)?,
+            category: field("category").and_then(review_token)?,
+        };
+        match out.iter_mut().find(|i| i.id == issue.id) {
+            Some(seen) => {
+                if issue.is_blocking() && !seen.is_blocking() {
+                    *seen = issue;
+                }
+            }
+            None => out.push(issue),
+        }
+    }
+    if out.len() > MAX_REVIEW_ISSUES {
+        out.sort_by_key(|i| !i.is_blocking());
+        out.truncate(MAX_REVIEW_ISSUES);
+    }
+    Some(out)
+}
+
 /// A program a step needs that is not installed and that it could not install in the run
 /// folder: its name and why not, in the agent's words. Local only: never sent to the server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +304,11 @@ pub struct StepReceipt {
     pub debug: Option<DebugReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coding: Option<CodingReceipt>,
+    /// Self-review: every finding, as ids and closed values (see [`ReviewIssue`]). The cell
+    /// blocks only on the ones that [`ReviewIssue::is_blocking`] and keeps the rest as notes.
+    /// `None` when the review gave no readable list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_issues: Option<Vec<ReviewIssue>>,
     /// The turn was stopped before it finished (past the driver's free re-runs): the failed
     /// status is not the agent's answer. Set by the driver only; never sent to the server.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -218,6 +329,7 @@ impl StepReceipt {
             action_outcome: None,
             debug: None,
             coding: None,
+            review_issues: None,
             turn_stopped: false,
             missing_tool: None,
         }
@@ -321,5 +433,116 @@ mod tests {
         assert_eq!(v["coding"]["tests_written"], 2);
         assert!(v.get("tests_passed").is_none());
         assert!(v["coding"].get("tests_failed").is_none());
+    }
+
+    #[test]
+    fn review_issues_are_cleaned_to_the_shape_the_cell_accepts() {
+        let v = serde_json::json!([
+            {"id": "AC-2 empty", "severity": " Major ", "category": "Edge Case", "text": "kept here"},
+            {"id": "sec_1", "severity": "minor", "category": "security"},
+            {"id": "sec_1", "severity": "nit", "category": "style"},
+        ]);
+        let list = read_review_issues(&v).unwrap();
+        assert_eq!(
+            list,
+            [
+                ReviewIssue {
+                    id: "AC-2-empty".into(),
+                    severity: "major".into(),
+                    category: "edge_case".into(),
+                },
+                // A repeated id keeps one entry: the blocking one.
+                ReviewIssue {
+                    id: "sec_1".into(),
+                    severity: "minor".into(),
+                    category: "security".into(),
+                },
+            ]
+        );
+        assert!(!list[0].is_blocking());
+        assert!(list[1].is_blocking());
+        // Missing, not a list, or an item without its closed values: no list.
+        assert!(read_review_issues(&serde_json::Value::Null).is_none());
+        assert!(read_review_issues(&serde_json::json!("none")).is_none());
+        assert!(
+            read_review_issues(&serde_json::json!([{"id": "x", "severity": "major"}])).is_none()
+        );
+        assert!(read_review_issues(
+            &serde_json::json!([{"id": "!!", "severity": "major", "category": "plan"}])
+        )
+        .is_none());
+        assert_eq!(read_review_issues(&serde_json::json!([])), Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_long_review_list_keeps_its_blocking_findings_within_the_cells_limits() {
+        let mut items: Vec<serde_json::Value> = (0..40)
+            .map(|i| serde_json::json!({"id": format!("n{i}"), "severity": "minor", "category": "style"}))
+            .collect();
+        items.push(serde_json::json!({"id": "x".repeat(50), "severity": "major", "category": "regression".repeat(4)}));
+        items.push(serde_json::json!({"id": "plan1", "severity": "major", "category": "plan"}));
+        let list = read_review_issues(&serde_json::Value::Array(items)).unwrap();
+        assert_eq!(list.len(), MAX_REVIEW_ISSUES);
+        assert!(list.iter().any(|i| i.id == "plan1"));
+        assert!(list
+            .iter()
+            .all(|i| i.id.len() <= 32 && i.severity.len() <= 32 && i.category.len() <= 32));
+    }
+
+    #[test]
+    fn review_issues_go_on_the_wire_only_when_given() {
+        let mut r = StepReceipt::succeeded();
+        let v = serde_json::to_value(&r).unwrap_or_default();
+        assert!(v.get("review_issues").is_none());
+        r.review_issues = Some(vec![ReviewIssue {
+            id: "p1".into(),
+            severity: "major".into(),
+            category: "plan".into(),
+        }]);
+        let v = serde_json::to_value(&r).unwrap_or_default();
+        assert_eq!(
+            v["review_issues"],
+            serde_json::json!([{"id": "p1", "severity": "major", "category": "plan"}])
+        );
+        let back: StepReceipt = serde_json::from_value(v).unwrap();
+        assert_eq!(back, r);
+    }
+
+    /// A repeated id keeps the blocking entry even when the non-blocking one comes first.
+    #[test]
+    fn a_repeated_id_keeps_the_blocking_entry_when_it_comes_second() {
+        let v = serde_json::json!([
+            {"id": "d1", "severity": "nit", "category": "style"},
+            {"id": "d1", "severity": "major", "category": "plan"},
+            {"id": "d1", "severity": "minor", "category": "other"},
+        ]);
+        let list = read_review_issues(&v).unwrap();
+        assert_eq!(
+            list,
+            [ReviewIssue {
+                id: "d1".into(),
+                severity: "major".into(),
+                category: "plan".into(),
+            }]
+        );
+        assert!(list[0].is_blocking());
+    }
+
+    /// Ids and tokens past 32 characters are cut to 32, a blocking finding's id included.
+    #[test]
+    fn long_ids_and_tokens_are_cut_to_32_characters() {
+        let long_id = "p".repeat(40);
+        let long_token = format!("plan{}", "x".repeat(40));
+        let v = serde_json::json!([
+            {"id": long_id, "severity": "major", "category": "plan"},
+            {"id": "t1", "severity": long_token, "category": long_token},
+        ]);
+        let list = read_review_issues(&v).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "p".repeat(MAX_REVIEW_TOKEN_CHARS));
+        assert!(list[0].is_blocking());
+        let cut = format!("plan{}", "x".repeat(MAX_REVIEW_TOKEN_CHARS - 4));
+        assert_eq!(list[1].severity, cut);
+        assert_eq!(list[1].category, cut);
     }
 }
