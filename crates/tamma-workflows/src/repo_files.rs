@@ -1,6 +1,6 @@
 //! Writing documents' files into a run's own worktree without ever leaving it, all or
 //! nothing. Every docs writer (the spec flow's, and the flows built on it) goes through
-//! [`write_all`].
+//! [`write_doc_files`].
 //!
 //! * A path is relative and made of plain names only ([`safe_relative`]): no `..`, no root,
 //!   no dot-folder or dot-file (`.git`, `.github`, `.tamma`, …), no name ending in a dot or a
@@ -10,20 +10,23 @@
 //!   a file, and the file itself may not exist, except one whose bytes are exactly what an
 //!   earlier docs step recorded writing (`replaceable`). One refusal means nothing is written.
 //! * Then the files are written ([`write_planned`]): missing folders are created one at a
-//!   time, a new file is created with `create_new`, and a replaced file is written to a new
-//!   temporary file in its folder and renamed over the old one, so it is never missing.
+//!   time, and each file is written whole to a new temporary file in its folder first: a new
+//!   file is then linked into place (which fails if anything appeared there since the check),
+//!   and a replaced file renamed over the old one, so a file is never partial or missing.
 //! * Each folder and file is recorded the moment it lands ([`WriteLog`]): one
 //!   `WORKFLOW.DOCS.PATH_WRITTEN` event, and the file's SHA-256 in the step's own output, so a
 //!   retry in the same worktree may replace it. A step that fails afterwards rolls its own
 //!   changes back ([`WriteLog::roll_back`]) and records one `WORKFLOW.DOCS.ROLLED_BACK` event
-//!   naming every path it wrote.
+//!   naming every path it wrote. A rollback removes or restores a file only while its bytes
+//!   are still what the step wrote: a file someone has edited since is kept, and named.
+//! * Two files at one path, or a file where another needs a folder, refuse the whole batch.
 //!
 //! The walk starts at the canonical worktree and accepts only plain names that are not links,
 //! so a path cannot resolve outside it.
 
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
@@ -76,22 +79,60 @@ fn aliased_name(name: &str) -> bool {
             .any(|w| w[0] == b'~' && w[1].is_ascii_digit())
 }
 
+/// A plain name: not empty, not a dot name, not a device name, not one Windows would alias.
+fn plain(name: &str) -> bool {
+    !name.trim().is_empty() && !name.starts_with('.') && !reserved_name(name) && !aliased_name(name)
+}
+
+/// A path relative to the worktree, split into its folder names and its file name, each of
+/// them plain (see the module docs). Only [`RelPath::parse`] makes one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RelPath {
+    folders: Vec<String>,
+    name: String,
+}
+
+impl RelPath {
+    /// Splits `path` (`/`-separated, a trailing `/` ignored), or refuses it: no root, no `\`,
+    /// `:` or NUL, at most 1024 bytes, and every name plain.
+    pub(crate) fn parse(path: &str) -> Option<Self> {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.len() > 1024 || trimmed.contains(['\\', ':', '\0']) {
+            return None;
+        }
+        let (folders, name) = match trimmed.rsplit_once('/') {
+            Some((folders, name)) => (folders.split('/').map(str::to_owned).collect(), name),
+            None => (Vec::new(), trimmed),
+        };
+        let all_plain = folders.iter().all(|f: &String| plain(f)) && plain(name);
+        all_plain.then(|| Self {
+            folders,
+            name: name.to_owned(),
+        })
+    }
+
+    /// The path, `/`-separated.
+    pub(crate) fn path(&self) -> String {
+        let mut out = self.folders.join("/");
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(&self.name);
+        out
+    }
+
+    /// The folder this path's first `depth` folders name, as a path of its own.
+    fn folder(&self, depth: usize) -> Self {
+        Self {
+            folders: self.folders[..depth].to_vec(),
+            name: self.folders[depth].clone(),
+        }
+    }
+}
+
 /// A relative path of plain names that stays in the repository and out of its tool folders.
 pub(crate) fn safe_relative(path: &str) -> bool {
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty()
-        || trimmed.len() > 1024
-        || trimmed.contains(['\\', ':', '\0'])
-        || trimmed.starts_with('/')
-    {
-        return false;
-    }
-    Path::new(trimmed).components().all(|c| match c {
-        Component::Normal(name) => name.to_str().is_some_and(|n| {
-            !n.starts_with('.') && !n.trim().is_empty() && !reserved_name(n) && !aliased_name(n)
-        }),
-        _ => false,
-    })
+    RelPath::parse(path).is_some()
 }
 
 /// Whether `meta` is a link: a symbolic link, or on Windows any reparse point (a junction).
@@ -107,62 +148,117 @@ fn linked(meta: &std::fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
+/// Every failure of the file system or of the run's store is [`Refused::Io`]: one path.
+impl From<std::io::Error> for Refused {
+    fn from(_: std::io::Error) -> Self {
+        Refused::Io
+    }
+}
+
+impl From<crate::error::WorkflowError> for Refused {
+    fn from(_: crate::error::WorkflowError) -> Self {
+        Refused::Io
+    }
+}
+
+/// `at`'s metadata (not following a link), or none if nothing is there.
+fn meta(at: &Path) -> Result<Option<std::fs::Metadata>, Refused> {
+    match std::fs::symlink_metadata(at) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// A place where a test makes the file system fail (see [`fault`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// Writing a file's bytes.
+    Write,
+    /// Renaming a temporary file over its target.
+    Rename,
+    /// Recording a change in the run's store.
+    Record,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: the fault a unit test asked for.
+    static FAULT: std::cell::Cell<Option<Fault>> = const { std::cell::Cell::new(None) };
+}
+
+/// Fails at `point` when a unit test asked for it, as a full disk or a closed store would;
+/// outside tests, never.
+fn fault(point: Fault) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAULT.with(std::cell::Cell::get) == Some(point) {
+        return Err(std::io::Error::other("injected"));
+    }
+    let _ = point;
+    Ok(())
+}
+
 /// One file a docs step will write, checked before anything is written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Planned {
-    /// The path relative to the worktree.
-    pub path: String,
-    /// The bytes to write.
-    pub content: Vec<u8>,
+    rel: RelPath,
+    content: Vec<u8>,
     /// The bytes of the file it replaces (one Tamma wrote), or none for a new file.
-    pub replaces: Option<Vec<u8>>,
+    replaces: Option<Vec<u8>>,
 }
 
-/// Checks every file before any is written: see the module docs. One refusal refuses all.
+/// The bytes at `rel` if a file is there; refuses a link on the way or at the file, a
+/// folder on the way that is a file, and anything but a file where the file goes.
+fn current(root: &Path, rel: &RelPath) -> Result<Option<Vec<u8>>, Refused> {
+    let mut at = root.to_path_buf();
+    for folder in &rel.folders {
+        at.push(folder);
+        match meta(&at)? {
+            Some(m) if linked(&m) => return Err(Refused::Outside),
+            Some(m) if m.is_dir() => {}
+            Some(_) => return Err(Refused::Exists),
+            None => return Ok(None),
+        }
+    }
+    at.push(&rel.name);
+    match meta(&at)? {
+        Some(m) if linked(&m) => Err(Refused::Outside),
+        Some(m) if m.is_file() => {
+            let mut bytes = Vec::new();
+            std::fs::File::open(&at)?.read_to_end(&mut bytes)?;
+            Ok(Some(bytes))
+        }
+        Some(_) => Err(Refused::Exists),
+        None => Ok(None),
+    }
+}
+
+/// Checks every file before any is written: see the module docs. One refusal refuses all,
+/// including two files at one path, or a file where another needs a folder (`x/a` and
+/// `x/a/b`), compared without case as a case-insensitive disk would.
 pub(crate) fn plan(
     root: &Path,
     files: &[(String, String)],
     replaceable: impl Fn(&str, &[u8]) -> bool,
 ) -> Result<Vec<Planned>, Refused> {
-    let root = root.canonicalize().map_err(|_| Refused::Io)?;
+    let root = root.canonicalize()?;
     let mut planned = Vec::with_capacity(files.len());
+    let mut taken: Vec<String> = Vec::with_capacity(files.len());
     for (path, content) in files {
-        if !safe_relative(path) {
+        let rel = RelPath::parse(path).ok_or(Refused::Unsafe)?;
+        let key = rel.path().to_lowercase();
+        let clash = |a: &str, b: &str| a == b || b.starts_with(&format!("{a}/"));
+        if taken.iter().any(|t| clash(t, &key) || clash(&key, t)) {
             return Err(Refused::Unsafe);
         }
-        let path = path.trim_end_matches('/').to_owned();
-        let mut at = root.clone();
-        let mut missing = false;
-        for part in Path::new(&path).components() {
-            at.push(part);
-            if missing {
-                continue;
-            }
-            match std::fs::symlink_metadata(&at) {
-                Ok(meta) if linked(&meta) => return Err(Refused::Outside),
-                Ok(meta) if meta.is_dir() && at != root.join(&path) => {}
-                Ok(meta) if meta.is_file() && at == root.join(&path) => {}
-                // A folder on the way that is a file, or something other than a file where
-                // the file goes.
-                Ok(_) => return Err(Refused::Exists),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing = true,
-                Err(_) => return Err(Refused::Io),
-            }
-        }
-        let replaces = if missing {
-            None
-        } else {
-            let mut current = Vec::new();
-            std::fs::File::open(&at)
-                .and_then(|mut f| f.read_to_end(&mut current))
-                .map_err(|_| Refused::Io)?;
-            if !replaceable(&path, &current) {
-                return Err(Refused::Exists);
-            }
-            Some(current)
+        taken.push(key);
+        let replaces = match current(&root, &rel)? {
+            Some(bytes) if replaceable(&rel.path(), &bytes) => Some(bytes),
+            Some(_) => return Err(Refused::Exists),
+            None => None,
         };
         planned.push(Planned {
-            path,
+            rel,
             content: content.clone().into_bytes(),
             replaces,
         });
@@ -177,53 +273,49 @@ pub(crate) fn write_planned(
     planned: &[Planned],
     log: &mut WriteLog<'_>,
 ) -> Result<(), Refused> {
-    let root = root.canonicalize().map_err(|_| Refused::Io)?;
+    let root = root.canonicalize()?;
     for file in planned {
-        let relative = Path::new(&file.path);
-        let mut at = root.clone();
-        let mut made = PathBuf::new();
-        for part in relative.parent().into_iter().flat_map(Path::components) {
-            at.push(part);
-            made.push(part);
-            match std::fs::symlink_metadata(&at) {
-                Ok(meta) if meta.is_dir() && !linked(&meta) => {}
-                Ok(meta) if linked(&meta) => return Err(Refused::Outside),
-                Ok(_) => return Err(Refused::Exists),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    std::fs::create_dir(&at).map_err(|_| Refused::Io)?;
-                    log.record_doc_write(Wrote::Folder(made.to_string_lossy().into_owned()), None)?;
+        let mut dir = root.clone();
+        for (depth, folder) in file.rel.folders.iter().enumerate() {
+            dir.push(folder);
+            match meta(&dir)? {
+                Some(m) if linked(&m) => return Err(Refused::Outside),
+                Some(m) if m.is_dir() => {}
+                Some(_) => return Err(Refused::Exists),
+                None => {
+                    std::fs::create_dir(&dir)?;
+                    log.record_doc_write(Wrote::Folder(file.rel.folder(depth)))?;
                 }
-                Err(_) => return Err(Refused::Io),
             }
         }
-        let target = at.join(relative.file_name().ok_or(Refused::Unsafe)?);
+        let hash = digest(&file.content);
         match &file.replaces {
             Some(previous) => log.put_over(
-                &target,
+                &dir,
+                &file.rel.name,
                 &file.content,
                 Some(Wrote::Replaced {
-                    path: file.path.clone(),
+                    rel: file.rel.clone(),
+                    hash,
                     previous: previous.clone(),
                 }),
             )?,
-            None => {
-                let mut opts = OpenOptions::new();
-                opts.write(true).create_new(true);
-                let mut out = opts.open(&target).map_err(|e| match e.kind() {
-                    std::io::ErrorKind::AlreadyExists => Refused::Exists,
-                    _ => Refused::Io,
-                })?;
-                log.record_doc_write(Wrote::File(file.path.clone()), Some(&file.content))?;
-                out.write_all(&file.content).map_err(|_| Refused::Io)?;
-                out.sync_all().map_err(|_| Refused::Io)?;
-            }
+            None => log.put_new(
+                &dir,
+                &file.rel.name,
+                &file.content,
+                Wrote::File {
+                    rel: file.rel.clone(),
+                    hash,
+                },
+            )?,
         }
     }
     Ok(())
 }
 
 /// Checks every file, then writes them all: nothing is written unless every path passes.
-pub(crate) fn write_all(
+pub(crate) fn write_doc_files(
     root: &Path,
     files: &[(String, String)],
     replaceable: impl Fn(&str, &[u8]) -> bool,
@@ -235,32 +327,48 @@ pub(crate) fn write_all(
 
 /// The event each change on disk records as it lands: no write is ever un-evented.
 pub const PATH_WRITTEN_EVENT: &str = "WORKFLOW.DOCS.PATH_WRITTEN";
-/// The one event a failed docs step records: every path it had written, and which of them it
-/// rolled back.
+/// The one event a docs step that failed after writing records: every path it had written,
+/// and which of them it rolled back and kept.
 pub const ROLLED_BACK_EVENT: &str = "WORKFLOW.DOCS.ROLLED_BACK";
 
-/// One change a docs step made on disk, relative to the worktree, in the order it was made.
+/// One change a docs step made on disk, in the order it was made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Wrote {
     /// A folder it created.
-    Folder(String),
-    /// A file it created.
-    File(String),
-    /// A file of its own (an earlier docs step's, unchanged) it replaced, with the old bytes.
-    Replaced { path: String, previous: Vec<u8> },
+    Folder(RelPath),
+    /// A file it created, with the SHA-256 of what it wrote.
+    File { rel: RelPath, hash: String },
+    /// A file of its own (an earlier docs step's, unchanged) it replaced: the SHA-256 of what
+    /// it wrote, and the old bytes.
+    Replaced {
+        rel: RelPath,
+        hash: String,
+        previous: Vec<u8>,
+    },
 }
 
 impl Wrote {
-    pub(crate) fn path(&self) -> &str {
+    fn rel(&self) -> &RelPath {
         match self {
-            Wrote::Folder(p) | Wrote::File(p) | Wrote::Replaced { path: p, .. } => p,
+            Wrote::Folder(rel) | Wrote::File { rel, .. } | Wrote::Replaced { rel, .. } => rel,
+        }
+    }
+
+    pub(crate) fn path(&self) -> String {
+        self.rel().path()
+    }
+
+    fn hash(&self) -> Option<&str> {
+        match self {
+            Wrote::Folder(_) => None,
+            Wrote::File { hash, .. } | Wrote::Replaced { hash, .. } => Some(hash),
         }
     }
 
     fn kind(&self) -> &'static str {
         match self {
             Wrote::Folder(_) => "folder",
-            Wrote::File(_) => "file",
+            Wrote::File { .. } => "file",
             Wrote::Replaced { .. } => "replaced",
         }
     }
@@ -273,9 +381,9 @@ pub(crate) struct RolledBack {
     pub kept: Vec<String>,
 }
 
-/// The per-write recorder every docs writer passes to [`write_all`]: it records each folder
-/// and file as it lands and keeps the list, so a failed step can roll its own changes back
-/// and name them.
+/// The per-write recorder every docs writer passes to [`write_doc_files`]: it records each
+/// folder and file as it lands and keeps the list, so a failed step can roll its own changes
+/// back and name them.
 pub(crate) struct WriteLog<'a> {
     sink: Option<(
         &'a crate::Workflows,
@@ -313,111 +421,158 @@ impl<'a> WriteLog<'a> {
 
     /// Every path written so far, folders included, in order.
     pub(crate) fn paths(&self) -> Vec<String> {
-        self.wrote.iter().map(|w| w.path().to_owned()).collect()
+        self.wrote.iter().map(Wrote::path).collect()
     }
 
     /// Records one change the moment it lands: kept for a rollback; one
     /// [`PATH_WRITTEN_EVENT`]; and, for a file, its SHA-256 in the step's output (`hashes`),
     /// in the same transaction, so a retry may replace it. If this cannot be recorded the
     /// write fails, and the caller rolls it back.
-    fn record_doc_write(&mut self, change: Wrote, content: Option<&[u8]>) -> Result<(), Refused> {
-        let (path, kind) = (change.path().to_owned(), change.kind());
+    fn record_doc_write(&mut self, change: Wrote) -> Result<(), Refused> {
+        let (path, kind) = (change.path(), change.kind());
+        let hash = change.hash().map(str::to_owned);
         self.wrote.push(change);
+        fault(Fault::Record)?;
         let Some((workflows, run, stage_id)) = self.sink else {
             return Ok(());
         };
-        let hash = content.map(digest);
-        workflows
-            .tx(|tx| {
-                if let Some(hash) = &hash {
-                    let mut outputs = crate::engine::load_workflow(tx, &run.workflow_id)?.outputs;
-                    let stage = outputs
-                        .entry(stage_id.to_owned())
-                        .or_insert_with(|| json!({}));
-                    if !stage["hashes"].is_object() {
-                        stage["hashes"] = json!({});
-                    }
-                    stage["hashes"][path.as_str()] = Value::String(hash.clone());
-                    tx.execute(
-                        "UPDATE workflows SET outputs = ?2 WHERE workflow_id = ?1",
-                        rusqlite::params![run.workflow_id, serde_json::to_string(&outputs)?],
-                    )?;
-                }
-                crate::engine::wf_event(
-                    tx,
-                    PATH_WRITTEN_EVENT,
-                    run,
-                    "running",
-                    json!({"stage_id": stage_id, "path": path, "kind": kind}),
-                )
-            })
-            .map_err(|_| Refused::Io)
+        workflows.tx(|tx| {
+            if let Some(hash) = &hash {
+                set_hashes(tx, run, stage_id, |hashes| {
+                    hashes.insert(path.clone(), Value::String(hash.clone()));
+                })?;
+            }
+            crate::engine::wf_event(
+                tx,
+                PATH_WRITTEN_EVENT,
+                run,
+                "running",
+                json!({"stage_id": stage_id, "path": path, "kind": kind}),
+            )
+        })?;
+        Ok(())
     }
 
-    /// Puts `bytes` at `target` without the target ever being missing: a new temporary file
-    /// in the same folder, renamed over it. `change` is recorded once it lands; a rollback
-    /// restoring old bytes passes none, and records them in its own event.
+    /// Writes `bytes` whole to a new temporary file in `dir`, then `land`s it at `dir`/`name`;
+    /// the temporary file is removed either way. A file therefore appears whole or not at all.
+    fn land(
+        dir: &Path,
+        name: &str,
+        bytes: &[u8],
+        land: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let temp = dir.join(format!(".tamma-{}.tmp", uuid::Uuid::now_v7().simple()));
+        let landed = (|| {
+            let mut out = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
+            fault(Fault::Write)?;
+            out.write_all(bytes)?;
+            out.sync_all()?;
+            land(&temp, &dir.join(name))
+        })();
+        let _ = std::fs::remove_file(&temp);
+        landed
+    }
+
+    /// Puts a new file at `dir`/`name`: linked into place from a whole temporary file, which
+    /// fails rather than replace anything that appeared there since the check.
+    fn put_new(
+        &mut self,
+        dir: &Path,
+        name: &str,
+        bytes: &[u8],
+        change: Wrote,
+    ) -> Result<(), Refused> {
+        match Self::land(dir, name, bytes, |temp, target| {
+            std::fs::hard_link(temp, target)
+        }) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(Refused::Exists),
+            other => other?,
+        }
+        self.record_doc_write(change)
+    }
+
+    /// Puts `bytes` at `dir`/`name` without the file ever being missing: a whole temporary
+    /// file renamed over it. `change` is recorded once it lands; a rollback restoring old
+    /// bytes passes none, and records them in its own event.
     fn put_over(
         &mut self,
-        target: &Path,
+        dir: &Path,
+        name: &str,
         bytes: &[u8],
         change: Option<Wrote>,
     ) -> Result<(), Refused> {
-        let dir = target.parent().ok_or(Refused::Unsafe)?;
-        let temp = dir.join(format!(".tamma-{}.tmp", uuid::Uuid::now_v7().simple()));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        let written = opts.open(&temp).and_then(|mut f| {
-            f.write_all(bytes)?;
-            f.sync_all()
-        });
-        if written.is_err() || injected_rename_failure() || std::fs::rename(&temp, target).is_err()
-        {
-            let _ = std::fs::remove_file(&temp);
-            return Err(Refused::Io);
-        }
+        Self::land(dir, name, bytes, |temp, target| {
+            fault(Fault::Rename)?;
+            std::fs::rename(temp, target)
+        })?;
         match change {
-            Some(change) => self.record_doc_write(change, Some(bytes)),
+            Some(change) => self.record_doc_write(change),
             None => Ok(()),
         }
     }
 
-    /// Undoes every recorded change, newest first: removes the files and then the folders it
-    /// created and puts back the bytes of a file it replaced. It never follows a link and
-    /// never removes a folder that is not empty: what it cannot undo is kept and named. Then it
-    /// records one [`ROLLED_BACK_EVENT`] with every path written, the failure's code, and what
-    /// was undone and kept.
+    /// Undoes one change, if it is still exactly what the step made: a folder is removed only
+    /// when empty, a file only when its bytes still hash to what the step wrote (a person's
+    /// edit is never lost), and a replaced file gets its old bytes back the same way. It never
+    /// follows a link.
+    fn undo(&mut self, root: &Path, change: &Wrote) -> bool {
+        let rel = change.rel();
+        let Some(dir) = inside(root, &rel.folders) else {
+            return false;
+        };
+        let at = dir.join(&rel.name);
+        let regular = || std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_file() && !linked(&m));
+        let unchanged = |hash: &str| std::fs::read(&at).is_ok_and(|bytes| digest(&bytes) == hash);
+        match change {
+            Wrote::Folder(_) => {
+                std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir() && !linked(&m))
+                    && std::fs::remove_dir(&at).is_ok()
+            }
+            Wrote::File { hash, .. } => {
+                regular() && unchanged(hash) && std::fs::remove_file(&at).is_ok()
+            }
+            Wrote::Replaced { hash, previous, .. } => {
+                regular()
+                    && unchanged(hash)
+                    && self.put_over(&dir, &rel.name, previous, None).is_ok()
+            }
+        }
+    }
+
+    /// Undoes every recorded change, newest first ([`WriteLog::undo`]); what it cannot undo
+    /// is kept and named. If anything was written it records one [`ROLLED_BACK_EVENT`] (every
+    /// path written, the failure's code, what was undone and kept) and drops the recorded
+    /// hashes of the files it undid, in one transaction. A step whose check refused wrote
+    /// nothing and records nothing here.
     pub(crate) fn roll_back(&mut self, root: &Path, code: &str) -> RolledBack {
         let mut done = RolledBack::default();
+        if self.wrote.is_empty() {
+            return done;
+        }
         let written = self.paths();
+        let mut undone_files = Vec::new();
         for change in std::mem::take(&mut self.wrote).into_iter().rev() {
-            let path = change.path().to_owned();
-            let undone = match inside(root, &path) {
-                None => false,
-                Some(at) => match &change {
-                    Wrote::Folder(_) => {
-                        std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir() && !linked(&m))
-                            && std::fs::remove_dir(&at).is_ok()
-                    }
-                    Wrote::File(_) => {
-                        std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_file() && !linked(&m))
-                            && std::fs::remove_file(&at).is_ok()
-                    }
-                    Wrote::Replaced { previous, .. } => {
-                        std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_file() && !linked(&m))
-                            && self.put_over(&at, previous, None).is_ok()
-                    }
-                },
-            };
-            if undone {
+            let path = change.path();
+            if self.undo(root, &change) {
+                if change.hash().is_some() {
+                    undone_files.push(path.clone());
+                }
                 done.undone.push(path);
             } else {
                 done.kept.push(path);
             }
         }
         if let Some((workflows, run, stage_id)) = self.sink {
-            // Best effort: the step's own failure is what the caller reports.
+            // Best effort: the caller's error names what was kept (see `spec_docs`).
             let _ = workflows.tx(|tx| {
+                set_hashes(tx, run, stage_id, |hashes| {
+                    for path in &undone_files {
+                        hashes.remove(path);
+                    }
+                })?;
                 crate::engine::wf_event(
                     tx,
                     ROLLED_BACK_EVENT,
@@ -437,39 +592,41 @@ impl<'a> WriteLog<'a> {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Test seam: the next renames in [`WriteLog::put_over`] fail, as a full disk would.
-    static FAIL_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+/// Changes the step's recorded file hashes (`outputs.<stage>.hashes`) in the run's row.
+fn set_hashes(
+    tx: &rusqlite::Connection,
+    run: &crate::engine::WorkflowRow,
+    stage_id: &str,
+    change: impl FnOnce(&mut serde_json::Map<String, Value>),
+) -> crate::error::Result<()> {
+    let mut outputs = crate::engine::load_workflow(tx, &run.workflow_id)?.outputs;
+    let stage = outputs
+        .entry(stage_id.to_owned())
+        .or_insert_with(|| json!({}));
+    if !stage["hashes"].is_object() {
+        stage["hashes"] = json!({});
+    }
+    if let Some(hashes) = stage["hashes"].as_object_mut() {
+        change(hashes);
+    }
+    tx.execute(
+        "UPDATE workflows SET outputs = ?2 WHERE workflow_id = ?1",
+        rusqlite::params![run.workflow_id, serde_json::to_string(&outputs)?],
+    )?;
+    Ok(())
 }
 
-/// Whether a test asked the rename to fail (always false outside tests).
-fn injected_rename_failure() -> bool {
-    #[cfg(test)]
-    {
-        FAIL_RENAME.with(std::cell::Cell::get)
-    }
-    #[cfg(not(test))]
-    {
-        false
-    }
-}
-
-/// `relative` inside the canonical `root`, if no folder on the way to it is a link.
-fn inside(root: &Path, relative: &str) -> Option<PathBuf> {
+/// The folder `folders` name inside the canonical `root`, if none of them is a link.
+fn inside(root: &Path, folders: &[String]) -> Option<PathBuf> {
     let mut at = root.canonicalize().ok()?;
-    let relative = Path::new(relative);
-    for part in relative.parent().into_iter().flat_map(Path::components) {
-        let Component::Normal(name) = part else {
-            return None;
-        };
-        at.push(name);
+    for folder in folders {
+        at.push(folder);
         let meta = std::fs::symlink_metadata(&at).ok()?;
         if linked(&meta) || !meta.is_dir() {
             return None;
         }
     }
-    Some(at.join(relative.file_name()?))
+    Some(at)
 }
 
 /// The hex SHA-256 of a file's bytes, as docs steps record what they wrote.
@@ -588,9 +745,236 @@ mod tests {
             "GITHUB~1/workflows/x.md",
             "docs/EPICS~2/a.md",
             "docs/a~1.md",
+            "docs/a\0.md",
         ] {
             assert!(!safe_relative(bad), "{bad}");
         }
+        // At most 1024 bytes, whatever the names.
+        let long = |n: usize| format!("{}a.md", "docs/".repeat(n));
+        assert!(safe_relative(&long(204)) && long(204).len() == 1024);
+        assert!(!safe_relative(&long(205)));
+    }
+
+    #[test]
+    fn a_path_is_split_into_its_folders_and_its_name() {
+        let rel = RelPath::parse("docs/epics/a.md/").unwrap();
+        assert_eq!(
+            (rel.folders.as_slice(), rel.name.as_str()),
+            (&["docs".to_owned(), "epics".to_owned()][..], "a.md")
+        );
+        assert_eq!(rel.path(), "docs/epics/a.md");
+        assert_eq!(rel.folder(1).path(), "docs/epics");
+        assert_eq!(RelPath::parse("a.md").unwrap().path(), "a.md");
+    }
+
+    /// Runs `f` with the file system failing at `point`.
+    fn failing<T>(point: Fault, f: impl FnOnce() -> T) -> T {
+        FAULT.with(|c| c.set(Some(point)));
+        let out = f();
+        FAULT.with(|c| c.set(None));
+        out
+    }
+
+    #[test]
+    fn two_files_at_one_path_or_a_file_in_another_files_place_refuse_the_batch() {
+        for batch in [
+            &[("docs/a.md", "1"), ("docs/a.md", "2")][..],
+            &[("docs/a.md", "1"), ("docs/A.md", "2")][..],
+            &[("docs/x/a", "1"), ("docs/x/a/b", "2")][..],
+            &[("docs/x/a/b", "1"), ("docs/x/a", "2")][..],
+            &[("docs/x", "1"), ("docs/X/a/b.md", "2")][..],
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut log = WriteLog::detached();
+            assert_eq!(
+                write_doc_files(dir.path(), &files(batch), never, &mut log),
+                Err(Refused::Unsafe),
+                "{batch:?}"
+            );
+            assert!(tree(dir.path()).is_empty(), "{batch:?}");
+        }
+        // A shared prefix that is not a folder is fine.
+        let dir = tempfile::tempdir().unwrap();
+        let batch = files(&[("docs/x/a", "1"), ("docs/x/ab", "2")]);
+        write_doc_files(dir.path(), &batch, never, &mut WriteLog::detached()).unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_or_record_is_an_io_refusal_and_rolls_back() {
+        // (fault, whether `docs` exists first, what was recorded before the failure)
+        for (point, docs, recorded) in [
+            (Fault::Write, false, &["docs"][..]),
+            (Fault::Write, true, &[][..]),
+            // A record fails after its change landed: the change is kept for the rollback.
+            (Fault::Record, false, &["docs"][..]),
+            (Fault::Record, true, &["docs/a.md"][..]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            if docs {
+                std::fs::create_dir(root.join("docs")).unwrap();
+            }
+            let before = tree(root);
+            let mut log = WriteLog::detached();
+            let batch = files(&[("docs/a.md", "a")]);
+            let result = failing(point, || write_doc_files(root, &batch, never, &mut log));
+            assert_eq!(result, Err(Refused::Io), "{point:?} {docs}");
+            // A file lands whole or not at all: never a partial file to keep.
+            assert_eq!(log.paths(), recorded, "{point:?} {docs}");
+            let done = log.roll_back(root, "TEST");
+            assert!(done.kept.is_empty(), "{point:?} {docs}");
+            assert_eq!(tree(root), before, "{point:?} {docs}");
+        }
+    }
+
+    #[test]
+    fn a_rollback_keeps_a_file_someone_edited_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/old.md"), "tamma's earlier file").unwrap();
+        let mut log = WriteLog::detached();
+        let batch = files(&[("docs/new.md", "new"), ("docs/old.md", "replaced")]);
+        write_doc_files(root, &batch, |_, _| true, &mut log).unwrap();
+        std::fs::write(root.join("docs/new.md"), "A PERSON'S EDIT").unwrap();
+        std::fs::write(root.join("docs/old.md"), "ANOTHER EDIT").unwrap();
+        let done = log.roll_back(root, "TEST");
+        assert!(done.undone.is_empty());
+        assert_eq!(done.kept, ["docs/old.md", "docs/new.md"]);
+        assert_eq!(
+            std::fs::read_to_string(root.join("docs/new.md")).unwrap(),
+            "A PERSON'S EDIT"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("docs/old.md")).unwrap(),
+            "ANOTHER EDIT"
+        );
+    }
+
+    #[test]
+    fn a_restore_that_fails_keeps_the_file_and_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/old.md"), "earlier").unwrap();
+        let mut log = WriteLog::detached();
+        write_doc_files(
+            root,
+            &files(&[("docs/old.md", "new")]),
+            |_, _| true,
+            &mut log,
+        )
+        .unwrap();
+        let done = failing(Fault::Rename, || log.roll_back(root, "TEST"));
+        assert_eq!(done.kept, ["docs/old.md"]);
+        assert_eq!(
+            std::fs::read_to_string(root.join("docs/old.md")).unwrap(),
+            "new"
+        );
+        assert_eq!(tree(root), ["docs", "docs/old.md"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_cannot_be_read_is_an_io_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("locked")).unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/a.md"), "a").unwrap();
+        let mode = |p: &str, m: u32| {
+            std::fs::set_permissions(root.join(p), std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        mode("locked", 0o000);
+        mode("docs/a.md", 0o000);
+        let mut log = WriteLog::detached();
+        // A folder that cannot be looked into, then a file that cannot be read.
+        let looked = write_doc_files(root, &files(&[("locked/x/a.md", "x")]), never, &mut log);
+        let read = write_doc_files(root, &files(&[("docs/a.md", "x")]), |_, _| true, &mut log);
+        mode("locked", 0o755);
+        mode("docs/a.md", 0o644);
+        assert_eq!((looked, read), (Err(Refused::Io), Err(Refused::Io)));
+        assert!(log.wrote().is_empty());
+    }
+
+    fn open_run() -> (
+        tempfile::TempDir,
+        crate::Workflows,
+        crate::engine::WorkflowRow,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::WorkflowsConfig::new(
+            dir.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let wf = crate::Workflows::open(cfg, crate::events::null_sink()).unwrap();
+        let row = wf
+            .tx(|tx| {
+                tx.execute(
+                    "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                        project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                        graph, accepted, outputs, created_at, updated_at)
+                     VALUES ('wf-1', 'adl.spec', 1, 'ISSUE-1', 'proj', 'corr', 'running', 0, 1, 0,
+                        '{}', '[]', '{}', '{}', '2026-12-04T00:00:00.000Z', '2026-12-04T00:00:00.000Z')",
+                    [],
+                )?;
+                crate::engine::load_workflow(tx, "wf-1")
+            })
+            .unwrap();
+        (dir, wf, row)
+    }
+
+    fn count(wf: &crate::Workflows, ty: &str) -> i64 {
+        wf.read(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM outbox WHERE event_type = ?1",
+                [ty],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
+    }
+
+    fn hashes(wf: &crate::Workflows) -> Value {
+        wf.read(|c| crate::engine::load_workflow(c, "wf-1"))
+            .unwrap()
+            .outputs["docs"]["hashes"]
+            .clone()
+    }
+
+    #[test]
+    fn a_rollback_drops_the_hashes_of_the_files_it_undid_and_keeps_the_rest() {
+        let (dir, wf, row) = open_run();
+        let root = dir.path().join("tree");
+        std::fs::create_dir(&root).unwrap();
+        let mut log = WriteLog::new(&wf, &row, "docs");
+        let batch = files(&[("docs/a.md", "a"), ("docs/b.md", "b")]);
+        write_doc_files(&root, &batch, never, &mut log).unwrap();
+        assert_eq!(
+            hashes(&wf),
+            json!({"docs/a.md": digest(b"a"), "docs/b.md": digest(b"b")})
+        );
+        std::fs::write(root.join("docs/b.md"), "EDITED").unwrap();
+        let done = log.roll_back(&root, "TEST");
+        assert_eq!(done.kept, ["docs/b.md", "docs"]);
+        // A retry may replace only what is still Tamma's own.
+        assert_eq!(hashes(&wf), json!({"docs/b.md": digest(b"b")}));
+        assert_eq!(
+            (
+                count(&wf, PATH_WRITTEN_EVENT),
+                count(&wf, ROLLED_BACK_EVENT)
+            ),
+            (3, 1)
+        );
+    }
+
+    #[test]
+    fn a_rollback_with_nothing_written_records_nothing() {
+        let (dir, wf, row) = open_run();
+        let mut log = WriteLog::new(&wf, &row, "docs");
+        assert_eq!(log.roll_back(dir.path(), "TEST"), RolledBack::default());
+        assert_eq!(count(&wf, ROLLED_BACK_EVENT), 0);
     }
 
     #[test]
@@ -600,7 +984,7 @@ mod tests {
         std::fs::create_dir(root.join("docs")).unwrap();
         let mut log = WriteLog::detached();
         let batch = files(&[("docs/epics/a.md", "one"), ("docs/stories/b.md", "two")]);
-        write_all(root, &batch, never, &mut log).unwrap();
+        write_doc_files(root, &batch, never, &mut log).unwrap();
         // The existing `docs` folder is not Tamma's: it is not recorded.
         assert_eq!(
             log.paths(),
@@ -619,14 +1003,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let mut log = WriteLog::detached();
-        write_all(root, &files(&[("docs/a.md", "one")]), never, &mut log).unwrap();
+        write_doc_files(root, &files(&[("docs/a.md", "one")]), never, &mut log).unwrap();
         assert_eq!(
-            write_all(root, &files(&[("docs/a.md", "two")]), never, &mut log),
+            write_doc_files(root, &files(&[("docs/a.md", "two")]), never, &mut log),
             Err(Refused::Exists)
         );
         assert_eq!(std::fs::read(root.join("docs/a.md")).unwrap(), b"one");
         let mut log = WriteLog::detached();
-        write_all(
+        write_doc_files(
             root,
             &files(&[("docs/a.md", "two")]),
             |p, b| p == "docs/a.md" && b == b"one",
@@ -637,7 +1021,8 @@ mod tests {
         assert_eq!(
             log.wrote(),
             [Wrote::Replaced {
-                path: "docs/a.md".into(),
+                rel: RelPath::parse("docs/a.md").unwrap(),
+                hash: digest(b"two"),
                 previous: b"one".to_vec()
             }]
         );
@@ -650,16 +1035,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let mut log = WriteLog::detached();
-        write_all(root, &files(&[("docs/a.md", "one")]), never, &mut log).unwrap();
-        FAIL_RENAME.with(|f| f.set(true));
-        let mut log = WriteLog::detached();
-        let result = write_all(root, &files(&[("docs/a.md", "two")]), |_, _| true, &mut log);
-        FAIL_RENAME.with(|f| f.set(false));
-        assert_eq!(result, Err(Refused::Io));
-        // Never removed first: the old file is whole, and no temporary file is left.
-        assert_eq!(std::fs::read(root.join("docs/a.md")).unwrap(), b"one");
-        assert_eq!(tree(root), ["docs", "docs/a.md"]);
-        assert!(log.wrote().is_empty());
+        write_doc_files(root, &files(&[("docs/a.md", "one")]), never, &mut log).unwrap();
+        for point in [Fault::Write, Fault::Rename] {
+            let mut log = WriteLog::detached();
+            let result = failing(point, || {
+                write_doc_files(root, &files(&[("docs/a.md", "two")]), |_, _| true, &mut log)
+            });
+            assert_eq!(result, Err(Refused::Io), "{point:?}");
+            // Never removed first: the old file is whole, and no temporary file is left.
+            assert_eq!(std::fs::read(root.join("docs/a.md")).unwrap(), b"one");
+            assert_eq!(tree(root), ["docs", "docs/a.md"]);
+            assert!(log.wrote().is_empty());
+        }
     }
 
     #[test]
@@ -698,7 +1085,10 @@ mod tests {
             }
             let before = tree(root);
             let mut log = WriteLog::detached();
-            assert_eq!(write_all(root, &files(batch), never, &mut log), Err(why));
+            assert_eq!(
+                write_doc_files(root, &files(batch), never, &mut log),
+                Err(why)
+            );
             assert!(log.wrote().is_empty(), "{batch:?}");
             assert_eq!(tree(root), before, "{batch:?}");
         }
@@ -756,7 +1146,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let mut log = WriteLog::detached();
-        write_all(root, &files(&[("docs/s/b.md", "b")]), never, &mut log).unwrap();
+        write_doc_files(root, &files(&[("docs/s/b.md", "b")]), never, &mut log).unwrap();
         std::fs::write(root.join("docs/s/later.md"), "LATER").unwrap();
         let done = log.roll_back(root, "TEST");
         assert_eq!(done.undone, ["docs/s/b.md"]);
@@ -769,7 +1159,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let mut log = WriteLog::detached();
-        write_all(root, &files(&[("docs/epics/a.md", "a")]), never, &mut log).unwrap();
+        write_doc_files(root, &files(&[("docs/epics/a.md", "a")]), never, &mut log).unwrap();
         let done = log.roll_back(root, "TEST");
         assert_eq!(done.undone, ["docs/epics/a.md", "docs/epics", "docs"]);
         assert!(done.kept.is_empty());
@@ -789,7 +1179,7 @@ mod tests {
         let mut log = WriteLog::detached();
         let batch = files(&[("a/first.md", "1"), ("docs/epics/a.md", "x")]);
         assert_eq!(
-            write_all(root, &batch, never, &mut log),
+            write_doc_files(root, &batch, never, &mut log),
             Err(Refused::Outside)
         );
         assert!(!root.join("a").exists());
@@ -798,7 +1188,7 @@ mod tests {
         std::fs::create_dir_all(root.join("docs/epics")).unwrap();
         std::os::unix::fs::symlink(&victim, root.join("docs/epics/a.md")).unwrap();
         assert_eq!(
-            write_all(root, &batch, |_, _| true, &mut log),
+            write_doc_files(root, &batch, |_, _| true, &mut log),
             Err(Refused::Outside)
         );
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "ORIGINAL");
@@ -839,7 +1229,7 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let root = dir.path();
         let mut log = WriteLog::detached();
-        write_all(root, &files(&[("docs/a.md", "a")]), never, &mut log).unwrap();
+        write_doc_files(root, &files(&[("docs/a.md", "a")]), never, &mut log).unwrap();
         let victim = outside.path().join("victim.txt");
         std::fs::write(&victim, "ORIGINAL").unwrap();
         std::fs::remove_file(root.join("docs/a.md")).unwrap();
@@ -868,6 +1258,26 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_rollback_never_follows_a_junction_put_in_place_of_a_written_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut log = WriteLog::detached();
+        write_doc_files(root, &files(&[("docs/s/a.md", "a")]), never, &mut log).unwrap();
+        std::fs::write(outside.path().join("a.md"), "a").unwrap();
+        std::fs::remove_file(root.join("docs/s/a.md")).unwrap();
+        std::fs::remove_dir(root.join("docs/s")).unwrap();
+        junction(&root.join("docs/s"), outside.path());
+        let done = log.roll_back(root, "TEST");
+        assert_eq!(done.kept, ["docs/s/a.md", "docs/s", "docs"]);
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("a.md")).unwrap(),
+            "a"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_junction_or_a_link_on_windows_is_refused_in_a_folder_and_at_the_file() {
         use std::os::windows::fs::{symlink_dir, symlink_file};
         let outside = tempfile::tempdir().unwrap();
@@ -882,7 +1292,7 @@ mod tests {
             link(&root.join("docs"), outside.path());
             let mut log = WriteLog::detached();
             assert_eq!(
-                write_all(root, &batch, |_, _| true, &mut log),
+                write_doc_files(root, &batch, |_, _| true, &mut log),
                 Err(Refused::Outside)
             );
             assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
@@ -902,7 +1312,7 @@ mod tests {
             link(&root.join("docs/epics/a.md"), &target);
             let mut log = WriteLog::detached();
             assert_eq!(
-                write_all(root, &batch, |_, _| true, &mut log),
+                write_doc_files(root, &batch, |_, _| true, &mut log),
                 Err(Refused::Outside)
             );
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "ORIGINAL");

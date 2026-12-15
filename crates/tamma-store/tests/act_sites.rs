@@ -123,6 +123,7 @@ const GENERIC_NAMES: &[&str] = &[
     "wait",
     "with",
     "write",
+    "write_all",
 ];
 
 /// A function's own name and every name it calls.

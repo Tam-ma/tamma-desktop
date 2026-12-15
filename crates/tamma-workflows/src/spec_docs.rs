@@ -17,7 +17,7 @@
 //! `<stories>/<epic>-<n>-<story>.md`. Slugs are checked by the document contract
 //! (`[a-z0-9]+(-[a-z0-9]+)*`, never a device name), so a file name never leaves its folder.
 //!
-//! Files are written through [`crate::repo_files::write_all`], all or nothing: every path is
+//! Files are written through [`crate::repo_files::write_doc_files`], all or nothing: every path is
 //! checked first, and none is written unless all pass. Never through a link, never outside the
 //! worktree, never over a file Tamma did not write. A re-run of the spec for the same epic
 //! replaces a file only when it is still exactly what a docs step wrote (each file's SHA-256
@@ -80,6 +80,8 @@ fn named_folder(text: &str, kind: &str) -> Option<String> {
 /// Codes of a docs step that refused to write.
 pub const PATH_REFUSED: &str = "DOCS.PATH_REFUSED";
 pub const FILE_EXISTS: &str = "DOCS.FILE_EXISTS";
+pub const WRITE_FAILED: &str = "DOCS.WRITE_FAILED";
+pub const COMMIT_FAILED: &str = "DOCS.COMMIT_FAILED";
 
 /// A file was not written (the error names no path: it can reach events).
 fn refused(why: crate::repo_files::Refused) -> WorkflowError {
@@ -95,7 +97,35 @@ fn refused(why: crate::repo_files::Refused) -> WorkflowError {
             FILE_EXISTS,
             "A file this step would write already exists and Tamma did not write it as it is now. Move or rename that file, or give the epic another name, then try again.",
         ),
-        Refused::Io => WorkflowError::conflict("Could not write the documents' files in the run's worktree."),
+        Refused::Io => WorkflowError::coded(
+            tamma_core::ErrorCode::Conflict,
+            WRITE_FAILED,
+            "Could not write the documents' files in the run's worktree.",
+        ),
+    }
+}
+
+/// The step's error after its rollback: unchanged when every change was undone; otherwise it
+/// keeps its code and names, in `data.kept`, the files and folders left in the worktree (ones
+/// someone changed since, or that could not be restored), so the failure says what to check.
+fn after_rollback(e: WorkflowError, done: &crate::repo_files::RolledBack) -> WorkflowError {
+    if done.kept.is_empty() {
+        return e;
+    }
+    let mut data = match e.data.clone() {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    data.entry("code").or_insert_with(|| json!(WRITE_FAILED));
+    data.insert("kept".into(), json!(done.kept));
+    let message = format!(
+        "{} Some of the step's files were kept in the worktree, not rolled back: check them before trying again.",
+        e.message
+    );
+    WorkflowError {
+        message,
+        data: Some(Value::Object(data)),
+        ..e
     }
 }
 
@@ -427,7 +457,7 @@ impl Workflows {
         // own event and hash. A failure partway rolls the step's own changes back (a retry
         // then starts clean) and records one event naming them.
         let mut log = crate::repo_files::WriteLog::new(self, wf, stage_id);
-        let written = crate::repo_files::write_all(
+        let written = crate::repo_files::write_doc_files(
             &root,
             &commit.files,
             |path, current| {
@@ -437,8 +467,8 @@ impl Workflows {
         )
         .map_err(refused);
         if let Err(e) = written {
-            log.roll_back(&root, e.stable_code().unwrap_or("DOCS.WRITE_FAILED"));
-            return Err(e);
+            let done = log.roll_back(&root, e.stable_code().unwrap_or(WRITE_FAILED));
+            return Err(after_rollback(e, &done));
         }
         let paths_written = log.paths();
         let sealed = (|| -> Result<(String, String, String)> {
@@ -487,8 +517,8 @@ impl Workflows {
         let (base, head, tree) = match sealed {
             Ok(done) => done,
             Err(e) => {
-                log.roll_back(&root, e.stable_code().unwrap_or("DOCS.COMMIT_FAILED"));
-                return Err(e);
+                let done = log.roll_back(&root, e.stable_code().unwrap_or(COMMIT_FAILED));
+                return Err(after_rollback(e, &done));
             }
         };
         let output = json!({
@@ -513,6 +543,88 @@ impl Workflows {
 mod tests {
     use super::*;
     use crate::documents::{examples::valid_example, DocumentTypeKey as K};
+
+    #[test]
+    fn files_a_step_recorded_and_never_rolled_back_are_replaced_by_the_next_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::WorkflowsConfig::new(
+            dir.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let wf = Workflows::open(cfg, crate::events::null_sink()).unwrap();
+        let row = |id: &str, project: &str| {
+            wf.tx(|tx| {
+                tx.execute(
+                    "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                        project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                        graph, accepted, outputs, created_at, updated_at)
+                     VALUES (?1, 'adl.spec', 1, 'ISSUE-1', ?2, 'corr', 'running', 0, 1, 0,
+                        '{}', '[]', '{}', '{}', '2026-12-04T00:00:00.000Z', '2026-12-04T00:00:00.000Z')",
+                    [id, project],
+                )?;
+                crate::engine::load_workflow(tx, id)
+            })
+            .unwrap()
+        };
+        let (first, next) = (row("wf-1", "proj"), row("wf-2", "proj"));
+        let root = dir.path().join("tree");
+        std::fs::create_dir(&root).unwrap();
+        let batch = vec![("docs/a.md".to_owned(), "one".to_owned())];
+        // The first try writes, then stops before any rollback (the process ends).
+        let mut log = crate::repo_files::WriteLog::new(&wf, &first, "docs");
+        crate::repo_files::write_doc_files(&root, &batch, |_, _| false, &mut log).unwrap();
+        let recorded = wf.read(|c| recorded_hashes(c, "proj")).unwrap();
+        let mine = ("docs/a.md".to_owned(), crate::repo_files::digest(b"one"));
+        assert!(recorded.contains(&mine), "{recorded:?}");
+        assert!(wf.read(|c| recorded_hashes(c, "other")).unwrap().is_empty());
+        // The next try, any run of the project, replaces it.
+        let mut log = crate::repo_files::WriteLog::new(&wf, &next, "docs");
+        let replace = vec![("docs/a.md".to_owned(), "two".to_owned())];
+        crate::repo_files::write_doc_files(
+            &root,
+            &replace,
+            |path, current| {
+                recorded.contains(&(path.to_owned(), crate::repo_files::digest(current)))
+            },
+            &mut log,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("docs/a.md")).unwrap(),
+            "two"
+        );
+    }
+
+    #[test]
+    fn a_rollback_that_kept_files_names_them_in_the_error_and_keeps_its_code() {
+        let full = crate::repo_files::RolledBack {
+            undone: vec!["docs/a.md".into()],
+            kept: vec![],
+        };
+        let e = refused(crate::repo_files::Refused::Exists);
+        assert_eq!(after_rollback(e.clone(), &full), e);
+        let partial = crate::repo_files::RolledBack {
+            undone: vec![],
+            kept: vec!["docs/b.md".into(), "docs".into()],
+        };
+        let kept = after_rollback(e, &partial);
+        assert_eq!(kept.stable_code(), Some(FILE_EXISTS));
+        assert_eq!(
+            kept.data.as_ref().unwrap()["kept"],
+            json!(["docs/b.md", "docs"])
+        );
+        assert!(kept.message.contains("kept in the worktree"));
+        // A failure with no code of its own still says the write failed.
+        let plain = after_rollback(WorkflowError::conflict("git"), &partial);
+        assert_eq!(plain.stable_code(), Some(WRITE_FAILED));
+        assert_eq!(plain.data.unwrap()["kept"], json!(["docs/b.md", "docs"]));
+        // A blocked secret stays a blocked secret.
+        let secret = WorkflowError::conflict("blocked")
+            .with_data(json!({"code": tamma_git::hygiene::BLOCKED_SECRET_CODE, "count": 1}));
+        let secret = after_rollback(secret, &partial);
+        assert!(secret.is_blocked_secret());
+        assert_eq!(secret.data.unwrap()["count"], 1);
+    }
 
     #[test]
     fn layout_follows_config_then_conventions_then_the_docs_folder() {

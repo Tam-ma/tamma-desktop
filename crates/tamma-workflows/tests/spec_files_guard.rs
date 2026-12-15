@@ -319,17 +319,10 @@ fn a_hand_written_second_story_means_nothing_is_written_and_nothing_is_deleted()
     let wf = open(&h, 100);
     let run = start(&wf, &repo);
     assert_eq!(code(&run), "DOCS.FILE_EXISTS", "{run}");
-    // Every path was checked first: not one was written, so nothing was rolled back.
+    // Every path was checked first: not one was written, so there is nothing to roll back
+    // and no rollback is recorded.
     let events = doc_events(&h);
-    assert_eq!(
-        types(&events),
-        ["WORKFLOW.DOCS.ROLLED_BACK", "WORKFLOW.STAGE.FAILED"],
-        "{events:?}"
-    );
-    let rolled = &events[0].1;
-    assert_eq!(rolled["error_code"], "DOCS.FILE_EXISTS");
-    assert_eq!(rolled["written"], json!([]));
-    assert_eq!(rolled["rolled_back"], json!([]));
+    assert_eq!(types(&events), ["WORKFLOW.STAGE.FAILED"], "{events:?}");
     // The failed run's worktree was saved and removed; the person's checkout is untouched.
     assert!(!repo.join("docs/epics").exists());
     assert!(!repo.join(STORY_1).exists());
@@ -340,26 +333,24 @@ fn a_hand_written_second_story_means_nothing_is_written_and_nothing_is_deleted()
 }
 
 #[test]
-fn files_a_failed_try_recorded_are_replaced_by_the_next_try_not_refused() {
+fn a_rolled_back_try_leaves_no_file_the_next_try_may_replace() {
     let (h, repo) = Harness::new().with_git();
     let wf = open(&h, 39);
     let (id, task) = to_the_docs_question(&h, &wf, &repo);
     let worktree = run_worktree(&h);
-    // The first try writes every file, then the commit stops on a secret-named file.
+    // The first try writes every file, then the commit stops on a secret-named file and the
+    // step rolls its files back.
     std::fs::write(worktree.join("credentials"), "[default]\n").unwrap();
     approve(&wf, &task);
     let run = status(&wf, &id);
     assert_eq!(code(&run), tamma_git::hygiene::BLOCKED_SECRET_CODE, "{run}");
-    // Each file's hash was recorded as it landed, in the step's own output.
-    let hashes = run["outputs"]["docs"]["hashes"]
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-    let mut recorded: Vec<&str> = hashes.keys().map(String::as_str).collect();
-    recorded.sort_unstable();
-    assert_eq!(recorded, [EPIC, STORY_1, STORY_2], "{run}");
-    // As if the process had stopped before its rollback: the next try (here a new run in the
-    // same project, at its own docs question) finds those very bytes in its worktree.
+    // The hashes of the files it undid are dropped with them: none is Tamma's any more.
+    let hashes = &run["outputs"]["docs"]["hashes"];
+    assert!(
+        hashes.is_null() || hashes.as_object().is_some_and(serde_json::Map::is_empty),
+        "{run}"
+    );
+    // So the same bytes found by the next try are someone's, and are not replaced.
     h.events.lock().unwrap().clear();
     let (next, task) = to_the_docs_question(&h, &wf, &repo);
     let worktree = run_worktree(&h);
@@ -372,17 +363,9 @@ fn files_a_failed_try_recorded_are_replaced_by_the_next_try_not_refused() {
         std::fs::create_dir_all(worktree.join(path).parent().unwrap()).unwrap();
         std::fs::write(worktree.join(path), content).unwrap();
     }
-    // It replaces them: they are exactly what a docs step recorded writing.
     approve(&wf, &task);
     let run = status(&wf, &next);
-    assert_ne!(code(&run), "DOCS.FILE_EXISTS", "{run}");
-    assert!(run["outputs"]["docs"]["head"].is_string(), "{run}");
-    let replaced: Vec<String> = doc_events(&h)
-        .into_iter()
-        .filter(|(t, p)| t == "WORKFLOW.DOCS.PATH_WRITTEN" && p["kind"] == "replaced")
-        .map(|(_, p)| p["path"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(replaced, [EPIC, STORY_1, STORY_2], "{run}");
+    assert_eq!(code(&run), "DOCS.FILE_EXISTS", "{run}");
 }
 
 /// The run's own worktree: the one folder under the harness holding a `.git` file.

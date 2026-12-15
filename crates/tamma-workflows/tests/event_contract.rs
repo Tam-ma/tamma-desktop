@@ -716,17 +716,16 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
             .is_empty(),
         "{spec}"
     );
-    // A person's own epic file at the same path: the next spec run stops before writing it
-    // and records its rollback: WORKFLOW.DOCS.ROLLED_BACK.
+    // A person's own epic file at the same path: the next spec run stops before writing
+    // anything, so it records no rollback.
     std::fs::create_dir_all(repo.join("docs/epics")).unwrap();
     std::fs::write(repo.join("docs/epics/invoice-export.md"), "HUMAN EPIC\n").unwrap();
     common::git(repo, &["add", "-A"]);
     common::git(repo, &["commit", "-q", "-m", "a person's epic"]);
     let again = wf.workflow_start(json!({"definition_id": "adl.spec", "issue_id": "ISSUE-SPEC-2", "project_id": "proj", "repo_path": repo_s, "title": "Invoice export"}), "local:test").unwrap();
-    assert_eq!(
+    assert!(
         h.events_of(tamma_workflows::repo_files::ROLLED_BACK_EVENT)
-            .len(),
-        1,
+            .is_empty(),
         "{again}"
     );
     drop(wf);
@@ -1056,6 +1055,12 @@ fn every_emitted_event_appends_to_a_real_store() {
                         // A start refused while the thread's requirements run is open, carried
                         // in ORC.TOOL.DENIED (#529).
                         "WORKFLOW.START.REQUIREMENTS_OPEN",
+                        // Recorded only when a docs step fails after writing (a commit the
+                        // secret guard stops); a refused check writes nothing and records no
+                        // rollback. Produced by tests/spec_files_guard.rs
+                        // (a_secret_named_file_in_the_worktree_stops_the_docs_commit) and the
+                        // repo_files unit tests.
+                        "WORKFLOW.DOCS.ROLLED_BACK",
                     ]
                     .contains(&ty.as_str())
                 {
