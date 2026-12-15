@@ -25,6 +25,7 @@ pub mod cloud_inputs;
 pub mod completion;
 pub mod db;
 pub mod decision;
+pub mod deferred_issue;
 pub mod deps;
 pub mod design_budget;
 pub(crate) mod design_snapshot;

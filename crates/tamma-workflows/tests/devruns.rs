@@ -1513,6 +1513,8 @@ struct FakeBrain {
     sent: Arc<Mutex<Vec<String>>>,
     /// What the next `next_step` answers instead of the local policy.
     inject: Mutex<Option<Inject>>,
+    /// What the server answers the person's next answer with (`Decide` only), in order.
+    respond_with: Mutex<Vec<tamma_workflows::devruns::DevDecision>>,
     /// The tokens every cancel was sent with.
     cancels: Mutex<Vec<String>>,
     /// The next cancel fails (the server is unreachable).
@@ -1582,6 +1584,8 @@ enum Inject {
     Decide(tamma_workflows::devruns::DevDecision),
     /// The server's own policy answers.
     Policy,
+    /// This answer, then the next one on the call after.
+    Then(Box<Inject>, Box<Inject>),
 }
 
 impl FakeBrain {
@@ -1596,6 +1600,7 @@ impl FakeBrain {
                 },
                 sent: sent.clone(),
                 inject: Mutex::new(None),
+                respond_with: Mutex::new(Vec::new()),
                 cancels: Mutex::new(Vec::new()),
                 cancel_fails: Mutex::new(false),
                 cancel_answer: Mutex::new(None),
@@ -1615,12 +1620,14 @@ impl FakeBrain {
                 stage_id,
                 step_seq,
                 brief,
+                file_issue,
                 ..
             } => DevDecision::Execute {
                 stage_id,
                 step_seq,
                 brief: format!("{brief}\n{BRIEF_MARKER}"),
                 round: 0,
+                file_issue,
             },
             d => d,
         };
@@ -1670,7 +1677,15 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
             .unwrap()
             .push(serde_json::to_string(receipt).unwrap());
         Gate::pass(&self.next_hold);
-        match self.inject.lock().unwrap().take() {
+        let taken = self.inject.lock().unwrap().take();
+        let taken = match taken {
+            Some(Inject::Then(now, next)) => {
+                *self.inject.lock().unwrap() = Some(*next);
+                Some(*now)
+            }
+            t => t,
+        };
+        match taken {
             Some(Inject::Fail) => {
                 return Err(tamma_workflows::WorkflowError::conflict(
                     "Tamma AI unreachable",
@@ -1684,7 +1699,7 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
                     stale: false,
                 })
             }
-            Some(Inject::Policy) | None => {}
+            Some(Inject::Policy) | Some(Inject::Then(..)) | None => {}
         }
         self.local
             .next_step(token, step_seq, stage_id, receipt, now_ms)
@@ -1702,6 +1717,18 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
             .lock()
             .unwrap()
             .push(json!({"choice": choice, "answer": answer}).to_string());
+        let scripted = {
+            let mut q = self.respond_with.lock().unwrap();
+            (!q.is_empty()).then(|| q.remove(0))
+        };
+        if let Some(decision) = scripted {
+            return Ok(tamma_workflows::devruns::DevAdvance {
+                token: token.to_owned(),
+                decision,
+                remote_run_id: None,
+                stale: false,
+            });
+        }
         self.local
             .respond(token, wait_id, choice, answer, now_ms)
             .map(Self::mark)
@@ -2497,6 +2524,7 @@ fn a_cancel_answer_that_is_not_an_end_keeps_the_token_for_the_next_resume() {
         step_seq: 2,
         brief: String::new(),
         round: 0,
+        file_issue: None,
     });
     wf.devrun_stop_child("wf-none", "run-1-coding-2").unwrap();
     assert_eq!(brains[1].cancels.lock().unwrap().len(), 1);
@@ -2594,6 +2622,7 @@ fn codes_and_ids_from_tamma_ai_reach_events_only_when_they_are_closed_values() {
             step_seq: 9,
             brief: String::new(),
             round: 0,
+            file_issue: None,
         }),
     )
     .unwrap_err();
@@ -8822,4 +8851,209 @@ fn the_person_can_cancel_a_stuck_review() {
         (d[0]["decidedBy"].as_str(), d[0]["decision"].as_str()),
         (Some("person"), Some("cancel"))
     );
+}
+
+/// The `file_issue` step Tamma AI sends after a stuck review was deferred (Tam-ma/tamma #745).
+fn file_issue_step(step_seq: u32) -> tamma_workflows::devruns::DevDecision {
+    tamma_workflows::devruns::DevDecision::Execute {
+        stage_id: "file_issue".into(),
+        step_seq,
+        brief: "# File the deferred review findings".into(),
+        round: 0,
+        file_issue: Some(tamma_workflows::deferred_issue::DeferredIssue {
+            kind: "tech-debt".into(),
+            title: "Tech debt: self-review findings sum_order".into(),
+            body: "## Findings\n- `sum_order` (minor, plan)\n".into(),
+            labels: vec!["tech-debt".into(), "tamma:p2".into()],
+            when: "fix_next".into(),
+            finding_ids: vec!["sum_order".into()],
+        }),
+    }
+}
+
+fn halt() -> tamma_workflows::devruns::DevDecision {
+    tamma_workflows::devruns::DevDecision::Halt {
+        code: "halted".into(),
+        message: "m".into(),
+    }
+}
+
+/// The receipts sent to Tamma AI for `file_issue` steps.
+fn file_issue_receipts(sent: &Arc<Mutex<Vec<String>>>) -> Vec<Value> {
+    sent.lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| {
+            v.get("filed_issue").is_some()
+                || v.get("notes").is_some()
+                || v["action_outcome"] == "needs_approval"
+        })
+        .collect()
+}
+
+#[test]
+fn a_file_issue_step_files_once_and_reports_the_issue_without_touching_the_worktree() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let issues = tamma_workflows::issues::RecordingIssues::new();
+    issues.set_serves(tamma_workflows::issues::Tracker::Linear, false);
+    wf.set_issue_tracker(issues.clone());
+    let head = |r: &Path| {
+        std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(r)
+            .output()
+            .unwrap()
+            .stdout
+    };
+    let before = head(&f.repo);
+    let (status, _) = spawn_child(
+        &f,
+        &wf,
+        &brains[1],
+        "run-1-coding-fi",
+        Inject::Then(
+            Box::new(Inject::Decide(file_issue_step(2))),
+            Box::new(Inject::Decide(halt())),
+        ),
+    )
+    .unwrap();
+    assert_eq!(status, "halted");
+    let r = file_issue_receipts(&sent);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0]["status"], "succeeded");
+    assert_eq!(r[0]["action_outcome"], "done");
+    assert_eq!(r[0]["filed_issue"]["reused"], false);
+    assert_eq!(r[0]["filed_issue"]["doc_location"], "none");
+    let n = r[0]["filed_issue"]["number"].as_u64().unwrap();
+    let filed = issues.issue(&format!("acme/app#{n}")).unwrap();
+    assert_eq!(filed.body, "## Findings\n- `sum_order` (minor, plan)\n");
+    assert_eq!(issues.creates().len(), 1);
+    // The reviewed change is what is delivered: filing wrote nothing into the worktree.
+    assert_eq!(head(&f.repo), before);
+}
+
+/// The server's approval wait for a filing (Tam-ma/tamma #745's `ApprovalWait`).
+fn file_issue_approval(step_seq: u32) -> tamma_workflows::devruns::DevDecision {
+    let choices = tamma_workflows::devruns::file_issue::approval_choices();
+    tamma_workflows::devruns::DevDecision::Await(tamma_workflows::requirements::ReqWait {
+        wait_id: format!("wait-file_issue-{step_seq}"),
+        stage_id: "file_issue".into(),
+        kind: "action_approval".into(),
+        reason_code: Some("action_approval_required".into()),
+        question: "File the issue \"Tech debt: self-review findings sum_order\"?".into(),
+        options: choices.to_vec(),
+        questions: Vec::new(),
+        expires_at_ms: None,
+    })
+}
+
+/// A root run on Tamma AI: the server asks the person to approve a filing at the run's card.
+/// Only their `approve` there files the step the server sends again.
+#[test]
+fn only_the_persons_approval_on_this_computer_files_a_resent_step() {
+    let f = fx();
+    let brains = FakeBrain::pair().0;
+    let (wf, id) = waiting_debug_on_brain(&f, &brains);
+    // `file_issue` is level 65: at 50 the person is asked.
+    wf.governance_dial_set(json!({"value": 50}), "local:test")
+        .unwrap();
+    let issues = tamma_workflows::issues::RecordingIssues::new();
+    issues.set_serves(tamma_workflows::issues::Tracker::Linear, false);
+    wf.set_issue_tracker(issues.clone());
+    let brain = &brains[0];
+    // The intake answer brings the file_issue step; this computer asks; the server waits.
+    brain.respond_with.lock().unwrap().push(file_issue_step(2));
+    *brain.inject.lock().unwrap() = Some(Inject::Decide(file_issue_approval(2)));
+    let r = get(&wf, &id);
+    let answers = vec![json!({"question_id": r["wait"]["questions"][0]["id"], "answer": "CSV"})];
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["kind"], "action_approval", "{r}");
+    // The question names the call this computer holds, not the server's text.
+    let q = r["wait"]["question"].as_str().unwrap();
+    assert!(
+        q.contains("Tech debt: self-review findings sum_order") && q.contains("It says:"),
+        "{q}"
+    );
+    assert!(issues.creates().is_empty());
+
+    // The person approves at the card: the step sent again files the issue once.
+    brain.respond_with.lock().unwrap().push(file_issue_step(3));
+    *brain.inject.lock().unwrap() = Some(Inject::Decide(halt()));
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "approve"}),
+        "local:test",
+    )
+    .unwrap();
+    assert_eq!(issues.creates().len(), 1);
+}
+
+/// A step sent again with nobody's approval on this computer is denied, not filed.
+#[test]
+fn a_resent_file_issue_step_without_a_local_approval_is_denied() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    wf.governance_dial_set(json!({"value": 50}), "local:test")
+        .unwrap();
+    let issues = tamma_workflows::issues::RecordingIssues::new();
+    issues.set_serves(tamma_workflows::issues::Tracker::Linear, false);
+    wf.set_issue_tracker(issues.clone());
+    spawn_child(
+        &f,
+        &wf,
+        &brains[1],
+        "run-1-coding-fa",
+        Inject::Then(
+            Box::new(Inject::Decide(file_issue_step(2))),
+            Box::new(Inject::Then(
+                Box::new(Inject::Decide(file_issue_step(3))),
+                Box::new(Inject::Decide(halt())),
+            )),
+        ),
+    )
+    .unwrap();
+    let r = file_issue_receipts(&sent);
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(r[0]["action_outcome"], "needs_approval");
+    assert_eq!(r[1]["action_outcome"], "denied");
+    assert!(issues.creates().is_empty());
+}
+
+#[test]
+fn a_project_whose_tracker_cannot_file_reports_unsupported() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let issues = tamma_workflows::issues::RecordingIssues::new();
+    issues.set_serves(tamma_workflows::issues::Tracker::Linear, false);
+    issues.set_serves(tamma_workflows::issues::Tracker::Github, false);
+    wf.set_issue_tracker(issues.clone());
+    spawn_child(
+        &f,
+        &wf,
+        &brains[1],
+        "run-1-coding-fu",
+        Inject::Then(
+            Box::new(Inject::Decide(file_issue_step(2))),
+            Box::new(Inject::Decide(halt())),
+        ),
+    )
+    .unwrap();
+    let r = file_issue_receipts(&sent);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0]["status"], "blocked");
+    assert_eq!(r[0]["notes"], "unsupported");
+    assert!(issues.creates().is_empty());
 }

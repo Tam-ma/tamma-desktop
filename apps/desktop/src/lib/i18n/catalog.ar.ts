@@ -2355,6 +2355,8 @@ export const ar: Record<MessageKey, string> = {
   "devruns.choice.known_issue_fix_next": "تم مع مشكلة معروفة وإصلاحها تاليًا",
   "devruns.choice.tech_debt": "تم، مع تأجيلها كدين تقني (قائمة الانتظار)",
   "devruns.choice.tech_debt_fix_next": "تم، مع تأجيلها كدين تقني وإصلاحها تاليًا",
+  "devruns.choice.approve": "إنشاء المشكلة",
+  "devruns.choice.skip": "عدم إنشائها",
   "requirements.openLabelTitled": "افتح {name} ({title}) في {project}: {stage}",
   "devruns.evidence": "الأدلة",
   "devruns.reproduction": "إعادة الإنتاج",

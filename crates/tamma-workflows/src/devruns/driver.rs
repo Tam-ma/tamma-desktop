@@ -961,6 +961,7 @@ impl Workflows {
         {
             self.devrun_stop(&id)?;
             lock(&self.dev_briefs).remove(&id);
+            lock(&self.dev_file_issues).remove(&id);
         } else {
             // A spawn retried after this child stopped short goes on from where it is.
             self.devrun_drive(&id)?;
@@ -1137,6 +1138,7 @@ impl Workflows {
         });
         if init.is_some() && !matches!(made, Ok((_, true))) {
             lock(&self.dev_briefs).remove(&run_id);
+            lock(&self.dev_file_issues).remove(&run_id);
         }
         made
     }
@@ -1182,6 +1184,7 @@ impl Workflows {
             driving.remove(run_id);
             if !matches!(result.as_deref(), Ok(status::ACTIVE)) {
                 lock(&self.dev_briefs).remove(run_id);
+                lock(&self.dev_file_issues).remove(run_id);
             }
             // A cancel that came while this driver ran: its waiter wakes now that it stopped.
             let wake = lock(&self.devrun_wake_on_exit).remove(run_id);
@@ -2339,6 +2342,10 @@ impl Workflows {
     /// Runs the current stage here and records its receipt before it is sent, so a retry
     /// sends the same receipt. `Ok(None)`: the run moved meanwhile.
     fn devrun_run_stage(&self, row: &DevRunRow) -> Result<Option<StepReceipt>> {
+        // No model turn and no worktree change: the deferred findings are filed.
+        if row.stage == super::file_issue::STAGE {
+            return self.devrun_file_issue(row).map(Some);
+        }
         let kind = kind_of(row);
         let stage = row.stage.clone();
         let data = self.read(|c| store::data(c, &row.run_id))?;
@@ -4340,7 +4347,16 @@ impl Workflows {
             let mut retry_delay_ms: Option<u64> = None;
             let mut resync = false;
             match advance.decision {
-                DevDecision::Execute { stage_id, step_seq, brief, round } => {
+                DevDecision::Execute { stage_id, step_seq, brief, round, file_issue } => {
+                    // A `file_issue` step's call stays in memory, like a server brief.
+                    match file_issue {
+                        Some(f) => {
+                            lock(&self.dev_file_issues).insert(row.run_id.clone(), f);
+                        }
+                        None => {
+                            lock(&self.dev_file_issues).remove(&row.run_id);
+                        }
+                    }
                     // Only clear the consecutive `unknown_instance` streak after a post-start
                     // `next_step`/`respond` actually succeeds against the remote instance; a
                     // replacement `START -> Execute` that immediately 404s on its first step
@@ -4434,6 +4450,13 @@ impl Workflows {
                         if let Some(l) = data.facts.questions.iter().find(|l| l.id == q.id) {
                             q.text.clone_from(&l.text);
                             q.options.clone_from(&l.options);
+                        }
+                    }
+                    // The person approves the filing this computer holds: the question names
+                    // that call, not the server's text.
+                    if super::file_issue::is_approval_wait(&w) {
+                        if let Some(call) = lock(&self.dev_file_issues).get(&row.run_id) {
+                            w.question = call.approval_question();
                         }
                     }
                     let handoff = w.reason_code.as_deref() == Some(coding::NEEDS_DEBUG);
@@ -4844,6 +4867,16 @@ impl Workflows {
                 row.bookmark_token = Some(
                     serde_json::to_string(&state).map_err(|e| WorkflowError::invalid(e.to_string()))?,
                 );
+            }
+            if super::file_issue::is_approval_wait(&wait) && choice == super::file_issue::CHOICE_APPROVE {
+                // The person's approval of a filing is recorded here, on this computer: it is
+                // what lets the step the server sends again file the issue.
+                if by_orchestrator {
+                    return Err(WorkflowError::invalid("Only the person can approve filing this issue: give it to them with workflow.ask_person."));
+                }
+                let mut d = store::data(tx, &p.run_id)?;
+                d.facts.file_issue_approved = d.facts.file_issue_asked.clone();
+                store::save_facts(tx, &p.run_id, &d.facts)?;
             }
             if wait.reason_code.as_deref() == Some(coding::NEEDS_DEBUG) && choice != coding::CHOICE_ABORT {
                 return Err(WorkflowError::invalid("Tamma retries with the root cause once debugging finds it. You can stop the run."));
@@ -6770,6 +6803,7 @@ mod tests {
                 step_seq: 1,
                 brief: String::new(),
                 round: 0,
+                file_issue: None,
             },
         ] {
             assert!(

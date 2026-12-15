@@ -266,3 +266,62 @@ fn reads_linear_issues_from_the_offline_cache() {
         e.stable_code()
     );
 }
+
+#[test]
+fn files_an_issue_once_per_command_and_finds_it_by_its_labels() {
+    let fx = seeded();
+    let params = json!({
+        "account_id": "gh-a", "repo": "acme/app",
+        "title": "Tech debt: self-review findings sum_order",
+        "body": "## Findings\n- `sum_order` (minor, plan)\n",
+        "labels": ["tech-debt", "tamma:p2"],
+        "command_id": "file-issue:run-1",
+    });
+    let v = fx.call("tracker.issue.create", params.clone());
+    let n = v["number"].as_u64().unwrap();
+    assert_eq!(v["reference"], format!("acme/app#{n}"));
+    assert_eq!(v["url"], format!("https://github.com/acme/app/issues/{n}"));
+    let issue = fx.fake.gh_issue("acme/app", n).unwrap();
+    assert_eq!(issue.body, "## Findings\n- `sum_order` (minor, plan)\n");
+    assert_eq!(issue.labels, ["tech-debt", "tamma:p2"]);
+
+    // A retry of the same command replays instead of filing a second issue.
+    let again = fx.call("tracker.issue.create", params);
+    assert_eq!(again["replayed"], true);
+    assert!(fx.fake.gh_issue("acme/app", n + 1).is_none());
+
+    let found = fx.call(
+        "tracker.issue.search",
+        json!({"account_id": "gh-a", "repo": "acme/app", "labels": ["tech-debt"]}),
+    );
+    let items = found["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{found}");
+    assert_eq!(
+        items[0]["title"],
+        "Tech debt: self-review findings sum_order"
+    );
+    assert_eq!(
+        items[0]["url"],
+        format!("https://github.com/acme/app/issues/{n}")
+    );
+    // The body never reaches an event.
+    for p in fx.of_type("CONNECTOR.MUTATION.ADMITTED") {
+        assert!(!p.to_string().contains("sum_order` (minor"));
+    }
+}
+
+#[test]
+fn filing_follows_the_connector_autonomy_gate_and_refuses_bad_titles() {
+    let fx = Fx::with(Decision::Human);
+    fx.bind_github("gh-a", GH_TOKEN_A);
+    let e = fx.err(
+        "tracker.issue.create",
+        json!({"account_id": "gh-a", "repo": "acme/app", "title": "Known issue: x"}),
+    );
+    assert_eq!(e.stable_code(), Some("GOVERNANCE.CONFIRMATION_REQUIRED"));
+    let e = fx.err(
+        "tracker.issue.create",
+        json!({"account_id": "gh-a", "repo": "acme/app", "title": "a\nb", "confirmed": true}),
+    );
+    assert!(e.to_string().contains("title"), "{e}");
+}

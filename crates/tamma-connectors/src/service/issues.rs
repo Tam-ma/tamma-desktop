@@ -4,6 +4,8 @@
 //! * `tracker.issue.read` — title, body, labels, comments and linked pull requests.
 //! * `tracker.issue.update` — state, labels, a comment and a pull request link, through the
 //!   governed mutation protocol (idempotent by `command_id`).
+//! * `tracker.issue.create` — a new GitHub issue with a title, a body and labels, through the
+//!   same governed mutation protocol. The body is posted as given.
 //! * `tracker.issue.search` — issues (or open security alerts) matching a small query, for
 //!   alert watchers and for finding work. Returns keys, titles, labels and update times (and
 //!   an alert's severity), never body text.
@@ -66,6 +68,27 @@ struct IssueUpdateParams {
     /// A pull request reference or URL to link from the issue.
     #[serde(default)]
     link_pr: Option<String>,
+    #[serde(default)]
+    command_id: Option<String>,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+/// Longest issue title and body Tamma may file.
+const MAX_TITLE: usize = 256;
+const MAX_BODY: usize = 64 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct IssueCreateParams {
+    #[serde(flatten)]
+    sel: Sel,
+    /// GitHub `owner/name`.
+    repo: String,
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    labels: Vec<String>,
     #[serde(default)]
     command_id: Option<String>,
     #[serde(default)]
@@ -463,6 +486,76 @@ impl Connectors {
         )
     }
 
+    /// `tracker.issue.create`: files a GitHub issue. Idempotent by `command_id`: a retry
+    /// replays the first answer instead of filing a second issue.
+    pub(super) fn issue_create(&self, raw: Value, principal: &str) -> Result<Value> {
+        let raw_params = raw.clone();
+        let p: IssueCreateParams = parse(raw)?;
+        validate_repo(&p.repo)?;
+        let title = p.title.trim().to_owned();
+        if title.is_empty()
+            || title.chars().count() > MAX_TITLE
+            || title.chars().any(char::is_control)
+        {
+            return Err(ConnectorError::invalid(format!(
+                "an issue title is 1 to {MAX_TITLE} characters on one line"
+            )));
+        }
+        if p.body.len() > MAX_BODY {
+            return Err(ConnectorError::invalid(format!(
+                "an issue body is limited to {MAX_BODY} bytes"
+            )));
+        }
+        let labels = clean_labels(&p.labels)?;
+        let account = self.resolve(&p.sel, "forge")?;
+        require_github(&account)?;
+        account.require_writable("pull_requests")?;
+        let repo = p.repo.clone();
+        let target = format!("issue:{}:{repo}#new", account.account_id);
+        let acct = account.account_id.clone();
+        self.mutate(
+            Mutation {
+                scope: "tracker.issue.create",
+                principal,
+                command_id: p.command_id.clone(),
+                params: &raw_params,
+                action_key: "effect:git.issue.create",
+                confirmed: p.confirmed,
+                account: &account,
+                target,
+                metadata: None,
+            },
+            || {
+                let mut body = json!({"title": title, "body": p.body});
+                if !labels.is_empty() {
+                    body["labels"] = json!(labels);
+                }
+                let created = self.with_api(&account, None, |api| {
+                    api.json("POST", &format!("/repos/{repo}/issues"), Some(&body))
+                })?;
+                let number = created["number"].as_u64().unwrap_or(0);
+                if number == 0 {
+                    return Err(ConnectorError::invalid(
+                        "GitHub did not return the new issue",
+                    ));
+                }
+                let response = json!({"reference": format!("{repo}#{number}"), "number": number,
+                                      "url": s(&created, "html_url"), "created": true});
+                let entity = format!("{repo}#{number}");
+                let commit: Commit = Box::new(move |tx| {
+                    ev(
+                        "TRACKER.MUTATION.SETTLED",
+                        json!({"account_id": acct, "tracker": "github", "operation": "issue.create",
+                               "entity_id": entity, "scope": repo, "status": "settled"}),
+                    )
+                    .tag("accountId", &acct)
+                    .emit(tx)
+                });
+                Ok((response, commit))
+            },
+        )
+    }
+
     /// `tracker.github.repo_id`: the repository's numeric id (stable across renames), read
     /// with the user's own GitHub sign-in. Only the id is returned.
     pub(super) fn github_repo_id(&self, raw: Value) -> Result<Value> {
@@ -589,7 +682,7 @@ impl Connectors {
                             .unwrap_or(0)
                             .saturating_sub(sub["completed"].as_u64().unwrap_or(0));
                         json!({"key": format!("#{}", i["number"].as_u64().unwrap_or(0)),
-                               "title": s(i, "title"),
+                               "title": s(i, "title"), "url": s(i, "html_url"),
                                "updated_at": s(i, "updated_at"), "labels": gh_labels(i),
                                "milestone": i["milestone"]["title"].as_str(),
                                "open_children": open_children})

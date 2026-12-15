@@ -461,6 +461,40 @@ pub(super) fn handle_rest(
                                    "comment_ids": (1..=n_comments).map(|i| base + i).collect::<Vec<_>>()}),
             )
         }
+        ("POST", ["issues"]) => {
+            let Some(title) = body["title"].as_str().filter(|t| !t.is_empty()) else {
+                return err_resp(422, "title is required");
+            };
+            let r = gh.repos.entry(repo.clone()).or_default();
+            let number = r
+                .issues
+                .keys()
+                .chain(r.prs.keys())
+                .max()
+                .copied()
+                .unwrap_or(0)
+                + 1;
+            let labels: Vec<String> = body["labels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|l| l.as_str().map(str::to_owned))
+                .collect();
+            let issue = GhIssue {
+                number,
+                title: title.to_owned(),
+                body: body["body"].as_str().unwrap_or_default().to_owned(),
+                open: true,
+                labels,
+                comments: Vec::new(),
+                linked_prs: Vec::new(),
+                updated_at: String::new(),
+                patches: 0,
+            };
+            let v = issue_json(&repo, &issue);
+            r.issues.insert(number, issue);
+            json_resp(201, &v)
+        }
         ("GET", ["issues"]) => {
             let state = query_param(query, "state").unwrap_or_else(|| "open".into());
             let want: Vec<String> = query_param(query, "labels")

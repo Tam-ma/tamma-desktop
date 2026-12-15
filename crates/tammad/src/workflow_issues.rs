@@ -21,8 +21,8 @@ use tamma_git::Workspace;
 use tamma_workflows::issue_sources::IssueSources;
 use tamma_workflows::issues::{
     cannot_yet, AlertItem, AlertKind, AlertQuery, AlertRef, AlertSource, AlertSummary, FindKind,
-    FindQuery, Issue, IssueChange, IssueContext, IssueRef, IssueState, IssueSummary, IssueTracker,
-    NoIssueTracker, Tracker, AUTO_LABEL, TRIAGING_LABEL,
+    FindQuery, FoundIssue, Issue, IssueChange, IssueContext, IssueRef, IssueState, IssueSummary,
+    IssueTracker, NewIssue, NoIssueTracker, Tracker, AUTO_LABEL, TRIAGING_LABEL,
 };
 use tamma_workflows::ports::PortError;
 
@@ -302,6 +302,85 @@ impl IssueTracker for ConnectorIssues {
         self.svc()?
             .call("tracker.issue.update", PRINCIPAL, params)
             .map_err(port_error)
+    }
+
+    /// GitHub only: a new issue in the project's own repository, posted as given. A sub-issue
+    /// (with a parent) and Linear are not offered yet.
+    fn create(
+        &self,
+        ctx: &IssueContext,
+        tracker: Tracker,
+        new: &NewIssue,
+        command_id: &str,
+        confirmed: bool,
+    ) -> Result<Issue, PortError> {
+        if tracker != Tracker::Github {
+            return Err(cannot_yet("file issues in this tracker"));
+        }
+        if new.parent.is_some() {
+            return Err(cannot_yet("file sub-issues"));
+        }
+        let repo = self.scoped_repo(ctx, None)?;
+        let params = json!({
+            "project_id": ctx.project_id, "repo": repo, "title": new.title, "body": new.body,
+            "labels": new.labels, "command_id": command_id, "confirmed": confirmed,
+        });
+        let v = self
+            .svc()?
+            .call("tracker.issue.create", PRINCIPAL, params)
+            .map_err(port_error)?;
+        let number = v["number"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| invalid("The issue tracker did not say which issue it filed."))?;
+        Ok(Issue {
+            tracker,
+            reference: format!("{repo}#{number}"),
+            title: new.title.clone(),
+            body: new.body.clone(),
+            state: "open".into(),
+            labels: new.labels.clone(),
+            comments: Vec::new(),
+            linked_prs: Vec::new(),
+            url: v["url"].as_str().unwrap_or_default().to_owned(),
+            updated_at: String::new(),
+            parent: None,
+            children: Vec::new(),
+            triaging: false,
+            blocked: false,
+            source_alert: None,
+        })
+    }
+
+    fn find_open_titled(
+        &self,
+        ctx: &IssueContext,
+        tracker: Tracker,
+        label: &str,
+        title: &str,
+    ) -> Result<Option<FoundIssue>, PortError> {
+        if tracker != Tracker::Github {
+            return Err(cannot_yet("look issues up by title in this tracker"));
+        }
+        let repo = self.scoped_repo(ctx, None)?;
+        let items = self.search_raw(json!({
+            "project_id": ctx.project_id, "repo": repo, "labels": [label], "state": "open",
+            "source": "issues",
+        }))?;
+        Ok(items
+            .iter()
+            .find(|i| i["title"].as_str() == Some(title))
+            .and_then(|i| {
+                let number = i["key"].as_str()?.strip_prefix('#')?.parse::<u64>().ok()?;
+                Some(FoundIssue {
+                    reference: format!("{repo}#{number}"),
+                    number,
+                    url: i["url"]
+                        .as_str()
+                        .filter(|u| !u.is_empty())
+                        .map(str::to_owned),
+                })
+            }))
     }
 
     fn search(&self, ctx: &IssueContext, query: &AlertQuery) -> Result<Vec<AlertItem>, PortError> {
@@ -744,7 +823,7 @@ mod tests {
             .labels
             .contains(&TRIAGING_LABEL.to_owned()));
         assert!(f.issues.read(&f.ctx, &seven).unwrap().triaging);
-        // Parents and creation come later: each says so plainly.
+        // Parents and sub-issues come later: each says so plainly.
         let parent = IssueChange {
             set_parent: Some(IssueRef::parse("#8").unwrap()),
             ..IssueChange::default()
@@ -758,16 +837,15 @@ mod tests {
             "{}",
             e.message
         );
-        let e = sources
-            .create(
-                &f.ctx,
-                &tamma_workflows::issues::NewIssue::default(),
-                "cmd-n",
-                true,
-            )
-            .unwrap_err();
+        // GitHub files new issues now (the `file_issue` step); sub-issues come later.
+        let sub = tamma_workflows::issues::NewIssue {
+            title: "Child".into(),
+            parent: Some(IssueRef::parse("#8").unwrap()),
+            ..Default::default()
+        };
+        let e = sources.create(&f.ctx, &sub, "cmd-n", true).unwrap_err();
         assert!(
-            e.message.contains("can't create issues yet"),
+            e.message.contains("can't file sub-issues yet"),
             "{}",
             e.message
         );

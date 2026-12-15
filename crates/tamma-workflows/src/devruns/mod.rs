@@ -25,6 +25,7 @@
 pub mod coding;
 pub mod debug;
 pub(crate) mod driver;
+pub mod file_issue;
 pub mod missing_tool;
 pub mod receipt;
 pub mod review_loop;
@@ -58,6 +59,8 @@ pub const RESPOND_CHOICES: &[&str] = &[
     coding::CHOICE_KNOWN_ISSUE_FIX_NEXT,
     coding::CHOICE_TECH_DEBT,
     coding::CHOICE_TECH_DEBT_FIX_NEXT,
+    file_issue::CHOICE_APPROVE,
+    file_issue::CHOICE_SKIP,
 ];
 pub use store::DevRunRow;
 
@@ -177,6 +180,9 @@ pub enum DevDecision {
         brief: String,
         #[serde(default)]
         round: u32,
+        /// `file_issue` steps: what to file (the cell's exact call, or the local deferral).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_issue: Option<crate::deferred_issue::DeferredIssue>,
     },
     Await(ReqWait),
     /// `body` is the server's `complete` body (document hashes, the coding result).

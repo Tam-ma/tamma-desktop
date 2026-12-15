@@ -342,6 +342,15 @@ pub struct Issue {
     pub source_alert: Option<AlertRef>,
 }
 
+/// An issue found by its exact title: its reference, number and web page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundIssue {
+    pub reference: String,
+    pub number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
 /// One sub-issue of an issue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildRef {
@@ -987,6 +996,17 @@ pub trait IssueTracker: Send + Sync + Debug {
     ) -> std::result::Result<Issue, PortError> {
         Err(cannot_yet("create issues"))
     }
+    /// The open issue in `tracker` carrying `label` whose title is exactly `title` (the
+    /// dedupe key of a filed deferral), if there is one.
+    fn find_open_titled(
+        &self,
+        _ctx: &IssueContext,
+        _tracker: Tracker,
+        _label: &str,
+        _title: &str,
+    ) -> std::result::Result<Option<FoundIssue>, PortError> {
+        Err(cannot_yet("look issues up by title"))
+    }
     /// Open candidates in `tracker` for `query`. A backend may narrow the list on the server
     /// as an optimisation, but never decides readiness itself: the router applies the rules.
     fn find(
@@ -1198,6 +1218,31 @@ impl RecordingIssues {
 }
 
 impl IssueTracker for RecordingIssues {
+    fn find_open_titled(
+        &self,
+        _: &IssueContext,
+        tracker: Tracker,
+        label: &str,
+        title: &str,
+    ) -> std::result::Result<Option<FoundIssue>, PortError> {
+        self.find_failure()?;
+        Ok(lock(&self.issues)
+            .iter()
+            .find(|i| {
+                i.tracker == tracker
+                    && i.state == "open"
+                    && i.title == title
+                    && i.labels.iter().any(|l| l == label)
+            })
+            .and_then(|i| {
+                Some(FoundIssue {
+                    reference: i.reference.clone(),
+                    number: i.reference.rsplit(['#', '-']).next()?.parse().ok()?,
+                    url: Some(i.url.clone()).filter(|u| !u.is_empty()),
+                })
+            }))
+    }
+
     fn serves(&self, _: &IssueContext, tracker: Tracker) -> bool {
         !lock(&self.unserved).contains(&tracker)
     }

@@ -2354,6 +2354,8 @@ export const en = {
   "devruns.choice.known_issue_fix_next": "Done with a known issue and fix it next",
   "devruns.choice.tech_debt": "Done, defer as tech debt (backlog)",
   "devruns.choice.tech_debt_fix_next": "Done, defer as tech debt and fix it next",
+  "devruns.choice.approve": "File the issue",
+  "devruns.choice.skip": "Don't file it",
   "requirements.openLabelTitled": "Open {name} ({title}) in {project}: {stage}",
   "devruns.evidence": "Evidence",
   "devruns.reproduction": "Reproduction",

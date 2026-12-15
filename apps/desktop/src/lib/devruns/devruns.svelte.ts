@@ -46,8 +46,8 @@ const STAGES: Record<DevKind, ReadonlySet<string>> = {
   coding: new Set([...CODING_STAGES, ...CODING_SESSION_STAGES]),
 };
 
-/** The answers a person may give at a run's wait (`retry`: try the step again after the agent's shell was fixed, or go on with a direction; the last four settle a stuck self-review as done with a known issue or tech debt). */
-export const PERSON_CHOICES = ["answer", "proceed", "more_info", "no_repro", "escalate", "retry", "abort", "known_issue", "known_issue_fix_next", "tech_debt", "tech_debt_fix_next"] as const;
+/** The answers a person may give at a run's wait (`retry`: try the step again after the agent's shell was fixed, or go on with a direction; the last four settle a stuck self-review as done with a known issue or tech debt; `approve` and `skip` answer the request to file the deferred findings as an issue). */
+export const PERSON_CHOICES = ["answer", "proceed", "more_info", "no_repro", "escalate", "retry", "abort", "known_issue", "known_issue_fix_next", "tech_debt", "tech_debt_fix_next", "approve", "skip"] as const;
 export type DevChoice = (typeof PERSON_CHOICES)[number];
 const CHOICES = new Set<string>(PERSON_CHOICES);
 

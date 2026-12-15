@@ -51,6 +51,7 @@ impl ExactCallExecutor for Recorder {
                 status: CallStatus::Succeeded,
                 ..Default::default()
             },
+            ExactCall::FileIssue(_) => CallOutcome::blocked("unsupported"),
         }
     }
 }
@@ -1198,6 +1199,7 @@ async fn desktop_triage_run_strips_issue_text_and_unknown_labels_on_the_wire() {
                 }),
             };
             CallOutcome {
+                filed_issue: None,
                 status: CallStatus::Succeeded,
                 artifacts: vec![Artifact {
                     kind: DocumentKind::Plan,

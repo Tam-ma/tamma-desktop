@@ -213,6 +213,20 @@ impl IssueSources {
             .create(ctx, tracker, &new, command_id, confirmed)
     }
 
+    /// The open issue in the project's create target carrying `label` whose title is exactly
+    /// `title`, and that tracker.
+    pub fn find_open_titled(
+        &self,
+        ctx: &IssueContext,
+        label: &str,
+        title: &str,
+    ) -> std::result::Result<(Tracker, Option<crate::issues::FoundIssue>), PortError> {
+        let tracker = self.create_target(ctx);
+        self.backend(tracker)
+            .find_open_titled(ctx, tracker, label, title)
+            .map(|f| (tracker, f))
+    }
+
     /// An alert watcher's query goes to Linear when it names Linear, otherwise to GitHub.
     fn query_backend(query: &AlertQuery) -> Tracker {
         match query.tracker {

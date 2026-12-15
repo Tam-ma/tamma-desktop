@@ -70,6 +70,17 @@ pub enum ActionOutcome {
     Denied,
 }
 
+/// The issue a `file_issue` step filed or reused (the cell's `filed_issue`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FiledIssue {
+    pub number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub reused: bool,
+    /// `dev_bugs` | `wiki` | `code_comment` | `changelog` | `pr_body` | `none`.
+    pub doc_location: String,
+}
+
 /// One question of a debug intake (same limits as requirements).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireQuestion {
@@ -314,6 +325,12 @@ pub struct StepReceipt {
     /// `None` when the review gave no readable list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_issues: Option<Vec<ReviewIssue>>,
+    /// A short closed reason for the server (`unsupported` on a `file_issue` step).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    /// `file_issue`: the issue filed or reused (with `action_outcome: done`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filed_issue: Option<FiledIssue>,
     /// The turn was stopped before it finished (past the driver's free re-runs): the failed
     /// status is not the agent's answer. Set by the driver only; never sent to the server.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -335,6 +352,8 @@ impl StepReceipt {
             debug: None,
             coding: None,
             review_issues: None,
+            notes: None,
+            filed_issue: None,
             turn_stopped: false,
             missing_tool: None,
         }

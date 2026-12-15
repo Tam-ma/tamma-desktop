@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use tamma_brain_client::devruns::{DESKTOP_CODING_WORKFLOW_ID, DESKTOP_DEBUG_WORKFLOW_ID};
 use tamma_brain_client::protocol::{
-    ActiveRunsRequest, Decision, ErrorCode, NextStepRequest, NextStepResponse, RunContext as Wire,
-    RunOrigin, StepReceipt as WireReceipt,
+    ActiveRunsRequest, Decision, ErrorCode, ExactCall, NextStepRequest, NextStepResponse,
+    RunContext as Wire, RunOrigin, StepReceipt as WireReceipt,
 };
 use tamma_brain_client::{BrainClientError, BrainService};
 use tamma_workflows::devruns::{DevAdvance, DevBackend, DevDecision, Kind, StartSpec, StepReceipt};
@@ -114,6 +114,11 @@ pub(crate) fn decision(d: Decision) -> DevDecision {
             step_seq: step.step_seq,
             brief: step.compiled_brief.clone(),
             round: 0,
+            // The `file_issue` step's exact call: what to file, kept in memory like the brief.
+            file_issue: step.exact_calls.iter().find_map(|c| match c {
+                ExactCall::FileIssue(f) => Some(crate::brain_exec::deferred_issue(f)),
+                _ => None,
+            }),
         },
         Decision::AwaitHuman(a) => DevDecision::Await(wait(&a)),
         Decision::Complete(s) => DevDecision::Complete {
@@ -515,6 +520,13 @@ mod tests {
                         severity_reason: String::new(),
                     }),
                 }]),
+                notes: Some("unsupported".into()),
+                filed_issue: Some(tamma_workflows::devruns::receipt::FiledIssue {
+                    number: 812,
+                    url: Some("https://github.com/acme/app/issues/812".into()),
+                    reused: false,
+                    doc_location: "none".into(),
+                }),
                 turn_stopped: i % 2 == 0,
                 // A missing program's name and reason stay on this computer.
                 missing_tool: Some(tamma_workflows::devruns::receipt::MissingTool {
@@ -547,6 +559,9 @@ mod tests {
                 serde_json::to_value(&r).unwrap()["status"],
                 serde_json::to_value(&wire).unwrap()["status"]
             );
+            // A `file_issue` step's issue and its `unsupported` note reach the cell.
+            assert_eq!(wire.filed_issue.as_ref().map(|f| f.number), Some(812));
+            assert_eq!(wire.notes.as_deref(), Some("unsupported"));
             // The self-review's findings reach the cell as sent.
             assert_eq!(
                 serde_json::to_value(&wire).unwrap()["review_issues"],

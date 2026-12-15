@@ -958,6 +958,8 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             "client_request_id",
             "protocol_version",
             "run_context",
+            "capabilities",
+            "follow_up_of",
         ]
     };
     if body
@@ -1230,6 +1232,8 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             r.event(json!({"kind": "run.finished", "outcome": "succeeded"}));
         }
         let d = Decision::Complete(RunSummary {
+            child_deferrals: Vec::new(),
+            deferral: None,
             run_id: run_id.to_owned(),
             parent_run_id: parent,
             steps_executed: 2,
@@ -1905,6 +1909,8 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
             r.finished = true;
             let token = req_mint(r, &run_id);
             let d = Decision::Complete(RunSummary {
+                child_deferrals: Vec::new(),
+                deferral: None,
                 run_id: run_id.clone(),
                 parent_run_id: None,
                 steps_executed: r.step_seq,

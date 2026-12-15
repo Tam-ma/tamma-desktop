@@ -1074,6 +1074,7 @@ impl State {
                 step_seq: self.steps + 1,
                 brief: self.brief(),
                 round: self.debug_rounds,
+                file_issue: None,
             },
         }
     }

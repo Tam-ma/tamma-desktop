@@ -72,6 +72,8 @@ pub fn start_request(
         client_request_id: Some(client_request_id.to_owned()),
         protocol_version: Some(PROTOCOL_VERSION_V2.to_owned()),
         run_context: Some(context),
+        capabilities: crate::protocol::capabilities_for(Some(PROTOCOL_VERSION_V2)),
+        follow_up_of: None,
     }
 }
 
