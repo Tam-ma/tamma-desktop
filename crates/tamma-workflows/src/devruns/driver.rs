@@ -391,6 +391,66 @@ fn clip(text: &str, max: usize) -> String {
     text.trim().chars().take(max).collect()
 }
 
+/// Clips user-facing prose to at most `max` characters without cutting mid-word: prefers a
+/// sentence boundary in the upper half of the budget, otherwise a word boundary with `…`,
+/// falling back to a character cut with `…` only when a single unspaced token exceeds `max`.
+fn clip_prose(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    if max == 0 || trimmed.is_empty() {
+        return String::new();
+    }
+    let total_chars = trimmed.chars().count();
+    if total_chars <= max {
+        return trimmed.to_owned();
+    }
+    let head_end = trimmed
+        .char_indices()
+        .nth(max)
+        .map_or(trimmed.len(), |(idx, _)| idx);
+    let head = &trimmed[..head_end];
+    let min_sentence_chars = max / 2;
+    let mut last_sentence_end = None;
+    for (char_pos, (byte_idx, ch)) in head.char_indices().enumerate() {
+        if matches!(ch, '.' | '!' | '?') && char_pos + 1 >= min_sentence_chars {
+            let next_byte = byte_idx + ch.len_utf8();
+            let rest = &trimmed[next_byte..];
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                last_sentence_end = Some(next_byte);
+            }
+        }
+    }
+    if let Some(cut) = last_sentence_end {
+        return head[..cut].trim_end().to_owned();
+    }
+    if max == 1 {
+        return "…".into();
+    }
+    let body_end = trimmed
+        .char_indices()
+        .nth(max - 1)
+        .map_or(trimmed.len(), |(idx, _)| idx);
+    let body = &trimmed[..body_end];
+    // If the next character after `body` is whitespace, `body` itself ends at a word boundary.
+    let word_cut = if trimmed[body_end..].starts_with(char::is_whitespace) {
+        Some(body_end)
+    } else {
+        body.char_indices()
+            .rfind(|(_, c)| c.is_whitespace())
+            .map(|(idx, _)| idx)
+    };
+    if let Some(cut) = word_cut {
+        let prefix = body[..cut]
+            .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':'));
+        if !prefix.is_empty() {
+            if prefix.ends_with(['.', '!', '?', '…']) {
+                return prefix.to_owned();
+            }
+            return format!("{prefix}…");
+        }
+    }
+    format!("{}…", body.trim_end())
+}
+
 /// The most of a diff a stage prompt carries.
 const MAX_DIFF: usize = 48 * 1024;
 /// How many times one step runs again after its turn was stopped before it finished (a
@@ -539,17 +599,25 @@ fn escalation_note(
     reason_code: &str,
     detail: Option<&str>,
 ) -> String {
+    let detail = detail.map(str::trim).filter(|s| !s.is_empty());
     match (cycle_child, detail) {
-        (true, Some(text)) => format!(
-            "The coding step stopped at {stage_id}: {}. Tamma AI decides how the work goes on; the changes so far stay in the checkout.",
-            clip(text, 400)
-        ),
+        (true, Some(text)) => {
+            let summary = clip_prose(text, 400);
+            let sep = if summary.ends_with(['.', '!', '?', '…']) {
+                " "
+            } else {
+                ". "
+            };
+            format!(
+                "The coding step stopped at {stage_id}: {summary}{sep}Tamma AI decides how the work goes on; the changes so far stay in the checkout."
+            )
+        }
         (true, None) => format!(
             "The coding step stopped at {stage_id} ({reason_code}). Tamma AI decides how the work goes on; the changes so far stay in the checkout."
         ),
         (false, Some(text)) => format!(
             "The {stage_id} stage paused and needs input: {}",
-            clip(text, 400)
+            clip_prose(text, 400)
         ),
         (false, None) => format!("The {stage_id} stage paused ({reason_code}) and needs input."),
     }
@@ -6381,6 +6449,41 @@ mod tests {
         assert_eq!(own, "The green stage paused and needs input: ran out");
         let own = escalation_note(false, coding::GREEN, "needs_debug", None);
         assert_eq!(own, "The green stage paused (needs_debug) and needs input.");
+    }
+
+    #[test]
+    fn escalation_note_cuts_on_sentence_or_word_boundary_never_mid_word() {
+        // Exact benchmark regression: 404-char detail used to clip mid-word at char 400
+        // ("No files chan. Tamma AI decides...").
+        let detail = "All 28 frozen tests passed. The full `npm test` run passed 48 of 50. Both failures come from restored expectations in `test/ics.test.js:8` and `test/ics.test.js:38`. Their JavaScript string literals discard the backslash before a semicolon. The frozen AC-5 test at `test/move-api.test.js:147` requires that backslash in the feed, and `src/ics.js:8` emits it as design task T4 requires.\n\nNo files changed.";
+        let note = escalation_note(true, coding::GREEN, "needs_debug", Some(detail));
+        assert!(!note.contains("No files chan"), "{note}");
+        assert!(
+            note.contains("as design task T4 requires. Tamma AI decides how the work goes on"),
+            "{note}"
+        );
+        assert!(!note.contains(".."), "no double period: {note}");
+
+        // Long single sentence without a late sentence terminator clips cleanly on a word
+        // boundary with an ellipsis and never mid-word.
+        let long_sentence = "word ".repeat(90) + "supercalifragilistic";
+        let own = escalation_note(false, coding::GREEN, "needs_debug", Some(&long_sentence));
+        let clipped = own
+            .strip_prefix("The green stage paused and needs input: ")
+            .unwrap();
+        assert!(clipped.chars().count() <= 400, "{clipped}");
+        assert!(clipped.ends_with("word…"), "{clipped}");
+        assert!(!clipped.contains("supercal"), "{clipped}");
+
+        // Single overlong unspaced token falls back to a character cut with ellipsis.
+        let unspaced = "a".repeat(450);
+        let cut = clip_prose(&unspaced, 400);
+        assert_eq!(cut.chars().count(), 400);
+        assert!(cut.ends_with('…'));
+
+        // Whitespace-only detail falls back to the reason-code form.
+        let blank = escalation_note(true, coding::GREEN, "needs_debug", Some("   \n\t "));
+        assert!(blank.contains("(needs_debug). Tamma AI decides"), "{blank}");
     }
 
     /// A required check the step could not run here is said once: a later attempt that
