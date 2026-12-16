@@ -213,6 +213,9 @@ export interface MessageItem {
   kind: "message";
   failure?: string | null;
   quota?: ChatQuotaOffer | null;
+  /** The Tamma AI run whose question this note announces (`tamma_ai.waiting`): the thread
+   *  shows that run's open questions under the note, answerable in place. */
+  brainRunId?: string | null;
   id: string;
   role: "user" | "orc" | "system";
   author: string;

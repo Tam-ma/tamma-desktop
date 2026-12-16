@@ -177,18 +177,25 @@ impl DaemonExecutor {
         self.allowed_until(ctx.cancel, action, title)
     }
 
-    /// [`Self::allowed`] for an action the rules classified, at the level they gave it.
-    fn allowed_at_level(
+    /// [`Self::allowed`] for an action the rules classified, at the level they gave it; its
+    /// card, when it asks, says `summary`.
+    fn allowed_described(
         &self,
         ctx: &StepContext<'_>,
         action: &str,
         level: u8,
         title: &str,
+        card: &CardText,
     ) -> bool {
         self.workflows.upgrade().is_some_and(|w| {
-            w.authorize_cloud_action_at_level(self.workflow.as_ref(), action, level, title, || {
-                ctx.cancel.is_cancelled()
-            })
+            w.authorize_cloud_action_described(
+                self.workflow.as_ref(),
+                action,
+                level,
+                title,
+                card.as_summary(),
+                || ctx.cancel.is_cancelled(),
+            )
             .unwrap_or(false)
         })
     }
@@ -779,27 +786,30 @@ Return a JSON object with:
             // `test.run` holds only while that code runs in the agent's own sandbox, or, on a
             // host without one, while the worktree is still as at the base commit (TAM-110).
             let gate = |confinement: CheckConfinement| {
-                let Some((action, level)) = shlex::try_join(argv.iter().map(String::as_str))
-                    .ok()
-                    .and_then(|command| {
-                        shell_gate(
-                            &check_policy,
-                            Some(root),
-                            &ApprovalRequest {
-                                request_id: "verify-check".into(),
-                                tool_name: "Bash".into(),
-                                input: serde_json::json!({ "command": command }),
-                                tool_use_id: None,
-                                suggestions: None,
-                                tool_set: None,
-                            },
-                            confinement,
-                        )
-                    })
+                let Some((command, (action, level))) =
+                    shlex::try_join(argv.iter().map(String::as_str))
+                        .ok()
+                        .and_then(|command| {
+                            let gated = shell_gate(
+                                &check_policy,
+                                Some(root),
+                                &ApprovalRequest {
+                                    request_id: "verify-check".into(),
+                                    tool_name: "Bash".into(),
+                                    input: serde_json::json!({ "command": command }),
+                                    tool_use_id: None,
+                                    suggestions: None,
+                                    tool_set: None,
+                                },
+                                confinement,
+                            )?;
+                            Some((command, gated))
+                        })
                 else {
                     return false;
                 };
-                self.allowed_at_level(ctx, &action, level, "Run this project check?")
+                let summary = shell_card_summary(&command, &action, &check_policy.commands);
+                self.allowed_described(ctx, &action, level, "Run this project check?", &summary)
             };
             let mut confinement = match (&sandbox, &scratch) {
                 (Some(_), Some(_)) => CheckConfinement::Sandboxed,
@@ -2211,12 +2221,21 @@ fn decide_tool_call(
     // What the call is, whatever the harness names its tool: Claude Code's `Bash`, Codex's
     // `shell`, OpenCode's and Pi's `bash` and an ACP `execute` tool are all one shell shape.
     let canonical = tamma_providers::tool_actions::canonical(request);
+    // The card of a shell call says the exact command and why it needs the person.
+    let mut summary = None;
     let (action, level, title) = match canonical.tool_name.as_str() {
         // A shell call whose command Tamma cannot read runs nothing it can judge: refused.
         "Bash" | "shell" if shell_without_command(request) => return refused(),
         // A command is decided at the level of what it is ([`shell_gate`]).
         "Bash" | "shell" => match shell_gate(policy, scope, request, confinement) {
-            Some((action, level)) => (action, Some(level), "Run this project command?"),
+            Some((action, level)) => {
+                summary = Some(shell_card_summary(
+                    &shell_command_text(&canonical.input["command"]),
+                    &action,
+                    &policy.commands,
+                ));
+                (action, Some(level), "Run this project command?")
+            }
             None => return refused(),
         },
         tool => {
@@ -2249,11 +2268,19 @@ fn decide_tool_call(
     };
     let authorized = |w: Arc<Workflows>| {
         let cancelled = || cancel.is_cancelled();
-        match level {
-            Some(level) => {
+        match (level, summary.as_ref()) {
+            (Some(level), Some(card)) => w.authorize_cloud_action_described(
+                workflow,
+                &action,
+                level,
+                title,
+                card.as_summary(),
+                cancelled,
+            ),
+            (Some(level), None) => {
                 w.authorize_cloud_action_at_level(workflow, &action, level, title, cancelled)
             }
-            None => w.authorize_cloud_action(workflow, &action, title, cancelled),
+            (None, _) => w.authorize_cloud_action(workflow, &action, title, cancelled),
         }
         .unwrap_or(false)
     };
@@ -2364,6 +2391,172 @@ fn shell_gate(
 
 /// The matrix action of a confirmed project check.
 const TEST_RUN: &str = "test.run";
+
+/// The most of a command a card shows, after whitespace runs are collapsed.
+const MAX_CARD_COMMAND_CHARS: usize = 4_000;
+
+/// A shell call's command as one line: the text it carries, or its argv joined as a shell
+/// would read it.
+fn shell_command_text(command: &serde_json::Value) -> String {
+    match command {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Array(words) => {
+            let words: Vec<&str> = words.iter().filter_map(|w| w.as_str()).collect();
+            shlex::try_join(words.iter().copied()).unwrap_or_else(|_| words.join(" "))
+        }
+        _ => String::new(),
+    }
+}
+
+/// `text` with every character other than printable ASCII, line breaks and tabs written as a
+/// visible escape (`\u{200B}`): an allowlist, so no invisible, look-alike or direction-changing
+/// character reaches the card, and what it shows is what the shell gets.
+fn escape_invisible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == '\n' || c == '\t' || (' '..='~').contains(&c) {
+            out.push(c);
+        } else {
+            out.push_str(&format!("\\u{{{:04X}}}", u32::from(c)));
+        }
+    }
+    out
+}
+
+/// A command with secret-shaped values, personal details and local paths hidden, as history
+/// text hides them, but read from the command as the shell gets it: nothing is stripped first,
+/// so a control character inside a secret cannot split it past the redactor.
+fn redact_command(command: &str) -> String {
+    let redacted = tamma_core::redact::redact(command);
+    let personal = tamma_core::redact::redact_personal(&redacted);
+    tamma_core::redact::redact_local_paths(&personal).into_owned()
+}
+
+/// `text` with each run of spaces and tabs as one space and each run of line breaks as one,
+/// so padding never pushes part of a command out of the person's view. Only ASCII spaces,
+/// tabs and line breaks are left to collapse ([`escape_invisible`] wrote every other).
+fn collapse_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending: Option<char> = None;
+    for c in text.trim_matches([' ', '\t', '\n']).chars() {
+        match c {
+            '\n' => pending = Some('\n'),
+            ' ' | '\t' => pending = pending.or(Some(' ')),
+            _ => {
+                if let Some(gap) = pending.take() {
+                    out.push(gap);
+                }
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// The two texts of a Tamma AI step's command card. `local` is what the person at this
+/// computer sees: secret-shaped values hidden, local paths shown, because the path can be what
+/// the command really acts on (`rm -rf <path>`, `cat <path>/.env`). `shared` is the task's
+/// summary, which can leave this computer (events, `task.inbox` for agents, the Orchestrator's
+/// model and remote devices), so it also hides personal details and local paths.
+#[derive(Debug, Clone)]
+pub(crate) struct CardText {
+    pub(crate) local: String,
+    pub(crate) shared: String,
+}
+
+impl CardText {
+    fn as_summary(&self) -> tamma_workflows::engine::CardSummary<'_> {
+        tamma_workflows::engine::CardSummary {
+            shared: &self.shared,
+            local: &self.local,
+        }
+    }
+}
+
+/// A command with only secret-shaped values hidden, read as the shell gets it.
+fn redact_secrets(command: &str) -> String {
+    tamma_core::redact::redact(command)
+}
+
+/// What the card of a Tamma AI step's command says when it asks the person: the command and
+/// why it is theirs to allow (see [`CardText`] for what each copy hides). Invisible characters
+/// show as escapes; it says when values were hidden, and a command too long to show whole says
+/// so and how much is missing: the person is never shown part of a command as if it were all
+/// of it. Without this the card repeated its title and the person approved blind (benchmark
+/// cmp8).
+fn shell_card_summary(command: &str, action: &str, confirmed: &[Vec<String>]) -> CardText {
+    CardText {
+        local: card_text(
+            command,
+            action,
+            confirmed,
+            redact_secrets,
+            "Values that look like secrets are hidden.",
+        ),
+        shared: card_text(
+            command,
+            action,
+            confirmed,
+            redact_command,
+            "Values that look like secrets, personal details or local folders are hidden.",
+        ),
+    }
+}
+
+fn card_text(
+    command: &str,
+    action: &str,
+    confirmed: &[Vec<String>],
+    redactor: fn(&str) -> String,
+    hidden_note: &str,
+) -> String {
+    let scrubbed = redactor(command);
+    let hidden = scrubbed != command;
+    let plain = collapse_whitespace(&escape_invisible(&scrubbed));
+    let total = plain.chars().count();
+    let shown: String = plain.chars().take(MAX_CARD_COMMAND_CHARS).collect();
+    let mut notes = Vec::new();
+    if total > MAX_CARD_COMMAND_CHARS {
+        notes.push(format!(
+            "The command is too long to show whole: the last {} characters are not shown. \
+             Do not allow it unless you know what the rest runs.",
+            total - MAX_CARD_COMMAND_CHARS
+        ));
+    }
+    if hidden {
+        notes.push(hidden_note.to_owned());
+    }
+    let checks: Vec<String> = confirmed
+        .iter()
+        .filter_map(|argv| shlex::try_join(argv.iter().map(String::as_str)).ok())
+        .collect();
+    notes.push(match action {
+        TEST_RUN => "It is one of this project's confirmed checks, and your automation level \
+                     asks before checks run."
+            .to_owned(),
+        "shell.run.local" if checks.is_empty() => "It runs code in this project's worktree, \
+             and this project has no confirmed check it matches, so at your automation level \
+             it needs your OK."
+            .to_owned(),
+        "shell.run.local" => format!(
+            "It runs code in this project's worktree but is not one of its confirmed checks \
+             ({}) as they were when this work started, so at your automation level it needs \
+             your OK.",
+            checks.join(", ")
+        ),
+        _ => "The rules rate what it does above your automation level, so it needs your OK."
+            .to_owned(),
+    });
+    let cut = if total > MAX_CARD_COMMAND_CHARS {
+        " [… not shown]"
+    } else {
+        ""
+    };
+    format!(
+        "Tamma AI wants to run this command in the project worktree:\n\n{shown}{cut}\n\n{}",
+        notes.join("\n\n")
+    )
+}
 
 /// Where the code a confirmed project check runs is confined (TAM-110): the pin vouches only
 /// for the command, so this decides whether a pinned, unchanged check may stay `test.run`.

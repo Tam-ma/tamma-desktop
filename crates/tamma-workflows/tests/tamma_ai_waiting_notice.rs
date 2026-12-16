@@ -133,6 +133,8 @@ fn a_tamma_ai_run_waiting_for_the_person_is_said_once_in_the_chat() {
     assert_eq!(waiting[0]["projectId"], "shop");
     let text = waiting[0]["text"].as_str().unwrap();
     assert!(text.contains("waiting for your answer"), "{text}");
+    // The app shows the question under this message, answerable in the thread (cmp8).
+    assert!(text.contains("Its question is below"), "{text}");
     assert!(text.contains("Runs waiting on an answer"), "{text}");
 }
 
