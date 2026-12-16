@@ -7214,8 +7214,12 @@ impl Workflows {
     }
 
     /// [`Self::authorize_cloud_action_at_level`] whose card, when it asks, says what the call
-    /// is in `summary` (the exact command and why it needs the person) instead of repeating
-    /// its title.
+    /// is (the exact command and why it needs the person) instead of repeating its title.
+    /// `summary` is the task's summary, which can leave this computer (the decision event, and
+    /// `task.inbox` for agents, the Orchestrator's model and remote devices), so it is the
+    /// fully redacted text. `local_summary` is what the person sees on this computer's card:
+    /// it rides in the task subject under [`crate::tasks::LOCAL_SUMMARY`], which only
+    /// Desktop's local inbox read keeps.
     pub fn authorize_cloud_action_described(
         &self,
         workflow: Option<&WorkflowRow>,
@@ -7223,6 +7227,7 @@ impl Workflows {
         level: u8,
         title: &str,
         summary: &str,
+        local_summary: &str,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
         self.authorize_cloud_action_inner(
@@ -7230,7 +7235,7 @@ impl Workflows {
             action,
             Some(level),
             title,
-            Some(summary),
+            Some((summary, local_summary)),
             cancelled,
         )
     }
@@ -7241,7 +7246,7 @@ impl Workflows {
         action: &str,
         level: Option<u8>,
         title: &str,
-        summary: Option<&str>,
+        summary: Option<(&str, &str)>,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
         let decide = |c: &Connection| match level {
@@ -7260,13 +7265,22 @@ impl Workflows {
             return Ok(false);
         }
         // Locally generated per invocation: an approval cannot authorize a second child or step.
+        let stage_id = new_id();
+        let subject = summary.map(|(_, local)| {
+            json!({
+                "kind": "action",
+                "id": stage_id,
+                "action_key": action,
+                crate::tasks::LOCAL_SUMMARY: local,
+            })
+        });
         let gate = self.action_gate_inner(
             wf,
-            &new_id(),
+            &stage_id,
             action,
             title,
-            summary,
-            None,
+            summary.map(|(shared, _)| shared),
+            subject,
             false,
             None,
             level,

@@ -185,7 +185,7 @@ impl DaemonExecutor {
         action: &str,
         level: u8,
         title: &str,
-        summary: &str,
+        card: &CardText,
     ) -> bool {
         self.workflows.upgrade().is_some_and(|w| {
             w.authorize_cloud_action_described(
@@ -193,7 +193,8 @@ impl DaemonExecutor {
                 action,
                 level,
                 title,
-                summary,
+                &card.shared,
+                &card.local,
                 || ctx.cancel.is_cancelled(),
             )
             .unwrap_or(false)
@@ -2161,9 +2162,15 @@ fn decide_tool_call(
     };
     let authorized = |w: Arc<Workflows>| {
         let cancelled = || cancel.is_cancelled();
-        match (level, summary.as_deref()) {
-            (Some(level), Some(summary)) => w.authorize_cloud_action_described(
-                workflow, &action, level, title, summary, cancelled,
+        match (level, summary.as_ref()) {
+            (Some(level), Some(card)) => w.authorize_cloud_action_described(
+                workflow,
+                &action,
+                level,
+                title,
+                &card.shared,
+                &card.local,
+                cancelled,
             ),
             (Some(level), None) => {
                 w.authorize_cloud_action_at_level(workflow, &action, level, title, cancelled)
@@ -2310,14 +2317,55 @@ fn collapse_whitespace(text: &str) -> String {
     out
 }
 
-/// What the card of a Tamma AI step's command says when it asks the person: the command, with
-/// secret-shaped values, personal details and local paths hidden (as history text is), and why
-/// it is theirs to allow. Invisible characters show as escapes; it says when values were
-/// hidden, and a command too long to show whole says so and how much is missing: the person is
-/// never shown part of a command as if it were all of it. Without this the card repeated its
-/// title and the person approved blind (benchmark cmp8).
-fn shell_card_summary(command: &str, action: &str, confirmed: &[Vec<String>]) -> String {
-    let scrubbed = redact_command(command);
+/// The two texts of a Tamma AI step's command card. `local` is what the person at this
+/// computer sees: secret-shaped values hidden, local paths shown, because the path can be what
+/// the command really acts on (`rm -rf <path>`, `cat <path>/.env`). `shared` is the task's
+/// summary, which can leave this computer (events, `task.inbox` for agents, the Orchestrator's
+/// model and remote devices), so it also hides personal details and local paths.
+#[derive(Debug, Clone)]
+pub(crate) struct CardText {
+    pub(crate) local: String,
+    pub(crate) shared: String,
+}
+
+/// A command with only secret-shaped values hidden, read as the shell gets it.
+fn redact_secrets(command: &str) -> String {
+    tamma_core::redact::redact(command)
+}
+
+/// What the card of a Tamma AI step's command says when it asks the person: the command and
+/// why it is theirs to allow (see [`CardText`] for what each copy hides). Invisible characters
+/// show as escapes; it says when values were hidden, and a command too long to show whole says
+/// so and how much is missing: the person is never shown part of a command as if it were all
+/// of it. Without this the card repeated its title and the person approved blind (benchmark
+/// cmp8).
+fn shell_card_summary(command: &str, action: &str, confirmed: &[Vec<String>]) -> CardText {
+    CardText {
+        local: card_text(
+            command,
+            action,
+            confirmed,
+            redact_secrets,
+            "Values that look like secrets are hidden.",
+        ),
+        shared: card_text(
+            command,
+            action,
+            confirmed,
+            redact_command,
+            "Values that look like secrets, personal details or local folders are hidden.",
+        ),
+    }
+}
+
+fn card_text(
+    command: &str,
+    action: &str,
+    confirmed: &[Vec<String>],
+    redactor: fn(&str) -> String,
+    hidden_note: &str,
+) -> String {
+    let scrubbed = redactor(command);
     let hidden = scrubbed != command;
     let plain = collapse_whitespace(&escape_invisible(&scrubbed));
     let total = plain.chars().count();
@@ -2331,10 +2379,7 @@ fn shell_card_summary(command: &str, action: &str, confirmed: &[Vec<String>]) ->
         ));
     }
     if hidden {
-        notes.push(
-            "Values that look like secrets, personal details or local folders are hidden."
-                .to_owned(),
-        );
+        notes.push(hidden_note.to_owned());
     }
     let checks: Vec<String> = confirmed
         .iter()
