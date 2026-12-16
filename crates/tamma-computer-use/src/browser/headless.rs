@@ -518,7 +518,7 @@ impl TabSessionRef<'_> {
                     let raw_url = entry["url"].as_str().unwrap_or_default();
                     // Ignore automatic browser /favicon.ico 404 probes on local dev servers.
                     let is_favicon_probe =
-                        raw_url.ends_with("/favicon.ico") && text.contains("404");
+                        super::backend::is_favicon_ico_url(raw_url) && text.contains("404");
                     if !text.is_empty() && !is_favicon_probe {
                         let url = non_empty_url(entry["url"].as_str())
                             .or_else(|| first_frame_url(&entry["stackTrace"]));

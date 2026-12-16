@@ -103,6 +103,8 @@ pub struct ConsoleFilter {
     #[serde(default)]
     pub contains: Option<String>,
     #[serde(default)]
+    pub offset: Option<usize>,
+    #[serde(default)]
     pub limit: Option<usize>,
 }
 
@@ -114,6 +116,8 @@ pub struct NetworkFilter {
     pub min_status: Option<u16>,
     #[serde(default)]
     pub resource_type: Option<String>,
+    #[serde(default)]
+    pub offset: Option<usize>,
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -920,6 +924,7 @@ impl BrowserBroker {
                             .as_ref()
                             .is_none_or(|c| e.text.contains(c.as_str()))
                     })
+                    .skip(filter.offset.unwrap_or(0))
                     .take(limit)
                     .map(|e| {
                         let mut row = json!({
@@ -967,6 +972,7 @@ impl BrowserBroker {
                             .as_ref()
                             .is_none_or(|t| e.resource_type.eq_ignore_ascii_case(t))
                     })
+                    .skip(filter.offset.unwrap_or(0))
                     .take(limit)
                     .map(|e| {
                         json!({

@@ -177,6 +177,10 @@ fn console_network_and_document_events_are_scoped_to_the_attached_session() {
         ),
         event(
             "Log.entryAdded",
+            json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","url":"https://fixture.invalid/favicon.ico?v=1#icon"}}),
+        ),
+        event(
+            "Log.entryAdded",
             json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","url":"https://fixture.invalid/missing.js"}}),
         ),
         event(

@@ -50,6 +50,8 @@ struct FakeState {
     console_override: Option<Vec<ConsoleEntry>>,
     /// Optional custom network entries (replaces default fixture entries when set).
     network_override: Option<Vec<NetworkEntry>>,
+    /// When true, `network` returns an error (for testing transient retrieval failure).
+    fail_network: bool,
     /// When set, `navigate` fails with `Unavailable` whenever the URL contains this substring.
     fail_navigate_contains: Option<String>,
     /// When true, `capture_screenshot_png` fails to simulate screenshot write/capture errors.
@@ -166,6 +168,11 @@ impl FakeBrowserBackend {
     /// Replaces the default fake network entries (pass `vec![]` for a clean network log).
     pub fn set_network(&self, entries: Vec<NetworkEntry>) {
         lock(&self.state).network_override = Some(entries);
+    }
+
+    /// Causes `network` to return an error when `fail` is true.
+    pub fn set_fail_network(&self, fail: bool) {
+        lock(&self.state).fail_network = fail;
     }
 
     /// Causes `navigate` to fail whenever the URL contains `needle`.
@@ -522,6 +529,9 @@ impl BrowserBackend for FakeBrowserBackend {
     fn network(&self, tab: &str) -> Result<Vec<NetworkEntry>> {
         self.require(PreviewOp::Network)?;
         let st = lock(&self.state);
+        if st.fail_network {
+            return Err(CuError::unavailable("fake network log unavailable"));
+        }
         let t = st
             .tabs
             .get(tab)
