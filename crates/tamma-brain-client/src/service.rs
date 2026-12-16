@@ -1613,11 +1613,46 @@ impl BrainService {
         }))
     }
 
+    /// Walks `parent_run_id` up to the root run id, returning `None` when `run_id` is already
+    /// a root (or unknown). Bounded so corrupted parent cycles cannot loop.
+    fn root_run_id(&self, run_id: &str) -> Option<String> {
+        let mut cur = run_id.to_owned();
+        for _ in 0..=limits::MAX_WORKFLOW_DEPTH {
+            let Some(parent) = self
+                .store
+                .run(&cur)
+                .ok()
+                .flatten()
+                .and_then(|r| r.parent_run_id)
+            else {
+                break;
+            };
+            if parent == cur {
+                break;
+            }
+            cur = parent;
+        }
+        (cur != run_id).then_some(cur)
+    }
+
+    fn attach_root_ids(
+        &self,
+        pending: Vec<crate::driver::PendingHuman>,
+    ) -> Vec<crate::driver::PendingHuman> {
+        pending
+            .into_iter()
+            .map(|w| {
+                let root = self.root_run_id(&w.run_id);
+                w.with_root_run_id(root)
+            })
+            .collect()
+    }
+
     /// `brain.run.pending`: the questions and approvals a run (or one of its child runs) is
     /// waiting on, or those of every paused run. Memory only; never stored.
     pub fn run_pending(&self, p: RunPendingParams) -> BrainResult<Value> {
         let Some(run_id) = p.run_id else {
-            let pending = self.waits.all();
+            let pending = self.attach_root_ids(self.waits.all());
             return Ok(json!({"count": pending.len(), "pending": pending}));
         };
         let r = self
@@ -1627,7 +1662,7 @@ impl BrainService {
         let children = self.store.runs(100, Some(&r.run_id))?;
         let mut ids = vec![r.run_id.as_str()];
         ids.extend(children.iter().map(|c| c.run_id.as_str()));
-        let pending = self.waits.pending(&ids);
+        let pending = self.attach_root_ids(self.waits.pending(&ids));
         Ok(json!({
             "run_id": r.run_id,
             "status": r.status,

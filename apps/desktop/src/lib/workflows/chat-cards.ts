@@ -5,6 +5,7 @@
  * where it is. There is no separate box of cards under the thread.
  */
 import type { OrcItem } from "../ipc/types";
+import { waitsForBrainRun, type BrainWait } from "../brain/tamma-ai";
 import { itemAwaitsPerson } from "./completion";
 
 /** The live card a row shows; the row component reads the card's current data from its store. */
@@ -138,8 +139,19 @@ export function rowAwaitsPerson(row: ChatRow): boolean {
 }
 
 /** When a row started to wait on the person (`-Infinity` when it does not wait). */
-function waitsSince(row: ChatRow): number {
+function waitsSince(row: ChatRow, brainWaits: readonly BrainWait[], now: number): number {
   if (row.kind === "chat_card") return row.waitsSince ?? -Infinity;
+  if (row.kind === "message" && row.brainRunId && brainWaits.length > 0) {
+    const matched = waitsForBrainRun(brainWaits, row.brainRunId);
+    if (matched.length > 0) {
+      let latest = row.at;
+      for (const w of matched) {
+        const at = seen(`brain_wait:${w.runId}/${w.waitId}`, now);
+        if (at > latest) latest = at;
+      }
+      return latest;
+    }
+  }
   return itemAwaitsPerson(row) ? row.at : -Infinity;
 }
 
@@ -148,10 +160,14 @@ function waitsSince(row: ChatRow): number {
  * order). The chat brings a row into view when it newly appears here or waits again later: a
  * card arriving, or a run stopping to ask. A card that stops waiting never moves the view.
  */
-export function waitingRows(rows: readonly ChatRow[]): { id: string; since: number }[] {
+export function waitingRows(
+  rows: readonly ChatRow[],
+  brainWaits: readonly BrainWait[] = [],
+  now = Date.now(),
+): { id: string; since: number }[] {
   return rows
     .flatMap((row, index) => {
-      const since = waitsSince(row);
+      const since = waitsSince(row, brainWaits, now);
       return since > -Infinity ? [{ id: row.id, since, index }] : [];
     })
     .sort((a, b) => a.since - b.since || a.index - b.index)

@@ -1393,6 +1393,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const health = orc ? providerHealthText(p["providerHealth"]) : null;
       // A Tamma AI run paused on a question: the thread answers it under this note.
       const brainRunId = orc && str(p, "kind") === "tamma_ai.waiting" ? str(p, "runId") : null;
+      if (brainRunId) effects.push({ type: "brain.waits.refresh" });
       pushThread(state, projectId, {
         kind: "message",
         id,
