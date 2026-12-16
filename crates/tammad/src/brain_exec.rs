@@ -2229,8 +2229,8 @@ fn decide_tool_call(
         // A command is decided at the level of what it is ([`shell_gate`]).
         "Bash" | "shell" => match shell_gate(policy, scope, request, confinement) {
             Some((action, level)) => {
-                summary = Some(shell_card_summary(
-                    &shell_command_text(&canonical.input["command"]),
+                summary = Some(shell_card_summary_from_value(
+                    &canonical.input["command"],
                     &action,
                     &policy.commands,
                 ));
@@ -2399,19 +2399,6 @@ const MAX_CARD_COMMAND_CHARS: usize = 4_000;
 /// whitespace collapsing.
 const MAX_GATE_COMMAND_CHARS: usize = 500;
 
-/// A shell call's command as one line: the text it carries, or its argv joined as a shell
-/// would read it.
-fn shell_command_text(command: &serde_json::Value) -> String {
-    match command {
-        serde_json::Value::String(text) => text.clone(),
-        serde_json::Value::Array(words) => {
-            let words: Vec<&str> = words.iter().filter_map(|w| w.as_str()).collect();
-            shlex::try_join(words.iter().copied()).unwrap_or_else(|_| words.join(" "))
-        }
-        _ => String::new(),
-    }
-}
-
 /// `text` with every character other than printable ASCII, line breaks and tabs written as a
 /// visible escape (`\u{200B}`): an allowlist, so no invisible, look-alike or direction-changing
 /// character reaches the card, and what it shows is what the shell gets.
@@ -2534,31 +2521,175 @@ fn format_command_display(
     }
 }
 
-/// Redacts a single argv element BEFORE shell-joining so multi-word sensitive `KEY=VALUE`
-/// arguments (e.g. `["env", "API_TOKEN=sample private value", "npm", "test"]`) have their
-/// entire value scrubbed before `shlex::try_join` wraps the token in quotes.
-fn redact_argv_element(arg: &str, redactor: fn(&str) -> String) -> String {
-    if let Some((key, _val)) = arg.split_once('=') {
-        if !key.is_empty()
-            && key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            && tamma_core::redact::is_sensitive_key(key)
-        {
-            return format!("{key}=[REDACTED]");
+/// Returns the index of the shell script argument when `argv` invokes a shell with an inline
+/// script flag (`bash -c`, `sh -c`, `zsh -c`, `bash -lc`, `sh -eu -c`, `pwsh -c`,
+/// `powershell -Command`, `cmd /c`, etc.), including when prefixed by `env`.
+fn shell_script_arg_index(argv: &[&str]) -> Option<usize> {
+    let mut i = 0;
+    if argv
+        .first()
+        .and_then(|s| std::path::Path::new(s).file_name())
+        .and_then(|n| n.to_str())
+        == Some("env")
+    {
+        i += 1;
+        while i < argv.len() && (argv[i].starts_with('-') || argv[i].contains('=')) {
+            i += 1;
+        }
+    }
+    let bin = argv
+        .get(i)
+        .and_then(|s| std::path::Path::new(s).file_name())
+        .and_then(|n| n.to_str())?
+        .to_ascii_lowercase();
+    let bin = bin.strip_suffix(".exe").unwrap_or(&bin);
+    let is_posix_shell = matches!(bin, "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish");
+    let is_ps = matches!(bin, "pwsh" | "powershell");
+    let is_cmd = bin == "cmd";
+    if !(is_posix_shell || is_ps || is_cmd) {
+        return None;
+    }
+    for (idx, flag) in argv.iter().enumerate().skip(i + 1) {
+        if *flag == "--" {
+            break;
+        }
+        let is_script_flag = if is_posix_shell {
+            flag.starts_with('-')
+                && !flag.starts_with("--")
+                && flag.len() >= 2
+                && flag[1..].bytes().all(|b| b.is_ascii_alphabetic())
+                && flag[1..].contains('c')
+        } else if is_ps {
+            matches!(
+                flag.to_ascii_lowercase().as_str(),
+                "-c" | "-command" | "/c" | "/command"
+            )
+        } else {
+            matches!(flag.to_ascii_lowercase().as_str(), "/c" | "/k")
+        };
+        if is_script_flag {
+            return (idx + 1 < argv.len()).then_some(idx + 1);
+        }
+    }
+    None
+}
+
+/// Redacts a single argv element BEFORE shell-joining: shell script elements (e.g. after
+/// `bash -c`/`sh -c`/`zsh -c`) always go through the string `redactor`, while non-script
+/// `KEY=VALUE` arguments with a sensitive key have their entire value scrubbed before
+/// `shlex::try_join` wraps the token in quotes.
+fn redact_argv_element(arg: &str, is_script: bool, redactor: fn(&str) -> String) -> String {
+    if !is_script {
+        if let Some((key, _val)) = arg.split_once('=') {
+            if !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                && tamma_core::redact::is_sensitive_key(key)
+            {
+                return format!("{key}=[REDACTED]");
+            }
         }
     }
     redactor(arg)
 }
 
-/// Formats a confirmed check argv array by redacting each element before shell-joining.
-fn format_confirmed_check(argv: &[String], redactor: fn(&str) -> String) -> Option<String> {
+/// Redacts every element of an argv slice before joining with `shlex::try_join`, returning the
+/// joined string and whether any element changed under redaction.
+fn redact_shell_argv(argv: &[&str], redactor: fn(&str) -> String) -> (String, bool) {
+    let script_idx = shell_script_arg_index(argv);
+    let mut hidden = false;
     let redacted_args: Vec<String> = argv
         .iter()
-        .map(|arg| redact_argv_element(arg, redactor))
+        .enumerate()
+        .map(|(idx, arg)| {
+            let out = redact_argv_element(arg, script_idx == Some(idx), redactor);
+            if out != *arg {
+                hidden = true;
+            }
+            out
+        })
         .collect();
-    let joined = shlex::try_join(redacted_args.iter().map(String::as_str)).ok()?;
+    let joined = shlex::try_join(redacted_args.iter().map(String::as_str))
+        .unwrap_or_else(|_| redacted_args.join(" "));
+    (joined, hidden)
+}
+
+/// Formats a confirmed check argv array by redacting each element before shell-joining.
+fn format_confirmed_check(argv: &[String], redactor: fn(&str) -> String) -> Option<String> {
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let (joined, _) = redact_shell_argv(&words, redactor);
     Some(collapse_whitespace(&escape_invisible(&joined)))
+}
+
+/// Formats a command given as a `serde_json::Value` (either a shell string or an argv array),
+/// redacting argv elements BEFORE shell-joining so `shlex::try_join` never mangles quotes or
+/// hides sensitive `KEY=VALUE` / `-c <script>` elements from the redactor.
+fn format_command_value(
+    command: &serde_json::Value,
+    redactor: fn(&str) -> String,
+    max_chars: usize,
+) -> FormattedCommand {
+    match command {
+        serde_json::Value::String(text) => format_command_display(text, redactor, max_chars),
+        serde_json::Value::Array(words) => {
+            let words: Vec<&str> = words.iter().filter_map(|w| w.as_str()).collect();
+            let (scrubbed, hidden) = redact_shell_argv(&words, redactor);
+            let plain = collapse_whitespace(&escape_invisible(&scrubbed));
+            let total = plain.chars().count();
+            if total <= max_chars {
+                return FormattedCommand {
+                    display: plain.clone(),
+                    prefix: plain,
+                    omitted: 0,
+                    hidden,
+                };
+            }
+            const ELLIPSIS: &str = "…";
+            let keep = max_chars.saturating_sub(ELLIPSIS.chars().count());
+            let prefix: String = plain.chars().take(keep).collect();
+            let mut display = prefix.clone();
+            display.push_str(ELLIPSIS);
+            FormattedCommand {
+                display,
+                prefix,
+                omitted: total - keep,
+                hidden,
+            }
+        }
+        _ => format_command_display("", redactor, max_chars),
+    }
+}
+
+/// Card text and command fields built directly from a tool call's `command` JSON value (string
+/// or argv array).
+fn shell_card_summary_from_value(
+    command: &serde_json::Value,
+    action: &str,
+    confirmed: &[Vec<String>],
+) -> CardText {
+    let local_fmt = format_command_value(command, redact_secrets, MAX_CARD_COMMAND_CHARS);
+    let shared_fmt = format_command_value(command, redact_command, MAX_GATE_COMMAND_CHARS);
+    CardText {
+        local: card_text(
+            &local_fmt,
+            action,
+            confirmed,
+            redact_secrets,
+            "Values that look like secrets are hidden.",
+        ),
+        shared: card_text(
+            &shared_fmt,
+            action,
+            confirmed,
+            redact_command,
+            "Values that look like secrets, personal details or local folders are hidden.",
+        ),
+        command_local: local_fmt.display,
+        command_local_truncated: local_fmt.omitted,
+        command_shared: shared_fmt.display,
+        command_shared_truncated: shared_fmt.omitted,
+    }
 }
 
 /// A command with only secret-shaped values hidden, read as the shell gets it.

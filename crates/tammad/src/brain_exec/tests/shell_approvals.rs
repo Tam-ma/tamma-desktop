@@ -792,6 +792,105 @@ async fn a_step_command_card_shows_the_command_and_why_it_asks() {
     assert_eq!(opened["command"], "node t.js --only sort");
 }
 
+/// Regression test for ANSI-C `$'...'` quotes with escaped apostrophes and shell-script argv
+/// elements (`bash -c`, `sh -c`, `zsh -c`) in both confirmed checks and array commands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirmed_check_with_ansi_c_shell_script_never_leaks_to_inbox_or_card() {
+    let w = world().await;
+    w.wf.governance_dial_set(json!({"value": 75}), "desktop")
+        .unwrap();
+    let exec = w.executor("acme/gridcalc#9");
+    let row = exec.workflow.clone().unwrap();
+    let (_tmp, wt) = node_worktree();
+    let mut policy = step_policy(true, Some(&wt));
+    policy.commands = vec![
+        argv(&[
+            "bash",
+            "-c",
+            r"export API_TOKEN=$'sample\' private value'; npm test",
+        ]),
+        argv(&["sh", "-c", "API_TOKEN='sample private value'; npm test"]),
+        argv(&[
+            "zsh",
+            "-lc",
+            r"export API_TOKEN=$'sample\' private value'; npm run lint",
+        ]),
+    ];
+    let workflows = Arc::downgrade(&w.wf);
+    let cancel = CancellationToken::new();
+    let request = bash("node t.js --only sort");
+    let (decision, gated) = tokio::task::block_in_place(|| {
+        watching_gates(&w.wf, &row.workflow_id, &cancel, || {
+            decide_tool_call(
+                &workflows,
+                Some(&row),
+                &policy,
+                Some(&wt),
+                &cancel,
+                &request,
+                CheckConfinement::Sandboxed,
+            )
+        })
+    });
+    assert!(gated, "the command did not ask the person");
+    assert!(!decision.is_allow());
+
+    let shared_inbox =
+        w.wf.task_inbox(json!({"workflow_id": row.workflow_id, "state": "all"}))
+            .unwrap();
+    let shared_card = shared_inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["action_key"] == "shell.run.local")
+        .expect("shared card");
+    let local_inbox =
+        w.wf.task_inbox_local(json!({"workflow_id": row.workflow_id, "state": "all"}))
+            .unwrap();
+    let local_card = local_inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["action_key"] == "shell.run.local")
+        .expect("local card");
+
+    for text in [
+        shared_card["summary"].as_str().unwrap(),
+        local_card["subject"]["local_summary"].as_str().unwrap(),
+    ] {
+        for leaked in ["sample", "private", "value"] {
+            assert!(
+                !text.contains(leaked),
+                "leaked `{leaked}` in inbox summary: {text}"
+            );
+        }
+        assert!(text.contains("npm test"), "{text}");
+        assert!(text.contains("npm run lint"), "{text}");
+    }
+
+    // Also verify array-form tool commands invoking `bash -c` / `sh -c` with ANSI-C quotes.
+    let argv_cmd = json!([
+        "bash",
+        "-c",
+        r"export API_TOKEN=$'sample\' private value'; npm test"
+    ]);
+    let card = shell_card_summary_from_value(&argv_cmd, "shell.run.local", &[]);
+    for text in [
+        &card.command_shared,
+        &card.command_local,
+        &card.shared,
+        &card.local,
+    ] {
+        for leaked in ["sample", "private", "value"] {
+            assert!(
+                !text.contains(leaked),
+                "leaked `{leaked}` in argv card: {text}"
+            );
+        }
+        assert!(text.contains("npm test"), "{text}");
+    }
+}
+
 /// `TASK.GATE.OPENED` carries a redacted, bounded `command` (secrets, URL userinfo, quoted
 /// assignments, and local paths hidden; long commands cut with a language-neutral ellipsis
 /// counted inside the 500-char limit and an omitted-char count for localized UI messaging).
