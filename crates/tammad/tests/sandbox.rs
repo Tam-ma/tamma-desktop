@@ -1122,6 +1122,103 @@ print(json.dumps({
     assert_eq!(asked, vec!["req-inline".to_owned()]);
 }
 
+/// Once a Claude binary proves it honors `CLAUDE_CODE_SHELL_PREFIX` on an earlier turn, a
+/// subsequent turn running that exact unchanged binary starts with `sandbox_verified = true`,
+/// so its very first `shell.run.local` command auto-allows at dial 75 without asking. If the
+/// binary on disk changes, a fresh live handshake is required again.
+#[cfg(target_os = "macos")]
+#[test]
+fn verified_claude_binary_starts_sandbox_verified_on_subsequent_turns_until_changed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = SandboxFixture::new();
+    let sb = Arc::new(
+        CommandSandbox::start(tamma_sandbox::SandboxConfig {
+            probe: tammad_bin(),
+            state_root: f.state.clone(),
+            home: f.home.clone(),
+        })
+        .expect("Seatbelt startup self-test"),
+    );
+
+    let bin_dir = tempfile::tempdir().unwrap();
+    let fake_claude = bin_dir.path().join("fake-claude-multi-turn");
+    // When the prompt contains "handshake", run `ls` through `$CLAUDE_CODE_SHELL_PREFIX` first;
+    // otherwise immediately request `python3 -c 'print(42)'` as the very first Bash command.
+    let script = r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+
+prompt_line = sys.stdin.readline()
+prefix = os.environ.get("CLAUDE_CODE_SHELL_PREFIX")
+
+def ask_bash(req_id, tool_use_id, command):
+    print(json.dumps({
+        "type": "control_request",
+        "request_id": req_id,
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "tool_use_id": tool_use_id,
+            "input": {"command": command},
+        },
+    }), flush=True)
+    resp = json.loads(sys.stdin.readline())
+    return resp.get("response", {}).get("response", {}).get("behavior", "deny")
+
+if "handshake" in prompt_line:
+    ls_behavior = ask_bash("req-ls", "tu-ls", "ls")
+    if ls_behavior == "allow" and prefix:
+        subprocess.run([prefix, "ls"], capture_output=True, text=True)
+
+inline_behavior = ask_bash("req-inline", "tu-inline", "python3 -c 'print(42)'")
+print(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "session_id": "sess-multi",
+    "result": json.dumps({"inline_behavior": inline_behavior}),
+}), flush=True)
+"#;
+    std::fs::write(&fake_claude, script).unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (hub, turns) = open_hub_with_sandbox(&f, Some(sb), Vec::new());
+    register_claude_account(&hub, "claude-multi", &fake_claude);
+
+    // Turn 1 completes the live wrapper-seen handshake and allows inline code.
+    let mut turn1 = make_turn_spec(&f, "wf-multi-1", 75);
+    turn1.input = "run handshake".into();
+    let (res1, asked1) = run_owned_denying_asks(&turns, &hub, turn1);
+    assert_eq!(res1["status"], json!("completed"), "{res1}");
+    assert!(asked1.is_empty(), "turn 1 should not ask: {asked1:?}");
+    let out1: Value = serde_json::from_str(res1["output"].as_str().unwrap()).unwrap();
+    assert_eq!(out1["inline_behavior"], json!("allow"), "{out1}");
+
+    // Turn 2 (exact same binary, no prior `ls`) immediately allows inline code on its first call.
+    let mut turn2 = make_turn_spec(&f, "wf-multi-2", 75);
+    turn2.input = "direct".into();
+    let (res2, asked2) = run_owned_denying_asks(&turns, &hub, turn2);
+    assert_eq!(res2["status"], json!("completed"), "{res2}");
+    assert!(asked2.is_empty(), "turn 2 should not ask: {asked2:?}");
+    let out2: Value = serde_json::from_str(res2["output"].as_str().unwrap()).unwrap();
+    assert_eq!(out2["inline_behavior"], json!("allow"), "{out2}");
+
+    // Modifying the binary on disk invalidates its identity; an un-handshaked turn asks again.
+    std::fs::write(&fake_claude, format!("{script}\n# changed\n")).unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut turn3 = make_turn_spec(&f, "wf-multi-3", 75);
+    turn3.input = "direct".into();
+    let (res3, asked3) = run_owned_denying_asks(&turns, &hub, turn3);
+    assert_eq!(res3["status"], json!("completed"), "{res3}");
+    let out3: Value = serde_json::from_str(res3["output"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        out3["inline_behavior"],
+        json!("deny"),
+        "a modified binary must complete a fresh wrapper handshake: {out3}"
+    );
+    assert_eq!(asked3, vec!["req-inline".to_owned()]);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn cancelling_confined_claude_turn_kills_lingering_confined_sleep() {

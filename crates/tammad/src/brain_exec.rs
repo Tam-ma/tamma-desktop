@@ -523,22 +523,34 @@ Return a JSON object with:
         let workflow = self.workflow.clone();
         let cancel = ctx.cancel.clone();
         // Whether this turn's shell commands run in the verified sandbox, as the hub and the
-        // driver set it for the attempt running now: a check the agent runs unconfined is
-        // `test.run` only while the worktree is clean at the base commit (TAM-110).
+        // driver set it for the attempt running now: both `shell.run.local` (40 confined vs 85
+        // unconfined) and `test.run` (confined vs clean-at-base, TAM-110) follow it.
         let turn_sandbox = Arc::new(tamma_providers::sandbox::TurnSandboxController::new());
         let confined_turn = turn_sandbox.clone();
         let execution = tamma_providers::driver::TurnExecutionContext::default()
             .with_sandbox_controller(turn_sandbox)
             .with_approvals(Arc::new(FnApprovals(move |request: &ApprovalRequest| {
-                let confinement = if confined_turn.is_verified() {
+                let latched_failed = confined_turn.is_latched_failed();
+                let sandbox_verified = !latched_failed && confined_turn.is_verified();
+                let confinement = if latched_failed {
+                    CheckConfinement::SandboxFailed
+                } else if sandbox_verified {
                     CheckConfinement::Sandboxed
                 } else {
                     CheckConfinement::Unsandboxed
                 };
+                let turn_policy = if sandbox_verified == policy.sandbox_verified {
+                    std::borrow::Cow::Borrowed(&policy)
+                } else {
+                    std::borrow::Cow::Owned(tamma_providers::approvals::ReadPolicy {
+                        sandbox_verified,
+                        ..policy.clone()
+                    })
+                };
                 decide_tool_call(
                     &workflows,
                     workflow.as_ref(),
-                    &policy,
+                    &turn_policy,
                     scope.as_deref(),
                     &cancel,
                     request,
@@ -786,12 +798,16 @@ Return a JSON object with:
             // `test.run` holds only while that code runs in the agent's own sandbox, or, on a
             // host without one, while the worktree is still as at the base commit (TAM-110).
             let gate = |confinement: CheckConfinement| {
+                let gate_policy = tamma_providers::approvals::ReadPolicy {
+                    sandbox_verified: matches!(confinement, CheckConfinement::Sandboxed),
+                    ..check_policy.clone()
+                };
                 let Some((command, (action, level))) =
                     shlex::try_join(argv.iter().map(String::as_str))
                         .ok()
                         .and_then(|command| {
                             let gated = shell_gate(
-                                &check_policy,
+                                &gate_policy,
                                 Some(root),
                                 &ApprovalRequest {
                                     request_id: "verify-check".into(),
@@ -808,7 +824,7 @@ Return a JSON object with:
                 else {
                     return false;
                 };
-                let summary = shell_card_summary(&command, &action, &check_policy.commands);
+                let summary = shell_card_summary(&command, &action, &gate_policy.commands);
                 self.allowed_described(ctx, &action, level, "Run this project check?", &summary)
             };
             let mut confinement = match (&sandbox, &scratch) {
@@ -2339,7 +2355,16 @@ fn shell_gate(
 ) -> Option<(String, u8)> {
     use tamma_decide::decision::DecisionModule;
     use tamma_providers::project_checks::Verdict;
-    let classified = bounded_classification(policy, scope, request)?;
+    // Never credit a command with a verified sandbox unless this attempt is actually confined.
+    let policy = if policy.sandbox_verified && confinement != CheckConfinement::Sandboxed {
+        std::borrow::Cow::Owned(tamma_providers::approvals::ReadPolicy {
+            sandbox_verified: false,
+            ..policy.clone()
+        })
+    } else {
+        std::borrow::Cow::Borrowed(policy)
+    };
+    let classified = bounded_classification(&policy, scope, request)?;
     let winning = DecisionModule::with_rules(policy.dial).preview(&classified);
     if winning.action_id != TEST_RUN {
         return Some((winning.action_id, winning.level));
@@ -2382,7 +2407,7 @@ fn shell_gate(
             .filter(|a| unchanged(a))
             .cloned()
             .collect(),
-        ..policy.clone()
+        ..policy.as_ref().clone()
     };
     let strict = DecisionModule::with_rules(policy.dial)
         .preview(&pinned_only.classify_decision("", "", scope, request));

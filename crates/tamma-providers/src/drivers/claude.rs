@@ -1797,6 +1797,8 @@ impl ProviderDriver for ClaudeDriver {
         let mut tamma_bypass_token: Option<String> = None;
         let mut launcher_guard: Option<crate::sandbox::LauncherGuard> = None;
         let mut verified_receipt: Option<tamma_sandbox::Confined> = None;
+        #[cfg(unix)]
+        let mut prepared_sandbox: Option<Arc<crate::sandbox::CommandSandbox>> = None;
         if transport == ClaudeTransport::StreamJson {
             if let Some(prepared) = exec.sandbox_controller().take_prepared() {
                 let mut mcp_bypass = None;
@@ -1851,6 +1853,10 @@ impl ProviderDriver for ClaudeDriver {
                         }
                         launcher_guard = Some(guard);
                         verified_receipt = Some(prepared.receipt);
+                        #[cfg(unix)]
+                        {
+                            prepared_sandbox = Some(prepared.sandbox);
+                        }
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -1864,6 +1870,20 @@ impl ProviderDriver for ClaudeDriver {
         let launch = match self.prepare_with_sandbox(ctx, req, tamma_bypass_token.as_deref()) {
             Ok(l) => l,
             Err(e) => return fail(e),
+        };
+        #[cfg(unix)]
+        let binary_id = {
+            let env: Vec<(String, String)> = ctx
+                .env
+                .vars()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            crate::detect::launch_target(&launch.program, &launch.args, &env, false)
+                .ok()
+                .and_then(|(resolved, _)| {
+                    crate::sandbox::BinaryIdentity::from_path(std::path::Path::new(&resolved))
+                })
         };
         let mut extra_env_owned: Vec<(&str, String)> = Vec::new();
         if let Some(g) = launcher_guard.as_ref() {
@@ -1892,11 +1912,29 @@ impl ProviderDriver for ClaudeDriver {
             exec.record_agent_pid(pid);
         }
         // Arm `TurnSandboxController` after the wrapper is mounted and Claude has spawned with
-        // `CLAUDE_CODE_SHELL_PREFIX`. `sandbox_verified` stays `false` until the live wrapper
-        // writes `seen_marker` with `seen_nonce` on its first confined command, proving the
-        // configured Claude binary actually honors `CLAUDE_CODE_SHELL_PREFIX`. Guard drops before
-        // `launcher_guard` so any failure marker written during the turn is observed before cleanup.
+        // `CLAUDE_CODE_SHELL_PREFIX`. On the first turn for a binary, `sandbox_verified` stays
+        // `false` until the live wrapper writes `seen_marker` with `seen_nonce` on a confined
+        // command, proving the configured Claude binary actually honors `CLAUDE_CODE_SHELL_PREFIX`.
+        // Later turns running that exact unchanged binary start verified while keeping the fresh
+        // per-turn launcher and failure marker armed. Guard drops before `launcher_guard` so any
+        // failure marker written during the turn is observed before cleanup.
+        #[cfg(unix)]
+        let binary_preverified = prepared_sandbox
+            .as_ref()
+            .zip(binary_id.as_ref())
+            .is_some_and(|(sb, id)| sb.is_shell_prefix_binary_verified(id));
         let _active_sandbox = match (verified_receipt, launcher_guard.as_ref()) {
+            #[cfg(unix)]
+            (Some(receipt), Some(guard)) if binary_preverified => {
+                Some(exec.sandbox_controller().activate_preverified(
+                    receipt,
+                    guard.failure_marker().to_path_buf(),
+                    Some(guard.failure_marker_id()),
+                    guard.seen_marker().to_path_buf(),
+                    Some(guard.seen_marker_id()),
+                    guard.seen_nonce().to_owned(),
+                ))
+            }
             (Some(receipt), Some(guard)) => Some(exec.sandbox_controller().activate(
                 receipt,
                 guard.failure_marker().to_path_buf(),
@@ -1917,6 +1955,14 @@ impl ProviderDriver for ClaudeDriver {
         );
         if let Some(guard) = &launcher_guard {
             guard.terminate_active_pgids();
+        }
+        #[cfg(unix)]
+        if let (Some(sb), Some(id)) = (prepared_sandbox.as_ref(), binary_id) {
+            if exec.sandbox_controller().is_latched_failed() {
+                sb.unverify_shell_prefix_binary(&id);
+            } else if exec.sandbox_controller().is_verified() {
+                sb.record_verified_shell_prefix_binary(id);
+            }
         }
         drop(_active_sandbox);
         drop(launcher_guard);

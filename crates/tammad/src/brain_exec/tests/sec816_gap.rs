@@ -413,7 +413,7 @@ async fn a_check_the_sandbox_cannot_start_is_gated_never_run_unconfined() {
     };
     std::fs::remove_file(&probe).unwrap();
     let run = run_at_75().await;
-    run.w.hub.set_sandbox(Some(sandbox));
+    run.w.hub.set_sandbox(Some(sandbox.clone()));
     let outside = tempfile::tempdir().unwrap();
     let marker = std::fs::canonicalize(outside.path())
         .unwrap()
@@ -774,4 +774,181 @@ fn a_checks_policy_with_local_servers_is_the_agent_turns() {
         // No local servers available (e.g. Landlock alone): never enable local_server.
         _ => assert!(!net.local_server, "more network than a turn's commands get"),
     }
+}
+
+/// End-to-end regression test for Bug 1: a Tamma AI step (`DaemonExecutor::provider_turn`)
+/// running on a confined Claude Code turn must propagate `TurnSandboxController::is_verified()`
+/// into `ReadPolicy.sandbox_verified` so `shell.run.local` commands inside the run folder land
+/// at level 40 (no gate at dial 75) on both the initial turn (after wrapper handshake) and a
+/// subsequent turn on the exact same binary (even as its very first Bash command).
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confined_claude_brain_step_credits_sandbox_verified_for_project_commands() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_home_dir, home) = fake_home();
+    let probe_dir = tempfile::tempdir().unwrap();
+    let Some((sandbox, _probe)) = start_sandbox(&home, probe_dir.path()) else {
+        return;
+    };
+    let run = run_at_75().await;
+    run.w.hub.set_sandbox(Some(sandbox.clone()));
+
+    let bin_dir = tempfile::tempdir().unwrap();
+    let fake_claude = bin_dir.path().join("fake-claude-brain-step");
+    let script = r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+
+prompt_line = sys.stdin.readline()
+prefix = os.environ.get("CLAUDE_CODE_SHELL_PREFIX")
+
+def ask_bash(req_id, tool_use_id, command):
+    print(json.dumps({
+        "type": "control_request",
+        "request_id": req_id,
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "tool_use_id": tool_use_id,
+            "input": {"command": command},
+        },
+    }), flush=True)
+    resp = json.loads(sys.stdin.readline())
+    return resp.get("response", {}).get("response", {}).get("behavior", "deny")
+
+if "handshake" in prompt_line:
+    ls_behavior = ask_bash("req-ls", "tu-ls", "ls")
+    if ls_behavior == "allow" and prefix:
+        subprocess.run([prefix, "ls"], capture_output=True, text=True)
+
+node_behavior = ask_bash("req-node", "tu-node", "node t.js")
+print(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "session_id": "sess-brain-sb",
+    "result": json.dumps({"node_behavior": node_behavior, "has_prefix": bool(prefix)}),
+}), flush=True)
+"#;
+    std::fs::write(&fake_claude, script).unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Register a real Claude stream-json account pointing at `fake_claude`.
+    let state_dir = tempfile::tempdir().unwrap();
+    let root = tamma_core::StateRoot::open(&state_dir.path().join("state")).unwrap();
+    let mut cfg = crate::DaemonConfig::new(root);
+    cfg.providers.ambient = tamma_providers::AmbientEnv::Fixed(vec![
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("HOME".into(), home.to_string_lossy().into_owned()),
+    ]);
+    cfg.providers.env_secrets = Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default());
+    cfg.providers.sign_in_keychain = Arc::new(tamma_providers::sign_ins::NoKeychainItems);
+    let hub = Arc::new(
+        ProviderHub::open(
+            cfg.providers,
+            tamma_providers::events::null_sink(),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    hub.set_sandbox(Some(sandbox));
+    hub.register(tamma_providers::hub::RegisterSpec {
+        account_home: tamma_providers::registry::AccountHome::Isolated,
+        instance_id: "claude-brain-sb".into(),
+        driver: "claude".into(),
+        display_name: None,
+        account: Some("claude-brain-sb".into()),
+        plan: None,
+        billing: None,
+        accent_color: None,
+        enabled: Some(true),
+        models: vec!["sonnet".into()],
+        config: Some(json!({
+            "transport": "stream_json",
+            "binary": fake_claude.to_string_lossy(),
+        })),
+        env: Default::default(),
+        plan_limits: Vec::new(),
+        credential: None,
+    })
+    .unwrap();
+    for role in ["implementer", "repairer"] {
+        hub.set_chain(
+            serde_json::from_value(json!({
+                "chain": {
+                    "id": format!("desktop-{role}"),
+                    "scope": { "role": role },
+                    "entries": [{ "instance_id": "claude-brain-sb", "model": "sonnet" }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    let exec = DaemonExecutor::new(
+        Some(hub),
+        Some(run.wt.clone()),
+        Arc::downgrade(&run.w.wf),
+        Some(run.row.clone()),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    let _ = exec.worktree.set(run.wt.clone());
+
+    let run_step = |role: Role, brief: &str| {
+        let cancel = CancellationToken::new();
+        let directive = StepDirective {
+            step_id: "implement".into(),
+            step_seq: 1,
+            stage_id: "implement".into(),
+            pack_version: "p@1".into(),
+            workflow_version: "1".into(),
+            role,
+            recommended_tier: ModelTier::Balanced,
+            compiled_brief: brief.into(),
+            acceptance_checks: Vec::new(),
+            exact_calls: Vec::new(),
+            max_retries: 1,
+            directive_hash: "0".repeat(64),
+            expires_at_ms: 0,
+            watermark_id: String::new(),
+        };
+        let mut delivery = Delivery::default();
+        let (outcome, gated) = tokio::task::block_in_place(|| {
+            watching_gates_running_checks(&run.w.wf, &run.row.workflow_id, &cancel, || {
+                let ctx = StepContext {
+                    run_id: "run-bug1",
+                    depth: 0,
+                    directive: &directive,
+                    cancel: &cancel,
+                };
+                exec.provider_turn(
+                    &ctx,
+                    role,
+                    &["Read".into(), "Write".into(), "Edit".into(), "Bash".into()],
+                    4,
+                    &mut delivery,
+                    None,
+                )
+            })
+        });
+        (outcome, gated)
+    };
+
+    // Turn 1 (implementer): completes handshake via `ls`, then runs `node t.js` at level 40.
+    let (out1, gated1) = run_step(Role::Implementer, "handshake");
+    assert!(!gated1, "implementer opened a gate for confined node t.js");
+    assert_eq!(out1.status, CallStatus::Succeeded, "{out1:?}");
+    let body1: Value = serde_json::from_slice(&out1.artifacts[0].bytes).unwrap();
+    assert_eq!(body1["has_prefix"], json!(true), "{body1}");
+    assert_eq!(body1["node_behavior"], json!("allow"), "{body1}");
+
+    // Turn 2 (repairer): same unchanged Claude binary immediately runs `node t.js` as its first
+    // Bash call — pre-verified on the same CommandSandbox, still level 40 with zero gates.
+    let (out2, gated2) = run_step(Role::Repairer, "direct");
+    assert!(!gated2, "repairer opened a gate for confined node t.js");
+    assert_eq!(out2.status, CallStatus::Succeeded, "{out2:?}");
+    let body2: Value = serde_json::from_slice(&out2.artifacts[0].bytes).unwrap();
+    assert_eq!(body2["has_prefix"], json!(true), "{body2}");
+    assert_eq!(body2["node_behavior"], json!("allow"), "{body2}");
 }
