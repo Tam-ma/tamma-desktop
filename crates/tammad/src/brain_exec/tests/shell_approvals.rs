@@ -758,6 +758,17 @@ fn a_command_card_scrubs_secret_shaped_values() {
     assert!(!summary.contains(&token), "{summary}");
     assert!(summary.contains("node t.js"), "{summary}");
     assert!(summary.contains("are hidden"), "{summary}");
+    // A control character or a space inside a secret does not split it past the redactor.
+    let pw = ["qu", "ietm", "oss7"].concat();
+    for command in [
+        format!("curl -H 'Authorization: Bearer {token}' x"),
+        format!("password=\u{0007}{pw} node t.js"),
+        format!("API_TOKEN=\u{0007}{token} node t.js"),
+    ] {
+        let summary = shell_card_summary(&command, "shell.run.local", &[]);
+        assert!(!summary.contains(&token), "{summary}");
+        assert!(summary.contains("are hidden"), "{summary}");
+    }
     let plain = shell_card_summary("node t.js", "shell.run.local", &[]);
     assert!(!plain.contains("are hidden"), "{plain}");
     assert!(!plain.contains("not shown"), "{plain}");
@@ -781,13 +792,15 @@ fn a_command_card_never_hides_the_end_of_a_command() {
     assert!(summary.contains("Do not allow it unless"), "{summary}");
     // Characters a person cannot see show as escapes, never dropped or hidden; a no-break
     // space (one word to the shell) is not shown as a word break.
-    let sneaky = "node t.js\u{200B}\u{202E}; node\u{00A0}evil.js\u{0007}";
+    let sneaky = "node t.js\u{200B}\u{202E}; node\u{00A0}evil.js\u{0007}\u{2800}\u{E000}";
     let summary = shell_card_summary(sneaky, "shell.run.local", &[]);
     for escaped in [
         "\\u{200B}",
         "\\u{202E}",
         "node\\u{00A0}evil.js",
         "\\u{0007}",
+        "\\u{2800}",
+        "\\u{E000}",
     ] {
         assert!(summary.contains(escaped), "{escaped}: {summary}");
     }

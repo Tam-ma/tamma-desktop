@@ -2265,45 +2265,28 @@ fn shell_command_text(command: &serde_json::Value) -> String {
     }
 }
 
-/// True for a character a person cannot see or that changes how text reads: controls
-/// (except line breaks and tabs), Unicode format characters (zero-width, BiDi controls, soft
-/// hyphen, tags …) and whitespace other than ASCII space.
-fn invisible(c: char) -> bool {
-    (c.is_control() && c != '\n' && c != '\t')
-        || (c.is_whitespace() && !c.is_ascii())
-        || matches!(
-            u32::from(c),
-            0x00AD
-                | 0x034F
-                | 0x061C
-                | 0x115F..=0x1160
-                | 0x17B4..=0x17B5
-                | 0x180B..=0x180F
-                | 0x200B..=0x200F
-                | 0x202A..=0x202E
-                | 0x2060..=0x206F
-                | 0x3164
-                | 0xFE00..=0xFE0F
-                | 0xFEFF
-                | 0xFFA0
-                | 0xFFF0..=0xFFFB
-                | 0x1D173..=0x1D17A
-                | 0xE0000..=0xE0FFF
-        )
-}
-
-/// `text` with every [`invisible`] character written as a visible escape (`\u{200B}`), so
-/// what the card shows is what the shell gets, nothing dropped or hidden.
+/// `text` with every character other than printable ASCII, line breaks and tabs written as a
+/// visible escape (`\u{200B}`): an allowlist, so no invisible, look-alike or direction-changing
+/// character reaches the card, and what it shows is what the shell gets.
 fn escape_invisible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if invisible(c) {
-            out.push_str(&format!("\\u{{{:04X}}}", u32::from(c)));
-        } else {
+        if c == '\n' || c == '\t' || (' '..='~').contains(&c) {
             out.push(c);
+        } else {
+            out.push_str(&format!("\\u{{{:04X}}}", u32::from(c)));
         }
     }
     out
+}
+
+/// A command with secret-shaped values, personal details and local paths hidden, as history
+/// text hides them, but read from the command as the shell gets it: nothing is stripped first,
+/// so a control character inside a secret cannot split it past the redactor.
+fn redact_command(command: &str) -> String {
+    let redacted = tamma_core::redact::redact(command);
+    let personal = tamma_core::redact::redact_personal(&redacted);
+    tamma_core::redact::redact_local_paths(&personal).into_owned()
 }
 
 /// `text` with each run of spaces and tabs as one space and each run of line breaks as one,
@@ -2334,10 +2317,9 @@ fn collapse_whitespace(text: &str) -> String {
 /// never shown part of a command as if it were all of it. Without this the card repeated its
 /// title and the person approved blind (benchmark cmp8).
 fn shell_card_summary(command: &str, action: &str, confirmed: &[Vec<String>]) -> String {
-    let visible = escape_invisible(command);
-    let scrubbed = tamma_core::redact::sanitize_history_text(&visible, usize::MAX);
-    let hidden = scrubbed != visible;
-    let plain = collapse_whitespace(&scrubbed);
+    let scrubbed = redact_command(command);
+    let hidden = scrubbed != command;
+    let plain = collapse_whitespace(&escape_invisible(&scrubbed));
     let total = plain.chars().count();
     let shown: String = plain.chars().take(MAX_CARD_COMMAND_CHARS).collect();
     let mut notes = Vec::new();
