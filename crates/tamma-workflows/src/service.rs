@@ -330,8 +330,9 @@ pub struct WorkflowState {
     /// Test harnesses only (`test-fixtures`): a caller's test command counts as the person's
     /// own on an engine with no test command card. Never set in the daemon or Desktop.
     caller_test_command_confirmed: std::sync::atomic::AtomicBool,
-    /// Test harnesses only (`test-fixtures`): actions the policy denies outright, so a test
-    /// can reach a branch the shipped levels never take.
+    /// Test harnesses only: actions the policy denies outright, so a test can reach a branch
+    /// the shipped levels never take. Not in a shipped build.
+    #[cfg(feature = "test-fixtures")]
     blocked_actions_for_tests: Mutex<std::collections::HashSet<String>>,
     pub(crate) project_folder: Mutex<Option<ProjectFolder>>,
     /// The folder of a project that is still registered (no fallback to past runs).
@@ -432,6 +433,7 @@ impl Workflows {
             checkout_cleanups: Mutex::new(HashMap::new()),
             live_children: Mutex::new(HashMap::new()),
             caller_test_command_confirmed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "test-fixtures")]
             blocked_actions_for_tests: Mutex::new(std::collections::HashSet::new()),
             project_config: Mutex::new(None),
             test_command_store: Mutex::new(None),
@@ -682,6 +684,7 @@ impl Workflows {
         &self,
         action_key: &str,
     ) -> crate::error::Result<crate::governance::Decision> {
+        #[cfg(feature = "test-fixtures")]
         if lock(&self.blocked_actions_for_tests).contains(action_key) {
             return Ok(crate::governance::Decision::Denied);
         }

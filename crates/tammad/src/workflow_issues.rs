@@ -304,8 +304,8 @@ impl IssueTracker for ConnectorIssues {
             .map_err(port_error)
     }
 
-    /// GitHub only: a new issue in the project's own repository, posted as given. A sub-issue
-    /// (with a parent) and Linear are not offered yet.
+    /// GitHub only: a new issue in the project's own repository (the connector scrubs its title
+    /// and body). A sub-issue (with a parent) and Linear are not offered yet.
     fn create(
         &self,
         ctx: &IssueContext,
@@ -352,35 +352,44 @@ impl IssueTracker for ConnectorIssues {
         })
     }
 
-    fn find_open_titled(
+    /// GitHub only: this project's own filing, found by its hidden marker among the open
+    /// issues with `label` that the project's GitHub account opened, every page read
+    /// (`tracker.issue.find_marked`).
+    fn find_own_marked(
         &self,
         ctx: &IssueContext,
         tracker: Tracker,
         label: &str,
-        title: &str,
+        marker: &str,
     ) -> Result<Option<FoundIssue>, PortError> {
         if tracker != Tracker::Github {
-            return Err(cannot_yet("look issues up by title in this tracker"));
+            return Err(cannot_yet("look up filed issues in this tracker"));
         }
         let repo = self.scoped_repo(ctx, None)?;
-        let items = self.search_raw(json!({
-            "project_id": ctx.project_id, "repo": repo, "labels": [label], "state": "open",
-            "source": "issues",
-        }))?;
-        Ok(items
-            .iter()
-            .find(|i| i["title"].as_str() == Some(title))
-            .and_then(|i| {
-                let number = i["key"].as_str()?.strip_prefix('#')?.parse::<u64>().ok()?;
-                Some(FoundIssue {
-                    reference: format!("{repo}#{number}"),
-                    number,
-                    url: i["url"]
-                        .as_str()
-                        .filter(|u| !u.is_empty())
-                        .map(str::to_owned),
-                })
-            }))
+        let v = self
+            .svc()?
+            .call(
+                "tracker.issue.find_marked",
+                PRINCIPAL,
+                json!({"project_id": ctx.project_id, "repo": repo, "label": label, "marker": marker}),
+            )
+            .map_err(port_error)?;
+        let found = &v["found"];
+        if found.is_null() {
+            return Ok(None);
+        }
+        let number = found["number"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| invalid("The issue tracker did not say which issue it found."))?;
+        Ok(Some(FoundIssue {
+            reference: format!("{repo}#{number}"),
+            number,
+            url: found["url"]
+                .as_str()
+                .filter(|u| !u.is_empty())
+                .map(str::to_owned),
+        }))
     }
 
     fn search(&self, ctx: &IssueContext, query: &AlertQuery) -> Result<Vec<AlertItem>, PortError> {
@@ -502,7 +511,7 @@ impl IssueTracker for ConnectorIssues {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     mod account_selection;
     use super::*;
     use std::sync::Mutex;
@@ -520,16 +529,22 @@ mod tests {
         }
     }
 
-    struct Fx {
+    /// A project's GitHub repository (`acme/app`, token login `alice`) behind the test forge.
+    pub(crate) struct Fx {
         _dir: tempfile::TempDir,
-        fake: Arc<FakeProviders>,
+        pub(crate) fake: Arc<FakeProviders>,
         svc: Arc<Connectors>,
         rule: Arc<Rule>,
-        issues: ConnectorIssues,
-        ctx: IssueContext,
+        pub(crate) issues: ConnectorIssues,
+        pub(crate) ctx: IssueContext,
     }
 
     fn fx() -> Fx {
+        fx_for("p1")
+    }
+
+    /// [`fx`] with the GitHub account bound to `project`.
+    pub(crate) fn fx_for(project: &str) -> Fx {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
@@ -556,7 +571,7 @@ mod tests {
             "connector.account.bind",
             "test",
             json!({"account_id": "gh-1", "kind": "github", "credential": {"secret": "tok-gh-1"},
-                   "scopes": ["repo"], "bindings": [{"project_id": "p1", "purpose": "forge"}]}),
+                   "scopes": ["repo"], "bindings": [{"project_id": project, "purpose": "forge"}]}),
         )
         .unwrap();
         let cell = Arc::new(OnceLock::new());
@@ -571,11 +586,83 @@ mod tests {
                 connectors: cell,
             },
             ctx: IssueContext {
-                project_id: "p1".into(),
+                project_id: project.into(),
                 repo_path: Some(repo),
                 tracked_repos: Vec::new(),
             },
         }
+    }
+
+    /// A filing lands only in the project's own repository, and a later lookup finds it only
+    /// by this account's marker and the kind label: not by a different title, a different
+    /// label, someone else's copy, or another repository's issue.
+    #[test]
+    fn a_filing_lands_in_the_projects_repository_and_only_its_own_marker_finds_it() {
+        use tamma_workflows::deferred_issue::marker;
+        let f = fx();
+        let title = "Tech debt: self-review findings sum_order";
+        let mark = marker("p1", title);
+        let new = NewIssue {
+            title: title.into(),
+            body: format!("## Findings\n\n{mark}"),
+            labels: vec!["tech-debt".into(), "tamma:p2".into()],
+            parent: None,
+            source_alert: None,
+        };
+        let filed = f
+            .issues
+            .create(&f.ctx, Tracker::Github, &new, "file-issue:run-1:x", true)
+            .unwrap();
+        let n: u64 = filed
+            .reference
+            .strip_prefix("acme/app#")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let on_forge = f.fake.gh_issue("acme/app", n).unwrap();
+        assert_eq!(on_forge.author, "alice");
+        assert_eq!(on_forge.labels, ["tech-debt", "tamma:p2"]);
+        assert!(f.fake.gh_issue("other/secret", 2).is_none());
+        let find = |label: &str, marker: &str| {
+            f.issues
+                .find_own_marked(&f.ctx, Tracker::Github, label, marker)
+                .unwrap()
+        };
+        let found = find("tech-debt", &mark).unwrap();
+        assert_eq!(
+            (found.number, found.reference.as_str()),
+            (n, filed.reference.as_str())
+        );
+        assert_eq!(found.url.as_deref(), Some(filed.url.as_str()));
+        // A different title is a different marker; a different label is not this filing.
+        assert!(find("tech-debt", &marker("p1", "Tech debt: other")).is_none());
+        assert!(find("known-issue", &mark).is_none());
+        // Someone else's copy of a marker, and this account's issue in another repository.
+        let copied = marker("p1", "Known issue: copied");
+        f.fake.gh_add_issue_by(
+            "acme/app",
+            90,
+            "mallory",
+            "Known issue: copied",
+            &copied,
+            &["known-issue"],
+        );
+        assert!(find("known-issue", &copied).is_none());
+        let elsewhere = marker("p1", "Known issue: elsewhere");
+        f.fake.gh_add_issue_by(
+            "other/secret",
+            91,
+            "alice",
+            "Known issue: elsewhere",
+            &elsewhere,
+            &["known-issue"],
+        );
+        assert!(find("known-issue", &elsewhere).is_none());
+        // Linear is not offered here yet.
+        assert!(f
+            .issues
+            .find_own_marked(&f.ctx, Tracker::Linear, "tech-debt", &mark)
+            .is_err());
     }
 
     fn comment(text: &str) -> IssueChange {

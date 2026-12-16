@@ -2,10 +2,17 @@
 //! a stuck review's findings were deferred as a known issue or tech debt; this computer files
 //! the issue (or reuses the open one with the same title) and reports `filed_issue`.
 //!
-//! * The `file_issue` action's level and the dial decide. Denied there: `denied`, not filed.
-//!   When the person is needed, the step reports `needs_approval` and the server asks them at
-//!   the run's card. Their `approve` is recorded on this computer, and only that record files
-//!   the step the server sends again: a resent step alone is never an approval.
+//! * The dial decides; when it asks, only the person's card approves. The `file_issue` action
+//!   is level 65: at a dial of 65 or more filing runs by itself, with no card, by design.
+//!   Denied by policy: `denied`, not filed. When the person is needed, the step reports
+//!   `needs_approval` and the server asks them at the run's card. Their `approve` is recorded
+//!   on this computer, and only that record files the step the server sends again: a resent
+//!   step alone, or the Orchestrator's answer, is never an approval.
+//! * The call's title and body were scrubbed of credentials, personal details and local paths
+//!   when the step arrived, so the card shows exactly what is posted.
+//! * A failed filing says why (`file_issue.no_permission`, `file_issue.no_token`,
+//!   `file_issue.failed`) in the receipt's notes and on the run's card; the tracker's message,
+//!   which may name the account, stays in this computer's log.
 //! * A tracker that cannot file issues from here: `blocked` with `unsupported`. The deferral
 //!   stands; the server records it loudly as not filed.
 //! * Nothing is written into the run's worktree.
@@ -76,10 +83,11 @@ pub fn receipt_of(filing: Filing) -> StepReceipt {
             ..StepReceipt::with_status(Status::Succeeded)
         },
         Filing::Unsupported => with_notes(Status::Blocked, "unsupported"),
-        Filing::Failed(why) => {
+        Filing::Failed { reason, message } => {
             // The tracker's message stays on this computer.
-            tracing::warn!(error = %why, "could not file the deferred review findings");
-            with_notes(Status::Failed, "file_issue.failed")
+            let message = tamma_core::redact::scrub_for_posting(&message);
+            tracing::warn!(error = %message, reason, "could not file the deferred review findings");
+            with_notes(Status::Failed, &format!("file_issue.{reason}"))
         }
     }
 }
@@ -124,12 +132,18 @@ impl Workflows {
                 ..StepReceipt::with_status(Status::Succeeded)
             });
         }
-        Ok(receipt_of(self.file_deferred_issue(
-            &project_id,
-            &issue,
-            &cmd,
-            approved,
-        )))
+        let filing = self.file_deferred_issue(&project_id, &issue, &cmd, approved);
+        let failure = match &filing {
+            Filing::Failed { reason, .. } => Some((*reason).to_owned()),
+            _ => None,
+        };
+        let mut data = self.read(|c| store::data(c, &row.run_id))?;
+        if data.facts.file_issue_failure != failure {
+            data.facts.file_issue_failure = failure;
+            let facts = data.facts;
+            self.tx(|tx| store::save_facts(tx, &row.run_id, &facts))?;
+        }
+        Ok(receipt_of(filing))
     }
 }
 
@@ -187,8 +201,24 @@ mod tests {
         let v = serde_json::to_value(receipt_of(Filing::Unsupported)).unwrap();
         assert_eq!(v["status"], "blocked");
         assert_eq!(v["notes"], "unsupported");
-        let v = serde_json::to_value(receipt_of(Filing::Failed("/Users/me".into()))).unwrap();
-        assert_eq!(v["notes"], "file_issue.failed");
-        assert!(!v.to_string().contains("/Users/me"));
+        for (reason, notes) in [
+            (crate::deferred_issue::failure::FAILED, "file_issue.failed"),
+            (
+                crate::deferred_issue::failure::NO_TOKEN,
+                "file_issue.no_token",
+            ),
+            (
+                crate::deferred_issue::failure::NO_PERMISSION,
+                "file_issue.no_permission",
+            ),
+        ] {
+            let v = serde_json::to_value(receipt_of(Filing::Failed {
+                reason,
+                message: "token for /Users/me".into(),
+            }))
+            .unwrap();
+            assert_eq!(v["notes"], notes);
+            assert!(!v.to_string().contains("/Users/me"));
+        }
     }
 }

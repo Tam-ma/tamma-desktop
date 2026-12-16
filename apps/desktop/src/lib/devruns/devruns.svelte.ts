@@ -158,6 +158,8 @@ export interface DevRun {
   lastError: string | null;
   /** The closed code of the last error, e.g. `DEVRUN.AGENT.RECONCILE_REQUIRED`. */
   lastErrorCode: string | null;
+  /** Why filing the deferred review findings failed: `no_permission`, `no_token` or `failed`. */
+  fileIssueFailure: FileIssueFailure | null;
   answeredBy: string | null;
   title: string | null;
   debug: DebugSummary | null;
@@ -165,6 +167,9 @@ export interface DevRun {
   startedAtMs: number;
   updatedAtMs: number;
 }
+
+export type FileIssueFailure = "no_permission" | "no_token" | "failed";
+const FILE_ISSUE_FAILURES: readonly string[] = ["no_permission", "no_token", "failed"];
 
 export interface Hypothesis {
   id: string;
@@ -340,6 +345,7 @@ export function normalizeRun(v: unknown): DevRun | null {
     outcomeCode: outcome && ID_RE.test(outcome) ? outcome : null,
     lastError: sOrNull(o["last_error"]),
     lastErrorCode: errorCode && ID_RE.test(errorCode) ? errorCode : null,
+    fileIssueFailure: FILE_ISSUE_FAILURES.includes(s(o["file_issue_failure"])) ? (s(o["file_issue_failure"]) as FileIssueFailure) : null,
     answeredBy: sOrNull(o["answered_by"]),
     title: title ? title.slice(0, 200) : null,
     debug: kind === "debug" ? normalizeDebugSummary(o["summary"]) : null,

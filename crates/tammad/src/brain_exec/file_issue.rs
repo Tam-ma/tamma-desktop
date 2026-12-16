@@ -1,11 +1,17 @@
 //! The `file_issue` step (Tam-ma/tamma #745): review findings a stuck review deferred as a known
-//! issue or tech debt, filed (or an open issue with the same title reused) in the project's
-//! tracker. The call's text is untrusted and posted as given.
+//! issue or tech debt, filed in the project's tracker (or this project's open filing of the
+//! same title reused; see [`tamma_workflows::deferred_issue::marker`]).
 //!
-//! * The `file_issue` action decides first, at its level and the dial (the person is asked
-//!   here when it needs them). Refused: `denied`, and the deferral stands, not filed.
+//! * The call's title and body are untrusted: they are scrubbed of credentials, personal
+//!   details and local paths first, so the card shows exactly what is posted.
+//! * The dial decides; when it asks, only the person's card approves. The `file_issue` action
+//!   is level 65: at a dial of 65 or more filing runs by itself, with no card, by design.
+//!   Below it the person answers an action card, and only a person's answer counts there (the
+//!   Orchestrator's is refused). Refused: `denied`, and the deferral stands, not filed.
 //! * A project whose tracker cannot file issues from this computer: `blocked` with the note
 //!   `unsupported`, which the cell records loudly as "deferred, not filed (unsupported)".
+//! * A failed filing says why in closed words (`file_issue.no_permission`,
+//!   `file_issue.no_token`, `file_issue.failed`); the tracker's message stays here.
 //! * Filing never touches the worktree, so the reviewed change is still the one delivered.
 
 use tamma_brain_client::protocol::{file_issue, ActionOutcome, FileIssueCall, FiledIssue};
@@ -14,7 +20,7 @@ use tamma_workflows::deferred_issue::{command_id, DeferredIssue, Filing};
 
 use super::DaemonExecutor;
 
-/// The deferral the call carries, in the filing module's terms.
+/// The deferral the call carries, in the filing module's terms, scrubbed for posting.
 pub(crate) fn deferred_issue(call: &FileIssueCall) -> DeferredIssue {
     DeferredIssue {
         kind: call.kind.clone(),
@@ -24,6 +30,7 @@ pub(crate) fn deferred_issue(call: &FileIssueCall) -> DeferredIssue {
         when: call.when.clone(),
         finding_ids: call.finding_ids.clone(),
     }
+    .scrubbed()
 }
 
 /// The receipt part of a filing.
@@ -45,10 +52,11 @@ pub(crate) fn outcome_of(filing: Filing) -> CallOutcome {
             ..CallOutcome::default()
         },
         Filing::Unsupported => CallOutcome::blocked(file_issue::UNSUPPORTED),
-        Filing::Failed(why) => {
-            // The tracker's message stays on this computer; the cell hears the code only.
-            tracing::warn!(error = %why, "could not file the deferred review findings");
-            CallOutcome::failed("file_issue.failed")
+        Filing::Failed { reason, message } => {
+            // The tracker's message stays on this computer; the cell hears the reason only.
+            let message = tamma_core::redact::scrub_for_posting(&message);
+            tracing::warn!(error = %message, reason, "could not file the deferred review findings");
+            CallOutcome::failed(format!("file_issue.{reason}"))
         }
     }
 }
@@ -61,18 +69,14 @@ impl DaemonExecutor {
         let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
             return CallOutcome::blocked(file_issue::UNSUPPORTED);
         };
-        let question = format!(
-            "File the issue \"{}\" ({}) for the deferred review findings?",
-            call.title.trim(),
-            call.labels.join(", ")
-        );
-        if !self.allowed(ctx, file_issue::ACTION_KEY, &question) {
+        // The card shows the scrubbed call: what the person approves is what is posted.
+        let issue = deferred_issue(call);
+        if !self.allowed(ctx, file_issue::ACTION_KEY, &issue.approval_question()) {
             return CallOutcome {
                 action_outcome: Some(ActionOutcome::Denied),
                 ..CallOutcome::blocked("governance.denied")
             };
         }
-        let issue = deferred_issue(call);
         outcome_of(w.file_deferred_issue(
             &wf.project_id,
             &issue,
@@ -101,9 +105,15 @@ mod tests {
         let r = tamma_brain_client::build_receipt(vec![outcome_of(Filing::Unsupported)]);
         assert_eq!(r.notes.as_deref(), Some("unsupported"));
         assert_eq!(r.action_outcome, None);
-        let r = tamma_brain_client::build_receipt(vec![outcome_of(Filing::Failed(
-            "token /Users/me/secret".into(),
-        ))]);
+        let r = tamma_brain_client::build_receipt(vec![outcome_of(Filing::Failed {
+            reason: "failed",
+            message: format!("token /{}/me/secret", "Users"),
+        })]);
         assert_eq!(r.notes.as_deref(), Some("file_issue.failed"));
+        let r = tamma_brain_client::build_receipt(vec![outcome_of(Filing::Failed {
+            reason: "no_permission",
+            message: format!("token /{}/me/secret", "Users"),
+        })]);
+        assert_eq!(r.notes.as_deref(), Some("file_issue.no_permission"));
     }
 }

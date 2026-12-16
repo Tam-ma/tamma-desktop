@@ -8855,6 +8855,19 @@ fn the_person_can_cancel_a_stuck_review() {
 
 /// The `file_issue` step Tamma AI sends after a stuck review was deferred (Tam-ma/tamma #745).
 fn file_issue_step(step_seq: u32) -> tamma_workflows::devruns::DevDecision {
+    file_issue_step_with(
+        step_seq,
+        "Tech debt: self-review findings sum_order",
+        "## Findings\n- `sum_order` (minor, plan)\n",
+    )
+}
+
+/// [`file_issue_step`] with its own title and body.
+fn file_issue_step_with(
+    step_seq: u32,
+    title: &str,
+    body: &str,
+) -> tamma_workflows::devruns::DevDecision {
     tamma_workflows::devruns::DevDecision::Execute {
         stage_id: "file_issue".into(),
         step_seq,
@@ -8862,8 +8875,8 @@ fn file_issue_step(step_seq: u32) -> tamma_workflows::devruns::DevDecision {
         round: 0,
         file_issue: Some(tamma_workflows::deferred_issue::DeferredIssue {
             kind: "tech-debt".into(),
-            title: "Tech debt: self-review findings sum_order".into(),
-            body: "## Findings\n- `sum_order` (minor, plan)\n".into(),
+            title: title.into(),
+            body: body.into(),
             labels: vec!["tech-debt".into(), "tamma:p2".into()],
             when: "fix_next".into(),
             finding_ids: vec!["sum_order".into()],
@@ -8931,7 +8944,13 @@ fn a_file_issue_step_files_once_and_reports_the_issue_without_touching_the_workt
     assert_eq!(r[0]["filed_issue"]["doc_location"], "none");
     let n = r[0]["filed_issue"]["number"].as_u64().unwrap();
     let filed = issues.issue(&format!("acme/app#{n}")).unwrap();
-    assert_eq!(filed.body, "## Findings\n- `sum_order` (minor, plan)\n");
+    assert!(
+        filed
+            .body
+            .starts_with("## Findings\n- `sum_order` (minor, plan)\n\n<!-- tamma:deferred:"),
+        "{}",
+        filed.body
+    );
     assert_eq!(issues.creates().len(), 1);
     // The reviewed change is what is delivered: filing wrote nothing into the worktree.
     assert_eq!(head(&f.repo), before);
@@ -9009,6 +9028,110 @@ fn only_the_persons_approval_on_this_computer_files_a_resent_step() {
     )
     .unwrap();
     assert_eq!(issues.creates().len(), 1);
+}
+
+/// A credential and a home folder in the call never reach the card or the tracker: the card
+/// shows the scrubbed text, and that text is what is posted.
+#[test]
+fn a_file_issue_steps_text_is_scrubbed_before_the_card_and_the_post() {
+    let f = fx();
+    let brains = FakeBrain::pair().0;
+    let (wf, id) = waiting_debug_on_brain(&f, &brains);
+    wf.governance_dial_set(json!({"value": 50}), "local:test")
+        .unwrap();
+    let issues = tamma_workflows::issues::RecordingIssues::new();
+    issues.set_serves(tamma_workflows::issues::Tracker::Linear, false);
+    wf.set_issue_tracker(issues.clone());
+    // Built at run time, so no secret scanner mistakes the test for a leak.
+    let token = format!("ghp_{}", "x1".repeat(18));
+    let title = format!("Tech debt: retry with {token}");
+    let body = format!("Seen in /Users/{}/app/.env\n", "pat-example");
+    let brain = &brains[0];
+    brain
+        .respond_with
+        .lock()
+        .unwrap()
+        .push(file_issue_step_with(2, &title, &body));
+    *brain.inject.lock().unwrap() = Some(Inject::Decide(file_issue_approval(2)));
+    let r = get(&wf, &id);
+    let answers = vec![json!({"question_id": r["wait"]["questions"][0]["id"], "answer": "CSV"})];
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &id);
+    let q = r["wait"]["question"].as_str().unwrap().to_owned();
+    assert!(q.contains("Tech debt: retry with "), "{q}");
+    assert!(!q.contains(&token) && !q.contains("pat-example"), "{q}");
+
+    brain
+        .respond_with
+        .lock()
+        .unwrap()
+        .push(file_issue_step_with(3, &title, &body));
+    *brain.inject.lock().unwrap() = Some(Inject::Decide(halt()));
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "approve"}),
+        "local:test",
+    )
+    .unwrap();
+    let creates = issues.creates();
+    assert_eq!(creates.len(), 1);
+    let filed = issues.issue(&creates[0].reference).unwrap();
+    for text in [&filed.title, &filed.body] {
+        assert!(!text.contains(&token), "{text}");
+        assert!(!text.contains("pat-example"), "{text}");
+    }
+    // What the person approved is what was posted.
+    assert!(q.contains(&filed.title), "{q}");
+    let preview = filed.body.split("\n\n<!--").next().unwrap().trim();
+    assert!(q.contains(preview), "{q} / {preview}");
+}
+
+/// A filing that fails says why on the run (no tracker account here), in closed words, and
+/// the receipt's notes name the reason too, never the tracker's message.
+#[test]
+fn a_failed_filing_tells_the_person_why_without_the_trackers_message() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let issues = tamma_workflows::issues::RecordingIssues::new();
+    issues.set_serves(tamma_workflows::issues::Tracker::Linear, false);
+    issues.fail_finds_as(
+        "CONNECTOR.ACCOUNT.NOT_FOUND",
+        "no token tok-secret-1 for acme",
+    );
+    wf.set_issue_tracker(issues.clone());
+    spawn_child(
+        &f,
+        &wf,
+        &brains[1],
+        "run-1-coding-ff",
+        Inject::Then(
+            Box::new(Inject::Decide(file_issue_step(2))),
+            Box::new(Inject::Decide(halt())),
+        ),
+    )
+    .unwrap();
+    let r = file_issue_receipts(&sent);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0]["status"], "failed");
+    assert_eq!(r[0]["notes"], "file_issue.no_token");
+    let id = child_run(&wf, "run-1-coding-ff")["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let run = get(&wf, &id);
+    assert_eq!(run["file_issue_failure"], "no_token", "{run}");
+    assert!(!run.to_string().contains("tok-secret-1"));
+    assert!(!sent
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s.contains("tok-secret-1")));
 }
 
 /// A step sent again with nobody's approval on this computer is denied, not filed.

@@ -395,7 +395,7 @@ pub enum ExactCall {
 pub struct FileIssueCall {
     /// `known-issue` | `tech-debt`.
     pub kind: String,
-    /// The dedupe key: an open issue with exactly this title is reused.
+    /// One line. With the project it names the hidden marker a filing is reused by.
     pub title: String,
     pub body: String,
     /// The kind label and `tamma:p0`..`tamma:p3`.
@@ -628,6 +628,8 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         // `file_issue`: a client that cannot file issues says `unsupported` (Tamma #745).
         | "unsupported"
         | "file_issue.failed"
+        | "file_issue.no_permission"
+        | "file_issue.no_token"
         | "file_issue.invalid_call" => Some(value),
         // The `git-commit-push` / `repo-hygiene` step and run outcomes (REPO-HYGIENE-CONTRACT).
         v if is_hygiene_outcome(v) => Some(value),

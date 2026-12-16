@@ -325,3 +325,133 @@ fn filing_follows_the_connector_autonomy_gate_and_refuses_bad_titles() {
     );
     assert!(e.to_string().contains("title"), "{e}");
 }
+
+#[test]
+fn filing_posts_no_credential_or_home_path_whatever_the_caller_sent() {
+    let fx = seeded();
+    // Built at run time, so no secret scanner mistakes the test for a leak.
+    let token = format!("ghp_{}", "x1".repeat(18));
+    let home = format!("/Users/{}/work/app/.env", "pat-example");
+    let v = fx.call(
+        "tracker.issue.create",
+        json!({"account_id": "gh-a", "repo": "acme/app",
+               "title": format!("Known issue: login fails with {token}"),
+               "body": format!("Seen in {home} with {token}.\n"),
+               "labels": ["known-issue", "tamma:p2"], "command_id": "file-issue:scrub"}),
+    );
+    let issue = fx
+        .fake
+        .gh_issue("acme/app", v["number"].as_u64().unwrap())
+        .unwrap();
+    for text in [&issue.title, &issue.body] {
+        assert!(!text.contains(&token), "{text}");
+        assert!(!text.contains("pat-example"), "{text}");
+    }
+    assert!(issue.title.starts_with("Known issue: login fails with "));
+    assert!(issue.body.starts_with("Seen in "), "{}", issue.body);
+    assert_eq!(issue.author, "alice");
+}
+
+#[test]
+fn filing_an_issue_needs_issue_writes() {
+    let fx = Fx::new();
+    fx.call(
+        "connector.account.bind",
+        json!({"account_id": "gh-ro", "kind": "github", "credential": {"secret": GH_TOKEN_A},
+               "scopes": ["read:org"]}),
+    );
+    let e = fx.err(
+        "tracker.issue.create",
+        json!({"account_id": "gh-ro", "repo": "acme/app", "title": "Tech debt: x",
+               "confirmed": true}),
+    );
+    assert_eq!(
+        e.data.as_ref().unwrap()["operation"],
+        "issues",
+        "{e} {:?}",
+        e.data
+    );
+}
+
+#[test]
+fn a_marked_issue_is_reused_only_when_this_account_filed_it_with_the_label() {
+    let fx = seeded();
+    let marker = "<!-- tamma:deferred:p1:0123456789abcdef -->";
+    let body = format!("Findings\n\n{marker}");
+    let find = |label: &str, marker: &str| {
+        fx.call(
+            "tracker.issue.find_marked",
+            json!({"account_id": "gh-a", "repo": "acme/app", "label": label, "marker": marker}),
+        )["found"]
+            .clone()
+    };
+    // Someone else copied the marker, the title and the label: never reused.
+    fx.fake.gh_add_issue_by(
+        "acme/app",
+        20,
+        "mallory",
+        "Tech debt: x",
+        &body,
+        &["tech-debt"],
+    );
+    // This account's issue with the label but without the marker, or with another label.
+    fx.fake.gh_add_issue_by(
+        "acme/app",
+        21,
+        "alice",
+        "Tech debt: x",
+        "Findings",
+        &["tech-debt"],
+    );
+    fx.fake.gh_add_issue_by(
+        "acme/app",
+        22,
+        "alice",
+        "Tech debt: x",
+        &body,
+        &["known-issue"],
+    );
+    // Another repository's issue never counts.
+    fx.fake.gh_add_issue_by(
+        "other/app",
+        23,
+        "alice",
+        "Tech debt: x",
+        &body,
+        &["tech-debt"],
+    );
+    assert!(find("tech-debt", marker).is_null());
+    assert_eq!(find("known-issue", marker)["number"], 22);
+    assert!(find("tech-debt", "<!-- tamma:deferred:p1:ffffffffffffffff -->").is_null());
+
+    // Past the first page of 100 of this account's labelled issues.
+    for n in 100..250 {
+        fx.fake
+            .gh_add_issue_by("acme/app", n, "alice", "Other", "Other", &["tech-debt"]);
+    }
+    fx.fake.gh_add_issue_by(
+        "acme/app",
+        400,
+        "alice",
+        "Tech debt: x",
+        &body,
+        &["tech-debt"],
+    );
+    let found = find("tech-debt", marker);
+    assert_eq!(found["number"], 400, "{found}");
+    assert_eq!(found["reference"], "acme/app#400");
+    assert_eq!(found["url"], "https://github.com/acme/app/issues/400");
+
+    // Only a Tamma marker on one line.
+    for bad in [
+        "tamma:deferred:x",
+        "<!-- tamma:x --> <!-- x -->",
+        "<!-- other -->",
+    ] {
+        let e = fx.err(
+            "tracker.issue.find_marked",
+            json!({"account_id": "gh-a", "repo": "acme/app", "label": "tech-debt", "marker": bad}),
+        );
+        assert!(e.to_string().contains("marker"), "{e}");
+    }
+}

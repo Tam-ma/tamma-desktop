@@ -591,6 +591,10 @@ pub struct Facts {
     /// Only this approval files a step sent again: a resent step alone is not one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_issue_approved: Option<String>,
+    /// Why the last filing failed (`no_permission`, `no_token` or `failed`; see
+    /// [`crate::deferred_issue::failure`]), shown on the run's card. Never the tracker's message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_issue_failure: Option<String>,
     /// Every red result Tamma did not accept, oldest first.
     #[serde(default)]
     pub red_refusals: Vec<RedRefusalRecord>,

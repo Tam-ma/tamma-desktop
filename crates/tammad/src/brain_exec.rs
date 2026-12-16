@@ -3563,6 +3563,7 @@ mod tests {
         assert!(!note.contains(&spoofed_checkout.display().to_string()));
     }
     mod check_results;
+    mod file_issue_run;
     mod full_cycle_tools;
     mod probe816;
     mod shell_approvals;

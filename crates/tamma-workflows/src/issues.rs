@@ -996,16 +996,17 @@ pub trait IssueTracker: Send + Sync + Debug {
     ) -> std::result::Result<Issue, PortError> {
         Err(cannot_yet("create issues"))
     }
-    /// The open issue in `tracker` carrying `label` whose title is exactly `title` (the
-    /// dedupe key of a filed deferral), if there is one.
-    fn find_open_titled(
+    /// The open issue in `tracker` carrying `label` whose body holds `marker` and that the
+    /// project's own tracker account filed (how a filed deferral is reused; see
+    /// [`crate::deferred_issue::marker`]), if there is one. Every page is read.
+    fn find_own_marked(
         &self,
         _ctx: &IssueContext,
         _tracker: Tracker,
         _label: &str,
-        _title: &str,
+        _marker: &str,
     ) -> std::result::Result<Option<FoundIssue>, PortError> {
-        Err(cannot_yet("look issues up by title"))
+        Err(cannot_yet("look up filed issues"))
     }
     /// Open candidates in `tracker` for `query`. A backend may narrow the list on the server
     /// as an optimisation, but never decides readiness itself: the router applies the rules.
@@ -1127,6 +1128,8 @@ pub struct RecordingIssues {
     alerts: Mutex<Vec<AlertSummary>>,
     unserved: Mutex<BTreeSet<Tracker>>,
     find_error: Mutex<Option<String>>,
+    /// The stable reason `find_error` carries (`None`: a plain failure).
+    find_error_reason: Mutex<Option<String>>,
     github_origin: Mutex<bool>,
 }
 
@@ -1170,6 +1173,14 @@ impl RecordingIssues {
     /// Makes every `find` and `find_alerts` fail with `message` (or work again with `None`).
     pub fn fail_finds(&self, message: Option<&str>) {
         *lock(&self.find_error) = message.map(str::to_owned);
+        *lock(&self.find_error_reason) = None;
+    }
+
+    /// Makes every lookup fail as a tracker does with the stable `reason` (for example
+    /// `CONNECTOR.ACCOUNT.NOT_FOUND`) and `message`.
+    pub fn fail_finds_as(&self, reason: &str, message: &str) {
+        *lock(&self.find_error) = Some(message.to_owned());
+        *lock(&self.find_error_reason) = Some(reason.to_owned());
     }
 
     pub fn updates(&self) -> Vec<RecordedUpdate> {
@@ -1211,19 +1222,23 @@ impl RecordingIssues {
 
     fn find_failure(&self) -> std::result::Result<(), PortError> {
         match lock(&self.find_error).clone() {
-            Some(message) => Err(PortError::fatal(message)),
+            Some(message) => Err(PortError {
+                reason: lock(&self.find_error_reason).clone(),
+                ..PortError::fatal(message)
+            }),
             None => Ok(()),
         }
     }
 }
 
 impl IssueTracker for RecordingIssues {
-    fn find_open_titled(
+    /// Every issue here stands for one filed by the project's own account.
+    fn find_own_marked(
         &self,
         _: &IssueContext,
         tracker: Tracker,
         label: &str,
-        title: &str,
+        marker: &str,
     ) -> std::result::Result<Option<FoundIssue>, PortError> {
         self.find_failure()?;
         Ok(lock(&self.issues)
@@ -1231,7 +1246,7 @@ impl IssueTracker for RecordingIssues {
             .find(|i| {
                 i.tracker == tracker
                     && i.state == "open"
-                    && i.title == title
+                    && i.body.contains(marker)
                     && i.labels.iter().any(|l| l == label)
             })
             .and_then(|i| {

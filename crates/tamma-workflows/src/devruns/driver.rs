@@ -827,6 +827,10 @@ fn view(conn: &Connection, row: &DevRunRow) -> Result<Value> {
             v["last_error_data"] = err_data;
         }
     }
+    // Why filing the deferred findings failed (a closed value), for the card.
+    if let Some(reason) = &facts.file_issue_failure {
+        v["file_issue_failure"] = json!(reason);
+    }
     let children = store::children(conn, &row.run_id)?;
     v["summary"] = summary(row, &facts, &children);
     if let Some(work) = row.work_workflow_id.as_deref() {
@@ -4348,10 +4352,11 @@ impl Workflows {
             let mut resync = false;
             match advance.decision {
                 DevDecision::Execute { stage_id, step_seq, brief, round, file_issue } => {
-                    // A `file_issue` step's call stays in memory, like a server brief.
+                    // A `file_issue` step's call stays in memory, like a server brief,
+                    // scrubbed for posting: the card's question and the post use the same text.
                     match file_issue {
                         Some(f) => {
-                            lock(&self.dev_file_issues).insert(row.run_id.clone(), f);
+                            lock(&self.dev_file_issues).insert(row.run_id.clone(), f.scrubbed());
                         }
                         None => {
                             lock(&self.dev_file_issues).remove(&row.run_id);

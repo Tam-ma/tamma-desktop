@@ -213,17 +213,17 @@ impl IssueSources {
             .create(ctx, tracker, &new, command_id, confirmed)
     }
 
-    /// The open issue in the project's create target carrying `label` whose title is exactly
-    /// `title`, and that tracker.
-    pub fn find_open_titled(
+    /// The project's own open filing in its create target carrying `label` and `marker`, and
+    /// that tracker.
+    pub fn find_own_marked(
         &self,
         ctx: &IssueContext,
         label: &str,
-        title: &str,
+        marker: &str,
     ) -> std::result::Result<(Tracker, Option<crate::issues::FoundIssue>), PortError> {
         let tracker = self.create_target(ctx);
         self.backend(tracker)
-            .find_open_titled(ctx, tracker, label, title)
+            .find_own_marked(ctx, tracker, label, marker)
             .map(|f| (tracker, f))
     }
 

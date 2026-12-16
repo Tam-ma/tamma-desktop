@@ -213,6 +213,9 @@
   {:else if run.lastError && active}
     <p class="mt-1 text-2xs text-faint" data-testid="devrun-retrying">{i18n.t("devruns.status.error", { message: run.lastError })}</p>
   {/if}
+  {#if run.fileIssueFailure}
+    <p class="mt-1 text-2xs text-warn" data-testid="devrun-file-issue-failed">{i18n.t(`devruns.fileIssueFailed.${run.fileIssueFailure}` as MessageKey)}</p>
+  {/if}
 
   <ol class="mt-1.5 flex flex-wrap gap-1" aria-label={i18n.t("devruns.stagesLabel", { name })} data-testid="devrun-stages">
     {#each stages as stage, i (stage)}

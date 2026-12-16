@@ -59,6 +59,18 @@ describe("DevRunCard", () => {
     await waitFor(() => expect(screen.getByTestId("devrun-answer")).toHaveValue(""));
   });
 
+  it("says why filing the deferred findings failed, in closed words, and ignores unknown reasons", async () => {
+    const { rerender } = render(DevRunCard, { props: { run: normalizeRun(debugRun("dbg-f", "w-1", { file_issue_failure: "no_token" }))! } });
+    expect(screen.getByTestId("devrun-file-issue-failed").textContent).toBe(en["devruns.fileIssueFailed.no_token"]);
+    await rerender({ run: normalizeRun(debugRun("dbg-f", "w-1", { file_issue_failure: "no_permission" }))! });
+    expect(screen.getByTestId("devrun-file-issue-failed").textContent).toBe(en["devruns.fileIssueFailed.no_permission"]);
+    await rerender({ run: normalizeRun(debugRun("dbg-f", "w-1", { file_issue_failure: "token ghp_x leaked" }))! });
+    expect(screen.queryByTestId("devrun-file-issue-failed")).toBeNull();
+    for (const reason of ["no_permission", "no_token", "failed"] as const) {
+      expect(ar[`devruns.fileIssueFailed.${reason}`]).toBeTruthy();
+    }
+  });
+
   it("answers with a suggested option, once, and offers only the wait's choices", async () => {
     const sent = serve(() => ({ ...debugRun("dbg-a", "w-1"), hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
     render(DevRunCard, { props: { run: normalizeRun(debugRun("dbg-a", "w-1"))! } });
