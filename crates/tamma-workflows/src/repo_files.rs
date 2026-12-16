@@ -848,7 +848,7 @@ mod tests {
                     path.strip_prefix(root)
                         .unwrap()
                         .to_string_lossy()
-                        .into_owned(),
+                        .replace('\\', "/"),
                 );
                 let meta = std::fs::symlink_metadata(&path).unwrap();
                 if meta.is_dir() && !linked(&meta) {
@@ -1665,21 +1665,19 @@ mod tests {
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
     }
 
-    /// A junction (`mklink /J`), which needs no privilege.
+    /// A junction (`mklink /J`), which needs no privilege. `cmd` reads `/` as a switch, so
+    /// both paths use `\\` only.
     #[cfg(windows)]
     #[allow(clippy::disallowed_types)]
     fn junction(link: &Path, target: &Path) {
-        let ok = std::process::Command::new("cmd")
-            .arg("/C")
-            .arg("mklink")
-            .arg("/J")
-            .arg(link)
-            .arg(target)
+        let backslashed = |p: &Path| p.display().to_string().replace('/', "\\");
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(backslashed(link))
+            .arg(backslashed(target))
             .output()
-            .unwrap()
-            .status
-            .success();
-        assert!(ok, "mklink /J");
+            .unwrap();
+        assert!(out.status.success(), "mklink /J failed: {out:?}");
     }
 
     #[cfg(windows)]

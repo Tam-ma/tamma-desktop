@@ -214,7 +214,7 @@ fn a_held_value_in_an_ordinary_file_is_never_pushed() {
             &base,
         )
         .unwrap_err();
-    assert_eq!(err.stable_code(), Some("REPO.BLOCKED_SECRET"), "{err}");
+    assert_eq!(err.stable_code(), Some("REPO.BLOCKED_SECRET"));
     assert!(
         !format!("{err} {:?}", err.data).contains(HELD),
         "the refusal never names the value"

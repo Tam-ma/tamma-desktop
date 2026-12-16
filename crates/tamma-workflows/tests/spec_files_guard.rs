@@ -486,7 +486,6 @@ fn a_held_secret_in_the_spec_files_is_blocked_by_the_push_guard() {
     assert_eq!(
         err.stable_code(),
         Some(tamma_git::hygiene::BLOCKED_SECRET_CODE),
-        "{err}"
     );
     assert!(!err.to_string().contains(VALUE));
 }
