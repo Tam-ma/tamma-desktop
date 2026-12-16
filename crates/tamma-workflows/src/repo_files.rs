@@ -1535,7 +1535,7 @@ mod tests {
         // The next docs write in that folder removes it first, and records it.
         let mut log = WriteLog::detached();
         write_doc_files(root, &files(&[("docs/b.md", "two")]), never, &mut log).unwrap();
-        assert_eq!(log.swept, [stray.clone()]);
+        assert_eq!(log.swept, std::slice::from_ref(stray));
         assert_eq!(tree(root), ["docs", "docs/b.md"]);
     }
 
@@ -1560,7 +1560,7 @@ mod tests {
         std::fs::create_dir(root.join(format!("docs/.tamma-{id2}.tmp"))).unwrap();
         let mut log = WriteLog::detached();
         write_doc_files(root, &files(&[("docs/a.md", "a")]), never, &mut log).unwrap();
-        assert_eq!(log.swept, [stale.clone()]);
+        assert_eq!(log.swept, std::slice::from_ref(&stale));
         assert!(!root.join(&stale).exists());
         for path in &kept {
             assert!(root.join(path).is_file(), "{path}");
