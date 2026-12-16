@@ -14,22 +14,28 @@
 //!   the base commit, and still runs it unasked while it does not;
 //! * the local workflow engine's checks run in the same sandbox and never unconfined when it
 //!   fails.
-#![cfg(unix)]
+//!
+//! Sandbox-execution tests are Unix-only (`#[cfg(unix)]`); the unsandboxed clean-worktree,
+//! stat-cache, submodule, and gating tests compile and run on every OS (including Windows).
 
 use super::shell_approvals::watching_gates_running_checks;
 use super::triage_run::{world_with_checkouts, World};
 use super::*;
 use serde_json::json;
 use tamma_brain_client::protocol::{ModelTier, StepDirective};
+#[cfg(unix)]
 use tamma_providers::sandbox::CommandSandbox;
+#[cfg(unix)]
 use tamma_workflows::ports::CommandRunner;
 use tokio_util::sync::CancellationToken;
 
 /// The dummy key the fake home holds: nothing the edited test runs may read it.
+#[cfg(unix)]
 const DUMMY_KEY: &str = "sec816-dummy-key-material";
 
 /// The built `tammad` binary: the sandbox's probe. Cargo puts it in the target folder's
 /// profile folder, which a `build-dir` setting may keep apart from this test binary's.
+#[cfg(unix)]
 fn tammad_bin() -> Option<PathBuf> {
     let profile = if cfg!(debug_assertions) {
         "debug"
@@ -53,12 +59,14 @@ fn tammad_bin() -> Option<PathBuf> {
         .find(|bin| bin.is_file())
 }
 
+#[cfg(unix)]
 fn require_verified() -> bool {
     std::env::var_os("TAMMA_SANDBOX_REQUIRE_VERIFIED").is_some_and(|v| v == "1")
 }
 
 /// A home folder for the sandbox with `~/.ssh/id_dummy`, and the person's node toolchains
 /// linked in (`~/.nvm` …) so the confined check finds node as the agent's shell would.
+#[cfg(unix)]
 fn fake_home() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let home = std::fs::canonicalize(dir.path()).unwrap().join("home");
@@ -87,6 +95,7 @@ fn fake_home() -> (tempfile::TempDir, PathBuf) {
 /// A started sandbox whose home is `home`, with its probe at `probe` (a link to `tammad` the
 /// test may remove to make every later spawn fail). `None` (the test skips) only where no
 /// sandbox can start and `TAMMA_SANDBOX_REQUIRE_VERIFIED` is not `1`.
+#[cfg(unix)]
 fn start_sandbox(home: &Path, probe_dir: &Path) -> Option<(Arc<CommandSandbox>, PathBuf)> {
     let Some(bin) = tammad_bin() else {
         assert!(
@@ -251,12 +260,14 @@ fn agent_edits(run: &Run, marker: &Path, port: u16) {
     );
 }
 
+#[cfg(unix)]
 fn result(wt: &Path) -> serde_json::Value {
     let text = std::fs::read_to_string(wt.join("result.json"))
         .expect("the confined check ran and wrote its result in the worktree");
     serde_json::from_str(&text).unwrap()
 }
 
+#[cfg(unix)]
 fn nothing_connected(listener: &std::net::TcpListener) -> bool {
     listener.set_nonblocking(true).unwrap();
     matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
@@ -266,6 +277,7 @@ fn nothing_connected(listener: &std::net::TcpListener) -> bool {
 /// it with no card (as before, `test.run` at dial 75), and it can neither write outside the
 /// worktree, nor read `~/.ssh`, nor reach the network, nor see the daemon's tokens. Its
 /// environment is the agent shell's: `HOME` the sandbox's home, no `NPM_TOKEN`/`GH_TOKEN`.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agent_edited_test_target_runs_confined_and_unasked_in_the_verify_gate() {
     // The daemon's own environment holds tokens a check must never see: set in a copy of the
@@ -330,6 +342,7 @@ async fn an_agent_edited_test_target_runs_confined_and_unasked_in_the_verify_gat
 /// A check reads exactly what the agent's shell reads: its policy is the turn's policy for the
 /// same worktree and scratch folder (same read roots, denies and network), and its environment
 /// is the one a turn's confined command gets, which never forwards tokens.
+#[cfg(unix)]
 #[test]
 fn a_checks_policy_and_environment_are_the_agent_shells() {
     let (_home_dir, home) = fake_home();
@@ -390,6 +403,7 @@ fn a_checks_policy_and_environment_are_the_agent_shells() {
 /// A host sandbox that cannot confine the check (its probe is gone, so no confined command can
 /// start): the check is gated as the same command unconfirmed (`shell.run.local`, 85 > 75), so
 /// a card opens, and nothing ran unconfined.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_check_the_sandbox_cannot_start_is_gated_never_run_unconfined() {
     let (_home_dir, home) = fake_home();
@@ -506,6 +520,7 @@ async fn confinement_decides_whether_an_unchanged_pin_stays_test_run() {
 
 /// The local workflow engine's runner (debug and coding runs, the done checks, mutation
 /// proofs) confines every check in the hub's sandbox, and runs nothing when it cannot.
+#[cfg(unix)]
 #[test]
 fn the_engine_runner_confines_its_checks_and_never_runs_them_unconfined() {
     let (_home_dir, home) = fake_home();
@@ -619,6 +634,7 @@ async fn a_stat_cache_config_cannot_hide_an_edit_from_the_clean_rule() {
         &["config", "core.checkStat", "minimal"][..],
         &["config", "core.trustctime", "false"],
         &["update-index", "--refresh"],
+        &["config", "core.ignoreStat", "true"],
     ] {
         git.cmd(&run.wt).args(args.iter().copied()).run().unwrap();
     }
@@ -633,6 +649,40 @@ async fn a_stat_cache_config_cannot_hide_an_edit_from_the_clean_rule() {
         .unwrap()
         .set_modified(mtime)
         .unwrap();
+    // Plain `git status` trusts the stale stat cache + core.ignoreStat and reports clean,
+    // while our content-based clean rule still detects the edit and gates it.
+    let plain_status = git
+        .cmd(&run.wt)
+        .args(["status", "--porcelain"])
+        .run()
+        .unwrap();
+    let plain_status_text = String::from_utf8_lossy(&plain_status.stdout);
+    assert!(
+        plain_status_text.trim().is_empty(),
+        "expected plain git status to be fooled by stat-cache config, got: {plain_status_text}"
+    );
+    assert_eq!(unsandboxed_gate(&run), "shell.run.local");
+    // Restore base bytes and re-add with core.ignoreStat=true active: Git sets the
+    // assume-unchanged bit on the index entry, so even a different-size edit is invisible to
+    // plain `git status --porcelain`, yet our clean rule still refuses to treat the worktree
+    // as clean.
+    std::fs::write(&path, &before).unwrap();
+    git.cmd(&run.wt)
+        .args(["rm", "--cached", "-q", "t.js"])
+        .run()
+        .unwrap();
+    git.cmd(&run.wt).args(["add", "t.js"]).run().unwrap();
+    std::fs::write(&path, b"// edited with a completely different length\n").unwrap();
+    let plain_status_ignore_stat = git
+        .cmd(&run.wt)
+        .args(["status", "--porcelain"])
+        .run()
+        .unwrap();
+    let plain_status_ignore_stat_text = String::from_utf8_lossy(&plain_status_ignore_stat.stdout);
+    assert!(
+        plain_status_ignore_stat_text.trim().is_empty(),
+        "expected core.ignoreStat=true to hide edit from plain git status, got: {plain_status_ignore_stat_text}"
+    );
     assert_eq!(unsandboxed_gate(&run), "shell.run.local");
 }
 
@@ -672,6 +722,7 @@ async fn a_submodule_is_never_clean_whatever_its_ignore_settings() {
 /// The default, local servers on: a check's policy is still the agent turn's, with the same
 /// local-server network a turn's commands get (host loopback on macOS, the turn's own network
 /// under bubblewrap).
+#[cfg(unix)]
 #[test]
 fn a_checks_policy_with_local_servers_is_the_agent_turns() {
     let (_home_dir, home) = fake_home();
