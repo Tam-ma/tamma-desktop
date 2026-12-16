@@ -245,7 +245,6 @@ describe("status bar provider health", () => {
         ev("1", "PROVIDER_FAILOVER.RESTRICTIONS.SKIPPED", {
           workflowId: "w-brain",
           role: "planner",
-          task: "tamma-ai planner step 1",
           fromAccountId: "codex",
           fromModel: "gpt-6.2-astra",
           toAccountId: "claude-msd",

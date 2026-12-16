@@ -185,11 +185,23 @@ fn restrictions_skipped_posts_plain_notice_and_dedupes_across_roles() {
         role: "implementer".into(),
     };
     assert!(wf.post_provider_notice(&planner).unwrap().is_some());
-    // Same skipped account+model -> fallback doesn't spam a second message on later roles.
+    // Same skipped account+model -> same fallback account+model doesn't spam a second message.
     assert!(wf.post_provider_notice(&implementer).unwrap().is_none());
 
+    // Changing the destination model on the same fallback account (e.g. Opus -> Sonnet) MUST
+    // notify again instead of being hidden by dedup.
+    let sonnet = ProviderNotice::RestrictionsSkipped {
+        from: named("codex"),
+        from_model: "gpt-6.2-astra".into(),
+        to: named("claude-Hamza"),
+        to_model: "sonnet".into(),
+        role: "tester".into(),
+    };
+    assert!(wf.post_provider_notice(&sonnet).unwrap().is_some());
+    assert!(wf.post_provider_notice(&sonnet).unwrap().is_none());
+
     let msgs = health_messages(&h);
-    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert_eq!(msgs.len(), 2, "{msgs:?}");
     let text = msgs[0]["text"].as_str().unwrap();
     assert!(text.contains("codex (gpt-6.2-astra)"), "{text}");
     assert!(text.contains("planner"), "{text}");
@@ -197,5 +209,10 @@ fn restrictions_skipped_posts_plain_notice_and_dedupes_across_roles() {
     assert!(text.contains("claude-Hamza (opus)"), "{text}");
     assert_eq!(msgs[0]["providerHealth"]["event"], "restrictions_skipped");
     assert_eq!(msgs[0]["providerHealth"]["fromModel"], "gpt-6.2-astra");
+    assert_eq!(msgs[0]["providerHealth"]["toModel"], "opus");
     assert_eq!(msgs[0]["providerHealth"]["role"], "planner");
+
+    let text2 = msgs[1]["text"].as_str().unwrap();
+    assert!(text2.contains("claude-Hamza (sonnet)"), "{text2}");
+    assert_eq!(msgs[1]["providerHealth"]["toModel"], "sonnet");
 }

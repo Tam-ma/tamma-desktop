@@ -1719,7 +1719,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const from = str(p, "fromAccountId");
       const to = str(p, "toAccountId");
       if (!from || !to || from === to) return;
-      failover(state, ev, from, to, "restrictions_unenforced", str(p, "task") ?? "", true);
+      failover(state, ev, from, to, "restrictions_unenforced", str(p, "role") ?? "", true);
       return;
     }
     case "CONTEXT_HANDOFF.PREPARE.SUCCEEDED": {

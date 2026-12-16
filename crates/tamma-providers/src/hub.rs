@@ -2119,7 +2119,8 @@ fn limits_exclusion(d: &CandidateDecision) -> bool {
 }
 
 /// The record of a higher-ranked account/model being skipped because its driver cannot enforce
-/// the turn's tool allowlist or turn budget: metadata only (account ids, models, role, chain).
+/// the turn's tool allowlist or turn budget: closed metadata only (account ids, models, role,
+/// chain, reason — never free-form task or prompt text).
 fn restrictions_skipped_event(
     e: &Episode,
     from: &CandidateDecision,
@@ -2130,7 +2131,6 @@ fn restrictions_skipped_event(
         json!({
             "workflowId": e.workflow_id,
             "role": e.role,
-            "task": e.task,
             "chainId": e.chain_id,
             "chainRevision": e.chain_revision,
             "fromAccountId": from.instance_id,
@@ -3980,12 +3980,43 @@ impl HubState {
                         }
                     }
                     (Some(from), Some(reason)) => {
-                        if matches!(
-                            reason,
-                            SwitchReason::Exhausted
-                                | SwitchReason::Preemptive
-                                | SwitchReason::Error
-                        ) {
+                        let restrictions_skipped = e
+                            .decisions
+                            .iter()
+                            .find(|d| {
+                                d.position == from.position
+                                    && !d.eligible
+                                    && d.exclusions
+                                        .iter()
+                                        .any(|x| matches!(x, Exclusion::RestrictionsUnenforced))
+                            })
+                            .or_else(|| {
+                                e.decisions.iter().find(|d| {
+                                    d.position < to.position
+                                        && !d.eligible
+                                        && d.exclusions
+                                            .iter()
+                                            .any(|x| matches!(x, Exclusion::RestrictionsUnenforced))
+                                })
+                            });
+                        let from_only_restrictions = restrictions_skipped.is_some_and(|d| {
+                            d.position == from.position
+                                && !d.exclusions.is_empty()
+                                && d.exclusions
+                                    .iter()
+                                    .all(|x| matches!(x, Exclusion::RestrictionsUnenforced))
+                        });
+                        if let Some(skipped) = restrictions_skipped {
+                            out.push(restrictions_skipped_event(e, skipped, to));
+                        }
+                        if !from_only_restrictions
+                            && matches!(
+                                reason,
+                                SwitchReason::Exhausted
+                                    | SwitchReason::Preemptive
+                                    | SwitchReason::Error
+                            )
+                        {
                             let mut t = audit.clone();
                             if let Some(o) = t.as_object_mut() {
                                 o.insert("from".into(), json!(from.instance_id));
@@ -4043,6 +4074,7 @@ impl HubState {
                                     );
                                 }
                             }
+                            _ if from_only_restrictions => {}
                             _ => {
                                 out.push(
                                     ProviderEvent::new(

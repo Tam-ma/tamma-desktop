@@ -84,10 +84,16 @@ impl ProviderNotice {
             ProviderNotice::Switched { to, reason, .. } => {
                 format!("switched:{reason}:{}", to.account_id.to_ascii_lowercase())
             }
-            ProviderNotice::RestrictionsSkipped { from_model, to, .. } => format!(
-                "restrictions_skipped:{}:{}",
+            ProviderNotice::RestrictionsSkipped {
+                from_model,
+                to,
+                to_model,
+                ..
+            } => format!(
+                "restrictions_skipped:{}:{}:{}",
                 from_model.trim().to_ascii_lowercase(),
-                to.account_id.to_ascii_lowercase()
+                to.account_id.to_ascii_lowercase(),
+                to_model.trim().to_ascii_lowercase()
             ),
         }
     }

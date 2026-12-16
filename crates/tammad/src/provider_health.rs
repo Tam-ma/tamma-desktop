@@ -124,6 +124,9 @@ pub(crate) struct Tracker {
     posted: HashMap<(String, String), i64>,
     /// Accounts with an issue that could not be posted yet: looked at again.
     unposted: HashSet<String>,
+    /// One-shot notices (such as `RestrictionsSkipped`) that could not be posted yet because
+    /// no chat exists yet (or posting failed): retried on subsequent wakeups/rechecks.
+    unposted_notices: Vec<ProviderNotice>,
 }
 
 fn key_of(notice: &ProviderNotice) -> String {
@@ -255,7 +258,10 @@ impl Tracker {
     /// `notice` is in the chat (or the chat already says it): what the person now knows.
     pub(crate) fn record_posted(&mut self, notice: &ProviderNotice, now: i64) {
         let key = key_of(notice);
+        let state = notice.state();
         self.unposted.remove(&key);
+        self.unposted_notices
+            .retain(|n| !(key_of(n) == key && n.state() == state));
         match notice {
             ProviderNotice::Issue(h) => {
                 if let Some(issue) = h.issue {
@@ -268,15 +274,35 @@ impl Tracker {
             }
             ProviderNotice::Switched { .. } | ProviderNotice::RestrictionsSkipped { .. } => {}
         }
-        self.posted.insert((key, notice.state()), now);
+        self.posted.insert((key, state), now);
     }
 
-    /// `notice` could not be posted: an issue is looked at again (and posted once the person
-    /// has a chat), nothing is recorded as told.
+    /// `notice` could not be posted: an issue or model-skipped notice is kept and retried
+    /// once the person has a chat; nothing is recorded as told.
     pub(crate) fn not_posted(&mut self, notice: &ProviderNotice) {
-        if matches!(notice, ProviderNotice::Issue(_)) {
-            self.unposted.insert(key_of(notice));
+        match notice {
+            ProviderNotice::Issue(_) => {
+                self.unposted.insert(key_of(notice));
+            }
+            ProviderNotice::RestrictionsSkipped { .. } => {
+                let key = key_of(notice);
+                let state = notice.state();
+                if !self
+                    .unposted_notices
+                    .iter()
+                    .any(|n| key_of(n) == key && n.state() == state)
+                    && self.unposted_notices.len() < 64
+                {
+                    self.unposted_notices.push(notice.clone());
+                }
+            }
+            _ => {}
         }
+    }
+
+    /// Pending one-shot notices waiting for a chat to exist so they can be posted.
+    pub(crate) fn take_unposted_notices(&mut self) -> Vec<ProviderNotice> {
+        std::mem::take(&mut self.unposted_notices)
     }
 
     /// Accounts to look at again: an issue was reported (to say when it is back) or is
@@ -388,6 +414,7 @@ fn run(slots: &Slots, rx: &Receiver<Signal>) {
             }
         }
         let mut batch = std::mem::take(&mut waiting);
+        let retry_notices = tracker.take_unposted_notices();
         match signal {
             Some(Signal::Wake) | None => {
                 batch.extend(tracker.to_recheck().into_iter().map(|id| Signal::Account {
@@ -396,6 +423,9 @@ fn run(slots: &Slots, rx: &Receiver<Signal>) {
                 }));
             }
             Some(s) => batch.push(s),
+        }
+        for notice in retry_notices {
+            post(&mut tracker, &wf, &notice);
         }
         for s in batch {
             if let Some(notice) = decide(&mut tracker, &hub, &wf, s) {
@@ -843,7 +873,8 @@ mod tests {
             } if from_model == "gpt-6.2-astra" && role == "planner"
         ));
         t.record_posted(&notice, 0);
-        // Immediate repeat for another role with the same skipped account+model -> fallback is debounced.
+        // Immediate repeat for another role with the same skipped account+model -> same fallback
+        // account+model is debounced.
         assert_eq!(
             t.restrictions_skipped(
                 &codex,
@@ -852,6 +883,66 @@ mod tests {
                 "opus".into(),
                 "implementer".into(),
                 1_000,
+            ),
+            None
+        );
+        // Switching to a different destination model on the same fallback account is NOT hidden.
+        let sonnet = t
+            .restrictions_skipped(
+                &codex,
+                "gpt-6.2-astra".into(),
+                named("claude-Hamza"),
+                "sonnet".into(),
+                "tester".into(),
+                2_000,
+            )
+            .expect("changed destination model must notify");
+        assert!(matches!(
+            sonnet,
+            ProviderNotice::RestrictionsSkipped { ref to_model, .. } if to_model == "sonnet"
+        ));
+    }
+
+    #[test]
+    fn restrictions_skipped_is_queued_when_no_chat_exists_yet_and_flushed_later() {
+        let mut t = Tracker::default();
+        let codex = health("codex", None);
+        let notice = t
+            .restrictions_skipped(
+                &codex,
+                "gpt-6.2-astra".into(),
+                named("claude-Hamza"),
+                "opus".into(),
+                "planner".into(),
+                0,
+            )
+            .expect("planned");
+
+        // No chat exists yet: `not_posted` queues the notice instead of dropping it, deduping
+        // identical retries, and does not mark it as posted.
+        t.not_posted(&notice);
+        t.not_posted(&notice);
+        let pending = t.take_unposted_notices();
+        assert_eq!(pending, vec![notice.clone()]);
+
+        // Still no chat on the next recheck: put back in the queue.
+        t.not_posted(&pending[0]);
+        let retry = t.take_unposted_notices();
+        assert_eq!(retry, vec![notice.clone()]);
+
+        // Once a chat exists and posting succeeds, `record_posted` clears any queued copy and
+        // activates the debounce window.
+        t.not_posted(&notice);
+        t.record_posted(&notice, 10_000);
+        assert!(t.take_unposted_notices().is_empty());
+        assert_eq!(
+            t.restrictions_skipped(
+                &codex,
+                "gpt-6.2-astra".into(),
+                named("claude-Hamza"),
+                "opus".into(),
+                "implementer".into(),
+                11_000,
             ),
             None
         );
