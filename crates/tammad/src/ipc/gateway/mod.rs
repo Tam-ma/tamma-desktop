@@ -16,6 +16,7 @@ use std::{
     collections::{HashMap, VecDeque},
     future::Future,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -294,19 +295,41 @@ async fn listen(
         let interfaces = if_addrs::get_if_addrs()?;
         addr = wildcard_route(addr, interfaces.iter().map(if_addrs::Interface::ip))?;
     }
+    let svc_for_route = svc.clone();
     let _mdns = announce(addr, &svc.host_id()?)
         .inspect_err(|e| tracing::warn!(error=%e,"mDNS unavailable"))
         .ok();
     svc.gateway_route(RouteKind::Lan, Some(&format!("ws://{addr}/saqr")))?;
-    let _published = Published(svc.clone(), RouteKind::Lan);
     let unreadable = Arc::new(Unreadable::new(UNREADABLE_SOURCES));
-    accept_peers(
-        listener,
-        lan_peers::allowed,
-        tamma_core::descriptors::listeners().clone(),
-        |stream| serve(stream, host.clone(), svc.clone(), unreadable.clone()),
-    )
+    Serving {
+        accept: Box::pin(accept_peers(
+            listener,
+            lan_peers::allowed,
+            tamma_core::descriptors::listeners().clone(),
+            move |stream| serve(stream, host.clone(), svc.clone(), unreadable.clone()),
+        )),
+        _route: Published(svc_for_route, RouteKind::Lan),
+    }
     .await
+}
+
+/// The LAN accept loop with the route it published. Fields drop in order, so when the gateway
+/// stops (it returns or its task is shut down), the listener closes before the route is
+/// removed: once `remote.status` no longer lists the LAN route, nothing accepts on its port.
+struct Serving<F> {
+    accept: Pin<Box<F>>,
+    _route: Published,
+}
+
+impl<F: Future> Future for Serving<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        self.accept.as_mut().poll(cx)
+    }
 }
 
 /// Choose an address peers can reach on the socket's address family and bound port.

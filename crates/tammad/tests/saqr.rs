@@ -878,9 +878,34 @@ async fn lan_phone_pairs_executes_and_resumes_events() {
         .iter()
         .any(|e| e["type"] == "TASK.CREATE.COMPLETED"
             && e["subject"] == json!({"kind": "workflow", "id": "wf-push"})));
+    // Turning the LAN gateway off returns before the gateway task stops. The route leaves
+    // `remote.status` only after the listener has closed, so wait for that, not for a frame.
     call(&mut ipc, "remote.config.set", json!({})).await;
-    tokio::time::timeout(WAIT, ws.next()).await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let status = call(&mut ipc, "remote.status", json!({})).await;
+            let lan_route = status["routes"]
+                .as_array()
+                .is_some_and(|routes| routes.iter().any(|r| r["kind"] == "lan"));
+            if !lan_route {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the LAN route was withdrawn");
     assert!(connect_async(&url).await.is_err());
+    // The paired phone's socket closed with the gateway (a frame sent before then is skipped).
+    tokio::time::timeout(WAIT, async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if frame.is_close() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the phone's socket was closed");
     daemon.shutdown().await;
 }
 
