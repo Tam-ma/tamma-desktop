@@ -177,18 +177,25 @@ impl DaemonExecutor {
         self.allowed_until(ctx.cancel, action, title)
     }
 
-    /// [`Self::allowed`] for an action the rules classified, at the level they gave it.
-    fn allowed_at_level(
+    /// [`Self::allowed`] for an action the rules classified, at the level they gave it; its
+    /// card, when it asks, says `summary`.
+    fn allowed_described(
         &self,
         ctx: &StepContext<'_>,
         action: &str,
         level: u8,
         title: &str,
+        summary: &str,
     ) -> bool {
         self.workflows.upgrade().is_some_and(|w| {
-            w.authorize_cloud_action_at_level(self.workflow.as_ref(), action, level, title, || {
-                ctx.cancel.is_cancelled()
-            })
+            w.authorize_cloud_action_described(
+                self.workflow.as_ref(),
+                action,
+                level,
+                title,
+                summary,
+                || ctx.cancel.is_cancelled(),
+            )
             .unwrap_or(false)
         })
     }
@@ -752,10 +759,10 @@ Return a JSON object with:
             }
             // Gated as what it runs: a confirmed check unchanged since the run's base commit is
             // `test.run`; a build, or a check whose pinned script or hooks changed, is not.
-            let Some((action, level)) = shlex::try_join(argv.iter().map(String::as_str))
+            let Some((command, (action, level))) = shlex::try_join(argv.iter().map(String::as_str))
                 .ok()
                 .and_then(|command| {
-                    shell_gate(
+                    let gated = shell_gate(
                         &check_policy,
                         Some(root),
                         &ApprovalRequest {
@@ -766,12 +773,14 @@ Return a JSON object with:
                             suggestions: None,
                             tool_set: None,
                         },
-                    )
+                    )?;
+                    Some((command, gated))
                 })
             else {
                 return CallOutcome::blocked("governance.denied");
             };
-            if !self.allowed_at_level(ctx, &action, level, "Run this project check?") {
+            let summary = shell_card_summary(&command, &action, &check_policy.commands);
+            if !self.allowed_described(ctx, &action, level, "Run this project check?", &summary) {
                 return CallOutcome::blocked("governance.denied");
             }
             ran = true;
@@ -2105,12 +2114,21 @@ fn decide_tool_call(
     // What the call is, whatever the harness names its tool: Claude Code's `Bash`, Codex's
     // `shell`, OpenCode's and Pi's `bash` and an ACP `execute` tool are all one shell shape.
     let canonical = tamma_providers::tool_actions::canonical(request);
+    // The card of a shell call says the exact command and why it needs the person.
+    let mut summary = None;
     let (action, level, title) = match canonical.tool_name.as_str() {
         // A shell call whose command Tamma cannot read runs nothing it can judge: refused.
         "Bash" | "shell" if shell_without_command(request) => return refused(),
         // A command is decided at the level of what it is ([`shell_gate`]).
         "Bash" | "shell" => match shell_gate(policy, scope, request) {
-            Some((action, level)) => (action, Some(level), "Run this project command?"),
+            Some((action, level)) => {
+                summary = Some(shell_card_summary(
+                    &shell_command_text(&canonical.input["command"]),
+                    &action,
+                    &policy.commands,
+                ));
+                (action, Some(level), "Run this project command?")
+            }
             None => return refused(),
         },
         tool => {
@@ -2143,11 +2161,14 @@ fn decide_tool_call(
     };
     let authorized = |w: Arc<Workflows>| {
         let cancelled = || cancel.is_cancelled();
-        match level {
-            Some(level) => {
+        match (level, summary.as_deref()) {
+            (Some(level), Some(summary)) => w.authorize_cloud_action_described(
+                workflow, &action, level, title, summary, cancelled,
+            ),
+            (Some(level), None) => {
                 w.authorize_cloud_action_at_level(workflow, &action, level, title, cancelled)
             }
-            None => w.authorize_cloud_action(workflow, &action, title, cancelled),
+            (None, _) => w.authorize_cloud_action(workflow, &action, title, cancelled),
         }
         .unwrap_or(false)
     };
@@ -2227,6 +2248,52 @@ fn shell_gate(
 
 /// The matrix action of a confirmed project check.
 const TEST_RUN: &str = "test.run";
+
+/// The most of a command a card shows.
+const MAX_CARD_COMMAND_CHARS: usize = 600;
+
+/// A shell call's command as one line: the text it carries, or its argv joined as a shell
+/// would read it.
+fn shell_command_text(command: &serde_json::Value) -> String {
+    match command {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Array(words) => {
+            let words: Vec<&str> = words.iter().filter_map(|w| w.as_str()).collect();
+            shlex::try_join(words.iter().copied()).unwrap_or_else(|_| words.join(" "))
+        }
+        _ => String::new(),
+    }
+}
+
+/// What the card of a Tamma AI step's command says when it asks the person: the exact command
+/// (secret-shaped values, personal details and local paths scrubbed, as history text is) and
+/// why it is theirs to allow. Without it the card repeated its title and the person approved
+/// blind (benchmark cmp8).
+fn shell_card_summary(command: &str, action: &str, confirmed: &[Vec<String>]) -> String {
+    let shown = tamma_core::redact::sanitize_history_text(command.trim(), MAX_CARD_COMMAND_CHARS);
+    let checks: Vec<String> = confirmed
+        .iter()
+        .filter_map(|argv| shlex::try_join(argv.iter().map(String::as_str)).ok())
+        .collect();
+    let why = match action {
+        TEST_RUN => "It is one of this project's confirmed checks, and your automation level \
+                     asks before checks run."
+            .to_owned(),
+        "shell.run.local" if checks.is_empty() => "It runs code in this project's worktree, \
+             and this project has no confirmed check it matches, so at your automation level \
+             it needs your OK."
+            .to_owned(),
+        "shell.run.local" => format!(
+            "It runs code in this project's worktree but is not one of its confirmed checks \
+             ({}) as they were when this work started, so at your automation level it needs \
+             your OK.",
+            checks.join(", ")
+        ),
+        _ => "The rules rate what it does above your automation level, so it needs your OK."
+            .to_owned(),
+    };
+    format!("Tamma AI wants to run this command in the project worktree:\n\n{shown}\n\n{why}")
+}
 
 /// Why a Tamma AI step's call is refused before any gate, for the agent: it may then report
 /// the blocker rather than retry. Checked in order, the first that applies.

@@ -696,3 +696,65 @@ fn each_refusal_names_its_reason() {
 
 /// A command Tamma's own rules refuse in a step (not a secret, not out of scope).
 const RULES_REFUSED: &str = "cat ~/.tamma/workflows.sqlite";
+
+/// Benchmark cmp8 (setup 2, Lite, dial 75): four "Run this project command?" cards showed only
+/// their title twice and an empty "Details", so the person approved commands they could not
+/// see. A step's command that asks says the exact command and why it is the person's to allow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_command_card_shows_the_command_and_why_it_asks() {
+    let w = world().await;
+    w.wf.governance_dial_set(json!({"value": 75}), "desktop")
+        .unwrap();
+    let exec = w.executor("acme/gridcalc#8");
+    let row = exec.workflow.clone().unwrap();
+    let (_tmp, wt) = node_worktree();
+    let policy = step_policy(true, Some(&wt));
+    let workflows = Arc::downgrade(&w.wf);
+    let cancel = CancellationToken::new();
+    let request = bash("node t.js --only sort");
+    let (decision, gated) = tokio::task::block_in_place(|| {
+        watching_gates(&w.wf, &row.workflow_id, &cancel, || {
+            decide_tool_call(
+                &workflows,
+                Some(&row),
+                &policy,
+                Some(&wt),
+                &cancel,
+                &request,
+            )
+        })
+    });
+    assert!(gated, "the command did not ask the person");
+    assert!(!decision.is_allow(), "the command ran unanswered");
+    let inbox =
+        w.wf.task_inbox(json!({"workflow_id": row.workflow_id, "state": "all"}))
+            .unwrap();
+    let card = inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["action_key"] == "shell.run.local")
+        .expect("the command's card");
+    assert_eq!(card["title"], "Run this project command?");
+    let summary = card["summary"].as_str().unwrap();
+    assert!(summary.contains("node t.js --only sort"), "{summary}");
+    assert!(
+        summary.contains("not one of its confirmed checks (npm run test, npm run lint)"),
+        "{summary}"
+    );
+    assert_ne!(summary, "Run this project command?");
+}
+
+/// The card never shows a secret-shaped value a command carries.
+#[test]
+fn a_command_card_scrubs_secret_shaped_values() {
+    // Built at run time: no secret-shaped literal in the source.
+    let token = ["sk", "-live-", "1234567890abcdef1234"].concat();
+    let summary = shell_card_summary(
+        &format!("API_TOKEN={token} node t.js"),
+        "shell.run.local",
+        &[argv(&["npm", "run", "test"])],
+    );
+    assert!(!summary.contains(&token), "{summary}");
+    assert!(summary.contains("node t.js"), "{summary}");
+}
