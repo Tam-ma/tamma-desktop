@@ -175,6 +175,8 @@ pub struct ConsoleEntry {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 /// True when `url` targets the root `/favicon.ico` path (ignoring query strings and fragments).
@@ -201,30 +203,35 @@ pub fn is_favicon_ico_url(url: &str) -> bool {
     path.eq_ignore_ascii_case("/favicon.ico")
 }
 
-/// Extracts the first standalone HTTP 4xx/5xx status code from a console message,
+fn trim_token_punctuation(token: &str) -> &str {
+    token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\''
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '`'
+                | ','
+                | '.'
+                | ';'
+                | ':'
+        )
+    })
+}
+
+/// Extracts all standalone HTTP 4xx/5xx status codes from a console message,
 /// ignoring digits embedded inside URLs or path tokens (e.g. `/favicon.ico?v=4041`
 /// or `http://localhost/favicon.ico?v=404`).
-pub fn extract_http_error_status(text: &str) -> Option<u16> {
+pub fn extract_http_error_statuses(text: &str) -> Vec<u16> {
+    let mut codes = Vec::new();
     for token in text.split_whitespace() {
-        let stripped = token.trim_matches(|c: char| {
-            matches!(
-                c,
-                '"' | '\''
-                    | '('
-                    | ')'
-                    | '['
-                    | ']'
-                    | '{'
-                    | '}'
-                    | '<'
-                    | '>'
-                    | '`'
-                    | ','
-                    | '.'
-                    | ';'
-                    | ':'
-            )
-        });
+        let stripped = trim_token_punctuation(token);
         if stripped.contains("://") || stripped.starts_with('/') {
             continue;
         }
@@ -241,14 +248,114 @@ pub fn extract_http_error_status(text: &str) -> Option<u16> {
             {
                 if let Ok(code) = stripped[i..i + 3].parse::<u16>() {
                     if (400..=599).contains(&code) {
-                        return Some(code);
+                        codes.push(code);
                     }
                 }
             }
             i += 1;
         }
     }
-    None
+    codes
+}
+
+/// Extracts the first standalone HTTP 4xx/5xx status code from a console message,
+/// ignoring digits embedded inside URLs or path tokens.
+pub fn extract_http_error_status(text: &str) -> Option<u16> {
+    extract_http_error_statuses(text).into_iter().next()
+}
+
+/// Returns `true` ONLY when a console error message solely describes an automatic browser
+/// `GET /favicon.ico` HTTP 404 probe:
+/// - Rejects non-GET methods (e.g. `POST /favicon.ico`), whether from `known_method` or `text`.
+/// - Rejects mixed/compound messages (e.g. `GET /favicon.ico returned HTTP 404; GET /app.js returned HTTP 404`,
+///   multi-line messages, or messages mentioning any other path/URL or non-404 status).
+/// - Requires any explicit status in `text` to be 404 (explicit message status always wins).
+/// - Requires positive identification of `/favicon.ico` via `known_url` or a standalone
+///   `GET /favicon.ico` / `http(s)://.../favicon.ico` target in `text`.
+pub fn is_sole_favicon_get_404_message(
+    text: &str,
+    known_method: Option<&str>,
+    known_url: Option<&str>,
+    known_status: Option<u16>,
+) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return false;
+    }
+    if let Some(method) = known_method {
+        if !method.eq_ignore_ascii_case("GET") {
+            return false;
+        }
+    }
+    if let Some(url) = known_url {
+        if !is_favicon_ico_url(url) {
+            return false;
+        }
+    }
+
+    let msg_statuses = extract_http_error_statuses(trimmed);
+    if msg_statuses.iter().any(|&code| code != 404) {
+        return false;
+    }
+    if known_status.is_some_and(|code| code != 404) {
+        return false;
+    }
+    if !msg_statuses.contains(&404) && known_status != Some(404) {
+        return false;
+    }
+
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.iter().any(|tok| {
+        let stripped = trim_token_punctuation(tok);
+        let is_url_like = stripped.contains("://") || stripped.starts_with('/');
+        if is_url_like {
+            tok.ends_with(';')
+        } else {
+            tok.contains(';')
+        }
+    }) {
+        return false;
+    }
+
+    let mut saw_text_favicon_target = false;
+    for pair in tokens.windows(2) {
+        let method =
+            pair[0].trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | '[' | '{' | '<' | '`'));
+        let is_http_verb = method.eq_ignore_ascii_case("GET")
+            || method.eq_ignore_ascii_case("HEAD")
+            || method.eq_ignore_ascii_case("POST")
+            || method.eq_ignore_ascii_case("PUT")
+            || method.eq_ignore_ascii_case("PATCH")
+            || method.eq_ignore_ascii_case("DELETE")
+            || method.eq_ignore_ascii_case("OPTIONS");
+        if is_http_verb {
+            let target = trim_token_punctuation(pair[1]);
+            if target.starts_with('/')
+                || target.starts_with("http://")
+                || target.starts_with("https://")
+            {
+                if !method.eq_ignore_ascii_case("GET") || !is_favicon_ico_url(target) {
+                    return false;
+                }
+                saw_text_favicon_target = true;
+            }
+        }
+    }
+
+    for tok in &tokens {
+        let stripped = trim_token_punctuation(tok);
+        if stripped.starts_with("http://")
+            || stripped.starts_with("https://")
+            || stripped.starts_with('/')
+        {
+            if !is_favicon_ico_url(stripped) {
+                return false;
+            }
+            saw_text_favicon_target = true;
+        }
+    }
+
+    known_url.is_some_and(is_favicon_ico_url) || saw_text_favicon_target
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -258,6 +365,8 @@ pub struct NetworkEntry {
     pub status: u16,
     pub resource_type: String,
     pub request_headers: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -619,5 +728,49 @@ mod tests {
             extract_http_error_status("Failed loading http://localhost/favicon.ico?v=404"),
             None
         );
+
+        // Sole GET /favicon.ico 404 helper: reject non-GET methods, mixed messages, and non-404s.
+        assert!(is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Not Found)",
+            Some("GET"),
+            Some("http://localhost:3000/favicon.ico"),
+            Some(404),
+        ));
+        assert!(is_sole_favicon_get_404_message(
+            "GET /favicon.ico returned HTTP 404",
+            None,
+            None,
+            None,
+        ));
+        assert!(!is_sole_favicon_get_404_message(
+            "POST /favicon.ico returned HTTP 404",
+            None,
+            None,
+            None,
+        ));
+        assert!(!is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Not Found)",
+            Some("POST"),
+            Some("http://localhost:3000/favicon.ico"),
+            Some(404),
+        ));
+        assert!(!is_sole_favicon_get_404_message(
+            "GET /favicon.ico returned HTTP 404; GET /app.js returned HTTP 404",
+            None,
+            None,
+            None,
+        ));
+        assert!(!is_sole_favicon_get_404_message(
+            "GET /favicon.ico returned HTTP 500",
+            Some("GET"),
+            Some("http://localhost:3000/favicon.ico"),
+            Some(404),
+        ));
+        assert!(!is_sole_favicon_get_404_message(
+            "GET /api?next=https://example.org/favicon.ico returned HTTP 404",
+            None,
+            None,
+            None,
+        ));
     }
 }

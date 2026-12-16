@@ -1515,22 +1515,26 @@ fn fake_broker_console_error_findings_include_scrubbed_urls_and_network_fallback
                 "http://alice:pw-secret@127.0.0.1:4173/missing.js?token=tok-secret&v=1#access_token=frag-secret"
                     .into(),
             ),
+            request_id: None,
         },
         ConsoleEntry {
             level: "error".into(),
             text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
                 .into(),
             url: None,
+            request_id: None,
         },
         ConsoleEntry {
             level: "error".into(),
             text: "Failed to load resource: net::ERR_FAILED".into(),
             url: None,
+            request_id: None,
         },
         ConsoleEntry {
             level: "error".into(),
             text: "TypeError: widget state is undefined".into(),
             url: None,
+            request_id: None,
         },
     ]);
     fake.set_network(vec![
@@ -1540,6 +1544,7 @@ fn fake_broker_console_error_findings_include_scrubbed_urls_and_network_fallback
             status: 404,
             resource_type: "other".into(),
             request_headers: Vec::new(),
+            request_id: None,
         },
         NetworkEntry {
             method: "GET".into(),
@@ -1548,6 +1553,7 @@ fn fake_broker_console_error_findings_include_scrubbed_urls_and_network_fallback
             status: 404,
             resource_type: "script".into(),
             request_headers: Vec::new(),
+            request_id: None,
         },
         NetworkEntry {
             method: "GET".into(),
@@ -1555,6 +1561,7 @@ fn fake_broker_console_error_findings_include_scrubbed_urls_and_network_fallback
             status: 404,
             resource_type: "script".into(),
             request_headers: Vec::new(),
+            request_id: None,
         },
         NetworkEntry {
             method: "POST".into(),
@@ -1562,6 +1569,7 @@ fn fake_broker_console_error_findings_include_scrubbed_urls_and_network_fallback
             status: 500,
             resource_type: "fetch".into(),
             request_headers: Vec::new(),
+            request_id: None,
         },
         NetworkEntry {
             method: "POST".into(),
@@ -1569,6 +1577,7 @@ fn fake_broker_console_error_findings_include_scrubbed_urls_and_network_fallback
             status: 502,
             resource_type: "fetch".into(),
             request_headers: Vec::new(),
+            request_id: None,
         },
     ]);
     let rt = fake_native_runtime(&h.base.join("native-console-url"), fake);
@@ -1647,7 +1656,8 @@ fn favicon_404_is_ignored_and_unresolved_url_less_404_stays_blocking() {
             level: "error".into(),
             text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
                 .into(),
-            url: Some("http://127.0.0.1:4173/favicon.ico".into()),
+            url: None,
+            request_id: Some("req-fav-1".into()),
         }]);
         fake.set_network(vec![NetworkEntry {
             method: "GET".into(),
@@ -1655,6 +1665,7 @@ fn favicon_404_is_ignored_and_unresolved_url_less_404_stays_blocking() {
             status: 404,
             resource_type: "other".into(),
             request_headers: Vec::new(),
+            request_id: Some("req-fav-1".into()),
         }]);
         let rt = fake_native_runtime(&h.base.join("native-favicon-only"), fake);
         let h = h.with_native(rt);
@@ -1700,6 +1711,7 @@ fn favicon_404_is_ignored_and_unresolved_url_less_404_stays_blocking() {
             text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
                 .into(),
             url: None,
+            request_id: None,
         }]);
         fake.set_network(vec![NetworkEntry {
             method: "GET".into(),
@@ -1707,6 +1719,7 @@ fn favicon_404_is_ignored_and_unresolved_url_less_404_stays_blocking() {
             status: 404,
             resource_type: "other".into(),
             request_headers: Vec::new(),
+            request_id: None,
         }]);
         let rt = fake_native_runtime(&h.base.join("native-unknown-404"), fake);
         let h = h.with_native(rt);

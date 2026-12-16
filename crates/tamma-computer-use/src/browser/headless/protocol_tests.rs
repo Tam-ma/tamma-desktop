@@ -403,6 +403,102 @@ fn log_entry_uses_real_http_status_and_keeps_favicon_500_with_404_in_query() {
 }
 
 #[test]
+fn log_entry_preserves_request_id_prevents_old_404_hiding_500_and_keeps_post_and_mixed() {
+    let (backend, worker) = tab_fixture();
+    let event = |method: &str, params: Value| CdpEvent {
+        method: method.into(),
+        session_id: Some("session".into()),
+        params,
+    };
+    backend
+        .with_tab("tab", |t| {
+            // 1. Out-of-order in the same ingest batch: Log.entryAdded arrives BEFORE
+            //    Network.requestWillBeSent / Network.responseReceived for GET /favicon.ico 404 -> dropped.
+            t.ingest(vec![
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","networkRequestId":"fav-ooo"}}),
+                ),
+                event(
+                    "Network.requestWillBeSent",
+                    json!({"requestId":"fav-ooo","type":"Other","request":{"method":"GET","url":"http://localhost/favicon.ico"}}),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({"requestId":"fav-ooo","type":"Other","response":{"url":"http://localhost/favicon.ico","status":404}}),
+                ),
+            ]);
+
+            // 2. Across separate ingest batches: Log.entryAdded with unknown networkRequestId
+            //    retains `request_id` so visual_verify can reconcile when Network arrives later.
+            t.ingest(vec![event(
+                "Log.entryAdded",
+                json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","networkRequestId":"fav-later"}}),
+            )]);
+
+            // 3. Prior /favicon.ico 404 MUST NOT suppress a later /favicon.ico HTTP 500 whose
+            //    console entry arrives BEFORE its Network.responseReceived(500).
+            t.ingest(vec![
+                event(
+                    "Network.requestWillBeSent",
+                    json!({"requestId":"fav-500-new","type":"Other","request":{"method":"GET","url":"http://localhost/favicon.ico"}}),
+                ),
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 500 (Internal Server Error)","url":"http://localhost/favicon.ico","networkRequestId":"fav-500-new"}}),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({"requestId":"fav-500-new","type":"Other","response":{"url":"http://localhost/favicon.ico","status":500}}),
+                ),
+            ]);
+
+            // 4. POST /favicon.ico 404 and mixed-failure message MUST NOT be suppressed.
+            t.ingest(vec![
+                event(
+                    "Network.requestWillBeSent",
+                    json!({"requestId":"fav-post","type":"Fetch","request":{"method":"POST","url":"http://localhost/favicon.ico"}}),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({"requestId":"fav-post","type":"Fetch","response":{"url":"http://localhost/favicon.ico","status":404}}),
+                ),
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","networkRequestId":"fav-post"}}),
+                ),
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"GET /favicon.ico returned HTTP 404; GET /app.js returned HTTP 404"}}),
+                ),
+            ]);
+            Ok(())
+        })
+        .unwrap();
+    let console = backend.console("tab").unwrap();
+    let network = backend.network("tab").unwrap();
+    drop(backend);
+    worker.join().unwrap();
+
+    assert_eq!(console.len(), 4, "{console:?}");
+    assert_eq!(console[0].request_id.as_deref(), Some("fav-later"));
+    assert_eq!(console[0].url, None);
+    assert!(console[1].text.contains("500"), "{console:?}");
+    assert_eq!(console[2].request_id.as_deref(), Some("fav-post"));
+    assert_eq!(
+        console[2].url.as_deref(),
+        Some("http://localhost/favicon.ico")
+    );
+    assert!(console[3].text.contains("/app.js"), "{console:?}");
+    assert!(
+        network
+            .iter()
+            .any(|n| n.request_id.as_deref() == Some("fav-ooo")),
+        "network entries must retain request_id: {network:?}"
+    );
+}
+
+#[test]
 fn screenshot_decode_errors_do_not_publish_a_capture() {
     for (image, hint) in [(json!({}), "data"), (json!({"data":"!"}), "invalid")] {
         let (backend, worker) = fixture_with_image(image);

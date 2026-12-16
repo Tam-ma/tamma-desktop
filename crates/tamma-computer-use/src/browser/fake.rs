@@ -512,16 +512,19 @@ impl BrowserBackend for FakeBrowserBackend {
                 level: "info".into(),
                 text: format!("loaded {}", t.url),
                 url: None,
+                request_id: None,
             },
             ConsoleEntry {
                 level: "error".into(),
                 text: "auth failed: Authorization: Bearer abc.def.ghi".into(),
                 url: None,
+                request_id: None,
             },
             ConsoleEntry {
                 level: "warning".into(),
                 text: "deprecated api".into(),
                 url: None,
+                request_id: None,
             },
         ])
     }
@@ -550,6 +553,7 @@ impl BrowserBackend for FakeBrowserBackend {
                     ("Authorization".into(), "Bearer abc123".into()),
                     ("Accept".into(), "application/json".into()),
                 ],
+                request_id: None,
             },
             NetworkEntry {
                 method: "GET".into(),
@@ -557,6 +561,7 @@ impl BrowserBackend for FakeBrowserBackend {
                 status: 200,
                 resource_type: "script".into(),
                 request_headers: Vec::new(),
+                request_id: None,
             },
             NetworkEntry {
                 method: "POST".into(),
@@ -564,6 +569,7 @@ impl BrowserBackend for FakeBrowserBackend {
                 status: 500,
                 resource_type: "fetch".into(),
                 request_headers: vec![("Cookie".into(), "session=1".into())],
+                request_id: None,
             },
         ])
     }

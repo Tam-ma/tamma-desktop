@@ -351,7 +351,7 @@ struct RequestMethodTracker {
     methods: HashMap<String, (u64, String, Option<String>)>,
     order: VecDeque<(u64, String)>,
     next_failed_seq: u64,
-    recent_failed_responses: HashMap<String, (u64, String, u16)>,
+    recent_failed_responses: HashMap<String, (u64, String, String, u16)>,
     failed_order: VecDeque<(u64, String)>,
 }
 
@@ -395,15 +395,19 @@ impl RequestMethodTracker {
         self.compact_order_if_needed();
     }
 
-    fn record_failed_response(&mut self, request_id: &str, url: &str, status: u16) {
+    fn record_failed_response(&mut self, request_id: &str, method: &str, url: &str, status: u16) {
         let url = url.trim();
         if url.is_empty() {
             return;
         }
+        let method = method.trim();
+        let method = if method.is_empty() { "GET" } else { method };
         let seq = self.next_failed_seq;
         self.next_failed_seq = self.next_failed_seq.wrapping_add(1);
-        self.recent_failed_responses
-            .insert(request_id.to_owned(), (seq, url.to_owned(), status));
+        self.recent_failed_responses.insert(
+            request_id.to_owned(),
+            (seq, method.to_owned(), url.to_owned(), status),
+        );
         self.failed_order.push_back((seq, request_id.to_owned()));
         while self.recent_failed_responses.len() > MAX_RECENT_FAILED_URLS {
             let Some((oldest_seq, oldest_id)) = self.failed_order.pop_front() else {
@@ -412,7 +416,7 @@ impl RequestMethodTracker {
             if self
                 .recent_failed_responses
                 .get(&oldest_id)
-                .is_some_and(|(current_seq, _, _)| *current_seq == oldest_seq)
+                .is_some_and(|(current_seq, _, _, _)| *current_seq == oldest_seq)
             {
                 self.recent_failed_responses.remove(&oldest_id);
             }
@@ -421,7 +425,7 @@ impl RequestMethodTracker {
             self.failed_order.retain(|(seq, id)| {
                 self.recent_failed_responses
                     .get(id)
-                    .is_some_and(|(current_seq, _, _)| current_seq == seq)
+                    .is_some_and(|(current_seq, _, _, _)| current_seq == seq)
             });
         }
     }
@@ -432,10 +436,17 @@ impl RequestMethodTracker {
             .map(|(_, method, _)| method.as_str())
     }
 
+    fn method(&self, request_id: &str) -> Option<&str> {
+        self.recent_failed_responses
+            .get(request_id)
+            .map(|(_, method, _, _)| method.as_str())
+            .or_else(|| self.get(request_id))
+    }
+
     fn url(&self, request_id: &str) -> Option<&str> {
         self.recent_failed_responses
             .get(request_id)
-            .map(|(_, url, _)| url.as_str())
+            .map(|(_, _, url, _)| url.as_str())
             .or_else(|| {
                 self.methods
                     .get(request_id)
@@ -446,7 +457,7 @@ impl RequestMethodTracker {
     fn failed_status(&self, request_id: &str) -> Option<u16> {
         self.recent_failed_responses
             .get(request_id)
-            .map(|(_, _, status)| *status)
+            .map(|(_, _, _, status)| *status)
     }
 
     fn remove(&mut self, request_id: &str) -> Option<String> {
@@ -508,7 +519,7 @@ impl TabSessionRef<'_> {
             if status >= 400 {
                 if let Some(id) = req_id {
                     self.request_methods
-                        .record_failed_response(id, &url, status);
+                        .record_failed_response(id, &method, &url, status);
                 }
             }
             self.network.push(NetworkEntry {
@@ -517,11 +528,13 @@ impl TabSessionRef<'_> {
                 status,
                 resource_type,
                 request_headers: Vec::new(),
+                request_id: non_empty_url(req_id),
             });
         }
     }
 
     fn ingest(&mut self, events: Vec<CdpEvent>) {
+        let start_console_len = self.console.len();
         for ev in events {
             if ev.session_id.as_deref() != Some(self.session_id) {
                 continue;
@@ -565,6 +578,7 @@ impl TabSessionRef<'_> {
                             level: level.to_owned(),
                             text,
                             url,
+                            request_id: None,
                         });
                     }
                 }
@@ -581,40 +595,38 @@ impl TabSessionRef<'_> {
                         level: "error".to_owned(),
                         text,
                         url,
+                        request_id: None,
                     });
                 }
                 "Log.entryAdded" => {
                     let entry = &ev.params["entry"];
                     let level = entry["level"].as_str().unwrap_or("info");
                     let text = entry["text"].as_str().unwrap_or_default();
-                    let network_req_id = entry["networkRequestId"].as_str();
+                    let network_req_id = non_empty_url(entry["networkRequestId"].as_str());
+                    let known_method = network_req_id
+                        .as_deref()
+                        .and_then(|id| self.request_methods.method(id));
                     let network_req_url = network_req_id
+                        .as_deref()
                         .and_then(|id| self.request_methods.url(id))
                         .map(str::to_owned);
                     let url = non_empty_url(entry["url"].as_str())
                         .or(network_req_url)
                         .or_else(|| first_frame_url(&entry["stackTrace"]));
-                    // Use the real HTTP status from Network.responseReceived when available,
-                    // falling back to a URL-aware status parse so digits in query parameters
-                    // (e.g. `/favicon.ico?v=4041` returning 500) never suppress non-404 errors.
-                    let real_status = network_req_id
-                        .and_then(|id| self.request_methods.failed_status(id))
-                        .or_else(|| {
-                            url.as_deref().and_then(|u| {
-                                self.network
-                                    .iter()
-                                    .rev()
-                                    .find(|n| n.url == u && n.status >= 400)
-                                    .map(|n| n.status)
-                            })
-                        });
-                    let resolved_status =
-                        real_status.or_else(|| super::backend::extract_http_error_status(text));
-                    // Ignore automatic browser /favicon.ico 404 probes on local dev servers.
-                    let is_favicon_probe = url
+                    // Only look up real HTTP status by exact `networkRequestId` — never fall back
+                    // to an older network response for the same URL, so a prior 404 can never
+                    // suppress a later HTTP 500.
+                    let known_status = network_req_id
                         .as_deref()
-                        .is_some_and(super::backend::is_favicon_ico_url)
-                        && resolved_status == Some(404);
+                        .and_then(|id| self.request_methods.failed_status(id));
+                    // Suppress only automatic browser GET /favicon.ico 404 probes when the whole
+                    // message is about that probe.
+                    let is_favicon_probe = super::backend::is_sole_favicon_get_404_message(
+                        text,
+                        known_method,
+                        url.as_deref(),
+                        known_status,
+                    );
                     if !text.is_empty() && !is_favicon_probe {
                         self.console.push(ConsoleEntry {
                             level: if level == "error" {
@@ -624,6 +636,7 @@ impl TabSessionRef<'_> {
                             },
                             text: text.to_owned(),
                             url,
+                            request_id: network_req_id,
                         });
                     }
                 }
@@ -660,8 +673,8 @@ impl TabSessionRef<'_> {
                     );
                 }
                 "Network.loadingFailed" => {
-                    let method = ev.params["requestId"]
-                        .as_str()
+                    let req_id_str = ev.params["requestId"].as_str();
+                    let method = req_id_str
                         .and_then(|req_id| {
                             self.in_flight.remove(req_id);
                             self.request_methods.remove(req_id)
@@ -678,6 +691,7 @@ impl TabSessionRef<'_> {
                         status: 0,
                         resource_type: rtype,
                         request_headers: Vec::new(),
+                        request_id: non_empty_url(req_id_str),
                     });
                 }
                 "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {
@@ -689,6 +703,30 @@ impl TabSessionRef<'_> {
                     }
                 }
                 _ => {}
+            }
+        }
+
+        // Reconcile any newly-appended console entries from this batch whose `networkRequestId`
+        // arrived before its `Network.requestWillBeSent` / `Network.responseReceived` events.
+        if self.console.len() > start_console_len {
+            let tail = self.console.split_off(start_console_len);
+            for mut entry in tail {
+                if let Some(req_id) = entry.request_id.as_deref() {
+                    let known_method = self.request_methods.method(req_id);
+                    let known_status = self.request_methods.failed_status(req_id);
+                    if entry.url.is_none() {
+                        entry.url = self.request_methods.url(req_id).map(str::to_owned);
+                    }
+                    if super::backend::is_sole_favicon_get_404_message(
+                        &entry.text,
+                        known_method,
+                        entry.url.as_deref(),
+                        known_status,
+                    ) {
+                        continue;
+                    }
+                }
+                self.console.push(entry);
             }
         }
     }

@@ -935,6 +935,14 @@ impl BrowserBroker {
                         {
                             row["url"] = json!(strip_url_credentials(url));
                         }
+                        if let Some(req_id) = e
+                            .request_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                        {
+                            row["request_id"] = json!(req_id);
+                        }
                         row
                     })
                     .collect();
@@ -975,13 +983,22 @@ impl BrowserBroker {
                     .skip(filter.offset.unwrap_or(0))
                     .take(limit)
                     .map(|e| {
-                        json!({
+                        let mut row = json!({
                             "method": e.method,
                             "url": strip_url_credentials(&e.url),
                             "status": e.status,
                             "resource_type": e.resource_type,
                             "request_headers": redact_headers(&e.request_headers),
-                        })
+                        });
+                        if let Some(req_id) = e
+                            .request_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                        {
+                            row["request_id"] = json!(req_id);
+                        }
+                        row
                     })
                     .collect();
                 Ok(json!({"entries": entries}))
