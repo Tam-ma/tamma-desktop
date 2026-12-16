@@ -935,7 +935,8 @@ print(json.dumps({
         (outcome, gated)
     };
 
-    // Turn 1 (implementer): completes handshake via `ls`, then runs `node t.js` at level 40.
+    // Turn 1 (implementer): completes THIS turn's wrapper handshake via `ls`, then runs `node t.js`
+    // at level 40 with zero gates.
     let (out1, gated1) = run_step(Role::Implementer, "handshake");
     assert!(!gated1, "implementer opened a gate for confined node t.js");
     assert_eq!(out1.status, CallStatus::Succeeded, "{out1:?}");
@@ -943,12 +944,20 @@ print(json.dumps({
     assert_eq!(body1["has_prefix"], json!(true), "{body1}");
     assert_eq!(body1["node_behavior"], json!("allow"), "{body1}");
 
-    // Turn 2 (repairer): same unchanged Claude binary immediately runs `node t.js` as its first
-    // Bash call — pre-verified on the same CommandSandbox, still level 40 with zero gates.
-    let (out2, gated2) = run_step(Role::Repairer, "direct");
-    assert!(!gated2, "repairer opened a gate for confined node t.js");
-    assert_eq!(out2.status, CallStatus::Succeeded, "{out2:?}");
-    let body2: Value = serde_json::from_slice(&out2.artifacts[0].bytes).unwrap();
-    assert_eq!(body2["has_prefix"], json!(true), "{body2}");
-    assert_eq!(body2["node_behavior"], json!("allow"), "{body2}");
+    // Turn 2 (repairer, same binary, no handshake in this turn): must NOT reuse Turn 1's handshake
+    // credit — `node t.js` opens a gate until the current turn proves confinement.
+    let (_out2, gated2) = run_step(Role::Repairer, "direct");
+    assert!(
+        gated2,
+        "repairer without its own wrapper handshake must not inherit Turn 1's credit"
+    );
+
+    // Turn 3 (repairer, completing its own live wrapper handshake): `node t.js` lands at level 40
+    // with zero gates.
+    let (out3, gated3) = run_step(Role::Repairer, "handshake");
+    assert!(!gated3, "repairer with its own handshake opened a gate");
+    assert_eq!(out3.status, CallStatus::Succeeded, "{out3:?}");
+    let body3: Value = serde_json::from_slice(&out3.artifacts[0].bytes).unwrap();
+    assert_eq!(body3["has_prefix"], json!(true), "{body3}");
+    assert_eq!(body3["node_behavior"], json!("allow"), "{body3}");
 }

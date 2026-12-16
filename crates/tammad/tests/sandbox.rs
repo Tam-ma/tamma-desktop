@@ -1122,13 +1122,12 @@ print(json.dumps({
     assert_eq!(asked, vec!["req-inline".to_owned()]);
 }
 
-/// Once a Claude binary proves it honors `CLAUDE_CODE_SHELL_PREFIX` on an earlier turn, a
-/// subsequent turn running that exact unchanged binary starts with `sandbox_verified = true`,
-/// so its very first `shell.run.local` command auto-allows at dial 75 without asking. If the
-/// binary on disk changes, a fresh live handshake is required again.
+/// Confinement credit (`sandbox_verified`) must come strictly from the current turn's own live
+/// wrapper handshake: neither a subsequent turn on the same account/binary nor a different account
+/// sharing the binary may inherit an earlier turn's handshake credit.
 #[cfg(target_os = "macos")]
 #[test]
-fn verified_claude_binary_starts_sandbox_verified_on_subsequent_turns_until_changed() {
+fn subsequent_turn_and_other_account_require_own_live_handshake() {
     use std::os::unix::fs::PermissionsExt;
 
     let f = SandboxFixture::new();
@@ -1142,9 +1141,9 @@ fn verified_claude_binary_starts_sandbox_verified_on_subsequent_turns_until_chan
     );
 
     let bin_dir = tempfile::tempdir().unwrap();
-    let fake_claude = bin_dir.path().join("fake-claude-multi-turn");
+    let fake_claude = bin_dir.path().join("fake-claude-per-turn");
     // When the prompt contains "handshake", run `ls` through `$CLAUDE_CODE_SHELL_PREFIX` first;
-    // otherwise immediately request `python3 -c 'print(42)'` as the very first Bash command.
+    // otherwise immediately request `python3 -c 'print(42)'` without a live handshake in this turn.
     let script = r#"#!/usr/bin/env python3
 import json, os, subprocess, sys
 
@@ -1175,7 +1174,7 @@ print(json.dumps({
     "type": "result",
     "subtype": "success",
     "is_error": False,
-    "session_id": "sess-multi",
+    "session_id": "sess-per-turn",
     "result": json.dumps({"inline_behavior": inline_behavior}),
 }), flush=True)
 "#;
@@ -1183,10 +1182,10 @@ print(json.dumps({
     std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let (hub, turns) = open_hub_with_sandbox(&f, Some(sb), Vec::new());
-    register_claude_account(&hub, "claude-multi", &fake_claude);
+    register_claude_account(&hub, "claude-acct-a", &fake_claude);
 
-    // Turn 1 completes the live wrapper-seen handshake and allows inline code.
-    let mut turn1 = make_turn_spec(&f, "wf-multi-1", 75);
+    // Turn 1 on account A: completes this turn's live wrapper handshake, then auto-allows inline code.
+    let mut turn1 = make_turn_spec(&f, "wf-pt-1", 75);
     turn1.input = "run handshake".into();
     let (res1, asked1) = run_owned_denying_asks(&turns, &hub, turn1);
     assert_eq!(res1["status"], json!("completed"), "{res1}");
@@ -1194,19 +1193,23 @@ print(json.dumps({
     let out1: Value = serde_json::from_str(res1["output"].as_str().unwrap()).unwrap();
     assert_eq!(out1["inline_behavior"], json!("allow"), "{out1}");
 
-    // Turn 2 (exact same binary, no prior `ls`) immediately allows inline code on its first call.
-    let mut turn2 = make_turn_spec(&f, "wf-multi-2", 75);
+    // Turn 2 on the same account & binary without its own handshake must NOT reuse Turn 1's credit.
+    let mut turn2 = make_turn_spec(&f, "wf-pt-2", 75);
     turn2.input = "direct".into();
     let (res2, asked2) = run_owned_denying_asks(&turns, &hub, turn2);
     assert_eq!(res2["status"], json!("completed"), "{res2}");
-    assert!(asked2.is_empty(), "turn 2 should not ask: {asked2:?}");
     let out2: Value = serde_json::from_str(res2["output"].as_str().unwrap()).unwrap();
-    assert_eq!(out2["inline_behavior"], json!("allow"), "{out2}");
+    assert_eq!(
+        out2["inline_behavior"],
+        json!("deny"),
+        "a new turn must not inherit an earlier turn's handshake credit: {out2}"
+    );
+    assert_eq!(asked2, vec!["req-inline".to_owned()]);
 
-    // Modifying the binary on disk invalidates its identity; an un-handshaked turn asks again.
-    std::fs::write(&fake_claude, format!("{script}\n# changed\n")).unwrap();
-    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut turn3 = make_turn_spec(&f, "wf-multi-3", 75);
+    // Turn 3 on a second account (separate isolated home) sharing the binary must also require
+    // its own live handshake before getting sandbox_verified credit.
+    register_claude_account(&hub, "claude-acct-b", &fake_claude);
+    let mut turn3 = make_turn_spec(&f, "wf-pt-3", 75);
     turn3.input = "direct".into();
     let (res3, asked3) = run_owned_denying_asks(&turns, &hub, turn3);
     assert_eq!(res3["status"], json!("completed"), "{res3}");
@@ -1214,7 +1217,7 @@ print(json.dumps({
     assert_eq!(
         out3["inline_behavior"],
         json!("deny"),
-        "a modified binary must complete a fresh wrapper handshake: {out3}"
+        "account B must not inherit account A's handshake credit: {out3}"
     );
     assert_eq!(asked3, vec!["req-inline".to_owned()]);
 }

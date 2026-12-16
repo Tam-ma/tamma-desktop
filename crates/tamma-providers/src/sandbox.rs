@@ -76,40 +76,6 @@ const CONFINED_ENV_ALLOWLIST: &[&str] = &[
     "NPM_CONFIG_PREFIX",
 ];
 
-/// Exact identity of a provider binary whose `CLAUDE_CODE_SHELL_PREFIX` sandbox handshake
-/// completed on an earlier turn of this daemon. If the file on disk is replaced or modified,
-/// the identity changes and a fresh live handshake is required.
-#[cfg(unix)]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct BinaryIdentity {
-    path: PathBuf,
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime_secs: i64,
-    mtime_nanos: i64,
-}
-
-#[cfg(unix)]
-impl BinaryIdentity {
-    pub fn from_path(path: &Path) -> Option<Self> {
-        use std::os::unix::fs::MetadataExt;
-        let canonical = std::fs::canonicalize(path).ok()?;
-        let meta = std::fs::metadata(&canonical).ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        Some(Self {
-            path: canonical,
-            dev: meta.dev(),
-            ino: meta.ino(),
-            len: meta.len(),
-            mtime_secs: meta.mtime(),
-            mtime_nanos: meta.mtime_nsec(),
-        })
-    }
-}
-
 /// A startup-verified OS command sandbox owned by the daemon and shared with `ProviderHub`.
 #[derive(Debug, Clone)]
 pub struct CommandSandbox {
@@ -117,8 +83,6 @@ pub struct CommandSandbox {
     probe: PathBuf,
     state_root: PathBuf,
     home: PathBuf,
-    #[cfg(unix)]
-    verified_shell_prefix_binaries: Arc<Mutex<std::collections::HashSet<BinaryIdentity>>>,
 }
 
 impl CommandSandbox {
@@ -136,37 +100,7 @@ impl CommandSandbox {
             probe,
             state_root,
             home,
-            #[cfg(unix)]
-            verified_shell_prefix_binaries: Arc::new(Mutex::new(std::collections::HashSet::new())),
         })
-    }
-
-    /// Whether `binary` already completed a live `CLAUDE_CODE_SHELL_PREFIX` wrapper handshake on
-    /// an earlier turn of this sandbox without a confinement failure.
-    #[cfg(unix)]
-    pub fn is_shell_prefix_binary_verified(&self, binary: &BinaryIdentity) -> bool {
-        self.verified_shell_prefix_binaries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(binary)
-    }
-
-    /// Records `binary` as having completed a live `CLAUDE_CODE_SHELL_PREFIX` wrapper handshake.
-    #[cfg(unix)]
-    pub fn record_verified_shell_prefix_binary(&self, binary: BinaryIdentity) {
-        self.verified_shell_prefix_binaries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(binary);
-    }
-
-    /// Drops `binary` from the verified set (for example after a confinement failure latched).
-    #[cfg(unix)]
-    pub fn unverify_shell_prefix_binary(&self, binary: &BinaryIdentity) {
-        self.verified_shell_prefix_binaries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(binary);
     }
 
     /// Which OS confinement backend passed the self-test.
@@ -866,53 +800,6 @@ impl TurnSandboxController {
         seen_marker_id: Option<MarkerIdentity>,
         seen_nonce: String,
     ) -> ActiveSandboxGuard {
-        self.activate_inner(
-            receipt,
-            failure_marker,
-            failure_marker_id,
-            seen_marker,
-            seen_marker_id,
-            seen_nonce,
-            false,
-        )
-    }
-
-    /// Like [`Self::activate`], for a subsequent turn running the exact same unchanged provider
-    /// binary that already proved it honors `CLAUDE_CODE_SHELL_PREFIX` on an earlier turn of this
-    /// sandbox. The fresh per-turn launcher and `failure_marker` remain armed, so any confinement
-    /// failure still latches `is_verified()` to `false` immediately.
-    #[cfg(unix)]
-    pub fn activate_preverified(
-        self: &Arc<Self>,
-        receipt: Confined,
-        failure_marker: PathBuf,
-        failure_marker_id: Option<MarkerIdentity>,
-        seen_marker: PathBuf,
-        seen_marker_id: Option<MarkerIdentity>,
-        seen_nonce: String,
-    ) -> ActiveSandboxGuard {
-        self.activate_inner(
-            receipt,
-            failure_marker,
-            failure_marker_id,
-            seen_marker,
-            seen_marker_id,
-            seen_nonce,
-            true,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn activate_inner(
-        self: &Arc<Self>,
-        receipt: Confined,
-        failure_marker: PathBuf,
-        failure_marker_id: Option<MarkerIdentity>,
-        seen_marker: PathBuf,
-        seen_marker_id: Option<MarkerIdentity>,
-        seen_nonce: String,
-        preverified: bool,
-    ) -> ActiveSandboxGuard {
         let verified_fail_id = match inspect_failure_marker(&failure_marker, failure_marker_id) {
             MarkerCheck::Clean(id) => Some(id),
             MarkerCheck::Tripped(_) => None,
@@ -930,9 +817,6 @@ impl TurnSandboxController {
                 inner.seen_marker_id = Some(seen_id);
                 inner.seen_nonce = Some(seen_nonce);
                 self.active.store(true, Ordering::SeqCst);
-                if preverified {
-                    self.wrapper_seen.store(true, Ordering::SeqCst);
-                }
             } else {
                 self.latched_failed.store(true, Ordering::SeqCst);
                 self.active.store(false, Ordering::SeqCst);
