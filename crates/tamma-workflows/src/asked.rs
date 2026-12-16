@@ -2119,9 +2119,14 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         words.iter().any(|w| marks_exact(w))
             || raw.to_lowercase().contains("character for character")
     };
+    // A bare number (`200`, `1.09`) is a status code or a field value, not a display string:
+    // only a mark ("exactly", "verbatim") asks for it, never an output word alone ("returns
+    // `200`"). Tabby i33b: AC-5's `200`, `400` and `404` failed the exact-strings check in
+    // every round, each round re-running their mutations.
+    let number = is_bare_number(exact);
     if lead.is_some_and(|l| {
         let ws = lower_words(l);
-        asks_output(&ws, true) || marked(&ws, l)
+        (!number && asks_output(&ws, true)) || marked(&ws, l)
     }) {
         return true;
     }
@@ -2168,6 +2173,9 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
                 .starts_with("character for character")
         {
             return true;
+        }
+        if number {
+            continue;
         }
         // The output word must govern it: it is in the string's own clause.
         let turns = clause_turns(&text[start..stop], at - start, end - start);
@@ -2228,6 +2236,18 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         }
     }
     !found
+}
+
+/// Whether `exact` is a bare number: an optional `-`, digits, and at most one `.` between
+/// digits ("200", "-3", "1.09"). A sign, unit, separator or letter makes it a display string
+/// ("$54.25", "10%", "1,300", "3 items").
+fn is_bare_number(exact: &str) -> bool {
+    let digits = exact.strip_prefix('-').unwrap_or(exact);
+    let mut parts = digits.split('.');
+    let whole = parts.next().unwrap_or_default();
+    let frac = parts.next();
+    let all_digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    parts.next().is_none() && all_digits(whole) && frac.is_none_or(all_digits)
 }
 
 /// Whether `exact` is a command a person runs: a known runner, then at least one argument
@@ -3782,6 +3802,33 @@ mod tests {
             "Saving fails: the dialog shows `Error 7`.",
         ] {
             assert!(to_show(text).is_empty(), "{text}: {:?}", to_show(text));
+        }
+        // A bare number is a status code or a field value: an output word does not ask for it,
+        // a mark does. Tabby i33b: AC-5's `200`, `400` and `404` failed every round.
+        let ac5 = "## Acceptance criteria\n- AC-5: `PATCH /api/groups/:id/expenses/:expenseId` with a valid correction such as `{ \"rate\": \"1.09\" }` returns `200` with the expense recalculated, returns `400` for a USD expense and returns `404` for an unknown group or expense.\n- AC-6: The list shows `€50.00 → $54.25` and the total shows `3`.\n- AC-7: It prints exactly `42`.\n";
+        assert_eq!(
+            exact_to_show(&Ledger::default(), Some(ac5)),
+            [
+                ("€50.00 → $54.25".to_owned(), "AC-6".to_owned()),
+                ("42".to_owned(), "AC-7".to_owned()),
+            ]
+        );
+        assert!(asks_to_show(Some("Print these exactly:"), "`200`", "200"));
+        assert!(!asks_to_show(Some("It returns:"), "`200`", "200"));
+        for (exact, bare) in [
+            ("200", true),
+            ("-3", true),
+            ("1.09", true),
+            ("1.", false),
+            (".5", false),
+            ("1.0.9", false),
+            ("$54.25", false),
+            ("10%", false),
+            ("1,300", false),
+            ("3 items", false),
+            ("", false),
+        ] {
+            assert_eq!(is_bare_number(exact), bare, "{exact}");
         }
         // The accepted criteria count the same way.
         let doc = "## Acceptance criteria\n- AC-1: Shows readiness as 'ready: yes'.\n- AC-2: `npm test` passes.\n";
