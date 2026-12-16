@@ -191,6 +191,8 @@ enum Fault {
     DirectWrite,
     /// Removing a temporary file.
     Unlink,
+    /// Removing a new file whose write in place failed.
+    CleanUp,
 }
 
 #[cfg(test)]
@@ -586,7 +588,7 @@ impl<'a> WriteLog<'a> {
         });
         match linked {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(Refused::Exists),
-            Err(_) if unlinkable => Self::write_in_place(&dir.join(name), bytes)?,
+            Err(_) if unlinkable => self.write_in_place(&dir.join(name), &folders, name, bytes)?,
             other => other?,
         }
         self.record_doc_write(change)?;
@@ -596,8 +598,15 @@ impl<'a> WriteLog<'a> {
     /// A new file written in place, for a disk without hard links: created with `create_new`
     /// (which refuses anything already there, a link included, so it never follows one),
     /// written and synced. If writing fails, the file it just created is removed before the
-    /// error returns, so no partial file is left.
-    fn write_in_place(target: &Path, bytes: &[u8]) -> Result<(), Refused> {
+    /// error returns, so no partial file is left; if it cannot be removed, it is kept in
+    /// [`WriteLog::stray`] and named by the rollback, as a temporary file is.
+    fn write_in_place(
+        &mut self,
+        target: &Path,
+        folders: &[String],
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(), Refused> {
         let mut out = match OpenOptions::new().write(true).create_new(true).open(target) {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(Refused::Exists),
             other => other?,
@@ -607,7 +616,12 @@ impl<'a> WriteLog<'a> {
             .and_then(|()| out.sync_all());
         if let Err(e) = written {
             drop(out);
-            let _ = std::fs::remove_file(target);
+            match fault(Fault::CleanUp).and_then(|()| std::fs::remove_file(target)) {
+                Err(gone) if gone.kind() != std::io::ErrorKind::NotFound => {
+                    self.stray.push(joined(folders, name));
+                }
+                _ => {}
+            }
             return Err(e.into());
         }
         Ok(())
@@ -717,10 +731,11 @@ impl<'a> WriteLog<'a> {
     /// is kept and named. If anything was written it records one [`ROLLED_BACK_EVENT`] (every
     /// path written, the failure's code, what was undone and kept) and drops the recorded
     /// hashes of the files it undid, in one transaction. A step whose check refused wrote
-    /// nothing and records nothing here.
+    /// nothing and records nothing here; a file it could not remove (see
+    /// [`WriteLog::stray`]) counts as written, even before anything was recorded.
     pub(crate) fn roll_back(&mut self, root: &Path, code: &str) -> RolledBack {
         let mut done = RolledBack::default();
-        if self.wrote.is_empty() {
+        if self.wrote.is_empty() && self.stray.is_empty() {
             return done;
         }
         let written = self.paths();
@@ -1511,6 +1526,47 @@ mod tests {
         assert_eq!(result, Err(Refused::Io));
         assert_eq!(tree(root), ["docs"]);
         assert!(log.wrote().is_empty());
+    }
+
+    #[test]
+    fn a_partial_file_in_place_that_cannot_be_removed_is_named_as_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        let mut log = WriteLog::detached();
+        let batch = files(&[("docs/a.md", "one")]);
+        let result = failing_all(&[Fault::Link, Fault::DirectWrite, Fault::CleanUp], || {
+            write_doc_files(root, &batch, never, &mut log)
+        });
+        assert_eq!(result, Err(Refused::Io));
+        // Never recorded as written, but left on disk: the rollback names it.
+        assert!(log.wrote().is_empty());
+        assert!(root.join("docs/a.md").is_file());
+        let done = log.roll_back(root, "TEST");
+        assert!(done.undone.is_empty(), "{done:?}");
+        assert_eq!(done.kept, ["docs/a.md"]);
+        assert!(root.join("docs/a.md").is_file());
+    }
+
+    #[test]
+    fn a_temporary_file_left_before_anything_was_recorded_is_still_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        let mut log = WriteLog::detached();
+        let batch = files(&[("docs/a.md", "one")]);
+        // The temporary file's write fails, and so does its removal.
+        let result = failing_all(&[Fault::Write, Fault::Unlink], || {
+            write_doc_files(root, &batch, never, &mut log)
+        });
+        assert_eq!(result, Err(Refused::Io));
+        assert!(log.wrote().is_empty());
+        let done = log.roll_back(root, "TEST");
+        assert_eq!(done.kept.len(), 1, "{done:?}");
+        assert!(
+            is_temp_name(done.kept[0].strip_prefix("docs/").unwrap()),
+            "{done:?}"
+        );
     }
 
     #[test]
