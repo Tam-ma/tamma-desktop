@@ -882,11 +882,18 @@ fn launcher_failure_latches_sandbox_unverified_mid_turn() {
         Some(guard.seen_marker_id()),
         guard.seen_nonce().to_owned(),
     );
-    // Before the wrapper actually executes a confined command, `is_verified()` stays `false`.
+    // Before the wrapper actually executes a confined command, `confinement()` reports `Pending`
+    // (never `Verified`), and the one-time pending handshake retry fires once.
+    assert_eq!(
+        ctl.confinement(),
+        tamma_providers::sandbox::TurnConfinement::Pending
+    );
     assert!(
         !ctl.is_verified(),
         "sandbox must stay unverified until the wrapper-seen handshake completes"
     );
+    assert!(ctl.take_pending_handshake_retry());
+    assert!(!ctl.take_pending_handshake_retry());
 
     // Running a benign confined command completes the live wrapper handshake.
     let ok = std::process::Command::new(guard.script_path())
@@ -895,13 +902,18 @@ fn launcher_failure_latches_sandbox_unverified_mid_turn() {
         .output()
         .unwrap();
     assert!(ok.status.success(), "{ok:?}");
+    assert_eq!(
+        ctl.confinement(),
+        tamma_providers::sandbox::TurnConfinement::Verified
+    );
     assert!(
         ctl.is_verified(),
         "sandbox should become verified after the wrapper-seen handshake"
     );
 
     // Invoking the launcher from an outside working folder fails closed (`ProgramRejected`)
-    // and writes the failure marker, immediately latching `ctl.is_verified()` to `false`.
+    // and writes the failure marker; a single `confinement()` call atomically returns `Failed`
+    // (never `Unsandboxed` or `Verified`).
     let out = std::process::Command::new(guard.script_path())
         .current_dir(&f.outside)
         .arg("echo should-not-run")
@@ -917,6 +929,10 @@ fn launcher_failure_latches_sandbox_unverified_mid_turn() {
             .unwrap()
             .is_empty(),
         "failure marker must contain a closed error code"
+    );
+    assert_eq!(
+        ctl.confinement(),
+        tamma_providers::sandbox::TurnConfinement::Failed
     );
     assert!(!ctl.is_verified());
     assert!(ctl.is_latched_failed());
@@ -1187,8 +1203,18 @@ print(json.dumps({
     // Turn 1 on account A: completes this turn's live wrapper handshake, then auto-allows inline code.
     let mut turn1 = make_turn_spec(&f, "wf-pt-1", 75);
     turn1.input = "run handshake".into();
+    turn1.model = Some(tamma_providers::hub::ModelPin {
+        instance_id: "claude-acct-a".into(),
+        model: String::new(),
+    });
+    turn1.strict_pin = true;
     let (res1, asked1) = run_owned_denying_asks(&turns, &hub, turn1);
     assert_eq!(res1["status"], json!("completed"), "{res1}");
+    assert_eq!(
+        res1["selected"]["instance_id"],
+        json!("claude-acct-a"),
+        "{res1}"
+    );
     assert!(asked1.is_empty(), "turn 1 should not ask: {asked1:?}");
     let out1: Value = serde_json::from_str(res1["output"].as_str().unwrap()).unwrap();
     assert_eq!(out1["inline_behavior"], json!("allow"), "{out1}");
@@ -1196,8 +1222,18 @@ print(json.dumps({
     // Turn 2 on the same account & binary without its own handshake must NOT reuse Turn 1's credit.
     let mut turn2 = make_turn_spec(&f, "wf-pt-2", 75);
     turn2.input = "direct".into();
+    turn2.model = Some(tamma_providers::hub::ModelPin {
+        instance_id: "claude-acct-a".into(),
+        model: String::new(),
+    });
+    turn2.strict_pin = true;
     let (res2, asked2) = run_owned_denying_asks(&turns, &hub, turn2);
     assert_eq!(res2["status"], json!("completed"), "{res2}");
+    assert_eq!(
+        res2["selected"]["instance_id"],
+        json!("claude-acct-a"),
+        "{res2}"
+    );
     let out2: Value = serde_json::from_str(res2["output"].as_str().unwrap()).unwrap();
     assert_eq!(
         out2["inline_behavior"],
@@ -1206,13 +1242,23 @@ print(json.dumps({
     );
     assert_eq!(asked2, vec!["req-inline".to_owned()]);
 
-    // Turn 3 on a second account (separate isolated home) sharing the binary must also require
-    // its own live handshake before getting sandbox_verified credit.
+    // Turn 3 explicitly pinned to a second account (separate isolated home) sharing the binary
+    // must select account B and also require its own live handshake before getting credit.
     register_claude_account(&hub, "claude-acct-b", &fake_claude);
     let mut turn3 = make_turn_spec(&f, "wf-pt-3", 75);
     turn3.input = "direct".into();
+    turn3.model = Some(tamma_providers::hub::ModelPin {
+        instance_id: "claude-acct-b".into(),
+        model: String::new(),
+    });
+    turn3.strict_pin = true;
     let (res3, asked3) = run_owned_denying_asks(&turns, &hub, turn3);
     assert_eq!(res3["status"], json!("completed"), "{res3}");
+    assert_eq!(
+        res3["selected"]["instance_id"],
+        json!("claude-acct-b"),
+        "{res3}"
+    );
     let out3: Value = serde_json::from_str(res3["output"].as_str().unwrap()).unwrap();
     assert_eq!(
         out3["inline_behavior"],

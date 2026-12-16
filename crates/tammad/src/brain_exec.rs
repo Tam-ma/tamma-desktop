@@ -530,23 +530,44 @@ Return a JSON object with:
         let execution = tamma_providers::driver::TurnExecutionContext::default()
             .with_sandbox_controller(turn_sandbox)
             .with_approvals(Arc::new(FnApprovals(move |request: &ApprovalRequest| {
-                let latched_failed = confined_turn.is_latched_failed();
-                let sandbox_verified = !latched_failed && confined_turn.is_verified();
-                let confinement = if latched_failed {
-                    CheckConfinement::SandboxFailed
-                } else if sandbox_verified {
-                    CheckConfinement::Sandboxed
-                } else {
-                    CheckConfinement::Unsandboxed
+                let turn_confinement = confined_turn.confinement();
+                let (sandbox_verified, confinement) = match turn_confinement {
+                    tamma_providers::sandbox::TurnConfinement::Verified => {
+                        (true, CheckConfinement::Sandboxed)
+                    }
+                    tamma_providers::sandbox::TurnConfinement::Failed => {
+                        (false, CheckConfinement::SandboxFailed)
+                    }
+                    tamma_providers::sandbox::TurnConfinement::Pending
+                    | tamma_providers::sandbox::TurnConfinement::Unsandboxed => {
+                        (false, CheckConfinement::Unsandboxed)
+                    }
                 };
-                let turn_policy = if sandbox_verified == policy.sandbox_verified {
-                    std::borrow::Cow::Borrowed(&policy)
-                } else {
-                    std::borrow::Cow::Owned(tamma_providers::approvals::ReadPolicy {
-                        sandbox_verified,
-                        ..policy.clone()
-                    })
-                };
+                let live_dial = workflows
+                    .upgrade()
+                    .map(|wf| wf.effective_dial())
+                    .unwrap_or(policy.dial);
+                let turn_policy =
+                    if sandbox_verified == policy.sandbox_verified && live_dial == policy.dial {
+                        std::borrow::Cow::Borrowed(&policy)
+                    } else {
+                        std::borrow::Cow::Owned(tamma_providers::approvals::ReadPolicy {
+                            dial: live_dial,
+                            sandbox_verified,
+                            ..policy.clone()
+                        })
+                    };
+                if turn_confinement == tamma_providers::sandbox::TurnConfinement::Pending {
+                    if let Some(deny) = pending_sandbox_handshake_deny(
+                        &turn_policy,
+                        scope.as_deref(),
+                        &cancel,
+                        request,
+                        &confined_turn,
+                    ) {
+                        return deny;
+                    }
+                }
                 decide_tool_call(
                     &workflows,
                     workflow.as_ref(),
@@ -2214,6 +2235,56 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             }
         })
     }
+}
+
+/// When a turn's sandbox wrapper is armed (`TurnConfinement::Pending`) but no Bash call has
+/// completed the live wrapper handshake yet, a direct-first project command (e.g. `node t.js`,
+/// level 85 unsandboxed vs 40 sandboxed) would otherwise open a person gate at dial 75 because
+/// the provider waits for approval before invoking the wrapper. Rather than granting unverified
+/// credit or blocking on a person, deny once per armed attempt with a short instruction to run
+/// `pwd` first (which auto-approves within the dial and completes the handshake) and retry.
+/// If the command is refused, still above the dial when sandboxed, or the one-time retry was
+/// already used, return `None` so normal gating runs.
+fn pending_sandbox_handshake_deny(
+    policy: &tamma_providers::approvals::ReadPolicy,
+    scope: Option<&std::path::Path>,
+    cancel: &tokio_util::sync::CancellationToken,
+    request: &ApprovalRequest,
+    controller: &tamma_providers::sandbox::TurnSandboxController,
+) -> Option<ApprovalDecision> {
+    if cancel.is_cancelled() || policy.sleep_refused(request) {
+        return None;
+    }
+    let canonical = tamma_providers::tool_actions::canonical(request);
+    if !matches!(canonical.tool_name.as_str(), "Bash" | "shell") || shell_without_command(request) {
+        return None;
+    }
+    let (_, unsandboxed_level) = shell_gate(policy, scope, request, CheckConfinement::Unsandboxed)?;
+    if unsandboxed_level <= policy.dial {
+        // Already auto-approved (e.g. `pwd`, `ls`): let it run immediately so it performs the
+        // live wrapper handshake.
+        return None;
+    }
+    let sandboxed_policy = tamma_providers::approvals::ReadPolicy {
+        sandbox_verified: true,
+        ..policy.clone()
+    };
+    let (_, sandboxed_level) = shell_gate(
+        &sandboxed_policy,
+        scope,
+        request,
+        CheckConfinement::Sandboxed,
+    )?;
+    if sandboxed_level > policy.dial {
+        // Still requires a person even inside the verified sandbox; ask immediately.
+        return None;
+    }
+    if !controller.take_pending_handshake_retry() {
+        return None;
+    }
+    Some(ApprovalDecision::deny(
+        "Sandbox not confirmed yet for this turn: run `pwd` first to confirm confinement, then retry.",
+    ))
 }
 
 /// One tool call of a Tamma AI step: refused outside its bounds, then put to the run's

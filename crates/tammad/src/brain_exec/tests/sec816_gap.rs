@@ -777,10 +777,12 @@ fn a_checks_policy_with_local_servers_is_the_agent_turns() {
 }
 
 /// End-to-end regression test for Bug 1: a Tamma AI step (`DaemonExecutor::provider_turn`)
-/// running on a confined Claude Code turn must propagate `TurnSandboxController::is_verified()`
+/// running on a confined Claude Code turn propagates `TurnSandboxController::confinement()`
 /// into `ReadPolicy.sandbox_verified` so `shell.run.local` commands inside the run folder land
-/// at level 40 (no gate at dial 75) on both the initial turn (after wrapper handshake) and a
-/// subsequent turn on the exact same binary (even as its very first Bash command).
+/// at level 40 (no gate at dial 75) after a live per-turn handshake. A direct-first project
+/// command while confinement is `Pending` gets a one-time deny telling the agent to run `pwd`
+/// first (zero person gates once it does), still opens a person gate if it retries without
+/// handshaking, and opens a person gate immediately on an unconfined turn.
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_confined_claude_brain_step_credits_sandbox_verified_for_project_commands() {
@@ -814,20 +816,44 @@ def ask_bash(req_id, tool_use_id, command):
         },
     }), flush=True)
     resp = json.loads(sys.stdin.readline())
-    return resp.get("response", {}).get("response", {}).get("behavior", "deny")
+    inner = resp.get("response", {}).get("response", {})
+    return inner.get("behavior", "deny"), inner.get("message", "")
 
-if "handshake" in prompt_line:
-    ls_behavior = ask_bash("req-ls", "tu-ls", "ls")
-    if ls_behavior == "allow" and prefix:
+out = {"has_prefix": bool(prefix)}
+
+if "direct-retry" in prompt_line:
+    first_b, first_msg = ask_bash("req-node-1", "tu-node-1", "node t.js")
+    out["first_behavior"] = first_b
+    out["first_message"] = first_msg
+    pwd_b, _ = ask_bash("req-pwd", "tu-pwd", "pwd")
+    out["pwd_behavior"] = pwd_b
+    if pwd_b == "allow" and prefix:
+        subprocess.run([prefix, "pwd"], capture_output=True, text=True)
+    retry_b, _ = ask_bash("req-node-2", "tu-node-2", "node t.js")
+    out["node_behavior"] = retry_b
+elif "direct-ignore" in prompt_line:
+    first_b, first_msg = ask_bash("req-node-1", "tu-node-1", "node t.js")
+    out["first_behavior"] = first_b
+    out["first_message"] = first_msg
+    # Ignore the nudge and retry without running `pwd`.
+    retry_b, _ = ask_bash("req-node-2", "tu-node-2", "node t.js")
+    out["node_behavior"] = retry_b
+elif "handshake" in prompt_line:
+    ls_b, _ = ask_bash("req-ls", "tu-ls", "ls")
+    if ls_b == "allow" and prefix:
         subprocess.run([prefix, "ls"], capture_output=True, text=True)
+    node_b, _ = ask_bash("req-node", "tu-node", "node t.js")
+    out["node_behavior"] = node_b
+else:
+    node_b, _ = ask_bash("req-node", "tu-node", "node t.js")
+    out["node_behavior"] = node_b
 
-node_behavior = ask_bash("req-node", "tu-node", "node t.js")
 print(json.dumps({
     "type": "result",
     "subtype": "success",
     "is_error": False,
     "session_id": "sess-brain-sb",
-    "result": json.dumps({"node_behavior": node_behavior, "has_prefix": bool(prefix)}),
+    "result": json.dumps(out),
 }), flush=True)
 "#;
     std::fs::write(&fake_claude, script).unwrap();
@@ -887,7 +913,7 @@ print(json.dumps({
     }
 
     let exec = DaemonExecutor::new(
-        Some(hub),
+        Some(hub.clone()),
         Some(run.wt.clone()),
         Arc::downgrade(&run.w.wf),
         Some(run.row.clone()),
@@ -944,20 +970,42 @@ print(json.dumps({
     assert_eq!(body1["has_prefix"], json!(true), "{body1}");
     assert_eq!(body1["node_behavior"], json!("allow"), "{body1}");
 
-    // Turn 2 (repairer, same binary, no handshake in this turn): must NOT reuse Turn 1's handshake
-    // credit — `node t.js` opens a gate until the current turn proves confinement.
-    let (_out2, gated2) = run_step(Role::Repairer, "direct");
+    // Turn 2 (repairer, direct-first project command): confinement is Pending, so the first
+    // `node t.js` gets a one-time deny asking the agent to run `pwd` (no person gate); after
+    // `pwd` triggers the live wrapper handshake, the retried `node t.js` lands at level 40
+    // with zero person gates.
+    let (out2, gated2) = run_step(Role::Repairer, "direct-retry");
     assert!(
-        gated2,
-        "repairer without its own wrapper handshake must not inherit Turn 1's credit"
+        !gated2,
+        "direct-first project command should not open a person gate after one-time pwd retry"
+    );
+    assert_eq!(out2.status, CallStatus::Succeeded, "{out2:?}");
+    let body2: Value = serde_json::from_slice(&out2.artifacts[0].bytes).unwrap();
+    assert_eq!(body2["first_behavior"], json!("deny"), "{body2}");
+    assert!(
+        body2["first_message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("pwd"),
+        "{body2}"
+    );
+    assert_eq!(body2["pwd_behavior"], json!("allow"), "{body2}");
+    assert_eq!(body2["node_behavior"], json!("allow"), "{body2}");
+
+    // Turn 3 (repairer, ignores the one-time pending nudge and retries without handshaking):
+    // still unverified, so the second attempt opens a person gate.
+    let (_out3, gated3) = run_step(Role::Repairer, "direct-ignore");
+    assert!(
+        gated3,
+        "retrying without completing the live handshake must open a person gate"
     );
 
-    // Turn 3 (repairer, completing its own live wrapper handshake): `node t.js` lands at level 40
-    // with zero gates.
-    let (out3, gated3) = run_step(Role::Repairer, "handshake");
-    assert!(!gated3, "repairer with its own handshake opened a gate");
-    assert_eq!(out3.status, CallStatus::Succeeded, "{out3:?}");
-    let body3: Value = serde_json::from_slice(&out3.artifacts[0].bytes).unwrap();
-    assert_eq!(body3["has_prefix"], json!(true), "{body3}");
-    assert_eq!(body3["node_behavior"], json!("allow"), "{body3}");
+    // Turn 4 (unconfined turn, no sandbox on hub): direct-first project command opens a person
+    // gate immediately (no pending-handshake retry).
+    hub.set_sandbox(None);
+    let (_out4, gated4) = run_step(Role::Repairer, "unconfined");
+    assert!(
+        gated4,
+        "an unconfined turn must immediately open a person gate for node t.js"
+    );
 }
