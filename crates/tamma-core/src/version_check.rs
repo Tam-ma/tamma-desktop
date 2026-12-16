@@ -55,7 +55,7 @@ mod tests {
     /// the `Error:` line, not the file path printed first.
     #[test]
     fn a_node_error_shows_its_message() {
-        let stderr = "file:///C:/Users/me/AppData/Roaming/npm/node_modules/@openai/codex/bin/codex.js:108\n  throw new Error(\n        ^\n\nError: Missing optional dependency @openai/codex-win32-x64. Reinstall Codex: npm install -g @openai/codex@latest\n    at findCodexExecutable (file:///C:/x/codex.js:108:9)\n\nNode.js v22.24.0\n";
+        let stderr = "file:///C:/npm-prefix/node_modules/@openai/codex/bin/codex.js:108\n  throw new Error(\n        ^\n\nError: Missing optional dependency @openai/codex-win32-x64. Reinstall Codex: npm install -g @openai/codex@latest\n    at findCodexExecutable (file:///C:/x/codex.js:108:9)\n\nNode.js v22.24.0\n";
         assert_eq!(
             failure_detail(Some(1), "", stderr),
             "`--version` failed (exit code 1): Error: Missing optional dependency @openai/codex-win32-x64. Reinstall Codex: npm install -g @openai/codex@latest"
