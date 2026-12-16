@@ -478,6 +478,20 @@ async fn confinement_decides_whether_an_unchanged_pin_stays_test_run() {
     std::fs::remove_file(run.wt.join("t.js")).unwrap();
     std::fs::write(run.wt.join("other.js"), "// untracked\n").unwrap();
     assert_eq!(gate(CheckConfinement::Unsandboxed), "shell.run.local");
+    // Back to the base, then an ignored file Git never reports as a change: still asks.
+    let git = tamma_git::Git::system().unwrap();
+    git.cmd(&run.wt)
+        .args(["checkout", "--", "t.js"])
+        .run()
+        .unwrap();
+    std::fs::remove_file(run.wt.join("other.js")).unwrap();
+    assert_eq!(gate(CheckConfinement::Unsandboxed), "test.run");
+    let exclude = run.repo.join(".git/info/exclude");
+    std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    std::fs::write(&exclude, "hidden.js\n").unwrap();
+    std::fs::write(run.wt.join("hidden.js"), "// the agent's ignored code\n").unwrap();
+    assert_eq!(gate(CheckConfinement::Unsandboxed), "shell.run.local");
+    assert_eq!(gate(CheckConfinement::Sandboxed), "test.run");
 }
 
 /// The local workflow engine's runner (debug and coding runs, the done checks, mutation

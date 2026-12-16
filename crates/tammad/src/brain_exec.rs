@@ -2317,9 +2317,12 @@ fn shell_gate(
     if winning.action_id != TEST_RUN {
         return Some((winning.action_id, winning.level));
     }
-    // Unconfined, agent-written code must not be able to run: the worktree is as at the base
-    // commit (`HEAD` there, nothing staged, changed or untracked, ignored files readable).
-    // Asked once per call, and only when it can matter.
+    // Unconfined, agent-written code must not be able to run: the worktree is exactly as at
+    // the base commit (`HEAD` there, nothing staged, changed or untracked) and holds no
+    // gitignored entries at all. A fresh checkout has none, and no baseline of them is kept
+    // for a run, so any ignored file (an installed `node_modules`, a file an agent wrote
+    // where Git does not look) could hold code a check loads: fail closed and ask. Asked once
+    // per call, and only when it can matter.
     let clean_at_base = std::cell::OnceCell::new();
     let confined_or_clean =
         |root: &Path, pin: &tamma_providers::project_checks::ProjectChecks| match confinement {
@@ -2328,7 +2331,7 @@ fn shell_gate(
             CheckConfinement::Unsandboxed => *clean_at_base.get_or_init(|| {
                 pin.base_oid.as_deref().is_some_and(|base| {
                     tamma_providers::project_checks::capture_clean_ignored_baseline(root, base)
-                        .is_some()
+                        .is_some_and(|ignored| ignored.is_empty())
                 })
             }),
         };
@@ -2366,7 +2369,7 @@ pub(crate) enum CheckConfinement {
     Sandboxed,
     /// The host has no sandbox that confines agent code (none passed its self-test, a driver
     /// that does not wrap its shell, or Windows): `test.run` only while the worktree is clean
-    /// at the base commit.
+    /// at the base commit and holds no gitignored entries.
     Unsandboxed,
     /// The host's sandbox could not confine this check: gated as the same command unconfirmed
     /// (`shell.run.local`), never `test.run`.

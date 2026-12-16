@@ -2487,6 +2487,7 @@ impl ProcessRunner {
     ///
     /// [`CommandSandbox::check_policy`]: tamma_providers::sandbox::CommandSandbox::check_policy
     #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
     pub fn run_confined(
         &self,
         sandbox: &tamma_providers::sandbox::CommandSandbox,
