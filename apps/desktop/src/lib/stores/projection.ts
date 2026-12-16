@@ -125,6 +125,7 @@ export const PROJECTED_TYPES = [
   "PROVIDER.QUOTA.EXHAUSTED",
   "PROVIDER.FAILOVER.SWITCHED",
   "PROVIDER_FAILOVER.QUOTA.FELL_BACK",
+  "PROVIDER_FAILOVER.RESTRICTIONS.SKIPPED",
   "CONTEXT_HANDOFF.PREPARE.SUCCEEDED",
   "PROVIDER.QUOTA.RECOVERED",
   "PROVIDER.LIMIT.NOTICE",
@@ -342,6 +343,18 @@ export function providerHealthText(v: unknown): string | null {
       const to = healthAccount(h["to"]);
       if (!to) return null;
       return i18n.t(str(h, "reason") === "preemptive" ? "providerHealth.chat.movedNearly" : "providerHealth.chat.movedErrors", { from: account, to });
+    }
+    case "restrictions_skipped": {
+      const to = healthAccount(h["to"]);
+      if (!to) return null;
+      const fromModel = str(h, "fromModel");
+      const toModel = str(h, "toModel");
+      const role = str(h, "role");
+      const fromLabel = fromModel ? `${account} (${fromModel})` : account;
+      const toLabel = toModel ? `${to} (${toModel})` : to;
+      return role
+        ? i18n.t("providerHealth.chat.restrictionsSkippedRole", { from: fromLabel, to: toLabel, role })
+        : i18n.t("providerHealth.chat.restrictionsSkipped", { from: fromLabel, to: toLabel });
     }
     default:
       return null;
@@ -1682,7 +1695,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!from || !to) return;
       setStatus(state, from, "standby");
       setStatus(state, to, "active");
-      failover(state, ev, from, to, oneOf(p["kind"] ?? p["reason"], ["preemptive", "exhausted", "recovered", "manual", "error"] as const) ?? "manual", str(p, "task") ?? "");
+      failover(state, ev, from, to, oneOf(p["kind"] ?? p["reason"], ["preemptive", "exhausted", "recovered", "manual", "error", "restrictions_unenforced"] as const) ?? "manual", str(p, "task") ?? "");
       syncQuotaPill(state);
       return;
     }
@@ -1700,6 +1713,13 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const reason: FailoverReason = p["mode"] === "accepted" ? "manual" : out ? "exhausted" : "preemptive";
       failover(state, ev, from, to, reason, str(p, "task") ?? "", true);
       syncQuotaPill(state);
+      return;
+    }
+    case "PROVIDER_FAILOVER.RESTRICTIONS.SKIPPED": {
+      const from = str(p, "fromAccountId");
+      const to = str(p, "toAccountId");
+      if (!from || !to || from === to) return;
+      failover(state, ev, from, to, "restrictions_unenforced", str(p, "task") ?? "", true);
       return;
     }
     case "CONTEXT_HANDOFF.PREPARE.SUCCEEDED": {

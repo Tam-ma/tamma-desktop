@@ -682,7 +682,7 @@ export interface ModelTier {
   models: string[];
 }
 
-export type FailoverReason = "preemptive" | "exhausted" | "recovered" | "manual" | "error";
+export type FailoverReason = "preemptive" | "exhausted" | "recovered" | "manual" | "error" | "restrictions_unenforced";
 
 export interface FailoverEntry {
   id: string;

@@ -164,3 +164,38 @@ fn the_last_state_of_every_account_is_kept_for_a_restart() {
         ]
     );
 }
+
+#[test]
+fn restrictions_skipped_posts_plain_notice_and_dedupes_across_roles() {
+    let h = Harness::new();
+    let wf = h.open();
+    chat(&h, &wf, "proj");
+    let planner = ProviderNotice::RestrictionsSkipped {
+        from: named("codex"),
+        from_model: "gpt-6.2-astra".into(),
+        to: named("claude-Hamza"),
+        to_model: "opus".into(),
+        role: "planner".into(),
+    };
+    let implementer = ProviderNotice::RestrictionsSkipped {
+        from: named("codex"),
+        from_model: "gpt-6.2-astra".into(),
+        to: named("claude-Hamza"),
+        to_model: "opus".into(),
+        role: "implementer".into(),
+    };
+    assert!(wf.post_provider_notice(&planner).unwrap().is_some());
+    // Same skipped account+model -> fallback doesn't spam a second message on later roles.
+    assert!(wf.post_provider_notice(&implementer).unwrap().is_none());
+
+    let msgs = health_messages(&h);
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    let text = msgs[0]["text"].as_str().unwrap();
+    assert!(text.contains("codex (gpt-6.2-astra)"), "{text}");
+    assert!(text.contains("planner"), "{text}");
+    assert!(text.contains("tool allowlists or turn limits"), "{text}");
+    assert!(text.contains("claude-Hamza (opus)"), "{text}");
+    assert_eq!(msgs[0]["providerHealth"]["event"], "restrictions_skipped");
+    assert_eq!(msgs[0]["providerHealth"]["fromModel"], "gpt-6.2-astra");
+    assert_eq!(msgs[0]["providerHealth"]["role"], "planner");
+}

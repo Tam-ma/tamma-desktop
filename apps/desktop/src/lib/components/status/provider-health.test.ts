@@ -225,6 +225,62 @@ describe("status bar provider health", () => {
     expect(switches[0]).toHaveTextContent("ran out · 09:41");
   });
 
+  it("shows a plain notice and recent switch when a chosen model is skipped for unenforced restrictions", async () => {
+    usage.snapshot = accounts;
+    daemon.state.accounts = [];
+    const recorded_at = new Date(2026, 11, 16, 14, 10).toISOString();
+    const ev = (seq: string, type: string, payload: Record<string, unknown>): StoredEvent => ({
+      seq,
+      event_id: `r-${seq}`,
+      type,
+      schema_version: 1,
+      recorded_at,
+      correlation_id: `c-${seq}`,
+      payload,
+      tags: [],
+    });
+    applyStoredEvents(
+      daemon.state,
+      [
+        ev("1", "PROVIDER_FAILOVER.RESTRICTIONS.SKIPPED", {
+          workflowId: "w-brain",
+          role: "planner",
+          task: "tamma-ai planner step 1",
+          fromAccountId: "codex",
+          fromModel: "gpt-6.2-astra",
+          toAccountId: "claude-msd",
+          toModel: "opus",
+          reason: "restrictions_unenforced",
+        }),
+        ev("2", "ORC.MESSAGE.APPENDED", {
+          projectId: "default",
+          messageId: "m-skip",
+          author: "orc",
+          kind: "provider.health",
+          text: "fallback english text",
+          providerHealth: {
+            event: "restrictions_skipped",
+            account: { accountId: "codex", provider: "codex", account: "codex" },
+            fromModel: "gpt-6.2-astra",
+            to: { accountId: "claude-msd", provider: "claude", account: "claude-msd" },
+            toModel: "opus",
+            role: "planner",
+            reason: "restrictions_unenforced",
+          },
+        }),
+      ],
+      false,
+      [],
+    );
+    expect(daemon.state.failover).toMatchObject([
+      { from: "codex", to: "claude-msd", reason: "restrictions_unenforced" },
+    ]);
+    const msg = daemon.state.threads["default"]?.find((m) => m.kind === "message" && m.id === "r-2");
+    expect(msg && msg.kind === "message" ? msg.text : "").toBe(
+      "codex (gpt-6.2-astra) was skipped for planner steps because it can't enforce tool allowlists or turn limits; I'm using claude-msd (opus) instead.",
+    );
+  });
+
   it("links to Usage & limits and Provider settings", async () => {
     usage.snapshot = accounts;
     render(StatusBar);

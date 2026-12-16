@@ -2118,6 +2118,34 @@ fn limits_exclusion(d: &CandidateDecision) -> bool {
     })
 }
 
+/// The record of a higher-ranked account/model being skipped because its driver cannot enforce
+/// the turn's tool allowlist or turn budget: metadata only (account ids, models, role, chain).
+fn restrictions_skipped_event(
+    e: &Episode,
+    from: &CandidateDecision,
+    to: &Selection,
+) -> ProviderEvent {
+    ProviderEvent::new(
+        ev::RESTRICTIONS_SKIPPED,
+        json!({
+            "workflowId": e.workflow_id,
+            "role": e.role,
+            "task": e.task,
+            "chainId": e.chain_id,
+            "chainRevision": e.chain_revision,
+            "fromAccountId": from.instance_id,
+            "fromModel": from.model,
+            "fromPosition": from.position,
+            "toAccountId": to.instance_id,
+            "toModel": to.model,
+            "toPosition": to.position,
+            "reason": "restrictions_unenforced",
+        }),
+    )
+    .tag(ev::TAG_WORKFLOW, e.workflow_id.as_str())
+    .tag(ev::TAG_INSTANCE, from.instance_id.as_str())
+}
+
 /// The record of work moving off a used-up account: account ids, model, window and reset time
 /// only (never an account label or email).
 fn fell_back_event(
@@ -3939,6 +3967,15 @@ impl HubState {
                         if s.reason.is_none() {
                             if let Some(passed_over) = Self::work_left(e, to) {
                                 out.push(fell_back_event(e, passed_over, to, "automatic"));
+                            }
+                            if let Some(skipped) = e.decisions.iter().find(|d| {
+                                d.position < to.position
+                                    && !d.eligible
+                                    && d.exclusions
+                                        .iter()
+                                        .any(|x| matches!(x, Exclusion::RestrictionsUnenforced))
+                            }) {
+                                out.push(restrictions_skipped_event(e, skipped, to));
                             }
                         }
                     }

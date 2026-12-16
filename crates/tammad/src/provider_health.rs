@@ -43,6 +43,15 @@ pub(crate) enum Signal {
         to: String,
         reason: String,
     },
+    /// A higher-ranked chosen account/model was skipped because its driver cannot enforce
+    /// required tool or turn restrictions.
+    RestrictionsSkipped {
+        from: String,
+        from_model: String,
+        to: String,
+        to_model: String,
+        role: String,
+    },
     /// The hub and the Orchestrator are open: handle what waited, look at known issues.
     Wake,
 }
@@ -66,6 +75,16 @@ pub(crate) fn signals(e: &ProviderEvent) -> Vec<Signal> {
                 },
                 account(to, false),
             ],
+            _ => Vec::new(),
+        },
+        ev::RESTRICTIONS_SKIPPED => match (s("fromAccountId"), s("toAccountId")) {
+            (Some(from), Some(to)) => vec![Signal::RestrictionsSkipped {
+                from: from.to_owned(),
+                from_model: s("fromModel").unwrap_or_default().to_owned(),
+                to: to.to_owned(),
+                to_model: s("toModel").unwrap_or_default().to_owned(),
+                role: s("role").unwrap_or_default().to_owned(),
+            }],
             _ => Vec::new(),
         },
         ev::SWITCHBACK_COMPLETED => s("to")
@@ -208,6 +227,31 @@ impl Tracker {
             .then_some(notice)
     }
 
+    /// A higher-ranked chosen account/model was skipped because its driver cannot enforce
+    /// required tool or turn limits; tell the person plainly instead of silently switching.
+    pub(crate) fn restrictions_skipped(
+        &self,
+        from: &AccountHealth,
+        from_model: String,
+        to: NamedAccount,
+        to_model: String,
+        role: String,
+        now: i64,
+    ) -> Option<ProviderNotice> {
+        if !from.enabled {
+            return None;
+        }
+        let notice = ProviderNotice::RestrictionsSkipped {
+            from: from.account.clone(),
+            from_model,
+            to,
+            to_model,
+            role,
+        };
+        self.fresh(&key_of(&notice), &notice.state(), now)
+            .then_some(notice)
+    }
+
     /// `notice` is in the chat (or the chat already says it): what the person now knows.
     pub(crate) fn record_posted(&mut self, notice: &ProviderNotice, now: i64) {
         let key = key_of(notice);
@@ -222,7 +266,7 @@ impl Tracker {
             ProviderNotice::Back { .. } | ProviderNotice::ToolsVisible { .. } => {
                 self.announced.remove(&key);
             }
-            ProviderNotice::Switched { .. } => {}
+            ProviderNotice::Switched { .. } | ProviderNotice::RestrictionsSkipped { .. } => {}
         }
         self.posted.insert((key, notice.state()), now);
     }
@@ -406,6 +450,17 @@ fn decide(
             tracker
                 .observe(&from, false, || last(&from.account.account_id), now)
                 .or_else(|| tracker.switched(&from, to, &reason, now))
+        }
+        Signal::RestrictionsSkipped {
+            from,
+            from_model,
+            to,
+            to_model,
+            role,
+        } => {
+            let from = hub.account_health(&from)?;
+            let to = hub.account_health(&to)?.account;
+            tracker.restrictions_skipped(&from, from_model, to, to_model, role, now)
         }
     }
 }
@@ -744,5 +799,61 @@ mod tests {
         );
         assert!(signals(&e(ev::ACCOUNT_REMOVED, json!({"accountId": "a"}))).is_empty());
         assert!(signals(&e(ev::TURN_COMPLETED, json!({"accountId": "a"}))).is_empty());
+        assert_eq!(
+            signals(&e(
+                ev::RESTRICTIONS_SKIPPED,
+                json!({
+                    "fromAccountId": "codex",
+                    "fromModel": "gpt-6.2-astra",
+                    "toAccountId": "claude-Hamza",
+                    "toModel": "opus",
+                    "role": "planner"
+                })
+            )),
+            vec![Signal::RestrictionsSkipped {
+                from: "codex".into(),
+                from_model: "gpt-6.2-astra".into(),
+                to: "claude-Hamza".into(),
+                to_model: "opus".into(),
+                role: "planner".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn restrictions_skipped_plans_notice_once_per_window() {
+        let mut t = Tracker::default();
+        let codex = health("codex", None);
+        let notice = t
+            .restrictions_skipped(
+                &codex,
+                "gpt-6.2-astra".into(),
+                named("claude-Hamza"),
+                "opus".into(),
+                "planner".into(),
+                0,
+            )
+            .expect("first skip should notify");
+        assert!(matches!(
+            notice,
+            ProviderNotice::RestrictionsSkipped {
+                ref from_model,
+                ref role,
+                ..
+            } if from_model == "gpt-6.2-astra" && role == "planner"
+        ));
+        t.record_posted(&notice, 0);
+        // Immediate repeat for another role with the same skipped account+model -> fallback is debounced.
+        assert_eq!(
+            t.restrictions_skipped(
+                &codex,
+                "gpt-6.2-astra".into(),
+                named("claude-Hamza"),
+                "opus".into(),
+                "implementer".into(),
+                1_000,
+            ),
+            None
+        );
     }
 }
