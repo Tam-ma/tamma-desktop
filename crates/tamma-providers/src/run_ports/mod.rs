@@ -703,19 +703,6 @@ pub fn run_owned_targets_with(
     owned
 }
 
-/// Exact loopback `(address / family, port)` targets that processes descending from `anchor`
-/// (or this daemon when `anchor` is `None`) exclusively listen on from inside `root` or `scratch`,
-/// using the cached OS probe snapshot.
-pub fn listening_targets_for_anchor(
-    root: &Path,
-    scratch: Option<&Path>,
-    anchor: Option<ProcessAnchor>,
-) -> Vec<tamma_decide::matrix::RunListenerTarget> {
-    let snap = cached_os_snapshot();
-    let eff_anchor = anchor.unwrap_or_else(ProcessAnchor::current_process);
-    run_owned_targets_with(&OsListenerProbe, &snap, root, scratch, eff_anchor)
-}
-
 /// Computes loopback TCP ports owned exclusively by `anchor` (descends from `anchor` with
 /// start-time verification, started at or after `anchor.start_time`, and `cwd` inside `root` or
 /// `scratch`) under the all-listeners & dual-stack rule.
