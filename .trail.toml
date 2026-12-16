@@ -1,0 +1,35 @@
+# The agent trail's settings (https://github.com/Hamza-Labs-Core/agent-trail).
+# Every key is optional: the values below are the defaults.
+
+[paths]
+events = "docs/trail/events"        # one file per piece of work
+snapshots = "docs/trail/snapshots"  # vX.Y.Z.md, one per tag
+current = "docs/trail/current.md"   # a copy of the newest snapshot
+legacy = ""                         # a frozen trail file from before the events, if any
+
+[git]
+remote = "origin"
+main_branch = "main"
+
+[events]
+pr_digits = 4        # 0634-slug.md: pull request numbers zero-padded to this many digits
+issue_prefix = "i"   # i0649-slug.md: work with no pull request, named for its issue
+day_prefix = "d"     # d20261104-slug.md: work with neither, named for its day
+missing_after = 842   # pull requests up to this number are never listed as Missing
+
+[snapshots]
+tag_prefix = "v"     # a snapshot per <prefix>X.Y.Z tag
+budget = 40000       # characters in the newest snapshot's four lesson sections (about 10k
+                     # tokens, read by every session); over it, `trail check` fails until a
+                     # session compresses them. 0: no limit
+
+[checks]
+default_secrets = true   # refuse tokens, keys, passwords and URLs with passwords
+extra_secrets = []       # more regular expressions to refuse
+owner_quotes = false     # refuse text that quotes or attributes the owner's words
+
+[trail_only]
+# A change of only these paths is trail-only: it is never Missing an event, and
+# `trail is-trail-only` says so to tag automation. Empty: the events, snapshots,
+# current and legacy paths above.
+paths = []

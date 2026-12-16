@@ -1,0 +1,52 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "trail hook --agent codex 2>/dev/null || true",
+            "timeout": 10,
+            "statusMessage": "Checking the trail"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "trail hook --agent codex 2>/dev/null || true",
+            "timeout": 30,
+            "statusMessage": "Checking the trail"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "trail hook --agent codex 2>/dev/null || true",
+            "timeout": 30,
+            "statusMessage": "Checking the trail"
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "trail hook --agent codex 2>/dev/null || true",
+            "timeout": 3,
+            "statusMessage": "Checking the trail"
+          }
+        ]
+      }
+    ]
+  }
+}
