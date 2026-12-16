@@ -3435,3 +3435,62 @@ fn codex_thread_resume_rpc_error_returns_session_not_resumed_when_strict() {
     drop(driver);
     launcher.join();
 }
+
+#[test]
+fn codex_thread_resume_different_thread_id_fails_closed_without_turn_start() {
+    // Round-3 Finding 1: strict resume of `th-prior` where the app-server returns a different
+    // thread id (`th-different`) MUST fail closed with `SessionNotResumed` before `turn/start`.
+    let f = fixture("codex", json!({}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        let resume = a.expect("thread/resume");
+        assert_eq!(resume["params"]["threadId"], "th-prior");
+        a.reply(&resume, json!({"thread": {"id": "th-different"}}));
+        // Must NEVER receive `turn/start` with the delta prompt.
+        a.wait_eof();
+    })]);
+    let driver = codex(&launcher);
+    let (_sink, exec) = collecting();
+    let mut req = turn("gpt-6.2-astra", "DELTA_ONLY_PROMPT");
+    req.native_thread_id = Some("th-prior".into());
+    req.require_native_resume = true;
+    let err = driver
+        .run_turn_streaming(&f.ctx, &req, &exec)
+        .expect_err("must reject mismatched resumed thread id before turn/start");
+    assert_eq!(err.kind, ErrorKind::Unsupported, "{err:?}");
+    assert_eq!(
+        err.code,
+        Some(tamma_providers::driver::ReasonCode::SessionNotResumed),
+        "{err:?}"
+    );
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn acp_require_native_resume_without_thread_id_fails_closed_without_session_new() {
+    // Round-3 Finding 2: `require_native_resume = true` with `native_thread_id = None` MUST
+    // return `SessionNotResumed` rather than opening `session/new` and sending `session/prompt`.
+    let f = fixture("antigravity", json!({}));
+    let launcher = MockLauncher::with(vec![]);
+    let driver = acp(DriverKind::Antigravity, &launcher);
+    let (_sink, exec) = collecting();
+    let mut req = turn("gemini-3-flash", "DELTA_ONLY_PROMPT");
+    req.native_thread_id = None;
+    req.require_native_resume = true;
+    let err = driver
+        .run_turn_streaming(&f.ctx, &req, &exec)
+        .expect_err("must return SessionNotResumed when native_thread_id is None");
+    assert_eq!(err.kind, ErrorKind::Unsupported, "{err:?}");
+    assert_eq!(
+        err.code,
+        Some(tamma_providers::driver::ReasonCode::SessionNotResumed),
+        "{err:?}"
+    );
+    assert!(
+        launcher.launches().is_empty(),
+        "must fail closed before launching ACP or calling session/new"
+    );
+    drop(driver);
+    launcher.join();
+}

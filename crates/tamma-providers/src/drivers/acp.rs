@@ -988,12 +988,28 @@ impl AcpDriver {
                     matches!(f, Frame::Notification { method, params }
                         if method == "session/update" && str_at(params, "sessionId") == Some(id))
                 });
+                if req.require_native_resume
+                    && str_at(&v, "sessionId").is_some_and(|got| !got.is_empty() && got != id)
+                {
+                    return Err(ProviderError::new(
+                        ErrorKind::Unsupported,
+                        "ACP session/load returned a different session id",
+                    )
+                    .with_code(crate::driver::ReasonCode::SessionNotResumed));
+                }
                 (id.to_owned(), v)
             }
             Some(_) if req.require_native_resume => {
                 return Err(ProviderError::new(
                     ErrorKind::Unsupported,
                     "ACP session could not be resumed (process restarted without loadSession)",
+                )
+                .with_code(crate::driver::ReasonCode::SessionNotResumed));
+            }
+            None if req.require_native_resume => {
+                return Err(ProviderError::new(
+                    ErrorKind::Unsupported,
+                    "native session resume requires a session id",
                 )
                 .with_code(crate::driver::ReasonCode::SessionNotResumed));
             }
@@ -1471,6 +1487,12 @@ impl AcpDriver {
         }
         if let Some(id) = &req.native_thread_id {
             safe_token("native thread id", id)?;
+        } else if req.require_native_resume {
+            return Err(ProviderError::new(
+                ErrorKind::Unsupported,
+                "native session resume requires a session id",
+            )
+            .with_code(crate::driver::ReasonCode::SessionNotResumed));
         }
         validate_servers(&merge_servers(&ctx.mcp_servers, &req.mcp_servers))?;
         let (mut conn, slot) = self.acquire(ctx, exec)?;

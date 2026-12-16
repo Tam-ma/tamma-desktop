@@ -1670,6 +1670,19 @@ impl CodexDriver {
                 )
                 .uncertain()
             })?;
+        if method == "thread/resume"
+            && req.require_native_resume
+            && req.native_thread_id.as_deref() != Some(id)
+        {
+            return Err(ProviderError::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "Codex thread/resume returned a different session id (`{id}` instead of `{}`)",
+                    req.native_thread_id.as_deref().unwrap_or("")
+                ),
+            )
+            .with_code(crate::driver::ReasonCode::SessionNotResumed));
+        }
         // The model the thread actually runs (the account default when none was asked for).
         let model = str_at(&v, "model")
             .and_then(|m| safe_token("model", m).ok())
