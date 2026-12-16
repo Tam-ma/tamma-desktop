@@ -5284,6 +5284,12 @@ mod tests {
             "escalate",
             "retry",
             "abort",
+            "known_issue",
+            "known_issue_fix_next",
+            "tech_debt",
+            "tech_debt_fix_next",
+            "approve",
+            "skip",
         ] {
             let ok = op(
                 json!({"op": "devruns_respond", "run_id": "r", "wait_id": "w", "choice": choice}),
@@ -5292,7 +5298,7 @@ mod tests {
             assert!(plan(&ok).is_ok(), "{choice}");
         }
         // Closed choices only (the daemon refuses a person's `retry` at a coding hand-off).
-        for choice in ["expired", "approve", "delete"] {
+        for choice in ["expired", "grant", "delete"] {
             let bad = op(
                 json!({"op": "devruns_respond", "run_id": "r", "wait_id": "w", "choice": choice}),
             )

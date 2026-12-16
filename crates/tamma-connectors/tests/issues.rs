@@ -295,7 +295,7 @@ fn files_an_issue_once_per_command_and_finds_it_by_its_labels() {
         json!({"account_id": "gh-a", "repo": "acme/app", "labels": ["tech-debt"]}),
     );
     let items = found["items"].as_array().unwrap();
-    assert_eq!(items.len(), 1, "{found}");
+    assert_eq!(items.len(), 1);
     assert_eq!(
         items[0]["title"],
         "Tech debt: self-review findings sum_order"
@@ -323,7 +323,7 @@ fn filing_follows_the_connector_autonomy_gate_and_refuses_bad_titles() {
         "tracker.issue.create",
         json!({"account_id": "gh-a", "repo": "acme/app", "title": "a\nb", "confirmed": true}),
     );
-    assert!(e.to_string().contains("title"), "{e}");
+    assert!(e.to_string().contains("title"));
 }
 
 #[test]
@@ -344,8 +344,8 @@ fn filing_posts_no_credential_or_home_path_whatever_the_caller_sent() {
         .gh_issue("acme/app", v["number"].as_u64().unwrap())
         .unwrap();
     for text in [&issue.title, &issue.body] {
-        assert!(!text.contains(&token), "{text}");
-        assert!(!text.contains("pat-example"), "{text}");
+        assert!(!text.contains(&token));
+        assert!(!text.contains("pat-example"));
     }
     assert!(issue.title.starts_with("Known issue: login fails with "));
     assert!(issue.body.starts_with("Seen in "), "{}", issue.body);
@@ -365,12 +365,7 @@ fn filing_an_issue_needs_issue_writes() {
         json!({"account_id": "gh-ro", "repo": "acme/app", "title": "Tech debt: x",
                "confirmed": true}),
     );
-    assert_eq!(
-        e.data.as_ref().unwrap()["operation"],
-        "issues",
-        "{e} {:?}",
-        e.data
-    );
+    assert_eq!(e.data.as_ref().unwrap()["operation"], "issues");
 }
 
 #[test]
@@ -438,7 +433,7 @@ fn a_marked_issue_is_reused_only_when_this_account_filed_it_with_the_label() {
         &["tech-debt"],
     );
     let found = find("tech-debt", marker);
-    assert_eq!(found["number"], 400, "{found}");
+    assert_eq!(found["number"], 400);
     assert_eq!(found["reference"], "acme/app#400");
     assert_eq!(found["url"], "https://github.com/acme/app/issues/400");
 
@@ -452,6 +447,6 @@ fn a_marked_issue_is_reused_only_when_this_account_filed_it_with_the_label() {
             "tracker.issue.find_marked",
             json!({"account_id": "gh-a", "repo": "acme/app", "label": "tech-debt", "marker": bad}),
         );
-        assert!(e.to_string().contains("marker"), "{e}");
+        assert!(e.to_string().contains("marker"));
     }
 }
