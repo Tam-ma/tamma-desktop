@@ -7961,7 +7961,7 @@
       "file": "crates/tamma-workflows/src/repo_files.rs",
       "function": "land",
       "kind": "fs_write",
-      "site": "let _ = std::fs::remove_file(&temp);"
+      "site": "let mut out = OpenOptions::new()"
     },
     {
       "count": 1,
@@ -7969,7 +7969,7 @@
       "file": "crates/tamma-workflows/src/repo_files.rs",
       "function": "land",
       "kind": "fs_write",
-      "site": "let mut out = OpenOptions::new()"
+      "site": "match fault(Fault::Unlink).and_then(|()| std::fs::remove_file(&temp)) {"
     },
     {
       "count": 1,
@@ -7979,7 +7979,7 @@
       "file": "crates/tamma-workflows/src/repo_files.rs",
       "function": "put_new",
       "kind": "fs_write",
-      "site": "std::fs::hard_link(temp, target)"
+      "site": "let result = fault(Fault::Link).and_then(|()| std::fs::hard_link(temp, target));"
     },
     {
       "count": 1,
@@ -8005,6 +8005,16 @@
         "(event via helper)"
       ],
       "file": "crates/tamma-workflows/src/repo_files.rs",
+      "function": "sweep",
+      "kind": "fs_write",
+      "site": "std::fs::remove_file(entry.path())?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/repo_files.rs",
       "function": "undo",
       "kind": "fs_write",
       "site": "&& std::fs::remove_dir(&at).is_ok()"
@@ -8018,6 +8028,22 @@
       "function": "undo",
       "kind": "fs_write",
       "site": "regular() && unchanged(hash) && std::fs::remove_file(&at).is_ok()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/repo_files.rs",
+      "function": "write_in_place",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_file(target);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/repo_files.rs",
+      "function": "write_in_place",
+      "kind": "fs_write",
+      "site": "let mut out = match OpenOptions::new().write(true).create_new(true).open(target) {"
     },
     {
       "count": 1,
