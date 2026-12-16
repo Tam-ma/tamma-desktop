@@ -7215,9 +7215,9 @@ impl Workflows {
 
     /// [`Self::authorize_cloud_action_at_level`] whose card, when it asks, says what the call
     /// is (the exact command and why it needs the person) instead of repeating its title.
-    /// `summary` is the task's summary, which can leave this computer (the decision event, and
+    /// `card.shared` is the task's summary, which can leave this computer (the decision event, and
     /// `task.inbox` for agents, the Orchestrator's model and remote devices), so it is the
-    /// fully redacted text. `local_summary` is what the person sees on this computer's card:
+    /// fully redacted text. `card.local` is what the person sees on this computer's card:
     /// it rides in the task subject under [`crate::tasks::LOCAL_SUMMARY`], which only
     /// Desktop's local inbox read keeps.
     pub fn authorize_cloud_action_described(
@@ -7226,8 +7226,7 @@ impl Workflows {
         action: &str,
         level: u8,
         title: &str,
-        summary: &str,
-        local_summary: &str,
+        card: CardSummary<'_>,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
         self.authorize_cloud_action_inner(
@@ -7235,7 +7234,7 @@ impl Workflows {
             action,
             Some(level),
             title,
-            Some((summary, local_summary)),
+            Some((card.shared, card.local)),
             cancelled,
         )
     }
@@ -11619,4 +11618,13 @@ fn exact_strings_is_fixable(local: &Value) -> bool {
         .unwrap_or_default();
     let open: Vec<&Value> = proofs.iter().filter(|p| p["verdict"] != "proven").collect();
     open.is_empty() || open.iter().any(|p| p["verdict"] != "input_also_holds")
+}
+
+/// The two texts of an approval card that says what a call is: `shared`, the task's summary,
+/// may leave this computer and is fully redacted; `local` is shown only on this computer's card
+/// (see [`Workflows::authorize_cloud_action_described`]).
+#[derive(Debug, Clone, Copy)]
+pub struct CardSummary<'a> {
+    pub shared: &'a str,
+    pub local: &'a str,
 }

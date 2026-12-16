@@ -193,8 +193,7 @@ impl DaemonExecutor {
                 action,
                 level,
                 title,
-                &card.shared,
-                &card.local,
+                card.as_summary(),
                 || ctx.cancel.is_cancelled(),
             )
             .unwrap_or(false)
@@ -2168,8 +2167,7 @@ fn decide_tool_call(
                 &action,
                 level,
                 title,
-                &card.shared,
-                &card.local,
+                card.as_summary(),
                 cancelled,
             ),
             (Some(level), None) => {
@@ -2326,6 +2324,15 @@ fn collapse_whitespace(text: &str) -> String {
 pub(crate) struct CardText {
     pub(crate) local: String,
     pub(crate) shared: String,
+}
+
+impl CardText {
+    fn as_summary(&self) -> tamma_workflows::engine::CardSummary<'_> {
+        tamma_workflows::engine::CardSummary {
+            shared: &self.shared,
+            local: &self.local,
+        }
+    }
 }
 
 /// A command with only secret-shaped values hidden, read as the shell gets it.
