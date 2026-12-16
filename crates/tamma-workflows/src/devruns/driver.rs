@@ -2583,19 +2583,21 @@ impl Workflows {
                     };
                     (label.to_owned(), p.body)
                 }),
-                (Kind::Coding, coding::RED_REVIEW) if !facts.red_files.is_empty() => {
+                (Kind::Coding, coding::RED_REVIEW)
+                    if !facts.guarded_test_files.is_empty() || !facts.red_files.is_empty() =>
+                {
+                    let files = if !facts.guarded_test_files.is_empty() {
+                        &facts.guarded_test_files
+                    } else {
+                        &facts.red_files
+                    };
                     git.as_ref().map(|g| {
-                        let mut args: Vec<&str> = vec!["diff", "--no-color", "--no-ext-diff"];
-                        args.push(base.as_deref().unwrap_or("HEAD"));
-                        args.push("--");
-                        args.extend(facts.red_files.iter().map(String::as_str));
-                        let out = g
-                            .cmd(&root)
-                            .args(args)
-                            .run()
-                            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                            .unwrap_or_default();
-                        ("The red tests (diff against the base)".to_owned(), out)
+                        let out =
+                            guarded_test_diff(g, &root, base.as_deref().unwrap_or("HEAD"), files);
+                        (
+                            "The guarded test files (diff against the base)".to_owned(),
+                            out,
+                        )
                     })
                 }
                 (Kind::Coding, coding::SELF_REVIEW) => git.as_ref().map(|g| {
@@ -3095,6 +3097,30 @@ impl Workflows {
         Ok(again)
     }
 
+    /// Combines the run's request text and any accepted work-workflow requirements/plan documents
+    /// for deterministic citation checking when an existing tracked test file is edited.
+    fn requirements_corpus(
+        &self,
+        run_id: &str,
+        work: Option<&crate::engine::WorkflowRow>,
+    ) -> String {
+        let mut corpus = self
+            .read(|c| store::data(c, run_id))
+            .map(|d| d.request)
+            .unwrap_or_default();
+        if let Some(w) = work {
+            if let Ok(inputs) = self.work_inputs(w, None) {
+                for (_, _, _, text) in inputs {
+                    if !text.trim().is_empty() {
+                        corpus.push('\n');
+                        corpus.push_str(&text);
+                    }
+                }
+            }
+        }
+        corpus
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn measure_coding(
         &self,
@@ -3180,7 +3206,11 @@ impl Workflows {
                 );
                 guarded.sort();
                 guarded.dedup();
+                let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
+                facts.tracked_test_files = base_tracked_test_files(git, root, base_ref, &guarded);
                 facts.guarded_test_files = guarded;
+                facts.changed_tracked_test_files.clear();
+                facts.red_new_tests.clear();
                 facts.lint_red_hash = None;
                 // Red records its hash this build's way from now on: a run saved before the
                 // guarded files were kept is checked the old way only until red measures again.
@@ -3333,6 +3363,18 @@ impl Workflows {
                     .map(trusted::skipped_tests)
                     .unwrap_or_default();
                 let ran_after = after_ran.clone().unwrap_or_default();
+                let baseline_set: std::collections::BTreeSet<&str> = facts
+                    .baseline_ran
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                facts.red_new_tests = ran_after
+                    .iter()
+                    .filter(|n| !baseline_set.contains(n.as_str()) && !after_skipped.contains(*n))
+                    .cloned()
+                    .collect();
                 if let Some(note) = trusted::red_note(&rc, &red_input, &ran_after, &after_skipped) {
                     facts.notes = Some(note);
                 }
@@ -3479,27 +3521,73 @@ impl Workflows {
                 let c = receipt.coding.get_or_insert_with(Default::default);
                 c.red_tests_sha256 = step_hash(facts);
                 let checked_hash = c.red_tests_sha256.clone();
-                // Green changed the red tests and said why: a reviewer may accept them as the
-                // new red tests, so Tamma keeps the snapshot and remembers the proposed hash
-                // across failed attempts (matching local `coding::State::advance_inner`) so a
-                // remote retry never restores over a legitimate correction.
+                // Green changed guarded test files: deterministically validate any edit to
+                // pre-existing tracked test files BEFORE recording a proposal or forwarding
+                // `red_change_reason` to `red_review`. Tracked-test edits without a verified
+                // requirement citation, with vacuous assertions, or with removed tests/assertions
+                // are refused and restored before review.
                 if stage == coding::GREEN {
-                    let reason = c
+                    let held = facts
+                        .held_red_sha256
+                        .as_deref()
+                        .or(facts.red_tests_sha256.as_deref());
+                    let hash_changed = checked_hash.as_deref() != held;
+                    let raw_reason = c
                         .red_change_reason
                         .as_deref()
                         .map(str::trim)
                         .filter(|r| !r.is_empty())
                         .map(str::to_owned);
-                    if reason.is_some() {
+                    let human_reason = if raw_reason.is_some() {
+                        facts
+                            .red_change_reason
+                            .clone()
+                            .or_else(|| raw_reason.clone())
+                    } else if checked_hash.is_some()
+                        && facts.proposed_red_tests_sha256 == checked_hash
+                    {
+                        facts.proposed_red_change_reason.clone()
+                    } else {
+                        None
+                    };
+                    let mut tracked_refused = false;
+                    if hash_changed {
+                        let corpus = self.requirements_corpus(run_id, work);
+                        match validate_tracked_test_changes(
+                            git,
+                            root,
+                            facts,
+                            human_reason.as_deref(),
+                            &corpus,
+                        ) {
+                            Ok(changed_tracked) => {
+                                facts.changed_tracked_test_files = changed_tracked;
+                            }
+                            Err(refusal) => {
+                                tracked_refused = true;
+                                c.red_change_reason = None;
+                                facts.proposed_red_tests_sha256 = None;
+                                facts.proposed_red_change_reason = None;
+                                facts.changed_tracked_test_files.clear();
+                                facts.notes = Some(match facts.notes.take() {
+                                    Some(n) if !n.trim().is_empty() => format!("{n}\n\n{refusal}"),
+                                    _ => refusal,
+                                });
+                            }
+                        }
+                    } else {
+                        facts.changed_tracked_test_files.clear();
+                    }
+                    if !tracked_refused && raw_reason.is_some() {
                         keep_red_snapshot(git, root, facts, false);
                         if let Some(sha) = checked_hash.as_ref() {
                             if facts.red_tests_sha256.as_ref() != Some(sha) {
                                 facts.proposed_red_tests_sha256 = Some(sha.clone());
                                 facts.proposed_red_change_reason =
-                                    facts.red_change_reason.clone().or(reason);
+                                    facts.red_change_reason.clone().or(raw_reason);
                             }
                         }
-                    } else if checked_hash == facts.red_tests_sha256 {
+                    } else if !tracked_refused && checked_hash == facts.red_tests_sha256 {
                         facts.proposed_red_tests_sha256 = None;
                         facts.proposed_red_change_reason = None;
                     }
@@ -3764,6 +3852,8 @@ impl Workflows {
             );
             guarded.sort();
             guarded.dedup();
+            let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
+            facts.tracked_test_files = base_tracked_test_files(git, root, base_ref, &guarded);
             facts.guarded_test_files = guarded;
             if facts.held_red_sha256.is_none() {
                 facts.lint_red_hash = None;
@@ -3942,6 +4032,8 @@ impl Workflows {
         };
 
         facts.red_files = inspected.red_files;
+        let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
+        facts.tracked_test_files = base_tracked_test_files(git, root, base_ref, &inspected.guarded);
         facts.guarded_test_files = inspected.guarded;
         if !has_held_red {
             facts.lint_red_hash = None;
@@ -4025,6 +4117,18 @@ impl Workflows {
         c.fail_reason = Some(rc.receipt_reason().into());
         let after_skipped = trusted::skipped_tests(&red_out);
         let ran_after = after_ran.clone().unwrap_or_default();
+        let baseline_set: std::collections::BTreeSet<&str> = facts
+            .baseline_ran
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(String::as_str)
+            .collect();
+        facts.red_new_tests = ran_after
+            .iter()
+            .filter(|n| !baseline_set.contains(n.as_str()) && !after_skipped.contains(*n))
+            .cloned()
+            .collect();
         if let Some(note) = trusted::red_note(&rc, &red_input, &ran_after, &after_skipped) {
             facts.notes = Some(note);
         }
@@ -4163,21 +4267,62 @@ impl Workflows {
         };
         let c = receipt.coding.get_or_insert_with(Default::default);
         c.head_red_tests_sha256 = head_sha;
-        let reason = c
+        let held = facts
+            .held_red_sha256
+            .as_deref()
+            .or(facts.red_tests_sha256.as_deref());
+        let hash_changed = c.head_red_tests_sha256.as_deref() != held;
+        let raw_reason = c
             .red_change_reason
             .as_deref()
             .map(str::trim)
             .filter(|r| !r.is_empty())
             .map(str::to_owned);
-        if reason.is_some() {
+        let human_reason = if raw_reason.is_some() {
+            facts
+                .red_change_reason
+                .clone()
+                .or_else(|| raw_reason.clone())
+        } else if c.head_red_tests_sha256.is_some()
+            && facts.proposed_red_tests_sha256 == c.head_red_tests_sha256
+        {
+            facts.proposed_red_change_reason.clone()
+        } else {
+            None
+        };
+        let mut tracked_refused = false;
+        if hash_changed {
+            let corpus = self.requirements_corpus(run_id, work);
+            match validate_tracked_test_changes(git, root, facts, human_reason.as_deref(), &corpus)
+            {
+                Ok(changed_tracked) => {
+                    facts.changed_tracked_test_files = changed_tracked;
+                }
+                Err(refusal) => {
+                    tracked_refused = true;
+                    c.red_change_reason = None;
+                    facts.proposed_red_tests_sha256 = None;
+                    facts.proposed_red_change_reason = None;
+                    facts.changed_tracked_test_files.clear();
+                    facts.notes = Some(match facts.notes.take() {
+                        Some(n) if !n.trim().is_empty() => format!("{n}\n\n{refusal}"),
+                        _ => refusal,
+                    });
+                }
+            }
+        } else {
+            facts.changed_tracked_test_files.clear();
+        }
+        if !tracked_refused && raw_reason.is_some() {
             keep_red_snapshot(git, root, facts, false);
             if let Some(sha) = c.head_red_tests_sha256.as_ref() {
                 if facts.red_tests_sha256.as_ref() != Some(sha) {
                     facts.proposed_red_tests_sha256 = Some(sha.clone());
-                    facts.proposed_red_change_reason = facts.red_change_reason.clone().or(reason);
+                    facts.proposed_red_change_reason =
+                        facts.red_change_reason.clone().or(raw_reason);
                 }
             }
-        } else if c.head_red_tests_sha256 == facts.red_tests_sha256 {
+        } else if !tracked_refused && c.head_red_tests_sha256 == facts.red_tests_sha256 {
             facts.proposed_red_tests_sha256 = None;
             facts.proposed_red_change_reason = None;
         }
@@ -5733,21 +5878,51 @@ fn existing_test_conflict(
     {
         return Vec::new();
     }
-    // Positive evidence that at least one newly written test actually ran and passed.
+    // Positive evidence that EVERY newly written test actually ran and passed — none skipped,
+    // ignored, or missing.
     let ran_now = trusted::ran_tests(outcome);
     let skipped_now = trusted::skipped_tests(outcome);
-    let new_tests_ran_and_passed = if !ran_now.is_empty() {
-        ran_now.iter().any(|name| {
-            !ran_baseline.contains(name.as_str())
-                && !failing.contains(name.as_str())
-                && !skipped_now.contains(name.as_str())
-        })
+    if skipped_now
+        .iter()
+        .any(|name| !ran_baseline.contains(name.as_str()))
+    {
+        return Vec::new();
+    }
+    let all_new_tests_passed = if !ran_now.is_empty() {
+        let new_ran: std::collections::BTreeSet<&str> = ran_now
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !ran_baseline.contains(name))
+            .collect();
+        let observed_all_pass = !new_ran.is_empty()
+            && new_ran
+                .iter()
+                .all(|name| !failing.contains(*name) && !skipped_now.contains(*name));
+        let none_missing = if !facts.red_new_tests.is_empty() {
+            facts.red_new_tests.iter().all(|name| {
+                ran_now.contains(name) && !failing.contains(name) && !skipped_now.contains(name)
+            })
+        } else if let Some(written) = facts.tests_written.filter(|&w| w > 0) {
+            new_ran.len() >= written as usize
+        } else {
+            true
+        };
+        observed_all_pass && none_missing
     } else {
-        counts.total.is_some_and(|total| {
-            total > failed_count && usize::try_from(total).is_ok_and(|n| n > ran_baseline.len())
-        })
+        let expected_new = facts
+            .red_new_tests
+            .len()
+            .max(facts.tests_written.unwrap_or(1) as usize)
+            .max(1);
+        skipped_now.is_empty()
+            && !summary_reports_skipped(outcome.full_text())
+            && counts.total.is_some_and(|total| {
+                total > failed_count
+                    && usize::try_from(total)
+                        .is_ok_and(|n| n >= ran_baseline.len().saturating_add(expected_new))
+            })
     };
-    if !new_tests_ran_and_passed {
+    if !all_new_tests_passed {
         return Vec::new();
     }
     let baseline_failing: std::collections::BTreeSet<&str> = facts
@@ -5762,6 +5937,519 @@ fn existing_test_conflict(
         .filter(|name| !baseline_failing.contains(name.as_str()))
         .cloned()
         .collect()
+}
+
+fn summary_reports_skipped(text: &str) -> bool {
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        for kw in ["ignored", "skipped", "pending"] {
+            if let Some(pos) = lower.find(kw) {
+                let prefix = lower[..pos].trim_end();
+                let digits: String = prefix
+                    .chars()
+                    .rev()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                if digits.parse::<u32>().is_ok_and(|n| n > 0) {
+                    return true;
+                }
+            }
+        }
+        for label in ["skipped ", "todo "] {
+            if let Some(pos) = lower.find(label) {
+                let rest = lower[pos + label.len()..].trim_start();
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                if digits.parse::<u32>().is_ok_and(|n| n > 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Subset of `guarded` that already existed in git at `base` (pre-existing tracked test files).
+/// Unlike `trusted::tracked_test_files`, which runs `ls-files --cached --others` to guard all
+/// test files including newly created untracked ones, this strictly identifies pre-existing tests
+/// that predated the coding run.
+fn base_tracked_test_files(
+    git: Option<&tamma_git::Git>,
+    root: &Path,
+    base: &str,
+    guarded: &[String],
+) -> Vec<String> {
+    let Some(git) = git else {
+        return Vec::new();
+    };
+    let Ok(out) = git
+        .cmd(root)
+        .args(["ls-tree", "-r", "--name-only", "-z", base])
+        .run()
+    else {
+        return Vec::new();
+    };
+    if out.code != Some(0) {
+        return Vec::new();
+    }
+    let in_base: std::collections::BTreeSet<String> = out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| std::str::from_utf8(s).ok().map(str::to_owned))
+        .collect();
+    let mut tracked: Vec<String> = guarded
+        .iter()
+        .filter(|p| in_base.contains(*p))
+        .cloned()
+        .collect();
+    tracked.sort();
+    tracked.dedup();
+    tracked
+}
+
+/// Builds a unified diff covering EVERY guarded test file (both pre-existing tracked test files
+/// and newly written untracked red test files) so `red_review` inspects the complete change.
+fn guarded_test_diff(git: &tamma_git::Git, root: &Path, base: &str, files: &[String]) -> String {
+    let mut args: Vec<&str> = vec!["diff", "--no-color", "--no-ext-diff", base, "--"];
+    args.extend(files.iter().map(String::as_str));
+    let mut out = git
+        .cmd(root)
+        .args(args)
+        .run()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    for path in files {
+        let tracked = git
+            .cmd(root)
+            .args(["ls-files", "--error-unmatch", "--", path.as_str()])
+            .run()
+            .is_ok_and(|o| o.code == Some(0));
+        if tracked {
+            continue;
+        }
+        let Some(full) = trusted::contained_file(root, path) else {
+            continue;
+        };
+        if trusted::is_symlink(&full) {
+            continue;
+        }
+        let Ok(body) = std::fs::read_to_string(&full) else {
+            continue;
+        };
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        let lines: Vec<&str> = body.lines().collect();
+        out.push_str(&format!(
+            "diff --git a/{path} b/{path}\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
+            lines.len()
+        ));
+        for line in lines {
+            out.push('+');
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Extracts normalized requirement/acceptance-criterion IDs (e.g. `AC-5`, `FR-2`, `REQ-1`,
+/// `NFR-1`, `US-3`, `SC-1`, `R-1`) from `text`, uppercased with `-`/`_` stripped.
+fn extract_requirement_ids(text: &str) -> std::collections::BTreeSet<String> {
+    let mut ids = std::collections::BTreeSet::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let prefix = text[start..i].to_ascii_uppercase();
+        if !matches!(
+            prefix.as_str(),
+            "AC" | "FR" | "NFR" | "REQ" | "US" | "SC" | "R"
+        ) {
+            continue;
+        }
+        let mut j = i;
+        if j < bytes.len() && matches!(bytes[j], b'-' | b'_') {
+            j += 1;
+        }
+        let digit_start = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > digit_start && (j == bytes.len() || !bytes[j].is_ascii_alphanumeric()) {
+            ids.insert(format!("{prefix}{}", &text[digit_start..j]));
+            i = j;
+        }
+    }
+    ids
+}
+
+fn normalize_ws_lower(s: &str) -> String {
+    s.split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn extract_quoted_phrases(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let q = chars[i];
+        if matches!(q, '"' | '\'' | '`') {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] != q {
+                j += 1;
+            }
+            if j < chars.len() {
+                let phrase: String = chars[i + 1..j].iter().collect();
+                out.push(phrase);
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Deterministic citation check: true when `reason` cites a requirement/AC ID that actually
+/// appears in `corpus` (the accepted requirements/request) OR quotes a verbatim requirement
+/// phrase (>= 12 chars and >= 3 words) from `corpus`.
+fn reason_cites_requirement(reason: &str, corpus: &str) -> bool {
+    let corpus_ids = extract_requirement_ids(corpus);
+    if !corpus_ids.is_empty() {
+        let cited_ids = extract_requirement_ids(reason);
+        if cited_ids.iter().any(|id| corpus_ids.contains(id)) {
+            return true;
+        }
+    }
+    let norm_corpus = normalize_ws_lower(corpus);
+    if norm_corpus.is_empty() {
+        return false;
+    }
+    for phrase in extract_quoted_phrases(reason) {
+        let norm = normalize_ws_lower(&phrase);
+        let word_count = norm
+            .split_whitespace()
+            .filter(|w| w.chars().any(char::is_alphanumeric))
+            .count();
+        if norm.chars().count() >= 12 && word_count >= 3 && norm_corpus.contains(&norm) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_comment_line(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.starts_with('#') && !trimmed.starts_with("#[")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+}
+
+fn compact_code_lower(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for ch in line.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        out.push(ch.to_ascii_lowercase());
+    }
+    out
+}
+
+fn count_vacuous_markers(text: &str) -> std::collections::BTreeMap<&'static str, usize> {
+    const MARKERS: &[(&str, &str)] = &[
+        ("assert.ok(true)", "assert.ok(true)"),
+        ("assert(true)", "assert(true)"),
+        ("assert!(true)", "assert!(true)"),
+        ("assert_eq!(true,true)", "assert_eq!(true, true)"),
+        ("assert_eq!(1,1)", "assert_eq!(1, 1)"),
+        ("assert.equal(true,true)", "assert.equal(true, true)"),
+        (
+            "assert.strictequal(true,true)",
+            "assert.strictEqual(true, true)",
+        ),
+        ("assert.equal(1,1)", "assert.equal(1, 1)"),
+        ("assert.strictequal(1,1)", "assert.strictEqual(1, 1)"),
+        ("expect(true).tobe(true)", "expect(true).toBe(true)"),
+        ("expect(true).toequal(true)", "expect(true).toEqual(true)"),
+        ("expect(true).tobetruthy()", "expect(true).toBeTruthy()"),
+        ("expect(1).tobe(1)", "expect(1).toBe(1)"),
+        ("asserttrue(true)", "assertTrue(True)"),
+        ("assertequal(1,1)", "assertEqual(1, 1)"),
+        ("test.skip(", "test.skip(...)"),
+        ("it.skip(", "it.skip(...)"),
+        ("describe.skip(", "describe.skip(...)"),
+        ("xit(", "xit(...)"),
+        ("xtest(", "xtest(...)"),
+        ("#[ignore", "#[ignore]"),
+        ("@pytest.mark.skip", "@pytest.mark.skip"),
+        ("t.skip(", "t.Skip(...)"),
+    ];
+    let mut counts = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if is_comment_line(trimmed) {
+            continue;
+        }
+        let compact = compact_code_lower(trimmed);
+        for &(needle, label) in MARKERS {
+            let n = compact.matches(needle).count();
+            if n > 0 {
+                *counts.entry(label).or_insert(0) += n;
+            }
+        }
+        // Python `assert True` (requires whitespace between `assert` and `True`).
+        let norm = normalize_ws_lower(trimmed);
+        if norm == "assert true"
+            || norm.starts_with("assert true ")
+            || norm.starts_with("assert true,")
+        {
+            *counts.entry("assert True").or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+fn added_vacuous_assertion(held_text: &str, now_text: &str) -> Option<&'static str> {
+    let before = count_vacuous_markers(held_text);
+    let after = count_vacuous_markers(now_text);
+    after
+        .into_iter()
+        .find(|(label, count)| *count > before.get(label).copied().unwrap_or(0))
+        .map(|(label, _)| label)
+}
+
+fn line_assertion_count(trimmed: &str) -> usize {
+    if is_comment_line(trimmed) {
+        return 0;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mut count = 0usize;
+    for pat in [
+        "assert.",
+        "assert(",
+        "assert!(",
+        "assert_eq!(",
+        "assert_ne!(",
+        "assert_matches!(",
+        "assertequal(",
+        "assertnotequal(",
+        "asserttrue(",
+        "assertfalse(",
+        "assertraises(",
+        "assertthrows(",
+        "expect(",
+        ".should(",
+        ".should.",
+        "t.error",
+        "t.fatal",
+        "require.",
+    ] {
+        count += lower.matches(pat).count();
+    }
+    if lower.starts_with("assert ") {
+        count += 1;
+    }
+    count
+}
+
+fn count_assertions(text: &str) -> usize {
+    text.lines().map(|l| line_assertion_count(l.trim())).sum()
+}
+
+fn per_test_assertions(text: &str) -> std::collections::BTreeMap<String, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        let decl = trusted::declared_tests(line);
+        if let Some(name) = decl.names.into_iter().next() {
+            counts.entry(name.clone()).or_insert(0);
+            current = Some(name);
+        }
+        if let Some(name) = &current {
+            let n = line_assertion_count(line.trim());
+            if n > 0 {
+                *counts.entry(name.clone()).or_insert(0) += n;
+            }
+        }
+    }
+    counts
+}
+
+fn removed_test_or_assertion(held_text: &str, now_text: &str) -> Option<String> {
+    let held_decl = trusted::declared_tests(held_text);
+    let now_decl = trusted::declared_tests(now_text);
+    for name in &held_decl.names {
+        if !now_decl.names.contains(name) {
+            return Some(format!("existing test `{name}` was removed or renamed"));
+        }
+    }
+    let before_total = count_assertions(held_text);
+    let after_total = count_assertions(now_text);
+    if after_total < before_total {
+        return Some(format!(
+            "assertion count dropped from {before_total} to {after_total}"
+        ));
+    }
+    let before_per_test = per_test_assertions(held_text);
+    let after_per_test = per_test_assertions(now_text);
+    for (name, before_count) in before_per_test {
+        let after_count = after_per_test.get(&name).copied().unwrap_or(0);
+        if after_count < before_count {
+            return Some(format!(
+                "existing test `{name}` lost assertions ({before_count} -> {after_count})"
+            ));
+        }
+    }
+    None
+}
+
+fn normalize_lf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            out.push(b'\n');
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Deterministically distinguishes changes to pre-existing tracked test files from corrections
+/// to newly written red tests. Any modification to a pre-existing tracked test file MUST:
+/// 1. Provide a `red_change_reason` citing a known requirement/AC ID or verbatim quoted
+///    requirement line from `requirements_corpus`,
+/// 2. Introduce no vacuous assertions (e.g. `assert.ok(true)`) or skipped tests, and
+/// 3. Preserve every existing test name and assertion count (no unrelated assertions removed).
+///
+/// Returns `Ok(changed_tracked_files)` when valid (empty if only new red tests changed), or
+/// `Err(refusal_note)` when the tracked-test edit must be refused and restored before `red_review`.
+fn validate_tracked_test_changes(
+    git: Option<&tamma_git::Git>,
+    root: &Path,
+    facts: &Facts,
+    reason: Option<&str>,
+    requirements_corpus: &str,
+) -> std::result::Result<Vec<String>, String> {
+    let base = facts.base_oid.as_deref().unwrap_or("HEAD");
+    let tracked_paths: Vec<String> = if !facts.tracked_test_files.is_empty() {
+        facts.tracked_test_files.clone()
+    } else {
+        base_tracked_test_files(git, root, base, &facts.guarded_test_files)
+    };
+    if tracked_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let held_sha = facts
+        .held_red_sha256
+        .as_deref()
+        .or(facts.red_tests_sha256.as_deref());
+    let snap = held_sha
+        .and_then(|sha| facts.red_snapshots.iter().rev().find(|s| s.sha256 == sha))
+        .or_else(|| facts.red_snapshots.first());
+
+    let mut changed = Vec::new();
+    let mut changed_pairs: Vec<(String, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+    for path in &tracked_paths {
+        let held_bytes = snap
+            .and_then(|s| s.files.iter().find(|(p, _)| p == path))
+            .and_then(|(_, oid)| oid.as_deref())
+            .and_then(|oid| {
+                git.and_then(|g| {
+                    g.cmd(root)
+                        .args(["cat-file", "blob", oid])
+                        .run()
+                        .ok()
+                        .filter(|o| o.code == Some(0))
+                        .map(|o| o.stdout)
+                })
+            })
+            .or_else(|| {
+                git.and_then(|g| {
+                    g.cmd(root)
+                        .args(["show", &format!("{base}:{path}")])
+                        .run()
+                        .ok()
+                        .filter(|o| o.code == Some(0))
+                        .map(|o| o.stdout)
+                })
+            });
+        let Some(held_bytes) = held_bytes else {
+            continue;
+        };
+        let now_bytes = trusted::contained_file(root, path)
+            .filter(|full| !trusted::is_symlink(full))
+            .and_then(|full| std::fs::read(&full).ok());
+        let same = now_bytes
+            .as_deref()
+            .is_some_and(|now| normalize_lf(now) == normalize_lf(&held_bytes));
+        if !same {
+            changed.push(path.clone());
+            changed_pairs.push((path.clone(), held_bytes, now_bytes));
+        }
+    }
+    if changed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let listed = changed
+        .iter()
+        .map(|p| format!("`{p}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let reason = reason.map(str::trim).filter(|r| !r.is_empty());
+    let Some(reason) = reason else {
+        return Err(format!(
+            "Refused edit to existing tracked test file(s) {listed}: editing a pre-existing tracked test requires `red_change_reason` citing a specific requirement/AC ID or quoted requirement line from the accepted requirements. Restoring {listed}."
+        ));
+    };
+    if !reason_cites_requirement(reason, requirements_corpus) {
+        return Err(format!(
+            "Refused edit to existing tracked test file(s) {listed}: `red_change_reason` did not cite a known requirement/AC ID or verbatim requirement phrase from the accepted requirements. Keep existing tracked tests unchanged unless the requirements explicitly ask to change that behaviour; restoring {listed}."
+        ));
+    }
+    for (path, held_bytes, now_bytes) in &changed_pairs {
+        let Some(now_bytes) = now_bytes else {
+            return Err(format!(
+                "Refused edit to existing tracked test file `{path}`: deleting a pre-existing tracked test file is forbidden. Restoring `{path}`."
+            ));
+        };
+        let held_text = String::from_utf8_lossy(held_bytes);
+        let now_text = String::from_utf8_lossy(now_bytes);
+        if let Some(marker) = added_vacuous_assertion(&held_text, &now_text) {
+            return Err(format!(
+                "Refused edit to existing tracked test file `{path}`: weakening an existing test with `{marker}` is forbidden. Restoring `{path}`."
+            ));
+        }
+        if let Some(detail) = removed_test_or_assertion(&held_text, &now_text) {
+            return Err(format!(
+                "Refused edit to existing tracked test file `{path}`: {detail}. Only update the specific superseded expectation without removing existing tests or unrelated assertions; restoring `{path}`."
+            ));
+        }
+    }
+    Ok(changed)
 }
 
 /// Guidance appended to `green`'s next attempt when all newly written red tests passed and only
@@ -6690,6 +7378,34 @@ mod tests {
         assert!(
             existing_test_conflict(&facts, &skipped_new_out, &skipped_failing).is_empty(),
             "skipped new test is not evidence that new tests passed"
+        );
+
+        // Round-2 Finding 2 (skipguard.log): one new test passes while a second new test is
+        // ignored/skipped — must NOT claim all new tests passed.
+        let partial_skip_out = outcome(
+            "running 5 tests\n\
+             test ics_title ... FAILED\n\
+             test ics_slash ... ok\n\
+             test booking_create ... ok\n\
+             test ac5_move_updates_ics ... ok\n\
+             test ac6_second ... ignored\n\n\
+             failures:\n\
+             ics_title\n\n\
+             test result: FAILED. 3 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out\n",
+        );
+        let partial_skip_failing = trusted::failing_tests(&partial_skip_out);
+        assert!(
+            existing_test_conflict(&facts, &partial_skip_out, &partial_skip_failing).is_empty(),
+            "one passing + one ignored new test must not assert a conflict"
+        );
+
+        // Round-2 Finding 2: a second new red test recorded at RED is missing from the run
+        // completely (filtered/partial run) — must NOT claim all new tests passed.
+        let mut with_two_red = facts.clone();
+        with_two_red.red_new_tests = vec!["ac5_move_updates_ics".into(), "ac6_second".into()];
+        assert!(
+            existing_test_conflict(&with_two_red, &full_conflict_out, &failing).is_empty(),
+            "missing new red test must not assert a conflict"
         );
 
         // If a newly added red test is still failing too, this is ordinary green work, not a pure conflict.

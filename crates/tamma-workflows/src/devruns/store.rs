@@ -554,6 +554,19 @@ pub struct Facts {
     /// manifest would count the dependencies green rightly adds as an edit to the tests.
     #[serde(default)]
     pub guarded_test_files: Vec<String>,
+    /// Pre-existing git-tracked test files captured at `red`, kept distinct from newly written
+    /// `red_files` so the tracked-test guard can enforce requirement citations and anti-weakening
+    /// checks specifically on pre-existing tracked tests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracked_test_files: Vec<String>,
+    /// Pre-existing tracked test files modified by the current `green`/`session` attempt that
+    /// passed the deterministic citation and anti-weakening guard and are up for `red_review`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_tracked_test_files: Vec<String>,
+    /// Exact names of newly written tests observed running (and not skipped) at `red`, so
+    /// conflict detection requires every new test to run and pass before flagging a conflict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub red_new_tests: Vec<String>,
     /// The run's red hash was recorded before the guarded files were kept, over each whole file
     /// as read (no line-end change, no test part): it is checked the same way, so a run resumed
     /// across the upgrade does not read as an edit of its tests.

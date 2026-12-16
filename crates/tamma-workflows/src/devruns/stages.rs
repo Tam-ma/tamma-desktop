@@ -800,6 +800,15 @@ pub fn prompt(
             ));
         }
         if stage == coding::RED_REVIEW {
+            if !f.changed_tracked_test_files.is_empty() {
+                context.push_str(&format!(
+                    "\n### Changed existing tracked test files\nThese pre-existing tracked test files were modified and require a valid requirement citation (no weakened or removed assertions):\n{}\n",
+                    fence(
+                        "tamma-changed-tracked-tests",
+                        &f.changed_tracked_test_files.join("\n")
+                    )
+                ));
+            }
             if let Some(reason) = &f.red_change_reason {
                 context.push_str(&format!(
                     "\n### Why the red tests were changed\n{}\n",
