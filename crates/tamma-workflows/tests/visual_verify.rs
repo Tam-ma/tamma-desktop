@@ -1636,10 +1636,10 @@ fn fake_broker_console_error_findings_include_scrubbed_urls_and_network_fallback
 }
 
 #[test]
-fn favicon_404_is_ignored_and_unknown_url_404_is_non_blocking_warning() {
+fn favicon_404_is_ignored_and_unresolved_url_less_404_stays_blocking() {
     use tamma_computer_use::browser::backend::{ConsoleEntry, NetworkEntry};
 
-    // Case A: only /favicon.ico 404 (console + network) -> zero findings, passes without blocking.
+    // Case A: positively identified /favicon.ico 404 -> zero findings, passes without blocking.
     {
         let (h, repo) = Harness::new().with_git();
         let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
@@ -1647,7 +1647,7 @@ fn favicon_404_is_ignored_and_unknown_url_404_is_non_blocking_warning() {
             level: "error".into(),
             text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
                 .into(),
-            url: None,
+            url: Some("http://127.0.0.1:4173/favicon.ico".into()),
         }]);
         fake.set_network(vec![NetworkEntry {
             method: "GET".into(),
@@ -1686,11 +1686,12 @@ fn favicon_404_is_ignored_and_unknown_url_404_is_non_blocking_warning() {
         assert_eq!(vv["checks"]["console_errors"]["issue_count"], 0, "{vv}");
         assert!(
             vv["findings"].as_array().unwrap().is_empty(),
-            "favicon 404 must produce no findings: {vv}"
+            "positively identified favicon 404 must produce no findings: {vv}"
         );
     }
 
-    // Case B: URL-less console 404 with empty network log -> non-blocking warning saying URL unknown.
+    // Case B: unresolved URL-less console 404 (even alongside an unrelated /favicon.ico 404)
+    // must remain a blocking finding saying URL unknown so a broken app cannot pass.
     {
         let (h, repo) = Harness::new().with_git();
         let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
@@ -1700,7 +1701,13 @@ fn favicon_404_is_ignored_and_unknown_url_404_is_non_blocking_warning() {
                 .into(),
             url: None,
         }]);
-        fake.set_network(vec![]);
+        fake.set_network(vec![NetworkEntry {
+            method: "GET".into(),
+            url: "http://127.0.0.1:4173/favicon.ico".into(),
+            status: 404,
+            resource_type: "other".into(),
+            request_headers: Vec::new(),
+        }]);
         let rt = fake_native_runtime(&h.base.join("native-unknown-404"), fake);
         let h = h.with_native(rt);
         let wf = h.open();
@@ -1725,20 +1732,20 @@ fn favicon_404_is_ignored_and_unknown_url_404_is_non_blocking_warning() {
             )
             .unwrap();
         let vv = &s["outputs"]["visual_verify"];
-        assert_eq!(vv["passed"], true, "{vv}");
-        assert_eq!(vv["blocks_completion"], false, "{vv}");
-        assert_eq!(vv["checks"]["console_errors"]["passed"], true, "{vv}");
-        assert_eq!(vv["checks"]["console_errors"]["issue_count"], 0, "{vv}");
+        assert_eq!(vv["passed"], false, "{vv}");
+        assert_eq!(vv["blocks_completion"], true, "{vv}");
+        assert_eq!(vv["checks"]["console_errors"]["passed"], false, "{vv}");
+        assert_eq!(vv["checks"]["console_errors"]["issue_count"], 1, "{vv}");
         let findings = vv["findings"].as_array().unwrap();
         assert_eq!(findings.len(), 1, "{vv}");
         assert_eq!(findings[0]["check"], "console_errors");
-        assert_eq!(findings[0]["severity"], "warning");
+        assert_eq!(findings[0]["severity"], "blocking");
         assert!(
             findings[0]["message"]
                 .as_str()
                 .unwrap_or_default()
                 .contains("URL unknown"),
-            "unknown-URL 404 warning must say URL unknown: {vv}"
+            "unresolved URL-less 404 blocking finding must say URL unknown: {vv}"
         );
     }
 }

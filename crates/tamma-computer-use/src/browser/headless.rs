@@ -351,7 +351,7 @@ struct RequestMethodTracker {
     methods: HashMap<String, (u64, String, Option<String>)>,
     order: VecDeque<(u64, String)>,
     next_failed_seq: u64,
-    recent_failed_urls: HashMap<String, (u64, String)>,
+    recent_failed_responses: HashMap<String, (u64, String, u16)>,
     failed_order: VecDeque<(u64, String)>,
 }
 
@@ -395,33 +395,33 @@ impl RequestMethodTracker {
         self.compact_order_if_needed();
     }
 
-    fn record_failed_url(&mut self, request_id: &str, url: &str) {
+    fn record_failed_response(&mut self, request_id: &str, url: &str, status: u16) {
         let url = url.trim();
         if url.is_empty() {
             return;
         }
         let seq = self.next_failed_seq;
         self.next_failed_seq = self.next_failed_seq.wrapping_add(1);
-        self.recent_failed_urls
-            .insert(request_id.to_owned(), (seq, url.to_owned()));
+        self.recent_failed_responses
+            .insert(request_id.to_owned(), (seq, url.to_owned(), status));
         self.failed_order.push_back((seq, request_id.to_owned()));
-        while self.recent_failed_urls.len() > MAX_RECENT_FAILED_URLS {
+        while self.recent_failed_responses.len() > MAX_RECENT_FAILED_URLS {
             let Some((oldest_seq, oldest_id)) = self.failed_order.pop_front() else {
                 break;
             };
             if self
-                .recent_failed_urls
+                .recent_failed_responses
                 .get(&oldest_id)
-                .is_some_and(|(current_seq, _)| *current_seq == oldest_seq)
+                .is_some_and(|(current_seq, _, _)| *current_seq == oldest_seq)
             {
-                self.recent_failed_urls.remove(&oldest_id);
+                self.recent_failed_responses.remove(&oldest_id);
             }
         }
         if self.failed_order.len() > MAX_RECENT_FAILED_URLS * 2 {
             self.failed_order.retain(|(seq, id)| {
-                self.recent_failed_urls
+                self.recent_failed_responses
                     .get(id)
-                    .is_some_and(|(current_seq, _)| current_seq == seq)
+                    .is_some_and(|(current_seq, _, _)| current_seq == seq)
             });
         }
     }
@@ -433,14 +433,20 @@ impl RequestMethodTracker {
     }
 
     fn url(&self, request_id: &str) -> Option<&str> {
-        self.recent_failed_urls
+        self.recent_failed_responses
             .get(request_id)
-            .map(|(_, url)| url.as_str())
+            .map(|(_, url, _)| url.as_str())
             .or_else(|| {
                 self.methods
                     .get(request_id)
                     .and_then(|(_, _, url)| url.as_deref())
             })
+    }
+
+    fn failed_status(&self, request_id: &str) -> Option<u16> {
+        self.recent_failed_responses
+            .get(request_id)
+            .map(|(_, _, status)| *status)
     }
 
     fn remove(&mut self, request_id: &str) -> Option<String> {
@@ -501,7 +507,8 @@ impl TabSessionRef<'_> {
         if !url.is_empty() {
             if status >= 400 {
                 if let Some(id) = req_id {
-                    self.request_methods.record_failed_url(id, &url);
+                    self.request_methods
+                        .record_failed_response(id, &url, status);
                 }
             }
             self.network.push(NetworkEntry {
@@ -580,18 +587,34 @@ impl TabSessionRef<'_> {
                     let entry = &ev.params["entry"];
                     let level = entry["level"].as_str().unwrap_or("info");
                     let text = entry["text"].as_str().unwrap_or_default();
-                    let network_req_url = entry["networkRequestId"]
-                        .as_str()
+                    let network_req_id = entry["networkRequestId"].as_str();
+                    let network_req_url = network_req_id
                         .and_then(|id| self.request_methods.url(id))
                         .map(str::to_owned);
                     let url = non_empty_url(entry["url"].as_str())
                         .or(network_req_url)
                         .or_else(|| first_frame_url(&entry["stackTrace"]));
+                    // Use the real HTTP status from Network.responseReceived when available,
+                    // falling back to a URL-aware status parse so digits in query parameters
+                    // (e.g. `/favicon.ico?v=4041` returning 500) never suppress non-404 errors.
+                    let real_status = network_req_id
+                        .and_then(|id| self.request_methods.failed_status(id))
+                        .or_else(|| {
+                            url.as_deref().and_then(|u| {
+                                self.network
+                                    .iter()
+                                    .rev()
+                                    .find(|n| n.url == u && n.status >= 400)
+                                    .map(|n| n.status)
+                            })
+                        });
+                    let resolved_status =
+                        real_status.or_else(|| super::backend::extract_http_error_status(text));
                     // Ignore automatic browser /favicon.ico 404 probes on local dev servers.
                     let is_favicon_probe = url
                         .as_deref()
                         .is_some_and(super::backend::is_favicon_ico_url)
-                        && text.contains("404");
+                        && resolved_status == Some(404);
                     if !text.is_empty() && !is_favicon_probe {
                         self.console.push(ConsoleEntry {
                             level: if level == "error" {

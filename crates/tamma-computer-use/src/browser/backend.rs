@@ -186,6 +186,10 @@ pub fn is_favicon_ico_url(url: &str) -> bool {
     let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
     let path = match without_query.find("://") {
         Some(i) => {
+            let scheme = &without_query[..i];
+            if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+                return false;
+            }
             let after_scheme = &without_query[i + 3..];
             match after_scheme.find('/') {
                 Some(slash) => &after_scheme[slash..],
@@ -195,6 +199,56 @@ pub fn is_favicon_ico_url(url: &str) -> bool {
         None => without_query,
     };
     path.eq_ignore_ascii_case("/favicon.ico")
+}
+
+/// Extracts the first standalone HTTP 4xx/5xx status code from a console message,
+/// ignoring digits embedded inside URLs or path tokens (e.g. `/favicon.ico?v=4041`
+/// or `http://localhost/favicon.ico?v=404`).
+pub fn extract_http_error_status(text: &str) -> Option<u16> {
+    for token in text.split_whitespace() {
+        let stripped = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\''
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | '`'
+                    | ','
+                    | '.'
+                    | ';'
+                    | ':'
+            )
+        });
+        if stripped.contains("://") || stripped.starts_with('/') {
+            continue;
+        }
+        let bytes = stripped.as_bytes();
+        let mut i = 0;
+        while i + 3 <= bytes.len() {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let next_ok = i + 3 == bytes.len() || !bytes[i + 3].is_ascii_alphanumeric();
+            if prev_ok
+                && next_ok
+                && bytes[i].is_ascii_digit()
+                && bytes[i + 1].is_ascii_digit()
+                && bytes[i + 2].is_ascii_digit()
+            {
+                if let Ok(code) = stripped[i..i + 3].parse::<u16>() {
+                    if (400..=599).contains(&code) {
+                        return Some(code);
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -527,5 +581,43 @@ mod tests {
         assert_eq!(origin_of("http://[::1]:9222/json"), "http://[::1]:9222");
         assert_eq!(origin_of("data:text/html,hi"), "null");
         assert_eq!(origin_of("file:///etc"), "null");
+    }
+
+    #[test]
+    fn favicon_url_and_http_status_helpers_ignore_query_strings() {
+        assert!(is_favicon_ico_url("http://localhost:3000/favicon.ico"));
+        assert!(is_favicon_ico_url("https://example.org/favicon.ico?v=1"));
+        assert!(is_favicon_ico_url("/favicon.ico?v=2#frag"));
+        assert!(!is_favicon_ico_url(
+            "/api?next=https://example.org/favicon.ico"
+        ));
+        assert!(!is_favicon_ico_url(
+            "http://localhost/api?next=https://example.org/favicon.ico"
+        ));
+        assert!(!is_favicon_ico_url("http://localhost/sub/favicon.ico"));
+        assert!(!is_favicon_ico_url("file:///favicon.ico"));
+
+        assert_eq!(
+            extract_http_error_status("GET http://localhost/favicon.ico?v=4041 returned HTTP 500"),
+            Some(500)
+        );
+        assert_eq!(
+            extract_http_error_status("GET http://localhost/favicon.ico?v=404 returned HTTP 500"),
+            Some(500)
+        );
+        assert_eq!(
+            extract_http_error_status("GET /favicon.ico?v=404 returned HTTP 502"),
+            Some(502)
+        );
+        assert_eq!(
+            extract_http_error_status(
+                "Failed to load resource: the server responded with a status of 404 (Not Found)"
+            ),
+            Some(404)
+        );
+        assert_eq!(
+            extract_http_error_status("Failed loading http://localhost/favicon.ico?v=404"),
+            None
+        );
     }
 }

@@ -346,6 +346,63 @@ fn log_entry_resolves_url_from_network_request_id_and_drops_favicon_404() {
 }
 
 #[test]
+fn log_entry_uses_real_http_status_and_keeps_favicon_500_with_404_in_query() {
+    let (backend, worker) = tab_fixture();
+    let event = |method: &str, params: Value| CdpEvent {
+        method: method.into(),
+        session_id: Some("session".into()),
+        params,
+    };
+    backend
+        .with_tab("tab", |t| {
+            t.ingest(vec![
+                // Real HTTP 500 for /favicon.ico?v=4041 must NOT be suppressed even though the
+                // query string contains "404".
+                event(
+                    "Network.requestWillBeSent",
+                    json!({"requestId":"fav-500","type":"Other","request":{"method":"GET","url":"http://localhost/favicon.ico?v=4041"}}),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({"requestId":"fav-500","type":"Other","response":{"url":"http://localhost/favicon.ico?v=4041","status":500}}),
+                ),
+                event("Network.loadingFinished", json!({"requestId":"fav-500"})),
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"GET http://localhost/favicon.ico?v=4041 returned HTTP 500","networkRequestId":"fav-500"}}),
+                ),
+                // Even without a Network.responseReceived event, query digits `?v=4041` must not
+                // disguise an HTTP 500 as a 404.
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"GET http://localhost/favicon.ico?v=4041 returned HTTP 500","url":"http://localhost/favicon.ico?v=4041"}}),
+                ),
+                // A genuine /favicon.ico?v=4041 returning HTTP 404 IS suppressed.
+                event(
+                    "Network.requestWillBeSent",
+                    json!({"requestId":"fav-404","type":"Other","request":{"method":"GET","url":"http://localhost/favicon.ico?v=4041"}}),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({"requestId":"fav-404","type":"Other","response":{"url":"http://localhost/favicon.ico?v=4041","status":404}}),
+                ),
+                event("Network.loadingFinished", json!({"requestId":"fav-404"})),
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","networkRequestId":"fav-404"}}),
+                ),
+            ]);
+            Ok(())
+        })
+        .unwrap();
+    let console = backend.console("tab").unwrap();
+    drop(backend);
+    worker.join().unwrap();
+    assert_eq!(console.len(), 2, "{console:?}");
+    assert!(console.iter().all(|c| c.text.contains("HTTP 500")));
+}
+
+#[test]
 fn screenshot_decode_errors_do_not_publish_a_capture() {
     for (image, hint) in [(json!({}), "data"), (json!({"data":"!"}), "invalid")] {
         let (backend, worker) = fixture_with_image(image);
