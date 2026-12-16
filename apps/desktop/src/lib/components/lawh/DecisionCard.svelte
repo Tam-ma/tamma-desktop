@@ -420,6 +420,9 @@
     {#if verdict}<span class="chip text-muted" data-testid="decision-verdict">{verdict}</span>{/if}
   </div>
   {#if decision.context}<p class="mt-1 text-2xs text-muted" data-testid="decision-context"><Icon name="info" size={11} class="me-1 inline" />{decision.context}</p>{/if}
+  {#if decision.command}
+    <pre class="mt-2 max-h-48 overflow-auto rounded-md border border-line bg-surface-2 px-2.5 py-2 font-mono text-xs whitespace-pre-wrap break-all text-fg select-text" dir="ltr" data-testid="decision-command"><code>{decision.command}</code></pre>
+  {/if}
   {#if escalation}
     {#if displaySummary}<p class="mt-1 whitespace-pre-wrap break-words text-muted" data-testid="decision-escalation-summary">{displaySummary}</p>{/if}
     {#if reason && reason !== displaySummary && reason !== displayTitle}<p class="mt-1 whitespace-pre-wrap break-words text-muted" data-testid="decision-escalation-reason">{reason}</p>{/if}

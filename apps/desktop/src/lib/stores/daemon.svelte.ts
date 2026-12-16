@@ -1494,6 +1494,7 @@ export class DaemonStore {
     const hookOpaque = hookFound && Array.isArray(hookFound["opaque"]) ? hookFound["opaque"].length : undefined;
     const hookLevel = commitPush && typeof subject["hook_level"] === "number" ? subject["hook_level"] : undefined;
     const lawhStatus = state === "cancelled" ? ("withdrawn" as const) : existing?.lawhStatus;
+    const command = sOrNull(subject["local_command"]) ?? sOrNull(subject["command"]) ?? existing?.command;
     return {
       id,
       projectId: sOrNull(o["project_id"]) ?? existing?.projectId ?? "default",
@@ -1504,6 +1505,7 @@ export class DaemonStore {
         sOrNull(subject["local_summary"]) ?? sOrNull(o["summary"]) ?? existing?.summary ?? "",
         existing,
       ),
+      ...(command ? { command } : {}),
       url: existing?.url ?? "",
       status: state === "pending" ? "pending" : "decided",
       at: Number.isNaN(createdAt) ? (existing?.at ?? Date.now()) : createdAt,

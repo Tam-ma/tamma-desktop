@@ -2395,6 +2395,10 @@ const TEST_RUN: &str = "test.run";
 /// The most of a command a card shows, after whitespace runs are collapsed.
 const MAX_CARD_COMMAND_CHARS: usize = 4_000;
 
+/// The most of a command a gate event (`TASK.GATE.OPENED`) carries, after redaction and
+/// whitespace collapsing.
+const MAX_GATE_COMMAND_CHARS: usize = 500;
+
 /// A shell call's command as one line: the text it carries, or its argv joined as a shell
 /// would read it.
 fn shell_command_text(command: &serde_json::Value) -> String {
@@ -2462,6 +2466,8 @@ fn collapse_whitespace(text: &str) -> String {
 pub(crate) struct CardText {
     pub(crate) local: String,
     pub(crate) shared: String,
+    pub(crate) command_local: String,
+    pub(crate) command_shared: String,
 }
 
 impl CardText {
@@ -2469,7 +2475,24 @@ impl CardText {
         tamma_workflows::engine::CardSummary {
             shared: &self.shared,
             local: &self.local,
+            command_shared: (!self.command_shared.is_empty())
+                .then_some(self.command_shared.as_str()),
+            command_local: (!self.command_local.is_empty()).then_some(self.command_local.as_str()),
         }
+    }
+}
+
+/// Formats one redacted command line (invisible characters escaped, whitespace collapsed, cut
+/// at `max_chars` with a clear suffix if longer).
+fn format_command_display(command: &str, redactor: fn(&str) -> String, max_chars: usize) -> String {
+    let scrubbed = redactor(command);
+    let plain = collapse_whitespace(&escape_invisible(&scrubbed));
+    let total = plain.chars().count();
+    let shown: String = plain.chars().take(max_chars).collect();
+    if total > max_chars {
+        format!("{shown} [… not shown]")
+    } else {
+        shown
     }
 }
 
@@ -2500,6 +2523,8 @@ fn shell_card_summary(command: &str, action: &str, confirmed: &[Vec<String>]) ->
             redact_command,
             "Values that look like secrets, personal details or local folders are hidden.",
         ),
+        command_local: format_command_display(command, redact_secrets, MAX_CARD_COMMAND_CHARS),
+        command_shared: format_command_display(command, redact_command, MAX_GATE_COMMAND_CHARS),
     }
 }
 

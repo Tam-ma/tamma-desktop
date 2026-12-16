@@ -1772,11 +1772,13 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const workflowId = str(p, "workflowId") ?? tag(ev, "workflowId") ?? existing?.workflowId;
       const stepTitles = stringMap(p["stepTitles"]) ?? existing?.stepTitles;
       const normalizedTitle = plainDecisionTitle(title, { documentType: docType, documentBody: docBody });
+      const command = existing?.command ?? (subject ? str(subject, "command") : null) ?? undefined;
       const d: LawhDecision = {
         id,
         projectId,
         title: normalizedTitle,
         summary: plainDecisionSummary(str(p, "summary") ?? "", { documentBody: docBody }),
+        ...(command ? { command } : {}),
         url: str(p, "url") ?? "",
         status: existing?.status ?? "pending",
         at: at(ev),

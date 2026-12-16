@@ -528,6 +528,8 @@ export interface LawhDecision {
   projectId: string;
   title: string;
   summary: string;
+  /** The redacted command a command-approval gate wants to run (local paths shown on this computer). */
+  command?: string;
   url: string;
   status: "pending" | "decided";
   at: number;

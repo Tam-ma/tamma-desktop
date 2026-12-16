@@ -768,6 +768,74 @@ async fn a_step_command_card_shows_the_command_and_why_it_asks() {
         .expect("the command's card on this computer");
     let local_text = local_card["subject"]["local_summary"].as_str().unwrap();
     assert!(local_text.contains("node t.js --only sort"), "{local_text}");
+    assert_eq!(card["subject"]["command"], "node t.js --only sort");
+    assert!(card["subject"].get("local_command").is_none(), "{card}");
+    assert_eq!(
+        local_card["subject"]["local_command"],
+        "node t.js --only sort"
+    );
+
+    // `TASK.GATE.OPENED` also carries the redacted, bounded `command` field.
+    let conn = rusqlite::Connection::open(&w.workflows_db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT payload FROM outbox WHERE event_type = 'TASK.GATE.OPENED' ORDER BY id")
+        .unwrap();
+    let opened_payloads: Vec<Value> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|s| serde_json::from_str(&s.unwrap()).unwrap())
+        .collect();
+    let opened = opened_payloads
+        .iter()
+        .find(|p| p["action_key"] == "shell.run.local")
+        .expect("TASK.GATE.OPENED event for shell.run.local");
+    assert_eq!(opened["command"], "node t.js --only sort");
+}
+
+/// `TASK.GATE.OPENED` carries a redacted, sensibly bounded `command` (secrets and local paths
+/// hidden, long commands cut with `[… not shown]`).
+#[test]
+fn gate_command_field_redacts_secrets_and_cuts_long_commands() {
+    let token = ["sk", "-live-", "1234567890abcdef1234"].concat();
+    let local_path = ["/", "Users", "/someone/drop/key"].concat();
+    let card = shell_card_summary(
+        &format!("API_TOKEN={token} cp {local_path} out.txt"),
+        "shell.run.local",
+        &[],
+    );
+    assert!(
+        !card.command_shared.contains(&token),
+        "{}",
+        card.command_shared
+    );
+    assert!(
+        !card.command_shared.contains(&local_path),
+        "{}",
+        card.command_shared
+    );
+    assert!(
+        !card.command_local.contains(&token),
+        "{}",
+        card.command_local
+    );
+    assert!(
+        card.command_local.contains(&local_path),
+        "{}",
+        card.command_local
+    );
+
+    let long = format!("node t.js {}", "a ".repeat(400));
+    let long_card = shell_card_summary(&long, "shell.run.local", &[]);
+    assert!(
+        long_card.command_shared.ends_with(" [… not shown]"),
+        "{}",
+        long_card.command_shared
+    );
+    assert!(
+        long_card.command_shared.chars().count() <= MAX_GATE_COMMAND_CHARS + 20,
+        "len={}",
+        long_card.command_shared.chars().count()
+    );
 }
 
 /// Shepherd review of #836: the person must see the paths a command acts on (`rm -rf <path>`,

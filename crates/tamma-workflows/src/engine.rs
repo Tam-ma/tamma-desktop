@@ -7234,7 +7234,7 @@ impl Workflows {
             action,
             Some(level),
             title,
-            Some((card.shared, card.local)),
+            Some(card),
             cancelled,
         )
     }
@@ -7245,7 +7245,7 @@ impl Workflows {
         action: &str,
         level: Option<u8>,
         title: &str,
-        summary: Option<(&str, &str)>,
+        summary: Option<CardSummary<'_>>,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
         let decide = |c: &Connection| match level {
@@ -7265,20 +7265,27 @@ impl Workflows {
         }
         // Locally generated per invocation: an approval cannot authorize a second child or step.
         let stage_id = new_id();
-        let subject = summary.map(|(_, local)| {
-            json!({
+        let subject = summary.map(|card| {
+            let mut obj = json!({
                 "kind": "action",
                 "id": stage_id,
                 "action_key": action,
-                crate::tasks::LOCAL_SUMMARY: local,
-            })
+                crate::tasks::LOCAL_SUMMARY: card.local,
+            });
+            if let Some(cmd) = card.command_shared.filter(|s| !s.is_empty()) {
+                obj["command"] = json!(cmd);
+            }
+            if let Some(cmd) = card.command_local.filter(|s| !s.is_empty()) {
+                obj[crate::tasks::LOCAL_COMMAND] = json!(cmd);
+            }
+            obj
         });
         let gate = self.action_gate_inner(
             wf,
             &stage_id,
             action,
             title,
-            summary.map(|(shared, _)| shared),
+            summary.map(|card| card.shared),
             subject,
             false,
             None,
@@ -11627,4 +11634,8 @@ fn exact_strings_is_fixable(local: &Value) -> bool {
 pub struct CardSummary<'a> {
     pub shared: &'a str,
     pub local: &'a str,
+    /// Redacted, bounded command for the gate event (`TASK.GATE.OPENED`) and shared subject.
+    pub command_shared: Option<&'a str>,
+    /// Secrets-redacted command (with local paths shown) for Desktop's local card display.
+    pub command_local: Option<&'a str>,
 }
