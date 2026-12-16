@@ -21,6 +21,7 @@ import {
   type AccountStatus,
   type ChatQuotaOffer,
   type CompletionAskedItem,
+  type CompletionCannotCheckHereItem,
   type CompletionCheck,
   type CompletionNextAction,
   type CompletionNextStep,
@@ -2356,11 +2357,21 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             const done = bool(a, "done");
             if (!text || done === null) return [];
             const cannotCheckHere = bool(a, "cannot_check_here") === true;
-            const reason = str(a, "reason") ?? undefined;
-            if (!done && cannotCheckHere && reason) {
+            const reason = str(a, "reason")?.trim() ?? "";
+            if (!done && cannotCheckHere && reason.length > 0) {
               return [{ text, done, cannotCheckHere: true, reason }];
             }
             return [{ text, done }];
+          })
+        : [];
+      const cannotCheckHere: CompletionCannotCheckHereItem[] = Array.isArray(p["cannot_check_here"])
+        ? (p["cannot_check_here"] as unknown[]).flatMap((raw): CompletionCannotCheckHereItem[] => {
+            if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+            const c = raw as Payload;
+            const text = str(c, "text")?.trim() ?? "";
+            const reason = str(c, "reason")?.trim() ?? "";
+            if (!text || !reason) return [];
+            return [{ text, reason }];
           })
         : [];
       const missingItems: string[] = Array.isArray(p["missing_items"])
@@ -2368,7 +2379,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             .filter((raw): raw is string => typeof raw === "string" && raw.trim().length > 0)
             .map((s) => s.trim())
         : askedItems
-            .filter((item) => !item.done && !item.cannotCheckHere)
+            .filter((item) => !item.done && !(item.cannotCheckHere === true && Boolean(item.reason?.trim())))
             .map((item) => item.text);
       const summary = typeof p["summary"] === "string" ? p["summary"].trim() : "";
       let nextStep: CompletionNextStep | null = null;
@@ -2422,6 +2433,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         checks,
         askedItems,
         missingItems,
+        ...(cannotCheckHere.length ? { cannotCheckHere } : {}),
         summary,
         nextStep,
         readyToMerge,

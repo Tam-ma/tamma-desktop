@@ -132,12 +132,415 @@ pub(crate) struct Item {
     pub reason: Option<String>,
 }
 
+const LOCAL_EXCUSE_REASON_TERMS: &[&str] = &[
+    "didn't implement",
+    "did not implement",
+    "not implemented",
+    "unimplemented",
+    "didn't finish",
+    "did not finish",
+    "not finished",
+    "not done",
+    "didn't do",
+    "did not do",
+    "skipped",
+    "deferred",
+    "left out",
+    "ran out of time",
+    "out of time",
+    "forgot",
+    "todo",
+    "missing implementation",
+    "didn't write",
+    "did not write",
+    "didn't fix",
+    "did not fix",
+    "didn't add",
+    "did not add",
+    "didn't run",
+    "did not run",
+    "haven't implemented",
+    "have not implemented",
+];
+
+const LOCAL_WORK_TERMS: &[&str] = &[
+    // Code changes & fixes
+    "fix",
+    "bugfix",
+    "hotfix",
+    "implement",
+    "implementation",
+    "refactor",
+    "rewrite",
+    "code change",
+    "code changes",
+    "source code",
+    "add",
+    "create",
+    "write",
+    "remove",
+    "delete",
+    "rename",
+    "move file",
+    "compile",
+    "build",
+    "typecheck",
+    "type-check",
+    "lint",
+    "clippy",
+    "format",
+    "cargo fmt",
+    "function",
+    "method",
+    "struct",
+    "class",
+    "module",
+    "component",
+    "endpoint",
+    "route",
+    "handler",
+    "parser",
+    "migration",
+    "schema",
+    "script",
+    "crate",
+    "package",
+    "cli flag",
+    "exit code",
+    // Tests & regression tests
+    "test",
+    "tests",
+    "testing",
+    "unit test",
+    "unit tests",
+    "integration test",
+    "integration tests",
+    "regression test",
+    "regression tests",
+    "e2e test",
+    "test suite",
+    "test case",
+    "vitest",
+    "jest",
+    "pytest",
+    "cargo test",
+    "node:test",
+    "playwright",
+    "assert",
+    "mock",
+    "fixture",
+    // UI in the app
+    "in the ui",
+    "app ui",
+    "ui component",
+    "on the page",
+    "from the page",
+    "button",
+    "dialog",
+    "modal",
+    "form",
+    "dropdown",
+    "tooltip",
+    "sidebar",
+    "navbar",
+    "layout",
+    "css",
+    "styling",
+    "render",
+    "rendering",
+    "svelte",
+    "react",
+    "dom",
+    "data-testid",
+    // Docs & files in the repo
+    "doc",
+    "docs",
+    "documentation",
+    "readme",
+    "changelog",
+    "markdown",
+    "comment",
+    "comments",
+    "repo",
+    "repository",
+    "file",
+    "files",
+    "directory",
+    "folder",
+    "package.json",
+    "cargo.toml",
+    "tsconfig",
+    "src/",
+    "crates/",
+    "apps/",
+    "public/",
+    "tests/",
+    ".rs",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".svelte",
+    ".py",
+    ".go",
+    ".md",
+    ".json",
+    ".toml",
+    ".yaml",
+    ".yml",
+    ".html",
+    ".css",
+];
+
+const EXTERNAL_DEPENDENCY_TERMS: &[&str] = &[
+    // Third-party apps & clients
+    "third-party",
+    "third party",
+    "3rd-party",
+    "3rd party",
+    "outside client",
+    "outside clients",
+    "outside app",
+    "outside apps",
+    "external client",
+    "external clients",
+    "external app",
+    "external apps",
+    "real client",
+    "real clients",
+    "real app",
+    "real apps",
+    "calendar app",
+    "calendar apps",
+    "calendar client",
+    "calendar clients",
+    "subscribed calendar",
+    "subscribed calendars",
+    "subscriber calendar",
+    "subscriber calendars",
+    "apple calendar",
+    "google calendar",
+    "outlook",
+    "icloud calendar",
+    "email client",
+    "email clients",
+    "mail client",
+    "mail clients",
+    "mail app",
+    "apple mail",
+    "gmail",
+    "thunderbird",
+    "slack client",
+    "mobile app",
+    "native app",
+    "desktop client",
+    "browser extension",
+    // Real / physical devices & hardware
+    "real device",
+    "real devices",
+    "physical device",
+    "physical devices",
+    "physical phone",
+    "real phone",
+    "real iphone",
+    "physical iphone",
+    "real ipad",
+    "real android",
+    "ios device",
+    "android device",
+    "mobile device",
+    "physical hardware",
+    "real hardware",
+    "hardware device",
+    "bluetooth device",
+    "usb device",
+    "printer",
+    // External accounts & services
+    "external service",
+    "external services",
+    "external api",
+    "external account",
+    "external accounts",
+    "external server",
+    "external provider",
+    "outside service",
+    "real account",
+    "live account",
+    "live service",
+    "live api",
+    "live webhook",
+    "live email",
+    "live sms",
+    "real email",
+    "real sms",
+    "push notification",
+    "push notifications",
+    "apns",
+    "fcm",
+    "app store",
+    "play store",
+    "testflight",
+    "stripe",
+    "twilio",
+    "sendgrid",
+    "aws account",
+    "gcp account",
+    "azure account",
+    "oauth provider",
+    "smtp server",
+    "imap server",
+    "caldav",
+    "carddav",
+    "dns propagation",
+    "cdn",
+    "remote server",
+    "remote service",
+    "customer account",
+    "vendor api",
+    "sandbox account",
+    // Production / deployed environments
+    "production",
+    "in prod",
+    "on prod",
+    "prod environment",
+    "live environment",
+    "live site",
+    "deployed environment",
+    "staging environment",
+    "customer environment",
+    "real users",
+    "real user",
+    // External human sign-off
+    "human review",
+    "human approval",
+    "human sign-off",
+    "manual sign-off",
+    "stakeholder approval",
+    "legal review",
+    "security sign-off",
+];
+
+const EXTERNAL_REASON_EXTRA_TERMS: &[&str] = &[
+    "outside this machine",
+    "cannot be verified locally",
+    "can't be verified locally",
+    "cannot be checked locally",
+    "can't be checked locally",
+    "not available locally",
+    "unavailable locally",
+    "not installed here",
+    "outside the sandbox",
+    "no network access",
+    "requires external",
+    "needs external",
+    "requires a real",
+    "needs a real",
+    "requires a human",
+    "needs a human",
+    "manual verification",
+];
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+}
+
+fn contains_term(lower: &str, term: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let tbytes = term.as_bytes();
+    if tbytes.is_empty() || tbytes.len() > bytes.len() {
+        return false;
+    }
+    let need_start = is_word_byte(tbytes[0]);
+    let need_end = is_word_byte(tbytes[tbytes.len() - 1]);
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(term) {
+        let idx = start + rel;
+        let end = idx + tbytes.len();
+        let ok_start = !need_start || idx == 0 || !is_word_byte(bytes[idx - 1]);
+        let ok_end = !need_end || end == bytes.len() || !is_word_byte(bytes[end]);
+        if ok_start && ok_end {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Deterministic, no-model guard deciding whether an unfinished asked item may be recorded as
+/// `cannot_check_here` instead of counting as missing.
+///
+/// Accepted ONLY when:
+/// - `reason` is non-empty, is not a local-work excuse, and names an unreachable/external cause;
+/// - `item_text` is not plainly local work (code changes, fixes, tests, UI, docs, repo files);
+/// - `item_text` explicitly names an outside dependency this machine cannot reach (a third-party
+///   app/client, real/physical device, external account/service, or production environment).
+///
+/// When in doubt, returns `false` so the item counts as missing.
+pub(crate) fn allows_cannot_check_here(item_text: &str, reason: &str) -> bool {
+    let item_trimmed = item_text.trim();
+    let reason_trimmed = reason.trim();
+    if item_trimmed.is_empty() || reason_trimmed.is_empty() {
+        return false;
+    }
+    let item_lower = item_trimmed.to_ascii_lowercase();
+    let reason_lower = reason_trimmed.to_ascii_lowercase();
+
+    if LOCAL_EXCUSE_REASON_TERMS
+        .iter()
+        .any(|term| contains_term(&reason_lower, term))
+    {
+        return false;
+    }
+    if LOCAL_WORK_TERMS
+        .iter()
+        .any(|term| contains_term(&item_lower, term))
+    {
+        return false;
+    }
+    let item_names_outside_dep = EXTERNAL_DEPENDENCY_TERMS
+        .iter()
+        .any(|term| contains_term(&item_lower, term));
+    let reason_names_outside_dep = EXTERNAL_DEPENDENCY_TERMS
+        .iter()
+        .any(|term| contains_term(&reason_lower, term))
+        || EXTERNAL_REASON_EXTRA_TERMS
+            .iter()
+            .any(|term| contains_term(&reason_lower, term));
+
+    item_names_outside_dep && reason_names_outside_dep
+}
+
+fn normalize_ask_item(i: Item) -> Item {
+    let text = tamma_core::redact::sanitize(&i.text, 2048);
+    let reason = if !i.done && i.cannot_check_here {
+        i.reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(|r| tamma_core::redact::sanitize(r, 512))
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty() && allows_cannot_check_here(&text, r))
+    } else {
+        None
+    };
+    let cannot_check_here = !i.done && i.cannot_check_here && reason.is_some();
+    Item {
+        text,
+        done: i.done,
+        cannot_check_here,
+        reason,
+    }
+}
+
 impl Item {
-    /// True when this item is recorded as "can't be checked here" with a non-empty reason.
+    /// True when this item is recorded as "can't be checked here" with an eligible outside-dependency reason.
     pub(crate) fn is_cannot_check_here(&self) -> bool {
         !self.done
             && self.cannot_check_here
-            && self.reason.as_deref().is_some_and(|r| !r.trim().is_empty())
+            && self
+                .reason
+                .as_deref()
+                .is_some_and(|r| allows_cannot_check_here(&self.text, r))
     }
 
     /// True when this item is unfinished and must fail `ask_completed`.
@@ -316,25 +719,7 @@ fn ask_verdict(
     let items: Vec<Item> = groups
         .into_iter()
         .flatten()
-        .map(|i| {
-            let reason = if !i.done && i.cannot_check_here {
-                i.reason
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|r| !r.is_empty())
-                    .map(|r| tamma_core::redact::sanitize(r, 512))
-                    .filter(|r| !r.trim().is_empty())
-            } else {
-                None
-            };
-            let cannot_check_here = !i.done && i.cannot_check_here && reason.is_some();
-            Item {
-                text: tamma_core::redact::sanitize(&i.text, 2048),
-                done: i.done,
-                cannot_check_here,
-                reason,
-            }
-        })
+        .map(normalize_ask_item)
         .collect();
     let missing: Vec<&str> = items
         .iter()
@@ -961,26 +1346,7 @@ pub(crate) fn report(
         .or_else(|| checks.iter().find(|c| !c.ok));
     let all_done = failure.is_none() && (missing_items.is_empty() || ask_overridden);
     let summary = if all_done {
-        let base = tamma_core::redact::sanitize(success, 512);
-        if cannot_check_here.is_empty() {
-            base
-        } else {
-            let listed: Vec<String> = items
-                .iter()
-                .filter(|i| i.is_cannot_check_here())
-                .map(|i| match i.reason.as_deref() {
-                    Some(r) => format!("{} ({r})", i.text),
-                    None => i.text.clone(),
-                })
-                .collect();
-            let note = format!("Can't be checked here: {}", listed.join("; "));
-            let combined = if base.is_empty() {
-                note
-            } else {
-                format!("{base}. {note}")
-            };
-            tamma_core::redact::sanitize(&combined, 2048)
-        }
+        tamma_core::redact::sanitize(success, 512)
     } else if let Some(f) = failure {
         f.reason
             .clone()
@@ -2352,8 +2718,12 @@ impl AskInputs {
             tasks: Option<Vec<bool>>,
         }
         let assessment = read_reply::<Assessment>(reply).ok()?;
-        let groups = assessment.sources.clone();
-        let (mut items, verdict) = ask_verdict(assessment.sources, &asked);
+        let groups: Vec<Vec<Item>> = assessment
+            .sources
+            .into_iter()
+            .map(|group| group.into_iter().map(normalize_ask_item).collect())
+            .collect();
+        let (mut items, verdict) = ask_verdict(groups.clone(), &asked);
         if verdict.is_err() && items.is_empty() {
             // The reply didn't fit the requests: no item was judged, so nothing is known open.
             return None;
@@ -5334,15 +5704,84 @@ mod tests {
             "{result}"
         );
         let summary = result["summary"].as_str().unwrap_or_default();
-        assert!(
-            summary.contains("Can't be checked here:")
-                && summary.contains(
-                    "Verify that subscribed calendars retain notes and reminders after refresh"
-                )
-                && summary.contains("Requires a real third-party calendar app"),
-            "final message must list cannot-check-here items with their reasons: {summary}"
+        assert_eq!(
+            summary, "Merged into main · 2 of 2 checks passing",
+            "summary must stay clean and not duplicate hardcoded English cannot-check-here text"
         );
         assert!(result.get("next_step").is_none(), "{result}");
+    }
+
+    #[test]
+    fn cannot_check_here_guard_accepts_outside_dependencies_and_refuses_local_work() {
+        // Accepted: outside dependencies that this machine cannot reach.
+        for (text, reason) in [
+            (
+                "Verify that subscribed calendars retain notes and reminders after refresh",
+                "Requires a real third-party calendar app",
+            ),
+            (
+                "Verify an in-place refresh in a subscribed calendar",
+                "Needs an external calendar client",
+            ),
+            (
+                "Confirm push notifications arrive on a real iPhone",
+                "Requires a physical device",
+            ),
+            (
+                "Verify OAuth login against the external provider account",
+                "Requires a live external account",
+            ),
+            (
+                "Verify webhook delivery in production",
+                "Requires access to production",
+            ),
+        ] {
+            assert!(
+                allows_cannot_check_here(text, reason),
+                "expected guard to allow outside-dependency item `{text}` ({reason})"
+            );
+        }
+
+        // Refused: plainly local work, local excuses, or ambiguous items.
+        for (text, reason) in [
+            ("Fix pageCount.", "I didn't implement this."),
+            ("Fix pageCount.", "Requires production"),
+            (
+                "Fix the subscribed calendar ICS bug",
+                "Requires a real third-party calendar app",
+            ),
+            (
+                "Add a regression test for subscribed calendar refresh",
+                "Requires a real third-party calendar app",
+            ),
+            (
+                "Implement subscribed calendar feed endpoint",
+                "Requires a real third-party calendar app",
+            ),
+            ("Update the save button in the UI", "Requires a real device"),
+            (
+                "Update README with subscribed calendar instructions",
+                "Requires an external client",
+            ),
+            (
+                "Edit src/calendar.rs for production",
+                "Requires access to production",
+            ),
+            (
+                "Confirm behavior works as expected",
+                "Requires an external service",
+            ),
+            (
+                "Verify an in-place refresh in a subscribed calendar",
+                "I didn't implement this.",
+            ),
+            ("Verify an in-place refresh in a subscribed calendar", "   "),
+        ] {
+            assert!(
+                !allows_cannot_check_here(text, reason),
+                "expected guard to refuse local/ambiguous item `{text}` ({reason})"
+            );
+        }
     }
 
     #[test]

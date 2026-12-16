@@ -2674,28 +2674,62 @@ fn outside_client_item_cannot_check_here_does_not_block_and_is_listed_in_final_m
     assert_eq!(check(&s, "ask_completed")["ok"], true, "{s}");
     assert_eq!(s["completion_check"]["missing_items"], json!([]), "{s}");
     assert_eq!(
-        s["completion_check"]["cannot_check_here"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2,
+        s["completion_check"]["cannot_check_here"],
+        json!([
+            {
+                "text": "Verify that subscribed calendars retain notes and reminders after refresh",
+                "reason": "Requires a real third-party calendar app"
+            },
+            {
+                "text": "Verify an in-place refresh in a subscribed calendar",
+                "reason": "Requires a real third-party calendar app"
+            }
+        ]),
         "{s}"
     );
     let summary = s["completion_check"]["summary"]
         .as_str()
         .unwrap_or_default();
     assert!(
-        summary.contains("Can't be checked here:")
-            && summary.contains(
-                "Verify that subscribed calendars retain notes and reminders after refresh"
-            )
-            && summary.contains("Verify an in-place refresh in a subscribed calendar")
-            && summary.contains("Requires a real third-party calendar app"),
-        "final message must list outside-client items with reasons: {summary}"
+        !summary.contains("Can't be checked here:"),
+        "summary must not duplicate hardcoded English cannot-check-here suffix: {summary}"
     );
     assert!(
         !h.event_types().iter().any(|t| t == "WORKFLOW.RUN.NOT_DONE"),
         "outside-client items must not open a Not done escalation"
+    );
+}
+
+#[test]
+fn model_cannot_excuse_missing_local_work_with_cannot_check_here() {
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(CustomAskChat {
+        items: vec![json!({
+            "text": "Fix pageCount.",
+            "done": false,
+            "cannot_check_here": true,
+            "reason": "I didn't implement this."
+        })],
+    });
+    let wf = open_with_chat(&h, chat);
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true, true, true]);
+
+    let s = start(&h, &wf, &repo, Start::default());
+    not_done(&h, &wf, &s, &["ask_completed"]);
+    assert_eq!(
+        s["completion_check"]["missing_items"],
+        json!(["Fix pageCount."]),
+        "guard must reject local-work cannot_check_here and mark it missing: {s}"
+    );
+    assert!(
+        s["completion_check"].get("cannot_check_here").is_none(),
+        "refused cannot_check_here item must not appear in cannot_check_here output: {s}"
+    );
+    assert!(
+        s["outputs"]["done_evidence"].get("ask_read").is_none(),
+        "refused premerge read must not be cached for reuse: {s}"
     );
 }
 

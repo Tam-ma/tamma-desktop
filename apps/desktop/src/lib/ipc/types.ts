@@ -313,6 +313,11 @@ export interface CompletionAskedItem {
   reason?: string;
 }
 
+export interface CompletionCannotCheckHereItem {
+  text: string;
+  reason: string;
+}
+
 export interface CompletionNextStep {
   label: string;
   action: CompletionNextAction;
@@ -336,6 +341,7 @@ export interface RunCompletionItem {
   checks: CompletionCheck[];
   askedItems: CompletionAskedItem[];
   missingItems?: string[];
+  cannotCheckHere?: CompletionCannotCheckHereItem[];
   summary: string;
   nextStep: CompletionNextStep | null;
   readyToMerge?: ReadyToMerge | null;

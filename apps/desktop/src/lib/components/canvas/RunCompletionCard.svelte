@@ -25,7 +25,9 @@
   import { ui } from "../../stores/ui.svelte";
   import {
     completionAwaitsPerson,
+    completionCannotCheckHereItems,
     completionReadyToMerge,
+    isAskedItemCannotCheckHere,
     isCompletionAllDone,
     localizedNextStepLabel,
     notFinishedReason,
@@ -55,15 +57,18 @@
   const missingTool = $derived(!allDone && !ready ? missingToolFromMessage(reason) : null);
   // The plan tasks still open, by name (the asked items are listed below with their state).
   const openTasks = $derived(completion.checks.find((c) => c.id === "tasks" && !c.ok)?.open ?? []);
+  const cannotCheckHereItems = $derived(completionCannotCheckHereItems(completion));
+  const checkedAskedItems = $derived(
+    completion.askedItems.filter((entry) => !isAskedItemCannotCheckHere(entry)),
+  );
   const askedLine = $derived(
-    completion.askedItems
-      .map((entry) =>
-        entry.done
-          ? `${entry.text} ✓`
-          : entry.cannotCheckHere
-            ? `${entry.text} (${i18n.t("completion.cannotCheckHere")}${entry.reason ? `: ${entry.reason}` : ""})`
-            : `${entry.text} ○`,
-      )
+    checkedAskedItems
+      .map((entry) => (entry.done ? `${entry.text} ✓` : `${entry.text} ○`))
+      .join(" · "),
+  );
+  const cannotCheckHereLine = $derived(
+    cannotCheckHereItems
+      .map((entry) => `${entry.text} (${entry.reason})`)
       .join(" · "),
   );
 
@@ -179,9 +184,15 @@
         {/if}
       {/if}
 
-      {#if completion.askedItems.length > 0}
+      {#if checkedAskedItems.length > 0}
         <p class="text-muted" data-testid="completion-asked-items">
           {i18n.t("completion.askedFor")} {askedLine}
+        </p>
+      {/if}
+
+      {#if cannotCheckHereItems.length > 0}
+        <p class="text-muted" data-testid="completion-cannot-check-here">
+          {i18n.t("completion.cannotCheckHereLabel")} {cannotCheckHereLine}
         </p>
       {/if}
 

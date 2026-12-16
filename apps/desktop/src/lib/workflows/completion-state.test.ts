@@ -1,6 +1,14 @@
 import { expect, it } from "vitest";
 import type { RunCompletionItem, SubThreadMeta, SubThreadStatus } from "../ipc/types";
-import { dockStatusLabel, formatStatusLabel, isLeadAllDone, notFinishedReason, plainDockErrorReason } from "./completion";
+import {
+  dockStatusLabel,
+  formatStatusLabel,
+  isAskedItemCannotCheckHere,
+  isCompletionAllDone,
+  isLeadAllDone,
+  notFinishedReason,
+  plainDockErrorReason,
+} from "./completion";
 
 const finished: RunCompletionItem = { kind: "completion", id: "report", at: 1, projectId: "project", workflowId: "wf",
   checks: [], askedItems: [], summary: "", verdict: "all_done", nextStep: null };
@@ -49,6 +57,37 @@ it.each([
 it("uses only the first nonblank line of a dock error", () => {
   expect(plainDockErrorReason("\r\n Try another model  \r\ninternal detail")).toBe("Try another model");
   expect(plainDockErrorReason("  ")).toBe(plainDockErrorReason(null));
+});
+
+it("rejects whitespace-only cannot_check_here reasons in shared UI eligibility checks", () => {
+  const blankReasonItem = {
+    text: "Verify in a real calendar app",
+    done: false,
+    cannotCheckHere: true,
+    reason: "   \t\n ",
+  };
+  const validReasonItem = {
+    text: "Verify in a real calendar app",
+    done: false,
+    cannotCheckHere: true,
+    reason: "  Requires a real calendar app  ",
+  };
+  expect(isAskedItemCannotCheckHere(blankReasonItem)).toBe(false);
+  expect(isAskedItemCannotCheckHere({ text: "Verify", done: false, cannotCheckHere: true })).toBe(false);
+  expect(isAskedItemCannotCheckHere(validReasonItem)).toBe(true);
+
+  const reportWithBlank: RunCompletionItem = {
+    ...finished,
+    askedItems: [blankReasonItem],
+  };
+  expect(isCompletionAllDone(reportWithBlank)).toBe(false);
+  expect(notFinishedReason({ ...reportWithBlank, verdict: "not_finished" })).toBe("Verify in a real calendar app");
+
+  const reportWithValid: RunCompletionItem = {
+    ...finished,
+    askedItems: [validReasonItem],
+  };
+  expect(isCompletionAllDone(reportWithValid)).toBe(true);
 });
 
 it("says a step stopped for a weaker model in the person's language, not the hub's words", () => {

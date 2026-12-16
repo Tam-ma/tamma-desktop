@@ -4,7 +4,52 @@
  */
 import { runStatusKey } from "../brain/tamma-ai";
 import { i18n } from "../i18n/i18n.svelte";
-import type { CompletionNextStep, OrcItem, ReadyToMerge, RunCompletionItem, SubThreadMeta, SubThreadStatus } from "../ipc/types";
+import type {
+  CompletionAskedItem,
+  CompletionCannotCheckHereItem,
+  CompletionNextStep,
+  OrcItem,
+  ReadyToMerge,
+  RunCompletionItem,
+  SubThreadMeta,
+  SubThreadStatus,
+} from "../ipc/types";
+
+/**
+ * True ONLY when an unfinished asked item is explicitly marked `cannotCheckHere`
+ * with a non-empty trimmed reason (matching Rust's `Item::is_cannot_check_here`).
+ */
+export function isAskedItemCannotCheckHere(item: CompletionAskedItem): boolean {
+  return (
+    !item.done &&
+    item.cannotCheckHere === true &&
+    typeof item.reason === "string" &&
+    item.reason.trim().length > 0
+  );
+}
+
+/**
+ * Structured list of asked items that could not be checked locally, preferring
+ * the explicit `cannotCheckHere` payload and falling back to eligible `askedItems`.
+ */
+export function completionCannotCheckHereItems(
+  completion: Pick<RunCompletionItem, "askedItems" | "cannotCheckHere">,
+): CompletionCannotCheckHereItem[] {
+  const explicit = (completion.cannotCheckHere ?? [])
+    .map((entry) => ({
+      text: entry.text.trim(),
+      reason: entry.reason.trim(),
+    }))
+    .filter((entry) => entry.text.length > 0 && entry.reason.length > 0);
+  if (explicit.length > 0) return explicit;
+  return completion.askedItems
+    .filter((item) => isAskedItemCannotCheckHere(item))
+    .map((item) => ({
+      text: item.text.trim(),
+      reason: (item.reason ?? "").trim(),
+    }))
+    .filter((entry) => entry.text.length > 0 && entry.reason.length > 0);
+}
 
 /**
  * True ONLY when a confirmed `WORKFLOW.COMPLETION.CHECKED` event reported
@@ -14,7 +59,7 @@ export function isCompletionAllDone(completion: RunCompletionItem | null | undef
   if (!completion) return false;
   if (completion.verdict !== "all_done") return false;
   if (completion.checks.some((c) => !c.ok)) return false;
-  if (completion.askedItems.some((item) => !item.done && !item.cannotCheckHere)) return false;
+  if (completion.askedItems.some((item) => !item.done && !isAskedItemCannotCheckHere(item))) return false;
   if ((completion.missingItems?.length ?? 0) > 0) return false;
   return true;
 }
@@ -54,7 +99,7 @@ export function notFinishedReason(completion: RunCompletionItem): string {
     completion.missingItems && completion.missingItems.length > 0
       ? completion.missingItems
       : completion.askedItems
-          .filter((item) => !item.done && !item.cannotCheckHere)
+          .filter((item) => !item.done && !isAskedItemCannotCheckHere(item))
           .map((item) => item.text.trim())
           .filter(Boolean);
   if (missing.length > 0) return missing.join(", ");

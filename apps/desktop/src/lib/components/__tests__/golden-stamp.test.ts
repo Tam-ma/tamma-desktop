@@ -110,7 +110,7 @@ afterEach(() => {
 });
 
 describe("Tam golden completion stamp", () => {
-  it("projects WORKFLOW.COMPLETION.CHECKED and shows the stamp ONLY on all_done", () => {
+  it("projects WORKFLOW.COMPLETION.CHECKED and shows the stamp ONLY on all_done", async () => {
     expect(PROJECTED_TYPES).toContain("WORKFLOW.COMPLETION.CHECKED");
 
     daemon.state.projects = [makeProject("shop", "shop-utils")];
@@ -208,7 +208,44 @@ describe("Tam golden completion stamp", () => {
       view.unmount();
     }
 
-    // Items marked cannot_check_here with a reason do NOT block the stamp and are shown with their reason.
+    // Whitespace-only reason on cannot_check_here is trimmed and rejected during projection so
+    // it MUST block the stamp just like Rust does.
+    daemon.state.projects = [makeProject("cal-blank", "roombook")];
+    daemon.state.activeProjectId = "cal-blank";
+    applyStoredEvents(
+      daemon.state,
+      [
+        storedEv(
+          "WORKFLOW.COMPLETION.CHECKED",
+          {
+            workflow_id: "wf-cal-blank-reason",
+            verdict: "all_done",
+            checks: [{ id: "ask_completed", ok: true }],
+            asked_items: [
+              {
+                text: "Verify an in-place refresh in a subscribed calendar",
+                done: false,
+                cannot_check_here: true,
+                reason: "   ",
+              },
+            ],
+            missing_items: [],
+            summary: "Merged into main",
+            next_step: null,
+          },
+          [{ key: "projectId", value: "cal-blank" }],
+        ),
+      ],
+      false,
+      [],
+    );
+    const blankView = render(OrcThread);
+    expect(screen.queryByTestId("tam-stamp")).toBeNull();
+    blankView.unmount();
+
+    // Items marked cannot_check_here with a non-empty reason do NOT block the stamp and are
+    // rendered once in the structured localized section (in both English and Arabic), without
+    // duplicating the item or leaking hardcoded English into Arabic.
     daemon.state.projects = [makeProject("cal", "roombook")];
     daemon.state.activeProjectId = "cal";
     applyStoredEvents(
@@ -229,9 +266,14 @@ describe("Tam golden completion stamp", () => {
                 reason: "Requires a real calendar app",
               },
             ],
+            cannot_check_here: [
+              {
+                text: "Verify an in-place refresh in a subscribed calendar",
+                reason: "Requires a real calendar app",
+              },
+            ],
             missing_items: [],
-            summary:
-              "Merged into main · 2 of 2 checks passing. Can't be checked here: Verify an in-place refresh in a subscribed calendar (Requires a real calendar app)",
+            summary: "Merged into main · 2 of 2 checks passing",
             next_step: null,
           },
           [{ key: "projectId", value: "cal" }],
@@ -243,9 +285,29 @@ describe("Tam golden completion stamp", () => {
     const calDone = render(OrcThread);
     const calCard = screen.getByTestId("run-completion-card");
     expect(within(calCard).getByTestId("tam-stamp")).toBeInTheDocument();
-    expect(calCard).toHaveTextContent(
-      "You asked for: Keep calendar UID ✓ · Verify an in-place refresh in a subscribed calendar (can't be checked here: Requires a real calendar app)",
+    expect(within(calCard).getByTestId("completion-asked-items")).toHaveTextContent(
+      "You asked for: Keep calendar UID ✓",
     );
+    expect(within(calCard).getByTestId("completion-cannot-check-here")).toHaveTextContent(
+      "Can't be checked here: Verify an in-place refresh in a subscribed calendar (Requires a real calendar app)",
+    );
+    expect(
+      (calCard.textContent ?? "").split("Verify an in-place refresh in a subscribed calendar").length - 1,
+    ).toBe(1);
+
+    // Switch to Arabic: localized label, no hardcoded English "Can't be checked here", rendered once.
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    await waitFor(() =>
+      expect(within(calCard).getByTestId("completion-cannot-check-here")).toHaveTextContent(
+        "لا يمكن التحقّق منه هنا: Verify an in-place refresh in a subscribed calendar (Requires a real calendar app)",
+      ),
+    );
+    expect(calCard.textContent ?? "").not.toContain("Can't be checked here");
+    expect(
+      (calCard.textContent ?? "").split("Verify an in-place refresh in a subscribed calendar").length - 1,
+    ).toBe(1);
+    i18n.setLocale("en");
     calDone.unmount();
   });
 
