@@ -4237,6 +4237,13 @@ pub struct ProviderHub {
     /// Startup-verified OS command sandbox (macOS Seatbelt when `tammad`'s self-test passed).
     /// `None` on unsupported OSes or when verification failed (strict fail-closed).
     sandbox: std::sync::RwLock<Option<Arc<crate::sandbox::CommandSandbox>>>,
+    /// Set by [`ProviderHub::close`] once the daemon drains: nothing is written to
+    /// `state.json` after it, so a thread still running (a model refresh past the drain's
+    /// timeout, a sign-in) can't overwrite what the next daemon on this folder opens and saves.
+    closed: std::sync::atomic::AtomicBool,
+    /// Model refreshes started in the background after an account change, which
+    /// [`ProviderHub::close`] waits for.
+    background_refreshes: Mutex<Vec<std::thread::JoinHandle<()>>>,
     /// Mirrors `HubState::local_test_server_off`, read at dispatch without the hub lock.
     local_test_server_off: std::sync::atomic::AtomicBool,
 }
@@ -4389,6 +4396,8 @@ impl ProviderHub {
             sign_in_keychain: config.sign_in_keychain,
             unattended: std::sync::atomic::AtomicBool::new(false),
             sandbox: std::sync::RwLock::new(None),
+            closed: std::sync::atomic::AtomicBool::new(false),
+            background_refreshes: Mutex::new(Vec::new()),
             local_test_server_off,
         };
         {
@@ -4487,7 +4496,62 @@ impl ProviderHub {
     }
 
     fn save(&self, inner: &Inner) -> Result<(), HubError> {
+        // Closed (checked under the hub lock `inner` comes from, which `close` takes to set
+        // it): the folder may already belong to the next daemon.
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            tracing::debug!("provider state not saved: the hub is closed");
+            return Ok(());
+        }
         crate::persist::write_atomic(&self.state_path, &inner.state)
+    }
+
+    /// Ends this hub's writes, for a daemon that is draining, within about `timeout`:
+    /// - waits for the model refreshes [`Self::schedule_catalog_refresh`] started, so what
+    ///   they found is saved;
+    /// - from then on never writes `state.json`; other threads still running (a sign-in, say)
+    ///   are not waited for, only kept from saving;
+    /// - waits for a save already under way to end, by taking the hub lock.
+    ///
+    /// Each wait gives up at the deadline with a warning, so a stuck refresh or lock holder
+    /// can't hang the drain. Without this a refresh (or a sign-in) finishing after the drain
+    /// saved this hub's state over the folder the next daemon had opened.
+    pub fn close(&self, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        let running = std::mem::take(
+            &mut *self
+                .background_refreshes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        for refresh in running {
+            while !refresh.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if refresh.is_finished() {
+                let _ = refresh.join();
+            } else {
+                tracing::warn!("a model refresh was still running when the provider hub closed");
+            }
+        }
+        // Set before the lock is taken: every save checks it under the lock, so one that
+        // starts from here on writes nothing, and the lock below waits out one under way.
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        loop {
+            match self.inner.try_lock() {
+                Ok(_) | Err(std::sync::TryLockError::Poisoned(_)) => return,
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            if std::time::Instant::now() >= deadline {
+                tracing::warn!("the provider hub was still locked when it closed");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Whether [`Self::close`] has run: the hub no longer writes `state.json`.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn emit(&self, events: Vec<ProviderEvent>) {
@@ -10538,7 +10602,13 @@ impl ProviderHub {
 
     fn schedule_catalog_refresh(self: &Arc<Self>, id: ProviderInstanceId) {
         let hub = self.clone();
-        std::thread::spawn(move || hub.refresh_after_change(id.as_str()));
+        let refresh = std::thread::spawn(move || hub.refresh_after_change(id.as_str()));
+        let mut running = self
+            .background_refreshes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        running.retain(|r| !r.is_finished());
+        running.push(refresh);
     }
 
     // Account creation and verified sign-in have already committed. Report catalog
@@ -11859,6 +11929,116 @@ mod account_reuse_tests {
             .unwrap(),
         )
         .unwrap();
+    }
+
+    /// Closing the hub (the daemon's drain) waits for a model refresh still running, so what it
+    /// found is saved, and from then on never writes `state.json`. A save after the drain wrote
+    /// this hub's state over the folder the next daemon had opened (`roles_required`
+    /// `a_projects_order_without_a_role_stays_unused_after_the_upgrade` on Windows, where the
+    /// refresh outlived the drain).
+    #[test]
+    fn closing_waits_for_a_running_refresh_and_then_never_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory = crate::drivers::ScriptedFactory::new();
+        let (hub, refreshed) = hub_reporting_refreshes(dir.path(), factory.clone());
+        let (started_tx, started) = std::sync::mpsc::channel::<()>();
+        let (finish_tx, finish) = std::sync::mpsc::channel::<()>();
+        factory.account("claude").during_next_discovery(move || {
+            started_tx.send(()).unwrap();
+            let _ = finish.recv_timeout(std::time::Duration::from_secs(30));
+        });
+        add(&hub, "claude");
+        started
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        let closer = {
+            let hub = hub.clone();
+            std::thread::spawn(move || hub.close(std::time::Duration::from_secs(30)))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            !closer.is_finished(),
+            "the hub closed while a model refresh was still running"
+        );
+        finish_tx.send(()).unwrap();
+        closer.join().unwrap();
+        // The refresh finished before the close returned.
+        wait_for_refresh(&refreshed, "claude");
+
+        // The next daemon owns the file now: nothing this hub does changes it.
+        let state_path = dir.path().join("providers").join("state.json");
+        let next = br#"{"written_by":"the next daemon"}"#;
+        std::fs::write(&state_path, next).unwrap();
+        hub.set_local_test_server(false).unwrap();
+        assert!(!hub.local_test_server_enabled());
+        assert_eq!(std::fs::read(&state_path).unwrap(), next);
+    }
+
+    /// A refresh still running at the drain's deadline is left behind with a warning: `close`
+    /// returns at its timeout, and what the refresh finds later is not saved.
+    #[test]
+    fn closing_leaves_a_refresh_past_its_timeout_behind_and_it_saves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory = crate::drivers::ScriptedFactory::new();
+        let (hub, refreshed) = hub_reporting_refreshes(dir.path(), factory.clone());
+        let (started_tx, started) = std::sync::mpsc::channel::<()>();
+        let (finish_tx, finish) = std::sync::mpsc::channel::<()>();
+        factory.account("claude").during_next_discovery(move || {
+            started_tx.send(()).unwrap();
+            let _ = finish.recv_timeout(std::time::Duration::from_secs(30));
+        });
+        add(&hub, "claude");
+        started
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        let state_path = dir.path().join("providers").join("state.json");
+        let before = std::fs::read(&state_path).unwrap();
+        let began = std::time::Instant::now();
+        hub.close(std::time::Duration::from_millis(200));
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(10),
+            "close waited {:?} past its 200 ms timeout",
+            began.elapsed()
+        );
+        assert!(hub.is_closed());
+        // The refresh ends now; its save comes before its event, and writes nothing.
+        finish_tx.send(()).unwrap();
+        wait_for_refresh(&refreshed, "claude");
+        assert_eq!(std::fs::read(&state_path).unwrap(), before);
+    }
+
+    /// A thread holding the hub lock (stuck, or slow) can't hang the drain: `close` gives up on
+    /// the lock at its timeout, and the holder's own save, if it makes one, writes nothing.
+    #[test]
+    fn closing_returns_while_another_thread_holds_the_hub_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let (held_tx, held) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let hub = hub.clone();
+            std::thread::spawn(move || {
+                let inner = hub.lock();
+                held_tx.send(()).unwrap();
+                let _ = release.recv_timeout(std::time::Duration::from_secs(30));
+                hub.save(&inner)
+            })
+        };
+        held.recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        let state_path = dir.path().join("providers").join("state.json");
+        let before = std::fs::read(&state_path).unwrap();
+        let began = std::time::Instant::now();
+        hub.close(std::time::Duration::from_millis(200));
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(10),
+            "close waited {:?} for the hub lock past its 200 ms timeout",
+            began.elapsed()
+        );
+        assert!(hub.is_closed());
+        release_tx.send(()).unwrap();
+        holder.join().unwrap().unwrap();
+        assert_eq!(std::fs::read(&state_path).unwrap(), before);
     }
 
     #[test]
