@@ -761,7 +761,17 @@ fn a_checks_policy_with_local_servers_is_the_agent_turns() {
                 .iter()
                 .all(|p| { tamma_core::tamma_ports::registered_tamma_ports().contains(p) }));
         }
-        // The turn's own network (bubblewrap) or nothing: never this computer's loopback.
+        #[cfg(target_os = "linux")]
+        tamma_sandbox::LocalServerReach::Private => {
+            // Linux bwrap gives the check a private turn network (`run_network = Some(_)`),
+            // never the host's loopback; if starting that network fails it falls back to off.
+            assert_eq!(
+                net.local_server,
+                net.run_network.is_some(),
+                "Linux bwrap local servers must stay inside a private run_network, never host loopback"
+            );
+        }
+        // No local servers available (e.g. Landlock alone): never enable local_server.
         _ => assert!(!net.local_server, "more network than a turn's commands get"),
     }
 }
