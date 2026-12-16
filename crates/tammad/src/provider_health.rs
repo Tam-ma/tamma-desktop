@@ -127,6 +127,10 @@ pub(crate) struct Tracker {
     /// One-shot notices (such as `RestrictionsSkipped`) that could not be posted yet because
     /// no chat exists yet (or posting failed): retried on subsequent wakeups/rechecks.
     unposted_notices: Vec<ProviderNotice>,
+    /// Last posted `RestrictionsSkipped` destination state per account (lowercased id), used
+    /// to dedupe only consecutive identical fallback destinations while always reporting a real
+    /// change (e.g. Opus → Sonnet → Opus).
+    last_restrictions_skipped: HashMap<String, String>,
 }
 
 fn key_of(notice: &ProviderNotice) -> String {
@@ -136,8 +140,12 @@ fn key_of(notice: &ProviderNotice) -> String {
 impl Tracker {
     fn seed(&mut self, key: &str, last: impl FnOnce() -> Option<String>) {
         if self.seeded.insert(key.to_owned()) {
-            if let Some(state) = last().filter(|s| issue_state(s)) {
-                self.announced.insert(key.to_owned(), state);
+            if let Some(state) = last() {
+                if issue_state(&state) {
+                    self.announced.insert(key.to_owned(), state);
+                } else if state.starts_with("restrictions_skipped:") {
+                    self.last_restrictions_skipped.insert(key.to_owned(), state);
+                }
             }
         }
     }
@@ -232,6 +240,8 @@ impl Tracker {
 
     /// A higher-ranked chosen account/model was skipped because its driver cannot enforce
     /// required tool or turn limits; tell the person plainly instead of silently switching.
+    /// Deduplicates only consecutive identical destinations so a real change (e.g. Opus →
+    /// Sonnet → Opus) always posts.
     pub(crate) fn restrictions_skipped(
         &self,
         from: &AccountHealth,
@@ -239,7 +249,7 @@ impl Tracker {
         to: NamedAccount,
         to_model: String,
         role: String,
-        now: i64,
+        _now: i64,
     ) -> Option<ProviderNotice> {
         if !from.enabled {
             return None;
@@ -251,7 +261,9 @@ impl Tracker {
             to_model,
             role,
         };
-        self.fresh(&key_of(&notice), &notice.state(), now)
+        let key = key_of(&notice);
+        let state = notice.state();
+        (self.last_restrictions_skipped.get(&key).map(String::as_str) != Some(state.as_str()))
             .then_some(notice)
     }
 
@@ -259,22 +271,29 @@ impl Tracker {
     pub(crate) fn record_posted(&mut self, notice: &ProviderNotice, now: i64) {
         let key = key_of(notice);
         let state = notice.state();
-        self.unposted.remove(&key);
-        self.unposted_notices
-            .retain(|n| !(key_of(n) == key && n.state() == state));
         match notice {
             ProviderNotice::Issue(h) => {
+                self.unposted.remove(&key);
                 if let Some(issue) = h.issue {
                     self.announced
                         .insert(key.clone(), issue.as_str().to_owned());
                 }
+                self.posted.insert((key, state), now);
             }
             ProviderNotice::Back { .. } | ProviderNotice::ToolsVisible { .. } => {
+                self.unposted.remove(&key);
                 self.announced.remove(&key);
+                self.posted.insert((key, state), now);
             }
-            ProviderNotice::Switched { .. } | ProviderNotice::RestrictionsSkipped { .. } => {}
+            ProviderNotice::Switched { .. } => {
+                self.posted.insert((key, state), now);
+            }
+            ProviderNotice::RestrictionsSkipped { .. } => {
+                self.unposted_notices
+                    .retain(|n| !(key_of(n) == key && n.state() == state));
+                self.last_restrictions_skipped.insert(key, state);
+            }
         }
-        self.posted.insert((key, state), now);
     }
 
     /// `notice` could not be posted: an issue or model-skipped notice is kept and retried
@@ -901,6 +920,81 @@ mod tests {
             sonnet,
             ProviderNotice::RestrictionsSkipped { ref to_model, .. } if to_model == "sonnet"
         ));
+        t.record_posted(&sonnet, 2_000);
+        // Consecutive identical Sonnet is suppressed.
+        assert_eq!(
+            t.restrictions_skipped(
+                &codex,
+                "gpt-6.2-astra".into(),
+                named("claude-Hamza"),
+                "sonnet".into(),
+                "reviewer".into(),
+                2_500,
+            ),
+            None
+        );
+        // Switching back Opus -> Sonnet -> Opus within the debounce window is a real change and
+        // MUST post so the chat does not stay stuck saying Sonnet.
+        let back_to_opus = t
+            .restrictions_skipped(
+                &codex,
+                "gpt-6.2-astra".into(),
+                named("claude-Hamza"),
+                "opus".into(),
+                "repairer".into(),
+                3_000,
+            )
+            .expect("Opus -> Sonnet -> Opus must post again");
+        assert!(matches!(
+            back_to_opus,
+            ProviderNotice::RestrictionsSkipped { ref to_model, .. } if to_model == "opus"
+        ));
+    }
+
+    #[test]
+    fn posting_restrictions_skipped_does_not_drop_pending_health_issue() {
+        let mut t = Tracker::default();
+        let codex_sign_in = health("codex", Some(HealthIssue::SignIn));
+
+        // Before chat exists, queue BOTH a sign-in health issue and a restriction notice for codex.
+        let issue = t
+            .observe(&codex_sign_in, false, none, 0)
+            .expect("sign-in issue planned");
+        t.not_posted(&issue);
+        let skipped = t
+            .restrictions_skipped(
+                &codex_sign_in,
+                "gpt-6.2-astra".into(),
+                named("claude-Hamza"),
+                "opus".into(),
+                "planner".into(),
+                1_000,
+            )
+            .expect("skip notice planned");
+        t.not_posted(&skipped);
+        assert_eq!(t.to_recheck(), vec!["codex".to_owned()]);
+
+        // Chat now exists and an unrelated signal flushes the pending restriction notice first:
+        // posting `RestrictionsSkipped` must NOT clear the pending `SignIn` health issue.
+        let pending = t.take_unposted_notices();
+        assert_eq!(pending, vec![skipped.clone()]);
+        t.record_posted(&pending[0], 2_000);
+        assert_eq!(
+            t.to_recheck(),
+            vec!["codex".to_owned()],
+            "pending health issue must remain queued for retry after skip notice posts"
+        );
+
+        // Next recheck re-plans and posts the sign-in issue, which then clears `unposted`.
+        let retry_issue = t
+            .observe(&codex_sign_in, false, none, 3_000)
+            .expect("sign-in issue must still be reported once chat exists");
+        assert!(matches!(
+            retry_issue,
+            ProviderNotice::Issue(ref h) if h.issue == Some(HealthIssue::SignIn)
+        ));
+        t.record_posted(&retry_issue, 3_000);
+        assert!(t.announced.get("codex").map(String::as_str) == Some("sign_in"));
     }
 
     #[test]
