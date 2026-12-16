@@ -104,6 +104,21 @@ mod tests {
         );
     }
 
+    /// A CLI that echoes a credential in its error never puts it in the detail a person sees.
+    #[test]
+    fn a_secret_in_the_clis_error_is_redacted() {
+        // Built at run time, so no token-shaped literal is in the source.
+        let token = format!("ghp_{}", "x1".repeat(18));
+        let stderr = format!("Error: authentication failed for token {token}\n");
+        let detail = failure_detail(Some(1), "", &stderr);
+        assert!(!detail.contains(&token), "{detail}");
+        assert!(!detail.contains("x1x1x1"), "{detail}");
+        assert!(
+            detail.starts_with("`--version` failed (exit code 1): Error: authentication failed"),
+            "{detail}"
+        );
+    }
+
     /// The reason is one bounded line, with control characters removed.
     #[test]
     fn the_reason_is_bounded_and_clean() {
