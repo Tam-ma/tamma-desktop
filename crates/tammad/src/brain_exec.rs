@@ -522,8 +522,19 @@ Return a JSON object with:
         let workflows = self.workflows.clone();
         let workflow = self.workflow.clone();
         let cancel = ctx.cancel.clone();
+        // Whether this turn's shell commands run in the verified sandbox, as the hub and the
+        // driver set it for the attempt running now: a check the agent runs unconfined is
+        // `test.run` only while the worktree is clean at the base commit (TAM-110).
+        let turn_sandbox = Arc::new(tamma_providers::sandbox::TurnSandboxController::new());
+        let confined_turn = turn_sandbox.clone();
         let execution = tamma_providers::driver::TurnExecutionContext::default()
+            .with_sandbox_controller(turn_sandbox)
             .with_approvals(Arc::new(FnApprovals(move |request: &ApprovalRequest| {
+                let confinement = if confined_turn.is_verified() {
+                    CheckConfinement::Sandboxed
+                } else {
+                    CheckConfinement::Unsandboxed
+                };
                 decide_tool_call(
                     &workflows,
                     workflow.as_ref(),
@@ -531,6 +542,7 @@ Return a JSON object with:
                     scope.as_deref(),
                     &cancel,
                     request,
+                    confinement,
                 )
             })))
             .with_control(tamma_providers::driver::TurnControl::from_token(
@@ -719,6 +731,17 @@ Return a JSON object with:
         if !matches_commit() {
             return CallOutcome::failed("verify_gate.changed_checkout");
         }
+        // The checks run in the agent's own sandbox where the host has one (TAM-110): the
+        // same policy for the worktree and the run's scratch folder as a turn's commands.
+        let sandbox = self.hub.as_ref().and_then(|h| h.confining_sandbox());
+        let local_servers = self
+            .hub
+            .as_ref()
+            .is_some_and(|h| h.local_test_server_enabled());
+        let scratch = match (self.workflows.upgrade(), &self.workflow) {
+            (Some(w), Some(wf)) => w.run_scratch_dir(&wf.workflow_id),
+            _ => None,
+        };
         let mut tests: Option<bool> = None;
         let mut lint: Option<bool> = None;
         let mut build_ok = true;
@@ -758,33 +781,77 @@ Return a JSON object with:
                 return CallOutcome::blocked("governance.denied");
             }
             // Gated as what it runs: a confirmed check unchanged since the run's base commit is
-            // `test.run`; a build, or a check whose pinned script or hooks changed, is not.
-            let Some((command, (action, level))) = shlex::try_join(argv.iter().map(String::as_str))
-                .ok()
-                .and_then(|command| {
-                    let gated = shell_gate(
-                        &check_policy,
-                        Some(root),
-                        &ApprovalRequest {
-                            request_id: "verify-check".into(),
-                            tool_name: "Bash".into(),
-                            input: serde_json::json!({ "command": command }),
-                            tool_use_id: None,
-                            suggestions: None,
-                            tool_set: None,
-                        },
-                    )?;
-                    Some((command, gated))
-                })
-            else {
-                return CallOutcome::blocked("governance.denied");
+            // `test.run`; a build, or a check whose pinned script or hooks changed, is not. The
+            // pin covers the command, not the code it runs (tests the agent may have edited):
+            // `test.run` holds only while that code runs in the agent's own sandbox, or, on a
+            // host without one, while the worktree is still as at the base commit (TAM-110).
+            let gate = |confinement: CheckConfinement| {
+                let Some((command, (action, level))) =
+                    shlex::try_join(argv.iter().map(String::as_str))
+                        .ok()
+                        .and_then(|command| {
+                            let gated = shell_gate(
+                                &check_policy,
+                                Some(root),
+                                &ApprovalRequest {
+                                    request_id: "verify-check".into(),
+                                    tool_name: "Bash".into(),
+                                    input: serde_json::json!({ "command": command }),
+                                    tool_use_id: None,
+                                    suggestions: None,
+                                    tool_set: None,
+                                },
+                                confinement,
+                            )?;
+                            Some((command, gated))
+                        })
+                else {
+                    return false;
+                };
+                let summary = shell_card_summary(&command, &action, &check_policy.commands);
+                self.allowed_described(ctx, &action, level, "Run this project check?", &summary)
             };
-            let summary = shell_card_summary(&command, &action, &check_policy.commands);
-            if !self.allowed_described(ctx, &action, level, "Run this project check?", &summary) {
-                return CallOutcome::blocked("governance.denied");
-            }
-            ran = true;
-            let output = run_bounded(root, &argv, ctx, &self.agent_pids);
+            let mut confinement = match (&sandbox, &scratch) {
+                (Some(_), Some(_)) => CheckConfinement::Sandboxed,
+                // A sandbox but no run scratch folder to confine the check in: it cannot run
+                // as the agent's commands do.
+                (Some(_), None) => CheckConfinement::SandboxFailed,
+                (None, _) => CheckConfinement::Unsandboxed,
+            };
+            let output = loop {
+                if !gate(confinement) {
+                    return CallOutcome::blocked("governance.denied");
+                }
+                ran = true;
+                match (confinement, &sandbox, &scratch) {
+                    (CheckConfinement::Sandboxed, Some(sandbox), Some(scratch)) => {
+                        match run_check_confined(
+                            sandbox,
+                            scratch,
+                            local_servers,
+                            root,
+                            &argv,
+                            ctx,
+                            &self.agent_pids,
+                        ) {
+                            Ok(output) => break output,
+                            // It never started: asked again as the same command unconfirmed
+                            // (`shell.run.local`), and run only if that is allowed. Never run
+                            // unconfined at `test.run`.
+                            Err(e) => {
+                                tracing::warn!(
+                                    code = e.code(),
+                                    "a project check could not start in the sandbox"
+                                );
+                                confinement = CheckConfinement::SandboxFailed;
+                            }
+                        }
+                    }
+                    // No sandbox on this host (gated as above), or the sandbox failed and the
+                    // check was allowed as an unconfirmed command.
+                    _ => break run_bounded(root, &argv, ctx, &self.agent_pids),
+                }
+            };
             let passed = output.passed();
             delivery.check_output.push_str(&output.output_tail);
             delivery.check_output.push('\n');
@@ -1754,17 +1821,56 @@ fn reviewer_verdict(bytes: &[u8]) -> Option<bool> {
     reviewer_verdict_details(bytes).map(|(approved, _)| approved)
 }
 
+fn step_runner(
+    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
+) -> tamma_workflows::ports::ProcessRunner {
+    tamma_workflows::ports::ProcessRunner {
+        terminate_tree: Some(tamma_pty::process::terminate_tree),
+        agent_pids: agent_pids.clone(),
+        confine_with: None,
+    }
+}
+
+/// Runs `argv` with no OS sandbox: Tamma's own read-only git commands, and a check only where
+/// no sandbox confines agent code ([`CheckConfinement::Unsandboxed`]) or where it was allowed
+/// as an unconfirmed command after the sandbox failed ([`CheckConfinement::SandboxFailed`]).
 fn run_bounded(
     cwd: &Path,
     argv: &[String],
     ctx: &StepContext<'_>,
     agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
 ) -> tamma_workflows::ports::CommandOutcome {
-    tamma_workflows::ports::ProcessRunner {
-        terminate_tree: Some(tamma_pty::process::terminate_tree),
-        agent_pids: agent_pids.clone(),
+    step_runner(agent_pids).run_cancellable(cwd, argv, CHECK_TIMEOUT, || ctx.cancel.is_cancelled())
+}
+
+/// Runs a confirmed check inside `sandbox`, confined as the agent's own shell commands are
+/// (TAM-110). `Err`: the sandbox could not confine it, and it did not run.
+fn run_check_confined(
+    sandbox: &tamma_providers::sandbox::CommandSandbox,
+    scratch: &Path,
+    local_servers: bool,
+    cwd: &Path,
+    argv: &[String],
+    ctx: &StepContext<'_>,
+    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
+) -> Result<tamma_workflows::ports::CommandOutcome, tamma_providers::sandbox::Unavailable> {
+    #[cfg(unix)]
+    {
+        step_runner(agent_pids).run_confined(
+            sandbox,
+            scratch,
+            local_servers,
+            cwd,
+            argv,
+            CHECK_TIMEOUT,
+            || ctx.cancel.is_cancelled(),
+        )
     }
-    .run_cancellable(cwd, argv, CHECK_TIMEOUT, || ctx.cancel.is_cancelled())
+    #[cfg(not(unix))]
+    {
+        let _ = (sandbox, scratch, local_servers, cwd, argv, ctx, agent_pids);
+        Err(tamma_providers::sandbox::Unavailable::UnsupportedOs)
+    }
 }
 
 /// The reason a ProviderTurn is malformed, if any. `allowed_tools` (empty = no tools) and
@@ -2103,6 +2209,7 @@ fn decide_tool_call(
     scope: Option<&std::path::Path>,
     cancel: &tokio_util::sync::CancellationToken,
     request: &ApprovalRequest,
+    confinement: CheckConfinement,
 ) -> ApprovalDecision {
     if policy.sleep_refused(request) {
         return ApprovalDecision::deny(tamma_providers::turns::WORKFLOW_SLEEP_REFUSAL);
@@ -2120,7 +2227,7 @@ fn decide_tool_call(
         // A shell call whose command Tamma cannot read runs nothing it can judge: refused.
         "Bash" | "shell" if shell_without_command(request) => return refused(),
         // A command is decided at the level of what it is ([`shell_gate`]).
-        "Bash" | "shell" => match shell_gate(policy, scope, request) {
+        "Bash" | "shell" => match shell_gate(policy, scope, request, confinement) {
             Some((action, level)) => {
                 summary = Some(shell_card_summary(
                     &shell_command_text(&canonical.input["command"]),
@@ -2218,10 +2325,17 @@ fn within_bounds(
 /// Only npm, pnpm and yarn `test`/`lint`/`build` scripts and `cargo test|build|check|clippy`
 /// can be pinned (`ProjectChecks`); any other confirmed command (`make test`, `pytest`) is
 /// gated unconfirmed.
+///
+/// The pin covers the command, not the code it runs: the tests and the files a script loads
+/// are the agent's to edit. So `test.run` also needs that code to stay confined as the agent's
+/// own shell is ([`CheckConfinement`], TAM-110): in the sandbox, it holds; on a host with no
+/// sandbox, only while the worktree is still clean at the base commit (nothing the agent wrote
+/// can run); where the sandbox failed for this run, never.
 fn shell_gate(
     policy: &tamma_providers::approvals::ReadPolicy,
     scope: Option<&std::path::Path>,
     request: &ApprovalRequest,
+    confinement: CheckConfinement,
 ) -> Option<(String, u8)> {
     use tamma_decide::decision::DecisionModule;
     use tamma_providers::project_checks::Verdict;
@@ -2230,12 +2344,36 @@ fn shell_gate(
     if winning.action_id != TEST_RUN {
         return Some((winning.action_id, winning.level));
     }
+    // Unconfined, agent-written code must not be able to run: the worktree is exactly as at
+    // the base commit (`HEAD` there, every tracked file's content as there whatever the
+    // repository's stat-cache or submodule settings say, nothing untracked, no submodule) and
+    // holds no gitignored entries at all. A fresh checkout has none, and no baseline of them
+    // is kept for a run, so any ignored file (an installed `node_modules`, a file an agent
+    // wrote where Git does not look) could hold code a check loads: fail closed and ask.
+    // Files outside the worktree (`../x.js`, a parent folder's `node_modules`, `~/.npmrc`)
+    // are NOT covered: on a host with no sandbox a check could still load them. Asked once
+    // per call, and only when it can matter.
+    let clean_at_base = std::cell::OnceCell::new();
+    let confined_or_clean =
+        |root: &Path, pin: &tamma_providers::project_checks::ProjectChecks| match confinement {
+            CheckConfinement::Sandboxed => true,
+            CheckConfinement::SandboxFailed => false,
+            CheckConfinement::Unsandboxed => *clean_at_base.get_or_init(|| {
+                pin.base_oid.as_deref().is_some_and(|base| {
+                    tamma_providers::project_checks::capture_clean_ignored_baseline_by_content(
+                        root, base,
+                    )
+                    .is_some_and(|ignored| ignored.is_empty())
+                })
+            }),
+        };
     // The same call with only the confirmed commands that are unchanged pinned checks.
     let unchanged = |argv: &Vec<String>| {
         scope
             .zip(policy.project_checks.as_ref())
-            .and_then(|(root, pin)| pin.verify(root, argv))
-            == Some(Verdict::Unchanged)
+            .is_some_and(|(root, pin)| {
+                pin.verify(root, argv) == Some(Verdict::Unchanged) && confined_or_clean(root, pin)
+            })
     };
     let pinned_only = tamma_providers::approvals::ReadPolicy {
         commands: policy
@@ -2418,6 +2556,23 @@ fn card_text(
         "Tamma AI wants to run this command in the project worktree:\n\n{shown}{cut}\n\n{}",
         notes.join("\n\n")
     )
+}
+
+/// Where the code a confirmed project check runs is confined (TAM-110): the pin vouches only
+/// for the command, so this decides whether a pinned, unchanged check may stay `test.run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckConfinement {
+    /// In the agent's own OS sandbox: Tamma's check run inside it
+    /// ([`run_check_confined`]), or a turn whose commands its driver confined.
+    Sandboxed,
+    /// The host has no sandbox that confines agent code (none passed its self-test, a driver
+    /// that does not wrap its shell, or Windows): `test.run` only while the worktree is clean
+    /// at the base commit, by content, and holds no gitignored entries. Files outside the
+    /// worktree are not covered.
+    Unsandboxed,
+    /// The host's sandbox could not confine this check: gated as the same command unconfirmed
+    /// (`shell.run.local`), never `test.run`.
+    SandboxFailed,
 }
 
 /// Why a Tamma AI step's call is refused before any gate, for the agent: it may then report
@@ -3754,6 +3909,7 @@ mod tests {
     mod check_results;
     mod full_cycle_tools;
     mod probe816;
+    mod sec816_gap;
     mod shell_approvals;
     mod triage_run;
     mod verify_optional_checks;

@@ -143,7 +143,15 @@ async fn decide_at_75_after(
         let request = bash(command);
         let (decision, gated) = tokio::task::block_in_place(|| {
             watching_gates(&w.wf, &row.workflow_id, &cancel, || {
-                decide_tool_call(&workflows, Some(&row), policy, Some(&wt), &cancel, &request)
+                decide_tool_call(
+                    &workflows,
+                    Some(&row),
+                    policy,
+                    Some(&wt),
+                    &cancel,
+                    &request,
+                    CheckConfinement::Sandboxed,
+                )
             })
         });
         out.push((format!("case #{i} (edits={edits})"), decision, gated));
@@ -619,6 +627,7 @@ fn each_refusal_names_its_reason() {
             Some(&wt),
             &CancellationToken::new(),
             &bash(command),
+            CheckConfinement::Sandboxed,
         ) {
             ApprovalDecision::Deny { reason } => reason,
             ApprovalDecision::AllowOnce => panic!("a command expected to be refused was allowed"),
@@ -658,6 +667,7 @@ fn each_refusal_names_its_reason() {
             Some(&wt),
             &CancellationToken::new(),
             &request,
+            CheckConfinement::Sandboxed,
         ) {
             ApprovalDecision::Deny { reason } => reason,
             ApprovalDecision::AllowOnce => {
@@ -721,6 +731,7 @@ async fn a_step_command_card_shows_the_command_and_why_it_asks() {
                 Some(&wt),
                 &cancel,
                 &request,
+                CheckConfinement::Sandboxed,
             )
         })
     });
