@@ -2163,8 +2163,7 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         // given as an example ("Tests that assert formula text compare it exactly, for example
         // "=B2*C2"") is about a kind of text: the example is not a string to show.
         let after = lower_words(&text[end..stop]);
-        if (marked(&lower_words(&text[start..at]), &text[start..at])
-            && !given_as_example(&text[start..at]))
+        if (mark_reaches(&text[start..at]) && !given_as_example(&text[start..at]))
             || after.first().is_some_and(|w| marks_exact(w))
             || text[end..stop]
                 .trim_start_matches(QUOTES)
@@ -2499,6 +2498,38 @@ fn clause_turns(sentence: &str, at: usize, end: usize) -> Vec<(usize, usize)> {
         .collect();
     out.sort_unstable();
     out
+}
+
+/// Whether a mark ("exactly", "verbatim", "character for character") in `head`, the sentence
+/// up to a quoted string, reaches that string. A mark reaches the first string after it, and
+/// the strings listed with that one ("exactly `A`, `B` or `C`"). It does not reach past
+/// another string to a later one: in "pairs the amounts exactly as in `€50.00 → $54.25` at
+/// rate `"1.085"`, and they agree across the page and `npm run settle`", only the pair is
+/// asked to be exact; the rate is input and the command is a name. Tabby i35a: AC-3's
+/// `"1.085"` and `npm run settle` failed the exact-strings check and cost a fix round.
+fn mark_reaches(head: &str) -> bool {
+    const QUOTES: &[char] = &['\'', '"', '`', '“', '”', '‘', '’'];
+    // Up to the first string of a list this string ends, without that string's own quote.
+    let reach = before_listed(head).trim_end_matches(QUOTES);
+    // ASCII lower case keeps byte offsets, so `reach[at..]` stays on the same text.
+    let lower = reach.to_ascii_lowercase();
+    let word_at = |m: &str| {
+        lower
+            .match_indices(m)
+            .filter(|(i, _)| {
+                let before = lower[..*i].chars().next_back();
+                let after = lower[i + m.len()..].chars().next();
+                !before.is_some_and(char::is_alphanumeric)
+                    && !after.is_some_and(char::is_alphanumeric)
+            })
+            .map(|(i, _)| i)
+            .last()
+    };
+    ["exactly", "verbatim", "character for character"]
+        .into_iter()
+        .filter_map(word_at)
+        .max()
+        .is_some_and(|at| !reach[at..].contains(QUOTES))
 }
 
 /// Whether `w` marks a string exact.
@@ -3785,9 +3816,20 @@ mod tests {
                 "Keep, character for character, `a ~ b` in the header.",
                 "a ~ b",
             ),
+            // Tabby i35a AC-3: "exactly" reaches the pair after it, not the rate given after
+            // the pair, nor the command named in the next clause.
+            (
+                "The foreign expense list pairs the original and dollar amounts exactly as in `€50.00 → $54.25` at rate `\"1.085\"`, and balances and settle-up agree to the US cent across the page, JSON API and `npm run settle`.",
+                "€50.00 → $54.25",
+            ),
         ] {
             assert_eq!(to_show(text), [exact], "{text}");
         }
+        // A mark reaches the strings listed with the first one after it.
+        assert_eq!(
+            to_show("Send exactly `X-One: 1`, `X-Two: 2` or `X-Three: 3`."),
+            ["X-One: 1", "X-Two: 2", "X-Three: 3"]
+        );
         for text in [
             "Yes, use `npm test` and `npm run lint` as the pass/fail checks.",
             "`npm run deploy:local` runs the Worker on your machine, offline.",

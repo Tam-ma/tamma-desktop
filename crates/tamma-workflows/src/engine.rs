@@ -7047,13 +7047,14 @@ impl Workflows {
     }
 
     /// Posts, once per Tamma AI run (not once per wait), the Orchestrator's chat message that the run paused for
-    /// the person's answer and where to give it. The question itself is not repeated: it is
-    /// never stored on this computer.
+    /// the person's answer. The app shows the run's open questions under this message (by its
+    /// `runId`), answerable there; Settings lists them too. The question itself is not
+    /// repeated here: it is never stored on this computer.
     fn note_cloud_waiting(&self, wf: &WorkflowRow, run_id: &str) -> Result<()> {
         const KIND: &str = "tamma_ai.waiting";
         const TEXT: &str = "Tamma AI paused this work and is waiting for your answer. \
-            Answer it in Settings \u{2192} Tamma AI \u{2192} Runs waiting on an answer; \
-            the work carries on once you do.";
+            Its question is below; the work carries on once you answer it. \
+            (It is also in Settings \u{2192} Tamma AI \u{2192} Runs waiting on an answer.)";
         let project = if wf.project_id.is_empty() {
             crate::orc::DEFAULT_PROJECT
         } else {
@@ -7280,7 +7281,7 @@ impl Workflows {
         title: &str,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
-        self.authorize_cloud_action_inner(workflow, action, None, title, cancelled)
+        self.authorize_cloud_action_inner(workflow, action, None, title, None, cancelled)
     }
 
     /// The project's checks pinned at the run's base commit, as a local stage turn pins them
@@ -7308,7 +7309,33 @@ impl Workflows {
         title: &str,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
-        self.authorize_cloud_action_inner(workflow, action, Some(level), title, cancelled)
+        self.authorize_cloud_action_inner(workflow, action, Some(level), title, None, cancelled)
+    }
+
+    /// [`Self::authorize_cloud_action_at_level`] whose card, when it asks, says what the call
+    /// is (the exact command and why it needs the person) instead of repeating its title.
+    /// `card.shared` is the task's summary, which can leave this computer (the decision event, and
+    /// `task.inbox` for agents, the Orchestrator's model and remote devices), so it is the
+    /// fully redacted text. `card.local` is what the person sees on this computer's card:
+    /// it rides in the task subject under [`crate::tasks::LOCAL_SUMMARY`], which only
+    /// Desktop's local inbox read keeps.
+    pub fn authorize_cloud_action_described(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        action: &str,
+        level: u8,
+        title: &str,
+        card: CardSummary<'_>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool> {
+        self.authorize_cloud_action_inner(
+            workflow,
+            action,
+            Some(level),
+            title,
+            Some((card.shared, card.local)),
+            cancelled,
+        )
     }
 
     fn authorize_cloud_action_inner(
@@ -7317,6 +7344,7 @@ impl Workflows {
         action: &str,
         level: Option<u8>,
         title: &str,
+        summary: Option<(&str, &str)>,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
         let decide = |c: &Connection| match level {
@@ -7335,8 +7363,26 @@ impl Workflows {
             return Ok(false);
         }
         // Locally generated per invocation: an approval cannot authorize a second child or step.
-        let gate =
-            self.action_gate_inner(wf, &new_id(), action, title, None, None, false, None, level)?;
+        let stage_id = new_id();
+        let subject = summary.map(|(_, local)| {
+            json!({
+                "kind": "action",
+                "id": stage_id,
+                "action_key": action,
+                crate::tasks::LOCAL_SUMMARY: local,
+            })
+        });
+        let gate = self.action_gate_inner(
+            wf,
+            &stage_id,
+            action,
+            title,
+            summary.map(|(shared, _)| shared),
+            subject,
+            false,
+            None,
+            level,
+        )?;
         match gate {
             None => Ok(true),
             Some(Step::Waiting { bookmark_id, .. }) => loop {
@@ -11728,4 +11774,13 @@ fn exact_strings_is_fixable(local: &Value) -> bool {
         .unwrap_or_default();
     let open: Vec<&Value> = proofs.iter().filter(|p| p["verdict"] != "proven").collect();
     open.is_empty() || open.iter().any(|p| p["verdict"] != "input_also_holds")
+}
+
+/// The two texts of an approval card that says what a call is: `shared`, the task's summary,
+/// may leave this computer and is fully redacted; `local` is shown only on this computer's card
+/// (see [`Workflows::authorize_cloud_action_described`]).
+#[derive(Debug, Clone, Copy)]
+pub struct CardSummary<'a> {
+    pub shared: &'a str,
+    pub local: &'a str,
 }

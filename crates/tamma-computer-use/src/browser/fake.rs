@@ -48,6 +48,10 @@ struct FakeState {
     page_text: Option<String>,
     /// Optional custom console entries (replaces default fixture entries when set).
     console_override: Option<Vec<ConsoleEntry>>,
+    /// Optional custom network entries (replaces default fixture entries when set).
+    network_override: Option<Vec<NetworkEntry>>,
+    /// When true, `network` returns an error (for testing transient retrieval failure).
+    fail_network: bool,
     /// When set, `navigate` fails with `Unavailable` whenever the URL contains this substring.
     fail_navigate_contains: Option<String>,
     /// When true, `capture_screenshot_png` fails to simulate screenshot write/capture errors.
@@ -159,6 +163,16 @@ impl FakeBrowserBackend {
     /// Replaces the default fake console entries (pass `vec![]` for a clean console).
     pub fn set_console(&self, entries: Vec<ConsoleEntry>) {
         lock(&self.state).console_override = Some(entries);
+    }
+
+    /// Replaces the default fake network entries (pass `vec![]` for a clean network log).
+    pub fn set_network(&self, entries: Vec<NetworkEntry>) {
+        lock(&self.state).network_override = Some(entries);
+    }
+
+    /// Causes `network` to return an error when `fail` is true.
+    pub fn set_fail_network(&self, fail: bool) {
+        lock(&self.state).fail_network = fail;
     }
 
     /// Causes `navigate` to fail whenever the URL contains `needle`.
@@ -497,49 +511,61 @@ impl BrowserBackend for FakeBrowserBackend {
             ConsoleEntry {
                 level: "info".into(),
                 text: format!("loaded {}", t.url),
+                url: None,
             },
             ConsoleEntry {
                 level: "error".into(),
                 text: "auth failed: Authorization: Bearer abc.def.ghi".into(),
+                url: None,
             },
             ConsoleEntry {
                 level: "warning".into(),
                 text: "deprecated api".into(),
+                url: None,
             },
         ])
     }
 
     fn network(&self, tab: &str) -> Result<Vec<NetworkEntry>> {
         self.require(PreviewOp::Network)?;
-        self.with_tab(tab, |t| {
-            let origin = origin_of(&t.url);
-            Ok(vec![
-                NetworkEntry {
-                    method: "GET".into(),
-                    url: format!("{origin}/api/me?access_token=abc123&view=full"),
-                    status: 200,
-                    resource_type: "fetch".into(),
-                    request_headers: vec![
-                        ("Authorization".into(), "Bearer abc123".into()),
-                        ("Accept".into(), "application/json".into()),
-                    ],
-                },
-                NetworkEntry {
-                    method: "GET".into(),
-                    url: format!("{origin}/static/app.js"),
-                    status: 200,
-                    resource_type: "script".into(),
-                    request_headers: Vec::new(),
-                },
-                NetworkEntry {
-                    method: "POST".into(),
-                    url: format!("{origin}/api/fail"),
-                    status: 500,
-                    resource_type: "fetch".into(),
-                    request_headers: vec![("Cookie".into(), "session=1".into())],
-                },
-            ])
-        })
+        let st = lock(&self.state);
+        if st.fail_network {
+            return Err(CuError::unavailable("fake network log unavailable"));
+        }
+        let t = st
+            .tabs
+            .get(tab)
+            .ok_or_else(|| CuError::not_found("tab is closed"))?;
+        if let Some(entries) = &st.network_override {
+            return Ok(entries.clone());
+        }
+        let origin = origin_of(&t.url);
+        Ok(vec![
+            NetworkEntry {
+                method: "GET".into(),
+                url: format!("{origin}/api/me?access_token=abc123&view=full"),
+                status: 200,
+                resource_type: "fetch".into(),
+                request_headers: vec![
+                    ("Authorization".into(), "Bearer abc123".into()),
+                    ("Accept".into(), "application/json".into()),
+                ],
+            },
+            NetworkEntry {
+                method: "GET".into(),
+                url: format!("{origin}/static/app.js"),
+                status: 200,
+                resource_type: "script".into(),
+                request_headers: Vec::new(),
+            },
+            NetworkEntry {
+                method: "POST".into(),
+                url: format!("{origin}/api/fail"),
+                status: 500,
+                resource_type: "fetch".into(),
+                request_headers: vec![("Cookie".into(), "session=1".into())],
+            },
+        ])
     }
 
     fn set_viewport(&self, tab: &str, v: &Viewport) -> Result<()> {

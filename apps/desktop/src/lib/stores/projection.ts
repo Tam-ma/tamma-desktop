@@ -1395,11 +1395,14 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!projectId || !text) return;
       // A provider notice from the Orchestrator reads in the person's language.
       const health = orc ? providerHealthText(p["providerHealth"]) : null;
+      // A Tamma AI run paused on a question: the thread answers it under this note.
+      const brainRunId = orc && str(p, "kind") === "tamma_ai.waiting" ? str(p, "runId") : null;
       pushThread(state, projectId, {
         kind: "message",
         id,
         failure: str(p, "failure"),
         ...(orc && p["quota"] ? { quota: parseQuotaOffer(p["quota"]) } : {}),
+        ...(brainRunId ? { brainRunId } : {}),
         role: orc ? "orc" : "user",
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),
         text: health ?? text,

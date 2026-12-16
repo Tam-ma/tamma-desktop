@@ -1308,7 +1308,7 @@ pub(crate) fn user_sources(c: &Connection, wf: &WorkflowRow) -> Result<Vec<Strin
              AND gate != 'asked_drop'
              AND NOT (gate='user_escalation' AND subject_id='not_done')
              AND NOT (
-               gate IN ('accept','acceptance','user_escalation')
+               gate IN ('accept','acceptance','user_escalation','action')
                AND COALESCE(json_extract(response,'$.decision'),'')='accept'
                AND trim(COALESCE(json_extract(response,'$.feedback'),''))=''
                AND trim(COALESCE(json_extract(response,'$.answers'),'')) IN ('','[]','{}')
@@ -2201,6 +2201,7 @@ impl Workflows {
     }
 
     fn check_asked_items(&self, wf: &WorkflowRow, inputs: &AskInputs) -> Result<Option<AskRead>> {
+        self.wait_for_early_read(wf, inputs);
         let early = lock(&self.review_asks).remove(&wf.workflow_id);
         if let Some(read) = early.and_then(|read| read.ready(inputs)) {
             return Ok(Some(read));
@@ -2218,6 +2219,29 @@ impl Workflows {
             self.cfg.ports.chat.as_ref(),
             self.ask_request(wf, inputs, key)?,
         ))
+    }
+
+    /// The read review started on this same change is usually well under way when
+    /// push or a send-back needs it, so finishing it is quicker than starting again.
+    /// Wait for it up to `early_read_wait`; after that it is stopped and a new read
+    /// starts, so a stuck read delays the check by at most that long.
+    fn wait_for_early_read(&self, wf: &WorkflowRow, inputs: &AskInputs) {
+        let running = lock(&self.review_asks)
+            .get(&wf.workflow_id)
+            .is_some_and(|ask| ask.inputs == *inputs && ask.result.get().is_none());
+        if !running {
+            return;
+        }
+        // Driver exit also signals errors and panics. Never hold the slot map or the
+        // database lock while waiting for a model turn.
+        let key = review_ask_key(&wf.workflow_id);
+        drop(
+            self.drive_done
+                .wait_timeout_while(lock(&self.driving), self.cfg.limits.early_read_wait, |d| {
+                    d.contains_key(&key)
+                })
+                .unwrap_or_else(|e| e.into_inner()),
+        );
     }
 
     /// Resolve the same check as push before committing a review send-back. A slow
@@ -4936,6 +4960,54 @@ mod tests {
             "{:?}",
             checks[1].reason
         );
+    }
+
+    #[test]
+    fn a_plain_approval_of_an_action_is_not_something_the_person_asked_for() {
+        // A merge card approved with no words adds no requirement. Read as one, the check took
+        // "the person approved the PR merge" as asked and wanted a pull request in a project with
+        // no remote, so every later check said "not landed".
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        conn.execute(
+            "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                graph, accepted, outputs, created_at, updated_at)
+             VALUES ('wf-src', 'adl.issue-to-pr', 1, 'local-1', 'proj', 'c', 'running',
+                0, 1, 0, ?1, '[]', '{}', '{}', '2026-01-01', '2026-01-01')",
+            rusqlite::params![json!({"brief": "Add EUR expenses."}).to_string()],
+        )
+        .unwrap();
+        let card = |id: &str, response: Value| {
+            conn.execute(
+                "INSERT INTO bookmarks (bookmark_id, workflow_id, generation, gate, subject_id,
+                    subject_revision, attempt, request, response_schema, opened_at, closed_at,
+                    consumed_by, response)
+                 VALUES (?1, 'wf-src', 1, 'action', 'merge', ?1, 1, ?2, 'action/v1',
+                    '2026-01-01', '2026-01-02', 'local-uid:501', ?3)",
+                rusqlite::params![
+                    id,
+                    json!({"action_key": "effect:forge.pr.merge",
+                           "title": "Merge the reviewed change into main?"})
+                    .to_string(),
+                    response.to_string(),
+                ],
+            )
+            .unwrap();
+        };
+        card("bm-plain", json!({"decision": "accept"}));
+        card(
+            "bm-words",
+            json!({"decision": "accept", "feedback": "Squash it into one commit."}),
+        );
+        card("bm-declined", json!({"decision": "reject"}));
+        let wf = crate::engine::load_workflow(&conn, "wf-src").unwrap();
+        let sources = user_sources(&conn, &wf).unwrap();
+        assert_eq!(sources[0], "Add EUR expenses.");
+        let cards: Vec<&String> = sources.iter().filter(|s| s.contains("\"gate\"")).collect();
+        assert_eq!(cards.len(), 2, "{sources:?}");
+        assert!(cards[0].contains("Squash it"), "{sources:?}");
+        assert!(cards[1].contains("reject"), "{sources:?}");
     }
 
     #[test]

@@ -50,6 +50,7 @@ jobs:
         shell: pwsh
         env:
           CLI_PACKAGE: ${{ matrix.package }}
+          CLI_NAME: ${{ matrix.driver }}
         run: |
           # A per-user folder, like npm's default (%APPDATA%\npm). Tamma never searches a folder
           # other accounts can add files to, and the runner's temp folder is one.
@@ -63,7 +64,20 @@ jobs:
           Copy-Item $toolcacheNode $node -Recurse
           $node >> $env:GITHUB_PATH
           $prefix = Join-Path $env:LOCALAPPDATA 'Tamma CI\CLI shims'
-          npm install --global --prefix "$prefix" $env:CLI_PACKAGE
+          $env:PATH = "$node;$env:PATH"
+          # npm skips an optional dependency it fails to fetch without failing the install, and
+          # Codex ships its program as one (`@openai/codex-win32-x64`): the launcher is then
+          # installed without it and `codex --version` fails at once. Install again once when
+          # the CLI doesn't run; fail here, with its own error, if it still doesn't.
+          $shim = Join-Path $prefix "$env:CLI_NAME.cmd"
+          foreach ($try in 1..2) {
+            npm install --global --prefix "$prefix" $env:CLI_PACKAGE
+            if ($LASTEXITCODE -ne 0) { throw "npm install failed with $LASTEXITCODE" }
+            $out = & $shim --version 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0) { "Installed: $out"; break }
+            "::warning::$env:CLI_NAME --version failed after install $try`: $out"
+            if ($try -eq 2) { throw "$env:CLI_NAME --version still fails after a second install" }
+          }
           "NPM_CONFIG_PREFIX=$prefix" >> $env:GITHUB_ENV
       - name: Stage official Codex executable in the per-user installer location
         if: matrix.package == 'native-codex'
