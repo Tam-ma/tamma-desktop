@@ -132,85 +132,82 @@ pub(crate) struct Item {
     pub reason: Option<String>,
 }
 
-const LOCAL_EXCUSE_REASON_TERMS: &[&str] = &[
+const EXCUSE_REASON_TERMS: &[&str] = &[
+    // Implementation / omission excuses
     "didn't implement",
     "did not implement",
     "not implemented",
     "unimplemented",
+    "haven't implemented",
+    "have not implemented",
     "didn't finish",
     "did not finish",
     "not finished",
     "not done",
     "didn't do",
     "did not do",
-    "skipped",
-    "deferred",
-    "left out",
-    "ran out of time",
-    "out of time",
-    "forgot",
-    "todo",
-    "missing implementation",
     "didn't write",
     "did not write",
     "didn't fix",
     "did not fix",
     "didn't add",
     "did not add",
+    "didn't check",
+    "did not check",
+    "didn't verify",
+    "did not verify",
+    "didn't test",
+    "did not test",
     "didn't run",
     "did not run",
-    "haven't implemented",
-    "have not implemented",
+    "couldn't run",
+    "could not run",
+    "didn't get to",
+    "did not get to",
+    "haven't gotten to",
+    "have not gotten to",
+    "skipped",
+    "deferred",
+    "left out",
+    "forgot",
+    "todo",
+    "missing implementation",
+    // Time / effort excuses
+    "not enough time",
+    "no time",
+    "ran out of time",
+    "out of time",
+    "short on time",
+    "lack of time",
+    "limited time",
+    "time constraint",
+    "time constraints",
+    "time limit",
+    "too slow",
+    "takes too long",
+    "took too long",
+    "too much effort",
+    "out of scope",
+    "later",
 ];
 
-const LOCAL_WORK_TERMS: &[&str] = &[
-    // Code changes & fixes
-    "fix",
-    "bugfix",
-    "hotfix",
-    "implement",
-    "implementation",
-    "refactor",
-    "rewrite",
-    "code change",
-    "code changes",
-    "source code",
-    "add",
-    "create",
-    "write",
-    "remove",
-    "delete",
-    "rename",
-    "move file",
-    "compile",
-    "build",
-    "typecheck",
-    "type-check",
-    "lint",
-    "clippy",
-    "format",
-    "cargo fmt",
-    "function",
-    "method",
-    "struct",
-    "class",
-    "module",
-    "component",
-    "endpoint",
-    "route",
-    "handler",
-    "parser",
-    "migration",
-    "schema",
-    "script",
-    "crate",
-    "package",
-    "cli flag",
-    "exit code",
-    // Tests & regression tests
-    "test",
-    "tests",
-    "testing",
+/// Local work artifacts or compound action clauses that disqualify an item even if it starts
+/// with a verification verb (e.g. `Verify regression tests for Google Calendar` or `Check README`).
+const LOCAL_ARTIFACT_TERMS: &[&str] = &[
+    // Compound action clauses attached to a verification verb
+    "and fix",
+    "and update",
+    "and implement",
+    "and add",
+    "and change",
+    "and write",
+    "and refactor",
+    "and document",
+    "and remove",
+    "and delete",
+    "and rename",
+    "and edit",
+    // Automated/local test artifacts (NOT bare `test` so `test on a real iPhone` is allowed)
     "unit test",
     "unit tests",
     "integration test",
@@ -226,47 +223,30 @@ const LOCAL_WORK_TERMS: &[&str] = &[
     "cargo test",
     "node:test",
     "playwright",
-    "assert",
     "mock",
     "fixture",
-    // UI in the app
+    // Local code, build, UI, docs, and repo files (NOT `render` so `Verify that notes render in Apple Calendar` is allowed)
+    "export code",
+    "source code",
+    "code change",
+    "code changes",
+    "readme",
+    "changelog",
+    "documentation",
+    "markdown",
+    "our settings",
+    "in our app",
     "in the ui",
     "app ui",
     "ui component",
-    "on the page",
-    "from the page",
     "button",
-    "dialog",
-    "modal",
-    "form",
-    "dropdown",
-    "tooltip",
-    "sidebar",
-    "navbar",
-    "layout",
-    "css",
-    "styling",
-    "render",
-    "rendering",
-    "svelte",
-    "react",
-    "dom",
     "data-testid",
-    // Docs & files in the repo
-    "doc",
-    "docs",
-    "documentation",
-    "readme",
-    "changelog",
-    "markdown",
-    "comment",
-    "comments",
-    "repo",
-    "repository",
-    "file",
-    "files",
-    "directory",
-    "folder",
+    "typecheck",
+    "type-check",
+    "lint",
+    "clippy",
+    "cargo fmt",
+    "compile",
     "package.json",
     "cargo.toml",
     "tsconfig",
@@ -345,7 +325,9 @@ const EXTERNAL_DEPENDENCY_TERMS: &[&str] = &[
     "real iphone",
     "physical iphone",
     "real ipad",
+    "physical ipad",
     "real android",
+    "physical android",
     "ios device",
     "android device",
     "mobile device",
@@ -398,7 +380,7 @@ const EXTERNAL_DEPENDENCY_TERMS: &[&str] = &[
     "customer account",
     "vendor api",
     "sandbox account",
-    // Production / deployed environments
+    // Production / remote environments
     "production",
     "in prod",
     "on prod",
@@ -407,6 +389,7 @@ const EXTERNAL_DEPENDENCY_TERMS: &[&str] = &[
     "live site",
     "deployed environment",
     "staging environment",
+    "remote environment",
     "customer environment",
     "real users",
     "real user",
@@ -420,24 +403,48 @@ const EXTERNAL_DEPENDENCY_TERMS: &[&str] = &[
     "security sign-off",
 ];
 
-const EXTERNAL_REASON_EXTRA_TERMS: &[&str] = &[
+const UNAVAILABILITY_REASON_TERMS: &[&str] = &[
+    "requires",
+    "require",
+    "needs",
+    "need",
+    "not installed",
+    "not available",
+    "unavailable",
+    "no access",
+    "without access",
+    "cannot access",
+    "can't access",
+    "cannot reach",
+    "can't reach",
+    "unreachable",
     "outside this machine",
+    "outside the sandbox",
+    "not on this machine",
+    "not present here",
+    "not present on this machine",
+    "no network",
     "cannot be verified locally",
     "can't be verified locally",
     "cannot be checked locally",
     "can't be checked locally",
-    "not available locally",
-    "unavailable locally",
-    "not installed here",
-    "outside the sandbox",
-    "no network access",
-    "requires external",
-    "needs external",
-    "requires a real",
-    "needs a real",
-    "requires a human",
-    "needs a human",
+    "cannot be tested locally",
+    "can't be tested locally",
+    "only in production",
+    "only on a real",
+    "only on a physical",
     "manual verification",
+    "human verification",
+];
+
+const REASON_LOCAL_UNREACHABILITY_TERMS: &[&str] = &[
+    "locally",
+    "this machine",
+    "installed here",
+    "the sandbox",
+    "outside",
+    "human",
+    "manual",
 ];
 
 fn is_word_byte(b: u8) -> bool {
@@ -466,16 +473,68 @@ fn contains_term(lower: &str, term: &str) -> bool {
     false
 }
 
+/// True ONLY when `item_lower` leads with a verification verb (`verify`, `check`, `confirm`,
+/// `test`, `try`, `see`, `ensure`, `make sure`, `observe`). Items leading with an action verb
+/// (`update`, `add`, `fix`, `change`, `implement`, `write`, `document`, `refactor`, `remove`,
+/// `rename`, `create`, `build`, `move`, ...) never qualify.
+fn starts_with_verification_verb(item_lower: &str) -> bool {
+    let trimmed = item_lower.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '-' | '*' | '•' | '"' | '\'' | '(' | '[')
+    });
+    let trimmed = if let Some(rest) = trimmed.strip_prefix("] ") {
+        rest.trim_start()
+    } else if let Some(pos) = trimmed.find(['.', ')']) {
+        if pos > 0 && pos <= 3 && trimmed[..pos].bytes().all(|b| b.is_ascii_digit()) {
+            trimmed[pos + 1..].trim_start()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    let trimmed = trimmed
+        .strip_prefix("manually ")
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+
+    const VERIFICATION_PREFIXES: &[&str] = &[
+        "make sure",
+        "verify",
+        "verifying",
+        "check",
+        "checking",
+        "confirm",
+        "confirming",
+        "test",
+        "testing",
+        "try",
+        "trying",
+        "see",
+        "ensure",
+        "ensuring",
+        "observe",
+        "observing",
+    ];
+    VERIFICATION_PREFIXES.iter().any(|prefix| {
+        let Some(rest) = trimmed.strip_prefix(prefix) else {
+            return false;
+        };
+        rest.is_empty() || !rest.as_bytes()[0].is_ascii_alphanumeric()
+    })
+}
+
 /// Deterministic, no-model guard deciding whether an unfinished asked item may be recorded as
 /// `cannot_check_here` instead of counting as missing.
 ///
-/// Accepted ONLY when:
-/// - `reason` is non-empty, is not a local-work excuse, and names an unreachable/external cause;
-/// - `item_text` is not plainly local work (code changes, fixes, tests, UI, docs, repo files);
-/// - `item_text` explicitly names an outside dependency this machine cannot reach (a third-party
-///   app/client, real/physical device, external account/service, or production environment).
-///
-/// When in doubt, returns `false` so the item counts as missing.
+/// Accepted ONLY when ALL four rules hold:
+/// a. The item is a verification item judged by its leading verb (`verify`, `check`, `confirm`,
+///    `test`, `try`, `see`, `ensure`, `make sure`, `observe`) and does not target local work
+///    artifacts (regression tests, README/docs, repo files, app settings/UI buttons);
+/// b. The item names a concrete outside dependency this machine can't reach (third-party
+///    app/client, physical device, external account/service, production/remote environment);
+/// c. The reason states that dependency is unavailable here and is not an excuse (time, effort,
+///    "couldn't run", "didn't get to", "not implemented", "skipped", ...);
+/// d. In doubt, refuse it so the item counts as missing.
 pub(crate) fn allows_cannot_check_here(item_text: &str, reason: &str) -> bool {
     let item_trimmed = item_text.trim();
     let reason_trimmed = reason.trim();
@@ -485,29 +544,43 @@ pub(crate) fn allows_cannot_check_here(item_text: &str, reason: &str) -> bool {
     let item_lower = item_trimmed.to_ascii_lowercase();
     let reason_lower = reason_trimmed.to_ascii_lowercase();
 
-    if LOCAL_EXCUSE_REASON_TERMS
-        .iter()
-        .any(|term| contains_term(&reason_lower, term))
-    {
+    // (a) Must lead with a verification verb and not name local work artifacts.
+    if !starts_with_verification_verb(&item_lower) {
         return false;
     }
-    if LOCAL_WORK_TERMS
+    if LOCAL_ARTIFACT_TERMS
         .iter()
         .any(|term| contains_term(&item_lower, term))
     {
         return false;
     }
+
+    // (b) Must name a concrete outside dependency this machine cannot reach.
     let item_names_outside_dep = EXTERNAL_DEPENDENCY_TERMS
         .iter()
         .any(|term| contains_term(&item_lower, term));
-    let reason_names_outside_dep = EXTERNAL_DEPENDENCY_TERMS
+    if !item_names_outside_dep {
+        return false;
+    }
+
+    // (c) Reason must state unavailability of the dependency and never be an excuse.
+    if EXCUSE_REASON_TERMS
         .iter()
         .any(|term| contains_term(&reason_lower, term))
-        || EXTERNAL_REASON_EXTRA_TERMS
+    {
+        return false;
+    }
+    let reason_states_unavailability = UNAVAILABILITY_REASON_TERMS
+        .iter()
+        .any(|term| contains_term(&reason_lower, term));
+    let reason_names_dep_or_locality = EXTERNAL_DEPENDENCY_TERMS
+        .iter()
+        .any(|term| contains_term(&reason_lower, term))
+        || REASON_LOCAL_UNREACHABILITY_TERMS
             .iter()
             .any(|term| contains_term(&reason_lower, term));
 
-    item_names_outside_dep && reason_names_outside_dep
+    reason_states_unavailability && reason_names_dep_or_locality
 }
 
 fn normalize_ask_item(i: Item) -> Item {
@@ -5713,7 +5786,7 @@ mod tests {
 
     #[test]
     fn cannot_check_here_guard_accepts_outside_dependencies_and_refuses_local_work() {
-        // Accepted: outside dependencies that this machine cannot reach.
+        // Accepted: verification items naming an outside dependency with an unavailability reason.
         for (text, reason) in [
             (
                 "Verify that subscribed calendars retain notes and reminders after refresh",
@@ -5723,6 +5796,15 @@ mod tests {
                 "Verify an in-place refresh in a subscribed calendar",
                 "Needs an external calendar client",
             ),
+            ("test on a real iPhone", "Requires a physical device"),
+            (
+                "Verify that notes render in Apple Calendar",
+                "Apple Calendar is not installed here",
+            ),
+            (
+                "Verify that notes render in Apple Calendar",
+                "Requires a real third-party calendar app",
+            ),
             (
                 "Confirm push notifications arrive on a real iPhone",
                 "Requires a physical device",
@@ -5731,21 +5813,39 @@ mod tests {
                 "Verify OAuth login against the external provider account",
                 "Requires a live external account",
             ),
+            ("Check in production", "Requires access to production"),
             (
                 "Verify webhook delivery in production",
-                "Requires access to production",
+                "No access to production from this machine",
+            ),
+            (
+                "Make sure invites sync in Outlook",
+                "Requires an external calendar client",
             ),
         ] {
             assert!(
                 allows_cannot_check_here(text, reason),
-                "expected guard to allow outside-dependency item `{text}` ({reason})"
+                "expected guard to allow outside-dependency verification item `{text}` ({reason})"
             );
         }
 
-        // Refused: plainly local work, local excuses, or ambiguous items.
+        // Refused: action-led items (whatever product names they mention), local artifacts,
+        // time/effort/omission excuses, and ambiguous items.
         for (text, reason) in [
             ("Fix pageCount.", "I didn't implement this."),
             ("Fix pageCount.", "Requires production"),
+            (
+                "update the Google Calendar export code",
+                "Google Calendar is not installed here",
+            ),
+            (
+                "Document the Google Calendar export",
+                "Google Calendar is not installed here",
+            ),
+            (
+                "Change the Google Calendar label in our settings screen",
+                "Google Calendar is not installed here",
+            ),
             (
                 "Fix the subscribed calendar ICS bug",
                 "Requires a real third-party calendar app",
@@ -5755,18 +5855,33 @@ mod tests {
                 "Requires a real third-party calendar app",
             ),
             (
+                "Verify regression tests for subscribed calendar refresh",
+                "Requires a real third-party calendar app",
+            ),
+            (
                 "Implement subscribed calendar feed endpoint",
                 "Requires a real third-party calendar app",
             ),
             ("Update the save button in the UI", "Requires a real device"),
             (
+                "Check the Google Calendar button in our settings screen",
+                "Google Calendar is not installed here",
+            ),
+            (
                 "Update README with subscribed calendar instructions",
                 "Requires an external client",
+            ),
+            (
+                "Check README for Google Calendar steps",
+                "Google Calendar is not installed here",
             ),
             (
                 "Edit src/calendar.rs for production",
                 "Requires access to production",
             ),
+            ("check in production", "not enough time to check production"),
+            ("check in production", "couldn't run it in production"),
+            ("check in production", "didn't get to production"),
             (
                 "Confirm behavior works as expected",
                 "Requires an external service",
@@ -5775,11 +5890,15 @@ mod tests {
                 "Verify an in-place refresh in a subscribed calendar",
                 "I didn't implement this.",
             ),
+            (
+                "Verify an in-place refresh in a subscribed calendar",
+                "skipped checking subscribed calendar",
+            ),
             ("Verify an in-place refresh in a subscribed calendar", "   "),
         ] {
             assert!(
                 !allows_cannot_check_here(text, reason),
-                "expected guard to refuse local/ambiguous item `{text}` ({reason})"
+                "expected guard to refuse item `{text}` ({reason})"
             );
         }
     }

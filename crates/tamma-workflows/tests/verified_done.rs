@@ -2734,6 +2734,39 @@ fn model_cannot_excuse_missing_local_work_with_cannot_check_here() {
 }
 
 #[test]
+fn action_item_naming_external_product_is_refused_in_premerge_and_completion() {
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(CustomAskChat {
+        items: vec![json!({
+            "text": "update the Google Calendar export code",
+            "done": false,
+            "cannot_check_here": true,
+            "reason": "Google Calendar is not installed here"
+        })],
+    });
+    let wf = open_with_chat(&h, chat);
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true, true, true]);
+
+    let s = start(&h, &wf, &repo, Start::default());
+    not_done(&h, &wf, &s, &["ask_completed"]);
+    assert_eq!(
+        s["completion_check"]["missing_items"],
+        json!(["update the Google Calendar export code"]),
+        "action-led item naming an external product must count as missing: {s}"
+    );
+    assert!(
+        s["completion_check"].get("cannot_check_here").is_none(),
+        "refused action item must not appear in cannot_check_here: {s}"
+    );
+    assert!(
+        s["outputs"]["done_evidence"].get("ask_read").is_none(),
+        "refused premerge read must not be cached for reuse: {s}"
+    );
+}
+
+#[test]
 fn unchecked_local_item_still_blocks_even_when_outside_client_item_is_present() {
     let (h, repo) = Harness::new().with_git();
     let chat = Arc::new(CustomAskChat {
