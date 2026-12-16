@@ -2237,6 +2237,13 @@ fn sending_the_formula_back_discards_the_old_read() {
     assert_eq!(commits[2], done["outputs"]["implement"]["head"]);
 }
 
+/// How long the checkout-lifetime tests wait for the run's next step (the diff review starting,
+/// the read starting, cleanup finishing). The test waits on the step itself; this only bounds a
+/// run that has stopped. The fallback case reaches its diff review after a fix round: 2.4 s
+/// alone and up to 8.7 s beside the other tests of this file (load average 20 to 35). In a
+/// workspace run at a load average near 120 it went past the old 20 s.
+const STEP_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// The diff reviewer waits until cancelled or released by the test.
 #[derive(Debug)]
 struct ReviewHeldUntilCancel {
@@ -2257,11 +2264,7 @@ impl Agent for ReviewHeldUntilCancel {
     fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
         if req.subject.as_ref().is_some_and(|s| s.kind == "diff") {
             self.reviewing.lock().unwrap().send(()).unwrap();
-            let _ = self
-                .cancelled
-                .lock()
-                .unwrap()
-                .recv_timeout(std::time::Duration::from_secs(20));
+            let _ = self.cancelled.lock().unwrap().recv_timeout(STEP_WAIT);
         }
         self.agent.run(req)
     }
@@ -2293,11 +2296,7 @@ impl ChatModel for HeldRead {
             self.started
                 .send((req.workflow_id.clone().unwrap(), req.cwd.clone().unwrap()))
                 .unwrap();
-            let _ = self
-                .finish
-                .lock()
-                .unwrap()
-                .recv_timeout(std::time::Duration::from_secs(20));
+            let _ = self.finish.lock().unwrap().recv_timeout(STEP_WAIT);
             *self.cwd_still_there_at_end.lock().unwrap() =
                 Some(req.cwd.as_deref().is_some_and(Path::exists));
         }
@@ -2425,7 +2424,7 @@ fn check_checkout_lifetime(case: CheckoutCase) {
             )
         })
     };
-    let t = std::time::Duration::from_secs(20);
+    let t = STEP_WAIT;
     reviewing_rx
         .recv_timeout(t)
         .expect("the diff review started");
