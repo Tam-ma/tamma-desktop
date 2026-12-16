@@ -444,22 +444,46 @@ fn collect_wakeup(
 }
 
 fn run(slots: &Slots, rx: &Receiver<Signal>) {
+    run_with_recheck(slots, rx, RECHECK, None);
+}
+
+fn run_with_recheck(
+    slots: &Slots,
+    rx: &Receiver<Signal>,
+    recheck: Duration,
+    iterations: Option<&std::sync::atomic::AtomicUsize>,
+) {
     let mut tracker = Tracker::default();
     let mut hydrated = false;
     let mut waiting: Vec<Signal> = Vec::new();
     let mut last_recheck = std::time::Instant::now();
     loop {
-        let wait_for = RECHECK.saturating_sub(last_recheck.elapsed());
-        let signal = match rx.recv_timeout(wait_for) {
-            Ok(s) => Some(s),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => return,
+        if let Some(count) = iterations {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let attached = slots.hub.get().and_then(Weak::upgrade).is_some()
+            && slots.workflows.get().and_then(Weak::upgrade).is_some();
+        let signal = if !attached {
+            // Nothing to recheck while unattached (or when Workflows::open failed): block on
+            // incoming signals (`Notifier::attach` sends `Signal::Wake`) instead of spinning.
+            match rx.recv() {
+                Ok(s) => Some(s),
+                Err(_) => return,
+            }
+        } else {
+            let wait_for = recheck.saturating_sub(last_recheck.elapsed());
+            match rx.recv_timeout(wait_for) {
+                Ok(s) => Some(s),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
         };
         let (Some(hub), Some(wf)) = (
             slots.hub.get().and_then(Weak::upgrade),
             slots.workflows.get().and_then(Weak::upgrade),
         ) else {
-            // Opening: keep what came in until the Orchestrator is there (bounded).
+            last_recheck = std::time::Instant::now();
+            // Opening / degraded start: keep what came in until the Orchestrator is there (bounded).
             if let Some(s) = signal.filter(|s| *s != Signal::Wake) {
                 if waiting.len() < 256 {
                     waiting.push(s);
@@ -476,7 +500,7 @@ fn run(slots: &Slots, rx: &Receiver<Signal>) {
                 Err(e) => tracing::warn!(error = %e, "could not read the provider notices told"),
             }
         }
-        let recheck_due = last_recheck.elapsed() >= RECHECK;
+        let recheck_due = last_recheck.elapsed() >= recheck;
         if matches!(signal, Some(Signal::Wake) | None) || recheck_due {
             last_recheck = std::time::Instant::now();
         }
@@ -1216,5 +1240,51 @@ mod tests {
             id: "other-account".into(),
             switched_back: false,
         }));
+    }
+
+    #[test]
+    fn unattached_notifier_sleeps_without_spinning_after_recheck_interval() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (tx, rx) = mpsc::channel();
+        let slots = Arc::new(Slots::default());
+        let iterations = Arc::new(AtomicUsize::new(0));
+        let worker_slots = Arc::clone(&slots);
+        let worker_iters = Arc::clone(&iterations);
+
+        let handle = std::thread::spawn(move || {
+            run_with_recheck(
+                &worker_slots,
+                &rx,
+                Duration::from_millis(10),
+                Some(&worker_iters),
+            );
+        });
+
+        // Wait well past multiple 10ms recheck intervals with workflows never attached
+        // (degraded start after failed `Workflows::open`) and `tx` held open: the loop must
+        // stay blocked instead of spinning.
+        std::thread::sleep(Duration::from_millis(80));
+        let before_signal = iterations.load(Ordering::SeqCst);
+        assert!(
+            before_signal <= 1,
+            "unattached notifier spun {before_signal} iterations past recheck interval"
+        );
+
+        // Sending a signal while unattached wakes once to buffer it, then blocks again.
+        tx.send(Signal::Account {
+            id: "codex".into(),
+            switched_back: false,
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let after_signal = iterations.load(Ordering::SeqCst);
+        assert!(
+            after_signal <= 2,
+            "unattached notifier spun {after_signal} iterations after buffering a signal"
+        );
+
+        drop(tx);
+        handle.join().unwrap();
     }
 }
