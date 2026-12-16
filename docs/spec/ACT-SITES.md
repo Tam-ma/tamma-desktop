@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 439 | 419 |
+| fs_write | 453 | 427 |
 | network | 114 | 114 |
-| durable_state | 668 | 265 |
-| **all** | **1224** | **798** |
+| durable_state | 670 | 266 |
+| **all** | **1240** | **807** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -99,7 +99,7 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `turns.rs` | `open`: 2 durable_state, 1 fs_write; `save_fields`: 2 durable_state | none |
+| `turns.rs` | `open`: 3 durable_state, 1 fs_write; `save_record`: 1 durable_state, 4 fs_write | none |
 
 ## Provider hub: accounts, profiles, leases, plan sources, run ports, project checks
 
@@ -194,16 +194,17 @@ acts **Tamma itself** performs outside a turn.
 | File | Function: sites | Event today |
 |---|---|---|
 | `approval_memory.rs` | `governance_memory_remove`: 1 durable_state; `open`: 1 durable_state; `remember`: 2 durable_state | (event via helper), APPROVAL.MEMORY.REMEMBERED [APPROVAL.MEMORY.REMOVED] |
-| `completion.rs` | `commit_decision`: 2 durable_state; `drop`: 1 fs_write; `record`: 1 durable_state; `record_input`: 1 durable_state; `retract_turn_input`: 1 durable_state | (event via helper) [WORKFLOW.COMPLETION.CHECKED, WORKFLOW.EXACT_STRING.MUTATED, WORKFLOW.RUN.NOT_DONE] |
+| `completion.rs` | `commit_decision`: 2 durable_state; `drop`: 1 fs_write; `record`: 1 durable_state; `record_input`: 1 durable_state; `retract_turn_input`: 1 durable_state | (event via helper) [WORKFLOW.COMPLETION.CHECKED, WORKFLOW.COMPLETION.OVERRIDE_CARRIED, WORKFLOW.EXACT_STRING.MUTATED, WORKFLOW.RUN.NOT_DONE] |
 | `design_budget.rs` | `allow_held`: 1 durable_state; `design_budget_set`: 2 durable_state; `hold`: 1 durable_state; `learn_price`: 1 durable_state; `reserve_design_spend`: 1 durable_state; `settle_design_spend`: 2 durable_state; `take_allowed`: 1 durable_state | DESIGN.APPROVAL.ALLOWED, DESIGN.BUDGET.SET, DESIGN.BUDGET.SPENT [DESIGN.BUDGET.APPROVED] |
 | `design_snapshot.rs` | `acquire`: 2 fs_write; `clear_readonly`: 1 fs_write; `create_symlink`: 1 fs_write; `make_removable`: 1 fs_write; `remove_path`: 2 fs_write; `set_executable`: 1 fs_write; `write_entry`: 2 fs_write | none |
 | `design_tools.rs` | `save_design`: 4 fs_write | none |
 | `docs.rs` | `insert_document`: 4 durable_state; `set_state`: 2 durable_state | none [DOCUMENT.REGISTER.RECORDED, DOCUMENT.REVISION.EXISTS, DOCUMENT.VALIDATE.FAILED] |
 | `done_gates.rs` | `ask_person`: 2 durable_state; `hold_advised`: 2 durable_state; `hold_for_orchestrator`: 1 durable_state; `record_override`: 1 durable_state; `release`: 1 durable_state; `resume`: 1 durable_state | (event via helper), WORKFLOW.RUN.NOT_DONE [COMPLETION.OVERRIDE.PERSON_ONLY, WORKFLOW.COMPLETION.OVERRIDDEN] |
-| `engine.rs` | `apply_diff_verdict`: 1 durable_state; `apply_failure_triage`: 1 durable_state; `auto_continue_stopped`: 1 durable_state; `close_reviewer_question`: 1 durable_state; `cloud_deliver`: 1 durable_state; `drive_cloud`: 1 durable_state; `drive_step`: 17 durable_state; `fail_workflow`: 3 durable_state; `finish_occurrence`: 1 durable_state; `implement_via_devrun`: 1 durable_state; `premerge_gate`: 4 durable_state; `release_stage_limits_wait`: 1 durable_state; `resume_cloud_backoff`: 1 durable_state; `resume_failed`: 3 durable_state; `revisit_implementation_tx`: 1 durable_state; `run_effect_for`: 2 durable_state; `save_stage_state`: 1 durable_state; `set_escalation_field`: 1 durable_state; `settle_diff_review`: 1 durable_state; `stage_started`: 1 durable_state; `start_completion_remediation`: 1 durable_state; `start_workflow`: 1 durable_state; `wait_for_limits`: 1 durable_state; `workflow_cancel`: 2 durable_state; `workflow_resume`: 5 durable_state | (event via helper), CHECKPOINT.CAPTURE.SUCCEEDED, EFFECT.DISPATCH.FAILED, LAWH.DECISION.LOCKED, SUBTHREAD.SPAWN.RECORDED, SUBTHREAD.STATUS.CHANGED, TASK.GATE.RESOLVED, WORKFLOW.ACCEPTANCE.REQUESTED, WORKFLOW.DEFINITION.UNKNOWN, WORKFLOW.EFFECT.COMPLETED, WORKFLOW.PREMERGE.CHECKED, WORKFLOW.RUN.CANCELLED, WORKFLOW.RUN.COMPLETED, WORKFLOW.RUN.ESCALATED, WORKFLOW.RUN.FAILED, WORKFLOW.RUN.FIXING, WORKFLOW.RUN.REJECTED, WORKFLOW.RUN.RESUMED, WORKFLOW.RUN.STARTED, WORKFLOW.RUN.WAITING, WORKFLOW.STAGE.COMPLETED, WORKFLOW.STAGE.FAILED, WORKFLOW.STAGE.STARTED, WORKFLOW.STATE.TERMINAL [DOCUMENT.ACCEPT.RECORDED, IMPLEMENT.AGENT.FAILED, IMPLEMENT.BOUNDARY.VIOLATION, IMPLEMENT.DEPS.DECLINED, IMPLEMENT.DEPS.FAILED, IMPLEMENT.DEPS.PENDING, …] |
+| `engine.rs` | `apply_diff_verdict`: 1 durable_state; `apply_failure_triage`: 1 durable_state; `auto_continue_stopped`: 1 durable_state; `close_reviewer_question`: 1 durable_state; `cloud_deliver_effects`: 1 durable_state; `drive_cloud`: 1 durable_state; `drive_step`: 17 durable_state; `fail_workflow`: 3 durable_state; `finish_occurrence`: 1 durable_state; `implement_via_devrun`: 1 durable_state; `premerge_gate`: 4 durable_state; `release_stage_limits_wait`: 1 durable_state; `resume_cloud_backoff`: 1 durable_state; `resume_failed`: 3 durable_state; `revisit_implementation_tx`: 1 durable_state; `run_effect_for`: 2 durable_state; `save_stage_state`: 1 durable_state; `set_escalation_field`: 1 durable_state; `settle_diff_review`: 1 durable_state; `stage_started`: 1 durable_state; `start_completion_remediation`: 1 durable_state; `start_workflow`: 1 durable_state; `wait_for_limits`: 1 durable_state; `workflow_cancel`: 2 durable_state; `workflow_resume`: 5 durable_state | (event via helper), CHECKPOINT.CAPTURE.SUCCEEDED, EFFECT.DISPATCH.FAILED, LAWH.DECISION.LOCKED, SUBTHREAD.SPAWN.RECORDED, SUBTHREAD.STATUS.CHANGED, TASK.GATE.RESOLVED, WORKFLOW.ACCEPTANCE.REQUESTED, WORKFLOW.DEFINITION.UNKNOWN, WORKFLOW.EFFECT.COMPLETED, WORKFLOW.PREMERGE.CHECKED, WORKFLOW.RUN.CANCELLED, WORKFLOW.RUN.COMPLETED, WORKFLOW.RUN.ESCALATED, WORKFLOW.RUN.FAILED, WORKFLOW.RUN.FIXING, WORKFLOW.RUN.REJECTED, WORKFLOW.RUN.RESUMED, WORKFLOW.RUN.STARTED, WORKFLOW.RUN.WAITING, WORKFLOW.STAGE.COMPLETED, WORKFLOW.STAGE.FAILED, WORKFLOW.STAGE.STARTED, WORKFLOW.STATE.TERMINAL [DOCUMENT.ACCEPT.RECORDED, IMPLEMENT.AGENT.FAILED, IMPLEMENT.BOUNDARY.VIOLATION, IMPLEMENT.DEPS.DECLINED, IMPLEMENT.DEPS.FAILED, IMPLEMENT.DEPS.PENDING, …] |
 | `events.rs` | `emit_keyed`: 1 durable_state; `mark_delivered`: 1 durable_state | (event via helper) |
 | `evidence.rs` | `fill`: 1 fs_write; `real_dir`: 1 fs_write; `remove_tree`: 5 fs_write; `seal`: 2 fs_write; `write_folder`: 3 fs_write | none |
 | `exact_proof.rs` | `prove`: 2 fs_write | none |
+| `fast_path/investigation.rs` | `save_findings`: 1 durable_state | WORKFLOW.INVESTIGATION.SAVED |
 | `git_commit_push.rs` | `cp_report`: 1 durable_state; `cp_update`: 1 durable_state; `git_commit_push_start`: 3 durable_state | (event via helper) [REPO.COMMIT_PUSH.HOOKS_CHECKED, REPO.COMMIT_PUSH.RECORDED] |
 | `handoff.rs` | `project_clone_tool`: 1 fs_write; `project_create_tool`: 1 fs_write; `thread_launch_tool`: 1 durable_state; `thread_send_tool`: 1 durable_state | ORC.HANDOFF.OPENED, ORC.HANDOFF.REPORTED, ORC.PROJECT.CLONED, ORC.PROJECT.CREATED |
 | `inputs.rs` | `forget`: 1 durable_state; `keep`: 1 durable_state | none [WORKFLOW.INPUT.MISSING, WORKFLOW.INPUTS.RECORDED] |
@@ -218,6 +219,7 @@ acts **Tamma itself** performs outside a turn.
 | `orc/subthreads.rs` | `finish_side_quest`: 1 durable_state | (event via helper) [ORC.CONTEXT.READ, ORC.SIDE_QUEST.FINISHED, ORC.SIDE_QUEST.STARTED] |
 | `policy.rs` | `close_stranded_level_requests`: 1 durable_state; `drop_custom_levels`: 1 durable_state; `governance_dial_request`: 1 durable_state; `store_policy`: 1 durable_state | POLICY.CUSTOM_LEVELS.DROPPED, POLICY.DIAL.OUT_OF_RANGE, TASK.GATE.CANCELLED [POLICY.AUTONOMY.CHANGED, POLICY.GENERATION.CONFLICT, POLICY.TUTORIAL.COMPLETED] |
 | `ports.rs` | `implement`: 2 fs_write | none |
+| `repo_files.rs` | `land`: 2 fs_write; `put_new`: 1 fs_write; `put_over`: 1 fs_write; `set_hashes`: 1 durable_state; `sweep`: 1 fs_write; `undo`: 2 fs_write; `write_in_place`: 2 fs_write; `write_planned`: 1 fs_write | (event via helper) [WORKFLOW.DOCS.PATH_WRITTEN, WORKFLOW.DOCS.ROLLED_BACK] |
 | `repo_hygiene.rs` | `hygiene_apply`: 1 durable_state; `hygiene_approve`: 2 durable_state; `hygiene_check`: 2 durable_state; `hygiene_store_proposal`: 1 durable_state; `repo_hygiene_keep`: 3 durable_state; `repo_hygiene_replaced`: 1 durable_state | (event via helper) [REPO.HYGIENE.RECORDED] |
 | `requirements/driver.rs` | `release_work`: 1 durable_state; `requirements_chat`: 1 durable_state; `requirements_error`: 1 durable_state; `requirements_respond`: 1 durable_state; `salt`: 1 durable_state | (event via helper), ORC.MESSAGE.APPENDED, REQUIREMENTS.ROUTE.ASKED [REQUIREMENTS.ROUTE.RESOLVED, REQUIREMENTS.RUN.ANSWERED, REQUIREMENTS.RUN.CANCELLED, REQUIREMENTS.RUN.COMPLETED, REQUIREMENTS.RUN.ESCALATED, REQUIREMENTS.RUN.HALTED, …] |
 | `requirements/store.rs` | `forget_token`: 1 durable_state; `insert`: 2 durable_state; `save`: 1 durable_state; `save_data`: 1 durable_state | none |
