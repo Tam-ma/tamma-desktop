@@ -584,7 +584,7 @@ fn reply_contract(kind: Kind, stage: &str, direct_fix: bool) -> String {
         (Kind::Coding, coding::RED) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"checks\": [{\"id\": \"acceptance\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\"}]",
         (Kind::Coding, coding::GREEN | coding::REFACTOR) => ", \"red_change_reason\": \"only when you had to change a red test: why\", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
         (Kind::Coding, coding::RED_REVIEW) => ", \"review_approved\": true | false, \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
-        (Kind::Coding, coding::SELF_REVIEW) => ", \"review_approved\": true | false, \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
+        (Kind::Coding, coding::SELF_REVIEW) => ", \"review_approved\": true | false, \"review_issues\": [{\"id\": \"a short stable id (letters, digits, _ or -)\", \"severity\": \"blocking\" | \"major\" | \"minor\" | \"nit\", \"category\": \"acceptance\" | \"plan\" | \"regression\" | \"security\" | \"edge_case\" | \"test\" | \"maintainability\" | \"style\" | \"documentation\" | \"performance\" | \"other\"}], \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
         (Kind::Coding, coding::DESIGN) => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
         (Kind::Coding, coding::VERIFY) => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"unavailable\" (only run or traces) | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
         (Kind::Coding, _) => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
@@ -614,9 +614,16 @@ fn guidance_mapping(kind: Kind, stage: &str) -> String {
             "The guidance's `telemetry`, its list of `evidence` and `attached` go in `document`; this object's `evidence` is only \"enough\" or \"thin\".\n",
         ),
         (Kind::Debug, debug::ROOT_CAUSE_REVIEW | debug::REVIEW)
-        | (Kind::Coding, coding::RED_REVIEW | coding::SELF_REVIEW) => m.push_str(
+        | (Kind::Coding, coding::RED_REVIEW | coding::SELF_REVIEW) => {
+            m.push_str(
             "A review decision in the guidance sets `review_approved`: `approve` or `APPROVE` is true; `request-changes`, `needs-discussion`, `REQUEST_CHANGES` or any other is false. The issues it asks for go in `document`, one per line with its severity, file and line. When you find nothing, `review_approved` is true and `document` says what you checked (the guidance's `summary.text`); counts such as `filesReviewed` and `issuesBySeverity` are not given.\n",
-        ),
+            );
+            if kind == Kind::Coding && stage == coding::SELF_REVIEW {
+                m.push_str(
+                    "Each issue also goes in `review_issues` with its id, severity and category (no text). The rules in the brief decide `review_approved`, whatever the guidance's own decision rule says.\n",
+                );
+            }
+        }
         _ => {}
     }
     m
@@ -1085,6 +1092,9 @@ pub fn read_reply(kind: Kind, stage: &str, round: u32, raw: &str, facts: &Facts)
     }
     if let Some(b) = v["review_approved"].as_bool() {
         r.review_approved = Some(b);
+    }
+    if kind == Kind::Coding && stage == coding::SELF_REVIEW {
+        r.review_issues = super::receipt::read_review_issues(&v["review_issues"]);
     }
     match kind {
         Kind::Debug => read_debug(stage, round, &v, &mut r, &mut out),
@@ -2295,5 +2305,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn self_review_reads_its_findings_and_is_asked_for_them() {
+        let raw = serde_json::json!({
+            "status": "succeeded",
+            "review_approved": false,
+            "notes": "NaN keys sort first",
+            "review_issues": [{"id": "nan-sort", "severity": "major", "category": "edge_case"}],
+        })
+        .to_string();
+        let p = read_reply(
+            Kind::Coding,
+            coding::SELF_REVIEW,
+            0,
+            &raw,
+            &Facts::default(),
+        );
+        assert_eq!(
+            p.receipt.review_issues,
+            Some(vec![super::super::receipt::ReviewIssue {
+                id: "nan-sort".into(),
+                severity: "major".into(),
+                category: "edge_case".into(),
+            }])
+        );
+        // Other stages do not report findings.
+        let p = read_reply(Kind::Coding, coding::RED_REVIEW, 0, &raw, &Facts::default());
+        assert!(p.receipt.review_issues.is_none());
+        let contract = reply_contract(Kind::Coding, coding::SELF_REVIEW, false);
+        assert!(contract.contains("\"review_issues\""), "{contract}");
+        assert!(guidance_mapping(Kind::Coding, coding::SELF_REVIEW).contains("`review_issues`"));
+        assert!(!guidance_mapping(Kind::Coding, coding::RED_REVIEW).contains("`review_issues`"));
     }
 }
