@@ -1401,6 +1401,27 @@ mod tests {
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     }
 
+    /// Copies a Git index the way the checkpoint seal does (`tamma_git`'s `copy_index`): with
+    /// the real index's modification time. Git trusts an entry's cached stat data unless the
+    /// entry is as new as the index file itself ("racily clean"). A plain copy gets a new time,
+    /// so a file rewritten at the same size within the same timestamp tick as its last commit
+    /// (Linux file times move in coarse ticks) looks unchanged, and `git add -A` seals the old
+    /// content.
+    fn copy_index_keeping_mtime(real: &Path, copy: &Path) {
+        let modified = std::fs::metadata(real).unwrap().modified().unwrap();
+        std::fs::copy(real, copy).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(copy)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(modified)
+                    .set_accessed(modified),
+            )
+            .unwrap();
+    }
+
     fn init_git_repo(root: &Path) -> String {
         git(root, &["init", "-q"]);
         git(root, &["config", "user.email", "t@t"]);
@@ -1679,7 +1700,7 @@ mod tests {
         let index_tree = git_out(&["write-tree"], None);
         let idx_dir = tempfile::tempdir().unwrap();
         let tmp_index = idx_dir.path().join("index");
-        std::fs::copy(root.join(".git/index"), &tmp_index).unwrap();
+        copy_index_keeping_mtime(&root.join(".git/index"), &tmp_index);
         git_out(&["add", "-A"], Some(&tmp_index));
         let sealed_tree = git_out(&["write-tree"], Some(&tmp_index));
         let commit = git_out(

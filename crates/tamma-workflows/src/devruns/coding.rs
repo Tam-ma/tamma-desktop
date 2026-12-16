@@ -32,7 +32,7 @@ use serde_json::json;
 
 use super::missing_tool::{self, MISSING_TOOL};
 use super::receipt::{
-    is_sha256, CodingReceipt, DocKind, DocSummary, MissingTool, Outcome, StepReceipt,
+    is_sha256, CodingReceipt, DocKind, DocSummary, MissingTool, Outcome, ReviewIssue, StepReceipt,
 };
 use super::DevDecision;
 use crate::requirements::policy::PendingWait;
@@ -525,10 +525,26 @@ pub struct State {
     /// run and the runs of its chain): asked once, and the checks they chose to skip.
     #[serde(default)]
     pub tools: missing_tool::Answered,
+    /// The first self-review rejection's findings (ids and closed values only). Later rounds
+    /// re-check these; a new finding counts only when it blocks, and on the last attempt only
+    /// a blocking finding that repeats one of these may settle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_review_baseline: Option<Vec<ReviewIssue>>,
+    /// Self-review findings that did not block: passed on as notes, not fixed now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_notes: Vec<ReviewIssue>,
+    /// The last self-review attempt settled on findings that kept coming back with the tests
+    /// green.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_settled: bool,
     /// The clock of the receipt or answer being applied (stamps a wait's expiry).
     #[serde(skip)]
     now_ms: i64,
 }
+
+/// What blocks a self-review, and how it reports its findings: the cell's `SelfReviewRules`
+/// (Tamma PR #739) word for word, so the local and the full setup ask the same thing.
+pub const SELF_REVIEW_RULES: &str = "Report every finding in review_issues as {\"id\", \"severity\", \"category\"}: id is short and stable (letters, digits, _ or -; keep an earlier finding's id when you see it again); severity is blocking | major | minor | nit; category is acceptance (an acceptance criterion is not met) | plan (the design notes are not followed) | regression (existing behaviour broke) | security | edge_case | test | maintainability | style | documentation | performance | other. Only these block: a security finding, or a major or blocking finding in acceptance, plan or regression. Report review_approved: false only when one of those is open, with the findings in notes; otherwise report review_approved: true and still list the other findings: they are passed on as notes, not fixed now. Do not look for edge cases the task, its acceptance criteria and the design notes did not ask for. A failing test always blocks: report tests_passed: false.";
 
 /// How an `n/a` on error handling, logging or data is given (shown in the step brief).
 pub const NA_RULE: &str = "An n/a on error_handling, logging, logs or data needs a reason Tamma can check, in the item's `na`: {\"kind\": \"no_write_or_fail_path\"} when the change touches no code that writes or fails (Tamma reads the run's change from git), or {\"kind\": \"repo_rule\", \"file\": \"a document, config file or linter config the repository tracks at the run's base, unchanged by this run\", \"quote\": \"the rule's own words in that file\"}. The quote must forbid something (never, must not, do not, forbid, or a linter's no-… rule) and name what it is about (console, log or print for logging; throw, catch, error or exception for error handling; write, store, persist, save or database for data). Code that already logs disproves a logging rule; for error handling and data, a touched line that writes or fails means the item applies. At design there is no change yet: mark the item done with the plan, or cite a repo_rule. An n/a Tamma cannot check is sent back.";
@@ -674,14 +690,17 @@ pub fn evidence_gaps_for(
     single_session: bool,
     coding: Option<&CodingReceipt>,
 ) -> Vec<String> {
-    evidence_gaps_for_mode(stage, single_session, false, coding)
+    evidence_gaps_for_mode(stage, single_session, false, coding, true)
 }
 
+/// With `failed_is_gap` false, a `failed` item with evidence is not a gap (a self-review whose
+/// finding list says what failed).
 fn evidence_gaps_for_mode(
     stage: &str,
     single_session: bool,
     direct_fix: bool,
     coding: Option<&CodingReceipt>,
+    failed_is_gap: bool,
 ) -> Vec<String> {
     let reported = coding.and_then(|c| c.checks.clone()).unwrap_or_default();
     required_checks_for_mode(stage, single_session, direct_fix)
@@ -690,7 +709,7 @@ fn evidence_gaps_for_mode(
             None => true,
             Some(c) => {
                 c.evidence.trim().chars().count() < MIN_EVIDENCE_CHARS
-                    || c.status == "failed"
+                    || (c.status == "failed" && failed_is_gap)
                     || (c.status == "n/a" && must_be_done(stage, id))
             }
         })
@@ -781,6 +800,9 @@ impl State {
             steps_base: 0,
             answered_result: None,
             tools: missing_tool::Answered::default(),
+            self_review_baseline: None,
+            review_notes: Vec::new(),
+            review_settled: false,
             now_ms: 0,
         }
     }
@@ -928,6 +950,12 @@ impl State {
         if !self.skipped_stages.is_empty() {
             out["skipped_stages"] = json!(self.skipped_stages);
         }
+        if !self.review_notes.is_empty() {
+            out["review_notes"] = json!(self.review_notes);
+        }
+        if self.review_settled {
+            out["review_settled"] = json!(true);
+        }
         if let Some(reason) = &self.direct_fix_reason {
             out["sendback_reason"] = json!(reason);
         }
@@ -1016,6 +1044,10 @@ impl State {
                         r.status == super::receipt::Status::Succeeded
                             && r.tests_passed == Some(false)
                     }) => {}
+            // A self-review that rejected the work with a finding list is judged by its
+            // findings (`judge_self_review`), not sent back for the rejection alone.
+            Outcome::NeedsRevision
+                if stage == SELF_REVIEW && receipt.is_some_and(Self::is_listed_rejection) => {}
             Outcome::Failed | Outcome::NeedsRevision => {
                 let code = match (receipt, outcome) {
                     (None, _) => "receipt_unreadable",
@@ -1057,6 +1089,12 @@ impl State {
         // In single-session deterministic VERIFY when the test command could not start
         // (`tests_passed` is `None`), skip evidence_gaps so VERIFY routes back to SESSION with
         // `TESTS_NOT_RUN` instead of looping `VERIFY -> VERIFY` on `evidence_missing`.
+        // A self-review that rejected the work with a finding list is judged by its findings
+        // first, as the cell does: a blocking finding goes back to green with the baseline set,
+        // and the evidence is checked (and merged) only when the review completes.
+        if stage == SELF_REVIEW && Self::is_listed_rejection(receipt) {
+            return next.judge_self_review(self, receipt);
+        }
         if !(stage == SESSION
             && self.direct_fix_reason.is_none()
             && receipt.tests_passed == Some(false))
@@ -1067,11 +1105,10 @@ impl State {
                 self.single_session,
                 self.direct_fix_reason.is_some(),
                 receipt.coding.as_ref(),
+                true,
             );
             if !gaps.is_empty() {
-                next.last_gaps.clone_from(&gaps);
-                let note = format!("The receipt is missing evidence for: {}. Report each checklist item with the commands run and a summary of their output.", gaps.join(", "));
-                return next.revise(&stage, &stage, Some(&note), true, "evidence_missing");
+                return next.evidence_missing(&stage, gaps);
             }
         }
         next.merge_checks(&stage, receipt.coding.as_ref());
@@ -1500,12 +1537,7 @@ impl State {
                 }
                 next.go(SELF_REVIEW)
             }
-            SELF_REVIEW => {
-                if receipt.review_approved != Some(true) {
-                    return next.revise(SELF_REVIEW, GREEN, None, true, "review_not_approved");
-                }
-                next.terminal(COMPLETE, "completed", "The change is tested and reviewed.")
-            }
+            SELF_REVIEW => next.judge_self_review(self, receipt),
             other => {
                 let m = format!("Unknown coding stage '{other}'.");
                 next.terminal(ESCALATE, "unknown_stage", &m)
@@ -1585,6 +1617,12 @@ impl State {
                 next.attempts.insert(key.clone(), 0);
                 next.failures.remove(&key);
                 next.is_revision = true;
+                // Self-review starts over too (its wait leaves the run at green, so the reset
+                // above is green's): a fresh baseline and a full budget, so the guidance is
+                // tried before any last-attempt settle.
+                next.self_review_baseline = None;
+                next.attempts.remove(SELF_REVIEW);
+                next.failures.remove(SELF_REVIEW);
                 if let Some(a) = answer.map(str::trim).filter(|a| !a.is_empty()) {
                     next.last_notes = Some(truncate(
                         &format!("The person's guidance: {a}"),
@@ -1638,6 +1676,115 @@ impl State {
         let mut next = self.clone();
         next.pending = None;
         next.terminal(HALT, "cancelled", "Cancelled by the user.")
+    }
+
+    /// A self-review that rejected the work and listed its findings, with the tests not
+    /// failing: its findings decide, not the rejection alone.
+    fn is_listed_rejection(r: &StepReceipt) -> bool {
+        r.status == super::receipt::Status::Succeeded
+            && !r.turn_stopped
+            && r.review_approved == Some(false)
+            && r.tests_passed != Some(false)
+            && r.review_issues.is_some()
+    }
+
+    /// Where a self-review leads (Tamma PR #739's `JudgeSelfReview`, so the local and the full
+    /// setup behave alike). `self` is the state before the step, `next` after it.
+    /// - No finding list: approved completes, anything else goes back to green, as before.
+    /// - Nothing blocks ([`ReviewIssue::is_blocking`]): complete, the findings kept as notes.
+    /// - The last attempt, and every blocking finding repeats one of the first rejection's and
+    ///   is not acceptance, regression or security: settle, complete with the findings noted.
+    /// - Otherwise back to green with the blocking findings named.
+    ///
+    /// Failing tests never get here: they send the step back to green first.
+    fn judge_self_review(self, before: &State, receipt: &StepReceipt) -> State {
+        // No `review_approved` is no answer: back to green, whatever the list says (the cell's
+        // `answered`), so a reply that leaves the field out and lists only nits cannot pass.
+        if receipt.review_approved.is_none() {
+            return self.revise(SELF_REVIEW, GREEN, None, true, "review_not_approved");
+        }
+        let Some(issues) = receipt.review_issues.clone() else {
+            if receipt.review_approved != Some(true) {
+                return self.revise(SELF_REVIEW, GREEN, None, true, "review_not_approved");
+            }
+            return self.terminal(COMPLETE, "completed", "The change is tested and reviewed.");
+        };
+        let blocking: Vec<&ReviewIssue> = issues.iter().filter(|i| i.is_blocking()).collect();
+        if blocking.is_empty() {
+            return self.complete_self_review(receipt, issues, false);
+        }
+        let baseline = before
+            .self_review_baseline
+            .clone()
+            .unwrap_or_else(|| issues.clone());
+        let used = before.attempts.get(SELF_REVIEW).copied().unwrap_or(0) + 1;
+        if used >= before.max_retries_for(SELF_REVIEW)
+            && blocking
+                .iter()
+                .all(|i| i.may_settle() && baseline.iter().any(|b| b.id == i.id))
+        {
+            return self.complete_self_review(receipt, issues, true);
+        }
+        let notes: Vec<ReviewIssue> = issues
+            .iter()
+            .filter(|i| !i.is_blocking())
+            .cloned()
+            .collect();
+        let mut note = format!(
+            "Self-review found blocking findings: {}. Fix these first.",
+            describe(blocking.iter().copied())
+        );
+        if !notes.is_empty() {
+            note.push_str(&format!(
+                " Noted, not required now: {}.",
+                describe(notes.iter())
+            ));
+        }
+        let mut next = self;
+        next.self_review_baseline = Some(baseline);
+        next.review_notes = notes;
+        next.revise(
+            SELF_REVIEW,
+            GREEN,
+            Some(&note),
+            true,
+            "self_review_blocking",
+        )
+    }
+
+    /// The self-review passes with `notes` kept. A listed rejection reaches here before any
+    /// evidence check: it must still show evidence for its checklist (a failed item is allowed,
+    /// the finding list says what failed), and its checks and documents are merged now.
+    fn complete_self_review(
+        mut self,
+        receipt: &StepReceipt,
+        notes: Vec<ReviewIssue>,
+        settled: bool,
+    ) -> State {
+        if Self::is_listed_rejection(receipt) {
+            let gaps = evidence_gaps_for_mode(
+                SELF_REVIEW,
+                self.single_session,
+                self.direct_fix_reason.is_some(),
+                receipt.coding.as_ref(),
+                false,
+            );
+            if !gaps.is_empty() {
+                return self.evidence_missing(SELF_REVIEW, gaps);
+            }
+            self.merge_checks(SELF_REVIEW, receipt.coding.as_ref());
+            self.merge_documents(receipt);
+        }
+        let message = if settled {
+            "The change is tested. Self-review settled on its last attempt: the remaining findings repeated with the tests green and are noted."
+        } else if notes.is_empty() {
+            "The change is tested and reviewed."
+        } else {
+            "The change is tested and reviewed; the self-review findings that do not block are noted."
+        };
+        self.review_notes = notes;
+        self.review_settled = settled;
+        self.terminal(COMPLETE, "completed", message)
     }
 
     fn after_green(mut self) -> State {
@@ -1697,6 +1844,13 @@ impl State {
 
     /// Spends one attempt of `from`'s budget, failed for `code`, and goes to `to` as a
     /// revision. When the green budget runs out the task goes to debugging.
+    /// The receipt left checklist items without evidence: the stage runs again.
+    fn evidence_missing(mut self, stage: &str, gaps: Vec<String>) -> State {
+        let note = format!("The receipt is missing evidence for: {}. Report each checklist item with the commands run and a summary of their output.", gaps.join(", "));
+        self.last_gaps = gaps;
+        self.revise(stage, stage, Some(&note), true, "evidence_missing")
+    }
+
     fn revise(
         mut self,
         from: &str,
@@ -2165,10 +2319,25 @@ impl State {
             REFACTOR if self.direct_fix_reason.is_some() => "Refactor the changed code for clarity without changing behaviour. Keep every test green without weakening tests. Report tests_passed from the full run.".into(),
             REFACTOR => "Refactor the new code for clarity without changing behaviour. Keep every test green and leave the red tests unchanged (Tamma checks their hash itself; do not compute one). Report tests_passed from the full run.".into(),
             VERIFY => "Run the project's own build, full test suite and linter, then run the change itself and check the real output: read the logs it produces, confirm its traces or metrics show up, and read back the data it writes (apply and revert a migration where there is one). Prefer in-process verification (project test runner, in-process scripts, or local browser checks) and shut down any server you started using its own process handle/PID rather than `pkill -f` or external `curl -X POST` probes. If an optional manual probe command is denied while build, tests, and lint pass, use an alternative in-process verification method or explain the limitation clearly instead of reporting `blocked`. Report tests_passed and lint_passed. Change no files.".into(),
-            SELF_REVIEW => "Review the whole change (`git diff base...HEAD`) as its author against the design notes and the checklist. Give the diff summary and the test list in `document`. Report review_approved: true when nothing is left to fix, false with the findings in notes otherwise.".into(),
+            SELF_REVIEW => {
+                let mut g = format!("Review the whole change (`git diff base...HEAD`) as its author against the design notes and the checklist. Give the diff summary and the test list in `document`. {SELF_REVIEW_RULES}");
+                if let Some(baseline) = self.self_review_baseline.as_ref().filter(|b| !b.is_empty()) {
+                    let ids: Vec<&str> = baseline.iter().map(|i| i.id.as_str()).collect();
+                    g.push_str(&format!(" This is a re-check. Re-check only the earlier findings ({}) and keep their ids. Add a new finding only if it blocks.", ids.join(", ")));
+                }
+                g
+            }
             _ => String::new(),
         }
     }
+}
+
+/// Findings as `id (severity, category)`, comma-separated (ids and closed values only).
+fn describe<'a>(issues: impl Iterator<Item = &'a ReviewIssue>) -> String {
+    issues
+        .map(|i| format!("{} ({}, {})", i.id, i.severity, i.category))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// A short label for the stage, for the thread's status line.
@@ -3961,6 +4130,372 @@ mod tests {
         assert!(
             crate::role_prompts::IMPLEMENT_TDD_PROMPT.contains("git history")
                 && crate::role_prompts::IMPLEMENT_TDD_PROMPT.contains("files outside the project"),
+        );
+    }
+
+    // ── Self-review findings (the rules of Tamma PR #739) ────────────────
+
+    fn issue(id: &str, severity: &str, category: &str) -> ReviewIssue {
+        ReviewIssue {
+            id: id.into(),
+            severity: severity.into(),
+            category: category.into(),
+        }
+    }
+
+    fn at_self_review() -> State {
+        let s = at_verify().advance(
+            Some(&StepReceipt {
+                tests_passed: Some(true),
+                lint_passed: Some(true),
+                ..ok(VERIFY, hashed())
+            }),
+            0,
+        );
+        assert_eq!(s.stage, SELF_REVIEW);
+        s
+    }
+
+    /// A self-review with the tests green that reports `issues`.
+    fn self_review(approved: bool, issues: Vec<ReviewIssue>) -> StepReceipt {
+        StepReceipt {
+            tests_passed: Some(true),
+            review_approved: Some(approved),
+            review_issues: Some(issues),
+            ..ok(SELF_REVIEW, hashed())
+        }
+    }
+
+    /// A run sent back to green by self-review goes through green and verify to self-review again.
+    fn back_to_self_review(s: State) -> State {
+        assert_eq!(s.stage, GREEN, "{:?}", s.failures);
+        let s = s.advance(Some(&green(true, SHA)), 0);
+        assert_eq!(s.stage, VERIFY);
+        let s = s.advance(
+            Some(&StepReceipt {
+                tests_passed: Some(true),
+                lint_passed: Some(true),
+                ..ok(VERIFY, hashed())
+            }),
+            0,
+        );
+        assert_eq!(s.stage, SELF_REVIEW);
+        s
+    }
+
+    /// Plays one self-review round per entry, going back through green between them, until the
+    /// run leaves the loop (it completes, or asks the person).
+    fn rounds(rounds: &[(bool, Vec<ReviewIssue>)]) -> State {
+        let mut s = at_self_review();
+        for (i, (approved, issues)) in rounds.iter().enumerate() {
+            if i > 0 {
+                s = back_to_self_review(s);
+            }
+            s = s.advance(Some(&self_review(*approved, issues.clone())), 0);
+            if s.stage != GREEN || s.pending.is_some() {
+                break;
+            }
+        }
+        s
+    }
+
+    /// Benchmark cmp7: each self-review raised a new edge case nobody asked for (floating-point
+    /// cancellation in SUM, then in AVERAGE, then a NaN sort key) with the tests green, and
+    /// rejected the work every time until the run ran out of attempts. An edge case is a note.
+    #[test]
+    fn cmp7_new_edge_cases_with_green_tests_complete_with_notes() {
+        let s = rounds(&[
+            (false, vec![issue("sum-fp-cancel", "major", "edge_case")]),
+            (false, vec![issue("avg-fp-cancel", "major", "edge_case")]),
+            (false, vec![issue("nan-sort-key", "major", "edge_case")]),
+        ]);
+        assert_eq!(s.stage, COMPLETE, "{:?} {:?}", s.failures, s.pending);
+        assert_eq!(s.reason_code.as_deref(), Some("completed"));
+        assert_eq!(
+            s.review_notes,
+            [issue("sum-fp-cancel", "major", "edge_case")]
+        );
+        assert!(!s.review_settled);
+        let result = s.result();
+        assert_eq!(result["review_notes"][0]["id"], "sum-fp-cancel");
+        assert_eq!(result["review_notes"][0]["category"], "edge_case");
+    }
+
+    #[test]
+    fn a_major_finding_tied_to_a_criterion_the_plan_or_a_regression_blocks() {
+        for category in ["acceptance", "plan", "regression"] {
+            for severity in ["major", "blocking", "high"] {
+                let s = at_self_review().advance(
+                    Some(&self_review(false, vec![issue("f1", severity, category)])),
+                    0,
+                );
+                assert_eq!(s.stage, GREEN, "{severity} {category}");
+                assert_eq!(
+                    rerun(&s),
+                    (Some("self_review_blocking"), Some(SELF_REVIEW), 1)
+                );
+                let notes = s.last_notes.clone().unwrap_or_default();
+                assert!(
+                    notes.contains(&format!("f1 ({severity}, {category})")),
+                    "{notes}"
+                );
+            }
+            // A minor one is a note.
+            let s = at_self_review().advance(
+                Some(&self_review(false, vec![issue("f1", "minor", category)])),
+                0,
+            );
+            assert_eq!(s.stage, COMPLETE, "minor {category}");
+        }
+    }
+
+    #[test]
+    fn a_security_finding_blocks_at_any_severity_even_when_approved() {
+        for severity in ["nit", "minor", "major"] {
+            let s = at_self_review().advance(
+                Some(&self_review(
+                    true,
+                    vec![issue("sec-1", severity, "security")],
+                )),
+                0,
+            );
+            assert_eq!(s.stage, GREEN, "{severity}");
+            assert_eq!(rerun(&s).0, Some("self_review_blocking"));
+        }
+    }
+
+    #[test]
+    fn a_blocked_round_names_its_notes_and_the_next_round_rechecks_only_the_earlier_ids() {
+        let s = at_self_review().advance(
+            Some(&self_review(
+                false,
+                vec![
+                    issue("ac2-empty", "major", "acceptance"),
+                    issue("naming", "nit", "style"),
+                ],
+            )),
+            0,
+        );
+        assert_eq!(s.stage, GREEN);
+        assert_eq!(s.review_notes, [issue("naming", "nit", "style")]);
+        let notes = s.last_notes.clone().unwrap_or_default();
+        assert!(
+            notes.contains("Noted, not required now: naming (nit, style)"),
+            "{notes}"
+        );
+        let again = back_to_self_review(s);
+        let brief = again.brief();
+        assert!(
+            brief.contains("Re-check only the earlier findings (ac2-empty, naming)"),
+            "{brief}"
+        );
+        assert!(brief.contains(SELF_REVIEW_RULES), "{brief}");
+        // The first round has no re-check line.
+        assert!(!at_self_review().brief().contains("This is a re-check"));
+    }
+
+    #[test]
+    fn the_last_attempt_settles_when_only_repeats_remain_with_green_tests() {
+        let s = rounds(&[
+            (
+                false,
+                vec![
+                    issue("p1", "major", "plan"),
+                    issue("r1", "major", "regression"),
+                ],
+            ),
+            (false, vec![issue("p1", "major", "plan")]),
+            (
+                false,
+                vec![issue("p1", "major", "plan"), issue("x", "minor", "other")],
+            ),
+        ]);
+        assert_eq!(s.stage, COMPLETE, "{:?}", s.failures);
+        assert!(s.review_settled);
+        assert_eq!(
+            s.review_notes,
+            [issue("p1", "major", "plan"), issue("x", "minor", "other")]
+        );
+        assert_eq!(s.result()["review_settled"], true);
+    }
+
+    #[test]
+    fn acceptance_regression_and_security_findings_never_settle() {
+        for category in ["acceptance", "regression", "security"] {
+            let f = vec![issue("f1", "major", category)];
+            let s = rounds(&[(false, f.clone()), (false, f.clone()), (false, f)]);
+            assert_ne!(s.stage, COMPLETE, "{category}");
+            assert!(!s.review_settled);
+        }
+    }
+
+    #[test]
+    fn a_new_blocking_finding_on_the_last_attempt_does_not_settle() {
+        let s = rounds(&[
+            (false, vec![issue("p1", "major", "plan")]),
+            (false, vec![issue("p1", "major", "plan")]),
+            (false, vec![issue("p2", "major", "regression")]),
+        ]);
+        assert_ne!(s.stage, COMPLETE);
+        assert!(!s.review_settled);
+    }
+
+    #[test]
+    fn failing_tests_at_self_review_still_go_back_to_green() {
+        let s = at_self_review().advance(
+            Some(&StepReceipt {
+                tests_passed: Some(false),
+                ..self_review(false, vec![issue("x", "minor", "style")])
+            }),
+            0,
+        );
+        assert_eq!(s.stage, GREEN);
+        assert_eq!(rerun(&s).0, Some("tests_not_passing"));
+    }
+
+    #[test]
+    fn without_a_finding_list_the_review_decides_as_before() {
+        let mut rejected = self_review(false, Vec::new());
+        rejected.review_issues = None;
+        let s = at_self_review().advance(Some(&rejected), 0);
+        assert_eq!(s.stage, GREEN);
+        assert_eq!(rerun(&s).0, Some("needs_revision"));
+        rejected.review_approved = Some(true);
+        let s = at_self_review().advance(Some(&rejected), 0);
+        assert_eq!(s.stage, COMPLETE);
+    }
+
+    /// A checklist item the review marks failed is not a missing-evidence gap when the finding
+    /// list says what failed (the cell's `failedIsGap: false`).
+    #[test]
+    fn a_failed_checklist_item_explained_by_the_findings_is_not_a_gap() {
+        let mut r = self_review(false, vec![issue("nan", "major", "edge_case")]);
+        let checks = r.coding.as_mut().and_then(|c| c.checks.as_mut()).unwrap();
+        checks[0].status = "failed".into();
+        let s = at_self_review().advance(Some(&r), 0);
+        assert_eq!(s.stage, COMPLETE, "{:?}", s.last_notes);
+        // An approving review must still have every item done.
+        r.review_approved = Some(true);
+        let s = at_self_review().advance(Some(&r), 0);
+        assert_eq!(s.stage, SELF_REVIEW);
+        assert_eq!(rerun(&s).0, Some("evidence_missing"));
+    }
+
+    /// The person's guidance after self-review kept blocking starts self-review over: a full
+    /// budget and a fresh baseline, so the next round is not a last-attempt settle.
+    #[test]
+    fn guidance_after_a_blocking_self_review_starts_it_over() {
+        let f = vec![issue("ac2", "major", "acceptance")];
+        let s = rounds(&[(false, f.clone()), (false, f.clone()), (false, f)]);
+        assert!(s.pending.is_some(), "the person is asked");
+        let s = s.apply_human(Some(CHOICE_MORE_INFO), Some("ac2 means empty input"), 0);
+        assert!(s.self_review_baseline.is_none());
+        assert!(!s.attempts.contains_key(SELF_REVIEW));
+        let s = back_to_self_review(s);
+        assert!(!s.brief().contains("This is a re-check"));
+        let s = s.advance(
+            Some(&self_review(false, vec![issue("p1", "major", "plan")])),
+            0,
+        );
+        assert_eq!(s.stage, GREEN);
+        assert_eq!(
+            rerun(&s),
+            (Some("self_review_blocking"), Some(SELF_REVIEW), 1)
+        );
+    }
+
+    /// #739's final rule: a regression never settles, however often it repeats. A repeated
+    /// major regression with the tests green is still blocking on the last attempt.
+    #[test]
+    fn a_repeated_major_regression_with_green_tests_blocks_on_the_last_attempt() {
+        let f = vec![issue("r1", "major", "regression")];
+        let mut s = at_self_review();
+        for round in 1..=3 {
+            if round > 1 {
+                s = back_to_self_review(s);
+            }
+            assert_eq!(s.attempts.get(SELF_REVIEW).copied().unwrap_or(0) + 1, round);
+            s = s.advance(Some(&self_review(false, f.clone())), 0);
+            assert_eq!(s.stage, GREEN, "round {round}");
+            assert_eq!(
+                s.failures[SELF_REVIEW].last().map(String::as_str),
+                Some("self_review_blocking")
+            );
+        }
+        // The third round was the last attempt: no settle, the person is asked.
+        assert!(!s.review_settled);
+        assert_ne!(s.stage, COMPLETE);
+        assert!(s.pending.is_some());
+        // A repeated plan finding is the one that settles.
+        let p = vec![issue("p1", "major", "plan")];
+        let s = rounds(&[(false, p.clone()), (false, p.clone()), (false, p)]);
+        assert_eq!(s.stage, COMPLETE);
+        assert!(s.review_settled);
+    }
+
+    /// The cell's `A_receipt_without_review_approved_never_passes_even_with_only_minor_findings`:
+    /// a reply that leaves `review_approved` out is no answer, whatever its list says.
+    #[test]
+    fn a_receipt_without_review_approved_never_passes_even_with_only_minor_findings() {
+        let mut r = self_review(true, vec![issue("temp_dirs", "minor", "test")]);
+        r.review_approved = None;
+        let s = at_self_review().advance(Some(&r), 0);
+        assert_eq!(s.stage, GREEN, "{:?}", s.failures);
+        assert!(s.is_revision);
+        assert_eq!(
+            rerun(&s),
+            (Some("review_not_approved"), Some(SELF_REVIEW), 1)
+        );
+        assert!(s.review_notes.is_empty());
+    }
+
+    /// Findings are judged before the evidence: a listed rejection with a blocking finding and
+    /// no checklist evidence goes back to green with the finding named and the baseline set,
+    /// not to `evidence_missing`. The evidence is checked when the review completes.
+    #[test]
+    fn a_blocking_finding_is_judged_before_missing_evidence() {
+        let mut r = self_review(false, vec![issue("ac2", "major", "acceptance")]);
+        r.coding.as_mut().unwrap().checks = None;
+        let s = at_self_review().advance(Some(&r), 0);
+        assert_eq!(s.stage, GREEN, "{:?}", s.failures);
+        assert_eq!(
+            rerun(&s),
+            (Some("self_review_blocking"), Some(SELF_REVIEW), 1)
+        );
+        assert_eq!(
+            s.self_review_baseline,
+            Some(vec![issue("ac2", "major", "acceptance")])
+        );
+        let notes = s.last_notes.clone().unwrap_or_default();
+        assert!(notes.contains("ac2 (major, acceptance)"), "{notes}");
+        // Nothing blocking: the review would complete, so its evidence is checked now.
+        let mut r = self_review(false, vec![issue("nan", "major", "edge_case")]);
+        r.coding.as_mut().unwrap().checks = None;
+        let s = at_self_review().advance(Some(&r), 0);
+        assert_eq!(s.stage, SELF_REVIEW);
+        assert_eq!(rerun(&s).0, Some("evidence_missing"));
+        assert!(!s.last_gaps.is_empty());
+    }
+
+    /// A new plan finding on the last attempt may settle by category, but it repeats nothing
+    /// from the first rejection: the run stays at green. Fails if the baseline is not kept, or
+    /// if the settle stops asking that a finding repeat an earlier id.
+    #[test]
+    fn a_new_plan_finding_on_the_last_attempt_does_not_settle() {
+        let s = rounds(&[
+            (false, vec![issue("p1", "major", "plan")]),
+            (false, vec![issue("p1", "major", "plan")]),
+            (false, vec![issue("p2", "major", "plan")]),
+        ]);
+        assert_eq!(s.stage, GREEN, "{:?}", s.failures);
+        assert!(!s.review_settled);
+        assert_eq!(
+            s.failures[SELF_REVIEW].last().map(String::as_str),
+            Some("self_review_blocking")
+        );
+        assert_eq!(
+            s.self_review_baseline,
+            Some(vec![issue("p1", "major", "plan")])
         );
     }
 }
