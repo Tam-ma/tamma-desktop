@@ -73,16 +73,29 @@ pub fn is_sensitive_key(key: &str) -> bool {
     re.is_match(key)
 }
 
+fn quoted_sensitive_assignment_pattern() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        // Matches shell-quoted whole `KEY=VALUE` tokens such as
+        // `env 'API_TOKEN=sample private value' npm test`, `export 'API_TOKEN=a b'`, or
+        // `export "DB_PASSWORD=a b"` where the opening quote precedes the variable name.
+        compile(
+            r#"(?i)(')([a-z0-9_\-]*(?:password|passwd|secret|token|api[_\-]?key|authorization|cookie|credential|private[_\-]?key)[a-z0-9_\-]*=)[^']*(?:'\\''[^']*)*(')|(")([a-z0-9_\-]*(?:password|passwd|secret|token|api[_\-]?key|authorization|cookie|credential|private[_\-]?key)[a-z0-9_\-]*=)(?:[^"\\]|\\[\s\S])*(")"#,
+        )
+    })
+}
+
 fn sensitive_key_pattern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         // "key": "value" (JSON) and key=value (logfmt / env / shell, URL queries) for sensitive
         // key names, and `inv` (a pairing invitation token in a `tamma://pair` link). JSON log
-        // lines escape inner quotes, so match `"`, `\"`, and shell single-quoted `'...'` values.
+        // lines escape inner quotes, so match `\"...\"`, `"..."`, shell single-quoted / ANSI-C /
+        // escaped single-quote `'...'` values, and unquoted tokens (including `\ `-escaped spaces).
         // Exclude `{`, `[`, `]` from the unquoted value branch so structured JSON containers
         // are left intact for inner-field scrubbing.
         compile(
-            r#"(?i)((?:\\?")?(?:[a-z0-9_\-]*(?:password|passwd|secret|token|api[_\-]?key|authorization|cookie|credential|private[_\-]?key)[a-z0-9_\-]*|\binv)(?:\\?")?\s*[:=]\s*)(\\"(?:[^"\\]|\\[^"])*\\"|"(?:[^"\\]|\\.)*"|'[^']*'|[^\s,}&{\[\]]+)"#,
+            r#"(?i)((?:\\?")?(?:[a-z0-9_\-]*(?:password|passwd|secret|token|api[_\-]?key|authorization|cookie|credential|private[_\-]?key)[a-z0-9_\-]*|\binv)(?:\\?")?\s*[:=]\s*)(\\"(?:[^"\\]|\\[^"])*\\"|"(?:[^"\\]|\\[\s\S])*"|\$?'[^']*(?:'\\''[^']*)*'|(?:\\ |[^\s,}&{\[\]])+)"#,
         )
     })
 }
@@ -101,10 +114,28 @@ pub fn redact(input: &str) -> String {
             format!("{} {REDACTED}", &caps[1])
         })
         .into_owned();
+    out = quoted_sensitive_assignment_pattern()
+        .replace_all(&out, |caps: &regex::Captures<'_>| {
+            if let (Some(open), Some(key_eq), Some(close)) = (caps.get(1), caps.get(2), caps.get(3))
+            {
+                format!(
+                    "{}{}{REDACTED}{}",
+                    open.as_str(),
+                    key_eq.as_str(),
+                    close.as_str()
+                )
+            } else {
+                format!("{}{}{REDACTED}{}", &caps[4], &caps[5], &caps[6])
+            }
+        })
+        .into_owned();
     out = sensitive_key_pattern()
         .replace_all(&out, |caps: &regex::Captures<'_>| {
             let prefix = &caps[1];
             let value = &caps[2];
+            if value.starts_with("$'") {
+                return format!("{prefix}$'{REDACTED}'");
+            }
             let quote = if value.starts_with("\\\"") {
                 "\\\""
             } else if value.starts_with('"') {
@@ -987,6 +1018,33 @@ mod tests {
         assert_eq!(
             redact(exported_double),
             r#"export MY_SECRET="[REDACTED]" && npm test"#
+        );
+
+        // Quoted whole assignments (`env 'KEY=a b'`, `export "KEY=a b"`, `export 'KEY=a b'`),
+        // ANSI-C `$'...'`, shell-escaped single quotes, and backslash-escaped spaces.
+        assert_eq!(
+            redact("env 'API_TOKEN=sample private value' npm test"),
+            "env 'API_TOKEN=[REDACTED]' npm test"
+        );
+        assert_eq!(
+            redact(r#"export "API_TOKEN=a b" && npm test"#),
+            r#"export "API_TOKEN=[REDACTED]" && npm test"#
+        );
+        assert_eq!(
+            redact("export 'API_TOKEN=a b' && npm test"),
+            "export 'API_TOKEN=[REDACTED]' && npm test"
+        );
+        assert_eq!(
+            redact("API_TOKEN=$'sample private value' npm test"),
+            "API_TOKEN=$'[REDACTED]' npm test"
+        );
+        assert_eq!(
+            redact(r"API_TOKEN='can'\''t leak this' npm test"),
+            "API_TOKEN='[REDACTED]' npm test"
+        );
+        assert_eq!(
+            redact(r"API_TOKEN=sample\ private\ value npm test"),
+            "API_TOKEN=[REDACTED] npm test"
         );
     }
 

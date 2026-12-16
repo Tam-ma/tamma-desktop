@@ -845,65 +845,60 @@ fn gate_command_field_redacts_secrets_and_cuts_long_commands() {
         assert!(text.contains("localhost:8080/status"), "{text}");
     }
 
-    let quoted_card = shell_card_summary(
-        "API_TOKEN='sample private value' export DB_PASSWORD=\"multi word phrase\" npm test",
-        "shell.run.local",
-        &[],
-    );
-    for text in [
-        &quoted_card.command_shared,
-        &quoted_card.command_local,
-        &quoted_card.shared,
-        &quoted_card.local,
+    for cmd in [
+        "API_TOKEN='sample private value' npm test",
+        r#"export API_TOKEN="sample private value" && npm test"#,
+        "export 'API_TOKEN=sample private value' && npm test",
+        r#"export "DB_PASSWORD=multi word phrase" && npm test"#,
+        "env 'API_TOKEN=sample private value' npm test",
     ] {
-        assert!(!text.contains("sample"), "{text}");
-        assert!(!text.contains("private"), "{text}");
-        assert!(!text.contains("value"), "{text}");
-        assert!(!text.contains("multi"), "{text}");
-        assert!(!text.contains("word"), "{text}");
-        assert!(!text.contains("phrase"), "{text}");
-        assert!(text.contains("npm test"), "{text}");
+        let quoted_card = shell_card_summary(cmd, "shell.run.local", &[]);
+        for text in [
+            &quoted_card.command_shared,
+            &quoted_card.command_local,
+            &quoted_card.shared,
+            &quoted_card.local,
+        ] {
+            for leaked in ["sample", "private", "value", "multi", "word", "phrase"] {
+                assert!(
+                    !text.contains(leaked),
+                    "leaked `{leaked}` for `{cmd}`: {text}"
+                );
+            }
+            assert!(text.contains("npm test"), "{text}");
+        }
     }
 
-    // Confirmed check commands embedded in the shared explanation go through the same redactor.
+    // Confirmed check commands embedded in the shared/local explanations have each argv element
+    // redacted BEFORE shell-joining so multi-word `KEY=VALUE` args never leak trailing words.
     let confirmed_token = ["ghp_", "abcd1234efgh5678ijkl9012mnop3456qrst"].concat();
     let check_card = shell_card_summary(
         "node t.js",
         "shell.run.local",
-        &[argv(&[
-            "curl",
-            &format!("https://demo:example@localhost:8080/check?k={confirmed_token}"),
-            &local_path,
-        ])],
+        &[
+            argv(&["env", "API_TOKEN=sample private value", "npm", "test"]),
+            argv(&[
+                "curl",
+                &format!("https://demo:example@localhost:8080/check?k={confirmed_token}"),
+                &local_path,
+            ]),
+        ],
     );
-    assert!(
-        !check_card.shared.contains("demo:example"),
-        "{}",
-        check_card.shared
-    );
-    assert!(
-        !check_card.shared.contains(&confirmed_token),
-        "{}",
-        check_card.shared
-    );
+    for text in [&check_card.shared, &check_card.local] {
+        for leaked in ["sample", "private", "value", "demo:example"] {
+            assert!(!text.contains(leaked), "leaked `{leaked}` in check: {text}");
+        }
+        assert!(!text.contains(&confirmed_token), "{text}");
+        assert!(text.contains("API_TOKEN=[REDACTED]"), "{text}");
+    }
     assert!(
         !check_card.shared.contains(&local_path),
         "{}",
         check_card.shared
     );
-    assert!(
-        !check_card.local.contains("demo:example"),
-        "{}",
-        check_card.local
-    );
-    assert!(
-        !check_card.local.contains(&confirmed_token),
-        "{}",
-        check_card.local
-    );
 
-    // Truncation counts its language-neutral ellipsis inside the 500-char limit and records
-    // how many characters were omitted instead of appending English text to the field.
+    // Truncation counts its language-neutral ellipsis inside the limit and uses the EXACT same
+    // formatting result for both the command field and summary prose (no contradictory counts).
     let long = format!("node t.js {}", "a ".repeat(400));
     let long_card = shell_card_summary(&long, "shell.run.local", &[]);
     assert!(
@@ -923,6 +918,32 @@ fn gate_command_field_redacts_secrets_and_cuts_long_commands() {
         long_card.command_shared.chars().count()
     );
     assert!(long_card.command_shared_truncated > 0);
+    assert!(
+        long_card.shared.contains(&format!(
+            "the last {} characters are not shown",
+            long_card.command_shared_truncated
+        )),
+        "shared summary must match command_shared_truncated ({}): {}",
+        long_card.command_shared_truncated,
+        long_card.shared
+    );
+
+    // A 4,001-character command reports the exact same omitted count (2) in both
+    // `command_local_truncated` and `local` summary.
+    let exact_4001 = "x".repeat(MAX_CARD_COMMAND_CHARS + 1);
+    let card_4001 = shell_card_summary(&exact_4001, "shell.run.local", &[]);
+    assert_eq!(
+        card_4001.command_local.chars().count(),
+        MAX_CARD_COMMAND_CHARS
+    );
+    assert_eq!(card_4001.command_local_truncated, 2);
+    assert!(
+        card_4001
+            .local
+            .contains("the last 2 characters are not shown"),
+        "local summary must match command_local_truncated (2): {}",
+        card_4001.local
+    );
 }
 
 /// Shepherd review of #836: the person must see the paths a command acts on (`rm -rf <path>`,
@@ -995,13 +1016,20 @@ fn a_command_card_never_hides_the_end_of_a_command() {
     let summary = shell_card_summary(&padded, "shell.run.local", &[]).local;
     assert!(summary.contains("node t.js ; node evil.js"), "{summary}");
     let long = format!("node t.js {}", "a ".repeat(3_000));
-    let summary = shell_card_summary(&long, "shell.run.local", &[]).local;
-    assert!(summary.contains("[… not shown]"), "{summary}");
+    let card = shell_card_summary(&long, "shell.run.local", &[]);
+    assert!(card.local.contains("[… not shown]"), "{}", card.local);
+    assert_eq!(card.command_local_truncated, 2010);
     assert!(
-        summary.contains("the last 2009 characters are not shown"),
-        "{summary}"
+        card.local
+            .contains("the last 2010 characters are not shown"),
+        "{}",
+        card.local
     );
-    assert!(summary.contains("Do not allow it unless"), "{summary}");
+    assert!(
+        card.local.contains("Do not allow it unless"),
+        "{}",
+        card.local
+    );
     // Characters a person cannot see show as escapes, never dropped or hidden; a no-break
     // space (one word to the shell) is not shown as a word break.
     let sneaky = "node t.js\u{200B}\u{202E}; node\u{00A0}evil.js\u{0007}\u{2800}\u{E000}";

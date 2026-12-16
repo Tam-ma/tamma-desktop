@@ -2486,25 +2486,79 @@ impl CardText {
     }
 }
 
-/// Formats one redacted command line (invisible characters escaped, whitespace collapsed) so the
-/// returned text is at most `max_chars` Unicode scalar values, counting the language-neutral
-/// trailing ellipsis (`…`) inside the budget. Returns `(text, omitted_chars)`.
+/// Single formatting result shared by a card's command field and its summary prose so both
+/// always agree on the shown prefix, truncation count, and whether values were hidden.
+struct FormattedCommand {
+    /// Bounded display string for the dedicated command field (at most `max_chars`, ending with
+    /// `…` when truncated).
+    display: String,
+    /// The exact kept prefix before any trailing ellipsis (at most `max_chars - 1` when
+    /// truncated, or the whole plain command when not truncated).
+    prefix: String,
+    /// Exact number of trailing characters omitted from `plain` (`0` when not truncated).
+    omitted: usize,
+    /// Whether redaction altered the command text.
+    hidden: bool,
+}
+
+/// Formats one redacted command line (invisible characters escaped, whitespace collapsed) so
+/// `display` is at most `max_chars` Unicode scalar values, counting the language-neutral
+/// trailing ellipsis (`…`) inside the budget.
 fn format_command_display(
     command: &str,
     redactor: fn(&str) -> String,
     max_chars: usize,
-) -> (String, usize) {
+) -> FormattedCommand {
     let scrubbed = redactor(command);
+    let hidden = scrubbed != command;
     let plain = collapse_whitespace(&escape_invisible(&scrubbed));
     let total = plain.chars().count();
     if total <= max_chars {
-        return (plain, 0);
+        return FormattedCommand {
+            display: plain.clone(),
+            prefix: plain,
+            omitted: 0,
+            hidden,
+        };
     }
     const ELLIPSIS: &str = "…";
     let keep = max_chars.saturating_sub(ELLIPSIS.chars().count());
-    let mut shown: String = plain.chars().take(keep).collect();
-    shown.push_str(ELLIPSIS);
-    (shown, total - keep)
+    let prefix: String = plain.chars().take(keep).collect();
+    let mut display = prefix.clone();
+    display.push_str(ELLIPSIS);
+    FormattedCommand {
+        display,
+        prefix,
+        omitted: total - keep,
+        hidden,
+    }
+}
+
+/// Redacts a single argv element BEFORE shell-joining so multi-word sensitive `KEY=VALUE`
+/// arguments (e.g. `["env", "API_TOKEN=sample private value", "npm", "test"]`) have their
+/// entire value scrubbed before `shlex::try_join` wraps the token in quotes.
+fn redact_argv_element(arg: &str, redactor: fn(&str) -> String) -> String {
+    if let Some((key, _val)) = arg.split_once('=') {
+        if !key.is_empty()
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            && tamma_core::redact::is_sensitive_key(key)
+        {
+            return format!("{key}=[REDACTED]");
+        }
+    }
+    redactor(arg)
+}
+
+/// Formats a confirmed check argv array by redacting each element before shell-joining.
+fn format_confirmed_check(argv: &[String], redactor: fn(&str) -> String) -> Option<String> {
+    let redacted_args: Vec<String> = argv
+        .iter()
+        .map(|arg| redact_argv_element(arg, redactor))
+        .collect();
+    let joined = shlex::try_join(redacted_args.iter().map(String::as_str)).ok()?;
+    Some(collapse_whitespace(&escape_invisible(&joined)))
 }
 
 /// A command with only secret-shaped values hidden, read as the shell gets it.
@@ -2516,62 +2570,54 @@ fn redact_secrets(command: &str) -> String {
 /// why it is theirs to allow (see [`CardText`] for what each copy hides). Invisible characters
 /// show as escapes; it says when values were hidden, and a command too long to show whole says
 /// so and how much is missing: the person is never shown part of a command as if it were all
-/// of it. Without this the card repeated its title and the person approved blind (benchmark
-/// cmp8).
+/// of it. Both the dedicated command field and the summary prose derive from the same
+/// [`FormattedCommand`] so their truncation counts never contradict each other.
 fn shell_card_summary(command: &str, action: &str, confirmed: &[Vec<String>]) -> CardText {
-    let (command_local, command_local_truncated) =
-        format_command_display(command, redact_secrets, MAX_CARD_COMMAND_CHARS);
-    let (command_shared, command_shared_truncated) =
-        format_command_display(command, redact_command, MAX_GATE_COMMAND_CHARS);
+    let local_fmt = format_command_display(command, redact_secrets, MAX_CARD_COMMAND_CHARS);
+    let shared_fmt = format_command_display(command, redact_command, MAX_GATE_COMMAND_CHARS);
     CardText {
         local: card_text(
-            command,
+            &local_fmt,
             action,
             confirmed,
             redact_secrets,
             "Values that look like secrets are hidden.",
         ),
         shared: card_text(
-            command,
+            &shared_fmt,
             action,
             confirmed,
             redact_command,
             "Values that look like secrets, personal details or local folders are hidden.",
         ),
-        command_local,
-        command_local_truncated,
-        command_shared,
-        command_shared_truncated,
+        command_local: local_fmt.display,
+        command_local_truncated: local_fmt.omitted,
+        command_shared: shared_fmt.display,
+        command_shared_truncated: shared_fmt.omitted,
     }
 }
 
 fn card_text(
-    command: &str,
+    fmt: &FormattedCommand,
     action: &str,
     confirmed: &[Vec<String>],
     redactor: fn(&str) -> String,
     hidden_note: &str,
 ) -> String {
-    let scrubbed = redactor(command);
-    let hidden = scrubbed != command;
-    let plain = collapse_whitespace(&escape_invisible(&scrubbed));
-    let total = plain.chars().count();
-    let shown: String = plain.chars().take(MAX_CARD_COMMAND_CHARS).collect();
     let mut notes = Vec::new();
-    if total > MAX_CARD_COMMAND_CHARS {
+    if fmt.omitted > 0 {
         notes.push(format!(
             "The command is too long to show whole: the last {} characters are not shown. \
              Do not allow it unless you know what the rest runs.",
-            total - MAX_CARD_COMMAND_CHARS
+            fmt.omitted
         ));
     }
-    if hidden {
+    if fmt.hidden {
         notes.push(hidden_note.to_owned());
     }
     let checks: Vec<String> = confirmed
         .iter()
-        .filter_map(|argv| shlex::try_join(argv.iter().map(String::as_str)).ok())
-        .map(|cmd| collapse_whitespace(&escape_invisible(&redactor(&cmd))))
+        .filter_map(|argv| format_confirmed_check(argv, redactor))
         .collect();
     notes.push(match action {
         TEST_RUN => "It is one of this project's confirmed checks, and your automation level \
@@ -2590,13 +2636,14 @@ fn card_text(
         _ => "The rules rate what it does above your automation level, so it needs your OK."
             .to_owned(),
     });
-    let cut = if total > MAX_CARD_COMMAND_CHARS {
+    let cut = if fmt.omitted > 0 {
         " [… not shown]"
     } else {
         ""
     };
     format!(
-        "Tamma AI wants to run this command in the project worktree:\n\n{shown}{cut}\n\n{}",
+        "Tamma AI wants to run this command in the project worktree:\n\n{}{cut}\n\n{}",
+        fmt.prefix,
         notes.join("\n\n")
     )
 }
