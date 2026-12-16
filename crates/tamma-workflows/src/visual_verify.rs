@@ -2560,6 +2560,7 @@ fn collect_console_errors(
     let was_network_unsynced = cursor.network_unsynced;
     let mut raw_network: Vec<Value> = Vec::new();
     let mut network_read_failed = false;
+    let mut reached_network_end = false;
     for _ in 0..MAX_PAGES {
         let Ok(page_val) = broker.network(
             thread_id,
@@ -2583,10 +2584,11 @@ fn collect_console_errors(
         cursor.seen_failed_network = cursor.seen_failed_network.saturating_add(count);
         raw_network.extend(page.iter().cloned());
         if count < PAGE_LIMIT {
+            reached_network_end = true;
             break;
         }
     }
-    if network_read_failed {
+    if network_read_failed || !reached_network_end {
         cursor.network_unsynced = true;
     } else if was_network_unsynced {
         cursor.network_unsynced = false;
@@ -2649,6 +2651,7 @@ fn collect_console_errors(
     // Pass 1: reserve exact failed-network matches for console errors that already carry an
     // explicit URL or embed one inline in their text, so URL-less errors cannot steal them.
     for (idx, item) in parsed.iter().enumerate() {
+        let mut reserved_entry_url = None;
         if let Some(clean_url) = item.entry_url.as_deref() {
             let found = failed_network
                 .iter()
@@ -2665,33 +2668,39 @@ fn collect_console_errors(
             if let Some(net_idx) = found {
                 failed_network[net_idx].used = true;
                 matched_net[idx] = Some(net_idx);
+                reserved_entry_url = Some(clean_url);
             }
-        } else if !item.inline_urls.is_empty() {
-            for inline_url in &item.inline_urls {
-                let found = failed_network
-                    .iter()
-                    .position(|n| {
-                        !n.used
-                            && n.url == *inline_url
-                            && item.status_hint.is_none_or(|code| n.status == code)
-                    })
-                    .or_else(|| {
-                        failed_network
-                            .iter()
-                            .position(|n| !n.used && n.url == *inline_url)
-                    });
-                if let Some(net_idx) = found {
-                    failed_network[net_idx].used = true;
-                }
+        }
+        // Reserve inline URLs embedded in the console message independently of `entry_url`
+        // (Chromium attaches the calling script URL such as `app.js` to console calls whose
+        // text names a failed resource such as `known.js`).
+        for inline_url in &item.inline_urls {
+            if reserved_entry_url.is_some_and(|u| u == inline_url) {
+                continue;
+            }
+            let found = failed_network
+                .iter()
+                .position(|n| {
+                    !n.used
+                        && n.url == *inline_url
+                        && item.status_hint.is_none_or(|code| n.status == code)
+                })
+                .or_else(|| {
+                    failed_network
+                        .iter()
+                        .position(|n| !n.used && n.url == *inline_url)
+                });
+            if let Some(net_idx) = found {
+                failed_network[net_idx].used = true;
             }
         }
     }
 
     // Passes 2 & 3: correlate remaining URL-less network errors against unreserved failed
-    // responses ONLY while the network cursor is in sync with the console cursor (skipping the
-    // single resync batch after a transient network read failure so stale responses from an
-    // earlier interaction are never attached to a newer state's URL-less error).
-    if !was_network_unsynced && !network_read_failed {
+    // responses ONLY while the network cursor is in sync with the console cursor (skipping any
+    // resync batch after a transient network read failure or truncated >2,000-entry read so stale
+    // responses from an earlier interaction are never attached to a newer state's URL-less error).
+    if !was_network_unsynced && !network_read_failed && reached_network_end {
         // Pass 2: reserve status-specific URL-less matches (e.g. 404) before generic fallback.
         for (idx, item) in parsed.iter().enumerate() {
             let Some(code) = item.status_hint else {
@@ -4866,9 +4875,10 @@ mod rev580r6 {
             .open_headless_session("t-2", Some("http://127.0.0.1:4173/".into()))
             .unwrap();
 
-        // Inline URL must reserve known.js during pass 1; generic "Network error" must wait for
-        // pass 3 so status-specific 404 claims other.js in pass 2, leaving POST /api/fail (500)
-        // for the generic error.
+        // Inline URL must reserve known.js during pass 1 EVEN when Chromium supplies a calling
+        // script URL (`app.js`) as `entry_url`; generic "Network error" must wait for pass 3 so
+        // status-specific 404 claims other.js in pass 2, leaving POST /api/fail (500) for the
+        // generic error.
         fake.set_console(vec![
             ConsoleEntry {
                 level: "error".into(),
@@ -4878,7 +4888,7 @@ mod rev580r6 {
             ConsoleEntry {
                 level: "error".into(),
                 text: "Failed to fetch http://127.0.0.1:4173/known.js (404)".into(),
-                url: None,
+                url: Some("http://127.0.0.1:4173/app.js".into()),
             },
             ConsoleEntry {
                 level: "error".into(),
@@ -4928,11 +4938,58 @@ mod rev580r6 {
         );
         assert_eq!(
             findings[1].message,
-            "[initial] console error: Failed to fetch http://127.0.0.1:4173/known.js (404)"
+            "[initial] console error: Failed to fetch http://127.0.0.1:4173/known.js (404) — http://127.0.0.1:4173/app.js"
         );
         assert_eq!(
             findings[2].message,
             "[initial] console error: Failed to load resource: the server responded with a status of 404 (Not Found) — GET http://127.0.0.1:4173/other.js"
+        );
+
+        // Exceeding the 20-page (2,000-entry) network cap must keep `network_unsynced = true`
+        // until pagination actually drains to the end of the log.
+        let mut huge_net = Vec::with_capacity(2_050);
+        for i in 0..2_050 {
+            huge_net.push(NetworkEntry {
+                method: "GET".into(),
+                url: format!("http://127.0.0.1:4173/stale-{i}.js"),
+                status: 404,
+                resource_type: "script".into(),
+                request_headers: Vec::new(),
+            });
+        }
+        fake.set_console(vec![]);
+        fake.set_network(huge_net);
+        let mut overflow_cursor = ConsoleErrorCursor {
+            seen_console: 0,
+            seen_failed_network: 0,
+            network_unsynced: true,
+        };
+        let mut overflow_findings = Vec::new();
+        let _ = collect_console_errors(
+            &rt.browser,
+            "t-2",
+            &session.session_id,
+            "overflow-1",
+            &mut overflow_cursor,
+            &mut overflow_findings,
+        );
+        assert_eq!(overflow_cursor.seen_failed_network, 2_000);
+        assert!(
+            overflow_cursor.network_unsynced,
+            "must stay unsynced when 20-page cap did not reach the end"
+        );
+        let _ = collect_console_errors(
+            &rt.browser,
+            "t-2",
+            &session.session_id,
+            "overflow-2",
+            &mut overflow_cursor,
+            &mut overflow_findings,
+        );
+        assert_eq!(overflow_cursor.seen_failed_network, 2_050);
+        assert!(
+            !overflow_cursor.network_unsynced,
+            "must clear unsynced once pagination drains to the end"
         );
     }
 }
