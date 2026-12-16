@@ -439,3 +439,77 @@ fn a_missing_approved_requirements_record_never_yields_an_empty_planner_brief() 
             .contains("approved requirements document is missing"));
     }
 }
+
+/// A cloud step's command is gated at the level the rules gave that call
+/// (`authorize_cloud_action_at_level`): it runs exactly when that level is within the dial, and
+/// the routing and its decision record carry that level, not the action's catalog level
+/// (`shell.run.local` is 40 in the catalog; a script the rules raised is gated at 85).
+#[test]
+fn a_cloud_command_is_gated_and_recorded_at_its_classified_level() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.set_kicker(Arc::new(|_| {}));
+    let capture = Arc::new(Capture {
+        stop_after_start: true,
+        ..Default::default()
+    });
+    wf.set_cloud_planner(capture.clone());
+    let _ = wf.workflow_start(
+        json!({"definition_id":"tamma-ai.issue-to-pr",
+        "project_id":"shop","brief":"Refresh the greeting."}),
+        "local:test",
+    );
+    let row = capture.row.lock().unwrap().clone().unwrap();
+    let asked = |wf: &Workflows| !common::pending_task(wf, &row.workflow_id).is_null();
+
+    // Exactly at the dial: runs, with no card (a card would end the wait unanswered).
+    wf.governance_dial_set(json!({"value":85}), "local:test")
+        .unwrap();
+    assert!(wf
+        .authorize_cloud_action_at_level(Some(&row), "shell.run.local", 85, "Run?", || asked(&wf))
+        .unwrap());
+    assert!(!asked(&wf));
+    // One above the dial: a card for the person (the call stops waiting once it is open).
+    assert!(!wf
+        .authorize_cloud_action_at_level(Some(&row), "shell.run.local", 86, "Run?", || asked(&wf))
+        .unwrap());
+    assert!(asked(&wf));
+
+    // Recorded at the gated level, never the catalog's 40: the 85 that ran within the dial,
+    // and the 86 that went to the person.
+    let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let routes: Vec<(String, i64)> = conn
+        .prepare(
+            "SELECT body FROM orc_messages WHERE channel = 'agent' AND kind = 'decision.route'",
+        )
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|b| serde_json::from_str::<Value>(&b.unwrap()).unwrap())
+        .filter(|b| b["action_key"] == "shell.run.local")
+        .map(|b| {
+            (
+                b["decision"].as_str().unwrap().to_owned(),
+                b["threshold"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        routes,
+        [
+            ("self_approve".to_owned(), 85),
+            ("route_human".to_owned(), 86)
+        ]
+    );
+    let levels: Vec<i64> = h
+        .events_of(tamma_workflows::decision::DECISION_MADE_EVENT)
+        .into_iter()
+        .filter(|a| a["actionId"] == "shell.run.local")
+        .map(|a| a["level"].as_i64().unwrap())
+        .collect();
+    assert!(levels.contains(&85), "{levels:?}");
+    assert!(
+        !levels.contains(&40),
+        "the catalog level was recorded: {levels:?}"
+    );
+}

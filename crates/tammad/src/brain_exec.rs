@@ -177,6 +177,30 @@ impl DaemonExecutor {
         self.allowed_until(ctx.cancel, action, title)
     }
 
+    /// [`Self::allowed`] for an action the rules classified, at the level they gave it.
+    fn allowed_at_level(
+        &self,
+        ctx: &StepContext<'_>,
+        action: &str,
+        level: u8,
+        title: &str,
+    ) -> bool {
+        self.workflows.upgrade().is_some_and(|w| {
+            w.authorize_cloud_action_at_level(self.workflow.as_ref(), action, level, title, || {
+                ctx.cancel.is_cancelled()
+            })
+            .unwrap_or(false)
+        })
+    }
+
+    /// The project's checks pinned at this run's base commit (`None` without a checkout).
+    fn check_pin(&self) -> Option<tamma_providers::project_checks::ProjectChecks> {
+        match (self.workflows.upgrade(), self.workflow.as_ref()) {
+            (Some(w), Some(wf)) => w.cloud_check_pin(wf),
+            _ => None,
+        }
+    }
+
     fn allowed_until(
         &self,
         cancel: &tokio_util::sync::CancellationToken,
@@ -475,6 +499,9 @@ Return a JSON object with:
             // tool argument against the same path and command rules as local implementation.
             worktree_edits: permissions.write,
             commands,
+            // The project's checks pinned at the run's base commit, as a local stage turn pins
+            // them: a confirmed check whose script the agent changed is no longer `test.run`.
+            project_checks: self.check_pin(),
             // A step's agent never puts itself to sleep.
             workflow_step: true,
             // The secret scan's approved hosts, caller-info lists and this computer's HMACs.
@@ -490,40 +517,14 @@ Return a JSON object with:
         let cancel = ctx.cancel.clone();
         let execution = tamma_providers::driver::TurnExecutionContext::default()
             .with_approvals(Arc::new(FnApprovals(move |request: &ApprovalRequest| {
-                if policy.sleep_refused(request) {
-                    return ApprovalDecision::deny(tamma_providers::turns::WORKFLOW_SLEEP_REFUSAL);
-                }
-                if cancel.is_cancelled() || !within_bounds(&policy, scope.as_deref(), request) {
-                    return ApprovalDecision::deny(
-                        "Outside the approved project worktree or commands.",
-                    );
-                }
-                let (action, title) = match request.tool_name.as_str() {
-                    "Write" | "Edit" | "MultiEdit" => (
-                        "tool:file_write",
-                        "Apply this edit in the project worktree?",
-                    ),
-                    "Bash" => ("tool:shell_execute", "Run this project command?"),
-                    _ => ("tool:file_read", "Read this project file?"),
-                };
-                if workflows.upgrade().is_some_and(|w| {
-                    w.authorize_cloud_action(workflow.as_ref(), action, title, || {
-                        cancel.is_cancelled()
-                    })
-                    .unwrap_or(false)
-                }) {
-                    // A shell commit or push runs only after Tamma's secret-file check.
-                    match tamma_providers::shell_git_guard::check_request(scope.as_deref(), request)
-                    {
-                        Ok(()) => ApprovalDecision::AllowOnce,
-                        Err(blocked) => ApprovalDecision::deny(blocked.message()),
-                    }
-                } else {
-                    tamma_providers::shell_git_guard::steer(
-                        ApprovalDecision::deny("Project policy requires approval."),
-                        request,
-                    )
-                }
+                decide_tool_call(
+                    &workflows,
+                    workflow.as_ref(),
+                    &policy,
+                    scope.as_deref(),
+                    &cancel,
+                    request,
+                )
             })))
             .with_control(tamma_providers::driver::TurnControl::from_token(
                 ctx.cancel.clone(),
@@ -677,8 +678,8 @@ Return a JSON object with:
         if checks.is_empty()
             || checks.len() > 16
             || confirmed.is_empty()
+            // Each confirmed check is also gated below as what it runs.
             || !self.allowed(ctx, "tool:test_run", "Run the project checks?")
-            || !self.allowed(ctx, "tool:shell_execute", "Run confirmed project commands?")
             || !self.ensure_worktree(ctx)
         {
             return CallOutcome::blocked("governance.denied");
@@ -696,6 +697,13 @@ Return a JSON object with:
                 .and_then(|(w, wf)| w.cloud_checkout_tree(wf))
         };
         let tree_before = delivery.change.is_none().then(checkout_tree).flatten();
+        // What a check may run, read-only, as the step's own shell calls are read.
+        let check_policy = tamma_providers::approvals::ReadPolicy {
+            commands: confirmed.clone(),
+            project_checks: self.check_pin(),
+            workflow_step: true,
+            ..Default::default()
+        };
         let matches_commit = || match (&delivery.change, self.workflows.upgrade(), &self.workflow) {
             (Some(change), Some(w), Some(wf)) => w.cloud_checkout_matches(wf, change),
             (None, _, _) => true,
@@ -740,6 +748,30 @@ Return a JSON object with:
                 return CallOutcome::blocked("verify_gate.unknown_check");
             };
             if !confirmed.contains(&argv) || ctx.cancel.is_cancelled() {
+                return CallOutcome::blocked("governance.denied");
+            }
+            // Gated as what it runs: a confirmed check unchanged since the run's base commit is
+            // `test.run`; a build, or a check whose pinned script or hooks changed, is not.
+            let Some((action, level)) = shlex::try_join(argv.iter().map(String::as_str))
+                .ok()
+                .and_then(|command| {
+                    shell_gate(
+                        &check_policy,
+                        Some(root),
+                        &ApprovalRequest {
+                            request_id: "verify-check".into(),
+                            tool_name: "Bash".into(),
+                            input: serde_json::json!({ "command": command }),
+                            tool_use_id: None,
+                            suggestions: None,
+                            tool_set: None,
+                        },
+                    )
+                })
+            else {
+                return CallOutcome::blocked("governance.denied");
+            };
+            if !self.allowed_at_level(ctx, &action, level, "Run this project check?") {
                 return CallOutcome::blocked("governance.denied");
             }
             ran = true;
@@ -1393,8 +1425,10 @@ impl TurnPermissions {
                     p.shell = true;
                     p.tests |= name != "run_lint";
                     p.lint |= name != "run_tests";
+                    // Each command the step runs is decided at its own level when it asks
+                    // (`decide_tool_call`): a blanket `shell.run` (85) gate here would ask the
+                    // person before every step that may run the confirmed checks (`test.run`).
                     p.require(TEST);
-                    p.require(("tool:shell_execute", "Run confirmed project commands?"));
                     "Bash"
                 }
                 _ => return None,
@@ -1474,26 +1508,30 @@ fn brain_env_facts_note(
     ];
 
     if permissions.shell {
-        let shell_access = classify(true, "tool:shell_execute");
-        let (allowed_shell_label, denied_shell_label) = match (permissions.write, has_confirmed_commands) {
+        // Each command is decided at its own level (`decide_tool_call`): a confirmed check is
+        // `test.run`; other in-scope commands are told at the most they may need, a shell
+        // command's (`shell.run`) on an editing turn and a read's on a read-only one.
+        if has_confirmed_commands {
+            items.push(("confirmed project checks", classify(true, "tool:test_run")));
+        }
+        let (other_label, other_access, denied_shell_label) = match (permissions.write, has_confirmed_commands) {
             (true, true) => (
-                "confirmed project checks and known in-scope run-folder commands",
+                "other known in-scope run-folder commands",
+                classify(true, "tool:shell_execute"),
                 "inline interpreter scripts and out-of-scope or unclassified commands",
             ),
             (true, false) => (
                 "known in-scope run-folder commands",
+                classify(true, "tool:shell_execute"),
                 "inline interpreter scripts and out-of-scope or unclassified commands",
             ),
-            (false, true) => (
-                "confirmed project checks and in-scope read commands",
-                "inline interpreter scripts, worktree-mutating commands, and out-of-scope or unclassified commands",
-            ),
-            (false, false) => (
+            (false, _) => (
                 "in-scope read commands",
+                classify(true, "tool:file_read"),
                 "inline interpreter scripts, worktree-mutating commands, and out-of-scope or unclassified commands",
             ),
         };
-        items.push((allowed_shell_label, shell_access));
+        items.push((other_label, other_access));
         // `within_bounds` admits confirmed commands and known in-scope run-folder commands
         // (reads only on read-only turns; reads + worktree mutations on editing turns), while
         // denying inline scripts and out-of-scope or unclassified commands.
@@ -2047,23 +2085,233 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
     }
 }
 
+/// One tool call of a Tamma AI step: refused outside its bounds, then put to the run's
+/// governance gate.
+fn decide_tool_call(
+    workflows: &Weak<Workflows>,
+    workflow: Option<&WorkflowRow>,
+    policy: &tamma_providers::approvals::ReadPolicy,
+    scope: Option<&std::path::Path>,
+    cancel: &tokio_util::sync::CancellationToken,
+    request: &ApprovalRequest,
+) -> ApprovalDecision {
+    if policy.sleep_refused(request) {
+        return ApprovalDecision::deny(tamma_providers::turns::WORKFLOW_SLEEP_REFUSAL);
+    }
+    let refused = || ApprovalDecision::deny(refusal_reason(policy, scope, request));
+    if cancel.is_cancelled() {
+        return ApprovalDecision::deny("the step was cancelled");
+    }
+    // What the call is, whatever the harness names its tool: Claude Code's `Bash`, Codex's
+    // `shell`, OpenCode's and Pi's `bash` and an ACP `execute` tool are all one shell shape.
+    let canonical = tamma_providers::tool_actions::canonical(request);
+    let (action, level, title) = match canonical.tool_name.as_str() {
+        // A shell call whose command Tamma cannot read runs nothing it can judge: refused.
+        "Bash" | "shell" if shell_without_command(request) => return refused(),
+        // A command is decided at the level of what it is ([`shell_gate`]).
+        "Bash" | "shell" => match shell_gate(policy, scope, request) {
+            Some((action, level)) => (action, Some(level), "Run this project command?"),
+            None => return refused(),
+        },
+        tool => {
+            let Some(classified) = bounded_classification(policy, scope, request) else {
+                return refused();
+            };
+            match tool {
+                "Write" | "Edit" | "MultiEdit" => (
+                    "tool:file_write".to_owned(),
+                    None,
+                    "Apply this edit in the project worktree?",
+                ),
+                "Read" | "Grep" | "Glob" => {
+                    ("tool:file_read".to_owned(), None, "Read this project file?")
+                }
+                // Anything else in bounds (Codex's `apply_patch`) is gated as what the rules
+                // say it is, at their level. A tool no harness defines never gets here:
+                // `bounded_classification` refuses it, whatever it carries.
+                _ => {
+                    let winning = tamma_decide::decision::DecisionModule::with_rules(policy.dial)
+                        .preview(&classified);
+                    (
+                        winning.action_id,
+                        Some(winning.level),
+                        "Allow this step's tool call?",
+                    )
+                }
+            }
+        }
+    };
+    let authorized = |w: Arc<Workflows>| {
+        let cancelled = || cancel.is_cancelled();
+        match level {
+            Some(level) => {
+                w.authorize_cloud_action_at_level(workflow, &action, level, title, cancelled)
+            }
+            None => w.authorize_cloud_action(workflow, &action, title, cancelled),
+        }
+        .unwrap_or(false)
+    };
+    if workflows.upgrade().is_some_and(authorized) {
+        // A shell commit or push runs only after Tamma's secret-file check.
+        match tamma_providers::shell_git_guard::check_request(scope, request) {
+            Ok(()) => ApprovalDecision::AllowOnce,
+            Err(blocked) => ApprovalDecision::deny(blocked.message()),
+        }
+    } else {
+        tamma_providers::shell_git_guard::steer(
+            ApprovalDecision::deny("Project policy requires approval."),
+            request,
+        )
+    }
+}
+
 /// The bounds every tool call of a Tamma AI step keeps, as a local turn does: in scope (the
 /// worktree, the run's evidence folder, original checkout and commits, the confirmed commands),
 /// concrete action classification never hits an always-human / secret / refused / out-of-scope
 /// rule (so direct `.env` reads fail closed as `fs.read.secrets` (101) before consulting the
 /// generic `tool:file_read` gate), and nothing the environment floor refuses (Tamma's own data,
 /// the labels, a server it must not reach) or puts before a person (paths Tamma can't resolve):
-/// the step has no one to ask.
+/// the step has no one to ask. Calls are decided through [`bounded_classification`]; this
+/// form is the tests'.
+#[cfg(test)]
 fn within_bounds(
     policy: &tamma_providers::approvals::ReadPolicy,
     scope: Option<&std::path::Path>,
     request: &ApprovalRequest,
 ) -> bool {
+    bounded_classification(policy, scope, request).is_some()
+}
+
+/// The action and level a Tamma AI step's shell call is gated at; `None` outside the step's
+/// bounds ([`bounded_classification`]). It is the rules' winning action for the whole command
+/// line (its highest part) at the level they gave it, as a local turn decides it
+/// (`ReadPolicy::baseline_of`). A confirmed check (`test.run`) keeps its lower level only while
+/// every confirmed command it can be is a pinned project check whose script, hooks and files
+/// are unchanged since the run's base commit: otherwise it may run code the agent wrote, and it
+/// is gated as the same call unconfirmed (`shell.run.local`, 85 without a verified sandbox).
+/// Only npm, pnpm and yarn `test`/`lint`/`build` scripts and `cargo test|build|check|clippy`
+/// can be pinned (`ProjectChecks`); any other confirmed command (`make test`, `pytest`) is
+/// gated unconfirmed.
+fn shell_gate(
+    policy: &tamma_providers::approvals::ReadPolicy,
+    scope: Option<&std::path::Path>,
+    request: &ApprovalRequest,
+) -> Option<(String, u8)> {
+    use tamma_decide::decision::DecisionModule;
+    use tamma_providers::project_checks::Verdict;
+    let classified = bounded_classification(policy, scope, request)?;
+    let winning = DecisionModule::with_rules(policy.dial).preview(&classified);
+    if winning.action_id != TEST_RUN {
+        return Some((winning.action_id, winning.level));
+    }
+    // The same call with only the confirmed commands that are unchanged pinned checks.
+    let unchanged = |argv: &Vec<String>| {
+        scope
+            .zip(policy.project_checks.as_ref())
+            .and_then(|(root, pin)| pin.verify(root, argv))
+            == Some(Verdict::Unchanged)
+    };
+    let pinned_only = tamma_providers::approvals::ReadPolicy {
+        commands: policy
+            .commands
+            .iter()
+            .filter(|a| unchanged(a))
+            .cloned()
+            .collect(),
+        ..policy.clone()
+    };
+    let strict = DecisionModule::with_rules(policy.dial)
+        .preview(&pinned_only.classify_decision("", "", scope, request));
+    Some((strict.action_id, strict.level))
+}
+
+/// The matrix action of a confirmed project check.
+const TEST_RUN: &str = "test.run";
+
+/// Why a Tamma AI step's call is refused before any gate, for the agent: it may then report
+/// the blocker rather than retry. Checked in order, the first that applies.
+fn refusal_reason(
+    policy: &tamma_providers::approvals::ReadPolicy,
+    scope: Option<&std::path::Path>,
+    request: &ApprovalRequest,
+) -> String {
+    if let Some(review) = policy.check_review(scope, request) {
+        let mut changed: Vec<String> = review
+            .changes
+            .iter()
+            .map(|c| match c.item.strip_prefix("scripts.") {
+                Some(script) => format!("{script} script"),
+                None => c.item.clone(),
+            })
+            .collect();
+        changed.dedup();
+        return format!(
+            "Refused: the project's {} changed in this run, so the confirmed check no longer \
+             runs what was confirmed. Report the change instead of running it.",
+            changed.join(", ")
+        );
+    }
+    if shell_without_command(request) {
+        return "Refused: no command found in the call, so Tamma cannot tell what it would run. \
+                Report it instead."
+            .to_owned();
+    }
+    let classified = policy.classify_decision("", "", scope, request);
+    let entries: Vec<_> = classified.action.all_entries().collect();
+    if entries.iter().any(|e| e.action_id == "fs.read.secrets") {
+        "Refused: this reads a secret file.".to_owned()
+    } else if policy.refused(scope, request)
+        || policy.floor_holds(scope, request)
+        || entries.iter().any(|e| e.refused)
+    {
+        "Refused by Tamma's rules: Tamma's own data, a blocked site, or a path it cannot check."
+            .to_owned()
+    } else if entries.iter().any(|e| e.force_human || e.is_always_human()) {
+        "Refused: only a person may allow this, and a workflow step cannot ask one. Report it \
+         instead."
+            .to_owned()
+    } else if entries.iter().any(|e| e.level.is_none()) {
+        "Refused: Tamma does not know this tool or command.".to_owned()
+    } else {
+        "Outside the approved project worktree or commands.".to_owned()
+    }
+}
+
+/// Whether `request` is a harness's shell tool whose command Tamma cannot read: the harness
+/// sent no `command` (or its other command fields), only an argv, a script, an input or, for
+/// Pi, the confirm dialog's `title` and `message`.
+fn shell_without_command(request: &ApprovalRequest) -> bool {
+    use tamma_providers::tool_actions::canonical;
+    let is_shell = |name: &str| matches!(name, "Bash" | "shell");
+    let call = canonical(request);
+    if is_shell(&call.tool_name) {
+        // A native shell tool (Claude Code's `Bash`, Codex's `shell`) as the harness sent it.
+        let command = &call.input["command"];
+        let readable = command.as_str().is_some_and(|c| !c.trim().is_empty())
+            || command
+                .as_array()
+                .is_some_and(|argv| !argv.is_empty() && argv.iter().all(|w| w.is_string()));
+        return !readable;
+    }
+    // Another harness's shell tool: the same tool with a command it can read is a shell shape.
+    let with_command = ApprovalRequest {
+        input: serde_json::json!({ "command": "true" }),
+        ..request.clone()
+    };
+    is_shell(&canonical(&with_command).tool_name)
+}
+
+/// The rules' classification of a call [`within_bounds`] admits; `None` for any other call.
+fn bounded_classification(
+    policy: &tamma_providers::approvals::ReadPolicy,
+    scope: Option<&std::path::Path>,
+    request: &ApprovalRequest,
+) -> Option<tamma_decide::decision::DecisionRequest> {
     if !policy.in_scope(scope, request)
         || policy.refused(scope, request)
         || policy.floor_holds(scope, request)
     {
-        return false;
+        return None;
     }
     let decision = policy.classify_decision("", "", scope, request);
     let ok = decision.action.all_entries().all(|entry| {
@@ -2074,7 +2322,7 @@ fn within_bounds(
             || entry.is_always_human()
             || entry.action_id == "fs.read.secrets")
     });
-    ok
+    ok.then_some(decision)
 }
 
 /// What a Tamma AI step may read besides its worktree: the run's evidence folder, the
@@ -2423,7 +2671,6 @@ mod tests {
                 "agent-action:implement-task",
                 "tool:file_write",
                 "tool:test_run",
-                "tool:shell_execute"
             ]
         );
         assert!(p.write && p.tests && !p.lint);
@@ -3127,7 +3374,8 @@ mod tests {
         // and evidence root: callback permits reads in run+evidence folders (`tool:file_read`
         // <= 75), writes in run folder (`tool:file_write` <= 75), and confirmed checks +
         // known in-scope run-folder commands (reads like `cat` and worktree writes like
-        // `mkdir sub`) via `tool:shell_execute` (level 85 > 75 -> asks), while hard-denying
+        // `mkdir sub`) told at `tool:shell_execute` (level 85 > 75 -> asks), and confirmed
+        // checks at `tool:test_run` (30 <= 75 -> runs), while hard-denying
         // inline scripts, out-of-scope/unclassified commands, and reads/writes outside.
         let impl_perms = TurnPermissions::for_call(
             Role::Implementer,
@@ -3143,7 +3391,9 @@ mod tests {
         let (asks_75, denied_75) = rest_75.split_once("- Denied:").unwrap();
         assert!(auto_75.contains("reading files in the run folder and the run's evidence folder"));
         assert!(auto_75.contains("editing files in the run folder"));
-        assert!(asks_75.contains("confirmed project checks and known in-scope run-folder commands"));
+        assert!(auto_75.contains("confirmed project checks"));
+        assert!(asks_75.contains("other known in-scope run-folder commands"));
+        assert!(!asks_75.contains("confirmed project checks"));
         assert!(denied_75
             .contains("inline interpreter scripts and out-of-scope or unclassified commands"));
         assert!(!denied_75.contains("worktree-mutating commands"));
@@ -3151,14 +3401,16 @@ mod tests {
         assert!(denied_75.contains("writes outside the run folder"));
 
         // Read-only shell-enabled Brain turn (e.g. Tester with Read + Bash, no Edit):
-        // in-scope read commands are permitted under `tool:shell_execute`, while
-        // worktree-mutating commands like `mkdir sub` are denied by `within_bounds`.
+        // confirmed checks (`tool:test_run`) and in-scope read commands (`tool:file_read`) run
+        // at 75 with no one asked, while worktree-mutating commands like `mkdir sub` are
+        // denied by `within_bounds`.
         let ro_shell_perms =
             TurnPermissions::for_call(Role::Tester, &["Read".into(), "Bash".into()]).unwrap();
         let ro_shell_75 = brain_env_facts_note(&ro_shell_perms, true, true, true, &policy_75);
-        let (_, ro_shell_rest) = ro_shell_75.split_once("- Asks the person:").unwrap();
-        let (ro_shell_asks, ro_shell_denied) = ro_shell_rest.split_once("- Denied:").unwrap();
-        assert!(ro_shell_asks.contains("confirmed project checks and in-scope read commands"));
+        assert!(!ro_shell_75.contains("- Asks the person:"), "{ro_shell_75}");
+        let (ro_shell_auto, ro_shell_denied) = ro_shell_75.split_once("- Denied:").unwrap();
+        assert!(ro_shell_auto.contains("confirmed project checks"));
+        assert!(ro_shell_auto.contains("in-scope read commands"));
         assert!(ro_shell_denied.contains("worktree-mutating commands"));
 
         // Verify the callback's `within_bounds` actually permits external evidence reads,
@@ -3254,7 +3506,8 @@ mod tests {
         };
         let impl_90 = brain_env_facts_note(&impl_perms, true, false, true, &policy_90);
         let (auto_90, denied_90) = impl_90.split_once("- Denied:").unwrap();
-        assert!(auto_90.contains("confirmed project checks and known in-scope run-folder commands"));
+        assert!(auto_90.contains("confirmed project checks"));
+        assert!(auto_90.contains("other known in-scope run-folder commands"));
         assert!(!impl_90.contains("- Asks the person:"));
         assert!(denied_90
             .contains("inline interpreter scripts and out-of-scope or unclassified commands"));
@@ -3263,9 +3516,9 @@ mod tests {
         // Without a workflow to ask, `authorize_cloud_action` denies non-automated actions.
         let impl_no_wf = brain_env_facts_note(&impl_perms, true, false, false, &policy_75);
         assert!(!impl_no_wf.contains("- Asks the person:"), "{impl_no_wf}");
-        let (_, denied_no_wf) = impl_no_wf.split_once("- Denied:").unwrap();
-        assert!(denied_no_wf
-            .contains("confirmed project checks and known in-scope run-folder commands"));
+        let (auto_no_wf, denied_no_wf) = impl_no_wf.split_once("- Denied:").unwrap();
+        assert!(auto_no_wf.contains("confirmed project checks"));
+        assert!(denied_no_wf.contains("other known in-scope run-folder commands"));
 
         // Tool-neutral and compact across all variants.
         for note in [
@@ -3308,6 +3561,8 @@ mod tests {
     }
     mod check_results;
     mod full_cycle_tools;
+    mod probe816;
+    mod shell_approvals;
     mod triage_run;
     mod verify_optional_checks;
 }
