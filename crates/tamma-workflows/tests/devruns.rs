@@ -8608,3 +8608,206 @@ fn brain_coding_restores_edited_existing_tests_and_resolves_conflict_via_red_rev
         greens[2]
     );
 }
+
+#[test]
+fn remote_green_keeps_reasoned_red_fix_across_failed_attempt() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    const EXISTING_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
+    const NEW_RED_BROKEN: &str =
+        "test('ac5_move_ics', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+    const NEW_RED_FIXED: &str = "test('ac5_move_ics', () => { assert.equal(ics(), 'a;b'); });\n";
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), EXISTING_ICS).unwrap();
+    git(&f.repo, &["add", "tests/ics.test.js"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "add existing ics test"],
+    );
+
+    const BASELINE_OUT: &str =
+        "running 1 test\ntest ics_title ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+    const RED_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_move_ics ... FAILED\nfailures:\nac5_move_ics\ntest result: FAILED. 1 passed; 1 failed;\n";
+    const UNRELATED_FAIL_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_move_ics ... FAILED\nfailures:\nac5_move_ics\ntest result: FAILED. 1 passed; 1 failed;\n";
+    const PASS_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_move_ics ... ok\ntest result: ok. 2 passed; 0 failed;\n";
+
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/move.test.js", NEW_RED_BROKEN)],
+    );
+    // Remote GREEN attempt 1 fixes the red test with a stated reason, while a test still fails:
+    // the next remote GREEN attempt MUST keep the corrected test rather than restoring RED.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({
+            "status": "succeeded",
+            "document": "Corrected ac5_move_ics; still fixing implementation.",
+            "red_change_reason": "ac5_move_ics asserted unrequested semicolon escaping.",
+            "checks": ok_checks_coding(coding::GREEN)
+        }),
+        &[("tests/move.test.js", NEW_RED_FIXED)],
+    );
+    // Remote GREEN attempt 2 finishes the implementation without touching tests or repeating
+    // `red_change_reason`: must NOT see RED_TESTS_RESTORED and must advance to `red_review`.
+    f.agent.on(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "document": "Implementation fixed.", "checks": ok_checks_coding(coding::GREEN)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::RED_REVIEW,
+        json!({"status": "succeeded", "review_approved": true, "document": "Approved.", "checks": ok_checks_coding(coding::RED_REVIEW)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "document": "Clean.", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "tests_passed": true, "lint_passed": true, "document": "Verified.", "checks": ok_checks_coding(coding::VERIFY)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::SELF_REVIEW,
+        json!({"status": "succeeded", "review_approved": true, "document": "Reviewed.", "checks": ok_checks_coding(coding::SELF_REVIEW)}),
+    );
+
+    f.runner.push(0, BASELINE_OUT);
+    f.runner.push(101, RED_OUT);
+    f.runner.push(101, UNRELATED_FAIL_OUT); // green 1 fails while keeping reasoned red fix
+    f.runner.push(0, PASS_OUT); // green 2 passes with the kept red fix
+    f.runner.push(0, PASS_OUT); // refactor
+    f.runner.push(0, PASS_OUT); // verify
+
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["engine"], "brain", "{r}");
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/move.test.js")).unwrap(),
+        NEW_RED_FIXED
+    );
+    let greens: Vec<String> = f
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt)
+        .collect();
+    assert_eq!(greens.len(), 2);
+    assert!(
+        !greens[1].contains(coding::RED_TESTS_RESTORED),
+        "remote retry must not undo a reasoned red-test correction: {}",
+        greens[1]
+    );
+}
+
+#[test]
+fn requested_behaviour_change_updates_existing_test_via_red_review_and_records_approval() {
+    let f = fx();
+    const OLD_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
+    const UPDATED_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+    const NEW_RED: &str =
+        "test('ac5_escape_semicolons', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), OLD_ICS).unwrap();
+    git(&f.repo, &["add", "tests/ics.test.js"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "add existing ics test"],
+    );
+
+    let wf = f.open();
+    const BASELINE_OUT: &str =
+        "running 1 test\ntest ics_title ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+    const RED_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_escape_semicolons ... FAILED\nfailures:\nac5_escape_semicolons\ntest result: FAILED. 1 passed; 1 failed;\n";
+    const PASS_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_escape_semicolons ... ok\ntest result: ok. 2 passed; 0 failed;\n";
+
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: AC-5 requires escaping semicolons, superseding tests/ics.test.js.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    // RED leaves existing `tests/ics.test.js` untouched so it passes on base code.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/move.test.js", NEW_RED)],
+    );
+    // GREEN implements AC-5 and updates the superseded old test with a requirement-citing reason.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({
+            "status": "succeeded",
+            "document": "Implemented AC-5 semicolon escaping and updated superseded ics_title.",
+            "red_change_reason": "Requirement AC-5 explicitly requires escaping semicolons with \\; in ICS summaries, superseding tests/ics.test.js.",
+            "checks": ok_checks_coding(coding::GREEN)
+        }),
+        &[("tests/ics.test.js", UPDATED_ICS)],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::RED_REVIEW,
+        json!({"status": "succeeded", "review_approved": true, "document": "Approved requirement-cited contract change.", "checks": ok_checks_coding(coding::RED_REVIEW)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "document": "Clean.", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "tests_passed": true, "lint_passed": true, "document": "Verified.", "checks": ok_checks_coding(coding::VERIFY)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::SELF_REVIEW,
+        json!({"status": "succeeded", "review_approved": true, "document": "Reviewed.", "checks": ok_checks_coding(coding::SELF_REVIEW)}),
+    );
+
+    f.runner.push(0, BASELINE_OUT);
+    f.runner.push(101, RED_OUT);
+    f.runner.push(0, PASS_OUT); // green
+    f.runner.push(0, PASS_OUT); // refactor
+    f.runner.push(0, PASS_OUT); // verify
+
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+        UPDATED_ICS,
+        "approved requirement-cited update to existing tracked test must be preserved"
+    );
+    let self_reviews: Vec<String> = f
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == coding::SELF_REVIEW)
+        .map(|c| c.prompt)
+        .collect();
+    assert_eq!(self_reviews.len(), 1);
+    assert!(
+        self_reviews[0].contains("Approved test-contract changes")
+            && self_reviews[0].contains("Requirement AC-5 explicitly requires escaping semicolons"),
+        "approved test-contract change must be recorded and surfaced to self_review: {}",
+        self_reviews[0]
+    );
+}

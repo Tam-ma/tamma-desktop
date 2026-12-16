@@ -1659,6 +1659,12 @@ impl Workflows {
             let state: coding::State = serde_json::from_str(row.bookmark_token.as_deref()?).ok()?;
             (state.red_tests_sha256?, state.proposed_red_tests_sha256)
         } else {
+            // Runs resumed from an older Desktop build predate remote red-hash tracking: their
+            // stored `red_tests_sha256` may still point at the original RED snapshot even after
+            // `red_review` accepted a change, so never overwrite their files.
+            if !facts.remote_red_hash_tracked {
+                return None;
+            }
             (
                 facts.red_tests_sha256.clone()?,
                 facts.proposed_red_tests_sha256.clone(),
@@ -2437,6 +2443,8 @@ impl Workflows {
         {
             if let Some(restore) = self.restore_red_tests(row, &root, git.as_ref(), &facts) {
                 facts.red_restored = Some(restore);
+                facts.proposed_red_tests_sha256 = None;
+                facts.proposed_red_change_reason = None;
                 let saved = facts.clone();
                 self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
             }
@@ -3182,6 +3190,9 @@ impl Workflows {
                     let c = receipt.coding.get_or_insert_with(Default::default);
                     c.red_tests_sha256 = red_hash(facts);
                     facts.red_tests_sha256.clone_from(&c.red_tests_sha256);
+                    facts.remote_red_hash_tracked = true;
+                    facts.proposed_red_tests_sha256 = None;
+                    facts.proposed_red_change_reason = None;
                     keep_red_snapshot(git, root, facts, true);
                     return Ok(());
                 }
@@ -3327,6 +3338,9 @@ impl Workflows {
                 }
                 c.red_tests_sha256 = red_hash(facts);
                 facts.red_tests_sha256.clone_from(&c.red_tests_sha256);
+                facts.remote_red_hash_tracked = true;
+                facts.proposed_red_tests_sha256 = None;
+                facts.proposed_red_change_reason = None;
                 keep_red_snapshot(git, root, facts, true);
                 facts.tests_written = rc.tests_written();
                 facts.tests_failed = rc.tests_failed();
@@ -3466,9 +3480,29 @@ impl Workflows {
                 c.red_tests_sha256 = step_hash(facts);
                 let checked_hash = c.red_tests_sha256.clone();
                 // Green changed the red tests and said why: a reviewer may accept them as the
-                // new red tests, so Tamma keeps them as they are now too.
-                if stage == coding::GREEN && c.red_change_reason.is_some() {
-                    keep_red_snapshot(git, root, facts, false);
+                // new red tests, so Tamma keeps the snapshot and remembers the proposed hash
+                // across failed attempts (matching local `coding::State::advance_inner`) so a
+                // remote retry never restores over a legitimate correction.
+                if stage == coding::GREEN {
+                    let reason = c
+                        .red_change_reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty())
+                        .map(str::to_owned);
+                    if reason.is_some() {
+                        keep_red_snapshot(git, root, facts, false);
+                        if let Some(sha) = checked_hash.as_ref() {
+                            if facts.red_tests_sha256.as_ref() != Some(sha) {
+                                facts.proposed_red_tests_sha256 = Some(sha.clone());
+                                facts.proposed_red_change_reason =
+                                    facts.red_change_reason.clone().or(reason);
+                            }
+                        }
+                    } else if checked_hash == facts.red_tests_sha256 {
+                        facts.proposed_red_tests_sha256 = None;
+                        facts.proposed_red_change_reason = None;
+                    }
                 }
                 if run.as_ref().is_some_and(|o| !ran(o)) {
                     facts.tests_passed = None;
@@ -3505,22 +3539,11 @@ impl Workflows {
                     }
                     _ => Vec::new(),
                 };
-                if stage == coding::GREEN
-                    && receipt
-                        .coding
-                        .as_ref()
-                        .and_then(|c| c.red_change_reason.as_ref())
-                        .is_some()
-                    && passed
-                    && failing_guards.is_empty()
-                {
-                    facts.proposed_red_tests_sha256.clone_from(&checked_hash);
-                }
                 if stage == coding::GREEN {
                     if passed {
                         facts.existing_test_conflict.clear();
-                    } else if let Some(failing) = &failing_now {
-                        let conflict = existing_test_conflict(facts, failing);
+                    } else if let (Some(o), Some(failing)) = (&run, &failing_now) {
+                        let conflict = existing_test_conflict(facts, o, failing);
                         facts.existing_test_conflict.clone_from(&conflict);
                         if !conflict.is_empty() {
                             let note = existing_test_conflict_note(&conflict, &facts.red_files);
@@ -3756,6 +3779,9 @@ impl Workflows {
             c.head_red_tests_sha256 = head_sha;
             if facts.held_red_sha256.is_none() {
                 facts.red_tests_sha256 = sha;
+                facts.remote_red_hash_tracked = true;
+                facts.proposed_red_tests_sha256 = None;
+                facts.proposed_red_change_reason = None;
                 keep_red_snapshot(git, root, facts, true);
             }
             if receipt.tests_passed.is_none() {
@@ -4005,6 +4031,9 @@ impl Workflows {
         c.red_tests_sha256.clone_from(&inspected.red_tree_sha);
         if facts.held_red_sha256.is_none() {
             facts.red_tests_sha256.clone_from(&inspected.red_tree_sha);
+            facts.remote_red_hash_tracked = true;
+            facts.proposed_red_tests_sha256 = None;
+            facts.proposed_red_change_reason = None;
             if let (Some(sha), Some(files)) = (inspected.red_tree_sha.clone(), inspected.snapshot) {
                 facts.red_snapshots.clear();
                 facts
@@ -4134,8 +4163,23 @@ impl Workflows {
         };
         let c = receipt.coding.get_or_insert_with(Default::default);
         c.head_red_tests_sha256 = head_sha;
-        if c.red_change_reason.is_some() {
+        let reason = c
+            .red_change_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned);
+        if reason.is_some() {
             keep_red_snapshot(git, root, facts, false);
+            if let Some(sha) = c.head_red_tests_sha256.as_ref() {
+                if facts.red_tests_sha256.as_ref() != Some(sha) {
+                    facts.proposed_red_tests_sha256 = Some(sha.clone());
+                    facts.proposed_red_change_reason = facts.red_change_reason.clone().or(reason);
+                }
+            }
+        } else if c.head_red_tests_sha256 == facts.red_tests_sha256 {
+            facts.proposed_red_tests_sha256 = None;
+            facts.proposed_red_change_reason = None;
         }
         if run.as_ref().is_some_and(|o| !ran(o)) {
             facts.tests_passed = None;
@@ -4170,8 +4214,8 @@ impl Workflows {
         };
         if passed {
             facts.existing_test_conflict.clear();
-        } else if let Some(failing) = &failing_now {
-            let conflict = existing_test_conflict(facts, failing);
+        } else if let (Some(o), Some(failing)) = (&run, &failing_now) {
+            let conflict = existing_test_conflict(facts, o, failing);
             facts.existing_test_conflict.clone_from(&conflict);
             if !conflict.is_empty() {
                 let note = existing_test_conflict_note(&conflict, &facts.red_files);
@@ -4408,29 +4452,40 @@ impl Workflows {
                         // A server brief stays in memory; the round is counted here.
                         data.facts.brief.clear();
                         lock(&self.dev_briefs).insert(row.run_id.clone(), brief);
-                        if kind == Kind::Coding {
-                            // Keep the held red-test hash in sync across `red_review` so
-                            // `restore_red_tests` restores rejected/unreasoned edits and keeps
-                            // accepted ones on remote (`brain`) coding runs too.
-                            if row.stage == coding::RED_REVIEW && stage_id != coding::RED_REVIEW {
-                                if stage_id == coding::GREEN {
-                                    data.facts.proposed_red_tests_sha256 = None;
-                                } else if let Some(accepted) =
-                                    data.facts.proposed_red_tests_sha256.take()
-                                {
-                                    data.facts.red_tests_sha256 = Some(accepted);
-                                }
-                            } else if row.stage == coding::GREEN
-                                && stage_id == coding::GREEN
-                                && data.facts.red_change_reason.is_none()
-                            {
-                                data.facts.proposed_red_tests_sha256 = None;
-                            }
-                        }
                         if stage_id == debug::HYPOTHESIZE
-                            && matches!(row.stage.as_str(), debug::EXPERIMENT | debug::ROOT_CAUSE_REVIEW)
+                            && matches!(
+                                row.stage.as_str(),
+                                debug::EXPERIMENT | debug::ROOT_CAUSE_REVIEW
+                            )
                         {
                             row.round += 1;
+                        }
+                    }
+                    if kind == Kind::Coding
+                        && row.stage == coding::RED_REVIEW
+                        && stage_id != coding::RED_REVIEW
+                    {
+                        // Keep the held red-test hash and local human-readable approval log in
+                        // sync across `red_review` for both local and remote coding runs.
+                        if matches!(stage_id.as_str(), coding::GREEN | coding::SESSION) {
+                            data.facts.proposed_red_tests_sha256 = None;
+                            data.facts.proposed_red_change_reason = None;
+                        } else if let Some(accepted) =
+                            data.facts.proposed_red_tests_sha256.take()
+                        {
+                            let reason = data
+                                .facts
+                                .proposed_red_change_reason
+                                .take()
+                                .or_else(|| data.facts.red_change_reason.clone())
+                                .unwrap_or_default();
+                            data.facts
+                                .approved_red_changes
+                                .push(store::ApprovedRedChange {
+                                    sha256: accepted.clone(),
+                                    reason,
+                                });
+                            data.facts.red_tests_sha256 = Some(accepted);
                         }
                     }
                     // Past red/session (accepted, or a revision that adds no tests), nothing is refused.
@@ -5645,11 +5700,13 @@ fn prune_red_snapshots(snapshots: &mut Vec<store::RedSnapshot>, held: Option<&st
     }
 }
 
-/// Pre-existing baseline tests that now fail while every newly written red test passes:
-/// returns the sorted names of those broken pre-existing tests, or empty when any new test
-/// still fails (ordinary implementation work) or baseline data is unavailable.
+/// Pre-existing baseline tests that now fail while every newly written red test ran and
+/// passed: returns the sorted names of those broken pre-existing tests, or empty when the
+/// captured output is incomplete (failure count exceeds named failures), any new test failed,
+/// there is no positive evidence that new tests ran and passed, or baseline data is unavailable.
 fn existing_test_conflict(
     facts: &Facts,
+    outcome: &crate::ports::CommandOutcome,
     failing: &std::collections::BTreeSet<String>,
 ) -> Vec<String> {
     if failing.is_empty() || facts.red_files.is_empty() {
@@ -5658,7 +5715,41 @@ fn existing_test_conflict(
     let Some(baseline_ran) = facts.baseline_ran.as_ref() else {
         return Vec::new();
     };
-    let ran: std::collections::BTreeSet<&str> = baseline_ran.iter().map(String::as_str).collect();
+    // Every failure reported by the runner must be accounted for by a named test so truncated
+    // output (e.g. 2 failed reported, only 1 old test named while a new test also failed)
+    // never produces a false conflict.
+    let counts = trusted::parse_counts(outcome);
+    let Some(failed_count) = counts.failed else {
+        return Vec::new();
+    };
+    if failed_count == 0 || usize::try_from(failed_count) != Ok(failing.len()) {
+        return Vec::new();
+    }
+    let ran_baseline: std::collections::BTreeSet<&str> =
+        baseline_ran.iter().map(String::as_str).collect();
+    if failing
+        .iter()
+        .any(|name| !ran_baseline.contains(name.as_str()))
+    {
+        return Vec::new();
+    }
+    // Positive evidence that at least one newly written test actually ran and passed.
+    let ran_now = trusted::ran_tests(outcome);
+    let skipped_now = trusted::skipped_tests(outcome);
+    let new_tests_ran_and_passed = if !ran_now.is_empty() {
+        ran_now.iter().any(|name| {
+            !ran_baseline.contains(name.as_str())
+                && !failing.contains(name.as_str())
+                && !skipped_now.contains(name.as_str())
+        })
+    } else {
+        counts.total.is_some_and(|total| {
+            total > failed_count && usize::try_from(total).is_ok_and(|n| n > ran_baseline.len())
+        })
+    };
+    if !new_tests_ran_and_passed {
+        return Vec::new();
+    }
     let baseline_failing: std::collections::BTreeSet<&str> = facts
         .baseline_failing
         .as_deref()
@@ -5666,9 +5757,6 @@ fn existing_test_conflict(
         .iter()
         .map(String::as_str)
         .collect();
-    if failing.iter().any(|name| !ran.contains(name.as_str())) {
-        return Vec::new();
-    }
     failing
         .iter()
         .filter(|name| !baseline_failing.contains(name.as_str()))
@@ -5676,10 +5764,10 @@ fn existing_test_conflict(
         .collect()
 }
 
-/// Guidance appended to `green`'s next attempt when all newly written red tests pass and only
-/// pre-existing baseline tests fail: tells the agent to resolve the conflict within the coding
-/// loop (fixing the conflicting new red test with `red_change_reason` -> `red_review`) instead
-/// of editing existing tracked tests or escalating to the person.
+/// Guidance appended to `green`'s next attempt when all newly written red tests passed and only
+/// pre-existing baseline tests failed: tells the agent to resolve the conflict within the coding
+/// loop via `red_change_reason` -> `red_review` instead of silently editing existing tests or
+/// escalating to the person.
 fn existing_test_conflict_note(broken_existing: &[String], red_files: &[String]) -> String {
     let broken = broken_existing
         .iter()
@@ -5692,7 +5780,7 @@ fn existing_test_conflict_note(broken_existing: &[String], red_files: &[String])
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "Conflict between newly written red tests and existing tests: all newly written red tests pass, while these pre-existing test(s) now fail: {broken}. Existing behaviour and existing tracked test files must stay unchanged unless the requirements explicitly ask to change them. Check whether a newly written red test in {files} (or a design task) introduced an unrequested behaviour change that contradicts those existing tests. If so: (1) keep all existing tracked test files unchanged, (2) update the conflicting new red test in {files} and the implementation so all tests pass, and (3) explain the conflict in `red_change_reason` so `red_review` can automatically approve the corrected red test."
+        "Conflict between newly written red tests and existing tests: newly written red tests passed, while these pre-existing test(s) now fail: {broken}. Existing behaviour and existing tracked test files must stay unchanged unless the requirements explicitly ask to change them. Check whether a newly written red test in {files} (or a design task) introduced an unrequested behaviour change, OR whether the requirements explicitly ask to change that existing behaviour: (1) if unrequested, keep all existing tracked test files unchanged, update the conflicting new red test in {files} and the implementation so all tests pass, and explain the conflict in `red_change_reason`; (2) only if the requirements explicitly ask for that behaviour change, update the superseded existing test expectation alongside the implementation and cite the specific requirement (e.g. AC-id) in `red_change_reason` so `red_review` can approve and record the contract change."
     )
 }
 
@@ -6509,49 +6597,216 @@ mod tests {
 
     #[test]
     fn existing_test_conflict_detects_only_baseline_tests_broken_while_new_tests_pass() {
+        let outcome = |stdout: &str| crate::ports::CommandOutcome {
+            exit_code: Some(1),
+            timed_out: false,
+            output_tail: stdout.into(),
+            full_output: Some(stdout.into()),
+            report: None,
+        };
         let mut facts = Facts {
             red_files: vec!["test/move-api.test.js".into()],
             baseline_ran: Some(vec![
-                "ics feed escapes title".into(),
-                "ics feed omits trailing slash".into(),
-                "booking create succeeds".into(),
+                "ics_title".into(),
+                "ics_slash".into(),
+                "booking_create".into(),
             ]),
             baseline_failing: Some(Vec::new()),
             ..Default::default()
         };
 
-        // Roombook scenario: all 28 new frozen tests pass, only 2 pre-existing baseline tests fail.
-        let failing: std::collections::BTreeSet<String> = [
-            "ics feed escapes title".into(),
-            "ics feed omits trailing slash".into(),
-        ]
-        .into_iter()
-        .collect();
-        let conflict = existing_test_conflict(&facts, &failing);
+        // Roombook scenario: new test ran and passed, and all 2 reported failures are named
+        // pre-existing baseline tests.
+        let full_conflict_out = outcome(
+            "running 4 tests\n\
+             test ics_title ... FAILED\n\
+             test ics_slash ... FAILED\n\
+             test booking_create ... ok\n\
+             test ac5_move_updates_ics ... ok\n\n\
+             failures:\n\
+             ics_title\n\
+             ics_slash\n\n\
+             test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out\n",
+        );
+        let failing = trusted::failing_tests(&full_conflict_out);
+        let conflict = existing_test_conflict(&facts, &full_conflict_out, &failing);
         assert_eq!(
             conflict,
-            vec![
-                "ics feed escapes title".to_owned(),
-                "ics feed omits trailing slash".to_owned(),
-            ]
+            vec!["ics_slash".to_owned(), "ics_title".to_owned()]
         );
         let note = existing_test_conflict_note(&conflict, &facts.red_files);
-        assert!(note.contains("`ics feed escapes title`"), "{note}");
+        assert!(note.contains("`ics_title`"), "{note}");
         assert!(note.contains("`test/move-api.test.js`"), "{note}");
         assert!(note.contains("`red_change_reason`"), "{note}");
         assert!(note.contains("`red_review`"), "{note}");
+        assert!(note.contains("cite the specific requirement"), "{note}");
+
+        // Finding 3: incomplete output — runner reports 2 failures, but captured output names
+        // only 1 old baseline test (`ics_title`); the new test also failed. Must NOT flag a conflict.
+        let incomplete_out = outcome(
+            "running 4 tests\n\
+             test ics_title ... FAILED\n\
+             test booking_create ... ok\n\
+             test ac5_move_updates_ics ... ok\n\n\
+             failures:\n\
+             ics_title\n\n\
+             test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out\n",
+        );
+        let incomplete_failing = trusted::failing_tests(&incomplete_out);
+        assert_eq!(incomplete_failing.len(), 1);
+        assert!(
+            existing_test_conflict(&facts, &incomplete_out, &incomplete_failing).is_empty(),
+            "incomplete output must not assert a false conflict"
+        );
+
+        // No evidence new tests ran and passed (only baseline tests ran): must NOT flag a conflict.
+        let baseline_only_out = outcome(
+            "running 3 tests\n\
+             test ics_title ... FAILED\n\
+             test ics_slash ... ok\n\
+             test booking_create ... ok\n\n\
+             failures:\n\
+             ics_title\n\n\
+             test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n",
+        );
+        let baseline_only_failing = trusted::failing_tests(&baseline_only_out);
+        assert!(
+            existing_test_conflict(&facts, &baseline_only_out, &baseline_only_failing).is_empty(),
+            "missing new-test execution evidence must not assert a conflict"
+        );
+
+        // New test was ignored/skipped rather than passing: must NOT flag a conflict.
+        let skipped_new_out = outcome(
+            "running 4 tests\n\
+             test ics_title ... FAILED\n\
+             test ics_slash ... ok\n\
+             test booking_create ... ok\n\
+             test ac5_move_updates_ics ... ignored\n\n\
+             failures:\n\
+             ics_title\n\n\
+             test result: FAILED. 2 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out\n",
+        );
+        let skipped_failing = trusted::failing_tests(&skipped_new_out);
+        assert!(
+            existing_test_conflict(&facts, &skipped_new_out, &skipped_failing).is_empty(),
+            "skipped new test is not evidence that new tests passed"
+        );
 
         // If a newly added red test is still failing too, this is ordinary green work, not a pure conflict.
-        let mut mixed = failing.clone();
-        mixed.insert("ac5_move_updates_ics_feed".into());
-        assert!(existing_test_conflict(&facts, &mixed).is_empty());
+        let mixed_out = outcome(
+            "running 4 tests\n\
+             test ics_title ... FAILED\n\
+             test ac5_move_updates_ics ... FAILED\n\
+             test ics_slash ... ok\n\
+             test booking_create ... ok\n\n\
+             failures:\n\
+             ics_title\n\
+             ac5_move_updates_ics\n\n\
+             test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out\n",
+        );
+        let mixed = trusted::failing_tests(&mixed_out);
+        assert!(existing_test_conflict(&facts, &mixed_out, &mixed).is_empty());
 
         // Pre-existing tests that already failed before red are not counted as a conflict.
-        facts.baseline_failing = Some(vec![
-            "ics feed escapes title".into(),
-            "ics feed omits trailing slash".into(),
-        ]);
-        assert!(existing_test_conflict(&facts, &failing).is_empty());
+        facts.baseline_failing = Some(vec!["ics_title".into(), "ics_slash".into()]);
+        assert!(existing_test_conflict(&facts, &full_conflict_out, &failing).is_empty());
+    }
+
+    #[test]
+    fn remote_restore_skips_untracked_run_resumed_from_older_desktop() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("tests")).unwrap();
+        let git = tamma_git::Git::system().unwrap();
+        git.cmd(&repo).args(["init", "-q"]).run().unwrap();
+        git.cmd(&repo)
+            .args(["config", "user.email", "test@example.com"])
+            .run()
+            .unwrap();
+        git.cmd(&repo)
+            .args(["config", "user.name", "Test"])
+            .run()
+            .unwrap();
+        let original = "test('red', () => { assert.equal(1, 2); });\n";
+        let approved = "test('red', () => { assert.equal(2, 2); });\n";
+        std::fs::write(repo.join("tests/move.test.js"), original).unwrap();
+        git.cmd(&repo).args(["add", "."]).run().unwrap();
+        git.cmd(&repo)
+            .args(["commit", "-q", "-m", "init"])
+            .run()
+            .unwrap();
+
+        let files = vec!["tests/move.test.js".to_owned()];
+        let orig_sha = trusted::red_tests_sha256(&repo, &files);
+        let snap_files = trusted::snapshot_files(&git, &repo, &files).unwrap();
+        // Simulate an already-approved change on disk from an older Desktop build whose
+        // `Facts::red_tests_sha256` still points at the original RED snapshot and has
+        // `remote_red_hash_tracked == false`.
+        std::fs::write(repo.join("tests/move.test.js"), approved).unwrap();
+        let facts = Facts {
+            red_files: files.clone(),
+            guarded_test_files: files,
+            red_tests_sha256: Some(orig_sha.clone()),
+            remote_red_hash_tracked: false,
+            red_snapshots: vec![store::RedSnapshot {
+                sha256: orig_sha,
+                files: snap_files,
+            }],
+            ..Default::default()
+        };
+        let row = DevRunRow {
+            run_id: "cod-old".into(),
+            kind: "coding".into(),
+            workflow_id: "wf-old".into(),
+            engine: "brain".into(),
+            remote_run_id: None,
+            parent_run_id: None,
+            work_workflow_id: None,
+            work_stage: None,
+            project_id: "p".into(),
+            thread_id: "orc:p".into(),
+            wire_thread_id: "t".into(),
+            wire_project_id: None,
+            request_id: None,
+            origin: "chat".into(),
+            status: status::ACTIVE.into(),
+            phase: phase::STEP.into(),
+            stage: coding::GREEN.into(),
+            step_seq: 4,
+            waiting_for: "step".into(),
+            wait: None,
+            round: 0,
+            bookmark_token: None,
+            pending_receipt: None,
+            pending_choice: None,
+            pending_answer: None,
+            choice_at_ms: None,
+            choice_command_id: None,
+            answered_by: None,
+            answered_on_device_id: None,
+            outcome_code: None,
+            result: None,
+            last_error: None,
+            started_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let wf = Workflows::open(
+            crate::WorkflowsConfig::new(
+                dir.path().join("wf"),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            ),
+            crate::null_sink(),
+        )
+        .unwrap();
+        assert!(
+            wf.restore_red_tests(&row, &repo, Some(&git), &facts)
+                .is_none(),
+            "older-Desktop remote run must not be reverted back to original RED snapshot"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("tests/move.test.js")).unwrap(),
+            approved
+        );
     }
 
     /// A required check the step could not run here is said once: a later attempt that

@@ -731,12 +731,12 @@ pub fn prompt(
         match stage {
             coding::DESIGN => {
                 context.push_str(
-                    "\n### Existing behaviour contract\nKeep all existing behaviour and existing test contracts unchanged unless the request or approved requirements explicitly ask to change them. Before finalising the design, read the existing tests for every module you plan to modify and verify that no planned task contradicts an existing test assertion or introduces an unrequested format or behaviour change.\n",
+                    "\n### Existing behaviour contract\nKeep all existing behaviour and existing test contracts unchanged unless the request or approved requirements explicitly ask to change them. Before finalising the design, read the existing tests for every module you plan to modify and verify that no planned task contradicts an existing test assertion or introduces an unrequested format or behaviour change. If the requirements explicitly ask to change an existing behaviour covered by an existing test, name the superseded test(s) and cite the requirement so `red`, `green`, and `red_review` can approve and record the contract change.\n",
                 );
             }
             coding::RED => {
                 context.push_str(
-                    "\n### Existing behaviour contract\nKeep all existing behaviour and existing passing test assertions unchanged unless the requirements explicitly ask to change them. Never write a new test that contradicts an existing passing test or asserts an unrequested behaviour change, and leave existing passing tests untouched (add new test cases and isolate test state/data so existing tests still pass — breaking an existing test causes `old_test_broke`).\n",
+                    "\n### Existing behaviour contract\nKeep all existing behaviour and existing passing test assertions unchanged unless the requirements explicitly ask to change them, and leave existing tracked test files untouched during `red` (editing an existing test in `red` breaks it against unmodified base code and causes `old_test_broke`). Never write a new test that contradicts an existing passing test for an unrequested behaviour change. When the requirements explicitly ask to change an existing behaviour covered by an existing test, write the new failing test for the requested behaviour in `red` (leaving the old test untouched so it passes on base code) and update the superseded existing test in `green` with a `red_change_reason` citing that requirement so `red_review` can approve and record it.\n",
                 );
             }
             _ => {}
@@ -747,7 +747,7 @@ pub fn prompt(
             && !f.red_files.is_empty()
         {
             let conflict_guidance = if matches!(stage, coding::SESSION | coding::GREEN) {
-                " If a newly written red test in the list below contradicts an existing tracked test because of an unrequested behaviour change, keep the existing tracked test unchanged, fix the conflicting new red test and the implementation so all tests pass, and explain the conflict in `red_change_reason` so `red_review` can accept the correction."
+                " Two reviewer-gated routes exist via `red_change_reason` → `red_review`: (1) if a newly written red test in the list below contradicts an existing tracked test due to an unrequested behaviour change, keep the existing tracked test unchanged, fix the conflicting new red test and implementation, and explain the conflict in `red_change_reason`; (2) ONLY when the requirements explicitly ask to change an existing behaviour asserted by an existing tracked test, update that superseded expectation alongside the implementation and cite the specific requirement (e.g. AC-id) in `red_change_reason` so `red_review` can approve and record the contract change. Never alter or weaken an existing tracked test without an explicit requirement citation."
             } else {
                 ""
             };
@@ -758,7 +758,7 @@ pub fn prompt(
         }
         if stage == coding::RED_REVIEW {
             context.push_str(
-                "\n### Reviewing a red-test conflict fix\nAccept (`review_approved: true`) when a newly written red test was wrong or conflicted with an existing tracked test due to an unrequested behaviour change and the updated test still covers the acceptance criteria. Reject (`review_approved: false`) if the edit weakens acceptance coverage or weakens an existing tracked test without the requirements asking to change that behaviour.\n",
+                "\n### Reviewing a guarded-test change\nAccept (`review_approved: true`) when either: (1) a newly written red test was wrong or conflicted with an existing tracked test due to an unrequested behaviour change and the updated test still covers the acceptance criteria, OR (2) an existing tracked test's expectation was updated because the requirements explicitly ask for that behaviour change, `red_change_reason` cites that specific requirement, and no unrelated assertions were weakened. Reject (`review_approved: false`) if the edit weakens acceptance coverage or changes/weakens an existing tracked test without an explicit requirement citation.\n",
             );
         }
         if let Some(fix) = &f.debug_fix {
@@ -787,6 +787,17 @@ pub fn prompt(
                     fence("tamma-skipped-checks", &skipped.join("\n"))
                 ));
             }
+        }
+        if stage == coding::SELF_REVIEW && !f.approved_red_changes.is_empty() {
+            let lines: Vec<String> = f
+                .approved_red_changes
+                .iter()
+                .map(|c| format!("- `{}`: {}", c.sha256, c.reason))
+                .collect();
+            context.push_str(&format!(
+                "\n### Approved test-contract changes\nThese guarded-test updates were reviewed and approved by `red_review`:\n{}\n",
+                fence("tamma-approved-red-changes", &lines.join("\n"))
+            ));
         }
         if stage == coding::RED_REVIEW {
             if let Some(reason) = &f.red_change_reason {
@@ -2405,9 +2416,40 @@ mod tests {
         );
         let review = prompt(Kind::Coding, coding::RED_REVIEW, None, "review brief", &inp);
         assert!(
-            review.contains("Reviewing a red-test conflict fix")
-                && review.contains("conflicted with an existing tracked test"),
+            review.contains("Reviewing a guarded-test change")
+                && review.contains("conflicted with an existing tracked test")
+                && review.contains("cites that specific requirement"),
             "{review}"
+        );
+        assert!(
+            red.contains("update the superseded existing test in `green` with a `red_change_reason` citing that requirement"),
+            "{red}"
+        );
+        assert!(
+            green.contains("cite the specific requirement") && green.contains("red_review"),
+            "{green}"
+        );
+
+        let mut self_inp = inp;
+        self_inp
+            .facts
+            .approved_red_changes
+            .push(crate::devruns::store::ApprovedRedChange {
+                sha256: "abc123".into(),
+                reason: "AC-5 explicitly requires escaped semicolons in ICS summaries.".into(),
+            });
+        let self_rev = prompt(
+            Kind::Coding,
+            coding::SELF_REVIEW,
+            None,
+            "self review",
+            &self_inp,
+        );
+        assert!(
+            self_rev.contains("Approved test-contract changes")
+                && self_rev.contains("abc123")
+                && self_rev.contains("AC-5 explicitly requires escaped semicolons"),
+            "{self_rev}"
         );
     }
 }

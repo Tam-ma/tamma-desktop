@@ -460,6 +460,15 @@ pub struct UnavailableCheck {
     pub required: bool,
 }
 
+/// One test-contract change approved by `red_review`: records the accepted red-test hash and
+/// the stated reason (e.g. a conflicting unrequested test fix, or a requirement-cited update to
+/// an existing tracked test's expectation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedRedChange {
+    pub sha256: String,
+    pub reason: String,
+}
+
 /// What a run keeps on this computer besides its documents: the closed values the UI shows
 /// and the local text the next stages need. Never sent, never in events.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -557,10 +566,22 @@ pub struct Facts {
     pub lint_red_hash: Option<(String, Option<String>)>,
     #[serde(default)]
     pub red_tests_sha256: Option<String>,
-    /// The proposed red-test hash submitted from `green` with a `red_change_reason` while a
-    /// remote (`brain`) coding run waits for `red_review` to accept or reject it.
+    /// True once this Desktop build recorded `red_tests_sha256` on a run: lets remote (`brain`)
+    /// runs safely restore unreasoned/rejected edits without clobbering a run resumed from an
+    /// older Desktop whose stored `red_tests_sha256` still points at the original RED snapshot.
+    #[serde(default)]
+    pub remote_red_hash_tracked: bool,
+    /// The proposed red-test hash submitted from `green` (or `session`) with a
+    /// `red_change_reason` while a remote (`brain`) coding run waits for `red_review` to accept
+    /// or reject it — kept across failed attempts just like `coding::State`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed_red_tests_sha256: Option<String>,
+    /// The stated reason that accompanied `proposed_red_tests_sha256`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_red_change_reason: Option<String>,
+    /// Every test-contract change approved by `red_review` on this run, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approved_red_changes: Vec<ApprovedRedChange>,
     /// Pre-existing baseline tests that failed after `green` while every newly written red test
     /// passed — the signature of a conflict between a frozen new test (or unrequested design
     /// change) and existing behaviour.

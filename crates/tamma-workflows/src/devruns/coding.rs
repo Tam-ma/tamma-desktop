@@ -473,6 +473,8 @@ pub struct State {
     pub proposed_red_tests_sha256: Option<String>,
     #[serde(default)]
     pub proposed_red_change_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approved_red_changes: Vec<super::store::ApprovedRedChange>,
     #[serde(default)]
     pub red_tests_changed: bool,
     #[serde(default)]
@@ -777,6 +779,7 @@ impl State {
             red_rewrites: 0,
             proposed_red_tests_sha256: None,
             proposed_red_change_reason: None,
+            approved_red_changes: Vec::new(),
             red_tests_changed: false,
             refactor_done: false,
             debug_rounds: 0,
@@ -1465,8 +1468,16 @@ impl State {
                         "red_change_rejected",
                     );
                 }
-                next.red_tests_sha256 = next.proposed_red_tests_sha256.take();
-                next.proposed_red_change_reason = None;
+                let accepted = next.proposed_red_tests_sha256.take();
+                let reason = next.proposed_red_change_reason.take().unwrap_or_default();
+                if let Some(sha) = accepted {
+                    next.approved_red_changes
+                        .push(super::store::ApprovedRedChange {
+                            sha256: sha.clone(),
+                            reason,
+                        });
+                    next.red_tests_sha256 = Some(sha);
+                }
                 next.red_tests_changed = true;
                 next.after_green()
             }
@@ -2304,17 +2315,17 @@ impl State {
                 }
                 g
             }
-            DESIGN => "Write the design notes for this task before any code: read the surrounding code, existing tests for every module you plan to modify, and the project's conventions, then decide the error handling, the logging, the observability and the data handling. Keep all existing behaviour and existing test contracts unchanged unless the request or approved requirements explicitly ask to change them; verify no planned task contradicts an existing test assertion or introduces an unrequested format or behaviour change. Run no tests here: the red step runs them. Give the notes in full in `document`: Tamma keeps them on this computer and gives them to every later step (red, green, refactor, review). Change no files.".into(),
+            DESIGN => "Write the design notes for this task before any code: read the surrounding code, existing tests for every module you plan to modify, and the project's conventions, then decide the error handling, the logging, the observability and the data handling. Keep all existing behaviour and existing test contracts unchanged unless the request or approved requirements explicitly ask to change them; if the requirements explicitly ask to change an existing behaviour covered by an existing test, record which existing test(s) are superseded and cite the requirement so `red`, `green`, and `red_review` can handle the contract change explicitly. Run no tests here: the red step runs them. Give the notes in full in `document`: Tamma keeps them on this computer and gives them to every later step (red, green, refactor, review). Change no files.".into(),
             RED => {
-                let mut g = String::from("Write the failing tests for this task from the design notes: the acceptance tests, the edge cases, invalid input, the failure paths (the error handling actually works) and the logs and traces emitted where the project tests them. Keep existing behaviour and existing passing test assertions unchanged unless the requirements explicitly ask to change them: never write a new test that contradicts an existing passing test or asserts an unrequested behaviour change, and leave existing passing tests untouched (add new test cases and isolate test state/data so existing tests still pass — breaking an existing test causes `old_test_broke`). Run them with the project's own test command and read the output. Name each acceptance test with its criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it). Every new test must fail, and fail because the behaviour is missing (an assertion, or code that does not exist yet), not because the test is broken. A test the plan's acceptanceTests marks `\"constraint\": true` is a guard: it checks what must not change, so it passes now and must still pass after the change; it is not one of the failing tests. Tests must not read git history (such as `git show`), the network, or files outside the project; verify existing behaviour by running it. Report coding.fail_reason (assertion | missing_code) and the run output as a test_report document; when Tamma runs the project's test command itself, its own run decides both. Tamma counts the tests written and failing from its own run, so do not report counts or tests_passed. Tamma hashes the red test files itself and records the hash, so do not compute or report one.");
+                let mut g = String::from("Write the failing tests for this task from the design notes: the acceptance tests, the edge cases, invalid input, the failure paths (the error handling actually works) and the logs and traces emitted where the project tests them. Keep existing behaviour and existing passing test assertions unchanged unless the requirements explicitly ask to change them, and leave existing tracked test files untouched during `red` (editing an existing test in `red` breaks it against unmodified base code and causes `old_test_broke`). Never write a new test that contradicts an existing passing test for an unrequested behaviour change. When the requirements explicitly ask to change an existing behaviour covered by an existing test, write the new failing test for the requested behaviour here in `red` (leaving the existing test untouched so it still passes on base code) and update the superseded existing test in `green` with a `red_change_reason` citing that requirement so `red_review` can approve and record it. Run them with the project's own test command and read the output. Name each acceptance test with its criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it). Every new test must fail, and fail because the behaviour is missing (an assertion, or code that does not exist yet), not because the test is broken. A test the plan's acceptanceTests marks `\"constraint\": true` is a guard: it checks what must not change, so it passes now and must still pass after the change; it is not one of the failing tests. Tests must not read git history (such as `git show`), the network, or files outside the project; verify existing behaviour by running it. Report coding.fail_reason (assertion | missing_code) and the run output as a test_report document; when Tamma runs the project's test command itself, its own run decides both. Tamma counts the tests written and failing from its own run, so do not report counts or tests_passed. Tamma hashes the red test files itself and records the hash, so do not compute or report one.");
                 if self.is_revision_run {
                     g.push_str(" This is a revision: when the findings change no behaviour (naming, comments, structure), add no tests and give the existing tests that cover the change as the acceptance evidence; Tamma then keeps those tests unchanged as it would new red tests.");
                 }
                 g
             }
             GREEN if self.direct_fix_reason.is_some() => "This is a direct fix round (skipping `design` and `red`) addressing the send-back findings below. Fix the reported issues in the implementation, following the earlier design notes where present, and add or change tests as needed to cover the findings without breaking existing tests. Report tests_passed from the run.".into(),
-            GREEN => "Make the red tests pass by implementing the task against the design notes. Do not edit the red tests or existing tracked test files: Tamma hashes them after this step and compares the hash with red's, so do not compute or report one. If a newly written red test is genuinely wrong or conflicts with an existing tracked test because of an unrequested behaviour change, keep the existing tracked test unchanged, fix the conflicting new red test (and implementation) so all tests pass, and explain the conflict in coding.red_change_reason; a reviewer decides. Report tests_passed from the run.".into(),
-            RED_REVIEW => format!("The implementation changed the red tests (sha256 {} → {}) and gave this reason: \"{}\". Review only that change: accept it (review_approved: true) when a newly written red test was wrong or conflicted with an existing tracked test because of an unrequested behaviour change and the updated test still covers the acceptance criteria; reject it (review_approved: false) if it weakens acceptance coverage or weakens an existing tracked test without the requirements asking to change that behaviour. Change no files.",
+            GREEN => "Make the red tests pass by implementing the task against the design notes. Leave the red tests and existing tracked test files unchanged by default: Tamma hashes them after this step and compares the hash with red's, so do not compute or report one. Two reviewer-gated routes exist via coding.red_change_reason → red_review: (1) if a newly written red test is genuinely wrong or conflicts with an existing tracked test because of an unrequested behaviour change, keep the existing tracked test unchanged, fix the conflicting new red test (and implementation) so all tests pass, and explain the conflict in coding.red_change_reason; (2) only when the requirements explicitly ask to change an existing behaviour asserted by an existing tracked test, update that superseded expectation alongside the implementation and cite the specific requirement (e.g. AC-id) in coding.red_change_reason so red_review can approve and record the contract change. Never weaken or change an existing tracked test without an explicit requirement citation. Report tests_passed from the run.".into(),
+            RED_REVIEW => format!("The implementation changed guarded test files (sha256 {} → {}) and gave this reason: \"{}\". Review only that change: accept it (review_approved: true) when (1) a newly written red test was wrong or conflicted with an existing tracked test because of an unrequested behaviour change and the updated test still covers the acceptance criteria, OR (2) an existing tracked test's expectation was updated because the requirements explicitly ask for that behaviour change, the reason cites that specific requirement, and no unrelated assertions were weakened. Reject it (review_approved: false) if it weakens acceptance coverage or alters/weakens an existing tracked test without an explicit requirement citation. Change no files.",
                 self.red_tests_sha256.as_deref().unwrap_or(""), self.proposed_red_tests_sha256.as_deref().unwrap_or(""), self.proposed_red_change_reason.as_deref().unwrap_or("")),
             REFACTOR if self.direct_fix_reason.is_some() => "Refactor the changed code for clarity without changing behaviour. Keep every test green without weakening tests. Report tests_passed from the full run.".into(),
             REFACTOR => "Refactor the new code for clarity without changing behaviour. Keep every test green and leave the red tests unchanged (Tamma checks their hash itself; do not compute one). Report tests_passed from the full run.".into(),
