@@ -302,7 +302,30 @@ pub struct ReadPolicy {
     /// turn, so one approval does not start `git` for each place that asks it.
     #[serde(default, skip)]
     pub checkout_memo: crate::project_checks::CheckoutMemo,
+    /// What lists the computer's listening sockets and checks a port live when a request to a
+    /// loopback port is decided. Unset: the operating system's ([`crate::run_ports::OsListenerProbe`]).
+    #[serde(skip)]
+    pub listener_probe: ListenerProbeRef,
 }
+
+/// The listener probe a [`ReadPolicy`] decides loopback requests with, or none for the
+/// operating system's. Never serialized, and no part of a policy's equality.
+#[derive(Debug, Clone, Default)]
+pub struct ListenerProbeRef(Option<Arc<dyn crate::run_ports::ListenerProbe>>);
+
+impl ListenerProbeRef {
+    pub fn new(probe: impl crate::run_ports::ListenerProbe + 'static) -> Self {
+        Self(Some(Arc::new(probe)))
+    }
+}
+
+impl PartialEq for ListenerProbeRef {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ListenerProbeRef {}
 
 impl ReadPolicy {
     /// Whether this turn has at least one runtime-validated confirmed command or unchanged
@@ -2646,7 +2669,14 @@ impl ReadPolicy {
             || command.contains("curl")
             || command.contains("wget")
         {
-            let snap = crate::run_ports::cached_os_snapshot();
+            let probe: &dyn crate::run_ports::ListenerProbe = match &self.listener_probe.0 {
+                Some(probe) => probe.as_ref(),
+                None => &crate::run_ports::OsListenerProbe,
+            };
+            let snap = match &self.listener_probe.0 {
+                Some(probe) => probe.snapshot(crate::run_ports::NATIVE_PROBE_BUDGET),
+                None => crate::run_ports::cached_os_snapshot(),
+            };
             let line_ports = crate::local_service::ports_the_line_serves(command);
             let svc_ctx = crate::local_service::ServiceCheckContext {
                 run_root: raw_root,
@@ -2662,18 +2692,18 @@ impl ReadPolicy {
                 tamma_endpoints: &tamma_endpoints,
                 line_ports: &line_ports,
             };
-            if let Some(insp) = crate::local_service::inspect_shell_command(
-                &crate::run_ports::OsListenerProbe,
-                &snap,
-                command,
-                &svc_ctx,
-            ) {
+            if let Some(insp) =
+                crate::local_service::inspect_shell_command(probe, &snap, command, &svc_ctx)
+            {
                 ctx = insp.apply_to_context(ctx);
             } else if crate::run_ports::mentions_loopback(command) {
-                ctx = ctx.with_run_listeners(crate::run_ports::listening_targets_for_anchor(
+                ctx = ctx.with_run_listeners(crate::run_ports::run_owned_targets_with(
+                    probe,
+                    &snap,
                     root,
                     scratch.as_deref(),
-                    self.agent_anchor,
+                    self.agent_anchor
+                        .unwrap_or_else(crate::run_ports::ProcessAnchor::current_process),
                 ));
             }
         }
