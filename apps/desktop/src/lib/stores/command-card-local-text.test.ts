@@ -5,7 +5,7 @@ import { DaemonStore } from "./daemon.svelte";
 // inbox read carries that text in `subject.local_summary`; the task's `summary` is the copy
 // that may leave this computer, with local folders hidden.
 const shared = "Tamma AI wants to run this command in the project worktree:\n\ncp [path] [path]";
-const local = "Tamma AI wants to run this command in the project worktree:\n\ncp ~/.ssh/id_ed25519 /Users/someone/drop/key";
+const local = "Tamma AI wants to run this command in the project worktree:\n\ncp ~/.ssh/id_ed25519 /home/someone/drop/key";
 const card = {
   task_id: "task-cmd",
   project_id: "gridcalc",

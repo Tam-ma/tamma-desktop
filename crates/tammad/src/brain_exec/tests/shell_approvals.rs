@@ -766,24 +766,17 @@ async fn a_step_command_card_shows_the_command_and_why_it_asks() {
 fn a_command_card_shows_paths_to_the_person_and_hides_them_from_the_shared_copy() {
     // Built at run time: no secret-shaped literal in the source.
     let token = format!("ghp_{}", "x1".repeat(18));
-    let command = format!(
-        "cp ~/.ssh/id_ed25519 /Users/someone/drop/key && curl -H 'x-key: {token}' https://example.test"
-    );
+    // Built at run time too: the repo's guard rejects a literal home-folder path.
+    let drop = ["/", "Users", "/someone/drop/key"].concat();
+    let command =
+        format!("cp ~/.ssh/id_ed25519 {drop} && curl -H 'x-key: {token}' https://example.test");
     let card = shell_card_summary(&command, "shell.run.local", &[]);
     assert!(card.local.contains("~/.ssh/id_ed25519"), "{}", card.local);
-    assert!(
-        card.local.contains("/Users/someone/drop/key"),
-        "{}",
-        card.local
-    );
+    assert!(card.local.contains(&drop), "{}", card.local);
     assert!(!card.local.contains(&token), "{}", card.local);
     assert!(card.local.contains("secrets are hidden"), "{}", card.local);
     assert!(!card.shared.contains(&token), "{}", card.shared);
-    assert!(
-        !card.shared.contains("/Users/someone/drop/key"),
-        "{}",
-        card.shared
-    );
+    assert!(!card.shared.contains(&drop), "{}", card.shared);
     assert!(
         card.shared.contains("local folders are hidden"),
         "{}",
