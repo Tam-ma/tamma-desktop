@@ -557,6 +557,15 @@ pub struct Facts {
     pub lint_red_hash: Option<(String, Option<String>)>,
     #[serde(default)]
     pub red_tests_sha256: Option<String>,
+    /// The proposed red-test hash submitted from `green` with a `red_change_reason` while a
+    /// remote (`brain`) coding run waits for `red_review` to accept or reject it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_red_tests_sha256: Option<String>,
+    /// Pre-existing baseline tests that failed after `green` while every newly written red test
+    /// passed — the signature of a conflict between a frozen new test (or unrequested design
+    /// change) and existing behaviour.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub existing_test_conflict: Vec<String>,
     /// The guarded test files as they were at each red hash a step may be held to: red's, and
     /// a green change with a reason a reviewer may accept. Tamma puts them back when a step
     /// edits them without a reason, or the reviewer rejects the change (newest last).

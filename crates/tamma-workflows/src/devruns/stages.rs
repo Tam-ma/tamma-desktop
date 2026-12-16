@@ -725,15 +725,41 @@ pub fn prompt(
         }
     }
     if kind == Kind::Coding {
+        // Explicit preservation rules for design and red (applies to both Tamma AI and local
+        // coding runs): prevents unrequested behaviour changes from entering design notes or
+        // frozen red tests and contradicting existing tracked tests.
+        match stage {
+            coding::DESIGN => {
+                context.push_str(
+                    "\n### Existing behaviour contract\nKeep all existing behaviour and existing test contracts unchanged unless the request or approved requirements explicitly ask to change them. Before finalising the design, read the existing tests for every module you plan to modify and verify that no planned task contradicts an existing test assertion or introduces an unrequested format or behaviour change.\n",
+                );
+            }
+            coding::RED => {
+                context.push_str(
+                    "\n### Existing behaviour contract\nKeep all existing behaviour and existing passing test assertions unchanged unless the requirements explicitly ask to change them. Never write a new test that contradicts an existing passing test or asserts an unrequested behaviour change, and leave existing passing tests untouched (add new test cases and isolate test state/data so existing tests still pass — breaking an existing test causes `old_test_broke`).\n",
+                );
+            }
+            _ => {}
+        }
         // Each step starts a fresh session, so the steps after red are told which files red
         // froze: they never saw red write them.
         if matches!(stage, coding::SESSION | coding::GREEN | coding::REFACTOR)
             && !f.red_files.is_empty()
         {
+            let conflict_guidance = if matches!(stage, coding::SESSION | coding::GREEN) {
+                " If a newly written red test in the list below contradicts an existing tracked test because of an unrequested behaviour change, keep the existing tracked test unchanged, fix the conflicting new red test and the implementation so all tests pass, and explain the conflict in `red_change_reason` so `red_review` can accept the correction."
+            } else {
+                ""
+            };
             context.push_str(&format!(
-                "\n### The red tests (frozen)\nThe failing tests written first are in these files. Leave them unchanged: Tamma hashes them itself after this step, so do not compute or report a hash. Test files the project already tracks are kept unchanged too; a new test file you add is not frozen.\n{}\n",
+                "\n### The red tests (frozen)\nThe failing tests written first are in these files. Leave them unchanged: Tamma hashes them itself after this step, so do not compute or report a hash. Test files the project already tracks are kept unchanged too; a new test file you add is not frozen.{conflict_guidance}\n{}\n",
                 fence("tamma-red-files", &f.red_files.join("\n"))
             ));
+        }
+        if stage == coding::RED_REVIEW {
+            context.push_str(
+                "\n### Reviewing a red-test conflict fix\nAccept (`review_approved: true`) when a newly written red test was wrong or conflicted with an existing tracked test due to an unrequested behaviour change and the updated test still covers the acceptance criteria. Reject (`review_approved: false`) if the edit weakens acceptance coverage or weakens an existing tracked test without the requirements asking to change that behaviour.\n",
+            );
         }
         if let Some(fix) = &f.debug_fix {
             context.push_str(&format!(
@@ -2338,5 +2364,50 @@ mod tests {
         assert!(contract.contains("\"review_issues\""), "{contract}");
         assert!(guidance_mapping(Kind::Coding, coding::SELF_REVIEW).contains("`review_issues`"));
         assert!(!guidance_mapping(Kind::Coding, coding::RED_REVIEW).contains("`review_issues`"));
+    }
+
+    #[test]
+    fn design_red_green_and_red_review_prompts_preserve_existing_behaviour_and_guide_conflicts() {
+        let facts = Facts {
+            red_files: vec!["test/move-api.test.js".into()],
+            ..Default::default()
+        };
+        let inp = PromptInputs {
+            request: "Move a booking".into(),
+            documents: Vec::new(),
+            facts,
+            open_hypotheses: Vec::new(),
+            test_output: None,
+            lint_output: None,
+            diff: None,
+            base_oid: None,
+            work: Vec::new(),
+        };
+        let design = prompt(Kind::Coding, coding::DESIGN, None, "design brief", &inp);
+        assert!(
+            design.contains("Existing behaviour contract")
+                && design.contains("read the existing tests for every module you plan to modify"),
+            "{design}"
+        );
+        let red = prompt(Kind::Coding, coding::RED, None, "red brief", &inp);
+        assert!(
+            red.contains("Existing behaviour contract")
+                && red.contains("contradicts an existing passing test")
+                && red.contains("old_test_broke"),
+            "{red}"
+        );
+        let green = prompt(Kind::Coding, coding::GREEN, None, "green brief", &inp);
+        assert!(
+            green.contains("contradicts an existing tracked test")
+                && green.contains("red_change_reason")
+                && green.contains("red_review"),
+            "{green}"
+        );
+        let review = prompt(Kind::Coding, coding::RED_REVIEW, None, "review brief", &inp);
+        assert!(
+            review.contains("Reviewing a red-test conflict fix")
+                && review.contains("conflicted with an existing tracked test"),
+            "{review}"
+        );
     }
 }

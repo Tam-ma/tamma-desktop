@@ -8479,3 +8479,132 @@ fn diff_review_direct_fix_followed_by_premerge_run_fixing_stays_full_test_first(
     assert!(view2["summary"].get("skipped_stages").is_none(), "{view2}");
     assert!(view2["summary"].get("sendback_reason").is_none(), "{view2}");
 }
+
+/// Roombook s3 regression: on a `brain` coding run, when green edits an existing tracked test
+/// without `red_change_reason`, Desktop restores the tracked test automatically before the next
+/// green attempt; when only pre-existing baseline tests fail while all new red tests pass,
+/// Desktop detects the conflict and guides green to fix the conflicting new red test with
+/// `red_change_reason` -> `red_review` approval -> completion, without escalating to the person.
+#[test]
+fn brain_coding_restores_edited_existing_tests_and_resolves_conflict_via_red_review() {
+    const EXISTING_ICS: &str = "test('ics_title', () => {});\ntest('ics_body', () => {});\n";
+    const NEW_RED_CONFLICT: &str = "test('ac5_move_ics', () => { /* expects \\; */ });\n";
+    const NEW_RED_FIXED: &str = "test('ac5_move_ics', () => { /* keeps existing ; */ });\n";
+    const BASELINE_OUT: &str =
+        "test ics_title ... ok\ntest ics_body ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored;\n";
+    const RED_OUT: &str = "test ics_title ... ok\ntest ics_body ... ok\ntest ac5_move_ics ... FAILED\n\nfailures:\n    ac5_move_ics\n\ntest result: FAILED. 2 passed; 1 failed; 0 ignored;\n";
+    const PASS3_OUT: &str =
+        "test ics_title ... ok\ntest ics_body ... ok\ntest ac5_move_ics ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 ignored;\n";
+    const CONFLICT_OUT: &str = "test ics_title ... FAILED\ntest ics_body ... ok\ntest ac5_move_ics ... ok\n\nfailures:\n    ics_title\n\ntest result: FAILED. 2 passed; 1 failed; 0 ignored;\n";
+
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), EXISTING_ICS).unwrap();
+    git(&f.repo, &["add", "-A"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "existing ics tests"],
+    );
+
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red tests.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/move.test.js", NEW_RED_CONFLICT)],
+    );
+    // Green attempt 1: edits existing tracked `tests/ics.test.js` without `red_change_reason` ->
+    // rejected (`red_tests_edited`), and Desktop restores `tests/ics.test.js` before attempt 2.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "document": "Changed ics test.", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("tests/ics.test.js", "// weakened existing test\n")],
+    );
+    // Green attempt 2: all new red tests pass, only existing baseline `ics_title` fails ->
+    // Desktop detects the conflict and appends conflict-resolution guidance to attempt 3.
+    f.agent.on(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "document": "Conflict with ics_title.", "checks": ok_checks_coding(coding::GREEN)}),
+    );
+    // Green attempt 3: fixes conflicting new red test with `red_change_reason`, keeping
+    // `tests/ics.test.js` untouched -> routed to `red_review`.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({
+            "status": "succeeded",
+            "document": "Fixed conflicting ac5_move_ics test.",
+            "red_change_reason": "ac5_move_ics asserted an unrequested backslash before semicolon that conflicted with existing ics_title.",
+            "checks": ok_checks_coding(coding::GREEN)
+        }),
+        &[("tests/move.test.js", NEW_RED_FIXED)],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::RED_REVIEW,
+        json!({"status": "succeeded", "review_approved": true, "document": "Approved conflict fix.", "checks": ok_checks_coding(coding::RED_REVIEW)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "document": "Clean.", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "tests_passed": true, "lint_passed": true, "document": "Verified.", "checks": ok_checks_coding(coding::VERIFY)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::SELF_REVIEW,
+        json!({"status": "succeeded", "review_approved": true, "document": "Reviewed.", "checks": ok_checks_coding(coding::SELF_REVIEW)}),
+    );
+
+    f.runner.push(0, BASELINE_OUT); // baseline before red
+    f.runner.push(101, RED_OUT); // red
+    f.runner.push(0, PASS3_OUT); // green 1 (edited existing test without reason)
+    f.runner.push(101, CONFLICT_OUT); // green 2 (only existing baseline test failed)
+    f.runner.push(0, PASS3_OUT); // green 3 (fixed new red test with red_change_reason)
+    f.runner.push(0, PASS3_OUT); // refactor
+    f.runner.push(0, PASS3_OUT); // verify
+
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["engine"], "brain", "{r}");
+    assert_eq!(r["status"], "completed", "{r}");
+
+    // Existing tracked test file was restored and stayed intact through completion.
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+        EXISTING_ICS
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/move.test.js")).unwrap(),
+        NEW_RED_FIXED
+    );
+
+    let calls = f.agent.calls();
+    let greens: Vec<&str> = calls
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.as_str())
+        .collect();
+    assert_eq!(greens.len(), 3, "expected 3 green attempts");
+    assert!(
+        greens[1].contains(coding::RED_TESTS_RESTORED) && greens[1].contains("tests/ics.test.js"),
+        "expected brain run to restore edited tracked test before green attempt 2: {}",
+        greens[1]
+    );
+    assert!(
+        greens[2].contains("Conflict between newly written red tests and existing tests")
+            && greens[2].contains("`ics_title`")
+            && greens[2].contains("`tests/move.test.js`"),
+        "expected conflict resolution guidance on green attempt 3: {}",
+        greens[2]
+    );
+}
