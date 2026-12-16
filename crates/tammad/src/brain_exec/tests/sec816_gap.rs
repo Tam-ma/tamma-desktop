@@ -640,9 +640,11 @@ async fn a_stat_cache_config_cannot_hide_an_edit_from_the_clean_rule() {
     }
     assert_eq!(unsandboxed_gate(&run), "test.run", "the base is clean");
     let before = std::fs::read(&path).unwrap();
-    let edited = b"//xharmless base test\n";
+    let mut edited = before.clone();
+    assert_eq!(edited[2], b' ', "unexpected base test prefix");
+    edited[2] = b'x';
     assert_eq!(edited.len(), before.len(), "the edit keeps the size");
-    std::fs::write(&path, edited).unwrap();
+    std::fs::write(&path, &edited).unwrap();
     std::fs::File::options()
         .write(true)
         .open(&path)
