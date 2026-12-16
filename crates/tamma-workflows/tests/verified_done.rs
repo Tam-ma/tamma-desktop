@@ -2602,3 +2602,130 @@ fn the_check_after_merge_reads_again_when_the_read_before_merge_left_out_plan_ta
     all_done(&s);
     assert_eq!(chat.completion.load(Ordering::SeqCst), 1, "{s}");
 }
+
+#[derive(Debug)]
+struct CustomAskChat {
+    items: Vec<Value>,
+}
+
+impl ChatModel for CustomAskChat {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let (_, raw) = req.prompt.split_once("Evidence:\n").unwrap();
+        let ev: Value = serde_json::from_str(raw).unwrap();
+        let groups: Vec<Value> = ev["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                if i == 0 {
+                    json!(self.items)
+                } else {
+                    json!([{"text": "Addressed", "done": true}])
+                }
+            })
+            .collect();
+        let tasks: Vec<bool> = ev["plan_tasks"]
+            .as_array()
+            .map(|a| vec![true; a.len()])
+            .unwrap_or_default();
+        Ok(ChatReply {
+            models: Default::default(),
+            text: json!({
+                "landing_goal": "local_merge",
+                "sources": groups,
+                "tasks": tasks,
+            })
+            .to_string(),
+            tool_calls: vec![],
+            provider_instance_id: Some("tamma-chat".into()),
+            output_tokens: 16,
+        })
+    }
+}
+
+#[test]
+fn outside_client_item_cannot_check_here_does_not_block_and_is_listed_in_final_message() {
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(CustomAskChat {
+        items: vec![
+            json!({"text": "Publish moved meeting with original UID and higher SEQUENCE", "done": true}),
+            json!({
+                "text": "Verify that subscribed calendars retain notes and reminders after refresh",
+                "done": false,
+                "cannot_check_here": true,
+                "reason": "Requires a real third-party calendar app"
+            }),
+            json!({
+                "text": "Verify an in-place refresh in a subscribed calendar",
+                "done": false,
+                "cannot_check_here": true,
+                "reason": "Requires a real third-party calendar app"
+            }),
+        ],
+    });
+    let wf = open_with_chat(&h, chat);
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true, true, true]);
+
+    let s = start(&h, &wf, &repo, Start::default());
+    all_done(&s);
+    assert_eq!(check(&s, "ask_completed")["ok"], true, "{s}");
+    assert_eq!(s["completion_check"]["missing_items"], json!([]), "{s}");
+    assert_eq!(
+        s["completion_check"]["cannot_check_here"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "{s}"
+    );
+    let summary = s["completion_check"]["summary"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        summary.contains("Can't be checked here:")
+            && summary.contains(
+                "Verify that subscribed calendars retain notes and reminders after refresh"
+            )
+            && summary.contains("Verify an in-place refresh in a subscribed calendar")
+            && summary.contains("Requires a real third-party calendar app"),
+        "final message must list outside-client items with reasons: {summary}"
+    );
+    assert!(
+        !h.event_types().iter().any(|t| t == "WORKFLOW.RUN.NOT_DONE"),
+        "outside-client items must not open a Not done escalation"
+    );
+}
+
+#[test]
+fn unchecked_local_item_still_blocks_even_when_outside_client_item_is_present() {
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(CustomAskChat {
+        items: vec![
+            json!({
+                "text": "Verify an in-place refresh in a subscribed calendar",
+                "done": false,
+                "cannot_check_here": true,
+                "reason": "Requires a real third-party calendar app"
+            }),
+            json!({
+                "text": "Reject overlapping booking on DST rollback night",
+                "done": false
+            }),
+        ],
+    });
+    let wf = open_with_chat(&h, chat);
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true, true, true]);
+
+    let s = start(&h, &wf, &repo, Start::default());
+    not_done(&h, &wf, &s, &["ask_completed"]);
+    assert_eq!(
+        s["completion_check"]["missing_items"],
+        json!(["Reject overlapping booking on DST rollback night"]),
+        "{s}"
+    );
+}

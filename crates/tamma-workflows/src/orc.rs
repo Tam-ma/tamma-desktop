@@ -188,11 +188,38 @@ fn failures_in_a_row(tx: &Connection, project: &str) -> Result<i64> {
 pub(crate) fn run_completed(
     tx: &Connection,
     wf: &crate::engine::WorkflowRow,
+    cannot_check_here: Option<&[Value]>,
     now: &str,
 ) -> Result<()> {
     if !orc_run(wf) {
         return Ok(());
     }
+    let text = match cannot_check_here.filter(|items| !items.is_empty()) {
+        Some(items) => {
+            let listed: Vec<String> = items
+                .iter()
+                .filter_map(|item| {
+                    let text = item["text"].as_str()?;
+                    let reason = item["reason"].as_str().unwrap_or_default().trim();
+                    if reason.is_empty() {
+                        Some(text.to_owned())
+                    } else {
+                        Some(format!("{text} ({reason})"))
+                    }
+                })
+                .collect();
+            if listed.is_empty() {
+                format!("Run {} finished.", wf.workflow_id)
+            } else {
+                format!(
+                    "Run {} finished. Can't be checked here: {}",
+                    wf.workflow_id,
+                    listed.join("; ")
+                )
+            }
+        }
+        None => format!("Run {} finished.", wf.workflow_id),
+    };
     let id = record_message(
         tx,
         &OrcMessage {
@@ -201,7 +228,7 @@ pub(crate) fn run_completed(
             project_id: &wf.project_id,
             kind: "run.completed",
             body: json!({
-                "text": format!("Run {} finished.", wf.workflow_id),
+                "text": text,
                 "workflow_id": wf.workflow_id,
             }),
             correlation_id: Some(&wf.workflow_id),

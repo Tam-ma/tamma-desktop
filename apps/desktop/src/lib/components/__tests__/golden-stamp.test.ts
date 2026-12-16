@@ -207,6 +207,46 @@ describe("Tam golden completion stamp", () => {
       expect(screen.queryByTestId("tam-stamp"), `verdict ${String(payload.verdict)}`).toBeNull();
       view.unmount();
     }
+
+    // Items marked cannot_check_here with a reason do NOT block the stamp and are shown with their reason.
+    daemon.state.projects = [makeProject("cal", "roombook")];
+    daemon.state.activeProjectId = "cal";
+    applyStoredEvents(
+      daemon.state,
+      [
+        storedEv(
+          "WORKFLOW.COMPLETION.CHECKED",
+          {
+            workflow_id: "wf-cal-done",
+            verdict: "all_done",
+            checks: [{ id: "ask_completed", ok: true }],
+            asked_items: [
+              { text: "Keep calendar UID", done: true },
+              {
+                text: "Verify an in-place refresh in a subscribed calendar",
+                done: false,
+                cannot_check_here: true,
+                reason: "Requires a real calendar app",
+              },
+            ],
+            missing_items: [],
+            summary:
+              "Merged into main · 2 of 2 checks passing. Can't be checked here: Verify an in-place refresh in a subscribed calendar (Requires a real calendar app)",
+            next_step: null,
+          },
+          [{ key: "projectId", value: "cal" }],
+        ),
+      ],
+      false,
+      [],
+    );
+    const calDone = render(OrcThread);
+    const calCard = screen.getByTestId("run-completion-card");
+    expect(within(calCard).getByTestId("tam-stamp")).toBeInTheDocument();
+    expect(calCard).toHaveTextContent(
+      "You asked for: Keep calendar UID ✓ · Verify an in-place refresh in a subscribed calendar (can't be checked here: Requires a real calendar app)",
+    );
+    calDone.unmount();
   });
 
   it("uses the exact same Arabic stamp art in English and Arabic with localized label and tooltip", async () => {

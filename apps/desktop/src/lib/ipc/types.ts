@@ -309,6 +309,8 @@ export interface CompletionCheck {
 export interface CompletionAskedItem {
   text: string;
   done: boolean;
+  cannotCheckHere?: boolean;
+  reason?: string;
 }
 
 export interface CompletionNextStep {

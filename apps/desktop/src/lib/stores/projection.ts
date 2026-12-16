@@ -2355,6 +2355,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             const text = str(a, "text");
             const done = bool(a, "done");
             if (!text || done === null) return [];
+            const cannotCheckHere = bool(a, "cannot_check_here") === true;
+            const reason = str(a, "reason") ?? undefined;
+            if (!done && cannotCheckHere && reason) {
+              return [{ text, done, cannotCheckHere: true, reason }];
+            }
             return [{ text, done }];
           })
         : [];
@@ -2362,7 +2367,9 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         ? (p["missing_items"] as unknown[])
             .filter((raw): raw is string => typeof raw === "string" && raw.trim().length > 0)
             .map((s) => s.trim())
-        : askedItems.filter((item) => !item.done).map((item) => item.text);
+        : askedItems
+            .filter((item) => !item.done && !item.cannotCheckHere)
+            .map((item) => item.text);
       const summary = typeof p["summary"] === "string" ? p["summary"].trim() : "";
       let nextStep: CompletionNextStep | null = null;
       if (p["next_step"] && typeof p["next_step"] === "object" && !Array.isArray(p["next_step"])) {

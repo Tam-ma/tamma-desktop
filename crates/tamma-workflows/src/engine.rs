@@ -4787,7 +4787,7 @@ impl Workflows {
                     )?;
                     if changed == 1 {
                         wf_event(tx, "WORKFLOW.RUN.COMPLETED", wf, "completed", json!({"accepted": 0}))?;
-                        crate::orc::run_completed(tx, wf, &now)?;
+                        crate::orc::run_completed(tx, wf, None, &now)?;
                         self.finish_occurrence(tx, wf, "completed", &now)?;
                     }
                     Ok(load_workflow(tx, &wf.workflow_id)?.status)
@@ -4903,6 +4903,12 @@ impl Workflows {
                     completed_payload["skipped_due_to_override"] =
                         check["skipped_due_to_override"].clone();
                 }
+                if check["cannot_check_here"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    completed_payload["cannot_check_here"] = check["cannot_check_here"].clone();
+                }
                 wf_event(
                     tx,
                     "WORKFLOW.RUN.COMPLETED",
@@ -4910,7 +4916,12 @@ impl Workflows {
                     "completed",
                     completed_payload,
                 )?;
-                crate::orc::run_completed(tx, wf, &now)?;
+                crate::orc::run_completed(
+                    tx,
+                    wf,
+                    check["cannot_check_here"].as_array().map(Vec::as_slice),
+                    &now,
+                )?;
                 self.finish_occurrence(tx, wf, "completed", &now)?;
                 Ok(Some("completed".into()))
             })?;

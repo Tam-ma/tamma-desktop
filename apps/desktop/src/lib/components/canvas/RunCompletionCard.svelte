@@ -56,7 +56,15 @@
   // The plan tasks still open, by name (the asked items are listed below with their state).
   const openTasks = $derived(completion.checks.find((c) => c.id === "tasks" && !c.ok)?.open ?? []);
   const askedLine = $derived(
-    completion.askedItems.map((entry) => `${entry.text} ${entry.done ? "✓" : "○"}`).join(" · "),
+    completion.askedItems
+      .map((entry) =>
+        entry.done
+          ? `${entry.text} ✓`
+          : entry.cannotCheckHere
+            ? `${entry.text} (${i18n.t("completion.cannotCheckHere")}${entry.reason ? `: ${entry.reason}` : ""})`
+            : `${entry.text} ○`,
+      )
+      .join(" · "),
   );
 
   let busy = $state(false);
