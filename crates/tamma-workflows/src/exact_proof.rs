@@ -375,10 +375,23 @@ fn points(exact: &str) -> Vec<(Point, usize, char)> {
     out
 }
 
-/// `text` with the character `c` at byte `start` changed to another letter.
+/// `text` with the character `c` at byte `start` changed: a digit to another digit, a `.`
+/// between digits to a digit, anything else to a letter. A number written in code stays a
+/// number ("200" → "201", "1.09" → "1009"): a letter there ("20Z") is a syntax error, a
+/// broken run that proves nothing, so the string could never be shown exact.
 fn mutate(text: &str, start: usize, c: char) -> String {
-    let other = if c == 'Z' { 'Y' } else { 'Z' };
-    format!("{}{other}{}", &text[..start], &text[start + c.len_utf8()..])
+    let b = text.as_bytes();
+    let end = start + c.len_utf8();
+    let between_digits =
+        start > 0 && b[start - 1].is_ascii_digit() && b.get(end).is_some_and(u8::is_ascii_digit);
+    let other = match c {
+        '9' => '8',
+        '0'..='8' => char::from(c as u8 + 1),
+        '.' if between_digits => '0',
+        'Z' => 'Y',
+        _ => 'Z',
+    };
+    format!("{}{other}{}", &text[..start], &text[end..])
 }
 
 /// Each place (path, byte offset in the file) where an added line of one of the `added`
@@ -1242,6 +1255,12 @@ mod tests {
             ]
         );
         assert_eq!(mutate("x 'ok' y", 3, 'o'), "x 'Zk' y");
+        // A number in code stays a number.
+        assert_eq!(mutate("res.status(200)", 11, '2'), "res.status(300)");
+        assert_eq!(mutate("res.status(200)", 13, '0'), "res.status(201)");
+        assert_eq!(mutate("status(409)", 9, '9'), "status(408)");
+        assert_eq!(mutate("rate = 1.09;", 8, '.'), "rate = 1009;");
+        assert_eq!(mutate("'a. b'", 2, '.'), "'aZ b'");
         assert_eq!(mutate("x 'Zk' y", 3, 'Z'), "x 'Yk' y");
         let arrow = CODE.find('→').unwrap();
         assert_eq!(mutate(CODE, arrow, '→'), CODE.replace("0 → ", "0 Z "));
