@@ -631,10 +631,25 @@ pub(crate) fn create_task(
     require_task(conn, &task_id)
 }
 
+/// The subject key holding a card's text for this computer only (a command with its local
+/// paths shown). The task's `summary` is the copy that may leave the computer; this one is
+/// dropped from every event and from every inbox read except Desktop's local one.
+pub const LOCAL_SUMMARY: &str = "local_summary";
+
+/// A task's subject without its [`LOCAL_SUMMARY`].
+fn without_local_summary(subject: &Value) -> Value {
+    let mut out = subject.clone();
+    if let Some(o) = out.as_object_mut() {
+        o.remove(LOCAL_SUMMARY);
+    }
+    out
+}
+
 /// A task's subject as an event carries it. Requirements content, diff-settle free text
 /// (raw reviewer issues and model reasons) and a not-done run's open work stay on this computer: the card reads them from the
 /// local task inbox, while `LAWH.DECISION.PUBLISHED` carries closed-code metadata only.
 fn event_subject(subject: &Value) -> Value {
+    let subject = &without_local_summary(subject);
     if subject["kind"] == crate::git_commit_push::DEFINITION_ID {
         // The names of changed hook files, and the commands the hooks run, are on the card only.
         let mut out = subject.clone();
@@ -831,6 +846,10 @@ impl Workflows {
                     .map(|d| i64::try_from(d.unix_timestamp_nanos() / 1_000_000).unwrap_or(0))
                     .unwrap_or(now_ms);
                     let mut v = serde_json::to_value(&t).unwrap_or(Value::Null);
+                    if !local {
+                        // A card's local text is for the person at this computer only.
+                        v["subject"] = without_local_summary(&t.subject);
+                    }
                     if t.subject["kind"] == crate::git_commit_push::DEFINITION_ID
                         && (!local || t.state != "pending")
                     {
@@ -1094,10 +1113,16 @@ impl Workflows {
                         obj.insert("escalation_reason".into(), json!(reason.trim()));
                     }
                 }
-                let esc_summary = match p.reason.as_deref().filter(|r| !r.trim().is_empty()) {
-                    Some(r) => format!("Escalated ({}): {}", r.trim(), task.summary),
-                    None => format!("Escalated for your decision. {}", task.summary),
+                let escalated = |text: &str| match p.reason.as_deref().filter(|r| !r.trim().is_empty()) {
+                    Some(r) => format!("Escalated ({}): {}", r.trim(), text),
+                    None => format!("Escalated for your decision. {}", text),
                 };
+                let esc_summary = escalated(&task.summary);
+                if let Some(local) = task.subject[LOCAL_SUMMARY].as_str() {
+                    if let Some(obj) = esc_subject.as_object_mut() {
+                        obj.insert(LOCAL_SUMMARY.into(), json!(escalated(local)));
+                    }
+                }
                 let esc_task = create_task(
                     tx,
                     &esc_bm.bookmark_id,

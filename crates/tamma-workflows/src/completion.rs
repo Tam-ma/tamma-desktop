@@ -1308,7 +1308,7 @@ pub(crate) fn user_sources(c: &Connection, wf: &WorkflowRow) -> Result<Vec<Strin
              AND gate != 'asked_drop'
              AND NOT (gate='user_escalation' AND subject_id='not_done')
              AND NOT (
-               gate IN ('accept','acceptance','user_escalation')
+               gate IN ('accept','acceptance','user_escalation','action')
                AND COALESCE(json_extract(response,'$.decision'),'')='accept'
                AND trim(COALESCE(json_extract(response,'$.feedback'),''))=''
                AND trim(COALESCE(json_extract(response,'$.answers'),'')) IN ('','[]','{}')
@@ -4847,6 +4847,54 @@ mod tests {
             "{:?}",
             checks[1].reason
         );
+    }
+
+    #[test]
+    fn a_plain_approval_of_an_action_is_not_something_the_person_asked_for() {
+        // A merge card approved with no words adds no requirement. Read as one, the check took
+        // "the person approved the PR merge" as asked and wanted a pull request in a project with
+        // no remote, so every later check said "not landed".
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        conn.execute(
+            "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                graph, accepted, outputs, created_at, updated_at)
+             VALUES ('wf-src', 'adl.issue-to-pr', 1, 'local-1', 'proj', 'c', 'running',
+                0, 1, 0, ?1, '[]', '{}', '{}', '2026-01-01', '2026-01-01')",
+            rusqlite::params![json!({"brief": "Add EUR expenses."}).to_string()],
+        )
+        .unwrap();
+        let card = |id: &str, response: Value| {
+            conn.execute(
+                "INSERT INTO bookmarks (bookmark_id, workflow_id, generation, gate, subject_id,
+                    subject_revision, attempt, request, response_schema, opened_at, closed_at,
+                    consumed_by, response)
+                 VALUES (?1, 'wf-src', 1, 'action', 'merge', ?1, 1, ?2, 'action/v1',
+                    '2026-01-01', '2026-01-02', 'local-uid:501', ?3)",
+                rusqlite::params![
+                    id,
+                    json!({"action_key": "effect:forge.pr.merge",
+                           "title": "Merge the reviewed change into main?"})
+                    .to_string(),
+                    response.to_string(),
+                ],
+            )
+            .unwrap();
+        };
+        card("bm-plain", json!({"decision": "accept"}));
+        card(
+            "bm-words",
+            json!({"decision": "accept", "feedback": "Squash it into one commit."}),
+        );
+        card("bm-declined", json!({"decision": "reject"}));
+        let wf = crate::engine::load_workflow(&conn, "wf-src").unwrap();
+        let sources = user_sources(&conn, &wf).unwrap();
+        assert_eq!(sources[0], "Add EUR expenses.");
+        let cards: Vec<&String> = sources.iter().filter(|s| s.contains("\"gate\"")).collect();
+        assert_eq!(cards.len(), 2, "{sources:?}");
+        assert!(cards[0].contains("Squash it"), "{sources:?}");
+        assert!(cards[1].contains("reject"), "{sources:?}");
     }
 
     #[test]

@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 438 | 418 |
+| fs_write | 439 | 419 |
 | network | 114 | 114 |
 | durable_state | 668 | 265 |
-| **all** | **1223** | **797** |
+| **all** | **1224** | **798** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -378,7 +378,7 @@ acts **Tamma itself** performs outside a turn.
 | `logging.rs` | `open_log`: 2 fs_write | none |
 | `mcp_servers.rs` | `save`: 3 fs_write | none [MCP.OAUTH.DISCONNECTED, MCP.OAUTH.STARTED, MCP.SERVER.ADDED, MCP.SERVER.DISABLED, MCP.SERVER.ENABLED, MCP.SERVER.REMOVED, …] |
 | `parent_watch.rs` | `unpublish_own_pid`: 1 fs_write | none |
-| `secrets.rs` | `create_private_dir`: 2 fs_write; `delete_once`: 2 fs_write; `remove`: 1 fs_write; `secure_dir`: 4 fs_write; `startup_sweep`: 3 fs_write; `write_delivery`: 1 fs_write; `write_owner_only`: 4 fs_write | none [SECRET.REQUEST.CLOSED, SECRET.REQUEST.OPENED, SECRET.STORE.COMPLETED, SECRET.STORE.FAILED] |
+| `secrets.rs` | `create`: 1 fs_write; `create_private_dir`: 2 fs_write; `delete_once`: 2 fs_write; `remove`: 1 fs_write; `secure_dir`: 4 fs_write; `startup_sweep`: 3 fs_write; `write_delivery`: 1 fs_write; `write_owner_only`: 4 fs_write | none [SECRET.REQUEST.CLOSED, SECRET.REQUEST.OPENED, SECRET.STORE.COMPLETED, SECRET.STORE.FAILED] |
 | `secrets/targets.rs` | `restore`: 1 fs_write; `write`: 4 fs_write | none |
 | `storage/walk.rs` | `remove_item`: 3 fs_write; `truncate_log`: 1 fs_write | (event via helper) |
 

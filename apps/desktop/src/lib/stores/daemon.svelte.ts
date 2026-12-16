@@ -1498,7 +1498,12 @@ export class DaemonStore {
       id,
       projectId: sOrNull(o["project_id"]) ?? existing?.projectId ?? "default",
       title: plainDecisionTitle(rawTitle, existing),
-      summary: plainDecisionSummary(sOrNull(o["summary"]) ?? existing?.summary ?? "", existing),
+      // A command card's local text (its paths shown) is only in Desktop's own inbox read; the
+      // task's `summary` is the copy that may leave this computer.
+      summary: plainDecisionSummary(
+        sOrNull(subject["local_summary"]) ?? sOrNull(o["summary"]) ?? existing?.summary ?? "",
+        existing,
+      ),
       url: existing?.url ?? "",
       status: state === "pending" ? "pending" : "decided",
       at: Number.isNaN(createdAt) ? (existing?.at ?? Date.now()) : createdAt,

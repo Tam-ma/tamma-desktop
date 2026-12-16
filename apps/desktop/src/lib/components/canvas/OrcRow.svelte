@@ -16,7 +16,9 @@
   import { codingStatusLines, limitsWaitNow, limitsWaitText, plainDecisionTitle, runApprovalCount, runChipText } from "../../stores/projection";
   import { ui } from "../../stores/ui.svelte";
   import { formatStatusLabel } from "../../workflows/completion";
+  import { tammaAi } from "../../brain/brain.svelte";
   import AgentMessageBubble from "./AgentMessageBubble.svelte";
+  import BrainWaitCard from "./BrainWaitCard.svelte";
   import AgentMessageRow from "./AgentMessageRow.svelte";
   import InterventionCard from "./InterventionCard.svelte";
   import PeerMessageRow from "./PeerMessageRow.svelte";
@@ -42,6 +44,17 @@
     });
   /** The wait as it stands now: the accounts' live limits win over what the event said. */
   const liveWait = (w: LimitsWait): LimitsWait => limitsWaitNow(w, usage.accounts);
+  /** The open questions of the Tamma AI run this note says is paused: answered here, in the
+   *  thread, as well as in Settings. They live in memory only (`brain_run_pending`). */
+  const runWaits = $derived(
+    item.kind === "message" && item.brainRunId ? tammaAi.waits.filter((w) => w.runId === item.brainRunId) : [],
+  );
+  let now = $state(Date.now());
+  $effect(() => {
+    if (runWaits.length === 0) return;
+    const t = setInterval(() => (now = Date.now()), 1000);
+    return () => clearInterval(t);
+  });
   let actionText = $state("");
   let busy = $state(false);
   async function openAction() {
@@ -131,6 +144,11 @@
     {:else}
       <MarkdownText class="thread-measure" text={item.text} streaming={item.streaming} />
     {/if}
+    {#each runWaits as wait (wait.runId + "/" + wait.waitId)}
+      <div class="thread-measure" data-testid="thread-brain-wait">
+        <BrainWaitCard {wait} {now} onRespond={(choice, answer) => tammaAi.respond(wait, choice, answer)} />
+      </div>
+    {/each}
     <span class="mt-0.5 block text-2xs text-faint opacity-0 transition-opacity duration-150 group-hover:opacity-100">{time(item.at)}</span>
   </article>
 {:else if item.kind === "agent_sent" || item.kind === "agent_wait"}
