@@ -779,4 +779,16 @@ fn a_command_card_never_hides_the_end_of_a_command() {
         "{summary}"
     );
     assert!(summary.contains("Do not allow it unless"), "{summary}");
+    // Characters a person cannot see show as escapes, never dropped or hidden; a no-break
+    // space (one word to the shell) is not shown as a word break.
+    let sneaky = "node t.js\u{200B}\u{202E}; node\u{00A0}evil.js\u{0007}";
+    let summary = shell_card_summary(sneaky, "shell.run.local", &[]);
+    for escaped in [
+        "\\u{200B}",
+        "\\u{202E}",
+        "node\\u{00A0}evil.js",
+        "\\u{0007}",
+    ] {
+        assert!(summary.contains(escaped), "{escaped}: {summary}");
+    }
 }

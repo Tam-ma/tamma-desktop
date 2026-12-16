@@ -2265,21 +2265,63 @@ fn shell_command_text(command: &serde_json::Value) -> String {
     }
 }
 
+/// True for a character a person cannot see or that changes how text reads: controls
+/// (except line breaks and tabs), Unicode format characters (zero-width, BiDi controls, soft
+/// hyphen, tags …) and whitespace other than ASCII space.
+fn invisible(c: char) -> bool {
+    (c.is_control() && c != '\n' && c != '\t')
+        || (c.is_whitespace() && !c.is_ascii())
+        || matches!(
+            u32::from(c),
+            0x00AD
+                | 0x034F
+                | 0x061C
+                | 0x115F..=0x1160
+                | 0x17B4..=0x17B5
+                | 0x180B..=0x180F
+                | 0x200B..=0x200F
+                | 0x202A..=0x202E
+                | 0x2060..=0x206F
+                | 0x3164
+                | 0xFE00..=0xFE0F
+                | 0xFEFF
+                | 0xFFA0
+                | 0xFFF0..=0xFFFB
+                | 0x1D173..=0x1D17A
+                | 0xE0000..=0xE0FFF
+        )
+}
+
+/// `text` with every [`invisible`] character written as a visible escape (`\u{200B}`), so
+/// what the card shows is what the shell gets, nothing dropped or hidden.
+fn escape_invisible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if invisible(c) {
+            out.push_str(&format!("\\u{{{:04X}}}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// `text` with each run of spaces and tabs as one space and each run of line breaks as one,
-/// so padding never pushes part of a command out of the person's view.
+/// so padding never pushes part of a command out of the person's view. Only ASCII spaces,
+/// tabs and line breaks are left to collapse ([`escape_invisible`] wrote every other).
 fn collapse_whitespace(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut pending: Option<char> = None;
-    for c in text.trim().chars() {
-        if c == '\n' || c == '\r' {
-            pending = Some('\n');
-        } else if c.is_whitespace() {
-            pending = pending.or(Some(' '));
-        } else {
-            if let Some(gap) = pending.take() {
-                out.push(gap);
+    for c in text.trim_matches([' ', '\t', '\n']).chars() {
+        match c {
+            '\n' => pending = Some('\n'),
+            ' ' | '\t' => pending = pending.or(Some(' ')),
+            _ => {
+                if let Some(gap) = pending.take() {
+                    out.push(gap);
+                }
+                out.push(c);
             }
-            out.push(c);
         }
     }
     out
@@ -2287,16 +2329,17 @@ fn collapse_whitespace(text: &str) -> String {
 
 /// What the card of a Tamma AI step's command says when it asks the person: the command, with
 /// secret-shaped values, personal details and local paths hidden (as history text is), and why
-/// it is theirs to allow. It says when values were hidden, and a command too long to show
-/// whole says so and how much is missing: the person is never shown part of a command as if it
-/// were all of it. Without this the card repeated its title and the person approved blind
-/// (benchmark cmp8).
+/// it is theirs to allow. Invisible characters show as escapes; it says when values were
+/// hidden, and a command too long to show whole says so and how much is missing: the person is
+/// never shown part of a command as if it were all of it. Without this the card repeated its
+/// title and the person approved blind (benchmark cmp8).
 fn shell_card_summary(command: &str, action: &str, confirmed: &[Vec<String>]) -> String {
-    let plain = collapse_whitespace(command);
-    let scrubbed = tamma_core::redact::sanitize_history_text(&plain, usize::MAX);
-    let hidden = scrubbed != plain;
-    let total = scrubbed.chars().count();
-    let shown: String = scrubbed.chars().take(MAX_CARD_COMMAND_CHARS).collect();
+    let visible = escape_invisible(command);
+    let scrubbed = tamma_core::redact::sanitize_history_text(&visible, usize::MAX);
+    let hidden = scrubbed != visible;
+    let plain = collapse_whitespace(&scrubbed);
+    let total = plain.chars().count();
+    let shown: String = plain.chars().take(MAX_CARD_COMMAND_CHARS).collect();
     let mut notes = Vec::new();
     if total > MAX_CARD_COMMAND_CHARS {
         notes.push(format!(
