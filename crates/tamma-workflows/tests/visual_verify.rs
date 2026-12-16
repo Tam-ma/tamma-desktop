@@ -366,6 +366,22 @@ const CONSOLE_ERROR_HTML: &str = r##"<!doctype html>
 </body>
 </html>"##;
 
+const MISSING_SCRIPT_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Missing Script Fixture</title>
+  <style>
+    body { margin: 0; padding: 24px; background: #ffffff; color: #111111; font-family: sans-serif; }
+  </style>
+</head>
+<body>
+  <h1>Missing Script Page</h1>
+  <p>Clean layout, missing external script.</p>
+  <script src="/missing.js"></script>
+</body>
+</html>"##;
+
 /// Serializes real headless Chrome integration tests so parallel test threads do not launch
 /// multiple Chromium browser process trees simultaneously against a loaded CI runner.
 ///
@@ -551,6 +567,11 @@ fn serve_fixture(mut stream: TcpStream) {
             "200 OK",
             "text/html; charset=utf-8",
             CONSOLE_ERROR_HTML.as_bytes(),
+        ),
+        "/missing-script" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            MISSING_SCRIPT_HTML.as_bytes(),
         ),
         "/pixel.png" => ("200 OK", "image/png", TINY_PNG),
         "/favicon.ico" => ("204 No Content", "image/x-icon", b""),
@@ -1480,6 +1501,140 @@ fn fake_broker_null_origins_never_compare_as_same_origin() {
     );
 }
 
+#[test]
+fn fake_broker_console_error_findings_include_scrubbed_urls_and_network_fallback() {
+    use tamma_computer_use::browser::backend::{ConsoleEntry, NetworkEntry};
+    let (h, repo) = Harness::new().with_git();
+    let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake.set_console(vec![
+        ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                .into(),
+            url: Some(
+                "http://alice:pw-secret@127.0.0.1:4173/missing.js?token=tok-secret&v=1#access_token=frag-secret"
+                    .into(),
+            ),
+        },
+        ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                .into(),
+            url: None,
+        },
+        ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: net::ERR_FAILED".into(),
+            url: None,
+        },
+        ConsoleEntry {
+            level: "error".into(),
+            text: "TypeError: widget state is undefined".into(),
+            url: None,
+        },
+    ]);
+    fake.set_network(vec![
+        NetworkEntry {
+            method: "GET".into(),
+            url: "http://127.0.0.1:4173/favicon.ico".into(),
+            status: 404,
+            resource_type: "other".into(),
+            request_headers: Vec::new(),
+        },
+        NetworkEntry {
+            method: "GET".into(),
+            url: "http://alice:pw-secret@127.0.0.1:4173/missing.js?token=tok-secret&v=1#access_token=frag-secret"
+                .into(),
+            status: 404,
+            resource_type: "script".into(),
+            request_headers: Vec::new(),
+        },
+        NetworkEntry {
+            method: "GET".into(),
+            url: "http://bob:pw2@127.0.0.1:4173/fallback.js?api_key=k-secret".into(),
+            status: 404,
+            resource_type: "script".into(),
+            request_headers: Vec::new(),
+        },
+        NetworkEntry {
+            method: "POST".into(),
+            url: "http://127.0.0.1:4173/api/save".into(),
+            status: 500,
+            resource_type: "fetch".into(),
+            request_headers: Vec::new(),
+        },
+        NetworkEntry {
+            method: "POST".into(),
+            url: "http://127.0.0.1:4173/api/unrelated".into(),
+            status: 502,
+            resource_type: "fetch".into(),
+            request_headers: Vec::new(),
+        },
+    ]);
+    let rt = fake_native_runtime(&h.base.join("native-console-url"), fake);
+    let h = h.with_native(rt);
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/c.txt", "c\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "CONSOLE-URL-1",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": "http://127.0.0.1:4173/",
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let vv = &s["outputs"]["visual_verify"];
+    let messages: Vec<&str> = vv["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["check"] == "console_errors")
+        .filter_map(|f| f["message"].as_str())
+        .collect();
+    assert_eq!(messages.len(), 4, "{messages:?}");
+    assert_eq!(
+        messages[0],
+        "[initial] console error: Failed to load resource: the server responded with a status of 404 (Not Found) — GET http://127.0.0.1:4173/missing.js?token=[REDACTED]&v=1#access_token=[REDACTED]"
+    );
+    assert_eq!(
+        messages[1],
+        "[initial] console error: Failed to load resource: the server responded with a status of 404 (Not Found) — GET http://127.0.0.1:4173/fallback.js?api_key=[REDACTED]"
+    );
+    assert_eq!(
+        messages[2],
+        "[initial] console error: Failed to load resource: net::ERR_FAILED — POST http://127.0.0.1:4173/api/save (500)"
+    );
+    assert_eq!(
+        messages[3],
+        "[initial] console error: TypeError: widget state is undefined"
+    );
+    let joined = messages.join("\n");
+    for leaked in [
+        "pw-secret",
+        "tok-secret",
+        "frag-secret",
+        "pw2",
+        "k-secret",
+        "favicon.ico",
+    ] {
+        assert!(
+            !joined.contains(leaked),
+            "finding leaked {leaked}: {joined}"
+        );
+    }
+}
+
 // =========================================================================
 // Real headless Chrome integration tests
 // =========================================================================
@@ -2102,6 +2257,56 @@ fn console_error_detected_and_blocks_completion() {
     assert!(
         console_findings.contains("Widget failed to initialize"),
         "console error text must be captured in findings: {console_findings}"
+    );
+}
+
+#[test]
+fn headless_missing_script_404_finding_names_the_missing_url() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    let server = FixtureServer::start();
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/missing.txt", "missing\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "UI-MISSING-JS",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": server.url("/missing-script"),
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+
+    let vv = &s["outputs"]["visual_verify"];
+    assert_chrome_ran(vv);
+    assert_eq!(vv["checks"]["console_errors"]["passed"], false, "{vv}");
+    let console_findings: String = vv["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["check"] == "console_errors")
+        .filter_map(|f| f["message"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        console_findings.contains("/missing.js"),
+        "404 console finding must name /missing.js: {console_findings}"
+    );
+    assert!(
+        console_findings.contains("GET http://127.0.0.1:"),
+        "404 console finding should include method and URL: {console_findings}"
     );
 }
 

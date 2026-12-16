@@ -123,6 +123,7 @@ const GENERIC_NAMES: &[&str] = &[
     "wait",
     "with",
     "write",
+    "write_all",
 ];
 
 /// A function's own name and every name it calls.
@@ -490,6 +491,17 @@ fn an_instrumented_site_that_loses_its_event_fails() {
     );
     let found = check("", &in_sql);
     assert!(found.iter().any(|f| f.contains("new spawn")), "{found:?}");
+}
+
+#[test]
+fn a_helper_named_like_a_common_method_does_not_credit_its_namesakes() {
+    // An emitting helper called `write_all` (as the docs writer once was) must not make every
+    // `file.write_all(..)` count as recorded.
+    let text = "fn write_all(s: &S) { s.store.append(AppendRequest::events(vec![e])); }\n\
+                fn save(p: &Path) {\n    let mut f = std::fs::File::create(p).unwrap();\n    f.write_all(b\"x\").unwrap();\n}\n";
+    let found = check("", text);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("save: new fs_write"), "{found:?}");
 }
 
 #[test]

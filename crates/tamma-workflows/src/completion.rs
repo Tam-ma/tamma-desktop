@@ -1384,6 +1384,50 @@ fn plan_tasks_of(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
         .unwrap_or_default())
 }
 
+/// The run's committed change: the `implement` stage's output, or, only in a run whose sole
+/// repository change is a docs step (`adl.spec`), that step's commit. Both carry the same
+/// `head`, `base_branch` and `base_oid` fields, so the landing checks read either one.
+pub(crate) fn change_output(wf: &WorkflowRow) -> &Value {
+    if let Some(found) = wf.outputs.get("implement") {
+        return found;
+    }
+    if !is_docs_only_definition(wf) {
+        return &Value::Null;
+    }
+    wf.graph
+        .iter()
+        .rev()
+        .find_map(|s| match s {
+            StageDef::Local {
+                stage_id,
+                op: crate::repo_hygiene::LocalOp::WriteDocs,
+            } => wf.outputs.get(stage_id),
+            _ => None,
+        })
+        .unwrap_or(&Value::Null)
+}
+
+/// A run whose only repository change is documents Tamma wrote from accepted lifecycle
+/// documents: no code stage, and a docs step. Its review is the document reviews, not a
+/// diff review.
+fn is_docs_only_definition(wf: &WorkflowRow) -> bool {
+    let docs = wf.graph.iter().any(|s| {
+        matches!(
+            s,
+            StageDef::Local {
+                op: crate::repo_hygiene::LocalOp::WriteDocs,
+                ..
+            }
+        )
+    });
+    docs && !wf.graph.iter().any(|s| {
+        matches!(
+            s,
+            StageDef::Implement { .. } | StageDef::VisualVerify { .. } | StageDef::Cloud { .. }
+        )
+    })
+}
+
 fn is_read_only_definition(wf: &WorkflowRow) -> bool {
     !wf.graph.iter().any(|s| {
         matches!(
@@ -2157,6 +2201,7 @@ impl Workflows {
     }
 
     fn check_asked_items(&self, wf: &WorkflowRow, inputs: &AskInputs) -> Result<Option<AskRead>> {
+        self.wait_for_early_read(wf, inputs);
         let early = lock(&self.review_asks).remove(&wf.workflow_id);
         if let Some(read) = early.and_then(|read| read.ready(inputs)) {
             return Ok(Some(read));
@@ -2174,6 +2219,29 @@ impl Workflows {
             self.cfg.ports.chat.as_ref(),
             self.ask_request(wf, inputs, key)?,
         ))
+    }
+
+    /// The read review started on this same change is usually well under way when
+    /// push or a send-back needs it, so finishing it is quicker than starting again.
+    /// Wait for it up to `early_read_wait`; after that it is stopped and a new read
+    /// starts, so a stuck read delays the check by at most that long.
+    fn wait_for_early_read(&self, wf: &WorkflowRow, inputs: &AskInputs) {
+        let running = lock(&self.review_asks)
+            .get(&wf.workflow_id)
+            .is_some_and(|ask| ask.inputs == *inputs && ask.result.get().is_none());
+        if !running {
+            return;
+        }
+        // Driver exit also signals errors and panics. Never hold the slot map or the
+        // database lock while waiting for a model turn.
+        let key = review_ask_key(&wf.workflow_id);
+        drop(
+            self.drive_done
+                .wait_timeout_while(lock(&self.driving), self.cfg.limits.early_read_wait, |d| {
+                    d.contains_key(&key)
+                })
+                .unwrap_or_else(|e| e.into_inner()),
+        );
     }
 
     /// Resolve the same check as push before committing a review send-back. A slow
@@ -3062,7 +3130,7 @@ impl Workflows {
     }
 
     fn verified_pr<'a>(&self, wf: &'a WorkflowRow) -> Option<&'a Value> {
-        let implementation = wf.outputs.get("implement").unwrap_or(&Value::Null);
+        let implementation = change_output(wf);
         let candidate = wf
             .outputs
             .get("merge")
@@ -3087,7 +3155,7 @@ impl Workflows {
             return None;
         }
         let receipt = wf.outputs.get("merge").unwrap_or(&Value::Null);
-        let implementation = wf.outputs.get("implement").unwrap_or(&Value::Null);
+        let implementation = change_output(wf);
         let repo = Path::new(wf.params["repo_path"].as_str()?);
         let ws = self.cfg.ports.workspace.as_ref()?;
         let git = ws.git();
@@ -3150,7 +3218,7 @@ impl Workflows {
         let mut evidence = BaseEvidence::default();
         let mut verify = || -> std::result::Result<(), String> {
             let receipt = wf.outputs.get("merge").unwrap_or(&Value::Null);
-            let implementation = wf.outputs.get("implement").unwrap_or(&Value::Null);
+            let implementation = change_output(wf);
             let missing = || "No verified merge into the requested base branch.".to_string();
             let repo = Path::new(wf.params["repo_path"].as_str().ok_or_else(missing)?);
             let ws = self.cfg.ports.workspace.as_ref().ok_or_else(missing)?;
@@ -3480,6 +3548,23 @@ impl Workflows {
             Err(format!(
                 "{open_comments} review comments still need a response."
             ))
+        } else if is_docs_only_definition(wf) {
+            // Its review is each reviewed document stage: a stage is accepted only after its
+            // reviews settle, so every reviewed stage must have an accepted document.
+            let unreviewed = wf.graph.iter().find_map(|s| match s {
+                StageDef::Lifecycle { spec, .. }
+                    if spec.reviewers > 0 && !wf.accepted.contains_key(&spec.stage_id) =>
+                {
+                    Some(spec.stage_id.clone())
+                }
+                _ => None,
+            });
+            match unreviewed {
+                None => Ok(()),
+                Some(stage) => Err(format!(
+                    "The {stage} document has not been reviewed and accepted."
+                )),
+            }
         } else if read_only {
             if !requires_review_in_graph || reviews.last().is_some_and(approved) {
                 Ok(())
@@ -3661,7 +3746,7 @@ impl Workflows {
                 ctx.texts.push(doc.clone());
             }
             let (base, mut base_tests) = self.base_evidence(wf, cheap_checks_ok, &ctx);
-            let implementation = wf.outputs.get("implement").unwrap_or(&Value::Null);
+            let implementation = change_output(wf);
             let pr = self.verified_pr(wf);
             landed = base.landed_local || base.pr_open || base.pr_merged;
             waiting_for_local_merge = base.waiting_for_local_merge;
@@ -4546,6 +4631,58 @@ mod tests {
             deliverable_stage_for(&wf),
             Some(("plan".to_owned(), DocumentTypeKey::Plan))
         );
+    }
+
+    #[test]
+    fn only_a_docs_only_run_reads_its_change_from_the_docs_step() {
+        let run = |definition: &str, extra_docs: bool, outputs: &[(&str, Value)]| {
+            let mut graph = crate::engine::definition(definition).unwrap().stages;
+            if extra_docs {
+                graph.push(StageDef::Local {
+                    stage_id: "docs".into(),
+                    op: crate::repo_hygiene::LocalOp::WriteDocs,
+                });
+            }
+            WorkflowRow {
+                workflow_id: "wf-1".into(),
+                definition_id: definition.into(),
+                definition_version: 1,
+                issue_id: "issue-1".into(),
+                project_id: "shop".into(),
+                correlation_id: "corr-1".into(),
+                status: "running".into(),
+                stage_index: graph.len(),
+                generation: 1,
+                dry_run: false,
+                params: json!({}),
+                graph,
+                accepted: Default::default(),
+                outputs: outputs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                    .collect(),
+                escalation: None,
+                occurrence_id: None,
+                created_at: "2026-06-01T12:00:00.000Z".into(),
+                updated_at: "2026-06-01T12:00:00.000Z".into(),
+            }
+        };
+        let docs = json!({"head": "d".repeat(40)});
+        let implement = json!({"head": "i".repeat(40)});
+        // The spec flow: its change is the docs commit.
+        let spec = run("adl.spec", false, &[("docs", docs.clone())]);
+        assert!(is_docs_only_definition(&spec));
+        assert_eq!(change_output(&spec), &docs);
+        // A coding flow that also writes docs: never the docs commit, only implement's.
+        let both = run("adl.issue-to-pr", true, &[("docs", docs.clone())]);
+        assert!(!is_docs_only_definition(&both));
+        assert_eq!(change_output(&both), &Value::Null);
+        let both = run(
+            "adl.issue-to-pr",
+            true,
+            &[("docs", docs), ("implement", implement.clone())],
+        );
+        assert_eq!(change_output(&both), &implement);
     }
 
     fn local_ready_run() -> WorkflowRow {
