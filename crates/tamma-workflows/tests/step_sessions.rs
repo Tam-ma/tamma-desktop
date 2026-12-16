@@ -142,6 +142,8 @@ fn every_workflow_step_starts_a_fresh_session_and_the_report_resumes_the_edits()
             action: "green".into(),
             routing_role: "implementer".into(),
             prompt: "Make the tests pass.".into(),
+            resume_session: None,
+            resume_prompt: None,
             approval_policy: Default::default(),
         })
         .unwrap();
@@ -170,5 +172,130 @@ fn every_workflow_step_starts_a_fresh_session_and_the_report_resumes_the_edits()
     assert!(
         report.native_thread_id.is_some(),
         "the report resumes the edits' session"
+    );
+}
+
+#[test]
+fn same_stage_dev_retry_resumes_native_session_with_delta_prompt_and_falls_back_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = ScriptedFactory::new();
+    let mut config = HubConfig::new(dir.path().join("providers"));
+    config.factory = factory.clone();
+    config.clock = Arc::new(SystemClock);
+    config.ambient = AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+    let hub = Arc::new(
+        ProviderHub::open(
+            config,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    hub.register(spec(json!({
+        "instance_id": "a", "driver": "claude", "account": "a@example.com",
+        "account_home": "isolated", "display_name": "Tool", "models": ["m"],
+    })))
+    .unwrap();
+    hub.set_chain(spec(json!({"chain": {
+        "id": "implementer", "scope": {"role": "implementer"},
+        "entries": [{"instance_id": "a", "model": "m"}],
+    }})))
+    .unwrap();
+    let turns = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
+    let agent = HubAgent::new(hub.clone(), turns.clone());
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let worktree = tamma_core::paths::canonicalize(&worktree).unwrap();
+
+    // First red attempt starts a fresh session and returns its native_thread_id.
+    let first = agent
+        .turn(&DevTurn {
+            work_stage: None,
+            op_id: "red-1".into(),
+            workflow_id: WF.into(),
+            project_id: "proj".into(),
+            cwd: Some(worktree.clone()),
+            kind: Kind::Coding,
+            stage: "red".into(),
+            role: "tester".into(),
+            action: "write-tests".into(),
+            routing_role: "implementer".into(),
+            prompt: "FULL_INITIAL_RED_PROMPT".into(),
+            resume_session: None,
+            resume_prompt: None,
+            approval_policy: Default::default(),
+        })
+        .unwrap();
+    let session = first.native_thread_id.expect("native thread id recorded");
+    let account = first.provider_instance_id.expect("account id recorded");
+
+    // Immediate red retry (e.g. after old_test_broke) resumes that native session with the delta prompt.
+    agent
+        .turn(&DevTurn {
+            work_stage: None,
+            op_id: "red-2".into(),
+            workflow_id: WF.into(),
+            project_id: "proj".into(),
+            cwd: Some(worktree.clone()),
+            kind: Kind::Coding,
+            stage: "red".into(),
+            role: "tester".into(),
+            action: "write-tests".into(),
+            routing_role: "implementer".into(),
+            prompt: "FULL_FALLBACK_RED_PROMPT".into(),
+            resume_session: Some((account.clone(), session.clone())),
+            resume_prompt: Some("DELTA_OLD_TEST_BROKE_FIX".into()),
+            approval_policy: Default::default(),
+        })
+        .unwrap();
+
+    // Stale/unavailable session falls back cleanly to a fresh session with the full prompt.
+    agent
+        .turn(&DevTurn {
+            work_stage: None,
+            op_id: "red-3".into(),
+            workflow_id: WF.into(),
+            project_id: "proj".into(),
+            cwd: Some(worktree),
+            kind: Kind::Coding,
+            stage: "red".into(),
+            role: "tester".into(),
+            action: "write-tests".into(),
+            routing_role: "implementer".into(),
+            prompt: "FULL_FALLBACK_AFTER_STALE".into(),
+            resume_session: Some((account, "stale-nonexistent-session".into())),
+            resume_prompt: Some("DELTA_SHOULD_NOT_RUN".into()),
+            approval_policy: Default::default(),
+        })
+        .unwrap();
+
+    let requests = factory.account("a").requests();
+    assert_eq!(requests.len(), 3, "{requests:#?}");
+    assert!(requests[0].native_thread_id.is_none());
+    assert!(
+        requests[0].input.contains("FULL_INITIAL_RED_PROMPT"),
+        "{}",
+        requests[0].input
+    );
+    assert_eq!(
+        requests[1].native_thread_id.as_deref(),
+        Some(session.as_str()),
+        "same-stage retry must resume the previous attempt's native session"
+    );
+    assert!(
+        requests[1].input.contains("DELTA_OLD_TEST_BROKE_FIX")
+            && !requests[1].input.contains("FULL_FALLBACK_RED_PROMPT"),
+        "{}",
+        requests[1].input
+    );
+    assert!(
+        requests[2].native_thread_id.is_none(),
+        "unavailable session must fall back to a fresh session"
+    );
+    assert!(
+        requests[2].input.contains("FULL_FALLBACK_AFTER_STALE")
+            && !requests[2].input.contains("DELTA_SHOULD_NOT_RUN"),
+        "{}",
+        requests[2].input
     );
 }

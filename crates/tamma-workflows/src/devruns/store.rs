@@ -469,6 +469,18 @@ pub struct ApprovedRedChange {
     pub reason: String,
 }
 
+/// The native provider session that just ran an editing coding stage (`red`, `green`, or
+/// `refactor`), so an immediate retry of that same stage can resume it with a concise delta
+/// prompt instead of starting cold and re-reading the codebase from scratch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageSession {
+    pub stage: String,
+    pub provider_instance_id: String,
+    pub native_thread_id: String,
+    #[serde(default)]
+    pub model: String,
+}
+
 /// What a run keeps on this computer besides its documents: the closed values the UI shows
 /// and the local text the next stages need. Never sent, never in events.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -695,6 +707,10 @@ pub struct Facts {
     /// The agent's shell failures in a row, across turns (see [`super::shell`]).
     #[serde(default)]
     pub shell_failures: Vec<super::shell::ShellFailure>,
+    /// Native session of the last completed editing coding turn (`red`, `green`, `refactor`)
+    /// so an immediate same-stage retry can resume it cleanly instead of starting cold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_stage_session: Option<StageSession>,
     // --- both ---
     /// Who wrote the run's turns, as stored before the kinds of model were named:
     /// (provider instance, a model of unnamed kind). Read for the accounts only; their models

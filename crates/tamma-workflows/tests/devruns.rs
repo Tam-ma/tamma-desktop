@@ -12191,3 +12191,83 @@ fn missing_baseline_blob_escalates_instead_of_reaching_red_review() {
         "must never reach red_review when baseline blobs are unavailable"
     );
 }
+
+/// Speed fix: an immediate same-stage retry (`red -> red` after `old_test_broke`, or
+/// `green -> green` after a test failure) carries `resume_session` + a concise `resume_prompt`
+/// instead of forcing a cold session re-read, while cross-stage transitions (`red -> green`,
+/// `green -> refactor`, `verify -> self_review`) always start fresh (`resume_session: None`).
+#[test]
+fn red_retry_after_old_test_broke_resumes_same_stage_session_and_next_stage_starts_fresh() {
+    const EXISTING: &str = "test('existing_ok', () => {});\n";
+    const NEW_RED: &str = "test('ac1_move', () => {});\n";
+    const BASELINE_OUT: &str =
+        "test existing_ok ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored;\n";
+    const RED_OLD_BROKE_OUT: &str = "test existing_ok ... FAILED\ntest ac1_move ... FAILED\n\nfailures:\n    existing_ok\n    ac1_move\n\ntest result: FAILED. 0 passed; 2 failed; 0 ignored;\n";
+    const RED_OK_OUT: &str = "test existing_ok ... ok\ntest ac1_move ... FAILED\n\nfailures:\n    ac1_move\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored;\n";
+    const PASS2_OUT: &str =
+        "test existing_ok ... ok\ntest ac1_move ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored;\n";
+
+    let f = fx();
+    let wf = f.open();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/existing.test.js"), EXISTING).unwrap();
+    git(&f.repo, &["add", "-A"]);
+    git(&f.repo, &["commit", "-q", "--no-verify", "-m", "existing"]);
+
+    design_ok(&f.agent);
+    // Red attempt 1 breaks an existing test (`old_test_broke`).
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red 1.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/move.test.js", NEW_RED)],
+    );
+    // Red attempt 2 retries the exact same stage -> should resume red attempt 1's session.
+    f.agent.on(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red 2.", "checks": ok_checks_coding(coding::RED)}),
+    );
+    script_coding_rest(&f.agent, 1);
+
+    f.runner.push(0, BASELINE_OUT); // baseline before red
+    f.runner.push(101, RED_OLD_BROKE_OUT); // red 1 -> old_test_broke
+    f.runner.push(0, BASELINE_OUT); // baseline rerun confirms existing_ok passes at baseline
+    f.runner.push(101, RED_OK_OUT); // red 2 -> accepted
+    f.runner.push(0, PASS2_OUT); // green
+    f.runner.push(0, PASS2_OUT); // refactor
+    f.runner.push(0, PASS2_OUT); // verify
+
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed");
+
+    let calls = f.agent.calls();
+    let reds: Vec<_> = calls.iter().filter(|c| c.stage == coding::RED).collect();
+    assert_eq!(reds.len(), 2, "expected 2 red attempts");
+    assert!(reds[0].resume_session.is_none());
+    assert!(reds[0]
+        .prompt
+        .contains("Keep failing tests lean and isolated"));
+    assert!(
+        reds[1].resume_session.is_some(),
+        "red retry must carry the prior red attempt's session for resumption"
+    );
+    let delta = reds[1]
+        .resume_prompt
+        .as_deref()
+        .expect("red retry must carry a concise delta prompt");
+    assert!(delta.contains("Continuing your previous attempt on this same stage"));
+    assert!(
+        delta.len() < reds[1].prompt.len(),
+        "delta prompt ({}) should be shorter than full prompt ({})",
+        delta.len(),
+        reds[1].prompt.len()
+    );
+    // Moving to `green` (and later stages) always starts a fresh session.
+    let green = calls.iter().find(|c| c.stage == coding::GREEN).unwrap();
+    assert!(
+        green.resume_session.is_none(),
+        "cross-stage transition to green must start fresh"
+    );
+}

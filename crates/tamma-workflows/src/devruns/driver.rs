@@ -3485,6 +3485,27 @@ impl Workflows {
                 prompt.push_str(&note);
             }
         }
+        let (resume_session, resume_prompt) = if kind == Kind::Coding
+            && matches!(
+                stage.as_str(),
+                coding::RED | coding::GREEN | coding::REFACTOR
+            )
+            && facts.root_cause.is_none()
+        {
+            match facts
+                .last_stage_session
+                .as_ref()
+                .filter(|s| s.stage == stage)
+            {
+                Some(s) => (
+                    Some((s.provider_instance_id.clone(), s.native_thread_id.clone())),
+                    Some(stages::retry_prompt(kind, &stage, &brief, &inp)),
+                ),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
         let turn = DevTurn {
             op_id,
             workflow_id: work_id,
@@ -3501,6 +3522,8 @@ impl Workflows {
             action,
             routing_role: stages::routing_role(kind, &stage).into(),
             prompt,
+            resume_session,
+            resume_prompt,
             approval_policy,
         };
         let agent = self.cfg.ports.dev_agent.clone().ok_or_else(|| {
@@ -3652,6 +3675,29 @@ impl Workflows {
                 facts.turn_authors.push(author);
             }
         }
+        // Keep the native provider session for an immediate retry of this same editing stage
+        // (`red`, `green`, `refactor`). Cross-stage transitions, reviews, and stopped turns clear
+        // it so every new stage starts fresh.
+        facts.last_stage_session = if !stopped
+            && kind == Kind::Coding
+            && matches!(
+                stage.as_str(),
+                coding::RED | coding::GREEN | coding::REFACTOR
+            ) {
+            reply
+                .provider_instance_id
+                .as_ref()
+                .zip(reply.native_thread_id.as_ref())
+                .map(
+                    |(provider_instance_id, native_thread_id)| store::StageSession {
+                        stage: stage.clone(),
+                        provider_instance_id: provider_instance_id.clone(),
+                        native_thread_id: native_thread_id.clone(),
+                    },
+                )
+        } else {
+            None
+        };
         // The values the flows trust: measured here (a stopped turn left nothing to measure).
         match kind {
             _ if stopped => {
@@ -5963,6 +6009,12 @@ impl Workflows {
                     // Past red/session (accepted, or a revision that adds no tests), nothing is refused.
                     if !matches!(stage_id.as_str(), coding::RED | coding::SESSION) {
                         data.facts.red_refused = None;
+                    }
+                    if moved {
+                        // Moving to a different stage never resumes an earlier stage's session.
+                        if stage_id != row.stage {
+                            data.facts.last_stage_session = None;
+                        }
                     }
                     row.stage = stage_id;
                     row.step_seq = step_seq;

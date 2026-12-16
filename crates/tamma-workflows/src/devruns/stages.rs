@@ -44,6 +44,14 @@ pub struct DevTurn {
     /// The provider routing role (`implementer` for stages that edit files).
     pub routing_role: String,
     pub prompt: String,
+    /// When retrying the exact same editing stage (`red`, `green`, or `refactor`), the
+    /// `(provider_instance_id, native_thread_id)` to resume instead of starting a cold session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_session: Option<(String, String)>,
+    /// Concise delta prompt used when `resume_session` succeeds; `prompt` stays the full
+    /// self-contained fallback prompt if the session cannot be resumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_prompt: Option<String>,
     #[serde(default)]
     pub approval_policy: tamma_providers::approvals::ReadPolicy,
 }
@@ -53,6 +61,8 @@ pub struct DevTurn {
 pub struct DevReply {
     pub raw: String,
     pub provider_instance_id: Option<String>,
+    /// Native provider session id (`native_thread_id`) for same-stage retry resumption.
+    pub native_thread_id: Option<String>,
     /// The turn's models by kind; only `models.reported` is the model that ran.
     pub models: crate::ports::TurnModels,
     /// The shell commands the turn ran (see [`super::shell`]).
@@ -333,6 +343,7 @@ impl DevAgent for ScriptedDevAgent {
         Ok(DevReply {
             raw: next.reply.to_string(),
             provider_instance_id: Some("scripted-dev-agent".into()),
+            native_thread_id: Some(format!("scripted-{}", turn.op_id)),
             models: Default::default(),
             shell: next.shell,
         })
@@ -738,6 +749,9 @@ pub fn prompt(
                 context.push_str(
                     "\n### Existing behaviour contract\nKeep all existing behaviour and existing passing test assertions unchanged unless the requirements explicitly ask to change them, and leave existing tracked test files untouched during `red` (editing an existing test in `red` breaks it against unmodified base code and causes `old_test_broke`). Never write a new test that contradicts an existing passing test for an unrequested behaviour change. When the requirements explicitly ask to change an existing behaviour covered by an existing test, write the new failing test for the requested behaviour in `red` (leaving the old test untouched so it passes on base code) and update the superseded existing test in `green` with a `red_change_reason` citing that requirement so `red_review` can approve and record it.\n",
                 );
+                context.push_str(
+                    "\n### Keep failing tests lean and isolated\nWrite concise, focused, fast in-process failing tests matching the project's existing test style — focused tests per acceptance criterion (one where sufficient, or several when an acceptance criterion has distinct scenarios, edge cases, or failure paths) rather than sprawling boilerplate. Isolate test state/data so existing tests keep passing (breaking an existing test refuses red with `old_test_broke` and forces a retry). Keep `document` to a brief list of the tests added; the test code itself lives in the project's test files.\n",
+                );
             }
             _ => {}
         }
@@ -884,6 +898,41 @@ pub fn prompt(
         p.push_str(&guidance_mapping(kind, stage));
     }
     crate::role_prompts::compose(role_prompt, p)
+}
+
+/// Concise delta prompt for an immediate same-stage retry (`red -> red`, `green -> green`,
+/// `refactor -> refactor`) resuming the previous attempt's native session: carries only the new
+/// revision brief, Tamma's latest test/lint output, the notes from the rejected attempt, and the
+/// reply contract so the model can fix the exact issue without re-reading the codebase cold.
+pub fn retry_prompt(kind: Kind, stage: &str, brief: &str, inp: &PromptInputs) -> String {
+    let mut p = String::from(
+        "Continuing your previous attempt on this same stage (your edits and the files you read are already in this session). Address only the refusal/failure below without re-reading unchanged files.\n\n",
+    );
+    p.push_str(brief.trim());
+    let f = &inp.facts;
+    if let Some(out) = &inp.test_output {
+        p.push_str(&format!(
+            "\n\n### Tamma's own test run\n{}\n",
+            fence("tamma-test-output", out)
+        ));
+    }
+    if let Some(out) = &inp.lint_output {
+        p.push_str(&format!(
+            "\n\n### Tamma's own lint run\n{}\n",
+            fence("tamma-lint-output", out)
+        ));
+    }
+    if let Some(n) = &f.notes {
+        p.push_str(&format!(
+            "\n\n### Notes from the last attempt\n{}\n",
+            fence("tamma-notes", n)
+        ));
+    }
+    p.push_str(&format!(
+        "\n\n## Reply\n\nWork in the current folder. Leave committing to Tamma. Reply with ONLY one JSON object:\n{}\n",
+        reply_contract(kind, stage, f.direct_fix_reason.is_some())
+    ));
+    p
 }
 
 /// What Tamma runs itself around a coding step, so the step does not run it again: the
