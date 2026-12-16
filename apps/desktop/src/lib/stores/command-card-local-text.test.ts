@@ -49,7 +49,7 @@ it("falls back to the shared summary and command when a task has no local text",
   expect(d?.command).toBe(sharedCmd);
 });
 
-it("projects subject.command from LAWH.DECISION.PUBLISHED before task inbox refresh", () => {
+it("projects subject.command and command_truncated from LAWH.DECISION.PUBLISHED before task inbox refresh", () => {
   const state = initialDaemonState();
   applyStoredEvents(state, [
     {
@@ -67,10 +67,18 @@ it("projects subject.command from LAWH.DECISION.PUBLISHED before task inbox refr
         summary: shared,
         source: "task",
         taskKind: "action",
-        subject: { kind: "action", id: "s1", action_key: "shell.run.local", command: sharedCmd },
+        subject: {
+          kind: "action",
+          id: "s1",
+          action_key: "shell.run.local",
+          command: `${sharedCmd}…`,
+          command_truncated: 19,
+        },
         options: [{ id: "accept", label: "Accept", recommended: true, votes: 0 }],
       },
     },
   ], false, []);
-  expect(state.decisions.find((x) => x.id === "task-cmd")?.command).toBe(sharedCmd);
+  const projected = state.decisions.find((x) => x.id === "task-cmd");
+  expect(projected?.command).toBe(`${sharedCmd}…`);
+  expect(projected?.commandTruncated).toBe(19);
 });

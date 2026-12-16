@@ -530,6 +530,8 @@ export interface LawhDecision {
   summary: string;
   /** The redacted command a command-approval gate wants to run (local paths shown on this computer). */
   command?: string;
+  /** Number of trailing characters omitted when `command` was cut to fit the display limit. */
+  commandTruncated?: number;
   url: string;
   status: "pending" | "decided";
   at: number;

@@ -7275,8 +7275,14 @@ impl Workflows {
             if let Some(cmd) = card.command_shared.filter(|s| !s.is_empty()) {
                 obj["command"] = json!(cmd);
             }
+            if card.command_shared_truncated > 0 {
+                obj["command_truncated"] = json!(card.command_shared_truncated);
+            }
             if let Some(cmd) = card.command_local.filter(|s| !s.is_empty()) {
                 obj[crate::tasks::LOCAL_COMMAND] = json!(cmd);
+            }
+            if card.command_local_truncated > 0 {
+                obj[crate::tasks::LOCAL_COMMAND_TRUNCATED] = json!(card.command_local_truncated);
             }
             obj
         });
@@ -11636,6 +11642,10 @@ pub struct CardSummary<'a> {
     pub local: &'a str,
     /// Redacted, bounded command for the gate event (`TASK.GATE.OPENED`) and shared subject.
     pub command_shared: Option<&'a str>,
+    /// Number of trailing characters omitted from `command_shared` (0 when shown in full).
+    pub command_shared_truncated: usize,
     /// Secrets-redacted command (with local paths shown) for Desktop's local card display.
     pub command_local: Option<&'a str>,
+    /// Number of trailing characters omitted from `command_local` (0 when shown in full).
+    pub command_local_truncated: usize,
 }

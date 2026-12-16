@@ -582,6 +582,14 @@ pub(crate) fn create_task(
     {
         opened["command"] = json!(cmd);
     }
+    if let Some(n) = t
+        .subject
+        .get("command_truncated")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+    {
+        opened["command_truncated"] = json!(n);
+    }
     ev("TASK.GATE.OPENED", opened)
         .tag("workflowId", &t.workflow_id)
         .tag("issueId", &t.issue_id)
@@ -647,12 +655,17 @@ pub const LOCAL_SUMMARY: &str = "local_summary";
 /// [`LOCAL_SUMMARY`]; events and remote reads carry `subject.command` (fully redacted).
 pub const LOCAL_COMMAND: &str = "local_command";
 
-/// A task's subject without its local-only fields ([`LOCAL_SUMMARY`], [`LOCAL_COMMAND`]).
+/// How many trailing characters were omitted from [`LOCAL_COMMAND`] (desktop-local only).
+pub const LOCAL_COMMAND_TRUNCATED: &str = "local_command_truncated";
+
+/// A task's subject without its local-only fields ([`LOCAL_SUMMARY`], [`LOCAL_COMMAND`],
+/// [`LOCAL_COMMAND_TRUNCATED`]).
 fn without_local_summary(subject: &Value) -> Value {
     let mut out = subject.clone();
     if let Some(o) = out.as_object_mut() {
         o.remove(LOCAL_SUMMARY);
         o.remove(LOCAL_COMMAND);
+        o.remove(LOCAL_COMMAND_TRUNCATED);
     }
     out
 }

@@ -2467,7 +2467,9 @@ pub(crate) struct CardText {
     pub(crate) local: String,
     pub(crate) shared: String,
     pub(crate) command_local: String,
+    pub(crate) command_local_truncated: usize,
     pub(crate) command_shared: String,
+    pub(crate) command_shared_truncated: usize,
 }
 
 impl CardText {
@@ -2477,23 +2479,32 @@ impl CardText {
             local: &self.local,
             command_shared: (!self.command_shared.is_empty())
                 .then_some(self.command_shared.as_str()),
+            command_shared_truncated: self.command_shared_truncated,
             command_local: (!self.command_local.is_empty()).then_some(self.command_local.as_str()),
+            command_local_truncated: self.command_local_truncated,
         }
     }
 }
 
-/// Formats one redacted command line (invisible characters escaped, whitespace collapsed, cut
-/// at `max_chars` with a clear suffix if longer).
-fn format_command_display(command: &str, redactor: fn(&str) -> String, max_chars: usize) -> String {
+/// Formats one redacted command line (invisible characters escaped, whitespace collapsed) so the
+/// returned text is at most `max_chars` Unicode scalar values, counting the language-neutral
+/// trailing ellipsis (`…`) inside the budget. Returns `(text, omitted_chars)`.
+fn format_command_display(
+    command: &str,
+    redactor: fn(&str) -> String,
+    max_chars: usize,
+) -> (String, usize) {
     let scrubbed = redactor(command);
     let plain = collapse_whitespace(&escape_invisible(&scrubbed));
     let total = plain.chars().count();
-    let shown: String = plain.chars().take(max_chars).collect();
-    if total > max_chars {
-        format!("{shown} [… not shown]")
-    } else {
-        shown
+    if total <= max_chars {
+        return (plain, 0);
     }
+    const ELLIPSIS: &str = "…";
+    let keep = max_chars.saturating_sub(ELLIPSIS.chars().count());
+    let mut shown: String = plain.chars().take(keep).collect();
+    shown.push_str(ELLIPSIS);
+    (shown, total - keep)
 }
 
 /// A command with only secret-shaped values hidden, read as the shell gets it.
@@ -2508,6 +2519,10 @@ fn redact_secrets(command: &str) -> String {
 /// of it. Without this the card repeated its title and the person approved blind (benchmark
 /// cmp8).
 fn shell_card_summary(command: &str, action: &str, confirmed: &[Vec<String>]) -> CardText {
+    let (command_local, command_local_truncated) =
+        format_command_display(command, redact_secrets, MAX_CARD_COMMAND_CHARS);
+    let (command_shared, command_shared_truncated) =
+        format_command_display(command, redact_command, MAX_GATE_COMMAND_CHARS);
     CardText {
         local: card_text(
             command,
@@ -2523,8 +2538,10 @@ fn shell_card_summary(command: &str, action: &str, confirmed: &[Vec<String>]) ->
             redact_command,
             "Values that look like secrets, personal details or local folders are hidden.",
         ),
-        command_local: format_command_display(command, redact_secrets, MAX_CARD_COMMAND_CHARS),
-        command_shared: format_command_display(command, redact_command, MAX_GATE_COMMAND_CHARS),
+        command_local,
+        command_local_truncated,
+        command_shared,
+        command_shared_truncated,
     }
 }
 
@@ -2554,6 +2571,7 @@ fn card_text(
     let checks: Vec<String> = confirmed
         .iter()
         .filter_map(|argv| shlex::try_join(argv.iter().map(String::as_str)).ok())
+        .map(|cmd| collapse_whitespace(&escape_invisible(&redactor(&cmd))))
         .collect();
     notes.push(match action {
         TEST_RUN => "It is one of this project's confirmed checks, and your automation level \

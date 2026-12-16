@@ -792,8 +792,9 @@ async fn a_step_command_card_shows_the_command_and_why_it_asks() {
     assert_eq!(opened["command"], "node t.js --only sort");
 }
 
-/// `TASK.GATE.OPENED` carries a redacted, sensibly bounded `command` (secrets and local paths
-/// hidden, long commands cut with `[… not shown]`).
+/// `TASK.GATE.OPENED` carries a redacted, bounded `command` (secrets, URL userinfo, quoted
+/// assignments, and local paths hidden; long commands cut with a language-neutral ellipsis
+/// counted inside the 500-char limit and an omitted-char count for localized UI messaging).
 #[test]
 fn gate_command_field_redacts_secrets_and_cuts_long_commands() {
     let token = ["sk", "-live-", "1234567890abcdef1234"].concat();
@@ -823,19 +824,105 @@ fn gate_command_field_redacts_secrets_and_cuts_long_commands() {
         "{}",
         card.command_local
     );
+    assert_eq!(card.command_shared_truncated, 0);
+    assert_eq!(card.command_local_truncated, 0);
 
+    // URL userinfo, single/double quoted assignments, and `export X=...` are all scrubbed.
+    let url_card = shell_card_summary(
+        "curl https://demo:example@localhost:8080/status",
+        "shell.run.local",
+        &[],
+    );
+    for text in [
+        &url_card.command_shared,
+        &url_card.command_local,
+        &url_card.shared,
+        &url_card.local,
+    ] {
+        assert!(!text.contains("demo:example"), "{text}");
+        assert!(!text.contains("demo"), "{text}");
+        assert!(!text.contains("example"), "{text}");
+        assert!(text.contains("localhost:8080/status"), "{text}");
+    }
+
+    let quoted_card = shell_card_summary(
+        "API_TOKEN='sample private value' export DB_PASSWORD=\"multi word phrase\" npm test",
+        "shell.run.local",
+        &[],
+    );
+    for text in [
+        &quoted_card.command_shared,
+        &quoted_card.command_local,
+        &quoted_card.shared,
+        &quoted_card.local,
+    ] {
+        assert!(!text.contains("sample"), "{text}");
+        assert!(!text.contains("private"), "{text}");
+        assert!(!text.contains("value"), "{text}");
+        assert!(!text.contains("multi"), "{text}");
+        assert!(!text.contains("word"), "{text}");
+        assert!(!text.contains("phrase"), "{text}");
+        assert!(text.contains("npm test"), "{text}");
+    }
+
+    // Confirmed check commands embedded in the shared explanation go through the same redactor.
+    let confirmed_token = ["ghp_", "abcd1234efgh5678ijkl9012mnop3456qrst"].concat();
+    let check_card = shell_card_summary(
+        "node t.js",
+        "shell.run.local",
+        &[argv(&[
+            "curl",
+            &format!("https://demo:example@localhost:8080/check?k={confirmed_token}"),
+            &local_path,
+        ])],
+    );
+    assert!(
+        !check_card.shared.contains("demo:example"),
+        "{}",
+        check_card.shared
+    );
+    assert!(
+        !check_card.shared.contains(&confirmed_token),
+        "{}",
+        check_card.shared
+    );
+    assert!(
+        !check_card.shared.contains(&local_path),
+        "{}",
+        check_card.shared
+    );
+    assert!(
+        !check_card.local.contains("demo:example"),
+        "{}",
+        check_card.local
+    );
+    assert!(
+        !check_card.local.contains(&confirmed_token),
+        "{}",
+        check_card.local
+    );
+
+    // Truncation counts its language-neutral ellipsis inside the 500-char limit and records
+    // how many characters were omitted instead of appending English text to the field.
     let long = format!("node t.js {}", "a ".repeat(400));
     let long_card = shell_card_summary(&long, "shell.run.local", &[]);
     assert!(
-        long_card.command_shared.ends_with(" [… not shown]"),
+        long_card.command_shared.ends_with('…'),
         "{}",
         long_card.command_shared
     );
     assert!(
-        long_card.command_shared.chars().count() <= MAX_GATE_COMMAND_CHARS + 20,
+        !long_card.command_shared.contains("not shown"),
+        "{}",
+        long_card.command_shared
+    );
+    assert_eq!(
+        long_card.command_shared.chars().count(),
+        MAX_GATE_COMMAND_CHARS,
         "len={}",
         long_card.command_shared.chars().count()
     );
+    assert!(long_card.command_shared_truncated > 0);
 }
 
 /// Shepherd review of #836: the person must see the paths a command acts on (`rm -rf <path>`,

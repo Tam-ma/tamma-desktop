@@ -1773,12 +1773,19 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const stepTitles = stringMap(p["stepTitles"]) ?? existing?.stepTitles;
       const normalizedTitle = plainDecisionTitle(title, { documentType: docType, documentBody: docBody });
       const command = existing?.command ?? (subject ? str(subject, "command") : null) ?? undefined;
+      const rawTruncated = subject ? num(subject, "command_truncated") : null;
+      const commandTruncated = existing?.command
+        ? existing.commandTruncated
+        : rawTruncated && rawTruncated > 0
+          ? rawTruncated
+          : undefined;
       const d: LawhDecision = {
         id,
         projectId,
         title: normalizedTitle,
         summary: plainDecisionSummary(str(p, "summary") ?? "", { documentBody: docBody }),
         ...(command ? { command } : {}),
+        ...(commandTruncated ? { commandTruncated } : {}),
         url: str(p, "url") ?? "",
         status: existing?.status ?? "pending",
         at: at(ev),
