@@ -243,7 +243,7 @@ impl Tracker {
     /// Deduplicates only consecutive identical destinations so a real change (e.g. Opus →
     /// Sonnet → Opus) always posts.
     pub(crate) fn restrictions_skipped(
-        &self,
+        &mut self,
         from: &AccountHealth,
         from_model: String,
         to: NamedAccount,
@@ -263,8 +263,15 @@ impl Tracker {
         };
         let key = key_of(&notice);
         let state = notice.state();
-        (self.last_restrictions_skipped.get(&key).map(String::as_str) != Some(state.as_str()))
-            .then_some(notice)
+        if self.last_restrictions_skipped.get(&key).map(String::as_str) == Some(state.as_str()) {
+            // The chat already shows this exact destination: drop any stale intermediate
+            // queued skip notice for this account so a later retry never overwrites it.
+            self.unposted_notices.retain(|n| {
+                !(matches!(n, ProviderNotice::RestrictionsSkipped { .. }) && key_of(n) == key)
+            });
+            return None;
+        }
+        Some(notice)
     }
 
     /// `notice` is in the chat (or the chat already says it): what the person now knows.
@@ -304,14 +311,14 @@ impl Tracker {
                 self.unposted.insert(key_of(notice));
             }
             ProviderNotice::RestrictionsSkipped { .. } => {
+                // Collapse the pending queue to the latest destination per account so rapid
+                // pre-chat switches (e.g. Opus -> Sonnet -> Opus) always land the chat on the
+                // current model rather than dropping a return to an earlier destination.
                 let key = key_of(notice);
-                let state = notice.state();
-                if !self
-                    .unposted_notices
-                    .iter()
-                    .any(|n| key_of(n) == key && n.state() == state)
-                    && self.unposted_notices.len() < 64
-                {
+                self.unposted_notices.retain(|n| {
+                    !(matches!(n, ProviderNotice::RestrictionsSkipped { .. }) && key_of(n) == key)
+                });
+                if self.unposted_notices.len() < 64 {
                     self.unposted_notices.push(notice.clone());
                 }
             }
@@ -322,6 +329,13 @@ impl Tracker {
     /// Pending one-shot notices waiting for a chat to exist so they can be posted.
     pub(crate) fn take_unposted_notices(&mut self) -> Vec<ProviderNotice> {
         std::mem::take(&mut self.unposted_notices)
+    }
+
+    /// Accounts with a pending health issue that has not been posted yet.
+    pub(crate) fn unposted_accounts(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.unposted.iter().cloned().collect();
+        ids.sort();
+        ids
     }
 
     /// Accounts to look at again: an issue was reported (to say when it is back) or is
@@ -401,12 +415,42 @@ fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
+/// Builds `(retry_notices, batch)` for one wakeup of [`run`]. Always flushes ALL pending
+/// unposted items — both restriction notices and pending health-issue accounts — on every
+/// signal so an unposted health warning is never starved by unrelated signals. On `Wake` or
+/// periodic `RECHECK`, also rechecks already-announced accounts for recovery.
+fn collect_wakeup(
+    tracker: &mut Tracker,
+    waiting: &mut Vec<Signal>,
+    signal: Option<Signal>,
+    recheck_due: bool,
+) -> (Vec<ProviderNotice>, Vec<Signal>) {
+    let mut batch = std::mem::take(waiting);
+    let retry_notices = tracker.take_unposted_notices();
+    let full_recheck = matches!(signal, Some(Signal::Wake) | None) || recheck_due;
+    let recheck_ids = if full_recheck {
+        tracker.to_recheck()
+    } else {
+        tracker.unposted_accounts()
+    };
+    batch.extend(recheck_ids.into_iter().map(|id| Signal::Account {
+        id,
+        switched_back: false,
+    }));
+    if let Some(s) = signal.filter(|s| *s != Signal::Wake) {
+        batch.push(s);
+    }
+    (retry_notices, batch)
+}
+
 fn run(slots: &Slots, rx: &Receiver<Signal>) {
     let mut tracker = Tracker::default();
     let mut hydrated = false;
     let mut waiting: Vec<Signal> = Vec::new();
+    let mut last_recheck = std::time::Instant::now();
     loop {
-        let signal = match rx.recv_timeout(RECHECK) {
+        let wait_for = RECHECK.saturating_sub(last_recheck.elapsed());
+        let signal = match rx.recv_timeout(wait_for) {
             Ok(s) => Some(s),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
@@ -432,17 +476,12 @@ fn run(slots: &Slots, rx: &Receiver<Signal>) {
                 Err(e) => tracing::warn!(error = %e, "could not read the provider notices told"),
             }
         }
-        let mut batch = std::mem::take(&mut waiting);
-        let retry_notices = tracker.take_unposted_notices();
-        match signal {
-            Some(Signal::Wake) | None => {
-                batch.extend(tracker.to_recheck().into_iter().map(|id| Signal::Account {
-                    id,
-                    switched_back: false,
-                }));
-            }
-            Some(s) => batch.push(s),
+        let recheck_due = last_recheck.elapsed() >= RECHECK;
+        if matches!(signal, Some(Signal::Wake) | None) || recheck_due {
+            last_recheck = std::time::Instant::now();
         }
+        let (retry_notices, batch) =
+            collect_wakeup(&mut tracker, &mut waiting, signal, recheck_due);
         for notice in retry_notices {
             post(&mut tracker, &wf, &notice);
         }
@@ -1025,7 +1064,7 @@ mod tests {
         assert_eq!(retry, vec![notice.clone()]);
 
         // Once a chat exists and posting succeeds, `record_posted` clears any queued copy and
-        // activates the debounce window.
+        // dedupes consecutive identical destinations.
         t.not_posted(&notice);
         t.record_posted(&notice, 10_000);
         assert!(t.take_unposted_notices().is_empty());
@@ -1040,5 +1079,142 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn queued_restrictions_skipped_collapses_to_latest_model_before_chat() {
+        let mut t = Tracker::default();
+        let codex = health("codex", None);
+
+        // Queue Opus -> Sonnet -> Opus before any chat exists.
+        let opus1 = t
+            .restrictions_skipped(
+                &codex,
+                "gpt-6.2-astra".into(),
+                named("claude-Hamza"),
+                "opus".into(),
+                "planner".into(),
+                0,
+            )
+            .expect("opus1");
+        t.not_posted(&opus1);
+
+        let sonnet = t
+            .restrictions_skipped(
+                &codex,
+                "gpt-6.2-astra".into(),
+                named("claude-Hamza"),
+                "sonnet".into(),
+                "tester".into(),
+                1_000,
+            )
+            .expect("sonnet");
+        t.not_posted(&sonnet);
+
+        let opus2 = t
+            .restrictions_skipped(
+                &codex,
+                "gpt-6.2-astra".into(),
+                named("claude-Hamza"),
+                "opus".into(),
+                "repairer".into(),
+                2_000,
+            )
+            .expect("opus2");
+        t.not_posted(&opus2);
+
+        // When chat exists and an unrelated signal arrives, the queue flushes the current model
+        // (Opus), never ending on stale Sonnet.
+        let mut waiting = Vec::new();
+        let (retry_notices, _) = collect_wakeup(
+            &mut t,
+            &mut waiting,
+            Some(Signal::Account {
+                id: "other".into(),
+                switched_back: false,
+            }),
+            false,
+        );
+        assert_eq!(retry_notices.len(), 1, "{retry_notices:?}");
+        assert!(matches!(
+            &retry_notices[0],
+            ProviderNotice::RestrictionsSkipped { to_model, .. } if to_model == "opus"
+        ));
+        t.record_posted(&retry_notices[0], 3_000);
+
+        // If chat already says Opus, a transient failed Sonnet notice is dropped once routing
+        // returns to Opus so a later retry never reverts the chat to Sonnet.
+        let failed_sonnet = t
+            .restrictions_skipped(
+                &codex,
+                "gpt-6.2-astra".into(),
+                named("claude-Hamza"),
+                "sonnet".into(),
+                "tester".into(),
+                4_000,
+            )
+            .expect("sonnet planned");
+        t.not_posted(&failed_sonnet);
+        assert_eq!(
+            t.restrictions_skipped(
+                &codex,
+                "gpt-6.2-astra".into(),
+                named("claude-Hamza"),
+                "opus".into(),
+                "repairer".into(),
+                5_000,
+            ),
+            None
+        );
+        assert!(t.take_unposted_notices().is_empty());
+    }
+
+    #[test]
+    fn unrelated_signal_flushes_both_pending_health_issue_and_skip_notice_immediately() {
+        let mut t = Tracker::default();
+        let codex_sign_in = health("codex", Some(HealthIssue::SignIn));
+
+        // Queue BOTH a Codex sign-in issue and a Codex restriction notice before chat exists.
+        let issue = t
+            .observe(&codex_sign_in, false, none, 0)
+            .expect("sign-in planned");
+        t.not_posted(&issue);
+        let skipped = t
+            .restrictions_skipped(
+                &codex_sign_in,
+                "gpt-6.2-astra".into(),
+                named("claude-Hamza"),
+                "opus".into(),
+                "planner".into(),
+                1_000,
+            )
+            .expect("skip planned");
+        t.not_posted(&skipped);
+
+        // Chat now exists and an ordinary unrelated signal arrives (recheck_due = false):
+        // BOTH the pending restriction notice AND the pending health-issue account (`codex`)
+        // must be scheduled for immediate flush, never postponed behind unrelated signals.
+        let mut waiting = Vec::new();
+        let (retry_notices, batch) = collect_wakeup(
+            &mut t,
+            &mut waiting,
+            Some(Signal::Account {
+                id: "other-account".into(),
+                switched_back: false,
+            }),
+            false,
+        );
+        assert_eq!(retry_notices, vec![skipped]);
+        assert!(
+            batch.contains(&Signal::Account {
+                id: "codex".into(),
+                switched_back: false,
+            }),
+            "pending sign-in health issue must flush on ordinary signals too: {batch:?}"
+        );
+        assert!(batch.contains(&Signal::Account {
+            id: "other-account".into(),
+            switched_back: false,
+        }));
     }
 }
