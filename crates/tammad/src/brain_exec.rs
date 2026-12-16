@@ -2318,10 +2318,13 @@ fn shell_gate(
         return Some((winning.action_id, winning.level));
     }
     // Unconfined, agent-written code must not be able to run: the worktree is exactly as at
-    // the base commit (`HEAD` there, nothing staged, changed or untracked) and holds no
-    // gitignored entries at all. A fresh checkout has none, and no baseline of them is kept
-    // for a run, so any ignored file (an installed `node_modules`, a file an agent wrote
-    // where Git does not look) could hold code a check loads: fail closed and ask. Asked once
+    // the base commit (`HEAD` there, every tracked file's content as there whatever the
+    // repository's stat-cache or submodule settings say, nothing untracked, no submodule) and
+    // holds no gitignored entries at all. A fresh checkout has none, and no baseline of them
+    // is kept for a run, so any ignored file (an installed `node_modules`, a file an agent
+    // wrote where Git does not look) could hold code a check loads: fail closed and ask.
+    // Files outside the worktree (`../x.js`, a parent folder's `node_modules`, `~/.npmrc`)
+    // are NOT covered: on a host with no sandbox a check could still load them. Asked once
     // per call, and only when it can matter.
     let clean_at_base = std::cell::OnceCell::new();
     let confined_or_clean =
@@ -2330,8 +2333,10 @@ fn shell_gate(
             CheckConfinement::SandboxFailed => false,
             CheckConfinement::Unsandboxed => *clean_at_base.get_or_init(|| {
                 pin.base_oid.as_deref().is_some_and(|base| {
-                    tamma_providers::project_checks::capture_clean_ignored_baseline(root, base)
-                        .is_some_and(|ignored| ignored.is_empty())
+                    tamma_providers::project_checks::capture_clean_ignored_baseline_by_content(
+                        root, base,
+                    )
+                    .is_some_and(|ignored| ignored.is_empty())
                 })
             }),
         };
@@ -2369,7 +2374,8 @@ pub(crate) enum CheckConfinement {
     Sandboxed,
     /// The host has no sandbox that confines agent code (none passed its self-test, a driver
     /// that does not wrap its shell, or Windows): `test.run` only while the worktree is clean
-    /// at the base commit and holds no gitignored entries.
+    /// at the base commit, by content, and holds no gitignored entries. Files outside the
+    /// worktree are not covered.
     Unsandboxed,
     /// The host's sandbox could not confine this check: gated as the same command unconfirmed
     /// (`shell.run.local`), never `test.run`.

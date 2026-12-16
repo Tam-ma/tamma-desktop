@@ -877,7 +877,84 @@ fn capture_clean_ignored_baseline_with_env(
     base_oid: &str,
     raw_env: &[(String, String)],
 ) -> Option<BTreeMap<String, String>> {
-    capture_checkout_baseline(root, base_oid, None, raw_env)
+    capture_checkout_baseline(root, base_oid, None, false, raw_env)
+}
+
+/// [`capture_clean_ignored_baseline`] that compares every tracked file's content with
+/// `base_oid`'s, never the index's cached file stats (TAM-110). The repository's own
+/// configuration can make Git trust stale stats (`core.checkStat=minimal`,
+/// `core.trustctime=false`, `core.ignoreStat`) or skip submodules (`diff.ignoreSubmodules`,
+/// `submodule.<name>.ignore`), and an agent's shell may have written that configuration. So
+/// `git status` runs against a private index read fresh from `base_oid`, which holds no stats
+/// (every file is hashed), with those settings overridden, and a base holding any submodule
+/// (gitlink) is never clean. For a check that would run agent-written code with no sandbox.
+pub fn capture_clean_ignored_baseline_by_content(
+    root: &Path,
+    base_oid: &str,
+) -> Option<BTreeMap<String, String>> {
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    capture_checkout_baseline(root, base_oid, None, true, &env)
+}
+
+/// Settings `git status` always runs with here, whatever the repository configures: compare
+/// file stats in full (never `minimal`, never ignoring `ctime` or all stats), report every
+/// untracked file, and never hide a submodule's changes.
+const STATUS_OVERRIDES: [&str; 5] = [
+    "core.checkStat=default",
+    "core.trustctime=true",
+    "core.ignoreStat=false",
+    "diff.ignoreSubmodules=none",
+    "status.showUntrackedFiles=all",
+];
+
+/// A private index holding `commit`'s tree and no file stats, so `git status` against it
+/// hashes every working file. `None` (not clean) when it cannot be made, or when the tree
+/// holds a submodule (gitlink): a gitlink does not pin the live contents of a submodule
+/// checkout.
+fn private_index(
+    root: &Path,
+    commit: &str,
+    raw_env: &[(String, String)],
+) -> Option<tempfile::TempDir> {
+    let dir = tempfile::tempdir().ok()?;
+    let mut read_tree = safe_git_command(
+        root,
+        &[
+            "--no-replace-objects",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.sparseCheckout=false",
+            "-c",
+            "core.splitIndex=false",
+            "read-tree",
+            "--end-of-options",
+            commit,
+        ],
+        raw_env,
+    )?;
+    let index = dir.path().join("index");
+    if !read_tree
+        .env("GIT_INDEX_FILE", &index)
+        .status_retrying()
+        .ok()?
+        .success()
+    {
+        return None;
+    }
+    let entries = safe_git_command(root, &["ls-files", "--stage", "-z"], raw_env)?
+        .env("GIT_INDEX_FILE", &index)
+        .output_retrying()
+        .ok()?;
+    if !entries.status.success()
+        || entries
+            .stdout
+            .split(|b| *b == 0)
+            .any(|e| e.starts_with(b"160000 "))
+    {
+        return None;
+    }
+    Some(dir)
 }
 
 fn is_full_hex_oid(s: &str) -> bool {
@@ -932,7 +1009,7 @@ impl ReviewedCheckout {
 
     fn live_baseline(&self, root: &Path) -> Option<BTreeMap<String, String>> {
         let env: Vec<(String, String)> = std::env::vars().collect();
-        capture_checkout_baseline(root, &self.head, Some(self), &env)
+        capture_checkout_baseline(root, &self.head, Some(self), false, &env)
     }
 }
 
@@ -940,6 +1017,7 @@ fn capture_checkout_baseline(
     root: &Path,
     expected_head: &str,
     reviewed: Option<&ReviewedCheckout>,
+    by_content: bool,
     raw_env: &[(String, String)],
 ) -> Option<BTreeMap<String, String>> {
     // 1. Refuse before running `git status` if any clean/process filter or fsmonitor hook exists.
@@ -1055,46 +1133,9 @@ fn capture_checkout_baseline(
             &[0],
             raw_env,
         )?;
-        let dir = tempfile::tempdir().ok()?;
-        let mut read_tree = safe_git_command(
-            root,
-            &[
-                "--no-replace-objects",
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.sparseCheckout=false",
-                "-c",
-                "core.splitIndex=false",
-                "read-tree",
-                "--end-of-options",
-                &reviewed.commit,
-            ],
-            raw_env,
-        )?;
-        let index = dir.path().join("index");
-        if !read_tree
-            .env("GIT_INDEX_FILE", &index)
-            .status_retrying()
-            .ok()?
-            .success()
-        {
-            return None;
-        }
-        // A gitlink does not pin the live contents of a submodule checkout.
-        let entries = safe_git_command(root, &["ls-files", "--stage", "-z"], raw_env)?
-            .env("GIT_INDEX_FILE", &index)
-            .output_retrying()
-            .ok()?;
-        if !entries.status.success()
-            || entries
-                .stdout
-                .split(|b| *b == 0)
-                .any(|e| e.starts_with(b"160000 "))
-        {
-            return None;
-        }
-        Some(dir)
+        Some(private_index(root, &reviewed.commit, raw_env)?)
+    } else if by_content {
+        Some(private_index(root, expected_head, raw_env)?)
     } else {
         None
     };
@@ -1107,8 +1148,10 @@ fn capture_checkout_baseline(
         "-c".into(),
         "core.untrackedCache=false".into(),
     ];
-    if reviewed.is_some() {
-        status_owned.extend(["-c".into(), "core.ignoreStat=false".into()]);
+    for setting in STATUS_OVERRIDES {
+        status_owned.extend(["-c".into(), setting.into()]);
+    }
+    if reviewed.is_some() || by_content {
         #[cfg(unix)]
         status_owned.extend(["-c".into(), "core.filemode=true".into()]);
     }
@@ -1141,7 +1184,15 @@ fn capture_checkout_baseline(
         }
         out.stdout
     } else {
-        safe_git_output_with_env(root, &status_refs, &[0], raw_env)?.1
+        // `--ignore-submodules=none` here also beats any `submodule.<name>.ignore`.
+        let out = safe_git_command(root, &status_refs, raw_env)?
+            .arg("--ignore-submodules=none")
+            .output_retrying()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        out.stdout
     };
     let mut ignored = BTreeMap::new();
     for entry in status_bytes.split(|b| *b == 0).filter(|e| !e.is_empty()) {

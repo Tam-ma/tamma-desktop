@@ -1476,6 +1476,10 @@ fn single_command_shell(shell_env: Option<&std::ffi::OsStr>) -> PathBuf {
 /// tokens (`NPM_TOKEN`, `GH_TOKEN` ...), loader variables or Tamma session secrets. The agent's
 /// shell commands ([`run_confined`]) and Tamma's own runs of the project checks
 /// ([`CommandSandbox::check_command`]) both get exactly this.
+///
+/// `HOME` is the user's real home folder, not a separate one: what protects it is the
+/// policy's deny list (`.ssh`, `.aws`, `.config`, `.npmrc`, Cargo credentials, `.tamma`,
+/// `.claude*`, `.env` files), not a different path.
 #[cfg(unix)]
 pub fn confined_env(
     home: &Path,

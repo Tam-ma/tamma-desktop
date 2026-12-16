@@ -130,6 +130,12 @@ struct Run {
 }
 
 async fn run_at_75() -> Run {
+    run_at_75_with(|_, _| {}).await
+}
+
+/// [`run_at_75`] with `setup` run in the repository before its base commit (it stages what it
+/// adds).
+async fn run_at_75_with(setup: impl Fn(&Path, &tamma_git::Git)) -> Run {
     let w = world_with_checkouts().await;
     w.wf.governance_dial_set(json!({"value": 75}), "desktop")
         .unwrap();
@@ -147,10 +153,14 @@ async fn run_at_75() -> Run {
         &["config", "user.name", "Tamma Test"],
         &["config", "user.email", "tamma-test@example.invalid"],
         &["add", "package.json", "t.js"],
-        &["commit", "-q", "-m", "base"],
     ] {
         git.cmd(&repo).args(args.iter().copied()).run().unwrap();
     }
+    setup(&repo, &git);
+    git.cmd(&repo)
+        .args(["commit", "-q", "-m", "base"])
+        .run()
+        .unwrap();
     let base = w.executor("acme/gridcalc#6");
     let mut row = base.workflow.clone().unwrap();
     row.params["repo_path"] = json!(repo.to_string_lossy());
@@ -309,10 +319,10 @@ async fn an_agent_edited_test_target_runs_confined_and_unasked_in_the_verify_gat
         .iter()
         .filter_map(serde_json::Value::as_str)
         .collect();
-    for secret in ["NPM_TOKEN", "GH_TOKEN"] {
+    for var_name in ["NPM_TOKEN", "GH_TOKEN"] {
         assert!(
-            !env.contains(&secret),
-            "the check saw the daemon's {secret}"
+            !env.contains(&var_name),
+            "the check saw the daemon's {var_name}"
         );
     }
 }
@@ -558,4 +568,147 @@ fn the_engine_runner_confines_its_checks_and_never_runs_them_unconfined() {
     );
     assert!(!wt.join("in.txt").exists(), "the check ran unconfined");
     assert!(!outside.exists(), "the check ran unconfined");
+}
+
+/// What a no-sandbox host gates the step agent's `npm run test` at on `run`.
+fn unsandboxed_gate(run: &Run) -> String {
+    let policy = tamma_providers::approvals::ReadPolicy {
+        dial: 75,
+        worktree_edits: true,
+        commands: vec![vec!["npm".into(), "run".into(), "test".into()]],
+        project_checks: run.w.wf.cloud_check_pin(&run.row),
+        workflow_step: true,
+        ..Default::default()
+    };
+    let request = ApprovalRequest {
+        request_id: "r".into(),
+        tool_name: "Bash".into(),
+        input: json!({ "command": "npm run test" }),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: None,
+    };
+    shell_gate(
+        &policy,
+        Some(&run.wt),
+        &request,
+        CheckConfinement::Unsandboxed,
+    )
+    .map(|(a, _)| a)
+    .unwrap()
+}
+
+/// Shepherd review of #839: the repository's own config (which an agent's shell may write)
+/// tells Git to trust stale file stats. A same-size edit with its modified time put back is
+/// still seen: the clean rule hashes every tracked file against the base commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stat_cache_config_cannot_hide_an_edit_from_the_clean_rule() {
+    let run = run_at_75().await;
+    let path = run.wt.join("t.js");
+    // An hour old, so Git's "racily clean" rule (a file as new as the index is compared by
+    // content) does not catch the edit below by accident: only the stat cache decides.
+    let mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let git = tamma_git::Git::system().unwrap();
+    for args in [
+        &["config", "core.checkStat", "minimal"][..],
+        &["config", "core.trustctime", "false"],
+        &["update-index", "--refresh"],
+    ] {
+        git.cmd(&run.wt).args(args.iter().copied()).run().unwrap();
+    }
+    assert_eq!(unsandboxed_gate(&run), "test.run", "the base is clean");
+    let before = std::fs::read(&path).unwrap();
+    let edited = b"//xharmless base test\n";
+    assert_eq!(edited.len(), before.len(), "the edit keeps the size");
+    std::fs::write(&path, edited).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    assert_eq!(unsandboxed_gate(&run), "shell.run.local");
+}
+
+/// Shepherd review of #839: a base with a submodule is never clean on a no-sandbox host, so
+/// `diff.ignoreSubmodules=all` or `submodule.<name>.ignore=all` cannot hide what it holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_submodule_is_never_clean_whatever_its_ignore_settings() {
+    let run = run_at_75_with(|repo, git| {
+        let head = "1111111111111111111111111111111111111111";
+        std::fs::write(
+            repo.join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n",
+        )
+        .unwrap();
+        git.cmd(repo).args(["add", ".gitmodules"]).run().unwrap();
+        git.cmd(repo)
+            .args([
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},sub"),
+            ])
+            .run()
+            .unwrap();
+    })
+    .await;
+    let git = tamma_git::Git::system().unwrap();
+    for args in [
+        &["config", "diff.ignoreSubmodules", "all"][..],
+        &["config", "submodule.sub.ignore", "all"],
+    ] {
+        git.cmd(&run.wt).args(args.iter().copied()).run().unwrap();
+    }
+    assert_eq!(unsandboxed_gate(&run), "shell.run.local");
+}
+
+/// The default, local servers on: a check's policy is still the agent turn's, with the same
+/// local-server network a turn's commands get (host loopback on macOS, the turn's own network
+/// under bubblewrap).
+#[test]
+fn a_checks_policy_with_local_servers_is_the_agent_turns() {
+    let (_home_dir, home) = fake_home();
+    let probe_dir = tempfile::tempdir().unwrap();
+    let Some((sandbox, _probe)) = start_sandbox(&home, probe_dir.path()) else {
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let wt = std::fs::canonicalize(work.path()).unwrap().join("wt");
+    let scratch = std::fs::canonicalize(work.path()).unwrap().join("scratch");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    let (turn, _) = sandbox.build_policy(&wt, &scratch).unwrap();
+    let (check, _network) = sandbox.check_policy(&wt, &scratch, true).unwrap();
+    // Everything but the network is the turn's policy as built.
+    assert_eq!(turn.run_root(), check.run_root());
+    assert_eq!(turn.home(), check.home());
+    assert_eq!(turn.read_roots(), check.read_roots());
+    assert_eq!(
+        format!("{:?}", turn.deny_read()),
+        format!("{:?}", check.deny_read())
+    );
+    assert_eq!(turn.deny_write(), check.deny_write());
+    // The network is what a turn's commands get with the setting on.
+    let net = check.network();
+    match sandbox.local_server() {
+        tamma_sandbox::LocalServerReach::HostLoopback => {
+            assert!(
+                net.local_server,
+                "local servers on, as for a turn's commands"
+            );
+            assert!(net
+                .tamma_ports
+                .iter()
+                .all(|p| { tamma_core::tamma_ports::registered_tamma_ports().contains(p) }));
+        }
+        // The turn's own network (bubblewrap) or nothing: never this computer's loopback.
+        _ => assert!(!net.local_server, "more network than a turn's commands get"),
+    }
 }
