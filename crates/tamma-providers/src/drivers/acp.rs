@@ -971,13 +971,31 @@ impl AcpDriver {
                     conn,
                     "session/load",
                     json!({"sessionId": id, "cwd": cwd_s, "mcpServers": mcp}),
-                )?;
+                )
+                .map_err(|e| {
+                    if req.require_native_resume {
+                        ProviderError::new(
+                            ErrorKind::Unsupported,
+                            format!("ACP session could not be resumed: {}", e.message),
+                        )
+                        .with_code(crate::driver::ReasonCode::SessionNotResumed)
+                    } else {
+                        e
+                    }
+                })?;
                 // History replayed by the load is not part of this turn.
                 conn.discard_queued(|f| {
                     matches!(f, Frame::Notification { method, params }
                         if method == "session/update" && str_at(params, "sessionId") == Some(id))
                 });
                 (id.to_owned(), v)
+            }
+            Some(_) if req.require_native_resume => {
+                return Err(ProviderError::new(
+                    ErrorKind::Unsupported,
+                    "ACP session could not be resumed (process restarted without loadSession)",
+                )
+                .with_code(crate::driver::ReasonCode::SessionNotResumed));
             }
             // Without `loadSession` the portable handoff carries the context.
             _ => {

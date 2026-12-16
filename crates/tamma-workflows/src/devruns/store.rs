@@ -477,8 +477,10 @@ pub struct StageSession {
     pub stage: String,
     pub provider_instance_id: String,
     pub native_thread_id: String,
-    #[serde(default)]
-    pub model: String,
+    /// Exact routed model id (`selection.model`) used for this session; `None` on older records
+    /// refuses resume and starts fresh with the full prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// What a run keeps on this computer besides its documents: the closed values the UI shows

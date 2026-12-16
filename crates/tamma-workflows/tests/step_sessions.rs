@@ -193,7 +193,7 @@ fn same_stage_dev_retry_resumes_native_session_with_delta_prompt_and_falls_back_
     );
     hub.register(spec(json!({
         "instance_id": "a", "driver": "claude", "account": "a@example.com",
-        "account_home": "isolated", "display_name": "Tool", "models": ["m"],
+        "account_home": "isolated", "display_name": "Tool", "models": ["m", "m2"],
     })))
     .unwrap();
     hub.set_chain(spec(json!({"chain": {
@@ -207,7 +207,28 @@ fn same_stage_dev_retry_resumes_native_session_with_delta_prompt_and_falls_back_
     std::fs::create_dir_all(&worktree).unwrap();
     let worktree = tamma_core::paths::canonicalize(&worktree).unwrap();
 
-    // First red attempt starts a fresh session and returns its native_thread_id.
+    // Earlier stage (`design`) ran on the same workflow route with its own distinct content:
+    // a later same-stage retry of `red` must NOT pull DESIGN's input or output as a handoff!
+    agent
+        .turn(&DevTurn {
+            work_stage: None,
+            op_id: "design-1".into(),
+            workflow_id: WF.into(),
+            project_id: "proj".into(),
+            cwd: Some(worktree.clone()),
+            kind: Kind::Coding,
+            stage: "design".into(),
+            role: "architect".into(),
+            action: "design".into(),
+            routing_role: "implementer".into(),
+            prompt: "DESIGN_SECRET_CONTEXT_MARKER".into(),
+            resume_session: None,
+            resume_prompt: None,
+            approval_policy: Default::default(),
+        })
+        .unwrap();
+
+    // First red attempt starts a fresh session and returns its native_thread_id and model.
     let first = agent
         .turn(&DevTurn {
             work_stage: None,
@@ -228,8 +249,17 @@ fn same_stage_dev_retry_resumes_native_session_with_delta_prompt_and_falls_back_
         .unwrap();
     let session = first.native_thread_id.expect("native thread id recorded");
     let account = first.provider_instance_id.expect("account id recorded");
+    let model = first.selected_model.expect("selected model recorded");
+    assert_eq!(model, "m");
+    let stage_session = tamma_workflows::devruns::StageSession {
+        stage: "red".into(),
+        provider_instance_id: account.clone(),
+        native_thread_id: session.clone(),
+        model: Some(model.clone()),
+    };
 
-    // Immediate red retry (e.g. after old_test_broke) resumes that native session with the delta prompt.
+    // Immediate red retry (e.g. after old_test_broke) resumes that exact native session with the
+    // delta prompt, `require_native_resume: true`, and ZERO cross-stage handoff from `design`.
     agent
         .turn(&DevTurn {
             work_stage: None,
@@ -243,8 +273,96 @@ fn same_stage_dev_retry_resumes_native_session_with_delta_prompt_and_falls_back_
             action: "write-tests".into(),
             routing_role: "implementer".into(),
             prompt: "FULL_FALLBACK_RED_PROMPT".into(),
-            resume_session: Some((account.clone(), session.clone())),
+            resume_session: Some(stage_session.clone()),
             resume_prompt: Some("DELTA_OLD_TEST_BROKE_FIX".into()),
+            approval_policy: Default::default(),
+        })
+        .unwrap();
+
+    // Finding 1: if the driver reports `SessionNotResumed` (e.g. ACP restarted without
+    // `loadSession`), HubAgent MUST fall back to a fresh session with the FULL prompt.
+    factory.account("a").fail_next_turn(
+        tamma_providers::driver::ProviderError::new(
+            tamma_providers::driver::ErrorKind::Unsupported,
+            "ACP process restarted without loadSession",
+        )
+        .with_code(tamma_providers::driver::ReasonCode::SessionNotResumed),
+    );
+    agent
+        .turn(&DevTurn {
+            work_stage: None,
+            op_id: "red-3-acp-miss".into(),
+            workflow_id: WF.into(),
+            project_id: "proj".into(),
+            cwd: Some(worktree.clone()),
+            kind: Kind::Coding,
+            stage: "red".into(),
+            role: "tester".into(),
+            action: "write-tests".into(),
+            routing_role: "implementer".into(),
+            prompt: "FULL_FALLBACK_AFTER_ACP_RESTART".into(),
+            resume_session: Some(stage_session.clone()),
+            resume_prompt: Some("DELTA_MUST_NOT_GO_FRESH".into()),
+            approval_policy: Default::default(),
+        })
+        .unwrap();
+
+    // Finding 2a: if the routed model changed (m -> m2), resume MUST be refused and fall back to
+    // a fresh session with the FULL prompt.
+    hub.set_chain(spec(json!({"chain": {
+        "id": "implementer", "scope": {"role": "implementer"},
+        "entries": [{"instance_id": "a", "model": "m2"}],
+    }})))
+    .unwrap();
+    agent
+        .turn(&DevTurn {
+            work_stage: None,
+            op_id: "red-4-model-changed".into(),
+            workflow_id: WF.into(),
+            project_id: "proj".into(),
+            cwd: Some(worktree.clone()),
+            kind: Kind::Coding,
+            stage: "red".into(),
+            role: "tester".into(),
+            action: "write-tests".into(),
+            routing_role: "implementer".into(),
+            prompt: "FULL_FALLBACK_AFTER_MODEL_CHANGE".into(),
+            resume_session: Some(stage_session.clone()),
+            resume_prompt: Some("DELTA_WRONG_MODEL".into()),
+            approval_policy: Default::default(),
+        })
+        .unwrap();
+
+    // Finding 2b: restore chain to model `m`, then rotate credential generation (re-auth) on `a`:
+    // resume MUST be refused and fall back to a fresh session with the FULL prompt.
+    hub.set_chain(spec(json!({"chain": {
+        "id": "implementer", "scope": {"role": "implementer"},
+        "entries": [{"instance_id": "a", "model": "m"}],
+    }})))
+    .unwrap();
+    hub.set_credential(
+        "a",
+        None,
+        tamma_providers::hub::CredentialSpec::Inline {
+            value: "fixture-rotated".into(),
+        },
+    )
+    .unwrap();
+    agent
+        .turn(&DevTurn {
+            work_stage: None,
+            op_id: "red-5-cred-rotated".into(),
+            workflow_id: WF.into(),
+            project_id: "proj".into(),
+            cwd: Some(worktree.clone()),
+            kind: Kind::Coding,
+            stage: "red".into(),
+            role: "tester".into(),
+            action: "write-tests".into(),
+            routing_role: "implementer".into(),
+            prompt: "FULL_FALLBACK_AFTER_CRED_ROTATION".into(),
+            resume_session: Some(stage_session),
+            resume_prompt: Some("DELTA_WRONG_CRED_GEN".into()),
             approval_policy: Default::default(),
         })
         .unwrap();
@@ -253,7 +371,7 @@ fn same_stage_dev_retry_resumes_native_session_with_delta_prompt_and_falls_back_
     agent
         .turn(&DevTurn {
             work_stage: None,
-            op_id: "red-3".into(),
+            op_id: "red-6-stale".into(),
             workflow_id: WF.into(),
             project_id: "proj".into(),
             cwd: Some(worktree),
@@ -263,39 +381,98 @@ fn same_stage_dev_retry_resumes_native_session_with_delta_prompt_and_falls_back_
             action: "write-tests".into(),
             routing_role: "implementer".into(),
             prompt: "FULL_FALLBACK_AFTER_STALE".into(),
-            resume_session: Some((account, "stale-nonexistent-session".into())),
+            resume_session: Some(tamma_workflows::devruns::StageSession {
+                stage: "red".into(),
+                provider_instance_id: account,
+                native_thread_id: "stale-nonexistent-session".into(),
+                model: Some(model),
+            }),
             resume_prompt: Some("DELTA_SHOULD_NOT_RUN".into()),
             approval_policy: Default::default(),
         })
         .unwrap();
 
     let requests = factory.account("a").requests();
-    assert_eq!(requests.len(), 3, "{requests:#?}");
-    assert!(requests[0].native_thread_id.is_none());
-    assert!(
-        requests[0].input.contains("FULL_INITIAL_RED_PROMPT"),
-        "{}",
-        requests[0].input
-    );
+    // 0: design-1
+    // 1: red-1
+    // 2: red-2 (resumed)
+    // 3: red-3-acp-miss (failed SessionNotResumed)
+    // 4: red-3-acp-miss (fallback fresh with full prompt)
+    // 5: red-4-model-changed (fallback fresh with full prompt)
+    // 6: red-5-cred-rotated (fallback fresh with full prompt)
+    // 7: red-6-stale (fallback fresh with full prompt)
+    assert_eq!(requests.len(), 8, "{requests:#?}");
+
+    // red-1 was fresh.
+    assert!(requests[1].native_thread_id.is_none());
+    assert!(requests[1].input.contains("FULL_INITIAL_RED_PROMPT"));
+
+    // red-2 resumed red-1's exact session with delta, require_native_resume=true, and ZERO
+    // cross-stage handoff from design-1 (Finding 3).
     assert_eq!(
-        requests[1].native_thread_id.as_deref(),
+        requests[2].native_thread_id.as_deref(),
         Some(session.as_str()),
         "same-stage retry must resume the previous attempt's native session"
     );
     assert!(
-        requests[1].input.contains("DELTA_OLD_TEST_BROKE_FIX")
-            && !requests[1].input.contains("FULL_FALLBACK_RED_PROMPT"),
-        "{}",
-        requests[1].input
+        requests[2].require_native_resume,
+        "same-stage retry must require confirmed native resume"
     );
     assert!(
-        requests[2].native_thread_id.is_none(),
-        "unavailable session must fall back to a fresh session"
+        requests[2].handoff.is_none(),
+        "same-stage retry must not build a cross-stage handoff from design: {:?}",
+        requests[2].handoff
     );
     assert!(
-        requests[2].input.contains("FULL_FALLBACK_AFTER_STALE")
-            && !requests[2].input.contains("DELTA_SHOULD_NOT_RUN"),
+        requests[2].input.contains("DELTA_OLD_TEST_BROKE_FIX")
+            && !requests[2].input.contains("FULL_FALLBACK_RED_PROMPT")
+            && !requests[2].input.contains("DESIGN_SECRET_CONTEXT_MARKER"),
         "{}",
         requests[2].input
+    );
+
+    // red-3 fallback after driver SessionNotResumed sent FULL prompt on fresh session (Finding 1).
+    assert!(requests[3].require_native_resume);
+    assert!(requests[4].native_thread_id.is_none());
+    assert!(!requests[4].require_native_resume);
+    assert!(
+        requests[4]
+            .input
+            .contains("FULL_FALLBACK_AFTER_ACP_RESTART")
+            && !requests[4].input.contains("DELTA_MUST_NOT_GO_FRESH"),
+        "{}",
+        requests[4].input
+    );
+
+    // red-4 fallback after model change (m -> m2) sent FULL prompt on fresh session (Finding 2a).
+    assert!(requests[5].native_thread_id.is_none());
+    assert_eq!(requests[5].model, "m2");
+    assert!(
+        requests[5]
+            .input
+            .contains("FULL_FALLBACK_AFTER_MODEL_CHANGE")
+            && !requests[5].input.contains("DELTA_WRONG_MODEL"),
+        "{}",
+        requests[5].input
+    );
+
+    // red-5 fallback after credential generation rotation sent FULL prompt on fresh session (Finding 2b).
+    assert!(requests[6].native_thread_id.is_none());
+    assert!(
+        requests[6]
+            .input
+            .contains("FULL_FALLBACK_AFTER_CRED_ROTATION")
+            && !requests[6].input.contains("DELTA_WRONG_CRED_GEN"),
+        "{}",
+        requests[6].input
+    );
+
+    // red-6 fallback after stale session id sent FULL prompt on fresh session.
+    assert!(requests[7].native_thread_id.is_none());
+    assert!(
+        requests[7].input.contains("FULL_FALLBACK_AFTER_STALE")
+            && !requests[7].input.contains("DELTA_SHOULD_NOT_RUN"),
+        "{}",
+        requests[7].input
     );
 }

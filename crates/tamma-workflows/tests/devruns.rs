@@ -12249,6 +12249,9 @@ fn red_retry_after_old_test_broke_resumes_same_stage_session_and_next_stage_star
     assert!(reds[0]
         .prompt
         .contains("Keep failing tests lean and isolated"));
+    assert!(reds[0]
+        .prompt
+        .contains("several when an acceptance criterion has distinct scenarios"));
     assert!(
         reds[1].resume_session.is_some(),
         "red retry must carry the prior red attempt's session for resumption"
@@ -12269,5 +12272,221 @@ fn red_retry_after_old_test_broke_resumes_same_stage_session_and_next_stage_star
     assert!(
         green.resume_session.is_none(),
         "cross-stage transition to green must start fresh"
+    );
+}
+
+/// Finding 4 regression: an uncounted stopped turn (`TURN_CANCELLED`) on a same-stage retry
+/// MUST clear `last_stage_session` inside the interruption transaction so the subsequent rerun
+/// starts fresh with the full prompt instead of resuming the stopped attempt's session.
+#[test]
+fn stopped_same_stage_retry_clears_last_stage_session_and_restarts_fresh() {
+    const EXISTING: &str = "test('existing_ok', () => {});\n";
+    const NEW_RED: &str = "test('ac1_move', () => {});\n";
+    const BASELINE_OUT: &str =
+        "test existing_ok ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored;\n";
+    const RED_OLD_BROKE_OUT: &str = "test existing_ok ... FAILED\ntest ac1_move ... FAILED\n\nfailures:\n    existing_ok\n    ac1_move\n\ntest result: FAILED. 0 passed; 2 failed; 0 ignored;\n";
+    const RED_OK_OUT: &str = "test existing_ok ... ok\ntest ac1_move ... FAILED\n\nfailures:\n    ac1_move\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored;\n";
+    const PASS2_OUT: &str =
+        "test existing_ok ... ok\ntest ac1_move ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored;\n";
+
+    let f = fx();
+    let wf = f.open();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/existing.test.js"), EXISTING).unwrap();
+    git(&f.repo, &["add", "-A"]);
+    git(&f.repo, &["commit", "-q", "--no-verify", "-m", "existing"]);
+
+    design_ok(&f.agent);
+    // Red attempt 1 breaks an existing test -> records `last_stage_session`.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red 1.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/move.test.js", NEW_RED)],
+    );
+    // Red retry attempt 2 is stopped/cancelled before finishing -> uncounted interruption path.
+    f.agent.fail(Kind::Coding, coding::RED, stopped_turn());
+    // Rerun after the uncounted interruption MUST start fresh (`resume_session: None`).
+    f.agent.on(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red 3.", "checks": ok_checks_coding(coding::RED)}),
+    );
+    script_coding_rest(&f.agent, 1);
+
+    f.runner.push(0, BASELINE_OUT);
+    f.runner.push(101, RED_OLD_BROKE_OUT);
+    f.runner.push(0, BASELINE_OUT);
+    f.runner.push(101, RED_OK_OUT);
+    f.runner.push(0, PASS2_OUT);
+    f.runner.push(0, PASS2_OUT);
+    f.runner.push(0, PASS2_OUT);
+
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed");
+
+    let reds: Vec<_> = f
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == coding::RED)
+        .collect();
+    assert_eq!(
+        reds.len(),
+        3,
+        "expected initial + stopped retry + fresh rerun"
+    );
+    assert!(reds[0].resume_session.is_none());
+    assert!(
+        reds[1].resume_session.is_some(),
+        "retry before interruption resumes red 1"
+    );
+    assert!(
+        reds[2].resume_session.is_none(),
+        "rerun after uncounted interruption must clear last_stage_session and start fresh"
+    );
+}
+
+/// Combined stacked test (#851 + #853): remote restore -> resumed GREEN -> `red_review`.
+/// On a `brain` coding run, GREEN attempt 1 edits an existing tracked test without a reason
+/// (rejected); Desktop restores the tracked test before GREEN attempt 2; GREEN attempt 2
+/// resumes attempt 1's native session with a delta prompt carrying `RED_TESTS_RESTORED`, fixes
+/// the conflicting new red test with `red_change_reason`, and hands off to a fresh `red_review`
+/// that approves and records the contract change.
+#[test]
+fn remote_restore_then_resumed_green_then_red_review() {
+    const EXISTING_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
+    const NEW_RED_CONFLICT: &str =
+        "test('ac5_move_ics', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+    const NEW_RED_FIXED: &str = "test('ac5_move_ics', () => { assert.equal(ics(), 'a;b'); });\n";
+    const BASELINE_OUT: &str =
+        "test ics_title ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored;\n";
+    const RED_OUT: &str = "test ics_title ... ok\ntest ac5_move_ics ... FAILED\n\nfailures:\n    ac5_move_ics\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored;\n";
+    const PASS_OUT: &str =
+        "test ics_title ... ok\ntest ac5_move_ics ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored;\n";
+
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), EXISTING_ICS).unwrap();
+    git(&f.repo, &["add", "-A"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "existing ics test"],
+    );
+
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/move.test.js", NEW_RED_CONFLICT)],
+    );
+    // Remote GREEN attempt 1 edits tracked `tests/ics.test.js` without `red_change_reason`:
+    // rejected (`red_tests_edited`), Desktop restores `tests/ics.test.js` before attempt 2.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "document": "Edited tracked test.", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("tests/ics.test.js", "// weakened existing test\n")],
+    );
+    // Remote GREEN attempt 2 resumes attempt 1's session (delta prompt carries RED_TESTS_RESTORED)
+    // and fixes the conflicting new red test with `red_change_reason`.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({
+            "status": "succeeded",
+            "document": "Kept tracked test, fixed ac5_move_ics.",
+            "red_change_reason": "ac5_move_ics asserted unrequested semicolon escaping contradicting existing ics_title.",
+            "checks": ok_checks_coding(coding::GREEN)
+        }),
+        &[("tests/move.test.js", NEW_RED_FIXED)],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::RED_REVIEW,
+        json!({"status": "succeeded", "review_approved": true, "document": "Approved.", "checks": ok_checks_coding(coding::RED_REVIEW)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "document": "Clean.", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "tests_passed": true, "lint_passed": true, "document": "Verified.", "checks": ok_checks_coding(coding::VERIFY)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::SELF_REVIEW,
+        json!({"status": "succeeded", "review_approved": true, "document": "Reviewed.", "checks": ok_checks_coding(coding::SELF_REVIEW)}),
+    );
+
+    f.runner.push(0, BASELINE_OUT);
+    f.runner.push(101, RED_OUT);
+    f.runner.push(0, PASS_OUT); // green 1 (unreasoned edit to tracked test -> restored)
+    f.runner.push(0, PASS_OUT); // green 2 (resumed, fixed new red test with reason -> red_review)
+    f.runner.push(0, PASS_OUT); // refactor
+    f.runner.push(0, PASS_OUT); // verify
+
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["engine"], "brain", "{r}");
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+        EXISTING_ICS
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/move.test.js")).unwrap(),
+        NEW_RED_FIXED
+    );
+
+    let calls = f.agent.calls();
+    let greens: Vec<_> = calls.iter().filter(|c| c.stage == coding::GREEN).collect();
+    assert_eq!(greens.len(), 2, "expected 2 green attempts");
+    assert!(greens[0].resume_session.is_none());
+    let resumed = greens[1]
+        .resume_session
+        .as_ref()
+        .expect("green attempt 2 after remote restore must resume green attempt 1");
+    assert_eq!(resumed.stage, coding::GREEN);
+    assert_eq!(resumed.model.as_deref(), Some("scripted-model"));
+    let delta = greens[1]
+        .resume_prompt
+        .as_deref()
+        .expect("resumed green attempt 2 must carry delta prompt");
+    assert!(
+        delta.contains(coding::RED_TESTS_RESTORED) && delta.contains("tests/ics.test.js"),
+        "resumed green delta prompt must carry remote restore notice: {delta}"
+    );
+    // Transition into `red_review` starts a fresh session (never resumes green's session).
+    let red_review = calls
+        .iter()
+        .find(|c| c.stage == coding::RED_REVIEW)
+        .expect("red_review must run");
+    assert!(
+        red_review.resume_session.is_none(),
+        "red_review must start a fresh session"
+    );
+    // Approved contract change is recorded and surfaced to `self_review`.
+    let self_review = calls
+        .iter()
+        .find(|c| c.stage == coding::SELF_REVIEW)
+        .expect("self_review must run");
+    assert!(
+        self_review
+            .prompt
+            .contains("Approved test-contract changes")
+            && self_review
+                .prompt
+                .contains("ac5_move_ics asserted unrequested semicolon escaping"),
+        "self_review must see recorded approval: {}",
+        self_review.prompt
     );
 }

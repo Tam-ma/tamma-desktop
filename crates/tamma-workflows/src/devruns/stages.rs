@@ -44,10 +44,11 @@ pub struct DevTurn {
     /// The provider routing role (`implementer` for stages that edit files).
     pub routing_role: String,
     pub prompt: String,
-    /// When retrying the exact same editing stage (`red`, `green`, or `refactor`), the
-    /// `(provider_instance_id, native_thread_id)` to resume instead of starting a cold session.
+    /// When retrying the exact same editing stage (`red`, `green`, or `refactor`), the prior
+    /// stage session (account, native thread id, and pinned model) to resume instead of starting
+    /// a cold session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume_session: Option<(String, String)>,
+    pub resume_session: Option<super::store::StageSession>,
     /// Concise delta prompt used when `resume_session` succeeds; `prompt` stays the full
     /// self-contained fallback prompt if the session cannot be resumed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,6 +64,8 @@ pub struct DevReply {
     pub provider_instance_id: Option<String>,
     /// Native provider session id (`native_thread_id`) for same-stage retry resumption.
     pub native_thread_id: Option<String>,
+    /// Exact routed model id (`selection.model`) used by the provider hub for this turn.
+    pub selected_model: Option<String>,
     /// The turn's models by kind; only `models.reported` is the model that ran.
     pub models: crate::ports::TurnModels,
     /// The shell commands the turn ran (see [`super::shell`]).
@@ -344,6 +347,7 @@ impl DevAgent for ScriptedDevAgent {
             raw: next.reply.to_string(),
             provider_instance_id: Some("scripted-dev-agent".into()),
             native_thread_id: Some(format!("scripted-{}", turn.op_id)),
+            selected_model: Some("scripted-model".into()),
             models: Default::default(),
             shell: next.shell,
         })

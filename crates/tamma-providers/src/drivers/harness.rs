@@ -1877,6 +1877,7 @@ mod tests {
             max_output_tokens: None,
             mcp_servers: Vec::new(),
             fork_session: false,
+            require_native_resume: false,
             allowed_tools: None,
             max_turns: None,
             options: None,

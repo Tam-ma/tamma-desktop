@@ -1140,19 +1140,28 @@ impl crate::devruns::stages::DevAgent for HubAgent {
         spec.cwd = turn.cwd.clone();
         spec.approval_policy = turn.approval_policy.clone();
         let sub = format!("{}:{}", turn.workflow_id, turn.kind.as_str());
-        let v = if let (Some((account, session)), Some(retry_input)) =
-            (&turn.resume_session, &turn.resume_prompt)
+        let v = if let (Some(sess), Some(retry_input)) = (&turn.resume_session, &turn.resume_prompt)
         {
-            let mut resume_spec = spec.clone();
-            resume_spec.input.clone_from(retry_input);
-            resume_spec.fresh_session = false;
-            resume_spec.required_session = Some((account.clone(), session.clone()));
-            match run_provider_turn(&self.hub, &self.turns, resume_spec, Some(&sub), cancelled) {
-                Ok(v) => v,
-                Err(e) if e.reason.as_deref() == Some("report_session_unavailable") => {
-                    run_provider_turn(&self.hub, &self.turns, spec, Some(&sub), cancelled)?
+            if let Some(model) = sess.model.as_ref() {
+                let mut resume_spec = spec.clone();
+                resume_spec.input.clone_from(retry_input);
+                resume_spec.fresh_session = false;
+                resume_spec.exact_session_resume = true;
+                resume_spec.required_session = Some((
+                    sess.provider_instance_id.clone(),
+                    sess.native_thread_id.clone(),
+                ));
+                resume_spec.required_session_model = Some(model.clone());
+                match run_provider_turn(&self.hub, &self.turns, resume_spec, Some(&sub), cancelled)
+                {
+                    Ok(v) => v,
+                    Err(e) if e.reason.as_deref() == Some("report_session_unavailable") => {
+                        run_provider_turn(&self.hub, &self.turns, spec, Some(&sub), cancelled)?
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
+            } else {
+                run_provider_turn(&self.hub, &self.turns, spec, Some(&sub), cancelled)?
             }
         } else {
             run_provider_turn(&self.hub, &self.turns, spec, Some(&sub), cancelled)?
@@ -1161,6 +1170,7 @@ impl crate::devruns::stages::DevAgent for HubAgent {
             raw: v["output"].as_str().unwrap_or_default().to_owned(),
             provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
             native_thread_id: v["native_thread_id"].as_str().map(str::to_owned),
+            selected_model: v["selected"]["model"].as_str().map(str::to_owned),
             models: TurnModels::read(&v),
             shell: crate::devruns::shell::ShellTally::from_value(&v["shell"]),
         })

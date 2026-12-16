@@ -552,10 +552,21 @@ pub struct TurnSpec {
     /// registry for the turn's usage record (see [`TurnPlace`]).
     #[serde(skip)]
     pub place: TurnPlace,
-    /// A report-only follow-up belongs to the exact account and native session
-    /// that made the edits. Never replay it against a fallback account.
+    /// A report-only follow-up or same-stage coding retry belongs to the exact account and
+    /// native session that ran earlier. Never replay it against a fallback account.
     #[serde(skip)]
     pub required_session: Option<(String, String)>,
+    /// When set alongside `required_session`, the routed `selection.model` must match this exact
+    /// model id or the turn refuses with `report_session_unavailable` so the caller can start
+    /// fresh with the full prompt.
+    #[serde(skip)]
+    pub required_session_model: Option<String>,
+    /// Same-stage coding retry: resume ONLY the exact `required_session` (matching account,
+    /// model, and credential generation) with ZERO cross-stage lineage handoff; otherwise fail
+    /// closed with `report_session_unavailable` so the caller starts a fresh session with the
+    /// full prompt.
+    #[serde(skip)]
+    pub exact_session_resume: bool,
     #[serde(skip)]
     pub approval_policy: crate::approvals::ReadPolicy,
     /// Canonical project or managed worktree root selected by the owning subsystem.
@@ -8891,96 +8902,158 @@ impl ProviderHub {
                         b.manual_pass_for = None;
                     }
                 }
-                // A review starts a fresh session: it never resumes or is handed the author's
-                // conversation, whichever account it lands on — even when the caller named no
-                // authors (any reviewer-role turn). So does a turn that asks for one, except
-                // that it is handed what an attempt at the same step did before it stopped.
-                // Any other turn gets the lineage, with only this request's stopped attempts.
-                let lineage = if !is_review(&spec) {
-                    match inner
-                        .state
-                        .lineage_mut_for_project(&spec.workflow_id, spec.project_id.as_deref())
-                    {
-                        Ok(l) if spec.fresh_session => {
-                            l.pending_interruptions(spec.stage_id.as_deref())
-                        }
-                        Ok(l) => l.for_request(&crate::handoff::request_key(&spec.input)),
-                        Err(err) => {
-                            let _ = inner.attempts.finish(&fence);
-                            inner.state.cost.release(&fence.attempt_id);
-                            self.save(inner)?;
-                            self.emit(events);
-                            return Err(err);
-                        }
-                    }
-                } else {
-                    Lineage::new(&spec.workflow_id)
-                };
-                let mut lineage = lineage;
-                // What the lineage keeps on disk ends here: anything after it was carried from
-                // memory for a Tamma AI step and never appears in a record or an event.
-                let kept_head = lineage.head();
-                for run in &carried {
-                    lineage.record_run(run.clone(), inst.credential_generation, None);
-                }
-                let mut handoff = lineage.plan(
-                    uuid::Uuid::now_v7().to_string(),
-                    inst.instance_id.as_str(),
-                    inst.credential_generation,
-                    caps.native_resume && caps.handoff_injection,
-                    now,
-                );
-                let applied_switch = pending_here.filter(|pending| {
-                    dispatched_switch
-                        && selection
-                            .instance_id
-                            .eq_ignore_ascii_case(&pending.selection.instance_id)
-                        && selection.model == pending.selection.model
-                });
-                if let Some(pending) = applied_switch {
-                    handoff.generator = "orchestrator_handoff".into();
-                    handoff.supplied_context.clone_from(&pending.context);
-                }
-                if spec
-                    .required_session
-                    .as_ref()
-                    .is_some_and(|(account, session)| {
-                        account != inst.instance_id.as_str()
-                            || handoff.target_native_thread_id.as_ref() != Some(session)
-                    })
-                {
-                    let _ = inner.attempts.finish(&fence);
-                    inner.state.cost.release(&fence.attempt_id);
-                    self.save(inner)?;
-                    return Err(HubError::conflict("The coding session is unavailable")
-                        .with_data(json!({"reason":"report_session_unavailable"})));
-                }
-                if handoff.has_prompt() {
-                    // A Tamma AI step's event names no step detail and no carried run.
-                    let shown = kept_handoff(&handoff, spec.ephemeral, kept_head);
-                    let continues = if spec.ephemeral {
-                        Value::Null
-                    } else {
-                        continued_run(&lineage, &handoff.covered_runs)
+                let (handoff, applied_switch) = if spec.exact_session_resume {
+                    // Same-stage retry: resume ONLY the exact prior session when account, model,
+                    // credential generation, and native-resume capability all match, and NEVER
+                    // build a cross-stage lineage handoff (e.g. DESIGN context into RED retry).
+                    let exact_session = (!is_review(&spec) && caps.native_resume)
+                        .then(|| {
+                            spec.required_session
+                                .as_ref()
+                                .zip(spec.required_session_model.as_deref())
+                                .filter(|((account, session), req_model)| {
+                                    account == inst.instance_id.as_str()
+                                        && *req_model == selection.model.as_str()
+                                        && inner
+                                            .state
+                                            .lineage_mut_for_project(
+                                                &spec.workflow_id,
+                                                spec.project_id.as_deref(),
+                                            )
+                                            .ok()
+                                            .is_some_and(|l| {
+                                                l.has_compatible_thread(
+                                                    inst.instance_id.as_str(),
+                                                    inst.credential_generation,
+                                                    session,
+                                                )
+                                            })
+                                })
+                                .map(|((_, session), _)| session.clone())
+                        })
+                        .flatten();
+                    let Some(session) = exact_session else {
+                        let _ = inner.attempts.finish(&fence);
+                        inner.state.cost.release(&fence.attempt_id);
+                        self.save(inner)?;
+                        return Err(HubError::conflict("The coding session is unavailable")
+                            .with_data(json!({"reason":"report_session_unavailable"})));
                     };
-                    events.push(
-                        ProviderEvent::new(
-                            ev::HANDOFF_PREPARED,
-                            json!({
-                                "workflowId": spec.workflow_id, "handoffId": shown.handoff_id,
-                                "targetInstanceId": shown.target_instance_id, "strategy": shown.strategy,
-                                "coveredRuns": shown.covered_runs, "throughOrdinal": shown.through_ordinal,
-                                "checkpointId": shown.checkpoint_id, "resumesNativeThread": shown.target_native_thread_id.is_some(),
-                                "summaryBytes": handoff.summary.len(), "generator": shown.generator,
-                                "continues": continues,
-                                "fromInstanceId": switched_from(&e, &selection)
-                                    .or_else(|| handed_from(&lineage, &shown.covered_runs)),
-                            }),
-                        )
-                        .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
-                        .tag(ev::TAG_INSTANCE, inst.instance_id.as_str()),
+                    (
+                        crate::handoff::ContextHandoff {
+                            handoff_id: uuid::Uuid::now_v7().to_string(),
+                            workflow_id: spec.workflow_id.clone(),
+                            target_instance_id: inst.instance_id.to_string(),
+                            strategy: crate::handoff::HandoffStrategy::None,
+                            covered_runs: Vec::new(),
+                            through_ordinal: 0,
+                            checkpoint_id: None,
+                            target_native_thread_id: Some(session),
+                            summary: String::new(),
+                            supplied_context: None,
+                            generator: "exact_session_resume".into(),
+                            status: crate::handoff::HandoffStatus::Ready,
+                            created_at_ms: now,
+                        },
+                        None,
+                    )
+                } else {
+                    // A review starts a fresh session: it never resumes or is handed the author's
+                    // conversation, whichever account it lands on — even when the caller named no
+                    // authors (any reviewer-role turn). So does a turn that asks for one, except
+                    // that it is handed what an attempt at the same step did before it stopped.
+                    // Any other turn gets the lineage, with only this request's stopped attempts.
+                    let lineage = if !is_review(&spec) {
+                        match inner
+                            .state
+                            .lineage_mut_for_project(&spec.workflow_id, spec.project_id.as_deref())
+                        {
+                            Ok(l) if spec.fresh_session => {
+                                l.pending_interruptions(spec.stage_id.as_deref())
+                            }
+                            Ok(l) => l.for_request(&crate::handoff::request_key(&spec.input)),
+                            Err(err) => {
+                                let _ = inner.attempts.finish(&fence);
+                                inner.state.cost.release(&fence.attempt_id);
+                                self.save(inner)?;
+                                self.emit(events);
+                                return Err(err);
+                            }
+                        }
+                    } else {
+                        Lineage::new(&spec.workflow_id)
+                    };
+                    let mut lineage = lineage;
+                    // What the lineage keeps on disk ends here: anything after it was carried from
+                    // memory for a Tamma AI step and never appears in a record or an event.
+                    let kept_head = lineage.head();
+                    for run in &carried {
+                        lineage.record_run(run.clone(), inst.credential_generation, None);
+                    }
+                    let mut handoff = lineage.plan(
+                        uuid::Uuid::now_v7().to_string(),
+                        inst.instance_id.as_str(),
+                        inst.credential_generation,
+                        caps.native_resume && caps.handoff_injection,
+                        now,
                     );
-                }
+                    let applied_switch = pending_here.filter(|pending| {
+                        dispatched_switch
+                            && selection
+                                .instance_id
+                                .eq_ignore_ascii_case(&pending.selection.instance_id)
+                            && selection.model == pending.selection.model
+                    });
+                    if let Some(pending) = applied_switch {
+                        handoff.generator = "orchestrator_handoff".into();
+                        handoff.supplied_context.clone_from(&pending.context);
+                    }
+                    if spec
+                        .required_session
+                        .as_ref()
+                        .is_some_and(|(account, session)| {
+                            account != inst.instance_id.as_str()
+                                || handoff.target_native_thread_id.as_ref() != Some(session)
+                                || spec
+                                    .required_session_model
+                                    .as_deref()
+                                    .is_some_and(|m| m != selection.model.as_str())
+                        })
+                    {
+                        let _ = inner.attempts.finish(&fence);
+                        inner.state.cost.release(&fence.attempt_id);
+                        self.save(inner)?;
+                        return Err(HubError::conflict("The coding session is unavailable")
+                            .with_data(json!({"reason":"report_session_unavailable"})));
+                    }
+                    if handoff.has_prompt() {
+                        // A Tamma AI step's event names no step detail and no carried run.
+                        let shown = kept_handoff(&handoff, spec.ephemeral, kept_head);
+                        let continues = if spec.ephemeral {
+                            Value::Null
+                        } else {
+                            continued_run(&lineage, &handoff.covered_runs)
+                        };
+                        events.push(
+                            ProviderEvent::new(
+                                ev::HANDOFF_PREPARED,
+                                json!({
+                                    "workflowId": spec.workflow_id, "handoffId": shown.handoff_id,
+                                    "targetInstanceId": shown.target_instance_id, "strategy": shown.strategy,
+                                    "coveredRuns": shown.covered_runs, "throughOrdinal": shown.through_ordinal,
+                                    "checkpointId": shown.checkpoint_id, "resumesNativeThread": shown.target_native_thread_id.is_some(),
+                                    "summaryBytes": handoff.summary.len(), "generator": shown.generator,
+                                    "continues": continues,
+                                    "fromInstanceId": switched_from(&e, &selection)
+                                        .or_else(|| handed_from(&lineage, &shown.covered_runs)),
+                                }),
+                            )
+                            .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
+                            .tag(ev::TAG_INSTANCE, inst.instance_id.as_str()),
+                        );
+                    }
+                    (handoff, applied_switch)
+                };
                 if let Some(payload) = &explanation {
                     e.explain_model(&mut events, payload.clone());
                 }
@@ -9001,6 +9074,7 @@ impl ProviderHub {
                     max_output_tokens: spec.max_output_tokens,
                     mcp_servers: spec.mcp_servers.clone(),
                     fork_session: false,
+                    require_native_resume: spec.required_session.is_some(),
                     allowed_tools: spec.allowed_tools.clone(),
                     max_turns: spec.max_turns,
                     options,
@@ -9305,6 +9379,17 @@ impl ProviderHub {
                     return Ok(v);
                 }
                 Err(mut err) => {
+                    if spec.required_session.is_some()
+                        && !tool_activity
+                        && err.code == Some(crate::driver::ReasonCode::SessionNotResumed)
+                    {
+                        inner.state.cost.release(&dispatch.fence.attempt_id);
+                        self.save(inner)?;
+                        return Err(
+                            HubError::conflict("The coding session could not be resumed")
+                                .with_data(json!({"reason":"report_session_unavailable"})),
+                        );
+                    }
                     // After tools ran, the request moves on only when that is safe: a read-only
                     // review changed nothing, and an account that ran out of usage or cannot
                     // use its model stopped cleanly — the next one continues the same task in

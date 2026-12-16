@@ -43,6 +43,7 @@ pub use driver::{
     MAX_INTERRUPTED_TURNS,
 };
 pub use receipt::{DocKind, DocSummary, StepReceipt};
+pub use store::StageSession;
 
 /// Every choice a debug or coding run's wait offers (`devruns.respond`). Desktop's shell checks
 /// the same list, and `tests/shell_contract.rs` keeps both equal to the waits' own choices.

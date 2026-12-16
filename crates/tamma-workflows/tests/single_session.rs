@@ -220,6 +220,7 @@ impl DevAgent for ActionAgent {
             raw: reply.to_string(),
             provider_instance_id: Some("action-agent".into()),
             native_thread_id: None,
+            selected_model: None,
             models: Default::default(),
             shell: Default::default(),
         })

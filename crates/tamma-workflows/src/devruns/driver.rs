@@ -3495,10 +3495,10 @@ impl Workflows {
             match facts
                 .last_stage_session
                 .as_ref()
-                .filter(|s| s.stage == stage)
+                .filter(|s| s.stage == stage && s.model.is_some())
             {
                 Some(s) => (
-                    Some((s.provider_instance_id.clone(), s.native_thread_id.clone())),
+                    Some(s.clone()),
                     Some(stages::retry_prompt(kind, &stage, &brief, &inp)),
                 ),
                 None => (None, None),
@@ -3675,26 +3675,34 @@ impl Workflows {
                 facts.turn_authors.push(author);
             }
         }
-        // Keep the native provider session for an immediate retry of this same editing stage
-        // (`red`, `green`, `refactor`). Cross-stage transitions, reviews, and stopped turns clear
-        // it so every new stage starts fresh.
+        // Keep the native provider session (with its pinned model) for an immediate retry of this
+        // same editing stage (`red`, `green`, `refactor`). Cross-stage transitions, reviews, and
+        // stopped turns clear it so every new stage starts fresh.
         facts.last_stage_session = if !stopped
             && kind == Kind::Coding
             && matches!(
                 stage.as_str(),
                 coding::RED | coding::GREEN | coding::REFACTOR
             ) {
-            reply
-                .provider_instance_id
-                .as_ref()
-                .zip(reply.native_thread_id.as_ref())
-                .map(
-                    |(provider_instance_id, native_thread_id)| store::StageSession {
+            let model = reply
+                .selected_model
+                .clone()
+                .or_else(|| reply.models.resolved.clone());
+            match (
+                reply.provider_instance_id.as_ref(),
+                reply.native_thread_id.as_ref(),
+                model,
+            ) {
+                (Some(provider_instance_id), Some(native_thread_id), Some(model)) => {
+                    Some(store::StageSession {
                         stage: stage.clone(),
                         provider_instance_id: provider_instance_id.clone(),
                         native_thread_id: native_thread_id.clone(),
-                    },
-                )
+                        model: Some(model),
+                    })
+                }
+                _ => None,
+            }
         } else {
             None
         };
@@ -3936,11 +3944,14 @@ impl Workflows {
                 return Ok(true);
             }
             let mut facts = store::data(tx, &row.run_id)?.facts;
+            // A stopped turn never leaves a same-stage session open for resume on its retry.
+            facts.last_stage_session = None;
             if facts.interrupted_step != row.step_seq {
                 facts.interrupted_step = row.step_seq;
                 facts.interrupted_turns = 0;
             }
             if facts.interrupted_turns >= MAX_INTERRUPTED_TURNS {
+                store::save_facts(tx, &row.run_id, &facts)?;
                 return Ok(false);
             }
             facts.interrupted_turns += 1;

@@ -3283,3 +3283,30 @@ fn codex_active_turn_past_first_activity_timeout_keeps_running_until_completion(
     drop(driver);
     launcher.join();
 }
+
+#[test]
+fn acp_require_native_resume_fails_closed_without_load_session_never_opens_session_new() {
+    let f = fixture("antigravity", json!({}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        // ACP process restarted and does NOT advertise `loadSession`.
+        let _ = acp_handshake(&a, json!({"loadSession": false}));
+        // Must NEVER receive `session/new` or `session/prompt`: client closes after failing closed.
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::Antigravity, &launcher);
+    let (_sink, exec) = collecting();
+    let mut req = turn("gemini-3-flash", "DELTA_ONLY_PROMPT");
+    req.native_thread_id = Some("s-prior-session".into());
+    req.require_native_resume = true;
+    let err = driver
+        .run_turn_streaming(&f.ctx, &req, &exec)
+        .expect_err("must refuse delta turn when ACP session cannot be resumed");
+    assert_eq!(err.kind, ErrorKind::Unsupported, "{err:?}");
+    assert_eq!(
+        err.code,
+        Some(tamma_providers::driver::ReasonCode::SessionNotResumed),
+        "{err:?}"
+    );
+    drop(driver);
+    launcher.join();
+}
