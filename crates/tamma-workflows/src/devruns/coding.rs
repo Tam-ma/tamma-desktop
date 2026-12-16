@@ -92,6 +92,8 @@ pub const CHOICE_KNOWN_ISSUE_FIX_NEXT: &str = "known_issue_fix_next";
 pub const CHOICE_TECH_DEBT: &str = "tech_debt";
 /// Defer as tech debt, and its fix runs next.
 pub const CHOICE_TECH_DEBT_FIX_NEXT: &str = "tech_debt_fix_next";
+/// A stuck or capped review's decision that nobody gave in the configured wait time.
+pub const WAIT_EXPIRED: &str = "wait_expired";
 /// Who decided a stuck review.
 pub const BY_ORCHESTRATOR: &str = "orchestrator";
 pub const BY_PERSON: &str = "person";
@@ -151,9 +153,12 @@ pub struct ReviewDecision {
     pub priority: Option<String>,
     /// The stop it answered: `stuck` or `round_cap_reached`.
     pub on: String,
-    /// The decider's reason, or for tech debt its suggested fix.
+    /// The decider's reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Tech debt's suggested fix (the Orchestrator must give one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_fix: Option<String>,
     /// The open findings (ids and closed values) and their ratings (with the reviewer's floor).
     pub findings: Vec<ReviewIssue>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -618,10 +623,6 @@ pub struct State {
     /// run and the runs of its chain): asked once, and the checks they chose to skip.
     #[serde(default)]
     pub tools: missing_tool::Answered,
-    /// Every finding the self-review rounds have raised so far (ids and closed values). Later
-    /// rounds re-check these and the code the latest fix touched.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub self_review_baseline: Option<Vec<ReviewIssue>>,
     /// Self-review findings that did not block: passed on as notes, not fixed now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_notes: Vec<ReviewIssue>,
@@ -650,6 +651,9 @@ pub struct State {
     /// Who is answering the review decision being applied (set by the driver with the answer).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_answer_by: Option<String>,
+    /// The Orchestrator's suggested fix with a tech-debt answer (set by the driver with it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_suggested_fix: Option<String>,
     /// Every resolved stuck or capped review, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_resolutions: Vec<LoopResolution>,
@@ -934,7 +938,6 @@ impl State {
             steps_base: 0,
             answered_result: None,
             tools: missing_tool::Answered::default(),
-            self_review_baseline: None,
             review_notes: Vec::new(),
             max_review_rounds: DEFAULT_REVIEW_ROUND_CAP,
             review_loop: None,
@@ -944,6 +947,7 @@ impl State {
             review_direction_by: None,
             review_orc_directions: 0,
             review_answer_by: None,
+            review_suggested_fix: None,
             review_resolutions: Vec::new(),
             review_decision: None,
             now_ms: 0,
@@ -1719,6 +1723,18 @@ impl State {
         next.rerun = None;
         next.now_ms = now_ms;
         let Some(choice) = choice else {
+            // Expired: a stuck or capped review nobody answered ends the run.
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|w| is_review_decision(Some(w.reason_code.as_str())))
+            {
+                return next.terminal(
+                    HALT,
+                    WAIT_EXPIRED,
+                    "Nobody answered the stuck self-review in time.",
+                );
+            }
             return self.clone();
         };
         if self.pending.is_none() {
@@ -1784,7 +1800,6 @@ impl State {
                 // Self-review starts over too (its wait leaves the run at green, so the reset
                 // above is green's): a fresh baseline and a full budget, so the guidance is
                 // tried before any last-attempt settle.
-                next.self_review_baseline = None;
                 next.attempts.remove(SELF_REVIEW);
                 next.failures.remove(SELF_REVIEW);
                 if let Some(a) = answer.map(str::trim).filter(|a| !a.is_empty()) {
@@ -1907,13 +1922,6 @@ impl State {
             before.max_review_rounds,
         );
         let mut next = self;
-        let mut seen = before.self_review_baseline.clone().unwrap_or_default();
-        for i in &issues {
-            if !seen.iter().any(|b| b.id == i.id) {
-                seen.push(i.clone());
-            }
-        }
-        next.self_review_baseline = Some(seen);
         next.review_notes = issues
             .iter()
             .filter(|i| !i.is_blocking())
@@ -2044,15 +2052,31 @@ impl State {
     /// Whether the Orchestrator can do anything with this stuck review: give its one direction,
     /// or accept within its authority. If not, the card goes straight to the person.
     pub fn orchestrator_can_settle(&self) -> bool {
-        self.review_orc_directions == 0 || !self.review_needs_person_to_accept()
+        self.review_orc_directions == 0 || self.orchestrator_may_defer()
+    }
+
+    /// Whether the Orchestrator may accept the open findings as done at all: none is critical
+    /// or unknown, and none is an acceptance or regression finding (those go to the person).
+    fn orchestrator_may_defer(&self) -> bool {
+        !self.review_needs_person_to_accept()
+            && !self
+                .review_open
+                .iter()
+                .any(|i| review_loop::orchestrator_may_not_defer(&i.category))
     }
 
     /// The Orchestrator's answer to a stuck review, checked against its authority (the cell's
     /// settle rules): a person-only cancel; a direction needs text and is given once per run;
     /// a critical or unrated finding is never accepted as done by it; going against the
     /// recommendation needs a reason. `Err` says why, in words for its next turn.
-    pub fn orchestrator_may_decide(&self, choice: &str, note: Option<&str>) -> Result<(), String> {
+    pub fn orchestrator_may_decide(
+        &self,
+        choice: &str,
+        note: Option<&str>,
+        suggested_fix: Option<&str>,
+    ) -> Result<(), String> {
         let note = note.map(str::trim).filter(|n| !n.is_empty());
+        let suggested_fix = suggested_fix.map(str::trim).filter(|f| !f.is_empty());
         let (recommended, _) = self.review_recommendation();
         match choice {
             CHOICE_ABORT => Err("Only the person can cancel the run: give it to them with workflow.ask_person.".into()),
@@ -2066,6 +2090,12 @@ impl State {
             CHOICE_KNOWN_ISSUE | CHOICE_KNOWN_ISSUE_FIX_NEXT | CHOICE_TECH_DEBT | CHOICE_TECH_DEBT_FIX_NEXT => {
                 if self.review_needs_person_to_accept() {
                     return Err("A finding is critical, not rated, or not known after the last round (no finding ids, or failing tests), so only a person can accept the work as done: give a direction, or give it to the person with workflow.ask_person.".into());
+                }
+                if self.review_open.iter().any(|i| review_loop::orchestrator_may_not_defer(&i.category)) {
+                    return Err("An acceptance or regression finding is open: only the person may accept it as done. Give a direction, or give it to the person with workflow.ask_person.".into());
+                }
+                if choice.starts_with(CHOICE_TECH_DEBT) && suggested_fix.is_none() {
+                    return Err("Tech debt needs the fix you suggest: give it as suggested_fix, or give it to the person with workflow.ask_person.".into());
                 }
                 let kind = if choice.starts_with(CHOICE_TECH_DEBT) { CHOICE_TECH_DEBT } else { CHOICE_KNOWN_ISSUE };
                 if kind != recommended && note.is_none() {
@@ -2129,7 +2159,14 @@ impl State {
             question: truncate(&q, 4_000),
             options,
             questions: Vec::new(),
-            expires_at_ms: 0,
+            // Nobody answering in the configured time ends the run (`wait_expired`).
+            expires_at_ms: if self.now_ms > 0 {
+                self.now_ms.saturating_add(
+                    i64::try_from(self.wait_secs.saturating_mul(1_000)).unwrap_or(i64::MAX),
+                )
+            } else {
+                0
+            },
         });
         self
     }
@@ -2154,14 +2191,22 @@ impl State {
     /// The answer to a stuck or capped review (the cell's `DesktopLoopSettle.Answer`). Only an
     /// explicit cancel cancels; a direction without text, a typo or an empty answer asks again.
     fn apply_review_decision(mut self, code: &str, choice: &str, answer: Option<&str>) -> State {
-        let by = self
-            .review_answer_by
+        // Who answered is set with the answer; without it the answer is not trusted as either's,
+        // and the person is asked again.
+        let Some(by) = self.review_answer_by.take() else {
+            self.pending = None;
+            return self.review_decision_wait(code, "");
+        };
+        let suggested_fix = self
+            .review_suggested_fix
             .take()
-            .unwrap_or_else(|| BY_PERSON.into());
+            .map(|f| super::driver::redacted(f.trim()))
+            .filter(|f| !f.is_empty())
+            .map(|f| truncate(&f, MAX_NOTES_CHARS));
         let text = answer
-            .map(str::trim)
+            .map(|a| super::driver::redacted(a.trim()))
             .filter(|a| !a.is_empty())
-            .map(|a| truncate(a, MAX_NOTES_CHARS));
+            .map(|a| truncate(&a, MAX_NOTES_CHARS));
         let resolved = |s: &mut State, decision: &str, direction: Option<String>| {
             s.review_resolutions.push(LoopResolution {
                 on: code.into(),
@@ -2254,6 +2299,7 @@ impl State {
             priority: review_loop::priority(assessed.as_deref()).map(str::to_owned),
             on: code.into(),
             reason: text,
+            suggested_fix: suggested_fix.filter(|_| kind == CHOICE_TECH_DEBT),
             findings: findings.clone(),
             assessment: assessed
                 .unwrap_or_default()
@@ -5342,38 +5388,56 @@ mod tests {
         );
     }
 
+    /// A major finding with a rating, in `category` (the plan: one the Orchestrator may defer).
+    fn rated_in(id: &str, category: &str, a: Assessment) -> ReviewIssue {
+        ReviewIssue {
+            assessment: Some(a),
+            ..issue(id, "major", category)
+        }
+    }
+
     #[test]
     fn the_orchestrator_decides_only_within_its_authority() {
-        let s = stuck_on(rated("sum-fp", rate("broken_feature", "rare", "major")));
+        let s = stuck_on(rated_in(
+            "slow",
+            "plan",
+            rate("broken_feature", "rare", "major"),
+        ));
         assert!(s.orchestrator_can_settle());
         assert!(s
-            .orchestrator_may_decide(CHOICE_ABORT, Some("stop"))
+            .orchestrator_may_decide(CHOICE_ABORT, Some("stop"), None)
             .unwrap_err()
             .contains("Only the person can cancel"));
         assert!(s
-            .orchestrator_may_decide(CHOICE_RETRY, None)
+            .orchestrator_may_decide(CHOICE_RETRY, None, None)
             .unwrap_err()
             .contains("needs text"));
         assert!(s
-            .orchestrator_may_decide(CHOICE_RETRY, Some("do x"))
+            .orchestrator_may_decide(CHOICE_RETRY, Some("do x"), None)
             .is_ok());
         assert!(
-            s.orchestrator_may_decide(CHOICE_TECH_DEBT, None).is_ok(),
+            s.orchestrator_may_decide(CHOICE_TECH_DEBT, None, Some("cache the totals"))
+                .is_ok(),
             "the recommendation needs no reason"
         );
+        // Tech debt without the fix it suggests goes to the person.
+        assert!(s
+            .orchestrator_may_decide(CHOICE_TECH_DEBT_FIX_NEXT, Some("later"), Some("  "))
+            .unwrap_err()
+            .contains("suggested_fix"));
         // Going against the recommendation needs a reason.
         assert!(s
-            .orchestrator_may_decide(CHOICE_KNOWN_ISSUE, None)
+            .orchestrator_may_decide(CHOICE_KNOWN_ISSUE, None, None)
             .unwrap_err()
             .contains("needs your reason"));
         assert!(s
-            .orchestrator_may_decide(CHOICE_KNOWN_ISSUE, Some("by design: cents only"))
+            .orchestrator_may_decide(CHOICE_KNOWN_ISSUE, Some("by design: cents only"), None)
             .is_ok());
         // One direction per run.
         let mut used = s.clone();
         used.review_orc_directions = 1;
         assert!(used
-            .orchestrator_may_decide(CHOICE_RETRY, Some("again"))
+            .orchestrator_may_decide(CHOICE_RETRY, Some("again"), None)
             .unwrap_err()
             .contains("one direction"));
         assert!(
@@ -5383,19 +5447,166 @@ mod tests {
         // Critical, or unrated: never accepted as done by the Orchestrator.
         let c = stuck_on(rated("loss", rate("data_loss", "common", "major")));
         assert!(c
-            .orchestrator_may_decide(CHOICE_TECH_DEBT, Some("ship it"))
+            .orchestrator_may_decide(CHOICE_TECH_DEBT, Some("ship it"), None)
             .unwrap_err()
             .contains("only a person can accept"));
         assert!(c
-            .orchestrator_may_decide(CHOICE_RETRY, Some("use a transaction"))
+            .orchestrator_may_decide(CHOICE_RETRY, Some("use a transaction"), None)
             .is_ok());
         let unrated = stuck_on(issue("x", "major", "acceptance"));
         assert!(unrated
-            .orchestrator_may_decide(CHOICE_KNOWN_ISSUE, Some("fine"))
+            .orchestrator_may_decide(CHOICE_KNOWN_ISSUE, Some("fine"), None)
             .is_err());
         let mut done_with_it = c.clone();
         done_with_it.review_orc_directions = 1;
         assert!(!done_with_it.orchestrator_can_settle());
+    }
+
+    /// Acceptance and regression findings are the person's to accept as done: the Orchestrator
+    /// may give its direction, never defer them. With its direction given, the card goes
+    /// straight to the person.
+    #[test]
+    fn the_orchestrator_never_defers_an_acceptance_or_regression_finding() {
+        for category in ["acceptance", "regression"] {
+            let s = stuck_on(rated_in(
+                "f",
+                category,
+                rate("broken_feature", "rare", "major"),
+            ));
+            assert!(
+                !s.review_needs_person_to_accept(),
+                "{category}: not critical"
+            );
+            for choice in [CHOICE_KNOWN_ISSUE, CHOICE_TECH_DEBT] {
+                assert!(
+                    s.orchestrator_may_decide(choice, Some("fine"), Some("fix it"))
+                        .unwrap_err()
+                        .contains("only the person may accept"),
+                    "{category} {choice}"
+                );
+            }
+            assert!(s
+                .orchestrator_may_decide(CHOICE_RETRY, Some("do x"), None)
+                .is_ok());
+            assert!(s.orchestrator_can_settle(), "its one direction is left");
+            let mut used = s.clone();
+            used.review_orc_directions = 1;
+            assert!(!used.orchestrator_can_settle(), "{category}: to the person");
+        }
+    }
+
+    /// Who answered is set with the answer. An answer without it is not taken as the
+    /// person's: the person is asked again.
+    #[test]
+    fn an_answer_without_who_gave_it_asks_the_person_again() {
+        let s = stuck_on(rated_in(
+            "slow",
+            "plan",
+            rate("broken_feature", "rare", "major"),
+        ));
+        let mut anon = s.clone();
+        anon.review_answer_by = None;
+        let again = anon.apply_human(Some(CHOICE_KNOWN_ISSUE), Some("fine"), 0);
+        let w = again.pending.as_ref().expect("asks again");
+        assert_eq!(w.reason_code, REVIEW_STUCK);
+        assert_ne!(w.wait_id, s.pending.as_ref().unwrap().wait_id);
+        assert!(again.review_decision.is_none());
+        assert!(again.review_resolutions.is_empty());
+    }
+
+    /// Known issue or tech debt, now or next: each lands as what was chosen.
+    #[test]
+    fn each_deferral_is_recorded_as_chosen_and_when() {
+        let s = stuck_on(rated_in(
+            "slow",
+            "plan",
+            rate("broken_feature", "rare", "major"),
+        ));
+        for (choice, kind, when) in [
+            (CHOICE_KNOWN_ISSUE, "known_issue", "backlog"),
+            (CHOICE_KNOWN_ISSUE_FIX_NEXT, "known_issue", "fix_next"),
+            (CHOICE_TECH_DEBT, "tech_debt", "backlog"),
+            (CHOICE_TECH_DEBT_FIX_NEXT, "tech_debt", "fix_next"),
+        ] {
+            let mut s = s.clone();
+            s.review_suggested_fix = Some("Cache the totals.".into());
+            let done = answer(&s, BY_ORCHESTRATOR, choice, Some("why"));
+            assert_eq!(done.stage, COMPLETE, "{choice}");
+            let d = done.review_decision.as_ref().unwrap();
+            assert_eq!(
+                (d.deferred_as.as_str(), d.fix_when.as_str()),
+                (kind, when),
+                "{choice}"
+            );
+            assert_eq!(done.result()["outcome"], format!("done_{kind}"), "{choice}");
+            assert_eq!(
+                d.suggested_fix.as_deref(),
+                (kind == "tech_debt").then_some("Cache the totals."),
+                "{choice}: a suggested fix is tech debt's only"
+            );
+        }
+    }
+
+    /// The decider's words are stored and shown without a credential in them.
+    #[test]
+    fn a_deciders_reason_direction_and_fix_are_stored_redacted() {
+        let token = format!("ghp_{}", "x1".repeat(18));
+        let s = stuck_on(rated_in(
+            "slow",
+            "plan",
+            rate("broken_feature", "rare", "major"),
+        ));
+        let mut t = s.clone();
+        t.review_suggested_fix = Some(format!("rotate {token}"));
+        let done = answer(
+            &t,
+            BY_ORCHESTRATOR,
+            CHOICE_TECH_DEBT,
+            Some(&format!("seen {token}")),
+        );
+        let stored = serde_json::to_string(&done).unwrap();
+        assert!(!stored.contains(&token), "{stored}");
+        let d = done.review_decision.as_ref().unwrap();
+        assert!(d.reason.as_deref().unwrap().starts_with("seen "));
+        assert!(d.suggested_fix.as_deref().unwrap().starts_with("rotate "));
+        let directed = answer(&s, BY_PERSON, CHOICE_RETRY, Some(&format!("use {token}")));
+        let stored = serde_json::to_string(&directed).unwrap();
+        assert!(!stored.contains(&token), "{stored}");
+        assert!(directed
+            .review_direction
+            .as_deref()
+            .unwrap()
+            .starts_with("use "));
+    }
+
+    /// A stuck review's card expires after the configured wait; nobody answering ends the run.
+    #[test]
+    fn a_stuck_review_nobody_answers_expires() {
+        let f = rated_in("slow", "plan", rate("broken_feature", "rare", "major"));
+        let mut s = at_self_review();
+        s.wait_secs = 600;
+        let mut at = 1_000;
+        for (i, r) in [
+            reviewed(false, Some(vec![f.clone()]), 40, "c1"),
+            reviewed(false, Some(vec![f.clone()]), 41, "c2"),
+            reviewed(false, Some(vec![f]), 42, "c3"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if i > 0 {
+                s = back_to_self_review(s);
+            }
+            at += 1_000;
+            s = s.advance(Some(&r), at);
+        }
+        let w = s.pending.as_ref().expect("stuck");
+        assert_eq!(w.reason_code, REVIEW_STUCK);
+        assert_eq!(w.expires_at_ms, at + 600_000);
+        let expired = s.apply_human(None, None, at + 600_000);
+        assert_eq!(expired.stage, HALT);
+        assert_eq!(expired.reason_code.as_deref(), Some(WAIT_EXPIRED));
+        assert!(expired.pending.is_none());
     }
 
     #[test]
@@ -5408,7 +5619,7 @@ mod tests {
         let s = stuck_on(f);
         assert!(s.review_needs_person_to_accept());
         assert!(s
-            .orchestrator_may_decide(CHOICE_KNOWN_ISSUE, Some("unlikely"))
+            .orchestrator_may_decide(CHOICE_KNOWN_ISSUE, Some("unlikely"), None)
             .is_err());
         assert_eq!(option_ids(&s)[0], CHOICE_RETRY);
         // The person may still accept it: recorded as theirs.
@@ -5460,7 +5671,7 @@ mod tests {
         );
         assert!(s.review_needs_person_to_accept());
         assert!(s
-            .orchestrator_may_decide(CHOICE_KNOWN_ISSUE, Some("low"))
+            .orchestrator_may_decide(CHOICE_KNOWN_ISSUE, Some("low"), None)
             .is_err());
         // The same when the last round's tests failed.
         let mut red = reviewed(false, Some(vec![low()]), 42, "c3");
@@ -5473,7 +5684,7 @@ mod tests {
         assert!(s.pending.is_some(), "{:?}", s.review_tried);
         assert!(s.review_needs_person_to_accept());
         assert!(s
-            .orchestrator_may_decide(CHOICE_TECH_DEBT, Some("low"))
+            .orchestrator_may_decide(CHOICE_TECH_DEBT, Some("low"), None)
             .is_err());
     }
 
@@ -5518,7 +5729,7 @@ mod tests {
     }
 
     /// Findings are judged before the evidence: a listed rejection with a blocking finding and
-    /// no checklist evidence goes back to green with the finding named and the baseline set,
+    /// no checklist evidence goes back to green with the finding named and kept open,
     /// not to `evidence_missing`. The evidence is checked when the review completes.
     #[test]
     fn a_blocking_finding_is_judged_before_missing_evidence() {
@@ -5530,10 +5741,7 @@ mod tests {
             rerun(&s),
             (Some("self_review_blocking"), Some(SELF_REVIEW), 1)
         );
-        assert_eq!(
-            s.self_review_baseline,
-            Some(vec![issue("ac2", "major", "acceptance")])
-        );
+        assert_eq!(s.review_open, vec![issue("ac2", "major", "acceptance")]);
         let notes = s.last_notes.clone().unwrap_or_default();
         assert!(notes.contains("ac2 (major, acceptance)"), "{notes}");
         // Nothing blocking: the review would complete, so its evidence is checked now.

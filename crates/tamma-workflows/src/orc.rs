@@ -881,7 +881,7 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "workflow.answer",
         Some("platform-task:workflow.control"),
         "mutation",
-        "Answer a question one of your runs waits on, as yourself: a coding or debugging run's question (the same result again, a debugging question), the requirements questions or their approval, or the card of a run that stopped. Args: workflow_id; optional run_id; choice (one of the choices the wake-up lists; request_revision or reject for a stopped run); answers [{question_id, answer}] and/or note (your guidance in your own words). The run goes on at once. Approvals only the person may give (governance, pushes and merges above the autonomy dial, peer messages) are never answered here.",
+        "Answer a question one of your runs waits on, as yourself: a coding or debugging run's question (the same result again, a debugging question), the requirements questions or their approval, or the card of a run that stopped. Args: workflow_id; optional run_id; choice (one of the choices the wake-up lists; request_revision or reject for a stopped run); answers [{question_id, answer}] and/or note (your guidance in your own words); for a stuck self-review's tech-debt choice, suggested_fix (the fix to record; without it the choice is the person's). The run goes on at once. Approvals only the person may give (governance, pushes and merges above the autonomy dial, peer messages) are never answered here.",
     ),
     (
         "workflow.ask_person",

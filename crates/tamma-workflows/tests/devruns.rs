@@ -1513,6 +1513,8 @@ struct FakeBrain {
     sent: Arc<Mutex<Vec<String>>>,
     /// What the next `next_step` answers instead of the local policy.
     inject: Mutex<Option<Inject>>,
+    /// What the server answers the person's next answer with (`Decide` only), in order.
+    respond_with: Mutex<Vec<tamma_workflows::devruns::DevDecision>>,
     /// The tokens every cancel was sent with.
     cancels: Mutex<Vec<String>>,
     /// The next cancel fails (the server is unreachable).
@@ -1596,6 +1598,7 @@ impl FakeBrain {
                 },
                 sent: sent.clone(),
                 inject: Mutex::new(None),
+                respond_with: Mutex::new(Vec::new()),
                 cancels: Mutex::new(Vec::new()),
                 cancel_fails: Mutex::new(false),
                 cancel_answer: Mutex::new(None),
@@ -1702,6 +1705,18 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
             .lock()
             .unwrap()
             .push(json!({"choice": choice, "answer": answer}).to_string());
+        let scripted = {
+            let mut q = self.respond_with.lock().unwrap();
+            (!q.is_empty()).then(|| q.remove(0))
+        };
+        if let Some(decision) = scripted {
+            return Ok(tamma_workflows::devruns::DevAdvance {
+                token: token.to_owned(),
+                decision,
+                remote_run_id: None,
+                stale: false,
+            });
+        }
         self.local
             .respond(token, wait_id, choice, answer, now_ms)
             .map(Self::mark)
@@ -8529,7 +8544,12 @@ fn review_says(agent: &ScriptedDevAgent, approved: bool, issues: Value) {
 
 /// The finding the review keeps rejecting, rated `impact` x `probability` as `severity`.
 fn finding(impact: &str, probability: &str, severity: &str) -> Value {
-    json!([{"id": "sum-fp", "severity": "major", "category": "acceptance",
+    finding_in("acceptance", impact, probability, severity)
+}
+
+/// [`finding`] in `category` (the plan: one the Orchestrator may defer).
+fn finding_in(category: &str, impact: &str, probability: &str, severity: &str) -> Value {
+    json!([{"id": "sum-fp", "severity": "major", "category": category,
         "assessment": {"impact": impact, "probability": probability, "severity": severity,
             "impact_reason": "totals are wrong", "probability_reason": "only with fractional cents",
             "severity_reason": "real but narrow"}}])
@@ -8665,15 +8685,21 @@ fn the_orchestrator_can_defer_a_stuck_review_as_tech_debt_with_its_reason() {
     let wf = f.open();
     let _woken = recording_waker(&wf);
     let work = orchestrators_run(&f, &wf);
-    let id = self_review_that_sticks(&f, &work, &wf, finding("broken_feature", "rare", "major"));
+    let id = self_review_that_sticks(
+        &f,
+        &work,
+        &wf,
+        finding_in("plan", "broken_feature", "rare", "major"),
+    );
     let (message_id, _) = ask_wakes(&f).remove(0);
     let why = "Only fractional cents drift; round at the edge.";
+    let fix = "Sum in integer cents.";
     orc_says(
         &f,
         "Deferring it.",
         vec![call(
             "workflow.answer",
-            json!({"workflow_id": work, "choice": "tech_debt", "note": why}),
+            json!({"workflow_id": work, "choice": "tech_debt", "note": why, "suggested_fix": fix}),
         )],
     );
     orc_says(&f, "Deferred as tech debt.", vec![]);
@@ -8688,6 +8714,7 @@ fn the_orchestrator_can_defer_a_stuck_review_as_tech_debt_with_its_reason() {
     assert_eq!(c["deferred_by"], "orchestrator");
     assert_eq!(c["priority"], "p1");
     assert_eq!(c["review_decision"]["reason"], why);
+    assert_eq!(c["review_decision"]["suggested_fix"], fix);
     assert_eq!(c["review_decision"]["assessment"][0]["probability"], "rare");
     assert_eq!(c["outcome"], "done_tech_debt", "{r}");
     let d = resolved(&f, &id);
@@ -8753,6 +8780,194 @@ fn a_critical_stuck_review_is_accepted_only_by_the_person() {
     assert_eq!(d.len(), 1, "{d:?}");
     assert_eq!(d[0]["decidedBy"], "person");
     assert_eq!(d[0]["decision"], "known_issue");
+}
+
+/// The Orchestrator's answer at a stuck review, given at `dial` (set once the run is stuck).
+/// Returns its tool result and the run.
+fn orchestrator_answers_stuck(dial: u8, issues: Value, args: Value) -> (Value, Value) {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let id = self_review_that_sticks(&f, &work, &wf, issues);
+    let (message_id, _) = ask_wakes(&f).remove(0);
+    wf.governance_dial_set(json!({"value": dial}), "local:test")
+        .unwrap();
+    let mut args = args;
+    args["workflow_id"] = json!(work);
+    if args["choice"] == "retry" {
+        fix_round(&f.agent, "pub fn greet() -> &'static str { \"d\" }\n");
+        review_says(&f.agent, true, json!([]));
+    }
+    orc_says(&f, "Answering.", vec![call("workflow.answer", args)]);
+    orc_says(&f, "Done.", vec![]);
+    let out = wf.orc_wake("proj", &message_id).unwrap();
+    (out["tool_results"][0].clone(), get(&wf, &id))
+}
+
+/// The dial weighs the Orchestrator's answer at the cell's settle levels: a direction is
+/// `review.settle.revise` (30); done with a plan finding open, `accept_protected` (90).
+#[test]
+fn the_dial_decides_whether_the_orchestrator_settles_a_stuck_review() {
+    let plan = || finding_in("plan", "broken_feature", "rare", "major");
+    let direction = json!({"choice": "retry", "note": "Sum in integer cents."});
+    let defer = json!({"choice": "tech_debt", "note": "narrow", "suggested_fix": "Use cents."});
+    for (dial, args, action, level, settles) in [
+        (29, direction.clone(), "review.settle.revise", 30, false),
+        (30, direction, "review.settle.revise", 30, true),
+        (
+            89,
+            defer.clone(),
+            "review.settle.accept_protected",
+            90,
+            false,
+        ),
+        (90, defer, "review.settle.accept_protected", 90, true),
+    ] {
+        let (result, r) = orchestrator_answers_stuck(dial, plan(), args);
+        if settles {
+            assert_eq!(result["status"], "completed", "dial {dial}: {result}");
+            assert_eq!(r["status"], "completed", "dial {dial}: {r}");
+        } else {
+            assert_ne!(result["status"], "completed", "dial {dial}: {result}");
+            let says = format!("outside your autonomy ({action}, level {level})");
+            assert!(result.to_string().contains(&says), "dial {dial}: {result}");
+            assert_eq!(r["waiting_for_you"], true, "dial {dial}: {r}");
+        }
+    }
+}
+
+/// An unmet acceptance criterion or a regression is the person's to accept as done.
+#[test]
+fn the_orchestrator_may_not_defer_an_acceptance_or_regression_finding() {
+    for category in ["acceptance", "regression"] {
+        let (result, r) = orchestrator_answers_stuck(
+            100,
+            finding_in(category, "broken_feature", "rare", "major"),
+            json!({"choice": "known_issue", "note": "fine", "suggested_fix": "x"}),
+        );
+        assert_ne!(result["status"], "completed", "{category}: {result}");
+        assert!(
+            result.to_string().contains("only the person may accept"),
+            "{category}: {result}"
+        );
+        assert_eq!(r["status"], "active", "{category}: {r}");
+        assert_eq!(r["waiting_for_you"], true, "{category}: {r}");
+    }
+}
+
+/// Tech debt is recorded with the fix the Orchestrator suggests; without one it is the person's.
+#[test]
+fn the_orchestrators_tech_debt_needs_a_suggested_fix() {
+    let (result, r) = orchestrator_answers_stuck(
+        100,
+        finding_in("plan", "broken_feature", "rare", "major"),
+        json!({"choice": "tech_debt", "note": "narrow"}),
+    );
+    assert_ne!(result["status"], "completed", "{result}");
+    assert!(result.to_string().contains("suggested_fix"), "{result}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+}
+
+/// The decider's words are kept and shown without a credential in them.
+#[test]
+fn a_stuck_reviews_answer_is_stored_without_a_credential() {
+    let token = format!("ghp_{}", "x1".repeat(18));
+    let (result, r) = orchestrator_answers_stuck(
+        100,
+        finding_in("plan", "broken_feature", "rare", "major"),
+        json!({"choice": "tech_debt", "note": format!("seen {token}"),
+            "suggested_fix": format!("rotate {token}")}),
+    );
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(r["status"], "completed", "{r}");
+    assert!(!r.to_string().contains(&token), "{r}");
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let id = self_review_that_sticks(&f, "wf-none", &wf, finding("cosmetic", "rare", "minor"));
+    let r = get(&wf, &id);
+    fix_round(&f.agent, "pub fn greet() -> &'static str { \"d\" }\n");
+    review_says(&f.agent, true, json!([]));
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "retry",
+            "note": format!("use {token} to sum")}),
+        "local:test",
+    )
+    .unwrap();
+    let r = wf.devruns_get(json!({"run_id": id})).unwrap();
+    assert!(!r.to_string().contains(&token), "{r}");
+    for e in resolved(&f, &id) {
+        assert!(!e.to_string().contains(&token), "{e}");
+    }
+    let rows = f.h.events_of("DEVRUN.RUN.ANSWERED");
+    assert!(!format!("{rows:?}").contains(&token));
+}
+
+/// A stuck review's card nobody answers ends the run after the configured wait
+/// (`wait_expired`), also across a restart; a run cancelled meanwhile stays cancelled.
+#[test]
+fn a_stuck_review_nobody_answers_expires_with_the_configured_wait() {
+    let day: i64 = 86_400_000;
+    // Never answered.
+    let f = fx();
+    let wf = f.open();
+    let id = self_review_that_sticks(&f, "wf-none", &wf, finding("cosmetic", "rare", "minor"));
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], coding::REVIEW_STUCK, "{r}");
+    f.h.clock.advance(day - 1);
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "active", "not yet");
+    f.h.clock.advance(1);
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_ne!(r["status"], "active", "{r}");
+    assert!(r.to_string().contains(coding::WAIT_EXPIRED), "{r}");
+
+    // Across a restart.
+    let f = fx();
+    let wf = f.open();
+    let id = self_review_that_sticks(&f, "wf-none", &wf, finding("cosmetic", "rare", "minor"));
+    drop(wf);
+    f.h.clock.advance(day);
+    let wf = f.open();
+    wf.devruns_resume(json!({})).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert!(r.to_string().contains(coding::WAIT_EXPIRED), "{r}");
+
+    // Cancelled mid-wait.
+    let f = fx();
+    let wf = f.open();
+    let id = self_review_that_sticks(&f, "wf-none", &wf, finding("cosmetic", "rare", "minor"));
+    wf.devruns_cancel(json!({"run_id": id}), "local:test")
+        .unwrap();
+    f.h.clock.advance(day);
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "cancelled", "{r}");
+    assert!(!r.to_string().contains(coding::WAIT_EXPIRED), "{r}");
+}
+
+/// "Stop" at a stuck or capped card ends the whole run, recorded as the person's cancel.
+#[test]
+fn stopping_at_a_stuck_review_cancels_the_run() {
+    let f = fx();
+    let wf = f.open();
+    let id = self_review_that_sticks(&f, "wf-none", &wf, finding("cosmetic", "rare", "minor"));
+    let r = get(&wf, &id);
+    assert!(option_ids(&r).iter().any(|o| o == "abort"), "{r}");
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "abort"}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "cancelled", "{r}");
+    let d = resolved(&f, &id);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(d[0]["decision"], "cancel");
+    assert_eq!(d[0]["decidedBy"], "person");
 }
 
 #[test]
@@ -8822,4 +9037,106 @@ fn the_person_can_cancel_a_stuck_review() {
         (d[0]["decidedBy"].as_str(), d[0]["decision"].as_str()),
         (Some("person"), Some("cancel"))
     );
+}
+
+/// A stuck self-review on Tamma AI: the cell settles it, this computer passes the answer on.
+/// The card is answerable here (there is no local loop state for a run on the cell).
+#[test]
+fn a_tamma_ai_runs_stuck_review_card_is_answered_and_passed_on() {
+    use tamma_workflows::devruns::DevDecision;
+    use tamma_workflows::requirements::{ReqWait, WaitChoice};
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let (wf, id) = waiting_debug_on_brain(&f, &brains);
+    let brain = &brains[0];
+    for (seq, reason) in [(1, "stuck"), (2, "round_cap_reached")] {
+        brain
+            .respond_with
+            .lock()
+            .unwrap()
+            .push(DevDecision::Await(ReqWait {
+                wait_id: format!("wait-review-{seq}"),
+                stage_id: "review".into(),
+                kind: "escalation".into(),
+                reason_code: Some(reason.into()),
+                question: "Self-review is stuck: two rounds in a row made no progress.".into(),
+                options: vec![
+                    WaitChoice::new("retry", "Continue with my direction"),
+                    WaitChoice::new("known_issue", "Done with a known issue"),
+                    WaitChoice::new("abort", "Cancel the run"),
+                ],
+                questions: Vec::new(),
+                expires_at_ms: None,
+            }));
+    }
+    let r = get(&wf, &id);
+    let answers = vec![json!({"question_id": r["wait"]["questions"][0]["id"], "answer": "CSV"})];
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
+        "local:test",
+    )
+    .unwrap();
+    for (choice, note) in [
+        ("retry", "Sort by the order date"),
+        ("known_issue", "Fine for now"),
+    ] {
+        let r = get(&wf, &id);
+        assert!(
+            matches!(
+                r["wait"]["reason_code"].as_str(),
+                Some("stuck" | "round_cap_reached")
+            ),
+            "{r}"
+        );
+        wf.devruns_respond(
+            json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": choice, "note": note}),
+            "local:test",
+        )
+        .unwrap();
+        let passed = json!({"choice": choice, "answer": note}).to_string();
+        assert!(sent.lock().unwrap().contains(&passed), "{choice}");
+    }
+}
+
+/// "Cancel the run" at a capped review ends the whole run (a stop wait, not a continuation).
+#[test]
+fn cancelling_at_a_capped_review_ends_the_run() {
+    use tamma_workflows::devruns::DevDecision;
+    use tamma_workflows::requirements::{ReqWait, WaitChoice};
+    let f = fx();
+    let (brains, _sent) = FakeBrain::pair();
+    let (wf, id) = waiting_debug_on_brain(&f, &brains);
+    brains[0]
+        .respond_with
+        .lock()
+        .unwrap()
+        .push(DevDecision::Await(ReqWait {
+            wait_id: "wait-review-cap".into(),
+            stage_id: "review".into(),
+            kind: "escalation".into(),
+            reason_code: Some(coding::ROUND_CAP_REACHED.into()),
+            question: "Self-review reached the round cap.".into(),
+            options: vec![
+                WaitChoice::new("retry", "Continue with my direction"),
+                WaitChoice::new("abort", "Cancel the run"),
+            ],
+            questions: Vec::new(),
+            expires_at_ms: None,
+        }));
+    let r = get(&wf, &id);
+    let answers = vec![json!({"question_id": r["wait"]["questions"][0]["id"], "answer": "CSV"})];
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], coding::ROUND_CAP_REACHED, "{r}");
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "abort"}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "cancelled", "{r}");
 }

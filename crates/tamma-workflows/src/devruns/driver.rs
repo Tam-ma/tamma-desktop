@@ -220,12 +220,30 @@ impl MissingWait {
         })
     }
 
-    fn holds(&self, row: &DevRunRow) -> bool {
-        MissingWait::of(row).is_some_and(|now| {
-            now.remote_run_id == self.remote_run_id
-                && now.wait_id == self.wait_id
-                && now.token == self.token
+    /// A local run's wait, while it still waits with no answer (for its expiry).
+    fn of_local(row: &DevRunRow) -> Option<MissingWait> {
+        if row.status != status::ACTIVE
+            || row.engine != "local"
+            || row.phase != phase::HUMAN
+            || row.pending_choice.is_some()
+        {
+            return None;
+        }
+        Some(MissingWait {
+            remote_run_id: String::new(),
+            wait_id: row.wait.as_ref()?.wait_id.clone(),
+            token: row.bookmark_token.clone()?,
         })
+    }
+
+    fn holds(&self, row: &DevRunRow) -> bool {
+        MissingWait::of(row)
+            .or_else(|| MissingWait::of_local(row))
+            .is_some_and(|now| {
+                now.remote_run_id == self.remote_run_id
+                    && now.wait_id == self.wait_id
+                    && now.token == self.token
+            })
     }
 }
 
@@ -259,6 +277,9 @@ struct RespondParams {
     answers: Vec<AnswerItem>,
     #[serde(default)]
     note: Option<String>,
+    /// The Orchestrator's suggested fix with a stuck review's tech-debt answer.
+    #[serde(default)]
+    suggested_fix: Option<String>,
     #[serde(default)]
     command_id: Option<String>,
 }
@@ -372,9 +393,10 @@ fn clone_dir(from: &Path, to: &Path) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-/// Names and text kept in the run's data: secrets and local paths redacted.
-fn redacted(text: &str) -> String {
-    let t = tamma_core::redact::redact(text);
+/// Names and text kept in the run's data: secrets (key=value and known token shapes) and local
+/// paths redacted.
+pub(super) fn redacted(text: &str) -> String {
+    let t = tamma_core::redact::redact_known_tokens(&tamma_core::redact::redact(text));
     tamma_core::redact::redact_local_paths(&t).into_owned()
 }
 
@@ -1327,7 +1349,24 @@ impl Workflows {
                     if self.devrun_handoff(&row)? {
                         continue;
                     }
-                    return Ok(row.status);
+                    // A local wait with an expiry: past it, the policy ends it; before it, a wake
+                    // is set for then (a restart's resume sets it again).
+                    let Some((guard, at)) = MissingWait::of_local(&row).and_then(|g| {
+                        let at = row.wait.as_ref()?.expires_at_ms?;
+                        Some((g, at))
+                    }) else {
+                        return Ok(row.status);
+                    };
+                    if now_ms < at {
+                        self.kick_after(&row.run_id, u64::try_from(at - now_ms).unwrap_or(0));
+                        return Ok(row.status);
+                    }
+                    let Some(advance) = backend.expire(&token, &guard.wait_id, now_ms)? else {
+                        return Ok(row.status);
+                    };
+                    // An answer that came in meanwhile wins: the run is driven again with it.
+                    self.devrun_apply_if(run_id, advance, Some(&guard))?;
+                    continue;
                 }
                 _ => return Ok(row.status),
             };
@@ -4821,13 +4860,16 @@ impl Workflows {
                 return Err(WorkflowError::conflict("Tamma is no longer waiting for this answer."));
             }
             let review_decision = coding::is_review_decision(wait.reason_code.as_deref());
+            // A stuck review of a run on this computer's engine is settled here; on Tamma AI the
+            // cell settles it and this computer only passes the answer on.
+            let local_review = review_decision && row.engine == "local";
             let by_orchestrator = by == crate::orc::asks::BY;
             // A re-design is the Orchestrator's choice only; it is not on the person's card.
-            let orc_replan = review_decision && by_orchestrator && choice == coding::CHOICE_REPLAN;
+            let orc_replan = local_review && by_orchestrator && choice == coding::CHOICE_REPLAN;
             if !orc_replan && !wait.options.iter().any(|o| o.id == choice) {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
-            if review_decision {
+            if local_review {
                 // The Orchestrator decides a stuck review only within its authority (the cell's
                 // settle rules); either way the policy learns who answered.
                 let Some(mut state) = local_coding_state(&row) else {
@@ -4835,8 +4877,19 @@ impl Workflows {
                 };
                 if by_orchestrator {
                     state
-                        .orchestrator_may_decide(&choice, p.note.as_deref())
+                        .orchestrator_may_decide(&choice, p.note.as_deref(), p.suggested_fix.as_deref())
                         .map_err(WorkflowError::invalid)?;
+                    // And within the dial: the cell's settle actions (Tamma PR #743).
+                    let direction = choice == coding::CHOICE_RETRY || choice == coding::CHOICE_REPLAN;
+                    let action = super::review_loop::settle_action(direction, &state.review_open);
+                    let level = crate::policy::decide(tx, action)?;
+                    if level.decision != crate::governance::Decision::Automated {
+                        return Err(WorkflowError::invalid(format!(
+                            "That is outside your autonomy ({action}, level {}): give it to the person with workflow.ask_person.",
+                            level.min_autonomy
+                        )));
+                    }
+                    state.review_suggested_fix = p.suggested_fix.clone();
                 }
                 state.review_answer_by = Some(
                     if by_orchestrator { coding::BY_ORCHESTRATOR } else { coding::BY_PERSON }.into(),
@@ -4857,7 +4910,13 @@ impl Workflows {
                     Some(format!("Q: {}\nA: {}", q.text, clip(&a.answer, MAX_ANSWER_CHARS)))
                 })
                 .collect();
-            let note = p.note.as_deref().map(|n| clip(n, MAX_ANSWER_CHARS)).filter(|n| !n.is_empty());
+            // A stuck review's direction or reason is kept and shown: without a credential in it.
+            let note = p
+                .note
+                .as_deref()
+                .map(|n| if review_decision { redacted(n) } else { n.to_owned() })
+                .map(|n| clip(&n, MAX_ANSWER_CHARS))
+                .filter(|n| !n.is_empty());
             if choice == debug::CHOICE_ANSWER && answers.is_empty() && note.is_none() {
                 return Err(WorkflowError::invalid("Answer at least one question."));
             }

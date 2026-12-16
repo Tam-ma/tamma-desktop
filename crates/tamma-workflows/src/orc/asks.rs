@@ -439,7 +439,8 @@ impl Workflows {
     /// `workflow.answer`: the Orchestrator answers a question one of its runs asks (see the
     /// module notes), as the Orchestrator. Args: `workflow_id`; optional `run_id`; `choice`
     /// (one of the wait's choices; `request_revision` or `reject` for a stopped run's card);
-    /// `answers` `[{question_id, answer}]`; `note` or `feedback` (guidance in its own words).
+    /// `answers` `[{question_id, answer}]`; `note` or `feedback` (guidance in its own words);
+    /// `suggested_fix` (with a stuck self-review's tech-debt choice).
     pub(crate) fn workflow_answer(&self, args: &Value, principal: &str) -> Result<Value> {
         let workflow_id = args["workflow_id"]
             .as_str()
@@ -476,6 +477,7 @@ impl Workflows {
                     "choice": choice,
                     "answers": args["answers"].as_array().cloned().unwrap_or_default(),
                     "note": note,
+                    "suggested_fix": args["suggested_fix"].as_str().map(str::trim).filter(|f| !f.is_empty()),
                 });
                 let v = self.devruns_answer(raw, principal, BY)?;
                 Ok(json!({"answered": DEVRUN, "run_id": run_id, "answered_by": BY, "run": v}))

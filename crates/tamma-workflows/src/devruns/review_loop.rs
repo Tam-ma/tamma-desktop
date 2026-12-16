@@ -286,9 +286,58 @@ impl Assessment {
     }
 }
 
+/// A reviewer's reason as kept and shown: one line, secrets and local paths redacted
+/// ([`super::driver::redacted`]), at most [`MAX_REASON_CHARS`].
 fn short(s: Option<&str>) -> String {
-    let s = s.unwrap_or_default().replace(['\r', '\n'], " ");
+    let s = super::driver::redacted(&s.unwrap_or_default().replace(['\r', '\n'], " "));
     s.trim().chars().take(MAX_REASON_CHARS).collect()
+}
+
+/// The actions whose level the dial weighs before the Orchestrator settles a stuck review on
+/// its own (the cell's `DesktopReviewSettle.ActionFor`, Tamma PR #743).
+pub const ACTION_SETTLE_REVISE: &str = "review.settle.revise";
+pub const ACTION_SETTLE_ACCEPT_MINOR: &str = "review.settle.accept_minor";
+pub const ACTION_SETTLE_ACCEPT_MAJOR: &str = "review.settle.accept_major";
+pub const ACTION_SETTLE_ACCEPT_PROTECTED: &str = "review.settle.accept_protected";
+/// Categories a finding may be accepted in at the major level (the cell's `WaivableCategories`).
+const WAIVABLE_CATEGORIES: &[&str] = &[
+    "performance",
+    "maintainability",
+    "style",
+    "test",
+    "documentation",
+];
+
+/// The settle action for the Orchestrator's choice: a direction (or re-plan) is `revise` (30);
+/// done with the findings is `accept_protected` (90) when an open finding is outside the
+/// waivable categories or nothing was listed, `accept_major` (60) when one is still open, and
+/// `accept_minor` (45) otherwise.
+pub fn settle_action(direction: bool, open: &[ReviewIssue]) -> &'static str {
+    if direction {
+        return ACTION_SETTLE_REVISE;
+    }
+    let is_open = |i: &ReviewIssue| {
+        !super::receipt::CLOSED_SEVERITIES
+            .contains(&i.severity.trim().to_ascii_lowercase().as_str())
+    };
+    let waivable = |i: &ReviewIssue| {
+        WAIVABLE_CATEGORIES.contains(&i.category.trim().to_ascii_lowercase().as_str())
+    };
+    if open.is_empty() || open.iter().any(|i| is_open(i) && !waivable(i)) {
+        ACTION_SETTLE_ACCEPT_PROTECTED
+    } else if open.iter().any(is_open) {
+        ACTION_SETTLE_ACCEPT_MAJOR
+    } else {
+        ACTION_SETTLE_ACCEPT_MINOR
+    }
+}
+
+/// An unmet acceptance criterion or a regression: the Orchestrator may not defer it as a known
+/// issue or tech debt (the shepherd's conservative ruling, stricter than Tamma PR #743 until the
+/// owner rules; the person still may).
+pub fn orchestrator_may_not_defer(category: &str) -> bool {
+    let c = category.to_ascii_lowercase();
+    c.contains("accept") || c.contains("regress")
 }
 
 /// A security finding (security, appsec, vulnerability, …): only a person can accept it.
@@ -702,5 +751,76 @@ mod tests {
             &serde_json::json!({"impact": "huge", "probability": "rare", "severity": "major"})
         )
         .is_none());
+    }
+
+    fn open(severity: &str, category: &str) -> ReviewIssue {
+        ReviewIssue {
+            id: "f".into(),
+            severity: severity.into(),
+            category: category.into(),
+            assessment: None,
+        }
+    }
+
+    /// The cell's `ActionFor`: a direction is `revise`; accepting is weighed by what stays open.
+    #[test]
+    fn the_settle_action_follows_what_stays_open() {
+        assert_eq!(
+            settle_action(true, &[open("major", "acceptance")]),
+            ACTION_SETTLE_REVISE
+        );
+        assert_eq!(settle_action(false, &[]), ACTION_SETTLE_ACCEPT_PROTECTED);
+        assert_eq!(
+            settle_action(false, &[open("major", "plan")]),
+            ACTION_SETTLE_ACCEPT_PROTECTED
+        );
+        assert_eq!(
+            settle_action(false, &[open("major", "Performance")]),
+            ACTION_SETTLE_ACCEPT_MAJOR
+        );
+        assert_eq!(
+            settle_action(false, &[open("minor", "plan"), open("nit", "style")]),
+            ACTION_SETTLE_ACCEPT_MINOR
+        );
+    }
+
+    #[test]
+    fn acceptance_and_regression_findings_are_not_the_orchestrators_to_defer() {
+        for c in [
+            "acceptance",
+            "Acceptance_Criteria",
+            "regression",
+            "regressed",
+        ] {
+            assert!(orchestrator_may_not_defer(c), "{c}");
+        }
+        for c in ["plan", "performance", "security"] {
+            assert!(!orchestrator_may_not_defer(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn a_vulnerability_is_a_security_finding() {
+        for c in [
+            "security",
+            "AppSec",
+            "vuln",
+            "vulnerability",
+            "Vulnerabilities",
+        ] {
+            assert!(is_security(c), "{c}");
+        }
+        for c in ["plan", "acceptance", "performance"] {
+            assert!(!is_security(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn the_round_cap_is_kept_to_one_through_fifty() {
+        assert_eq!(clamp_max_rounds(0), DEFAULT_MAX_ROUNDS);
+        assert_eq!(clamp_max_rounds(1), 1);
+        assert_eq!(clamp_max_rounds(50), 50);
+        assert_eq!(clamp_max_rounds(51), 50);
+        assert_eq!(clamp_max_rounds(u32::MAX), 50);
     }
 }

@@ -274,6 +274,11 @@ pub trait DevBackend: Send + Sync + std::fmt::Debug {
         now_ms: i64,
     ) -> Result<DevAdvance>;
     fn cancel(&self, token: &str) -> Result<DevAdvance>;
+    /// The wait `wait_id` passed its expiry with no answer. `None`: this backend does not
+    /// expire waits here (the server's policy keeps its own clock).
+    fn expire(&self, _token: &str, _wait_id: &str, _now_ms: i64) -> Result<Option<DevAdvance>> {
+        Ok(None)
+    }
     /// What the person answered about missing programs in the run `token` holds. The server's
     /// policy keeps its own and hands none over.
     fn answered_tools(&self, _token: &str) -> missing_tool::Answered {
@@ -376,6 +381,19 @@ impl DevBackend for LocalBackend {
                 Self::advance_coding(&s)
             }
         }
+    }
+
+    fn expire(&self, token: &str, wait_id: &str, now_ms: i64) -> Result<Option<DevAdvance>> {
+        if self.kind != Kind::Coding {
+            return Ok(None);
+        }
+        let s: coding::State = serde_json::from_str(token).map_err(|_| unreadable())?;
+        Ok(Some(match &s.pending {
+            Some(w) if w.wait_id == wait_id => {
+                Self::advance_coding(&s.apply_human(None, None, now_ms))?
+            }
+            _ => Self::stale(Self::advance_coding(&s))?,
+        }))
     }
 
     fn answered_tools(&self, token: &str) -> missing_tool::Answered {
@@ -503,5 +521,31 @@ mod tests {
         assert_eq!(authors[0].models, crate::ports::TurnModels::default());
         assert_eq!(authors[1].models.reported.as_deref(), Some("m-ran"));
         assert_eq!(authors.len(), 2);
+    }
+
+    /// The configured round cap reaches a coding run, kept to 1–50 (0: the default).
+    #[test]
+    fn a_coding_run_starts_with_the_configured_round_cap() {
+        let ctx = RunContext {
+            device_id: "d".into(),
+            thread_id: "t".into(),
+            project_id: None,
+            request_id: None,
+            origin: "test".into(),
+        };
+        for (cap, want) in [
+            (3, 3),
+            (0, coding::DEFAULT_REVIEW_ROUND_CAP),
+            (999, review_loop::MAX_MAX_ROUNDS),
+        ] {
+            let b = LocalBackend {
+                kind: Kind::Coding,
+                wait_secs: 60,
+                review_round_cap: cap,
+            };
+            let a = b.start("r", &ctx, &StartSpec::default(), 0).unwrap();
+            let s: coding::State = serde_json::from_str(&a.token).unwrap();
+            assert_eq!(s.max_review_rounds, want, "cap {cap}");
+        }
     }
 }
