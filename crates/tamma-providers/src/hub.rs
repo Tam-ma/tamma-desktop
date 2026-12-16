@@ -7789,7 +7789,9 @@ impl ProviderHub {
         json!({"enabled": self.local_test_server_enabled(), "reach": reach})
     }
 
-    fn local_test_server_enabled(&self) -> bool {
+    /// Whether a turn's confined commands, and Tamma's own confined runs of the project
+    /// checks, may run local servers and reach them (the person's setting, on by default).
+    pub fn local_test_server_enabled(&self) -> bool {
         !self
             .local_test_server_off
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -7818,6 +7820,20 @@ impl ProviderHub {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// The sandbox that confines what runs agent-written code on this host: the agent's own
+    /// shell commands (a turn whose driver wraps them) and Tamma's own runs of the project
+    /// checks (TAM-110). `None` where neither is confined: no sandbox passed the startup
+    /// self-test, or Windows, where the backend starts but a turn's commands are never
+    /// confined (`verify_turn` is Unix only). Where this is `None`, a check of code an agent
+    /// may have written must not run at `test.run` unasked.
+    pub fn confining_sandbox(&self) -> Option<Arc<crate::sandbox::CommandSandbox>> {
+        if cfg!(unix) {
+            self.sandbox()
+        } else {
+            None
+        }
     }
 
     /// Whether `spec` stops and offers the next account when its account runs out.
