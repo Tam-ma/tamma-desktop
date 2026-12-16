@@ -275,6 +275,7 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
         requirements: None,
         debug: None,
         coding: None,
+        review_issues: None,
     }
 }
 
@@ -983,6 +984,7 @@ impl RemoteRunDriver {
             requirements: None,
             debug: None,
             coding: None,
+            review_issues: None,
         })
     }
 

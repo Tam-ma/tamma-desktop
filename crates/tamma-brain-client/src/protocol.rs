@@ -667,6 +667,22 @@ pub struct StepReceipt {
     /// `desktop-coding` stages: Desktop's own test counts, the red tests' hash, the checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coding: Option<crate::devruns::CodingReceipt>,
+    /// Review stages (self-review): every finding as an id and two closed values. The id is
+    /// model-written but cleaned to at most 32 characters of `[A-Za-z0-9_-]`; no other text is
+    /// sent. The cell blocks only on a security finding or a major one tied to an acceptance
+    /// criterion, the plan or a regression, and keeps the rest as notes (Tamma PR #739). The
+    /// list is built by `tamma_workflows::devruns::receipt::read_review_issues`, which keeps it
+    /// within the cell's limits (32 entries, 32 characters a field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_issues: Option<Vec<ReviewIssueRef>>,
+}
+
+/// One review finding on the wire: the cell's `ReviewIssueRef` (`id`, `severity`, `category`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewIssueRef {
+    pub id: String,
+    pub severity: String,
+    pub category: String,
 }
 
 /// `desktop-requirements` step results: `assess` reports `verdict`, `ask` reports
@@ -1510,5 +1526,31 @@ mod tests {
         };
         assert!(err.is_run_missing());
         assert_eq!(err.code(), Some(ErrorCode::UnknownInstance));
+    }
+
+    #[test]
+    fn review_issues_round_trip_and_are_left_out_when_absent() {
+        let raw = serde_json::json!({
+            "status": "succeeded",
+            "review_approved": false,
+            "tests_passed": true,
+            "review_issues": [
+                {"id": "nan-sort", "severity": "major", "category": "edge_case"},
+                {"id": "ac2", "severity": "blocking", "category": "acceptance"},
+            ],
+        });
+        let r: StepReceipt = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(r.review_issues.as_ref().map(Vec::len), Some(2));
+        assert_eq!(serde_json::to_value(&r).unwrap(), raw);
+
+        // Without findings the field is left out, as older cells expect.
+        let none = StepReceipt {
+            review_issues: None,
+            ..r
+        };
+        assert!(serde_json::to_value(&none)
+            .unwrap()
+            .get("review_issues")
+            .is_none());
     }
 }
