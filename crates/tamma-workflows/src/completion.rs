@@ -2157,6 +2157,7 @@ impl Workflows {
     }
 
     fn check_asked_items(&self, wf: &WorkflowRow, inputs: &AskInputs) -> Result<Option<AskRead>> {
+        self.wait_for_early_read(wf, inputs);
         let early = lock(&self.review_asks).remove(&wf.workflow_id);
         if let Some(read) = early.and_then(|read| read.ready(inputs)) {
             return Ok(Some(read));
@@ -2174,6 +2175,29 @@ impl Workflows {
             self.cfg.ports.chat.as_ref(),
             self.ask_request(wf, inputs, key)?,
         ))
+    }
+
+    /// The read review started on this same change is usually well under way when
+    /// push or a send-back needs it, so finishing it is quicker than starting again.
+    /// Wait for it up to `early_read_wait`; after that it is stopped and a new read
+    /// starts, so a stuck read delays the check by at most that long.
+    fn wait_for_early_read(&self, wf: &WorkflowRow, inputs: &AskInputs) {
+        let running = lock(&self.review_asks)
+            .get(&wf.workflow_id)
+            .is_some_and(|ask| ask.inputs == *inputs && ask.result.get().is_none());
+        if !running {
+            return;
+        }
+        // Driver exit also signals errors and panics. Never hold the slot map or the
+        // database lock while waiting for a model turn.
+        let key = review_ask_key(&wf.workflow_id);
+        drop(
+            self.drive_done
+                .wait_timeout_while(lock(&self.driving), self.cfg.limits.early_read_wait, |d| {
+                    d.contains_key(&key)
+                })
+                .unwrap_or_else(|e| e.into_inner()),
+        );
     }
 
     /// Resolve the same check as push before committing a review send-back. A slow

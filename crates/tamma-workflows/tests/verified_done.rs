@@ -1805,7 +1805,7 @@ fn an_unreadable_reply_before_merge_does_not_hold_the_merge() {
 }
 
 #[test]
-fn a_slow_early_read_cannot_delay_the_normal_check_or_share_its_turn_key() {
+fn a_slow_early_read_delays_the_normal_check_only_up_to_the_limit_and_shares_no_turn_key() {
     #[derive(Debug)]
     struct SlowRead {
         keys: std::sync::Mutex<Vec<String>>,
@@ -1824,7 +1824,10 @@ fn a_slow_early_read_cannot_delay_the_normal_check_or_share_its_turn_key() {
                             k.len() == 1
                         })
                         .unwrap();
-                    assert!(!timeout.timed_out(), "push waited for the early read");
+                    assert!(
+                        !timeout.timed_out(),
+                        "push waited past the limit for the early read"
+                    );
                 } else {
                     self.fallback.notify_all();
                 }
@@ -1838,7 +1841,10 @@ fn a_slow_early_read_cannot_delay_the_normal_check_or_share_its_turn_key() {
         keys: Default::default(),
         fallback: Default::default(),
     });
-    let wf = open_with_chat(&h, chat.clone());
+    let mut cfg = h.config();
+    cfg.ports.chat = chat.clone();
+    cfg.limits.early_read_wait = std::time::Duration::from_millis(200);
+    let wf = open_with_config(&h, cfg);
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
     h.runner.outcomes(&[false, true, true, true]);
@@ -1846,6 +1852,89 @@ fn a_slow_early_read_cannot_delay_the_normal_check_or_share_its_turn_key() {
     let keys = chat.keys.lock().unwrap();
     assert_eq!(keys.len(), 2);
     assert_ne!(keys[0], keys[1]);
+}
+
+#[test]
+fn push_uses_the_early_read_of_the_same_change_instead_of_starting_again() {
+    // i36a: review finished before the read it started; push stopped that read and
+    // read again from the start, which took two more minutes.
+    type Stops = Arc<(std::sync::Mutex<Vec<String>>, std::sync::Condvar)>;
+
+    #[derive(Debug)]
+    struct RecordStops {
+        agent: Arc<ScriptedAgent>,
+        stops: Stops,
+    }
+
+    impl Agent for RecordStops {
+        fn cancel(&self, workflow: &str) {
+            let (stopped, signal) = &*self.stops;
+            stopped.lock().unwrap().push(workflow.to_owned());
+            signal.notify_all();
+            self.agent.cancel(workflow);
+        }
+
+        fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
+            self.agent.run(req)
+        }
+    }
+
+    #[derive(Debug)]
+    struct LateRead {
+        keys: std::sync::Mutex<Vec<String>>,
+        stops: Stops,
+    }
+
+    impl ChatModel for LateRead {
+        fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+            if req.prompt.starts_with("Check before merge.") {
+                let key = req.workflow_id.clone().unwrap();
+                self.keys.lock().unwrap().push(key.clone());
+                // Still reading when review ends and push starts: finish after 3 s
+                // unless push stops this read first.
+                let (stopped, signal) = &*self.stops;
+                drop(
+                    signal
+                        .wait_timeout_while(
+                            stopped.lock().unwrap(),
+                            std::time::Duration::from_secs(3),
+                            |s| !s.contains(&key),
+                        )
+                        .unwrap(),
+                );
+            }
+            ClaimsDone.reply(req)
+        }
+    }
+
+    let (h, repo) = Harness::new().with_git();
+    let stops: Stops = Default::default();
+    let chat = Arc::new(LateRead {
+        keys: Default::default(),
+        stops: stops.clone(),
+    });
+    let mut cfg = h.config();
+    cfg.ports.chat = chat.clone();
+    cfg.ports.agent = Arc::new(RecordStops {
+        agent: h.agent.clone(),
+        stops: stops.clone(),
+    });
+    let wf = open_with_config(&h, cfg);
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true, true]);
+    all_done(&start(&h, &wf, &repo, Start::default()));
+    let keys = chat.keys.lock().unwrap();
+    assert_eq!(
+        keys.len(),
+        1,
+        "push read again instead of using the early read: {keys:?}"
+    );
+    assert!(keys[0].ends_with(":premerge-ask:review"), "{keys:?}");
+    assert!(
+        !stops.0.lock().unwrap().contains(&keys[0]),
+        "push stopped the early read"
+    );
 }
 
 // Gridcalc. Both formulas are requested, but only one is also an input. Mutating
@@ -2389,6 +2478,9 @@ fn check_checkout_lifetime(case: CheckoutCase) {
         stopped: Default::default(),
     });
     cfg.ports.agent = agent.clone();
+    // These cases test who stops the early read and when its checkout goes, so push
+    // does not wait for it.
+    cfg.limits.early_read_wait = std::time::Duration::ZERO;
     cfg.ports.forge = if expected == "failed" {
         Arc::new(NoForge)
     } else {
