@@ -12,13 +12,18 @@
 //! * Then the files are written ([`write_planned`]): missing folders are created one at a
 //!   time, and each file is written whole to a new temporary file in its folder first: a new
 //!   file is then linked into place (which fails if anything appeared there since the check),
-//!   and a replaced file renamed over the old one, so a file is never partial or missing.
+//!   and a replaced file renamed over the old one, so a file is never partial or missing. On a
+//!   disk without hard links (FAT, exFAT, some SMB shares) a new file is created in place with
+//!   `create_new` instead, and removed again if writing it fails. A temporary file that
+//!   cannot be removed fails the step and is named by its rollback; stale ones a crash left
+//!   in the folders a step writes into are removed (and recorded) before it writes.
 //! * Each folder and file is recorded the moment it lands ([`WriteLog`]): one
 //!   `WORKFLOW.DOCS.PATH_WRITTEN` event, and the file's SHA-256 in the step's own output, so a
 //!   retry in the same worktree may replace it. A step that fails afterwards rolls its own
 //!   changes back ([`WriteLog::roll_back`]) and records one `WORKFLOW.DOCS.ROLLED_BACK` event
-//!   naming every path it wrote. A rollback removes or restores a file only while its bytes
-//!   are still what the step wrote: a file someone has edited since is kept, and named.
+//!   naming every path it wrote. A rollback removes or restores a file only if its bytes
+//!   still hash to what the step wrote: an edit saved before the rollback starts is kept, and
+//!   named. (An edit saved between that check and the removal is not caught.)
 //! * Two files at one path, or a file where another needs a folder, refuse the whole batch.
 //!
 //! The walk starts at the canonical worktree and accepts only plain names that are not links,
@@ -179,23 +184,70 @@ enum Fault {
     Rename,
     /// Recording a change in the run's store.
     Record,
+    /// Linking a temporary file into place, as on a disk without hard links (FAT, exFAT,
+    /// some SMB shares): fails as unsupported.
+    Link,
+    /// Writing a new file in place when the disk has no hard links.
+    DirectWrite,
+    /// Removing a temporary file.
+    Unlink,
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Test seam: the fault a unit test asked for.
-    static FAULT: std::cell::Cell<Option<Fault>> = const { std::cell::Cell::new(None) };
+    /// Test seam: the faults a unit test asked for, one bit each.
+    static FAULT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
-/// Fails at `point` when a unit test asked for it, as a full disk or a closed store would;
-/// outside tests, never.
+/// Fails at `point` when a unit test asked for it, as a full disk, a closed store or a disk
+/// without hard links would; outside tests, never.
 fn fault(point: Fault) -> std::io::Result<()> {
     #[cfg(test)]
-    if FAULT.with(std::cell::Cell::get) == Some(point) {
-        return Err(std::io::Error::other("injected"));
+    if FAULT.with(std::cell::Cell::get) & (1 << point as u8) != 0 {
+        let kind = match point {
+            Fault::Link => std::io::ErrorKind::Unsupported,
+            _ => std::io::ErrorKind::Other,
+        };
+        return Err(std::io::Error::new(kind, "injected"));
     }
     let _ = point;
     Ok(())
+}
+
+/// Whether a failed hard link means the disk cannot link (rather than that something is in
+/// the way): then a new file is written in place instead.
+fn cannot_link(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+    )
+}
+
+/// The name of a temporary file a docs step writes: `.tamma-<32 hex>.tmp`.
+fn temp_name() -> String {
+    format!(".tamma-{}.tmp", uuid::Uuid::now_v7().simple())
+}
+
+/// Whether `name` is exactly a docs step's temporary file name ([`temp_name`]).
+fn is_temp_name(name: &str) -> bool {
+    name.strip_prefix(".tamma-")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|id| {
+            id.len() == 32
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+/// `name` in the folder `folders` names, as a `/`-separated relative path.
+fn joined(folders: &[String], name: &str) -> String {
+    let mut path = folders.join("/");
+    if !path.is_empty() {
+        path.push('/');
+    }
+    path.push_str(name);
+    path
 }
 
 /// One file a docs step will write, checked before anything is written.
@@ -274,6 +326,14 @@ pub(crate) fn write_planned(
     log: &mut WriteLog<'_>,
 ) -> Result<(), Refused> {
     let root = root.canonicalize()?;
+    // First, stale temporary files a crashed step left where these files go.
+    let mut swept: Vec<&[String]> = Vec::new();
+    for file in planned {
+        if !swept.contains(&file.rel.folders.as_slice()) {
+            swept.push(&file.rel.folders);
+            log.sweep(&root, &file.rel.folders)?;
+        }
+    }
     for file in planned {
         let mut dir = root.clone();
         for (depth, folder) in file.rel.folders.iter().enumerate() {
@@ -292,6 +352,7 @@ pub(crate) fn write_planned(
         match &file.replaces {
             Some(previous) => log.put_over(
                 &dir,
+                &file.rel.folders,
                 &file.rel.name,
                 &file.content,
                 Some(Wrote::Replaced {
@@ -391,6 +452,11 @@ pub(crate) struct WriteLog<'a> {
         &'a str,
     )>,
     wrote: Vec<Wrote>,
+    /// Temporary files that could not be removed, relative to the worktree.
+    stray: Vec<String>,
+    /// Stale temporary files removed (unit tests read it).
+    #[cfg(test)]
+    swept: Vec<String>,
 }
 
 impl<'a> WriteLog<'a> {
@@ -402,6 +468,9 @@ impl<'a> WriteLog<'a> {
         Self {
             sink: Some((workflows, run, stage_id)),
             wrote: Vec::new(),
+            stray: Vec::new(),
+            #[cfg(test)]
+            swept: Vec::new(),
         }
     }
 
@@ -411,6 +480,8 @@ impl<'a> WriteLog<'a> {
         Self {
             sink: None,
             wrote: Vec::new(),
+            stray: Vec::new(),
+            swept: Vec::new(),
         }
     }
 
@@ -453,15 +524,19 @@ impl<'a> WriteLog<'a> {
         Ok(())
     }
 
-    /// Writes `bytes` whole to a new temporary file in `dir`, then `land`s it at `dir`/`name`;
-    /// the temporary file is removed either way. A file therefore appears whole or not at all.
+    /// Writes `bytes` whole to a new temporary file in `dir` (the folder `folders` names),
+    /// then `land`s it at `dir`/`name`. The temporary file is removed either way; if it cannot
+    /// be, it is kept in [`WriteLog::stray`] and named by the rollback.
     fn land(
+        &mut self,
         dir: &Path,
+        folders: &[String],
         name: &str,
         bytes: &[u8],
         land: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        let temp = dir.join(format!(".tamma-{}.tmp", uuid::Uuid::now_v7().simple()));
+        let temp_name = temp_name();
+        let temp = dir.join(&temp_name);
         let landed = (|| {
             let mut out = OpenOptions::new()
                 .write(true)
@@ -472,12 +547,29 @@ impl<'a> WriteLog<'a> {
             out.sync_all()?;
             land(&temp, &dir.join(name))
         })();
-        let _ = std::fs::remove_file(&temp);
+        match fault(Fault::Unlink).and_then(|()| std::fs::remove_file(&temp)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                self.stray.push(joined(folders, &temp_name));
+            }
+            _ => {}
+        }
         landed
     }
 
-    /// Puts a new file at `dir`/`name`: linked into place from a whole temporary file, which
-    /// fails rather than replace anything that appeared there since the check.
+    /// After a change landed: an error if a temporary file was left behind, so the step fails
+    /// and its rollback names it rather than commit it.
+    fn no_stray(&self) -> Result<(), Refused> {
+        if self.stray.is_empty() {
+            Ok(())
+        } else {
+            Err(Refused::Io)
+        }
+    }
+
+    /// Puts a new file at `dir`/`name` (never over anything that appeared there since the
+    /// check): linked into place from a whole temporary file, so it appears whole or not at
+    /// all. On a disk without hard links it is created in place instead
+    /// ([`WriteLog::write_in_place`]).
     fn put_new(
         &mut self,
         dir: &Path,
@@ -485,38 +577,115 @@ impl<'a> WriteLog<'a> {
         bytes: &[u8],
         change: Wrote,
     ) -> Result<(), Refused> {
-        match Self::land(dir, name, bytes, |temp, target| {
-            std::fs::hard_link(temp, target)
-        }) {
+        let mut unlinkable = false;
+        let folders = change.rel().folders.clone();
+        let linked = self.land(dir, &folders, name, bytes, |temp, target| {
+            let result = fault(Fault::Link).and_then(|()| std::fs::hard_link(temp, target));
+            unlinkable = result.as_ref().is_err_and(cannot_link);
+            result
+        });
+        match linked {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(Refused::Exists),
+            Err(_) if unlinkable => Self::write_in_place(&dir.join(name), bytes)?,
             other => other?,
         }
-        self.record_doc_write(change)
+        self.record_doc_write(change)?;
+        self.no_stray()
+    }
+
+    /// A new file written in place, for a disk without hard links: created with `create_new`
+    /// (which refuses anything already there, a link included, so it never follows one),
+    /// written and synced. If writing fails, the file it just created is removed before the
+    /// error returns, so no partial file is left.
+    fn write_in_place(target: &Path, bytes: &[u8]) -> Result<(), Refused> {
+        let mut out = match OpenOptions::new().write(true).create_new(true).open(target) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(Refused::Exists),
+            other => other?,
+        };
+        let written = fault(Fault::DirectWrite)
+            .and_then(|()| out.write_all(bytes))
+            .and_then(|()| out.sync_all());
+        if let Err(e) = written {
+            drop(out);
+            let _ = std::fs::remove_file(target);
+            return Err(e.into());
+        }
+        Ok(())
     }
 
     /// Puts `bytes` at `dir`/`name` without the file ever being missing: a whole temporary
     /// file renamed over it. `change` is recorded once it lands; a rollback restoring old
-    /// bytes passes none, and records them in its own event.
+    /// bytes passes none (with the folders it is in), and records them in its own event.
     fn put_over(
         &mut self,
         dir: &Path,
+        folders: &[String],
         name: &str,
         bytes: &[u8],
         change: Option<Wrote>,
     ) -> Result<(), Refused> {
-        Self::land(dir, name, bytes, |temp, target| {
+        self.land(dir, folders, name, bytes, |temp, target| {
             fault(Fault::Rename)?;
             std::fs::rename(temp, target)
         })?;
         match change {
-            Some(change) => self.record_doc_write(change),
+            Some(change) => {
+                self.record_doc_write(change)?;
+                self.no_stray()
+            }
             None => Ok(()),
         }
     }
 
+    /// Removes stale temporary files a crashed docs step left in `folders`
+    /// (`.tamma-<32 hex>.tmp`, regular files only, never a link), and records each removal. A
+    /// crash between linking a new file and removing its temporary name leaves two names on
+    /// one file, so an edit to one would change both.
+    fn sweep(&mut self, root: &Path, folders: &[String]) -> Result<(), Refused> {
+        let Some(dir) = inside(root, folders) else {
+            return Ok(());
+        };
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !is_temp_name(&name) {
+                continue;
+            }
+            let meta = std::fs::symlink_metadata(entry.path())?;
+            if meta.is_file() && !linked(&meta) {
+                std::fs::remove_file(entry.path())?;
+                self.record_sweep(&joined(folders, &name))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Records one stale temporary file removed: a [`PATH_WRITTEN_EVENT`] of kind
+    /// `temp_removed`. It is not rolled back.
+    fn record_sweep(&mut self, path: &str) -> Result<(), Refused> {
+        #[cfg(test)]
+        self.swept.push(path.to_owned());
+        let Some((workflows, run, stage_id)) = self.sink else {
+            return Ok(());
+        };
+        workflows.tx(|tx| {
+            crate::engine::wf_event(
+                tx,
+                PATH_WRITTEN_EVENT,
+                run,
+                "running",
+                json!({"stage_id": stage_id, "path": path, "kind": "temp_removed"}),
+            )
+        })?;
+        Ok(())
+    }
+
     /// Undoes one change, if it is still exactly what the step made: a folder is removed only
-    /// when empty, a file only when its bytes still hash to what the step wrote (a person's
-    /// edit is never lost), and a replaced file gets its old bytes back the same way. It never
+    /// when empty, a file only when its bytes still hash to what the step wrote (an edit saved
+    /// before the rollback starts is kept), and a replaced file gets its old bytes back the
+    /// same way. It never
     /// follows a link.
     fn undo(&mut self, root: &Path, change: &Wrote) -> bool {
         let rel = change.rel();
@@ -537,7 +706,9 @@ impl<'a> WriteLog<'a> {
             Wrote::Replaced { hash, previous, .. } => {
                 regular()
                     && unchanged(hash)
-                    && self.put_over(&dir, &rel.name, previous, None).is_ok()
+                    && self
+                        .put_over(&dir, &rel.folders, &rel.name, previous, None)
+                        .is_ok()
             }
         }
     }
@@ -565,6 +736,8 @@ impl<'a> WriteLog<'a> {
                 done.kept.push(path);
             }
         }
+        // A temporary file that could not be removed is kept too, and named.
+        done.kept.append(&mut self.stray);
         if let Some((workflows, run, stage_id)) = self.sink {
             // Best effort: the caller's error names what was kept (see `spec_docs`).
             let _ = workflows.tx(|tx| {
@@ -769,9 +942,14 @@ mod tests {
 
     /// Runs `f` with the file system failing at `point`.
     fn failing<T>(point: Fault, f: impl FnOnce() -> T) -> T {
-        FAULT.with(|c| c.set(Some(point)));
+        failing_all(&[point], f)
+    }
+
+    /// Runs `f` with the file system failing at every one of `points`.
+    fn failing_all<T>(points: &[Fault], f: impl FnOnce() -> T) -> T {
+        FAULT.with(|c| c.set(points.iter().fold(0, |bits, p| bits | 1 << *p as u8)));
         let out = f();
-        FAULT.with(|c| c.set(None));
+        FAULT.with(|c| c.set(0));
         out
     }
 
@@ -1249,6 +1427,186 @@ mod tests {
         let done = log.roll_back(root, "TEST");
         assert_eq!(done.kept, ["docs/a.md", "docs"]);
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "ORIGINAL");
+    }
+
+    /// No temporary file anywhere under `root`.
+    fn no_temp(root: &Path) {
+        let left: Vec<String> = tree(root)
+            .into_iter()
+            .filter(|p| p.contains(".tamma-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn only_a_tamma_temp_name_is_a_temp_name() {
+        let id = "0123456789abcdef0123456789abcdef";
+        assert!(is_temp_name(&format!(".tamma-{id}.tmp")));
+        assert!(is_temp_name(&temp_name()));
+        for name in [
+            format!(".tamma-{}.tmp", &id[1..]),
+            format!(".tamma-{id}0.tmp"),
+            format!(".tamma-{}.tmp", id.to_uppercase()),
+            format!("x.tamma-{id}.tmp"),
+            format!(".tamma-{id}.tmp.md"),
+            format!(".tamma-{}g.tmp", &id[1..]),
+        ] {
+            assert!(!is_temp_name(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_appears_after_the_check_is_never_overwritten() {
+        // Linked into place, and written in place on a disk without hard links.
+        for faults in [&[][..], &[Fault::Link][..]] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::create_dir(root.join("docs")).unwrap();
+            let planned = plan(root, &files(&[("docs/a.md", "tamma")]), never).unwrap();
+            std::fs::write(root.join("docs/a.md"), "A PERSON'S FILE").unwrap();
+            let mut log = WriteLog::detached();
+            let result = failing_all(faults, || write_planned(root, &planned, &mut log));
+            assert_eq!(result, Err(Refused::Exists), "{faults:?}");
+            assert_eq!(
+                std::fs::read_to_string(root.join("docs/a.md")).unwrap(),
+                "A PERSON'S FILE",
+                "{faults:?}"
+            );
+            assert!(log.wrote().is_empty(), "{faults:?}");
+            // The link failed: its temporary file is gone too.
+            no_temp(root);
+        }
+    }
+
+    #[test]
+    fn a_disk_without_hard_links_gets_new_files_written_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut log = WriteLog::detached();
+        let batch = files(&[("docs/a.md", "one"), ("docs/s/b.md", "two")]);
+        failing(Fault::Link, || {
+            write_doc_files(root, &batch, never, &mut log)
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(root.join("docs/a.md")).unwrap(), b"one");
+        assert_eq!(std::fs::read(root.join("docs/s/b.md")).unwrap(), b"two");
+        assert_eq!(log.paths(), ["docs", "docs/a.md", "docs/s", "docs/s/b.md"]);
+        no_temp(root);
+        // Recorded with the hash of what was written: a rollback removes them all.
+        let done = log.roll_back(root, "TEST");
+        assert!(done.kept.is_empty(), "{done:?}");
+        assert!(tree(root).is_empty());
+    }
+
+    #[test]
+    fn a_failed_write_in_place_leaves_no_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        let mut log = WriteLog::detached();
+        let batch = files(&[("docs/a.md", "one")]);
+        let result = failing_all(&[Fault::Link, Fault::DirectWrite], || {
+            write_doc_files(root, &batch, never, &mut log)
+        });
+        assert_eq!(result, Err(Refused::Io));
+        assert_eq!(tree(root), ["docs"]);
+        assert!(log.wrote().is_empty());
+    }
+
+    #[test]
+    fn a_temporary_file_that_cannot_be_removed_fails_the_step_and_is_named_then_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        let mut log = WriteLog::detached();
+        let batch = files(&[("docs/a.md", "one")]);
+        let result = failing(Fault::Unlink, || {
+            write_doc_files(root, &batch, never, &mut log)
+        });
+        // Never committed with the step's files: the step fails and rolls back.
+        assert_eq!(result, Err(Refused::Io));
+        let done = log.roll_back(root, "TEST");
+        assert_eq!(done.undone, ["docs/a.md"]);
+        assert_eq!(done.kept.len(), 1, "{done:?}");
+        let stray = &done.kept[0];
+        let name = stray.strip_prefix("docs/").unwrap();
+        assert!(is_temp_name(name), "{stray}");
+        assert!(root.join(stray).is_file());
+        // The next docs write in that folder removes it first, and records it.
+        let mut log = WriteLog::detached();
+        write_doc_files(root, &files(&[("docs/b.md", "two")]), never, &mut log).unwrap();
+        assert_eq!(log.swept, [stray.clone()]);
+        assert_eq!(tree(root), ["docs", "docs/b.md"]);
+    }
+
+    #[test]
+    fn the_sweep_removes_only_regular_temp_files_in_the_target_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let id = "0123456789abcdef0123456789abcdef";
+        std::fs::create_dir_all(root.join("docs/other")).unwrap();
+        let stale = format!("docs/.tamma-{id}.tmp");
+        std::fs::write(root.join(&stale), "a crash's file").unwrap();
+        // Not ours to remove: a near name, a folder with the name, and one in a folder the
+        // step does not write into.
+        let kept = [
+            format!("docs/.tamma-{}.tmp", &id[1..]),
+            format!("docs/other/.tamma-{id}.tmp"),
+        ];
+        for path in &kept {
+            std::fs::write(root.join(path), "keep").unwrap();
+        }
+        let id2 = "fedcba9876543210fedcba9876543210";
+        std::fs::create_dir(root.join(format!("docs/.tamma-{id2}.tmp"))).unwrap();
+        let mut log = WriteLog::detached();
+        write_doc_files(root, &files(&[("docs/a.md", "a")]), never, &mut log).unwrap();
+        assert_eq!(log.swept, [stale.clone()]);
+        assert!(!root.join(&stale).exists());
+        for path in &kept {
+            assert!(root.join(path).is_file(), "{path}");
+        }
+        assert!(root.join(format!("docs/.tamma-{id2}.tmp")).is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_sweep_never_removes_a_link_with_a_temp_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        let victim = outside.path().join("victim.txt");
+        std::fs::write(&victim, "ORIGINAL").unwrap();
+        let link = root.join("docs/.tamma-0123456789abcdef0123456789abcdef.tmp");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let mut log = WriteLog::detached();
+        write_doc_files(root, &files(&[("docs/a.md", "a")]), never, &mut log).unwrap();
+        assert!(log.swept.is_empty());
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "ORIGINAL");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rollback_never_follows_a_link_put_in_place_of_a_written_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut log = WriteLog::detached();
+        write_doc_files(root, &files(&[("docs/s/a.md", "a")]), never, &mut log).unwrap();
+        // The written folder is swapped for a link to a folder holding the same bytes.
+        std::fs::write(outside.path().join("a.md"), "a").unwrap();
+        std::fs::remove_file(root.join("docs/s/a.md")).unwrap();
+        std::fs::remove_dir(root.join("docs/s")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("docs/s")).unwrap();
+        let done = log.roll_back(root, "TEST");
+        assert!(done.undone.is_empty(), "{done:?}");
+        assert_eq!(done.kept, ["docs/s/a.md", "docs/s", "docs"]);
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("a.md")).unwrap(),
+            "a"
+        );
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
     }
 
     /// A junction (`mklink /J`), which needs no privilege.
