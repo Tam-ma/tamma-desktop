@@ -2249,8 +2249,8 @@ fn shell_gate(
 /// The matrix action of a confirmed project check.
 const TEST_RUN: &str = "test.run";
 
-/// The most of a command a card shows.
-const MAX_CARD_COMMAND_CHARS: usize = 600;
+/// The most of a command a card shows, after whitespace runs are collapsed.
+const MAX_CARD_COMMAND_CHARS: usize = 4_000;
 
 /// A shell call's command as one line: the text it carries, or its argv joined as a shell
 /// would read it.
@@ -2265,17 +2265,57 @@ fn shell_command_text(command: &serde_json::Value) -> String {
     }
 }
 
-/// What the card of a Tamma AI step's command says when it asks the person: the exact command
-/// (secret-shaped values, personal details and local paths scrubbed, as history text is) and
-/// why it is theirs to allow. Without it the card repeated its title and the person approved
-/// blind (benchmark cmp8).
+/// `text` with each run of spaces and tabs as one space and each run of line breaks as one,
+/// so padding never pushes part of a command out of the person's view.
+fn collapse_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending: Option<char> = None;
+    for c in text.trim().chars() {
+        if c == '\n' || c == '\r' {
+            pending = Some('\n');
+        } else if c.is_whitespace() {
+            pending = pending.or(Some(' '));
+        } else {
+            if let Some(gap) = pending.take() {
+                out.push(gap);
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// What the card of a Tamma AI step's command says when it asks the person: the command, with
+/// secret-shaped values, personal details and local paths hidden (as history text is), and why
+/// it is theirs to allow. It says when values were hidden, and a command too long to show
+/// whole says so and how much is missing: the person is never shown part of a command as if it
+/// were all of it. Without this the card repeated its title and the person approved blind
+/// (benchmark cmp8).
 fn shell_card_summary(command: &str, action: &str, confirmed: &[Vec<String>]) -> String {
-    let shown = tamma_core::redact::sanitize_history_text(command.trim(), MAX_CARD_COMMAND_CHARS);
+    let plain = collapse_whitespace(command);
+    let scrubbed = tamma_core::redact::sanitize_history_text(&plain, usize::MAX);
+    let hidden = scrubbed != plain;
+    let total = scrubbed.chars().count();
+    let shown: String = scrubbed.chars().take(MAX_CARD_COMMAND_CHARS).collect();
+    let mut notes = Vec::new();
+    if total > MAX_CARD_COMMAND_CHARS {
+        notes.push(format!(
+            "The command is too long to show whole: the last {} characters are not shown. \
+             Do not allow it unless you know what the rest runs.",
+            total - MAX_CARD_COMMAND_CHARS
+        ));
+    }
+    if hidden {
+        notes.push(
+            "Values that look like secrets, personal details or local folders are hidden."
+                .to_owned(),
+        );
+    }
     let checks: Vec<String> = confirmed
         .iter()
         .filter_map(|argv| shlex::try_join(argv.iter().map(String::as_str)).ok())
         .collect();
-    let why = match action {
+    notes.push(match action {
         TEST_RUN => "It is one of this project's confirmed checks, and your automation level \
                      asks before checks run."
             .to_owned(),
@@ -2291,8 +2331,16 @@ fn shell_card_summary(command: &str, action: &str, confirmed: &[Vec<String>]) ->
         ),
         _ => "The rules rate what it does above your automation level, so it needs your OK."
             .to_owned(),
+    });
+    let cut = if total > MAX_CARD_COMMAND_CHARS {
+        " [… not shown]"
+    } else {
+        ""
     };
-    format!("Tamma AI wants to run this command in the project worktree:\n\n{shown}\n\n{why}")
+    format!(
+        "Tamma AI wants to run this command in the project worktree:\n\n{shown}{cut}\n\n{}",
+        notes.join("\n\n")
+    )
 }
 
 /// Why a Tamma AI step's call is refused before any gate, for the agent: it may then report

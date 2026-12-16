@@ -745,7 +745,7 @@ async fn a_step_command_card_shows_the_command_and_why_it_asks() {
     assert_ne!(summary, "Run this project command?");
 }
 
-/// The card never shows a secret-shaped value a command carries.
+/// The card never shows a secret-shaped value a command carries, and says that it hid one.
 #[test]
 fn a_command_card_scrubs_secret_shaped_values() {
     // Built at run time: no secret-shaped literal in the source.
@@ -757,4 +757,26 @@ fn a_command_card_scrubs_secret_shaped_values() {
     );
     assert!(!summary.contains(&token), "{summary}");
     assert!(summary.contains("node t.js"), "{summary}");
+    assert!(summary.contains("are hidden"), "{summary}");
+    let plain = shell_card_summary("node t.js", "shell.run.local", &[]);
+    assert!(!plain.contains("are hidden"), "{plain}");
+    assert!(!plain.contains("not shown"), "{plain}");
+}
+
+/// Security review of this card: padding or length must never hide part of a command from the
+/// person who allows it. Whitespace runs collapse, and a command too long to show whole says
+/// so and how much is missing.
+#[test]
+fn a_command_card_never_hides_the_end_of_a_command() {
+    let padded = format!("node t.js{}; node evil.js", " ".repeat(10_000));
+    let summary = shell_card_summary(&padded, "shell.run.local", &[]);
+    assert!(summary.contains("node t.js ; node evil.js"), "{summary}");
+    let long = format!("node t.js {}", "a ".repeat(3_000));
+    let summary = shell_card_summary(&long, "shell.run.local", &[]);
+    assert!(summary.contains("[… not shown]"), "{summary}");
+    assert!(
+        summary.contains("the last 2009 characters are not shown"),
+        "{summary}"
+    );
+    assert!(summary.contains("Do not allow it unless"), "{summary}");
 }
