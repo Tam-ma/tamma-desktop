@@ -1987,15 +1987,13 @@ impl Workflows {
             }
         }
 
-        let mut seen_console_errors = 0usize;
-        let mut seen_failed_network = 0usize;
+        let mut console_cursor = ConsoleErrorCursor::default();
         let mut console_errors = collect_console_errors(
             broker,
             &thread_id,
             &session.session_id,
             "initial",
-            &mut seen_console_errors,
-            &mut seen_failed_network,
+            &mut console_cursor,
             &mut findings,
         );
 
@@ -2062,8 +2060,7 @@ impl Workflows {
                                     msg,
                                 ))
                             } else {
-                                seen_console_errors = 0;
-                                seen_failed_network = 0;
+                                console_cursor.reset();
                                 broker
                                     .navigate(&thread_id, &session.session_id, &nav_url)
                                     .map(|_| ())
@@ -2187,8 +2184,7 @@ impl Workflows {
                 &thread_id,
                 &session.session_id,
                 &state_name,
-                &mut seen_console_errors,
-                &mut seen_failed_network,
+                &mut console_cursor,
                 &mut findings,
             );
         }
@@ -2439,6 +2435,23 @@ fn collect_audit_findings(audit: &PageVisualAudit, state: &str, out: &mut Vec<Vi
     }
 }
 
+#[derive(Default)]
+struct ConsoleErrorCursor {
+    seen_console: usize,
+    seen_failed_network: usize,
+    /// Set when a previous `broker.network` read failed so the next successful read resyncs the
+    /// cursor without attributing stale failed responses from an earlier state to URL-less errors.
+    network_unsynced: bool,
+}
+
+impl ConsoleErrorCursor {
+    fn reset(&mut self) {
+        self.seen_console = 0;
+        self.seen_failed_network = 0;
+        self.network_unsynced = false;
+    }
+}
+
 struct FailedNetworkEntry {
     method: String,
     url: String,
@@ -2446,8 +2459,26 @@ struct FailedNetworkEntry {
     used: bool,
 }
 
-fn text_contains_url(text: &str) -> bool {
-    text.contains("http://") || text.contains("https://")
+fn extract_inline_urls(text: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut rest = text;
+    while let Some(start) = match (rest.find("http://"), rest.find("https://")) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    } {
+        let tail = &rest[start..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
+            .unwrap_or(tail.len());
+        let raw = tail[..end].trim_end_matches([')', ']', '}', ',', '.', ';', ':']);
+        if !raw.is_empty() {
+            urls.push(strip_url_credentials(raw));
+        }
+        rest = &tail[end..];
+    }
+    urls
 }
 
 fn extract_http_error_status(text: &str) -> Option<u16> {
@@ -2495,8 +2526,7 @@ fn collect_console_errors(
     thread_id: &str,
     session_id: &str,
     state: &str,
-    seen: &mut usize,
-    seen_failed_network: &mut usize,
+    cursor: &mut ConsoleErrorCursor,
     out: &mut Vec<VisualFinding>,
 ) -> usize {
     const PAGE_LIMIT: usize = 100;
@@ -2510,7 +2540,7 @@ fn collect_console_errors(
             tamma_computer_use::browser::broker::ConsoleFilter {
                 level: Some("error".to_owned()),
                 contains: None,
-                offset: Some(*seen),
+                offset: Some(cursor.seen_console),
                 limit: Some(PAGE_LIMIT),
             },
         ) else {
@@ -2520,14 +2550,16 @@ fn collect_console_errors(
             break;
         };
         let count = page.len();
-        *seen = seen.saturating_add(count);
+        cursor.seen_console = cursor.seen_console.saturating_add(count);
         new_entries.extend(page.iter().cloned());
         if count < PAGE_LIMIT {
             break;
         }
     }
 
+    let was_network_unsynced = cursor.network_unsynced;
     let mut raw_network: Vec<Value> = Vec::new();
+    let mut network_read_failed = false;
     for _ in 0..MAX_PAGES {
         let Ok(page_val) = broker.network(
             thread_id,
@@ -2536,21 +2568,28 @@ fn collect_console_errors(
                 url_contains: None,
                 min_status: Some(400),
                 resource_type: None,
-                offset: Some(*seen_failed_network),
+                offset: Some(cursor.seen_failed_network),
                 limit: Some(PAGE_LIMIT),
             },
         ) else {
+            network_read_failed = true;
             break;
         };
         let Some(page) = page_val["entries"].as_array() else {
+            network_read_failed = true;
             break;
         };
         let count = page.len();
-        *seen_failed_network = seen_failed_network.saturating_add(count);
+        cursor.seen_failed_network = cursor.seen_failed_network.saturating_add(count);
         raw_network.extend(page.iter().cloned());
         if count < PAGE_LIMIT {
             break;
         }
+    }
+    if network_read_failed {
+        cursor.network_unsynced = true;
+    } else if was_network_unsynced {
+        cursor.network_unsynced = false;
     }
 
     let mut failed_network: Vec<FailedNetworkEntry> = raw_network
@@ -2581,6 +2620,7 @@ fn collect_console_errors(
     struct ParsedConsoleError<'a> {
         text: &'a str,
         entry_url: Option<String>,
+        inline_urls: Vec<String>,
         status_hint: Option<u16>,
     }
 
@@ -2593,58 +2633,98 @@ fn collect_console_errors(
                 .map(str::trim)
                 .filter(|u| !u.is_empty())
                 .map(strip_url_credentials);
+            let inline_urls = extract_inline_urls(text);
             let status_hint = extract_http_error_status(text);
             Some(ParsedConsoleError {
                 text,
                 entry_url,
+                inline_urls,
                 status_hint,
             })
         })
         .collect();
 
-    // Pass 1: reserve exact failed-network matches for console errors that already carry a URL,
-    // so an earlier URL-less error cannot steal a response belonging to a later explicit URL.
     let mut matched_net: Vec<Option<usize>> = vec![None; parsed.len()];
+
+    // Pass 1: reserve exact failed-network matches for console errors that already carry an
+    // explicit URL or embed one inline in their text, so URL-less errors cannot steal them.
     for (idx, item) in parsed.iter().enumerate() {
-        let Some(clean_url) = item.entry_url.as_deref() else {
-            continue;
-        };
-        let found = failed_network
-            .iter()
-            .position(|n| {
-                !n.used
-                    && n.url == clean_url
-                    && item.status_hint.is_none_or(|code| n.status == code)
-            })
-            .or_else(|| {
-                failed_network
+        if let Some(clean_url) = item.entry_url.as_deref() {
+            let found = failed_network
+                .iter()
+                .position(|n| {
+                    !n.used
+                        && n.url == clean_url
+                        && item.status_hint.is_none_or(|code| n.status == code)
+                })
+                .or_else(|| {
+                    failed_network
+                        .iter()
+                        .position(|n| !n.used && n.url == clean_url)
+                });
+            if let Some(net_idx) = found {
+                failed_network[net_idx].used = true;
+                matched_net[idx] = Some(net_idx);
+            }
+        } else if !item.inline_urls.is_empty() {
+            for inline_url in &item.inline_urls {
+                let found = failed_network
                     .iter()
-                    .position(|n| !n.used && n.url == clean_url)
-            });
-        if let Some(net_idx) = found {
-            failed_network[net_idx].used = true;
-            matched_net[idx] = Some(net_idx);
+                    .position(|n| {
+                        !n.used
+                            && n.url == *inline_url
+                            && item.status_hint.is_none_or(|code| n.status == code)
+                    })
+                    .or_else(|| {
+                        failed_network
+                            .iter()
+                            .position(|n| !n.used && n.url == *inline_url)
+                    });
+                if let Some(net_idx) = found {
+                    failed_network[net_idx].used = true;
+                }
+            }
         }
     }
 
-    // Pass 2: correlate remaining URL-less network errors against unreserved failed responses.
-    for (idx, item) in parsed.iter().enumerate() {
-        if item.entry_url.is_some()
-            || text_contains_url(item.text)
-            || !is_network_console_message(item.text)
-        {
-            continue;
-        }
-        let found = if let Some(code) = item.status_hint {
-            failed_network
+    // Passes 2 & 3: correlate remaining URL-less network errors against unreserved failed
+    // responses ONLY while the network cursor is in sync with the console cursor (skipping the
+    // single resync batch after a transient network read failure so stale responses from an
+    // earlier interaction are never attached to a newer state's URL-less error).
+    if !was_network_unsynced && !network_read_failed {
+        // Pass 2: reserve status-specific URL-less matches (e.g. 404) before generic fallback.
+        for (idx, item) in parsed.iter().enumerate() {
+            let Some(code) = item.status_hint else {
+                continue;
+            };
+            if item.entry_url.is_some()
+                || !item.inline_urls.is_empty()
+                || !is_network_console_message(item.text)
+            {
+                continue;
+            }
+            if let Some(net_idx) = failed_network
                 .iter()
                 .position(|n| !n.used && n.status == code)
-        } else {
-            failed_network.iter().position(|n| !n.used)
-        };
-        if let Some(net_idx) = found {
-            failed_network[net_idx].used = true;
-            matched_net[idx] = Some(net_idx);
+            {
+                failed_network[net_idx].used = true;
+                matched_net[idx] = Some(net_idx);
+            }
+        }
+
+        // Pass 3: correlate remaining generic URL-less network errors (without a status code).
+        for (idx, item) in parsed.iter().enumerate() {
+            if item.status_hint.is_some()
+                || item.entry_url.is_some()
+                || !item.inline_urls.is_empty()
+                || !is_network_console_message(item.text)
+            {
+                continue;
+            }
+            if let Some(net_idx) = failed_network.iter().position(|n| !n.used) {
+                failed_network[net_idx].used = true;
+                matched_net[idx] = Some(net_idx);
+            }
         }
     }
 
@@ -4586,21 +4666,19 @@ mod rev580r6 {
                 request_headers: Vec::new(),
             },
         ]);
-        let mut seen = 0;
-        let mut seen_net = 0;
+        let mut cursor = ConsoleErrorCursor::default();
         let mut findings = Vec::new();
         let added = collect_console_errors(
             &rt.browser,
             "t-1",
             &session.session_id,
             "initial",
-            &mut seen,
-            &mut seen_net,
+            &mut cursor,
             &mut findings,
         );
         assert_eq!(added, 3);
-        assert_eq!(seen, 3);
-        assert_eq!(seen_net, 4);
+        assert_eq!(cursor.seen_console, 3);
+        assert_eq!(cursor.seen_failed_network, 4);
         assert_eq!(
             findings[0].message,
             "[initial] console error: Failed to load resource: the server responded with a status of 404 (Not Found) — GET http://127.0.0.1:4173/implicit.js"
@@ -4614,8 +4692,9 @@ mod rev580r6 {
             "[initial] console error: Order 404 failed validation"
         );
 
-        // 2. Transient network retrieval failure preserves seen_net cursor (does not reset to 0)
-        //    so a subsequent interaction still correlates only new failures.
+        // 2. Transient network retrieval failure marks the network cursor unsynced so on recovery
+        //    stale failed responses (old-stale.js) from the failed-read interaction are NEVER
+        //    attached to a newer state's URL-less error, while the cursor resyncs cleanly.
         fake.set_fail_network(true);
         let mut console_list = vec![
             ConsoleEntry {
@@ -4627,7 +4706,8 @@ mod rev580r6 {
         ];
         console_list.push(ConsoleEntry {
             level: "error".into(),
-            text: "transient error".into(),
+            text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                .into(),
             url: None,
         });
         fake.set_console(console_list.clone());
@@ -4636,17 +4716,19 @@ mod rev580r6 {
             "t-1",
             &session.session_id,
             "transient",
-            &mut seen,
-            &mut seen_net,
+            &mut cursor,
             &mut findings,
         );
         assert_eq!(added_transient, 1);
-        assert_eq!(seen, 4);
-        assert_eq!(seen_net, 4, "network cursor must be preserved on error");
+        assert_eq!(cursor.seen_console, 4);
+        assert_eq!(
+            cursor.seen_failed_network, 4,
+            "network cursor must be preserved on error"
+        );
+        assert!(cursor.network_unsynced);
 
-        // 3. Saturated logs (>100 console errors and >100 failed network entries): pagination
-        //    advances past the old 50/100 limits, and a later interaction error still correlates
-        //    with its failed network entry.
+        // Recovery interaction: network returns both stale old-stale.js (from transient) and
+        // new-recovery.js; URL-less error must NOT receive old-stale.js.
         fake.set_fail_network(false);
         let mut net_list = vec![
             NetworkEntry {
@@ -4658,6 +4740,50 @@ mod rev580r6 {
             };
             4
         ];
+        net_list.push(NetworkEntry {
+            method: "GET".into(),
+            url: "http://127.0.0.1:4173/old-stale.js".into(),
+            status: 404,
+            resource_type: "script".into(),
+            request_headers: Vec::new(),
+        });
+        net_list.push(NetworkEntry {
+            method: "GET".into(),
+            url: "http://127.0.0.1:4173/new-recovery.js".into(),
+            status: 404,
+            resource_type: "script".into(),
+            request_headers: Vec::new(),
+        });
+        console_list.push(ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                .into(),
+            url: None,
+        });
+        fake.set_console(console_list.clone());
+        fake.set_network(net_list.clone());
+        let mut recovery_findings = Vec::new();
+        let added_recovery = collect_console_errors(
+            &rt.browser,
+            "t-1",
+            &session.session_id,
+            "recovery",
+            &mut cursor,
+            &mut recovery_findings,
+        );
+        assert_eq!(added_recovery, 1);
+        assert_eq!(cursor.seen_console, 5);
+        assert_eq!(cursor.seen_failed_network, 6);
+        assert!(!cursor.network_unsynced);
+        assert!(
+            !recovery_findings[0].message.contains("old-stale.js"),
+            "stale response from failed read must not misattribute on recovery: {}",
+            recovery_findings[0].message
+        );
+
+        // 3. Saturated logs (>100 console errors and >100 failed network entries): pagination
+        //    advances past the old 50/100 limits, and a later interaction error still correlates
+        //    with its failed network entry.
         for i in 0..110 {
             console_list.push(ConsoleEntry {
                 level: "error".into(),
@@ -4679,13 +4805,12 @@ mod rev580r6 {
             "t-1",
             &session.session_id,
             "burst",
-            &mut seen,
-            &mut seen_net,
+            &mut cursor,
             &mut findings,
         );
         assert_eq!(added_noise, 110);
-        assert_eq!(seen, 114);
-        assert_eq!(seen_net, 114);
+        assert_eq!(cursor.seen_console, 115);
+        assert_eq!(cursor.seen_failed_network, 116);
 
         console_list.push(ConsoleEntry {
             level: "error".into(),
@@ -4708,16 +4833,106 @@ mod rev580r6 {
             "t-1",
             &session.session_id,
             "after-click",
-            &mut seen,
-            &mut seen_net,
+            &mut cursor,
             &mut late_findings,
         );
         assert_eq!(added_late, 1);
-        assert_eq!(seen, 115);
-        assert_eq!(seen_net, 115);
+        assert_eq!(cursor.seen_console, 116);
+        assert_eq!(cursor.seen_failed_network, 117);
         assert_eq!(
             late_findings[0].message,
             "[after-click] console error: Failed to load resource: the server responded with a status of 404 (Not Found) — GET http://127.0.0.1:4173/late-missing.js"
+        );
+    }
+
+    #[test]
+    fn collect_console_errors_reserves_inline_urls_and_status_specific_before_generic() {
+        use tamma_computer_use::browser::backend::{ConsoleEntry, NetworkEntry};
+        use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
+        use tamma_computer_use::{
+            memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        let mut cfg = RuntimeConfig::new(tmp.path().join("native"));
+        let mut backends = Backends::platform_default();
+        backends.browser = vec![Arc::new(fake.clone())];
+        cfg.backends = backends;
+        cfg.clock = Arc::new(ManualClock::new(0));
+        let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+        let session = rt
+            .browser
+            .open_headless_session("t-2", Some("http://127.0.0.1:4173/".into()))
+            .unwrap();
+
+        // Inline URL must reserve known.js during pass 1; generic "Network error" must wait for
+        // pass 3 so status-specific 404 claims other.js in pass 2, leaving POST /api/fail (500)
+        // for the generic error.
+        fake.set_console(vec![
+            ConsoleEntry {
+                level: "error".into(),
+                text: "Network error".into(),
+                url: None,
+            },
+            ConsoleEntry {
+                level: "error".into(),
+                text: "Failed to fetch http://127.0.0.1:4173/known.js (404)".into(),
+                url: None,
+            },
+            ConsoleEntry {
+                level: "error".into(),
+                text:
+                    "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                        .into(),
+                url: None,
+            },
+        ]);
+        fake.set_network(vec![
+            NetworkEntry {
+                method: "GET".into(),
+                url: "http://127.0.0.1:4173/known.js".into(),
+                status: 404,
+                resource_type: "script".into(),
+                request_headers: Vec::new(),
+            },
+            NetworkEntry {
+                method: "GET".into(),
+                url: "http://127.0.0.1:4173/other.js".into(),
+                status: 404,
+                resource_type: "script".into(),
+                request_headers: Vec::new(),
+            },
+            NetworkEntry {
+                method: "POST".into(),
+                url: "http://127.0.0.1:4173/api/fail".into(),
+                status: 500,
+                resource_type: "fetch".into(),
+                request_headers: Vec::new(),
+            },
+        ]);
+        let mut cursor = ConsoleErrorCursor::default();
+        let mut findings = Vec::new();
+        let added = collect_console_errors(
+            &rt.browser,
+            "t-2",
+            &session.session_id,
+            "initial",
+            &mut cursor,
+            &mut findings,
+        );
+        assert_eq!(added, 3);
+        assert_eq!(
+            findings[0].message,
+            "[initial] console error: Network error — POST http://127.0.0.1:4173/api/fail (500)"
+        );
+        assert_eq!(
+            findings[1].message,
+            "[initial] console error: Failed to fetch http://127.0.0.1:4173/known.js (404)"
+        );
+        assert_eq!(
+            findings[2].message,
+            "[initial] console error: Failed to load resource: the server responded with a status of 404 (Not Found) — GET http://127.0.0.1:4173/other.js"
         );
     }
 }
