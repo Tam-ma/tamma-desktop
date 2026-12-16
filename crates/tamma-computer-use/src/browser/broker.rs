@@ -998,6 +998,14 @@ impl BrowserBroker {
                         {
                             row["request_id"] = json!(req_id);
                         }
+                        if let Some(init) = e
+                            .initiator_type
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                        {
+                            row["initiator_type"] = json!(init);
+                        }
                         row
                     })
                     .collect();

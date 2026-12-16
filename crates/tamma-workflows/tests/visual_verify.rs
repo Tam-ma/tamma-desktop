@@ -1545,6 +1545,7 @@ fn fake_broker_console_error_findings_include_scrubbed_urls_and_network_fallback
             resource_type: "other".into(),
             request_headers: Vec::new(),
             request_id: None,
+            initiator_type: Some("other".into()),
         },
         NetworkEntry {
             method: "GET".into(),
@@ -1554,6 +1555,7 @@ fn fake_broker_console_error_findings_include_scrubbed_urls_and_network_fallback
             resource_type: "script".into(),
             request_headers: Vec::new(),
             request_id: None,
+            initiator_type: None,
         },
         NetworkEntry {
             method: "GET".into(),
@@ -1562,6 +1564,7 @@ fn fake_broker_console_error_findings_include_scrubbed_urls_and_network_fallback
             resource_type: "script".into(),
             request_headers: Vec::new(),
             request_id: None,
+            initiator_type: None,
         },
         NetworkEntry {
             method: "POST".into(),
@@ -1570,6 +1573,7 @@ fn fake_broker_console_error_findings_include_scrubbed_urls_and_network_fallback
             resource_type: "fetch".into(),
             request_headers: Vec::new(),
             request_id: None,
+            initiator_type: None,
         },
         NetworkEntry {
             method: "POST".into(),
@@ -1578,6 +1582,7 @@ fn fake_broker_console_error_findings_include_scrubbed_urls_and_network_fallback
             resource_type: "fetch".into(),
             request_headers: Vec::new(),
             request_id: None,
+            initiator_type: None,
         },
     ]);
     let rt = fake_native_runtime(&h.base.join("native-console-url"), fake);
@@ -1666,6 +1671,7 @@ fn favicon_404_is_ignored_and_unresolved_url_less_404_stays_blocking() {
             resource_type: "other".into(),
             request_headers: Vec::new(),
             request_id: Some("req-fav-1".into()),
+            initiator_type: Some("other".into()),
         }]);
         let rt = fake_native_runtime(&h.base.join("native-favicon-only"), fake);
         let h = h.with_native(rt);
@@ -1720,6 +1726,7 @@ fn favicon_404_is_ignored_and_unresolved_url_less_404_stays_blocking() {
             resource_type: "other".into(),
             request_headers: Vec::new(),
             request_id: None,
+            initiator_type: Some("other".into()),
         }]);
         let rt = fake_native_runtime(&h.base.join("native-unknown-404"), fake);
         let h = h.with_native(rt);
@@ -2536,6 +2543,134 @@ fn headless_server_returning_404_for_favicon_produces_no_finding() {
     assert!(
         vv["findings"].as_array().unwrap().is_empty(),
         "404 from /favicon.ico must never become a finding: {vv}"
+    );
+}
+
+#[test]
+fn headless_app_fetch_favicon_404_blocks_even_when_auto_favicon_also_404s() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop.clone();
+    let seen_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_paths_srv = seen_paths.clone();
+    let handle = std::thread::spawn(move || {
+        let html = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>App Fetch Favicon</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>App Fetch Favicon</h1><p>Page runs fetch('/favicon.ico?app=1') and fetch('/favicon.ico').</p><script>fetch('/favicon.ico?app=1'); fetch('/favicon.ico', { cache: 'no-store' });</script></body></html>";
+        while !stop_flag.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    seen_paths_srv.lock().unwrap().push(path.to_owned());
+                    let (status, ct, body): (&str, &str, &[u8]) = if path == "/" {
+                        ("200 OK", "text/html; charset=utf-8", html)
+                    } else {
+                        (
+                            "404 Not Found",
+                            "application/json",
+                            b"{\"error\":\"not found\"}",
+                        )
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/favfetch404.txt", "ok\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "UI-FAVICON-APP-FETCH-404",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": format!("http://127.0.0.1:{}/", addr.port()),
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+
+    let vv = &s["outputs"]["visual_verify"];
+    assert_chrome_ran(vv);
+    let paths = seen_paths.lock().unwrap().clone();
+    assert!(
+        paths.iter().any(|p| p == "/favicon.ico?app=1"),
+        "page script should have requested /favicon.ico?app=1; seen={paths:?}, vv={vv}"
+    );
+    assert!(
+        paths.iter().any(|p| p == "/favicon.ico"),
+        "headless Chrome should have also probed /favicon.ico; seen={paths:?}, vv={vv}"
+    );
+    assert_eq!(
+        vv["passed"], false,
+        "app fetch('/favicon.ico?app=1') 404 must fail verification: {vv}"
+    );
+    assert_eq!(
+        vv["blocks_completion"], true,
+        "app fetch('/favicon.ico?app=1') 404 must block completion: {vv}"
+    );
+    let findings = vv["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|f| {
+            f["severity"] == "blocking"
+                && f["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("/favicon.ico?app=1")
+        }),
+        "blocking finding must report the app's /favicon.ico?app=1 fetch: {vv}"
+    );
+    assert!(
+        findings.iter().any(|f| {
+            let msg = f["message"].as_str().unwrap_or("");
+            f["severity"] == "blocking"
+                && msg.contains("/favicon.ico")
+                && !msg.contains("/favicon.ico?app=1")
+        }),
+        "blocking finding must also report the app's script-initiated /favicon.ico fetch: {vv}"
+    );
+    let ids: std::collections::HashSet<&str> =
+        findings.iter().filter_map(|f| f["id"].as_str()).collect();
+    assert_eq!(
+        ids.len(),
+        findings.len(),
+        "every finding must have a distinct id: {vv}"
     );
 }
 

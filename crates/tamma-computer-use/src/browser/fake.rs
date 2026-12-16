@@ -554,6 +554,7 @@ impl BrowserBackend for FakeBrowserBackend {
                     ("Accept".into(), "application/json".into()),
                 ],
                 request_id: None,
+                initiator_type: None,
             },
             NetworkEntry {
                 method: "GET".into(),
@@ -562,6 +563,7 @@ impl BrowserBackend for FakeBrowserBackend {
                 resource_type: "script".into(),
                 request_headers: Vec::new(),
                 request_id: None,
+                initiator_type: None,
             },
             NetworkEntry {
                 method: "POST".into(),
@@ -570,6 +572,7 @@ impl BrowserBackend for FakeBrowserBackend {
                 resource_type: "fetch".into(),
                 request_headers: vec![("Cookie".into(), "session=1".into())],
                 request_id: None,
+                initiator_type: None,
             },
         ])
     }

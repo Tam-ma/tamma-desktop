@@ -179,26 +179,27 @@ pub struct ConsoleEntry {
     pub request_id: Option<String>,
 }
 
-/// True when `url` targets the root `/favicon.ico` path (ignoring query strings and fragments).
-pub fn is_favicon_ico_url(url: &str) -> bool {
+/// True ONLY when `url` targets the exact root `/favicon.ico` path with NO query string
+/// and NO fragment — matching the browser's own automatic icon probe (never app fetches such
+/// as `/favicon.ico?app=1`).
+pub fn is_auto_favicon_ico_url(url: &str) -> bool {
     let trimmed = url.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.contains('?') || trimmed.contains('#') {
         return false;
     }
-    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    let path = match without_query.find("://") {
+    let path = match trimmed.find("://") {
         Some(i) => {
-            let scheme = &without_query[..i];
+            let scheme = &trimmed[..i];
             if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
                 return false;
             }
-            let after_scheme = &without_query[i + 3..];
+            let after_scheme = &trimmed[i + 3..];
             match after_scheme.find('/') {
                 Some(slash) => &after_scheme[slash..],
                 None => "",
             }
         }
-        None => without_query,
+        None => trimmed,
     };
     path.eq_ignore_ascii_case("/favicon.ico")
 }
@@ -264,98 +265,49 @@ pub fn extract_http_error_status(text: &str) -> Option<u16> {
     extract_http_error_statuses(text).into_iter().next()
 }
 
-/// Returns `true` ONLY when a console error message solely describes an automatic browser
-/// `GET /favicon.ico` HTTP 404 probe:
-/// - Rejects non-GET methods (e.g. `POST /favicon.ico`), whether from `known_method` or `text`.
-/// - Rejects mixed/compound messages (e.g. `GET /favicon.ico returned HTTP 404; GET /app.js returned HTTP 404`,
-///   multi-line messages, or messages mentioning any other path/URL or non-404 status).
-/// - Requires any explicit status in `text` to be 404 (explicit message status always wins).
-/// - Requires positive identification of `/favicon.ico` via `known_url` or a standalone
-///   `GET /favicon.ico` / `http(s)://.../favicon.ico` target in `text`.
+/// True ONLY when a network response is positively identified as the browser's own automatic
+/// `/favicon.ico` 404 probe: exact `/favicon.ico` (no query or fragment), `GET`, HTTP 404,
+/// `resource_type == "other"`, and browser-initiated (`initiator_type == Some("other")`),
+/// never a page script, `fetch`, `xhr`, or `POST`.
+pub fn is_browser_favicon_probe_network(
+    method: &str,
+    url: &str,
+    status: u16,
+    resource_type: &str,
+    initiator_type: Option<&str>,
+) -> bool {
+    method.eq_ignore_ascii_case("GET")
+        && status == 404
+        && is_auto_favicon_ico_url(url)
+        && resource_type.eq_ignore_ascii_case("other")
+        && initiator_type.is_some_and(|t| t.eq_ignore_ascii_case("other"))
+}
+
+/// True ONLY when the whole console error message matches a known harmless Chromium
+/// resource-load 404 format verbatim (never mixed/compound messages).
+pub fn is_exact_browser_favicon_404_message(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "failed to load resource: the server responded with a status of 404 (not found)"
+            | "failed to load resource: the server responded with a status of 404 ()"
+            | "failed to load resource: the server responded with a status of 404"
+            | "failed to load resource: 404"
+    )
+}
+
+/// Returns `true` ONLY when BOTH the network metadata positively identifies the browser's own
+/// automatic `GET /favicon.ico` 404 icon probe AND the entire console message matches a known
+/// harmless browser 404 format verbatim.
 pub fn is_sole_favicon_get_404_message(
     text: &str,
-    known_method: Option<&str>,
-    known_url: Option<&str>,
-    known_status: Option<u16>,
+    probe: Option<(&str, &str, u16, &str, Option<&str>)>,
 ) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+    let Some((method, url, status, resource_type, initiator_type)) = probe else {
         return false;
-    }
-    if let Some(method) = known_method {
-        if !method.eq_ignore_ascii_case("GET") {
-            return false;
-        }
-    }
-    if let Some(url) = known_url {
-        if !is_favicon_ico_url(url) {
-            return false;
-        }
-    }
-
-    let msg_statuses = extract_http_error_statuses(trimmed);
-    if msg_statuses.iter().any(|&code| code != 404) {
-        return false;
-    }
-    if known_status.is_some_and(|code| code != 404) {
-        return false;
-    }
-    if !msg_statuses.contains(&404) && known_status != Some(404) {
-        return false;
-    }
-
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    if tokens.iter().any(|tok| {
-        let stripped = trim_token_punctuation(tok);
-        let is_url_like = stripped.contains("://") || stripped.starts_with('/');
-        if is_url_like {
-            tok.ends_with(';')
-        } else {
-            tok.contains(';')
-        }
-    }) {
-        return false;
-    }
-
-    let mut saw_text_favicon_target = false;
-    for pair in tokens.windows(2) {
-        let method =
-            pair[0].trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | '[' | '{' | '<' | '`'));
-        let is_http_verb = method.eq_ignore_ascii_case("GET")
-            || method.eq_ignore_ascii_case("HEAD")
-            || method.eq_ignore_ascii_case("POST")
-            || method.eq_ignore_ascii_case("PUT")
-            || method.eq_ignore_ascii_case("PATCH")
-            || method.eq_ignore_ascii_case("DELETE")
-            || method.eq_ignore_ascii_case("OPTIONS");
-        if is_http_verb {
-            let target = trim_token_punctuation(pair[1]);
-            if target.starts_with('/')
-                || target.starts_with("http://")
-                || target.starts_with("https://")
-            {
-                if !method.eq_ignore_ascii_case("GET") || !is_favicon_ico_url(target) {
-                    return false;
-                }
-                saw_text_favicon_target = true;
-            }
-        }
-    }
-
-    for tok in &tokens {
-        let stripped = trim_token_punctuation(tok);
-        if stripped.starts_with("http://")
-            || stripped.starts_with("https://")
-            || stripped.starts_with('/')
-        {
-            if !is_favicon_ico_url(stripped) {
-                return false;
-            }
-            saw_text_favicon_target = true;
-        }
-    }
-
-    known_url.is_some_and(is_favicon_ico_url) || saw_text_favicon_target
+    };
+    is_browser_favicon_probe_network(method, url, status, resource_type, initiator_type)
+        && is_exact_browser_favicon_404_message(text)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -367,6 +319,8 @@ pub struct NetworkEntry {
     pub request_headers: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiator_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -694,17 +648,24 @@ mod tests {
 
     #[test]
     fn favicon_url_and_http_status_helpers_ignore_query_strings() {
-        assert!(is_favicon_ico_url("http://localhost:3000/favicon.ico"));
-        assert!(is_favicon_ico_url("https://example.org/favicon.ico?v=1"));
-        assert!(is_favicon_ico_url("/favicon.ico?v=2#frag"));
-        assert!(!is_favicon_ico_url(
+        assert!(is_auto_favicon_ico_url("http://localhost:3000/favicon.ico"));
+        assert!(is_auto_favicon_ico_url("https://example.org/favicon.ico"));
+        assert!(is_auto_favicon_ico_url("/favicon.ico"));
+        assert!(!is_auto_favicon_ico_url(
+            "https://example.org/favicon.ico?v=1"
+        ));
+        assert!(!is_auto_favicon_ico_url(
+            "http://localhost:3000/favicon.ico?app=1"
+        ));
+        assert!(!is_auto_favicon_ico_url("/favicon.ico#frag"));
+        assert!(!is_auto_favicon_ico_url(
             "/api?next=https://example.org/favicon.ico"
         ));
-        assert!(!is_favicon_ico_url(
+        assert!(!is_auto_favicon_ico_url(
             "http://localhost/api?next=https://example.org/favicon.ico"
         ));
-        assert!(!is_favicon_ico_url("http://localhost/sub/favicon.ico"));
-        assert!(!is_favicon_ico_url("file:///favicon.ico"));
+        assert!(!is_auto_favicon_ico_url("http://localhost/sub/favicon.ico"));
+        assert!(!is_auto_favicon_ico_url("file:///favicon.ico"));
 
         assert_eq!(
             extract_http_error_status("GET http://localhost/favicon.ico?v=4041 returned HTTP 500"),
@@ -729,48 +690,85 @@ mod tests {
             None
         );
 
-        // Sole GET /favicon.ico 404 helper: reject non-GET methods, mixed messages, and non-404s.
+        let auto_probe = Some((
+            "GET",
+            "http://localhost:3000/favicon.ico",
+            404u16,
+            "other",
+            Some("other"),
+        ));
+        // Only exact known harmless browser 404 formats with verified browser-initiated GET
+        // `/favicon.ico` metadata are suppressed.
         assert!(is_sole_favicon_get_404_message(
             "Failed to load resource: the server responded with a status of 404 (Not Found)",
-            Some("GET"),
-            Some("http://localhost:3000/favicon.ico"),
-            Some(404),
+            auto_probe,
         ));
         assert!(is_sole_favicon_get_404_message(
+            "Failed to load resource: 404",
+            auto_probe,
+        ));
+        // Missing metadata -> never dropped.
+        assert!(!is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Not Found)",
+            None,
+        ));
+        assert!(!is_sole_favicon_get_404_message(
             "GET /favicon.ico returned HTTP 404",
             None,
-            None,
-            None,
         ));
+        // App fetch / script initiator / query string / POST / non-404 -> never dropped.
         assert!(!is_sole_favicon_get_404_message(
-            "POST /favicon.ico returned HTTP 404",
-            None,
-            None,
-            None,
+            "Failed to load resource: the server responded with a status of 404 (Not Found)",
+            Some((
+                "GET",
+                "http://localhost:3000/favicon.ico?app=1",
+                404,
+                "fetch",
+                Some("script"),
+            )),
         ));
         assert!(!is_sole_favicon_get_404_message(
             "Failed to load resource: the server responded with a status of 404 (Not Found)",
-            Some("POST"),
-            Some("http://localhost:3000/favicon.ico"),
-            Some(404),
+            Some((
+                "GET",
+                "http://localhost:3000/favicon.ico",
+                404,
+                "fetch",
+                Some("script"),
+            )),
+        ));
+        assert!(!is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Not Found)",
+            Some((
+                "POST",
+                "http://localhost:3000/favicon.ico",
+                404,
+                "other",
+                Some("other"),
+            )),
+        ));
+        assert!(!is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Not Found)",
+            Some((
+                "GET",
+                "http://localhost:3000/favicon.ico",
+                500,
+                "other",
+                Some("other"),
+            )),
+        ));
+        // Mixed messages -> never dropped even if probe metadata is present.
+        assert!(!is_sole_favicon_get_404_message(
+            "GET /favicon.ico returned HTTP 404 and TypeError: Cannot read properties of undefined",
+            auto_probe,
+        ));
+        assert!(!is_sole_favicon_get_404_message(
+            "GET /favicon.ico returned HTTP 404, app.js failed to load",
+            auto_probe,
         ));
         assert!(!is_sole_favicon_get_404_message(
             "GET /favicon.ico returned HTTP 404; GET /app.js returned HTTP 404",
-            None,
-            None,
-            None,
-        ));
-        assert!(!is_sole_favicon_get_404_message(
-            "GET /favicon.ico returned HTTP 500",
-            Some("GET"),
-            Some("http://localhost:3000/favicon.ico"),
-            Some(404),
-        ));
-        assert!(!is_sole_favicon_get_404_message(
-            "GET /api?next=https://example.org/favicon.ico returned HTTP 404",
-            None,
-            None,
-            None,
+            auto_probe,
         ));
     }
 }

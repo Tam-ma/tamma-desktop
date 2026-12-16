@@ -172,8 +172,17 @@ fn console_network_and_document_events_are_scoped_to_the_attached_session() {
             json!({"exceptionDetails":{"text":"script failed","stackTrace":{"callFrames":[{"url":"https://fixture.invalid/stack.js"}]}}}),
         ),
         event(
+            "Network.requestWillBeSent",
+            json!({"requestId":"fav-auto","type":"Other","initiator":{"type":"other"},"request":{"method":"GET","url":"https://fixture.invalid/favicon.ico"}}),
+        ),
+        event(
+            "Network.responseReceived",
+            json!({"requestId":"fav-auto","type":"Other","response":{"url":"https://fixture.invalid/favicon.ico","status":404}}),
+        ),
+        event("Network.loadingFinished", json!({"requestId":"fav-auto"})),
+        event(
             "Log.entryAdded",
-            json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","url":"https://fixture.invalid/favicon.ico"}}),
+            json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","url":"https://fixture.invalid/favicon.ico","networkRequestId":"fav-auto"}}),
         ),
         event(
             "Log.entryAdded",
@@ -246,18 +255,31 @@ fn console_network_and_document_events_are_scoped_to_the_attached_session() {
             (
                 "error",
                 "Failed to load resource: the server responded with a status of 404 (Not Found)",
+                Some("https://fixture.invalid/favicon.ico?v=1#icon")
+            ),
+            (
+                "error",
+                "Failed to load resource: the server responded with a status of 404 (Not Found)",
                 Some("https://fixture.invalid/missing.js")
             ),
             ("warning", "slow request", None)
         ]
     );
     let network = backend.network("tab").unwrap();
-    assert_eq!(network.len(), 2);
+    assert_eq!(network.len(), 3);
     assert_eq!(
-        (network[0].status, network[0].resource_type.as_str()),
+        (
+            network[0].status,
+            network[0].resource_type.as_str(),
+            network[0].initiator_type.as_deref()
+        ),
+        (404, "other", Some("other"))
+    );
+    assert_eq!(
+        (network[1].status, network[1].resource_type.as_str()),
         (201, "document")
     );
-    assert_eq!(network[1].url, "failed:missing");
+    assert_eq!(network[2].url, "failed:missing");
     assert_eq!(backend.document("tab").unwrap().document_id, "tab#doc1");
     drop(backend);
     assert_eq!(
@@ -299,7 +321,7 @@ fn log_entry_resolves_url_from_network_request_id_and_drops_favicon_404() {
             t.ingest(vec![
                 event(
                     "Network.requestWillBeSent",
-                    json!({"requestId":"fav-1","type":"Other","request":{"method":"GET","url":"https://fixture.invalid/favicon.ico"}}),
+                    json!({"requestId":"fav-1","type":"Other","initiator":{"type":"other"},"request":{"method":"GET","url":"https://fixture.invalid/favicon.ico"}}),
                 ),
                 event(
                     "Network.responseReceived",
@@ -307,20 +329,30 @@ fn log_entry_resolves_url_from_network_request_id_and_drops_favicon_404() {
                 ),
                 event("Network.loadingFinished", json!({"requestId":"fav-1"})),
                 // Even when Log.entryAdded omits `url` after loadingFinished, `networkRequestId`
-                // resolves to /favicon.ico and the 404 is suppressed.
+                // resolves to the browser-initiated GET /favicon.ico 404 probe and is suppressed.
                 event(
                     "Log.entryAdded",
                     json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","networkRequestId":"fav-1"}}),
                 ),
-                // Stack-trace-only /favicon.ico 404 is also suppressed.
+                // App fetch to `/favicon.ico?app=1` (query + Fetch + script initiator) is NOT
+                // the browser's automatic icon probe and MUST be kept.
+                event(
+                    "Network.requestWillBeSent",
+                    json!({"requestId":"fav-fetch","type":"Fetch","initiator":{"type":"script"},"request":{"method":"GET","url":"https://fixture.invalid/favicon.ico?app=1"}}),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({"requestId":"fav-fetch","type":"Fetch","response":{"url":"https://fixture.invalid/favicon.ico?app=1","status":404}}),
+                ),
+                event("Network.loadingFinished", json!({"requestId":"fav-fetch"})),
                 event(
                     "Log.entryAdded",
-                    json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","stackTrace":{"callFrames":[{"url":"https://fixture.invalid/favicon.ico?v=2"}]}}}),
+                    json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","networkRequestId":"fav-fetch"}}),
                 ),
                 // Non-favicon 404 whose `url` is omitted resolves via `networkRequestId` and is kept.
                 event(
                     "Network.requestWillBeSent",
-                    json!({"requestId":"app-1","type":"Script","request":{"method":"GET","url":"https://fixture.invalid/missing.js"}}),
+                    json!({"requestId":"app-1","type":"Script","initiator":{"type":"parser"},"request":{"method":"GET","url":"https://fixture.invalid/missing.js"}}),
                 ),
                 event(
                     "Network.responseReceived",
@@ -338,9 +370,13 @@ fn log_entry_resolves_url_from_network_request_id_and_drops_favicon_404() {
     let console = backend.console("tab").unwrap();
     drop(backend);
     worker.join().unwrap();
-    assert_eq!(console.len(), 1, "{console:?}");
+    assert_eq!(console.len(), 2, "{console:?}");
     assert_eq!(
         console[0].url.as_deref(),
+        Some("https://fixture.invalid/favicon.ico?app=1")
+    );
+    assert_eq!(
+        console[1].url.as_deref(),
         Some("https://fixture.invalid/missing.js")
     );
 }
@@ -360,7 +396,7 @@ fn log_entry_uses_real_http_status_and_keeps_favicon_500_with_404_in_query() {
                 // query string contains "404".
                 event(
                     "Network.requestWillBeSent",
-                    json!({"requestId":"fav-500","type":"Other","request":{"method":"GET","url":"http://localhost/favicon.ico?v=4041"}}),
+                    json!({"requestId":"fav-500","type":"Other","initiator":{"type":"other"},"request":{"method":"GET","url":"http://localhost/favicon.ico?v=4041"}}),
                 ),
                 event(
                     "Network.responseReceived",
@@ -377,14 +413,14 @@ fn log_entry_uses_real_http_status_and_keeps_favicon_500_with_404_in_query() {
                     "Log.entryAdded",
                     json!({"entry":{"level":"error","text":"GET http://localhost/favicon.ico?v=4041 returned HTTP 500","url":"http://localhost/favicon.ico?v=4041"}}),
                 ),
-                // A genuine /favicon.ico?v=4041 returning HTTP 404 IS suppressed.
+                // A genuine browser-initiated GET /favicon.ico (no query) returning 404 IS suppressed.
                 event(
                     "Network.requestWillBeSent",
-                    json!({"requestId":"fav-404","type":"Other","request":{"method":"GET","url":"http://localhost/favicon.ico?v=4041"}}),
+                    json!({"requestId":"fav-404","type":"Other","initiator":{"type":"other"},"request":{"method":"GET","url":"http://localhost/favicon.ico"}}),
                 ),
                 event(
                     "Network.responseReceived",
-                    json!({"requestId":"fav-404","type":"Other","response":{"url":"http://localhost/favicon.ico?v=4041","status":404}}),
+                    json!({"requestId":"fav-404","type":"Other","response":{"url":"http://localhost/favicon.ico","status":404}}),
                 ),
                 event("Network.loadingFinished", json!({"requestId":"fav-404"})),
                 event(
@@ -413,7 +449,8 @@ fn log_entry_preserves_request_id_prevents_old_404_hiding_500_and_keeps_post_and
     backend
         .with_tab("tab", |t| {
             // 1. Out-of-order in the same ingest batch: Log.entryAdded arrives BEFORE
-            //    Network.requestWillBeSent / Network.responseReceived for GET /favicon.ico 404 -> dropped.
+            //    Network.requestWillBeSent / Network.responseReceived for browser-initiated
+            //    GET /favicon.ico 404 -> dropped.
             t.ingest(vec![
                 event(
                     "Log.entryAdded",
@@ -421,7 +458,7 @@ fn log_entry_preserves_request_id_prevents_old_404_hiding_500_and_keeps_post_and
                 ),
                 event(
                     "Network.requestWillBeSent",
-                    json!({"requestId":"fav-ooo","type":"Other","request":{"method":"GET","url":"http://localhost/favicon.ico"}}),
+                    json!({"requestId":"fav-ooo","type":"Other","initiator":{"type":"other"},"request":{"method":"GET","url":"http://localhost/favicon.ico"}}),
                 ),
                 event(
                     "Network.responseReceived",
@@ -441,7 +478,7 @@ fn log_entry_preserves_request_id_prevents_old_404_hiding_500_and_keeps_post_and
             t.ingest(vec![
                 event(
                     "Network.requestWillBeSent",
-                    json!({"requestId":"fav-500-new","type":"Other","request":{"method":"GET","url":"http://localhost/favicon.ico"}}),
+                    json!({"requestId":"fav-500-new","type":"Other","initiator":{"type":"other"},"request":{"method":"GET","url":"http://localhost/favicon.ico"}}),
                 ),
                 event(
                     "Log.entryAdded",
@@ -453,11 +490,12 @@ fn log_entry_preserves_request_id_prevents_old_404_hiding_500_and_keeps_post_and
                 ),
             ]);
 
-            // 4. POST /favicon.ico 404 and mixed-failure message MUST NOT be suppressed.
+            // 4. POST /favicon.ico 404, explicit favicon URL without network metadata yet, and
+            //    mixed-failure messages MUST NOT be suppressed.
             t.ingest(vec![
                 event(
                     "Network.requestWillBeSent",
-                    json!({"requestId":"fav-post","type":"Fetch","request":{"method":"POST","url":"http://localhost/favicon.ico"}}),
+                    json!({"requestId":"fav-post","type":"Fetch","initiator":{"type":"script"},"request":{"method":"POST","url":"http://localhost/favicon.ico"}}),
                 ),
                 event(
                     "Network.responseReceived",
@@ -471,6 +509,10 @@ fn log_entry_preserves_request_id_prevents_old_404_hiding_500_and_keeps_post_and
                     "Log.entryAdded",
                     json!({"entry":{"level":"error","text":"GET /favicon.ico returned HTTP 404; GET /app.js returned HTTP 404"}}),
                 ),
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","url":"http://localhost/favicon.ico","networkRequestId":"fav-pending-post"}}),
+                ),
             ]);
             Ok(())
         })
@@ -480,7 +522,7 @@ fn log_entry_preserves_request_id_prevents_old_404_hiding_500_and_keeps_post_and
     drop(backend);
     worker.join().unwrap();
 
-    assert_eq!(console.len(), 4, "{console:?}");
+    assert_eq!(console.len(), 5, "{console:?}");
     assert_eq!(console[0].request_id.as_deref(), Some("fav-later"));
     assert_eq!(console[0].url, None);
     assert!(console[1].text.contains("500"), "{console:?}");
@@ -490,11 +532,13 @@ fn log_entry_preserves_request_id_prevents_old_404_hiding_500_and_keeps_post_and
         Some("http://localhost/favicon.ico")
     );
     assert!(console[3].text.contains("/app.js"), "{console:?}");
+    assert_eq!(console[4].request_id.as_deref(), Some("fav-pending-post"));
     assert!(
         network
             .iter()
-            .any(|n| n.request_id.as_deref() == Some("fav-ooo")),
-        "network entries must retain request_id: {network:?}"
+            .any(|n| n.request_id.as_deref() == Some("fav-ooo")
+                && n.initiator_type.as_deref() == Some("other")),
+        "network entries must retain request_id and initiator_type: {network:?}"
     );
 }
 
