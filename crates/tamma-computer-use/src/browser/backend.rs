@@ -173,6 +173,8 @@ pub struct DomNode {
 pub struct ConsoleEntry {
     pub level: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -157,19 +157,27 @@ fn console_network_and_document_events_are_scoped_to_the_attached_session() {
     let events = vec![
         event(
             "Runtime.consoleAPICalled",
-            json!({"type":"assert","args":[{"value":"count"},{"value":2},{"value":null},{"description":"done"}]}),
+            json!({
+                "type":"assert",
+                "args":[{"value":"count"},{"value":2},{"value":null},{"description":"done"}],
+                "stackTrace":{"callFrames":[{"url":""},{"url":"https://fixture.invalid/app.js"}]}
+            }),
         ),
         event(
             "Runtime.exceptionThrown",
-            json!({"exceptionDetails":{"exception":{"description":"wrong type"}}}),
+            json!({"exceptionDetails":{"url":"https://fixture.invalid/crash.js","exception":{"description":"wrong type"}}}),
         ),
         event(
             "Runtime.exceptionThrown",
-            json!({"exceptionDetails":{"text":"script failed"}}),
+            json!({"exceptionDetails":{"text":"script failed","stackTrace":{"callFrames":[{"url":"https://fixture.invalid/stack.js"}]}}}),
         ),
         event(
             "Log.entryAdded",
-            json!({"entry":{"level":"warning","text":"missing icon 404","url":"https://fixture.invalid/favicon.ico"}}),
+            json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","url":"https://fixture.invalid/favicon.ico"}}),
+        ),
+        event(
+            "Log.entryAdded",
+            json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","url":"https://fixture.invalid/missing.js"}}),
         ),
         event(
             "Log.entryAdded",
@@ -213,13 +221,30 @@ fn console_network_and_document_events_are_scoped_to_the_attached_session() {
     assert_eq!(
         console
             .iter()
-            .map(|e| (e.level.as_str(), e.text.as_str()))
+            .map(|e| (e.level.as_str(), e.text.as_str(), e.url.as_deref()))
             .collect::<Vec<_>>(),
         [
-            ("error", "count 2 done"),
-            ("error", "wrong type"),
-            ("error", "script failed"),
-            ("warning", "slow request")
+            (
+                "error",
+                "count 2 done",
+                Some("https://fixture.invalid/app.js")
+            ),
+            (
+                "error",
+                "wrong type",
+                Some("https://fixture.invalid/crash.js")
+            ),
+            (
+                "error",
+                "script failed",
+                Some("https://fixture.invalid/stack.js")
+            ),
+            (
+                "error",
+                "Failed to load resource: the server responded with a status of 404 (Not Found)",
+                Some("https://fixture.invalid/missing.js")
+            ),
+            ("warning", "slow request", None)
         ]
     );
     let network = backend.network("tab").unwrap();

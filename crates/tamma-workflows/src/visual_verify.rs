@@ -1988,12 +1988,14 @@ impl Workflows {
         }
 
         let mut seen_console_errors = 0usize;
+        let mut seen_failed_network = 0usize;
         let mut console_errors = collect_console_errors(
             broker,
             &thread_id,
             &session.session_id,
             "initial",
             &mut seen_console_errors,
+            &mut seen_failed_network,
             &mut findings,
         );
 
@@ -2061,6 +2063,7 @@ impl Workflows {
                                 ))
                             } else {
                                 seen_console_errors = 0;
+                                seen_failed_network = 0;
                                 broker
                                     .navigate(&thread_id, &session.session_id, &nav_url)
                                     .map(|_| ())
@@ -2185,6 +2188,7 @@ impl Workflows {
                 &session.session_id,
                 &state_name,
                 &mut seen_console_errors,
+                &mut seen_failed_network,
                 &mut findings,
             );
         }
@@ -2435,12 +2439,64 @@ fn collect_audit_findings(audit: &PageVisualAudit, state: &str, out: &mut Vec<Vi
     }
 }
 
+struct FailedNetworkEntry {
+    method: String,
+    url: String,
+    status: u16,
+    used: bool,
+}
+
+fn text_contains_url(text: &str) -> bool {
+    text.contains("http://") || text.contains("https://")
+}
+
+fn extract_http_error_status(text: &str) -> Option<u16> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let next_ok = i + 3 == bytes.len() || !bytes[i + 3].is_ascii_alphanumeric();
+        if prev_ok
+            && next_ok
+            && bytes[i].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+            && bytes[i + 2].is_ascii_digit()
+        {
+            if let Ok(code) = text[i..i + 3].parse::<u16>() {
+                if (400..=599).contains(&code) {
+                    return Some(code);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_network_console_message(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "failed to load resource",
+        "status of ",
+        "server responded",
+        "http error",
+        "network error",
+        "net::err_",
+        "fetch",
+        "xhr",
+        "cors",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 fn collect_console_errors(
     broker: &BrowserBroker,
     thread_id: &str,
     session_id: &str,
     state: &str,
     seen: &mut usize,
+    seen_failed_network: &mut usize,
     out: &mut Vec<VisualFinding>,
 ) -> usize {
     let entries = broker
@@ -2459,15 +2515,117 @@ fn collect_console_errors(
     let start = (*seen).min(entries.len());
     let new_entries = &entries[start..];
     *seen = entries.len();
+
+    let raw_network = broker
+        .network(
+            thread_id,
+            session_id,
+            tamma_computer_use::browser::broker::NetworkFilter {
+                url_contains: None,
+                min_status: Some(400),
+                resource_type: None,
+                limit: Some(100),
+            },
+        )
+        .ok()
+        .and_then(|v| v["entries"].as_array().cloned())
+        .unwrap_or_default();
+    let net_start = (*seen_failed_network).min(raw_network.len());
+    *seen_failed_network = raw_network.len();
+    let mut failed_network: Vec<FailedNetworkEntry> = raw_network[net_start..]
+        .iter()
+        .filter_map(|n| {
+            let raw_url = n["url"].as_str()?.trim();
+            if raw_url.is_empty() {
+                return None;
+            }
+            let status = n["status"].as_u64()? as u16;
+            if status < 400 {
+                return None;
+            }
+            // Ignore automatic browser /favicon.ico 404 probes on local dev servers.
+            if raw_url.ends_with("/favicon.ico") && status == 404 {
+                return None;
+            }
+            let method = n["method"].as_str().unwrap_or("GET").to_owned();
+            Some(FailedNetworkEntry {
+                method,
+                url: strip_url_credentials(raw_url),
+                status,
+                used: false,
+            })
+        })
+        .collect();
+
     for e in new_entries {
-        if let Some(text) = e["text"].as_str() {
-            push_finding(
-                out,
-                "console_errors",
-                "blocking",
-                format!("[{state}] console error: {text}"),
-            );
-        }
+        let Some(text) = e["text"].as_str() else {
+            continue;
+        };
+        let entry_url = e["url"]
+            .as_str()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(strip_url_credentials);
+        let status_hint = extract_http_error_status(text);
+
+        let message = if let Some(clean_url) = entry_url {
+            let matched_idx = failed_network
+                .iter()
+                .position(|n| {
+                    !n.used && n.url == clean_url && status_hint.is_none_or(|code| n.status == code)
+                })
+                .or_else(|| {
+                    failed_network
+                        .iter()
+                        .position(|n| !n.used && n.url == clean_url)
+                });
+            if let Some(idx) = matched_idx {
+                let net = &mut failed_network[idx];
+                net.used = true;
+                if text.contains(&clean_url) {
+                    format!("[{state}] console error: {text}")
+                } else {
+                    format!(
+                        "[{state}] console error: {text} — {} {clean_url}",
+                        net.method
+                    )
+                }
+            } else if text.contains(&clean_url) {
+                format!("[{state}] console error: {text}")
+            } else {
+                format!("[{state}] console error: {text} — {clean_url}")
+            }
+        } else if !text_contains_url(text) {
+            let matched = if let Some(code) = status_hint {
+                failed_network
+                    .iter_mut()
+                    .find(|n| !n.used && n.status == code)
+            } else if is_network_console_message(text) {
+                failed_network.iter_mut().find(|n| !n.used)
+            } else {
+                None
+            };
+            if let Some(net) = matched {
+                net.used = true;
+                if status_hint == Some(net.status) {
+                    format!(
+                        "[{state}] console error: {text} — {} {}",
+                        net.method, net.url
+                    )
+                } else {
+                    format!(
+                        "[{state}] console error: {text} — {} {} ({})",
+                        net.method, net.url, net.status
+                    )
+                }
+            } else {
+                format!("[{state}] console error: {text}")
+            }
+        } else {
+            format!("[{state}] console error: {text}")
+        };
+
+        push_finding(out, "console_errors", "blocking", message);
     }
     new_entries.len()
 }

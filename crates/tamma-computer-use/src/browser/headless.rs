@@ -404,6 +404,18 @@ impl RequestMethodTracker {
     }
 }
 
+fn non_empty_url(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn first_frame_url(stack_trace: &Value) -> Option<String> {
+    stack_trace["callFrames"]
+        .as_array()
+        .and_then(|frames| frames.iter().find_map(|f| non_empty_url(f["url"].as_str())))
+}
+
 struct TabSessionRef<'a> {
     session_id: &'a str,
     url: &'a mut String,
@@ -475,10 +487,12 @@ impl TabSessionRef<'_> {
                                 .join(" ")
                         })
                         .unwrap_or_default();
+                    let url = first_frame_url(&ev.params["stackTrace"]);
                     if !text.is_empty() {
                         self.console.push(ConsoleEntry {
                             level: level.to_owned(),
                             text,
+                            url,
                         });
                     }
                 }
@@ -489,19 +503,25 @@ impl TabSessionRef<'_> {
                         .or_else(|| details["text"].as_str())
                         .unwrap_or("uncaught exception")
                         .to_owned();
+                    let url = non_empty_url(details["url"].as_str())
+                        .or_else(|| first_frame_url(&details["stackTrace"]));
                     self.console.push(ConsoleEntry {
                         level: "error".to_owned(),
                         text,
+                        url,
                     });
                 }
                 "Log.entryAdded" => {
                     let entry = &ev.params["entry"];
                     let level = entry["level"].as_str().unwrap_or("info");
                     let text = entry["text"].as_str().unwrap_or_default();
-                    let url = entry["url"].as_str().unwrap_or_default();
+                    let raw_url = entry["url"].as_str().unwrap_or_default();
                     // Ignore automatic browser /favicon.ico 404 probes on local dev servers.
-                    let is_favicon_probe = url.ends_with("/favicon.ico") && text.contains("404");
+                    let is_favicon_probe =
+                        raw_url.ends_with("/favicon.ico") && text.contains("404");
                     if !text.is_empty() && !is_favicon_probe {
+                        let url = non_empty_url(entry["url"].as_str())
+                            .or_else(|| first_frame_url(&entry["stackTrace"]));
                         self.console.push(ConsoleEntry {
                             level: if level == "error" {
                                 "error".to_owned()
@@ -509,6 +529,7 @@ impl TabSessionRef<'_> {
                                 level.to_owned()
                             },
                             text: text.to_owned(),
+                            url,
                         });
                     }
                 }

@@ -921,7 +921,17 @@ impl BrowserBroker {
                             .is_none_or(|c| e.text.contains(c.as_str()))
                     })
                     .take(limit)
-                    .map(|e| json!({"level": e.level, "text": scrub_text(&e.text)}))
+                    .map(|e| {
+                        let mut row = json!({
+                            "level": e.level,
+                            "text": scrub_text(&e.text),
+                        });
+                        if let Some(url) = e.url.as_deref().map(str::trim).filter(|u| !u.is_empty())
+                        {
+                            row["url"] = json!(strip_url_credentials(url));
+                        }
+                        row
+                    })
                     .collect();
                 Ok(json!({"entries": entries}))
             },
