@@ -2138,6 +2138,14 @@ async fn serve(
     if let Some(context) = state.context.clone() {
         let _ = tokio::task::spawn_blocking(move || context.shutdown()).await;
     }
+    // Last of the drain's work, so nothing above loses a save. The provider hub's model
+    // refreshes (started after an account change) finish or are left behind, and the hub stops
+    // saving, whatever thread asks: once this daemon releases the folder, the next one owns
+    // `state.json`.
+    if let Some(hub) = state.providers.clone() {
+        let timeout = config.drain_timeout;
+        let _ = tokio::task::spawn_blocking(move || hub.close(timeout)).await;
+    }
     close_act_sink(act_sink).await;
     close_store(&state).await;
     listener.cleanup();
@@ -2153,6 +2161,34 @@ async fn serve(
 mod tests {
     use super::*;
     mod watchdog;
+
+    /// The drain closes the provider hub: a thread of this daemon still running afterwards (a
+    /// model refresh, a sign-in) never writes `state.json`, which the next daemon on the folder
+    /// owns once this one has stopped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_drain_closes_the_provider_hub_so_nothing_saves_after_it() {
+        let dir = tempfile::Builder::new().prefix("dl").tempdir().unwrap();
+        let root = StateRoot::open(dir.path()).unwrap();
+        let mut config = DaemonConfig::new(root);
+        config.schedule_tick = None;
+        let state_path = config.providers.providers_dir.join("state.json");
+        let daemon = crate::start(config).await.unwrap();
+        let hub = daemon
+            .state
+            .providers
+            .clone()
+            .expect("the provider hub opens");
+        assert!(!hub.is_closed());
+        daemon.shutdown().await;
+        assert!(hub.is_closed(), "the drain left the provider hub open");
+        // As the next daemon would: its file stays as it wrote it.
+        let next = br#"{"written_by":"the next daemon"}"#;
+        std::fs::write(&state_path, next).unwrap();
+        tokio::task::spawn_blocking(move || hub.set_local_test_server(false).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&state_path).unwrap(), next);
+    }
 
     /// Until the automation tutorial is finished, the background limits tick only reads
     /// accounts: it neither starts a model to re-check a limit nor resumes waiting work.
