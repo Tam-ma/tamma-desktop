@@ -212,6 +212,12 @@ pub trait ListenerProbe: std::fmt::Debug + Send + Sync {
 
     /// Queries metadata for a single PID (used for ancestor hops not already in `snapshot`).
     fn process_info(&self, pid: u32, budget: Duration) -> Option<ProcessInfo>;
+
+    /// Whether nothing is bound to TCP `port` on any local address right now, checked live and
+    /// never from `snapshot` ([`crate::local_service::port_unbound_now`]).
+    fn port_unbound_now(&self, port: u16) -> bool {
+        crate::local_service::port_unbound_now(port)
+    }
 }
 
 /// Production OS probe:
@@ -291,13 +297,17 @@ impl ListenerProbe for OsListenerProbe {
 }
 
 /// Deterministic in-memory [`ListenerProbe`] for unit and integration tests (no Docker or OS
-/// syscalls required).
+/// syscalls required). Its live port check reads its own table too: a port is bound when one of
+/// its listeners, or one of its unseen sockets ([`FakeProbe::with_unseen_socket`]), holds it.
 #[derive(Debug, Clone)]
 pub struct FakeProbe {
     pub backend: IdentBackend,
     pub result: IdentResult,
     pub listeners: Vec<ListenerRecord>,
     pub processes: HashMap<u32, ProcessInfo>,
+    /// Ports held by a socket the snapshot does not list (another user's or root's listener,
+    /// which macOS `libproc` is refused), so only the live check finds them bound.
+    pub unseen_sockets: BTreeSet<u16>,
 }
 
 impl FakeProbe {
@@ -307,6 +317,7 @@ impl FakeProbe {
             result: IdentResult::Ok,
             listeners: Vec::new(),
             processes: HashMap::new(),
+            unseen_sockets: BTreeSet::new(),
         }
     }
 
@@ -316,11 +327,18 @@ impl FakeProbe {
             result,
             listeners: Vec::new(),
             processes: HashMap::new(),
+            unseen_sockets: BTreeSet::new(),
         }
     }
 
     pub fn with_process(mut self, info: ProcessInfo) -> Self {
         self.processes.insert(info.pid, info);
+        self
+    }
+
+    /// A socket on `port` that the snapshot does not list: the live check finds the port bound.
+    pub fn with_unseen_socket(mut self, port: u16) -> Self {
+        self.unseen_sockets.insert(port);
         self
     }
 
@@ -361,6 +379,10 @@ impl ListenerProbe for FakeProbe {
 
     fn process_info(&self, pid: u32, _budget: Duration) -> Option<ProcessInfo> {
         self.processes.get(&pid).cloned()
+    }
+
+    fn port_unbound_now(&self, port: u16) -> bool {
+        !self.unseen_sockets.contains(&port) && !self.listeners.iter().any(|l| l.port == port)
     }
 }
 

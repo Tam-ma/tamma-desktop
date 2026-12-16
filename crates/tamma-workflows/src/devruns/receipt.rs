@@ -181,7 +181,8 @@ pub struct CodingReceipt {
 }
 
 /// One self-review finding as the cell reads it (`StepReceipt.review_issues`, Tamma PR #739):
-/// its id and two closed values, never its text. `id` matches `^[A-Za-z0-9_-]{1,32}$` and is kept
+/// its id and two closed values, never its description. The id is written by the model, so it is
+/// the one free-form part, cleaned to the cell's shape: `id` matches `^[A-Za-z0-9_-]{1,32}$` and is kept
 /// across rounds for the same finding; `severity` and `category` are lower-case `[a-z_-]` tokens
 /// of at most 32 characters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -514,5 +515,44 @@ mod tests {
         );
         let back: StepReceipt = serde_json::from_value(v).unwrap();
         assert_eq!(back, r);
+    }
+
+    /// A repeated id keeps the blocking entry even when the non-blocking one comes first.
+    #[test]
+    fn a_repeated_id_keeps_the_blocking_entry_when_it_comes_second() {
+        let v = serde_json::json!([
+            {"id": "d1", "severity": "nit", "category": "style"},
+            {"id": "d1", "severity": "major", "category": "plan"},
+            {"id": "d1", "severity": "minor", "category": "other"},
+        ]);
+        let list = read_review_issues(&v).unwrap();
+        assert_eq!(
+            list,
+            [ReviewIssue {
+                id: "d1".into(),
+                severity: "major".into(),
+                category: "plan".into(),
+                assessment: None,
+            }]
+        );
+        assert!(list[0].is_blocking());
+    }
+
+    /// Ids and tokens past 32 characters are cut to 32, a blocking finding's id included.
+    #[test]
+    fn long_ids_and_tokens_are_cut_to_32_characters() {
+        let long_id = "p".repeat(40);
+        let long_token = format!("plan{}", "x".repeat(40));
+        let v = serde_json::json!([
+            {"id": long_id, "severity": "major", "category": "plan"},
+            {"id": "t1", "severity": long_token, "category": long_token},
+        ]);
+        let list = read_review_issues(&v).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "p".repeat(MAX_REVIEW_TOKEN_CHARS));
+        assert!(list[0].is_blocking());
+        let cut = format!("plan{}", "x".repeat(MAX_REVIEW_TOKEN_CHARS - 4));
+        assert_eq!(list[1].severity, cut);
+        assert_eq!(list[1].category, cut);
     }
 }
