@@ -2131,7 +2131,7 @@ fn lf_only(bytes: &[u8]) -> Vec<u8> {
 
 /// The part of a file that holds its tests: all of a test file; in another file, its
 /// [`test_code`], or the whole file when it has none.
-fn test_part(path: &str, bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn test_part(path: &str, bytes: &[u8]) -> Vec<u8> {
     if is_test_path(path) {
         return bytes.to_vec();
     }

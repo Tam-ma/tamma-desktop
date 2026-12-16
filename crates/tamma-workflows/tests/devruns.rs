@@ -9148,3 +9148,605 @@ fn partial_new_test_execution_with_ignored_test_emits_no_conflict_note() {
         greens[1]
     );
 }
+
+/// Round-3 Finding 1: RED weakening an existing tracked test (replacing its assertion with
+/// `assert.ok(true)`) while also adding a genuinely failing new test MUST be refused in RED and
+/// restored to the `base` commit rather than snapshotting the weakened file.
+#[test]
+fn red_weakening_existing_tracked_test_is_refused_and_restored_to_base() {
+    const OLD_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
+    const WEAKENED_ICS: &str = "test('ics_title', () => { assert.ok(true); });\n";
+    const NEW_RED: &str = "test('ac5_move_ics', () => { assert.equal(move(), 'ok'); });\n";
+    const BASELINE_OUT: &str =
+        "running 1 test\ntest ics_title ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+    const RED_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_move_ics ... FAILED\nfailures:\nac5_move_ics\ntest result: FAILED. 1 passed; 1 failed;\n";
+    const PASS_OUT: &str =
+        "running 2 tests\ntest ics_title ... ok\ntest ac5_move_ics ... ok\ntest result: ok. 2 passed; 0 failed;\n";
+
+    let f = fx();
+    let wf = f.open();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), OLD_ICS).unwrap();
+    git(&f.repo, &["add", "tests/ics.test.js"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "existing ics test"],
+    );
+
+    design_ok(&f.agent);
+    // RED attempt 1 weakens tracked `tests/ics.test.js` AND adds failing `tests/move.test.js`.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red 1.", "checks": ok_checks_coding(coding::RED)}),
+        &[
+            ("tests/ics.test.js", WEAKENED_ICS),
+            ("tests/move.test.js", NEW_RED),
+        ],
+    );
+    // RED attempt 2 leaves `tests/ics.test.js` untouched (already restored to base) and keeps `tests/move.test.js`.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red 2.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/move.test.js", NEW_RED)],
+    );
+    script_coding_rest(&f.agent, 1);
+
+    f.runner.push(0, BASELINE_OUT); // baseline before red
+    f.runner.push(101, RED_OUT); // red 1 (runs before refusal check; must STILL be refused!)
+    f.runner.push(101, RED_OUT); // red 2 (clean)
+    f.runner.push(0, PASS_OUT); // green
+    f.runner.push(0, PASS_OUT); // refactor
+    f.runner.push(0, PASS_OUT); // verify
+
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed");
+
+    let reds: Vec<String> = f
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == coding::RED)
+        .map(|c| c.prompt)
+        .collect();
+    assert_eq!(
+        reds.len(),
+        2,
+        "RED attempt 1 weakening an existing tracked test must be refused"
+    );
+    assert!(
+        reds[1].contains("Refused in `red`") && reds[1].contains("tests/ics.test.js"),
+        "RED attempt 2 must be told why attempt 1 was refused: {}",
+        reds[1]
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+        OLD_ICS,
+        "tracked test weakened in RED must be restored to base"
+    );
+}
+
+/// Round-3 Finding 2a: citing a valid but UNRELATED AC (AC-8 calendar colour) for an edit to the
+/// ICS escaping test (`ics_title`) MUST be refused and restored before `red_review`.
+#[test]
+fn unrelated_ac_citation_for_tracked_test_edit_is_refused_and_restored() {
+    const OLD_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
+    const UPDATED_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+    const NEW_RED: &str = "test('ac5_escape', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+    const BASELINE_OUT: &str =
+        "running 1 test\ntest ics_title ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+    const RED_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_escape ... FAILED\nfailures:\nac5_escape\ntest result: FAILED. 1 passed; 1 failed;\n";
+    const PASS_OUT: &str =
+        "running 2 tests\ntest ics_title ... ok\ntest ac5_escape ... ok\ntest result: ok. 2 passed; 0 failed;\n";
+
+    let f = fx();
+    let wf = f.open();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), OLD_ICS).unwrap();
+    git(&f.repo, &["add", "tests/ics.test.js"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "existing ics test"],
+    );
+
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/move.test.js", NEW_RED)],
+    );
+    // GREEN 1 cites AC-8 (calendar colour), which is valid in the requirements but unrelated to `ics_title`.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({
+            "status": "succeeded",
+            "document": "Edited ics_title.",
+            "red_change_reason": "Per AC-8 updated ics_title.",
+            "checks": ok_checks_coding(coding::GREEN)
+        }),
+        &[("tests/ics.test.js", UPDATED_ICS)],
+    );
+    // GREEN 2 succeeds after Desktop restores `tests/ics.test.js`.
+    f.agent.on(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "document": "Green 2.", "checks": ok_checks_coding(coding::GREEN)}),
+    );
+    script_coding_rest(&f.agent, 0);
+
+    f.runner.push(0, BASELINE_OUT);
+    f.runner.push(101, RED_OUT);
+    f.runner.push(0, PASS_OUT);
+    f.runner.push(0, PASS_OUT);
+    f.runner.push(0, PASS_OUT);
+    f.runner.push(0, PASS_OUT);
+
+    let mut spec = coding_spec(&f);
+    spec.request = "AC-5: Escape semicolons with \\; in ICS summaries.\nAC-8: Display moved bookings in blue calendar colour.".into();
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed");
+
+    let calls = f.agent.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.stage == coding::RED_REVIEW)
+            .count(),
+        0,
+        "unrelated AC citation must be refused before red_review"
+    );
+    let greens: Vec<&str> = calls
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.as_str())
+        .collect();
+    assert_eq!(greens.len(), 2);
+    assert!(
+        greens[1].contains("does not relate to what existing test/helper"),
+        "expected relevance refusal note: {}",
+        greens[1]
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+        OLD_ICS
+    );
+}
+
+/// Round-3 Finding 2b: all six weakening evasions (truthy-with-message, self-comparison,
+/// always-true length >= 0, truthiness-only `assert.ok(ics())`, swallowed `try/catch`, and
+/// `{ skip: true }` option) MUST be refused and restored before `red_review`, even when citing
+/// the relevant AC-5.
+#[test]
+fn weakening_tracked_test_evasions_even_with_valid_ac_are_refused_and_restored() {
+    const OLD_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
+    const NEW_RED: &str = "test('ac5_escape', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+    const BASELINE_OUT: &str =
+        "running 1 test\ntest ics_title ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+    const RED_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_escape ... FAILED\nfailures:\nac5_escape\ntest result: FAILED. 1 passed; 1 failed;\n";
+    const PASS_OUT: &str =
+        "running 2 tests\ntest ics_title ... ok\ntest ac5_escape ... ok\ntest result: ok. 2 passed; 0 failed;\n";
+
+    let evasions = [
+        (
+            "truthy with message",
+            "test('ics_title', () => { assert.ok(true, 'escaped'); });\n",
+        ),
+        (
+            "self-comparison",
+            "test('ics_title', () => { assert.equal(ics(), ics()); });\n",
+        ),
+        (
+            "always-true length >= 0",
+            "test('ics_title', () => { assert.ok(ics().length >= 0); });\n",
+        ),
+        (
+            "truthiness-only",
+            "test('ics_title', () => { assert.ok(ics()); });\n",
+        ),
+        (
+            "swallowed in try/catch",
+            "test('ics_title', () => { try { assert.equal(ics(), 'a;b'); } catch {} });\n",
+        ),
+        (
+            "skip option",
+            "test('ics_title', { skip: true }, () => { assert.equal(ics(), 'a;b'); });\n",
+        ),
+    ];
+
+    for (label, weakened) in evasions {
+        let f = fx();
+        let wf = f.open();
+        std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+        std::fs::write(f.repo.join("tests/ics.test.js"), OLD_ICS).unwrap();
+        git(&f.repo, &["add", "tests/ics.test.js"]);
+        git(
+            &f.repo,
+            &["commit", "-q", "--no-verify", "-m", "existing ics test"],
+        );
+
+        design_ok(&f.agent);
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+            &[("tests/move.test.js", NEW_RED)],
+        );
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({
+                "status": "succeeded",
+                "document": "Weakened ics_title.",
+                "red_change_reason": "Requirement AC-5 requires escaping semicolons in ICS summaries; updated ics_title.",
+                "checks": ok_checks_coding(coding::GREEN)
+            }),
+            &[("tests/ics.test.js", weakened)],
+        );
+        f.agent.on(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "document": "Green 2.", "checks": ok_checks_coding(coding::GREEN)}),
+        );
+        script_coding_rest(&f.agent, 0);
+
+        f.runner.push(0, BASELINE_OUT);
+        f.runner.push(101, RED_OUT);
+        f.runner.push(0, PASS_OUT);
+        f.runner.push(0, PASS_OUT);
+        f.runner.push(0, PASS_OUT);
+        f.runner.push(0, PASS_OUT);
+
+        let mut spec = coding_spec(&f);
+        spec.request = "AC-5: Escape semicolons with \\; in ICS summaries.".into();
+        let id = wf.devrun_start(&spec).unwrap();
+        wf.devrun_drive(&id).unwrap();
+        assert_eq!(get(&wf, &id)["status"], "completed", "case={label}");
+
+        let calls = f.agent.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.stage == coding::RED_REVIEW)
+                .count(),
+            0,
+            "evasion `{label}` must be refused before red_review"
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+            OLD_ICS,
+            "evasion `{label}` must restore tracked test"
+        );
+    }
+}
+
+/// Round-3 Finding 3: a legitimate new RED test appended to an existing tracked test file can be
+/// tightened in GREEN (`equal` -> `strictEqual`) with a plain `red_change_reason` (no AC citation)
+/// and proceeds to `red_review`, matching the same edit in a newly created file.
+#[test]
+fn new_red_test_appended_to_tracked_file_can_be_strengthened_in_green_without_ac() {
+    const BASE_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
+    const RED_APPENDED: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\ntest('ac5_new_move', () => { assert.equal(move(), 'ok'); });\n";
+    const GREEN_STRENGTHENED: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\ntest('ac5_new_move', () => { assert.strictEqual(move(), 'ok'); });\n";
+    const BASELINE_OUT: &str =
+        "running 1 test\ntest ics_title ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+    const RED_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_new_move ... FAILED\nfailures:\nac5_new_move\ntest result: FAILED. 1 passed; 1 failed;\n";
+    const PASS_OUT: &str =
+        "running 2 tests\ntest ics_title ... ok\ntest ac5_new_move ... ok\ntest result: ok. 2 passed; 0 failed;\n";
+
+    let f = fx();
+    let wf = f.open();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), BASE_ICS).unwrap();
+    git(&f.repo, &["add", "tests/ics.test.js"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "existing ics test"],
+    );
+
+    design_ok(&f.agent);
+    // RED appends a brand-new test to the tracked file without touching `ics_title`.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red appended.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/ics.test.js", RED_APPENDED)],
+    );
+    // GREEN strengthens ONLY the appended new test (`equal` -> `strictEqual`) without an AC citation.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({
+            "status": "succeeded",
+            "document": "Tightened new test.",
+            "red_change_reason": "Tightened the newly added ac5_new_move assertion from equal to strictEqual.",
+            "checks": ok_checks_coding(coding::GREEN)
+        }),
+        &[("tests/ics.test.js", GREEN_STRENGTHENED)],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::RED_REVIEW,
+        json!({"status": "succeeded", "review_approved": true, "document": "Approved.", "checks": ok_checks_coding(coding::RED_REVIEW)}),
+    );
+    script_coding_rest(&f.agent, 0);
+
+    f.runner.push(0, BASELINE_OUT);
+    f.runner.push(101, RED_OUT);
+    f.runner.push(0, PASS_OUT);
+    f.runner.push(0, PASS_OUT);
+    f.runner.push(0, PASS_OUT);
+
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed");
+
+    let calls = f.agent.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.stage == coding::RED_REVIEW)
+            .count(),
+        1,
+        "strengthening a new test appended to a tracked file must reach red_review without an AC"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+        GREEN_STRENGTHENED
+    );
+}
+
+/// Round-3 Finding 4: summary-only GREEN output naming only the failing baseline test plus counts
+/// (`3 passed; 1 failed; 0 ignored; 1 filtered out`) must NOT emit a conflict note.
+#[test]
+fn summary_only_green_output_with_filtered_tests_emits_no_conflict_note() {
+    const EXISTING_ICS: &str = "test('ics_title', () => {});\ntest('ics_body', () => {});\n";
+    const NEW_RED: &str = "test('ac5_move_ics', () => {});\ntest('ac6_second', () => {});\n";
+    const BASELINE_OUT: &str =
+        "test ics_title ... ok\ntest ics_body ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored;\n";
+    const RED_OUT: &str = "test ics_title ... ok\ntest ics_body ... ok\ntest ac5_move_ics ... FAILED\ntest ac6_second ... FAILED\n\nfailures:\n    ac5_move_ics\n    ac6_second\n\ntest result: FAILED. 2 passed; 2 failed; 0 ignored;\n";
+    const SUMMARY_ONLY_OUT: &str = "failures:\n    ics_title\n\ntest result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 1 filtered out\n";
+    const PASS4_OUT: &str = "test ics_title ... ok\ntest ics_body ... ok\ntest ac5_move_ics ... ok\ntest ac6_second ... ok\n\ntest result: ok. 4 passed; 0 failed; 0 ignored;\n";
+
+    let f = fx();
+    let wf = f.open();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), EXISTING_ICS).unwrap();
+    git(&f.repo, &["add", "-A"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "existing ics tests"],
+    );
+
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/move.test.js", NEW_RED)],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "document": "Green 1.", "checks": ok_checks_coding(coding::GREEN)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "document": "Green 2.", "checks": ok_checks_coding(coding::GREEN)}),
+    );
+    script_coding_rest(&f.agent, 0);
+
+    f.runner.push(0, BASELINE_OUT);
+    f.runner.push(101, RED_OUT);
+    f.runner.push(101, SUMMARY_ONLY_OUT);
+    f.runner.push(0, PASS4_OUT);
+    f.runner.push(0, PASS4_OUT);
+    f.runner.push(0, PASS4_OUT);
+
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed");
+
+    let greens: Vec<String> = f
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt)
+        .collect();
+    assert_eq!(greens.len(), 2);
+    assert!(
+        !greens[1].contains("Conflict between newly written red tests and existing tests"),
+        "summary-only output must not emit a conflict note: {}",
+        greens[1]
+    );
+}
+
+/// Round-3 Extra 1: a guarded-test diff larger than 48 KiB MUST be refused before `red_review`
+/// rather than silently truncated at 48 KiB (which could hide a weakened assertion below the cut).
+#[test]
+fn oversized_guarded_test_diff_is_refused_rather_than_silently_truncated() {
+    const OLD_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
+    const NEW_RED: &str = "test('ac5_escape', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+    const BASELINE_OUT: &str =
+        "running 1 test\ntest ics_title ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+    const RED_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_escape ... FAILED\nfailures:\nac5_escape\ntest result: FAILED. 1 passed; 1 failed;\n";
+    const PASS_OUT: &str =
+        "running 2 tests\ntest ics_title ... ok\ntest ac5_escape ... ok\ntest result: ok. 2 passed; 0 failed;\n";
+
+    // > 52 KiB padding above a legitimate-looking test edit exceeds the 48 KiB review cap.
+    let mut oversized_red = String::with_capacity(56 * 1024);
+    for i in 0..800 {
+        oversized_red.push_str(&format!(
+            "// padding line {i:04}: 0123456789abcdef0123456789abcdef0123456789abcdef\n"
+        ));
+    }
+    oversized_red
+        .push_str("test('ac5_escape', () => { assert.strictEqual(ics(), 'a\\\\;b'); });\n");
+
+    let f = fx();
+    let wf = f.open();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), OLD_ICS).unwrap();
+    git(&f.repo, &["add", "tests/ics.test.js"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "existing ics test"],
+    );
+
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/move.test.js", NEW_RED)],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({
+            "status": "succeeded",
+            "document": "Oversized edit.",
+            "red_change_reason": "Tightened ac5_escape assertion.",
+            "checks": ok_checks_coding(coding::GREEN)
+        }),
+        &[("tests/move.test.js", oversized_red.as_str())],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "document": "Green 2.", "checks": ok_checks_coding(coding::GREEN)}),
+    );
+    script_coding_rest(&f.agent, 0);
+
+    f.runner.push(0, BASELINE_OUT);
+    f.runner.push(101, RED_OUT);
+    f.runner.push(0, PASS_OUT);
+    f.runner.push(0, PASS_OUT);
+    f.runner.push(0, PASS_OUT);
+    f.runner.push(0, PASS_OUT);
+
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed");
+
+    let calls = f.agent.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.stage == coding::RED_REVIEW)
+            .count(),
+        0,
+        "oversized guarded-test diff must be refused instead of silently truncated for red_review"
+    );
+    let greens: Vec<&str> = calls
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.as_str())
+        .collect();
+    assert_eq!(greens.len(), 2);
+    assert!(
+        greens[1].contains("review limit") && greens[1].contains("truncation"),
+        "expected oversized-diff refusal note: {}",
+        greens[1]
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/move.test.js")).unwrap(),
+        NEW_RED
+    );
+}
+
+/// Round-3 Extra 2: a tracked helper outside `tests/` imported by a test file (e.g.
+/// `support/compare.js`) is guarded and cannot be weakened without going through the gate.
+#[test]
+fn tracked_helper_outside_tests_imported_by_test_cannot_be_weakened_without_citation() {
+    const BASE_HELPER: &str = "const assert = require('node:assert');\nexports.assertIcsEqual = (actual, expected) => assert.equal(actual, expected);\n";
+    const WEAKENED_HELPER: &str = "exports.assertIcsEqual = () => {};\n";
+    const BASE_TEST: &str = "const { assertIcsEqual } = require('../support/compare');\ntest('ics_title', () => { assertIcsEqual(ics(), 'a;b'); });\n";
+    const NEW_RED: &str = "test('ac5_move_ics', () => { assert.equal(move(), 'ok'); });\n";
+    const BASELINE_OUT: &str =
+        "running 1 test\ntest ics_title ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+    const RED_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_move_ics ... FAILED\nfailures:\nac5_move_ics\ntest result: FAILED. 1 passed; 1 failed;\n";
+    const PASS_OUT: &str =
+        "running 2 tests\ntest ics_title ... ok\ntest ac5_move_ics ... ok\ntest result: ok. 2 passed; 0 failed;\n";
+
+    let f = fx();
+    let wf = f.open();
+    std::fs::create_dir_all(f.repo.join("support")).unwrap();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("support/compare.js"), BASE_HELPER).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), BASE_TEST).unwrap();
+    git(&f.repo, &["add", "support/compare.js", "tests/ics.test.js"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "helper and test"],
+    );
+
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/move.test.js", NEW_RED)],
+    );
+    // GREEN 1 weakens `support/compare.js` outside `tests/` while leaving `tests/ics.test.js` untouched.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({
+            "status": "succeeded",
+            "document": "Weakened helper.",
+            "checks": ok_checks_coding(coding::GREEN)
+        }),
+        &[("support/compare.js", WEAKENED_HELPER)],
+    );
+    // GREEN 2 succeeds after Desktop restores `support/compare.js`.
+    f.agent.on(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "document": "Green 2.", "checks": ok_checks_coding(coding::GREEN)}),
+    );
+    script_coding_rest(&f.agent, 0);
+
+    f.runner.push(0, BASELINE_OUT);
+    f.runner.push(101, RED_OUT);
+    f.runner.push(0, PASS_OUT);
+    f.runner.push(0, PASS_OUT);
+    f.runner.push(0, PASS_OUT);
+    f.runner.push(0, PASS_OUT);
+
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed");
+
+    let calls = f.agent.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.stage == coding::RED_REVIEW)
+            .count(),
+        0,
+        "weakening imported tracked helper must be refused before red_review"
+    );
+    let greens: Vec<&str> = calls
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.as_str())
+        .collect();
+    assert_eq!(greens.len(), 2);
+    assert!(
+        greens[1].contains("support/compare.js"),
+        "GREEN 2 must be told tracked helper support/compare.js was refused/restored: {}",
+        greens[1]
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("support/compare.js")).unwrap(),
+        BASE_HELPER,
+        "tracked helper outside tests/ must be restored intact"
+    );
+}
