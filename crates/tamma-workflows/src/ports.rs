@@ -2049,12 +2049,28 @@ pub trait CommandRunner: Send + Sync + Debug {
 
 /// `std::process` runner: argv only (no shell interpolation of untrusted text), cleared
 /// environment limited to toolchain paths, stdin closed, bounded output tail, hard timeout.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProcessRunner {
     /// Optional host process-tree termination before reaping a timed-out child.
     pub terminate_tree: Option<fn(u32, Duration)>,
     /// Registry tracking spawned command child PIDs for governance checks.
     pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
+    /// The daemon's hub, whose verified OS sandbox confines every check this runner runs
+    /// ([`CommandRunner::run`], TAM-110): code an agent wrote runs with exactly the limits
+    /// of the agent's own shell. Where the host has a sandbox that confines agent commands,
+    /// a check that cannot start inside it does not run at all, never unconfined. `None`, or a
+    /// host without such a sandbox, runs checks as before (see
+    /// [`tamma_providers::ProviderHub::confining_sandbox`]).
+    pub confine_with: Option<Arc<tamma_providers::ProviderHub>>,
+}
+
+impl Debug for ProcessRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcessRunner")
+            .field("terminate_tree", &self.terminate_tree.is_some())
+            .field("confine_with", &self.confine_with.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProcessRunner {
@@ -2062,6 +2078,7 @@ impl ProcessRunner {
         ProcessRunner {
             terminate_tree: None,
             agent_pids,
+            confine_with: None,
         }
     }
 }
@@ -2232,6 +2249,18 @@ fn read_bounded_stream(mut r: impl Read) -> Vec<u8> {
 
 impl CommandRunner for ProcessRunner {
     fn run(&self, cwd: &Path, argv: &[String], timeout: Duration) -> CommandOutcome {
+        #[cfg(unix)]
+        if let Some(sandbox) = self
+            .confine_with
+            .as_ref()
+            .and_then(|hub| hub.confining_sandbox())
+        {
+            let local_servers = self
+                .confine_with
+                .as_ref()
+                .is_some_and(|hub| hub.local_test_server_enabled());
+            return self.run_in_fresh_scratch(&sandbox, local_servers, cwd, argv, timeout);
+        }
         self.run_cancellable(cwd, argv, timeout, || false)
     }
 }
@@ -2349,7 +2378,46 @@ fn is_program(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file())
 }
 
+/// A command that did not run: `why` is its whole output.
+fn not_run(why: impl Into<String>) -> CommandOutcome {
+    CommandOutcome {
+        exit_code: None,
+        timed_out: false,
+        output_tail: why.into(),
+        full_output: None,
+        report: None,
+    }
+}
+
 impl ProcessRunner {
+    /// The program `argv` names, found as [`resolve_program`] finds it, once an unattended data
+    /// folder is sealed: `Err` is the outcome of a command that did not run.
+    fn checked_program<'a>(
+        &self,
+        cwd: &Path,
+        argv: &'a [String],
+    ) -> std::result::Result<(PathBuf, &'a [String]), CommandOutcome> {
+        let Some((program, args)) = argv.split_first() else {
+            return Err(not_run("empty command"));
+        };
+        // The program comes from a sanitized system path, never the project or a worktree.
+        let raw_path = tamma_core::tool_path::var_os("PATH")
+            .and_then(|p| p.into_string().ok())
+            .unwrap_or_default();
+        let program = resolve_program(program, cwd, &raw_path).map_err(not_run)?;
+        // Seal an unattended data folder before anything runs; refuse when that fails.
+        if let Err(e) = self.agent_pids.ensure_sealed() {
+            return Err(not_run(format!(
+                "refused: cannot close unattended setup: {e}"
+            )));
+        }
+        Ok((program, args))
+    }
+
+    /// Runs `argv` in `cwd` with no OS sandbox: a cleared environment limited to toolchain
+    /// paths and the home folder. Only for a host whose agent commands are not confined either,
+    /// or for Tamma's own read-only commands (`git status`): a check of code an agent may have
+    /// written goes through [`Self::run_confined`] wherever the host has a sandbox (TAM-110).
     pub fn run_cancellable(
         &self,
         cwd: &Path,
@@ -2357,32 +2425,14 @@ impl ProcessRunner {
         timeout: Duration,
         cancelled: impl Fn() -> bool,
     ) -> CommandOutcome {
-        let Some((program, args)) = argv.split_first() else {
-            return CommandOutcome {
-                exit_code: None,
-                timed_out: false,
-                output_tail: "empty command".into(),
-                full_output: None,
-                report: None,
-            };
+        let (program, args) = match self.checked_program(cwd, argv) {
+            Ok(found) => found,
+            Err(outcome) => return outcome,
         };
-        // The program comes from a sanitized system path, never the project or a worktree.
         let raw_path = tamma_core::tool_path::var_os("PATH")
             .and_then(|p| p.into_string().ok())
             .unwrap_or_default();
         let path = tamma_core::tool_path::sanitize(&raw_path);
-        let program = match resolve_program(program, cwd, &raw_path) {
-            Ok(p) => p,
-            Err(e) => {
-                return CommandOutcome {
-                    exit_code: None,
-                    timed_out: false,
-                    output_tail: e,
-                    full_output: None,
-                    report: None,
-                }
-            }
-        };
         let mut cmd = Cmd::new(&program);
         // A project check (build, lint, test) the workflow runs. A run repeats the same checks
         // in one folder, so repeats fold into a count.
@@ -2416,35 +2466,116 @@ impl ProcessRunner {
             }
         }
         cmd.env(tamma_core::AGENT_SESSION_ENV, "1");
-        // Seal an unattended data folder before anything runs; refuse when that fails.
-        if let Err(e) = self.agent_pids.ensure_sealed() {
-            return CommandOutcome {
-                exit_code: None,
-                timed_out: false,
-                output_tail: format!("refused: cannot close unattended setup: {e}"),
-                full_output: None,
-                report: None,
-            };
-        }
-        let child = cmd.spawn_retrying();
-        let mut child = match child {
+        let mut child = match cmd.spawn_retrying() {
             Ok(c) => c,
-            Err(e) => {
-                return CommandOutcome {
-                    exit_code: None,
-                    timed_out: false,
-                    output_tail: format!("spawn failed: {e}"),
-                    full_output: None,
-                    report: None,
-                }
-            }
+            Err(e) => return not_run(format!("spawn failed: {e}")),
         };
+        let stdout = child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>);
+        self.collect(child, stdout, timeout, cancelled)
+    }
+
+    /// Runs `argv` in `cwd` inside `sandbox`, confined exactly as the agent's own shell
+    /// commands are (TAM-110): [`CommandSandbox::check_policy`] for `cwd` and `scratch` (writes
+    /// only there; Tamma's data, the home folder's secrets and `.env` files unreadable; no
+    /// outbound network; local servers as the person's setting gives a turn's commands) and
+    /// the agent shell's environment ([`tamma_providers::sandbox::confined_env`]). `Err` when
+    /// the sandbox could not be applied: then nothing ran, and the caller must not run it
+    /// unconfined in its place.
+    ///
+    /// [`CommandSandbox::check_policy`]: tamma_providers::sandbox::CommandSandbox::check_policy
+    #[cfg(unix)]
+    pub fn run_confined(
+        &self,
+        sandbox: &tamma_providers::sandbox::CommandSandbox,
+        scratch: &Path,
+        local_servers: bool,
+        cwd: &Path,
+        argv: &[String],
+        timeout: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> std::result::Result<CommandOutcome, tamma_providers::sandbox::Unavailable> {
+        let (program, args) = match self.checked_program(cwd, argv) {
+            Ok(found) => found,
+            // Not a sandbox failure: the same refusal an unconfined run gives.
+            Err(outcome) => return Ok(outcome),
+        };
+        let (policy, _network) = sandbox.check_policy(cwd, scratch, local_servers)?;
+        let mut cmd = sandbox.check_command(&policy, &program, args)?;
+        cmd.current_dir(cwd).stderr(Stdio::piped());
+        // The command starts only after the probe reported that every limit applied.
+        let (child, stdout, _confined) = cmd.spawn()?.into_parts();
+        Ok(self.collect(
+            child,
+            Some(Box::new(stdout) as Box<dyn Read + Send>),
+            timeout,
+            cancelled,
+        ))
+    }
+
+    /// [`Self::run_confined`] with a fresh private scratch folder of its own under Tamma's
+    /// state root, removed when it ends: for the local workflow engine, whose checks
+    /// ([`CommandRunner::run`]) name no run scratch folder. A check the sandbox could not
+    /// confine does not run (fail closed).
+    #[cfg(unix)]
+    fn run_in_fresh_scratch(
+        &self,
+        sandbox: &tamma_providers::sandbox::CommandSandbox,
+        local_servers: bool,
+        cwd: &Path,
+        argv: &[String],
+        timeout: Duration,
+    ) -> CommandOutcome {
+        let refused = |code: &str| {
+            not_run(format!(
+                "refused: the check could not start inside the sandbox ({code}), so it did not run"
+            ))
+        };
+        let parent = match tamma_core::private_dir::ensure_private_dir(
+            sandbox.state_root(),
+            &["check-scratch"],
+        ) {
+            Ok(dir) => dir,
+            Err(_) => return refused("scratch_unavailable"),
+        };
+        let scratch = match tempfile::Builder::new()
+            .prefix("check-")
+            .tempdir_in(&parent)
+        {
+            Ok(dir) => dir,
+            Err(_) => return refused("scratch_unavailable"),
+        };
+        match self.run_confined(
+            sandbox,
+            scratch.path(),
+            local_servers,
+            cwd,
+            argv,
+            timeout,
+            || false,
+        ) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                tracing::warn!(code = e.code(), "a check could not start confined; not run");
+                refused(e.code())
+            }
+        }
+    }
+
+    /// Reads the child's output (bounded) until it exits, `timeout` passes or `cancelled`;
+    /// a child still running then is stopped with its whole process tree.
+    fn collect(
+        &self,
+        mut child: std::process::Child,
+        stdout: Option<Box<dyn Read + Send>>,
+        timeout: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> CommandOutcome {
         let _pid_guard = self.agent_pids.register(child.id());
         let readers: Vec<_> = [
-            child
-                .stdout
-                .take()
-                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+            stdout,
             child
                 .stderr
                 .take()

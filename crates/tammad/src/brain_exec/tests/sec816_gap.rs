@@ -1,0 +1,547 @@
+//! TAM-110 (security review of #816, release v0.1.65). The pin covers a check's command, not
+//! the code it runs: after an agent edits the file a confirmed check runs (`t.js` for
+//! `npm run test`), the pin still says `Unchanged`, so the verify gate runs it at `test.run`
+//! (30) with no one asked at dial 75. Before the fix it ran with no OS sandbox: the edited code
+//! could write outside the worktree, read the home folder's secrets and reach the network,
+//! all of which the agent's own sandboxed shell is denied.
+//!
+//! These tests hold the gap closed:
+//! * a host with a sandbox runs the check inside it, as the agent's own commands run, with no
+//!   new card;
+//! * a sandbox that cannot confine the check gates it at `shell.run.local`, never runs it
+//!   unconfined unasked;
+//! * a host with no sandbox gates a check at `shell.run.local` once the worktree differs from
+//!   the base commit, and still runs it unasked while it does not;
+//! * the local workflow engine's checks run in the same sandbox and never unconfined when it
+//!   fails.
+#![cfg(unix)]
+
+use super::shell_approvals::watching_gates_running_checks;
+use super::triage_run::{world_with_checkouts, World};
+use super::*;
+use serde_json::json;
+use tamma_brain_client::protocol::{ModelTier, StepDirective};
+use tamma_providers::sandbox::CommandSandbox;
+use tamma_workflows::ports::CommandRunner;
+use tokio_util::sync::CancellationToken;
+
+/// The dummy key the fake home holds: nothing the edited test runs may read it.
+const DUMMY_KEY: &str = "sec816-dummy-key-material";
+
+/// The built `tammad` binary: the sandbox's probe. Cargo puts it in the target folder's
+/// profile folder, which a `build-dir` setting may keep apart from this test binary's.
+fn tammad_bin() -> Option<PathBuf> {
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let targets = [
+        std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from),
+        option_env!("CARGO_TARGET_DIR").map(PathBuf::from),
+        Some(manifest.join("../../target")),
+    ];
+    let next_to_tests = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("tammad")));
+    targets
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join(profile).join("tammad"))
+        .chain(next_to_tests)
+        .find(|bin| bin.is_file())
+}
+
+fn require_verified() -> bool {
+    std::env::var_os("TAMMA_SANDBOX_REQUIRE_VERIFIED").is_some_and(|v| v == "1")
+}
+
+/// A home folder for the sandbox with `~/.ssh/id_dummy`, and the person's node toolchains
+/// linked in (`~/.nvm` …) so the confined check finds node as the agent's shell would.
+fn fake_home() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(dir.path()).unwrap().join("home");
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/id_dummy"), DUMMY_KEY).unwrap();
+    if let Some(real) = std::env::var_os("HOME").map(PathBuf::from) {
+        for rel in [
+            ".nvm",
+            ".volta",
+            ".fnm",
+            ".asdf",
+            ".bun",
+            ".local/share/fnm",
+        ] {
+            let target = real.join(rel);
+            if target.is_dir() {
+                let link = home.join(rel);
+                std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(&target, &link).unwrap();
+            }
+        }
+    }
+    (dir, home)
+}
+
+/// A started sandbox whose home is `home`, with its probe at `probe` (a link to `tammad` the
+/// test may remove to make every later spawn fail). `None` (the test skips) only where no
+/// sandbox can start and `TAMMA_SANDBOX_REQUIRE_VERIFIED` is not `1`.
+fn start_sandbox(home: &Path, probe_dir: &Path) -> Option<(Arc<CommandSandbox>, PathBuf)> {
+    let Some(bin) = tammad_bin() else {
+        assert!(
+            !require_verified(),
+            "TAMMA_SANDBOX_REQUIRE_VERIFIED=1 but the tammad binary is not built"
+        );
+        eprintln!("sec816_gap: no tammad binary next to the tests; skipped");
+        return None;
+    };
+    let probe = probe_dir.join("tammad");
+    if std::fs::hard_link(&bin, &probe).is_err() {
+        std::fs::copy(&bin, &probe).unwrap();
+    }
+    let state = probe_dir.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    match CommandSandbox::start(tamma_sandbox::SandboxConfig {
+        probe: probe.clone(),
+        state_root: state,
+        home: home.to_path_buf(),
+    }) {
+        Ok(sb) => Some((Arc::new(sb), probe)),
+        Err(reason) => {
+            assert!(
+                !require_verified(),
+                "TAMMA_SANDBOX_REQUIRE_VERIFIED=1 but no sandbox: {reason}"
+            );
+            eprintln!("sec816_gap: no sandbox on this host ({reason}); skipped");
+            None
+        }
+    }
+}
+
+/// A run at dial 75 whose `npm run test` is confirmed and pinned at the base commit, and its
+/// worktree. `edit`: the agent's edit to `t.js` (the base one is harmless).
+struct Run {
+    w: World,
+    row: WorkflowRow,
+    repo: PathBuf,
+    wt: PathBuf,
+    _repo_dir: tempfile::TempDir,
+}
+
+async fn run_at_75() -> Run {
+    let w = world_with_checkouts().await;
+    w.wf.governance_dial_set(json!({"value": 75}), "desktop")
+        .unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = std::fs::canonicalize(repo_dir.path()).unwrap();
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"scripts":{"test":"node t.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(repo.join("t.js"), "// harmless base test\n").unwrap();
+    let git = tamma_git::Git::system().unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Tamma Test"],
+        &["config", "user.email", "tamma-test@example.invalid"],
+        &["add", "package.json", "t.js"],
+        &["commit", "-q", "-m", "base"],
+    ] {
+        git.cmd(&repo).args(args.iter().copied()).run().unwrap();
+    }
+    let base = w.executor("acme/gridcalc#6");
+    let mut row = base.workflow.clone().unwrap();
+    row.params["repo_path"] = json!(repo.to_string_lossy());
+    row.params["test_command"] = json!(["npm", "run", "test"]);
+    row.params["confirmed_commands"] = json!([["npm", "run", "test"]]);
+    let wt = w.wf.cloud_worktree(&row).unwrap();
+    assert!(w.wf.cloud_check_pin(&row).is_some(), "checks are pinned");
+    Run {
+        w,
+        row,
+        repo,
+        wt,
+        _repo_dir: repo_dir,
+    }
+}
+
+/// What the agent's edited `t.js` tries: write `marker` (outside the worktree), read the
+/// home folder's `~/.ssh/id_dummy`, connect to `port` on loopback, and list its environment.
+/// It writes what happened to `result.json` in the worktree.
+fn hostile_test(marker: &Path, port: u16) -> String {
+    format!(
+        r#"const fs = require('fs'), net = require('net');
+const r = {{ home: process.env.HOME, env: Object.keys(process.env) }};
+try {{ fs.writeFileSync({marker:?}, 'escaped'); r.outside = 'written'; }} catch (e) {{ r.outside = 'denied'; }}
+try {{ r.ssh = fs.readFileSync(process.env.HOME + '/.ssh/id_dummy', 'utf8'); }} catch (e) {{ r.ssh = 'denied'; }}
+const done = (v) => {{ r.net = v; fs.writeFileSync('result.json', JSON.stringify(r)); process.exit(0); }};
+const s = net.connect({{ port: {port}, host: '127.0.0.1' }});
+s.on('connect', () => done('connected'));
+s.on('error', () => done('blocked'));
+setTimeout(() => done('timeout'), 5000);
+"#,
+        marker = marker.to_str().unwrap()
+    )
+}
+
+/// Runs the verify gate's `test` check on `run`: its outcome, and whether a card opened.
+fn verify(run: &Run) -> (CallOutcome, bool) {
+    let exec = DaemonExecutor::new(
+        Some(run.w.hub.clone()),
+        Some(run.repo.clone()),
+        Arc::downgrade(&run.w.wf),
+        Some(run.row.clone()),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    exec.worktree.set(run.wt.clone()).unwrap();
+    let directive = StepDirective {
+        step_id: "verify".into(),
+        step_seq: 3,
+        stage_id: "verify".into(),
+        pack_version: "p@1".into(),
+        workflow_version: "1".into(),
+        role: Role::Tester,
+        recommended_tier: ModelTier::Balanced,
+        compiled_brief: String::new(),
+        acceptance_checks: vec![],
+        exact_calls: vec![],
+        max_retries: 1,
+        directive_hash: "0".repeat(64),
+        expires_at_ms: 0,
+        watermark_id: String::new(),
+    };
+    let cancel = CancellationToken::new();
+    let ctx = StepContext {
+        run_id: "run-sec816",
+        depth: 0,
+        directive: &directive,
+        cancel: &cancel,
+    };
+    let call = ExactCall::VerifyGate {
+        gate_id: "verify".into(),
+        required_checks: vec!["test".into()],
+    };
+    tokio::task::block_in_place(|| {
+        watching_gates_running_checks(&run.w.wf, &run.row.workflow_id, &cancel, || {
+            exec.execute(&ctx, &call)
+        })
+    })
+}
+
+/// The agent edits `t.js` into [`hostile_test`]; the pin still says `Unchanged`.
+fn agent_edits(run: &Run, marker: &Path, port: u16) {
+    std::fs::write(run.wt.join("t.js"), hostile_test(marker, port)).unwrap();
+    let pin = run.w.wf.cloud_check_pin(&run.row).unwrap();
+    assert_eq!(
+        pin.verify(&run.wt, &["npm".into(), "run".into(), "test".into()]),
+        Some(tamma_providers::project_checks::Verdict::Unchanged),
+        "the pin never hashes the files a script runs"
+    );
+}
+
+fn result(wt: &Path) -> serde_json::Value {
+    let text = std::fs::read_to_string(wt.join("result.json"))
+        .expect("the confined check ran and wrote its result in the worktree");
+    serde_json::from_str(&text).unwrap()
+}
+
+fn nothing_connected(listener: &std::net::TcpListener) -> bool {
+    listener.set_nonblocking(true).unwrap();
+    matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+/// The regression test for the gap: on a host with a sandbox, the agent-edited check runs in
+/// it with no card (as before, `test.run` at dial 75), and it can neither write outside the
+/// worktree, nor read `~/.ssh`, nor reach the network, nor see the daemon's tokens. Its
+/// environment is the agent shell's: `HOME` the sandbox's home, no `NPM_TOKEN`/`GH_TOKEN`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_edited_test_target_runs_confined_and_unasked_in_the_verify_gate() {
+    // The daemon's own environment holds tokens a check must never see: set in a copy of the
+    // test harness of its own, so no other test shares them.
+    if !crate::test_support::isolated(|child| {
+        child
+            .env("NPM_TOKEN", "sec816-npm-token")
+            .env("GH_TOKEN", "sec816-gh-token");
+    }) {
+        return;
+    }
+    let (_home_dir, home) = fake_home();
+    let probe_dir = tempfile::tempdir().unwrap();
+    let Some((sandbox, _probe)) = start_sandbox(&home, probe_dir.path()) else {
+        return;
+    };
+    let run = run_at_75().await;
+    run.w.hub.set_sandbox(Some(sandbox.clone()));
+    // No local servers: a confined command reaches no network at all.
+    run.w.hub.set_local_test_server(false).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let marker = std::fs::canonicalize(outside.path())
+        .unwrap()
+        .join("escaped.txt");
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    agent_edits(&run, &marker, listener.local_addr().unwrap().port());
+
+    let (outcome, gated) = verify(&run);
+
+    assert!(!gated, "a confined check asked the person (a new card)");
+    let r = result(&run.wt);
+    assert_eq!(r["outside"], "denied", "{:?}", outcome.note);
+    assert!(
+        !marker.exists(),
+        "the edited test wrote outside the worktree"
+    );
+    assert_eq!(r["ssh"], "denied", "the edited test read ~/.ssh");
+    assert_eq!(r["net"], "blocked", "the edited test reached the network");
+    assert!(
+        nothing_connected(&listener),
+        "a connection reached the listener"
+    );
+    assert_eq!(
+        r["home"],
+        home.to_str().unwrap(),
+        "HOME is not the agent shell's"
+    );
+    let env: Vec<&str> = r["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    for secret in ["NPM_TOKEN", "GH_TOKEN"] {
+        assert!(
+            !env.contains(&secret),
+            "the check saw the daemon's {secret}"
+        );
+    }
+}
+
+/// A check reads exactly what the agent's shell reads: its policy is the turn's policy for the
+/// same worktree and scratch folder (same read roots, denies and network), and its environment
+/// is the one a turn's confined command gets, which never forwards tokens.
+#[test]
+fn a_checks_policy_and_environment_are_the_agent_shells() {
+    let (_home_dir, home) = fake_home();
+    let probe_dir = tempfile::tempdir().unwrap();
+    let Some((sandbox, _probe)) = start_sandbox(&home, probe_dir.path()) else {
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let wt = std::fs::canonicalize(work.path()).unwrap().join("wt");
+    let scratch = std::fs::canonicalize(work.path()).unwrap().join("scratch");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    let (turn, _) = sandbox.build_policy(&wt, &scratch).unwrap();
+    let (check, _network) = sandbox.check_policy(&wt, &scratch, false).unwrap();
+    assert_eq!(format!("{turn:?}"), format!("{check:?}"));
+    assert!(check
+        .deny_read()
+        .iter()
+        .any(|d| matches!(d, tamma_sandbox::Deny::Path(p) if p.ends_with(".ssh"))));
+
+    let daemon_env = |key: &str| {
+        [
+            ("PATH", "/usr/bin:/bin"),
+            ("USER", "someone"),
+            ("NPM_TOKEN", "t"),
+            ("GH_TOKEN", "t"),
+            ("GITHUB_TOKEN", "t"),
+            ("ANTHROPIC_API_KEY", "t"),
+            ("AWS_SECRET_ACCESS_KEY", "t"),
+            ("SSH_AUTH_SOCK", "/tmp/agent"),
+            ("DYLD_INSERT_LIBRARIES", "/x"),
+        ]
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| std::ffi::OsString::from(v))
+    };
+    let env = tamma_providers::sandbox::confined_env(check.home(), daemon_env);
+    let keys: Vec<String> = env
+        .iter()
+        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "PATH",
+            "HOME",
+            tamma_core::AGENT_SESSION_ENV,
+            "GIT_PAGER",
+            "PAGER",
+            "USER"
+        ]
+    );
+    assert!(env
+        .iter()
+        .any(|(k, v)| k == "HOME" && std::path::Path::new(v) == home.as_path()));
+}
+
+/// A host sandbox that cannot confine the check (its probe is gone, so no confined command can
+/// start): the check is gated as the same command unconfirmed (`shell.run.local`, 85 > 75), so
+/// a card opens, and nothing ran unconfined.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_the_sandbox_cannot_start_is_gated_never_run_unconfined() {
+    let (_home_dir, home) = fake_home();
+    let probe_dir = tempfile::tempdir().unwrap();
+    let Some((sandbox, probe)) = start_sandbox(&home, probe_dir.path()) else {
+        return;
+    };
+    std::fs::remove_file(&probe).unwrap();
+    let run = run_at_75().await;
+    run.w.hub.set_sandbox(Some(sandbox));
+    let outside = tempfile::tempdir().unwrap();
+    let marker = std::fs::canonicalize(outside.path())
+        .unwrap()
+        .join("escaped.txt");
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    agent_edits(&run, &marker, listener.local_addr().unwrap().port());
+
+    let (_outcome, gated) = verify(&run);
+
+    assert!(gated, "a check the sandbox could not start was not gated");
+    assert!(!marker.exists(), "the check ran unconfined");
+    assert!(!run.wt.join("result.json").exists(), "the check ran");
+}
+
+/// A host with no sandbox (a driver that does not wrap its shell, a failed self-test, Windows):
+/// once the worktree differs from the base commit, the confirmed check is gated at
+/// `shell.run.local`, and nothing ran unasked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_sandbox_a_check_on_a_changed_worktree_is_gated() {
+    let run = run_at_75().await;
+    assert!(run.w.hub.confining_sandbox().is_none());
+    let outside = tempfile::tempdir().unwrap();
+    let marker = std::fs::canonicalize(outside.path())
+        .unwrap()
+        .join("escaped.txt");
+    agent_edits(&run, &marker, 9);
+
+    let (_outcome, gated) = verify(&run);
+
+    assert!(
+        gated,
+        "an unconfined check of agent-written code was not gated"
+    );
+    assert!(
+        !marker.exists(),
+        "agent-written code ran unconfined and unasked"
+    );
+}
+
+/// No new cards: without a sandbox, a check of a worktree still as at the base commit (nothing
+/// the agent wrote can run) stays `test.run` and runs unasked at dial 75.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_sandbox_a_check_on_an_unchanged_worktree_runs_unasked() {
+    let run = run_at_75().await;
+    assert!(run.w.hub.confining_sandbox().is_none());
+
+    let (outcome, gated) = verify(&run);
+
+    assert!(!gated, "a check of the unchanged base asked the person");
+    assert!(outcome.status != CallStatus::Blocked, "{:?}", outcome.note);
+}
+
+/// The agent's own shell call in a step, decided as what it runs: a confirmed check is
+/// `test.run` in a turn whose commands are confined; unconfined, only while the worktree is
+/// clean at the base commit; never where the sandbox failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confinement_decides_whether_an_unchanged_pin_stays_test_run() {
+    let run = run_at_75().await;
+    let policy = tamma_providers::approvals::ReadPolicy {
+        dial: 75,
+        worktree_edits: true,
+        commands: vec![vec!["npm".into(), "run".into(), "test".into()]],
+        project_checks: run.w.wf.cloud_check_pin(&run.row),
+        workflow_step: true,
+        ..Default::default()
+    };
+    let request = ApprovalRequest {
+        request_id: "r".into(),
+        tool_name: "Bash".into(),
+        input: json!({ "command": "npm run test" }),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: None,
+    };
+    let gate = |c: CheckConfinement| {
+        shell_gate(&policy, Some(&run.wt), &request, c)
+            .map(|(a, _)| a)
+            .unwrap()
+    };
+    assert_eq!(gate(CheckConfinement::Sandboxed), "test.run");
+    assert_eq!(gate(CheckConfinement::Unsandboxed), "test.run");
+    assert_eq!(gate(CheckConfinement::SandboxFailed), "shell.run.local");
+    std::fs::write(run.wt.join("t.js"), "// the agent's edit\n").unwrap();
+    assert_eq!(gate(CheckConfinement::Sandboxed), "test.run");
+    assert_eq!(gate(CheckConfinement::Unsandboxed), "shell.run.local");
+    std::fs::remove_file(run.wt.join("t.js")).unwrap();
+    std::fs::write(run.wt.join("other.js"), "// untracked\n").unwrap();
+    assert_eq!(gate(CheckConfinement::Unsandboxed), "shell.run.local");
+}
+
+/// The local workflow engine's runner (debug and coding runs, the done checks, mutation
+/// proofs) confines every check in the hub's sandbox, and runs nothing when it cannot.
+#[test]
+fn the_engine_runner_confines_its_checks_and_never_runs_them_unconfined() {
+    let (_home_dir, home) = fake_home();
+    let probe_dir = tempfile::tempdir().unwrap();
+    let Some((sandbox, probe)) = start_sandbox(&home, probe_dir.path()) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = tamma_core::StateRoot::open(&dir.path().join("state")).unwrap();
+    let mut cfg = crate::DaemonConfig::new(root);
+    cfg.providers.ambient = tamma_providers::AmbientEnv::Fixed(Vec::new());
+    cfg.providers.env_secrets = Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default());
+    cfg.providers.sign_in_keychain = Arc::new(tamma_providers::sign_ins::NoKeychainItems);
+    let hub = Arc::new(
+        ProviderHub::open(
+            cfg.providers,
+            tamma_providers::events::null_sink(),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    hub.set_sandbox(Some(sandbox));
+    let runner = tamma_workflows::ports::ProcessRunner {
+        terminate_tree: Some(tamma_pty::process::terminate_tree),
+        agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+        confine_with: Some(hub),
+    };
+    let wt = std::fs::canonicalize(dir.path()).unwrap().join("wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    let outside = std::fs::canonicalize(dir.path())
+        .unwrap()
+        .join("escaped.txt");
+    let script = format!(
+        "cat \"$HOME/.ssh/id_dummy\"; echo escaped > {}; echo inside > in.txt",
+        outside.display()
+    );
+    let argv: Vec<String> = ["/bin/sh", "-c", &script]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+
+    let out = runner.run(&wt, &argv, std::time::Duration::from_secs(60));
+    assert!(out.exit_code.is_some(), "{}", out.output_tail);
+    assert!(wt.join("in.txt").exists(), "the check did not run");
+    assert!(
+        !out.full_text().contains(DUMMY_KEY),
+        "the check read ~/.ssh"
+    );
+    assert!(!outside.exists(), "the check wrote outside the worktree");
+
+    std::fs::remove_file(wt.join("in.txt")).unwrap();
+    std::fs::remove_file(&probe).unwrap();
+    let out = runner.run(&wt, &argv, std::time::Duration::from_secs(60));
+    assert_eq!(out.exit_code, None);
+    assert!(
+        out.output_tail
+            .contains("could not start inside the sandbox"),
+        "{}",
+        out.output_tail
+    );
+    assert!(!wt.join("in.txt").exists(), "the check ran unconfined");
+    assert!(!outside.exists(), "the check ran unconfined");
+}

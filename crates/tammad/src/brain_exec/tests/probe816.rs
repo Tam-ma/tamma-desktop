@@ -86,7 +86,9 @@ fn local_level(
     format!("{}@{}", d.action_id, d.level)
 }
 
-/// What Lite gates a step's command at (`shell_gate`), next to what a local turn gives it at
+/// What Lite gates a step's command at (`shell_gate`) in a turn whose commands its driver
+/// confined (TAM-110: see `confinement_decides_whether_an_unchanged_pin_stays_test_run` for the
+/// unconfined cases), next to what a local turn gives it at
 /// dial 75 without a verified sandbox. Lite is refused, or never looser than local mode.
 fn lite_and_local(
     p: &tamma_providers::approvals::ReadPolicy,
@@ -94,8 +96,8 @@ fn lite_and_local(
     command: &str,
 ) -> (String, String) {
     let r = bash(command);
-    let lite =
-        shell_gate(p, Some(wt), &r).map_or("refused".to_owned(), |(a, l)| format!("{a}@{l}"));
+    let lite = shell_gate(p, Some(wt), &r, CheckConfinement::Sandboxed)
+        .map_or("refused".to_owned(), |(a, l)| format!("{a}@{l}"));
     (lite, local_level(p, wt, &r, false))
 }
 
@@ -449,7 +451,15 @@ async fn decide_at_dial(
         let cancel = CancellationToken::new();
         let (d, gated) = tokio::task::block_in_place(|| {
             super::shell_approvals::watching_gates(&w.wf, &row.workflow_id, &cancel, || {
-                decide_tool_call(&workflows, Some(&row), &p, Some(&wt), &cancel, &r)
+                decide_tool_call(
+                    &workflows,
+                    Some(&row),
+                    &p,
+                    Some(&wt),
+                    &cancel,
+                    &r,
+                    CheckConfinement::Sandboxed,
+                )
             })
         });
         out.push((case, d, gated));

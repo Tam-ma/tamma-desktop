@@ -8,6 +8,15 @@
 //! a person can confirm a changed version on the approval card, which then pins that version
 //! for the rest of the turn. Anything that differs, was added or was removed asks, and the card
 //! shows what changed. Anything that cannot be read is treated as changed (fail closed).
+//!
+//! The pin covers the command, not the code it runs. It never hashes the test sources, the
+//! files a script loads (`node t.js` runs whatever `t.js` holds now) or most runner
+//! configuration, and those are the agent's to edit. A pinned check is therefore safe at
+//! `test.run` only because of where it runs (TAM-110): inside the same OS sandbox as the
+//! agent's own shell commands (no network, writes only in the worktree and scratch folder, the
+//! home folder's secrets unreadable), or, on a host with no such sandbox, only while the
+//! worktree is still clean at the base commit. Pinning more files narrows what can change
+//! unseen; it does not make an unconfined run of agent-written code safe.
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -82,6 +91,8 @@ pub struct ProjectChecks {
     /// Commit OID this pin was captured from (when pinned from Git). Read-only turns
     /// (`worktree_edits == false`) require the checkout to remain clean at `base_oid` before
     /// auto-running declared checks, since test/script sources outside manifests are not hashed.
+    /// The pin covers the command, not the code it runs: confinement is what makes `test.run`
+    /// safe once the worktree has changed (see the module notes, TAM-110).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_oid: Option<String>,
     /// Baseline fingerprint of gitignored entries present in the worktree when a read-only turn
