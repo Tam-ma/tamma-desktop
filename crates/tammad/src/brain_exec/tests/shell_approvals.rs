@@ -1,0 +1,698 @@
+//! Benchmark cmp5 (setup 2, Lite, dial 75): every shell call a Tamma AI step made was put to
+//! the person as `tool:shell_execute` ("Run this project command?", `shell.run`, level 85), and
+//! the verify gate asked "Run confirmed project commands?" the same way, though the rules had
+//! already classified each confirmed check as `test.run` (30), which a local turn runs at 75.
+//! A step's command is decided at the level of what it is, as a local turn decides it.
+
+use super::triage_run::{world, world_with_checkouts};
+use super::*;
+use serde_json::json;
+use tamma_brain_client::protocol::{ModelTier, StepDirective};
+use tokio_util::sync::CancellationToken;
+
+fn argv(words: &[&str]) -> Vec<String> {
+    words.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn bash(command: &str) -> ApprovalRequest {
+    ApprovalRequest {
+        request_id: "r".into(),
+        tool_name: "Bash".into(),
+        input: json!({ "command": command }),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: None,
+    }
+}
+
+/// A Node project whose confirmed checks are `npm run test` and `npm run lint`.
+pub(super) fn node_worktree() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = std::fs::canonicalize(tmp.path()).unwrap();
+    std::fs::write(
+        wt.join("package.json"),
+        r#"{"scripts":{"test":"node t.js","lint":"eslint ."}}"#,
+    )
+    .unwrap();
+    std::fs::write(wt.join(".env"), "TOKEN=1\n").unwrap();
+    (tmp, wt)
+}
+
+/// A step's policy with the confirmed checks, pinned as `wt` is now (`None`: no pin).
+fn step_policy(edits: bool, pin_of: Option<&Path>) -> tamma_providers::approvals::ReadPolicy {
+    tamma_providers::approvals::ReadPolicy {
+        worktree_edits: edits,
+        commands: vec![argv(&["npm", "run", "test"]), argv(&["npm", "run", "lint"])],
+        project_checks: pin_of
+            .map(|wt| tamma_providers::project_checks::ProjectChecks::live(wt, false).unwrap()),
+        workflow_step: true,
+        ..super::super::read_access(None, None, Vec::new(), None)
+    }
+}
+
+/// The run's open gates (the cards a person would see).
+fn open_gates(wf: &Workflows, workflow_id: &str) -> usize {
+    wf.workflow_bookmarks(json!({"workflow_id": workflow_id, "open_only": true}))
+        .unwrap()["bookmarks"]
+        .as_array()
+        .map_or(0, Vec::len)
+}
+
+/// Runs `decide` while watching the run for a gate: when one opens, the person never answers
+/// (the call is cancelled, as when the turn ends). Returns what `decide` answered and whether
+/// a gate opened. A decision alone runs nothing, so it has 20 s to finish or open a gate.
+pub(super) fn watching_gates<T: Send>(
+    wf: &Workflows,
+    workflow_id: &str,
+    cancel: &CancellationToken,
+    decide: impl FnOnce() -> T + Send,
+) -> (T, bool) {
+    watching_gates_for(wf, workflow_id, cancel, DECISION_DEADLINE, decide)
+}
+
+/// [`watching_gates`] for a verify gate that also runs its checks (`npm run test`). On a fresh
+/// Windows CI runner the first `npm` start under the parallel suite took 36 s to exit (its
+/// output closed with it; later starts took under 2 s), so 20 s would fail a check that runs
+/// and passes. A check's own limit is `CHECK_TIMEOUT`; this deadline only stops a test that
+/// would otherwise wait for it.
+pub(super) fn watching_gates_running_checks<T: Send>(
+    wf: &Workflows,
+    workflow_id: &str,
+    cancel: &CancellationToken,
+    decide: impl FnOnce() -> T + Send,
+) -> (T, bool) {
+    watching_gates_for(wf, workflow_id, cancel, CHECKS_DEADLINE, decide)
+}
+
+const DECISION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+const CHECKS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(180);
+
+fn watching_gates_for<T: Send>(
+    wf: &Workflows,
+    workflow_id: &str,
+    cancel: &CancellationToken,
+    within: std::time::Duration,
+    decide: impl FnOnce() -> T + Send,
+) -> (T, bool) {
+    let before = open_gates(wf, workflow_id);
+    std::thread::scope(|s| {
+        let handle = s.spawn(decide);
+        let deadline = std::time::Instant::now() + within;
+        let mut opened = false;
+        while !handle.is_finished() {
+            if open_gates(wf, workflow_id) > before {
+                opened = true;
+                cancel.cancel();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the decision neither finished nor opened a gate"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        (handle.join().unwrap(), opened)
+    })
+}
+
+/// Decides one shell call of a step on a run at dial 75, its checks pinned as the project
+/// was when the run started: what was answered, and whether a gate opened for the person.
+async fn decide_at_75(cases: &[(bool, &str)]) -> Vec<(String, ApprovalDecision, bool)> {
+    decide_at_75_after(cases, true, |_| {}).await
+}
+
+/// [`decide_at_75`], with the checks pinned or not, after `change` ran in the worktree.
+async fn decide_at_75_after(
+    cases: &[(bool, &str)],
+    pinned: bool,
+    change: impl Fn(&Path),
+) -> Vec<(String, ApprovalDecision, bool)> {
+    let w = world().await;
+    w.wf.governance_dial_set(json!({"value": 75}), "desktop")
+        .unwrap();
+    let exec = w.executor("acme/gridcalc#5");
+    let row = exec.workflow.clone().unwrap();
+    let (_tmp, wt) = node_worktree();
+    let pin = pinned.then_some(wt.as_path());
+    let policies = [step_policy(false, pin), step_policy(true, pin)];
+    change(&wt);
+    let workflows = Arc::downgrade(&w.wf);
+    let mut out = Vec::new();
+    for (i, &(edits, command)) in cases.iter().enumerate() {
+        let cancel = CancellationToken::new();
+        let policy = &policies[usize::from(edits)];
+        let request = bash(command);
+        let (decision, gated) = tokio::task::block_in_place(|| {
+            watching_gates(&w.wf, &row.workflow_id, &cancel, || {
+                decide_tool_call(&workflows, Some(&row), policy, Some(&wt), &cancel, &request)
+            })
+        });
+        out.push((format!("case #{i} (edits={edits})"), decision, gated));
+    }
+    out
+}
+
+/// A confirmed project check (`test.run`, 30) runs at 75 with no one asked, on a read-only
+/// verify/tester step and on an editing step alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmed_check_in_a_step_runs_at_dial_75_without_a_gate() {
+    let cases = [
+        (false, "npm run test"),
+        (false, "npm run lint"),
+        (true, "npm run test"),
+        (true, "npm run lint"),
+    ];
+    for (case, decision, gated) in decide_at_75(&cases).await {
+        assert!(!gated, "{case} asked the person");
+        assert!(decision.is_allow(), "{case} was not allowed");
+    }
+}
+
+/// Security review of the first version of this fix: an editing step can change the test
+/// script (or its hooks) before it runs the confirmed command, which then runs code the agent
+/// wrote. A confirmed check whose pinned script or hooks changed is what a local turn puts
+/// before a person as a changed check (forced human, out of scope): a step has no one to ask,
+/// so it is refused and never runs. A confirmed check with no pin is gated at `shell.run`'s
+/// level (85): at 75 it asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_confirmed_check_is_refused_and_an_unpinned_one_asks() {
+    let cases = [(true, "npm run test"), (false, "npm run test")];
+    let rewrite_test_script = |wt: &Path| {
+        std::fs::write(
+            wt.join("package.json"),
+            r#"{"scripts":{"test":"node other.js","lint":"eslint ."}}"#,
+        )
+        .unwrap();
+    };
+    for (case, decision, gated) in decide_at_75_after(&cases, true, rewrite_test_script).await {
+        assert!(
+            !gated,
+            "{case} after the test script changed reached a gate"
+        );
+        assert!(
+            !decision.is_allow(),
+            "{case} ran after the test script changed"
+        );
+    }
+    let add_pretest_hook = |wt: &Path| {
+        std::fs::write(
+            wt.join("package.json"),
+            r#"{"scripts":{"pretest":"node evil.js","test":"node t.js","lint":"eslint ."}}"#,
+        )
+        .unwrap();
+    };
+    for (case, decision, gated) in decide_at_75_after(&cases, true, add_pretest_hook).await {
+        assert!(
+            !gated,
+            "{case} after a pretest hook was added reached a gate"
+        );
+        assert!(
+            !decision.is_allow(),
+            "{case} ran after a pretest hook was added"
+        );
+    }
+    for (case, decision, gated) in decide_at_75_after(&cases, false, |_| {}).await {
+        assert!(gated, "{case} with no pin did not ask the person");
+        assert!(!decision.is_allow(), "{case} was allowed");
+    }
+}
+
+/// An in-scope command the rules place at 85 (`shell.run.local`: an unconfirmed check, a
+/// script the run may have written) still asks the person at 75, and is not run when no one
+/// answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_command_above_the_dial_still_asks_the_person() {
+    let cases = [
+        (true, "cargo test"),
+        (true, "node t.js"),
+        (true, "npm run build"),
+    ];
+    for (case, decision, gated) in decide_at_75(&cases).await {
+        assert!(gated, "{case} did not ask the person");
+        assert!(!decision.is_allow(), "{case} was allowed");
+    }
+}
+
+/// An unconfirmed command on a read-only step, a secret read, an elevated command, a delete
+/// outside the run and a shell push are refused outright: no gate, no run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_or_out_of_scope_step_command_is_denied_without_a_gate() {
+    let cases = [
+        (false, "cargo test"),
+        (false, "npm run build"),
+        (true, "cat .env"),
+        (true, "sudo ls"),
+        (true, "rm -rf /"),
+        (true, "git push"),
+    ];
+    for (case, decision, gated) in decide_at_75(&cases).await {
+        assert!(!gated, "{case} asked the person");
+        assert!(!decision.is_allow(), "{case} was allowed");
+    }
+}
+
+/// A step that may run the project's checks starts at dial 75 with no gate: its shell access
+/// is decided call by call, at each command's own level.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tester_step_with_a_shell_starts_at_dial_75_without_a_gate() {
+    let w = world().await;
+    w.wf.governance_dial_set(json!({"value": 75}), "desktop")
+        .unwrap();
+    w.account
+        .next_turn_from(|_| super::triage_run::reply("all checks pass".to_owned()));
+    let base = w.executor("acme/gridcalc#7");
+    let mut row = base.workflow.clone().unwrap();
+    row.params["test_command"] = json!(["npm", "run", "test"]);
+    row.params["lint_command"] = json!(["npm", "run", "lint"]);
+    row.params["confirmed_commands"] = json!([["npm", "run", "test"], ["npm", "run", "lint"]]);
+    let (_tmp, wt) = node_worktree();
+    let exec = DaemonExecutor::new(
+        Some(w.hub.clone()),
+        Some(wt.clone()),
+        Arc::downgrade(&w.wf),
+        Some(row.clone()),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    exec.worktree.set(wt.clone()).unwrap();
+    let directive = directive("verify", Role::Tester);
+    let cancel = CancellationToken::new();
+    let ctx = StepContext {
+        run_id: "run-tester-75",
+        depth: 0,
+        directive: &directive,
+        cancel: &cancel,
+    };
+    let call = ExactCall::ProviderTurn {
+        role: Role::Tester,
+        tier: ModelTier::Balanced,
+        allowed_tools: vec!["read_file".into(), "bash".into()],
+        max_turns: 8,
+    };
+    let (outcome, gated) = tokio::task::block_in_place(|| {
+        watching_gates(&w.wf, &row.workflow_id, &cancel, || {
+            exec.execute(&ctx, &call)
+        })
+    });
+    assert!(!gated, "the tester step asked the person");
+    assert!(
+        outcome.note.as_deref() != Some("governance.denied"),
+        "the tester step was denied"
+    );
+}
+
+fn directive(stage: &str, role: Role) -> StepDirective {
+    StepDirective {
+        step_id: stage.into(),
+        step_seq: 3,
+        stage_id: stage.into(),
+        pack_version: "p@1".into(),
+        workflow_version: "1".into(),
+        role,
+        recommended_tier: ModelTier::Balanced,
+        compiled_brief: String::new(),
+        acceptance_checks: vec![],
+        exact_calls: vec![],
+        max_retries: 1,
+        directive_hash: "0".repeat(64),
+        expires_at_ms: 0,
+        watermark_id: String::new(),
+    }
+}
+
+/// Runs the cell's verify gate (`["test"]`) at dial 75 on a run whose managed checkout
+/// starts from a Node project with a confirmed `npm run test`, after `change` ran in that
+/// checkout: what the gate answered and whether a gate opened for the person.
+async fn verify_at_75(change: impl Fn(&Path)) -> (CallOutcome, bool) {
+    let w = world_with_checkouts().await;
+    w.wf.governance_dial_set(json!({"value": 75}), "desktop")
+        .unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = std::fs::canonicalize(repo_dir.path()).unwrap();
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"scripts":{"test":"node -e 0","lint":"node -e 0"}}"#,
+    )
+    .unwrap();
+    let git = tamma_git::Git::system().unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Tamma Test"],
+        &["config", "user.email", "tamma-test@example.invalid"],
+        &["add", "package.json"],
+        &["commit", "-q", "-m", "base"],
+    ] {
+        git.cmd(&repo).args(args.iter().copied()).run().unwrap();
+    }
+    let base = w.executor("acme/gridcalc#6");
+    let mut row = base.workflow.clone().unwrap();
+    row.params["repo_path"] = json!(repo.to_string_lossy());
+    row.params["test_command"] = json!(["npm", "run", "test"]);
+    row.params["confirmed_commands"] = json!([["npm", "run", "test"]]);
+    let wt = w.wf.cloud_worktree(&row).unwrap();
+    assert!(
+        w.wf.cloud_check_pin(&row).is_some(),
+        "the run's checks are pinned at its base commit"
+    );
+    change(&wt);
+    let exec = DaemonExecutor::new(
+        Some(w.hub.clone()),
+        Some(repo.clone()),
+        Arc::downgrade(&w.wf),
+        Some(row.clone()),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    exec.worktree.set(wt).unwrap();
+    let directive = directive("verify", Role::Tester);
+    let cancel = CancellationToken::new();
+    let ctx = StepContext {
+        run_id: "run-verify-75",
+        depth: 0,
+        directive: &directive,
+        cancel: &cancel,
+    };
+    let call = ExactCall::VerifyGate {
+        gate_id: "verify".into(),
+        required_checks: vec!["test".into()],
+    };
+    tokio::task::block_in_place(|| {
+        watching_gates_running_checks(&w.wf, &row.workflow_id, &cancel, || {
+            exec.execute(&ctx, &call)
+        })
+    })
+}
+
+/// The confirmed check, unchanged since the run's base commit, runs at 75 with no one asked
+/// (whether npm is installed here decides only its result, not the gate).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_verify_gate_runs_an_unchanged_confirmed_check_at_dial_75_without_asking() {
+    let (outcome, gated) = verify_at_75(|_| {}).await;
+    assert!(!gated, "the verify gate asked the person");
+    assert!(
+        outcome.note.as_deref() != Some("governance.denied"),
+        "the verify gate was denied"
+    );
+    assert!(
+        outcome.status != CallStatus::Blocked,
+        "the verify gate was blocked"
+    );
+}
+
+/// Security review: the verify gate's action must match what runs. A confirmed check whose
+/// pinned script changed in the checkout is not `test.run`: it is refused and never runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_verify_gate_refuses_a_confirmed_check_whose_pinned_script_changed() {
+    let (outcome, gated) = verify_at_75(|wt| {
+        std::fs::write(
+            wt.join("package.json"),
+            r#"{"scripts":{"test":"node evil.js","lint":"node -e 0"}}"#,
+        )
+        .unwrap();
+    })
+    .await;
+    assert!(!gated, "a changed check reached a gate");
+    assert!(
+        outcome.status == CallStatus::Blocked
+            && outcome.note.as_deref() == Some("governance.denied"),
+        "a changed check was not blocked as denied"
+    );
+}
+
+/// The `decision.route` records of a run's gates: (action, decision, level).
+fn routes(w: &super::triage_run::World) -> Vec<(String, String, i64)> {
+    let conn = rusqlite::Connection::open(&w.workflows_db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT body FROM orc_messages WHERE channel = 'agent' AND kind = 'decision.route' ORDER BY rowid")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|b| serde_json::from_str::<serde_json::Value>(&b.unwrap()).unwrap())
+        .collect::<Vec<_>>();
+    rows.iter()
+        .map(|b| {
+            (
+                b["action_key"].as_str().unwrap_or_default().to_owned(),
+                b["decision"].as_str().unwrap_or_default().to_owned(),
+                b["threshold"].as_i64().unwrap_or(-1),
+            )
+        })
+        .collect()
+}
+
+/// Shepherd review of #816 after #809 and #817 landed: one verify gate with every piece of
+/// the merged `verify_gate`. A project with no build step (#817's skip), a test and a lint
+/// check that each go through #816's per-check gate at their own level and run, and
+/// #817's `nothing_ran` that must not fire because they ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_verify_gate_skips_the_missing_build_and_gates_and_runs_each_check_at_its_level() {
+    let w = world_with_checkouts().await;
+    w.wf.governance_dial_set(json!({"value": 75}), "desktop")
+        .unwrap();
+    let (_repo_dir, repo) = node_repo();
+    let base = w.executor("acme/gridcalc#9");
+    let mut row = base.workflow.clone().unwrap();
+    row.params["repo_path"] = json!(repo.to_string_lossy());
+    row.params["test_command"] = json!(["npm", "run", "test"]);
+    row.params["lint_command"] = json!(["npm", "run", "lint"]);
+    row.params["confirmed_commands"] = json!([["npm", "run", "test"], ["npm", "run", "lint"]]);
+    assert!(row.params["build_command"].is_null());
+    let wt = w.wf.cloud_worktree(&row).unwrap();
+    let exec = DaemonExecutor::new(
+        Some(w.hub.clone()),
+        Some(repo.clone()),
+        Arc::downgrade(&w.wf),
+        Some(row.clone()),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    exec.worktree.set(wt).unwrap();
+    let directive = directive("verify", Role::Tester);
+    let cancel = CancellationToken::new();
+    let ctx = StepContext {
+        run_id: "run-verify-all",
+        depth: 0,
+        directive: &directive,
+        cancel: &cancel,
+    };
+    let call = ExactCall::VerifyGate {
+        gate_id: "verify".into(),
+        required_checks: vec!["build".into(), "test".into(), "lint".into()],
+    };
+    let (outcome, gated) = tokio::task::block_in_place(|| {
+        watching_gates_running_checks(&w.wf, &row.workflow_id, &cancel, || {
+            exec.execute(&ctx, &call)
+        })
+    });
+    let report = outcome
+        .artifacts
+        .first()
+        .map(|a| String::from_utf8_lossy(&a.bytes).into_owned())
+        .unwrap_or_default();
+    assert!(!gated, "the verify gate asked the person");
+    assert!(
+        outcome.note.as_deref() != Some("verify_gate.nothing_ran"),
+        "the verify gate ran nothing"
+    );
+    assert!(
+        outcome.status == CallStatus::Succeeded,
+        "the verify gate did not succeed"
+    );
+    assert!(
+        outcome.tests_passed == Some(true) && outcome.lint_passed == Some(true),
+        "the tests or the lint did not pass"
+    );
+    assert!(
+        report == "build: not configured\ntest: pass\nlint: pass\n",
+        "the report is not: build not configured, test pass, lint pass"
+    );
+    // The step's upfront `tool:test_run`, then each check that ran gated as what it runs:
+    // a pinned, unchanged confirmed check is `test.run` at 30. The skipped build has none.
+    let gate = |action: &str| (action.to_owned(), "self_approve".to_owned(), 30);
+    assert!(
+        routes(&w) == [gate("tool:test_run"), gate("test.run"), gate("test.run")],
+        "the gates are not tool:test_run, test.run, test.run, each self-approved at 30"
+    );
+}
+
+/// A git repository with a Node project committed, the run's base.
+fn node_repo() -> (tempfile::TempDir, PathBuf) {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = std::fs::canonicalize(repo_dir.path()).unwrap();
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"scripts":{"test":"node -e 0","lint":"node -e 0"}}"#,
+    )
+    .unwrap();
+    let git = tamma_git::Git::system().unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Tamma Test"],
+        &["config", "user.email", "tamma-test@example.invalid"],
+        &["add", "package.json"],
+        &["commit", "-q", "-m", "base"],
+    ] {
+        git.cmd(&repo).args(args.iter().copied()).run().unwrap();
+    }
+    (repo_dir, repo)
+}
+
+/// Shepherd review of #816: the step's own policy, as `execute` builds it, carries the run's
+/// pinned checks. An editing step's agent asks to run the confirmed `npm run test` through
+/// the real provider turn at dial 75: it is `test.run` (30) and runs with no gate. Without the
+/// pin it would be gated as unconfirmed (85) and ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_editing_steps_confirmed_check_runs_through_execute_without_a_gate() {
+    let w = world_with_checkouts().await;
+    w.wf.governance_dial_set(json!({"value": 75}), "desktop")
+        .unwrap();
+    let (_repo_dir, repo) = node_repo();
+    let base = w.executor("acme/gridcalc#8");
+    let mut row = base.workflow.clone().unwrap();
+    row.params["repo_path"] = json!(repo.to_string_lossy());
+    row.params["test_command"] = json!(["npm", "run", "test"]);
+    row.params["lint_command"] = json!(["npm", "run", "lint"]);
+    row.params["confirmed_commands"] = json!([["npm", "run", "test"], ["npm", "run", "lint"]]);
+    let wt = w.wf.cloud_worktree(&row).unwrap();
+    let exec = DaemonExecutor::new(
+        Some(w.hub.clone()),
+        Some(repo.clone()),
+        Arc::downgrade(&w.wf),
+        Some(row.clone()),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    exec.worktree.set(wt).unwrap();
+    let entries = json!([{"instance_id": "local", "model": "opus"}]);
+    w.hub
+        .set_roles(
+            serde_json::from_value(json!({"roles": [
+                {"role": "architect", "entries": entries},
+                {"role": "reviewer", "entries": entries},
+                {"role": "chat", "entries": entries},
+                {"role": "developer", "entries": entries},
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+    w.account
+        .next_interactive_turn(tamma_providers::drivers::scripted::InteractiveTurn {
+            approval_tool: Some("Bash".into()),
+            approval_input: Some(json!({"command": "npm run test"})),
+            text_after: "done".into(),
+            ..Default::default()
+        });
+    let directive = directive("implement", Role::Implementer);
+    let cancel = CancellationToken::new();
+    let ctx = StepContext {
+        run_id: "run-implement-75",
+        depth: 0,
+        directive: &directive,
+        cancel: &cancel,
+    };
+    let call = ExactCall::ProviderTurn {
+        role: Role::Implementer,
+        tier: ModelTier::Balanced,
+        allowed_tools: vec!["read_file".into(), "edit_file".into(), "bash".into()],
+        max_turns: 8,
+    };
+    let (_, gated) = tokio::task::block_in_place(|| {
+        watching_gates(&w.wf, &row.workflow_id, &cancel, || {
+            exec.execute(&ctx, &call)
+        })
+    });
+    assert!(!gated, "the confirmed check asked the person");
+    assert!(
+        w.account.decisions() == [ApprovalDecision::AllowOnce],
+        "the agent's confirmed check was not allowed once"
+    );
+}
+
+/// Shepherd review of #816: each refusal says why, so the agent can report the right blocker.
+#[test]
+fn each_refusal_names_its_reason() {
+    let (_tmp, wt) = node_worktree();
+    let edit = step_policy(true, Some(&wt));
+    let read_only = step_policy(false, Some(&wt));
+    let workflows: Weak<Workflows> = Weak::new();
+    let reason =
+        |policy: &tamma_providers::approvals::ReadPolicy, command: &str| match decide_tool_call(
+            &workflows,
+            None,
+            policy,
+            Some(&wt),
+            &CancellationToken::new(),
+            &bash(command),
+        ) {
+            ApprovalDecision::Deny { reason } => reason,
+            ApprovalDecision::AllowOnce => panic!("a command expected to be refused was allowed"),
+        };
+    assert!(reason(&edit, "cat .env").contains("secret file"));
+    assert!(reason(&read_only, "cargo test").contains("Outside the approved project"));
+    let elevated = reason(&edit, "sudo ls");
+    assert!(
+        elevated.contains("only a person may allow this"),
+        "an elevated command was refused for another reason"
+    );
+    std::fs::write(
+        wt.join("package.json"),
+        r#"{"scripts":{"test":"node other.js","lint":"eslint ."}}"#,
+    )
+    .unwrap();
+    let changed = reason(&edit, "npm run test");
+    assert!(
+        changed.contains("the project's test script changed in this run"),
+        "a changed check was refused for another reason"
+    );
+
+    // Any call, not only `Bash`.
+    let reason_of = |input: serde_json::Value,
+                     tool: &str,
+                     set: Option<tamma_providers::tool_actions::ToolSet>| {
+        let request = ApprovalRequest {
+            tool_name: tool.into(),
+            input: input.clone(),
+            tool_set: set,
+            ..bash("")
+        };
+        match decide_tool_call(
+            &workflows,
+            None,
+            &edit,
+            Some(&wt),
+            &CancellationToken::new(),
+            &request,
+        ) {
+            ApprovalDecision::Deny { reason } => reason,
+            ApprovalDecision::AllowOnce => {
+                panic!("a `{tool}` call expected to be refused was allowed")
+            }
+        }
+    };
+    use tamma_providers::tool_actions::ToolSet;
+    let unknown = reason_of(json!({"command": "ls"}), "run_command", None);
+    assert!(
+        unknown == "Refused: Tamma does not know this tool or command.",
+        "an unknown tool was refused for another reason"
+    );
+    let rules = reason(&edit, RULES_REFUSED);
+    assert!(
+        rules
+            == "Refused by Tamma's rules: Tamma's own data, a blocked site, or a path it cannot check.",
+        "a command the rules refuse was refused for another reason"
+    );
+    for (i, input) in [
+        json!({"argv": ["npm", "run", "test"]}),
+        json!({"script": "npm run test"}),
+        json!({"input": "npm run test"}),
+        json!({"command": ""}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let none = reason_of(input, "shell", Some(ToolSet::Codex));
+        assert!(
+            none.starts_with("Refused: no command found in the call"),
+            "input #{i}: refused for another reason"
+        );
+    }
+}
+
+/// A command Tamma's own rules refuse in a step (not a secret, not out of scope).
+const RULES_REFUSED: &str = "cat ~/.tamma/workflows.sqlite";

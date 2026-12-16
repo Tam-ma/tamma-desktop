@@ -851,11 +851,13 @@ pub struct StepReceipt {
     /// `desktop-coding` stages: Desktop's own test counts, the red tests' hash, the checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coding: Option<crate::devruns::CodingReceipt>,
-    /// Review stages (self-review): every finding as an id and two closed values, never text.
-    /// The cell blocks only on a security finding or a major one tied to an acceptance
-    /// criterion, the plan or a regression, and keeps the rest as notes (Tamma PR #739). Left
-    /// out when it is outside the cell's limits, which refuse the whole receipt.
-    #[serde(default, skip_serializing_if = "omit_review_issues")]
+    /// Review stages (self-review): every finding as an id and two closed values. The id is
+    /// model-written but cleaned to at most 32 characters of `[A-Za-z0-9_-]`; no other text is
+    /// sent. The cell blocks only on a security finding or a major one tied to an acceptance
+    /// criterion, the plan or a regression, and keeps the rest as notes (Tamma PR #739). The
+    /// list is built by `tamma_workflows::devruns::receipt::read_review_issues`, which keeps it
+    /// within the cell's limits (32 entries, 32 characters a field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_issues: Option<Vec<ReviewIssueRef>>,
     /// `file_issue` stage: the issue filed or reused (with `action_outcome: done`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -868,24 +870,6 @@ pub struct ReviewIssueRef {
     pub id: String,
     pub severity: String,
     pub category: String,
-}
-
-/// The most findings the cell takes in one receipt.
-pub const MAX_REVIEW_ISSUES: usize = 32;
-/// The longest id, severity or category the cell takes.
-pub const MAX_REVIEW_FIELD_CHARS: usize = 32;
-
-/// The cell refuses a receipt (`400`) whose list is longer than 32 or has a field longer than
-/// 32 characters; such a list is not sent (the cell then reads the review as giving no list).
-fn omit_review_issues(issues: &Option<Vec<ReviewIssueRef>>) -> bool {
-    issues.as_ref().is_none_or(|list| {
-        list.len() > MAX_REVIEW_ISSUES
-            || list.iter().any(|i| {
-                [&i.id, &i.severity, &i.category]
-                    .iter()
-                    .any(|f| f.is_empty() || f.chars().count() > MAX_REVIEW_FIELD_CHARS)
-            })
-    })
 }
 
 /// `desktop-requirements` step results: `assess` reports `verdict`, `ask` reports
@@ -1760,7 +1744,7 @@ mod tests {
     }
 
     #[test]
-    fn review_issues_round_trip_and_stay_within_the_cells_limits() {
+    fn review_issues_round_trip_and_are_left_out_when_absent() {
         let raw = serde_json::json!({
             "status": "succeeded",
             "review_approved": false,
@@ -1777,36 +1761,9 @@ mod tests {
         // Without findings the field is left out, as older cells expect.
         let none = StepReceipt {
             review_issues: None,
-            ..r.clone()
-        };
-        assert!(serde_json::to_value(&none)
-            .unwrap()
-            .get("review_issues")
-            .is_none());
-
-        // A list the cell would refuse the whole receipt for is not sent.
-        let issue = |id: String| ReviewIssueRef {
-            id,
-            severity: "minor".into(),
-            category: "style".into(),
-        };
-        let too_many = StepReceipt {
-            review_issues: Some(
-                (0..=MAX_REVIEW_ISSUES)
-                    .map(|i| issue(format!("n{i}")))
-                    .collect(),
-            ),
-            ..r.clone()
-        };
-        assert!(serde_json::to_value(&too_many)
-            .unwrap()
-            .get("review_issues")
-            .is_none());
-        let too_long = StepReceipt {
-            review_issues: Some(vec![issue("x".repeat(MAX_REVIEW_FIELD_CHARS + 1))]),
             ..r
         };
-        assert!(serde_json::to_value(&too_long)
+        assert!(serde_json::to_value(&none)
             .unwrap()
             .get("review_issues")
             .is_none());

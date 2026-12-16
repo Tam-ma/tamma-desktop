@@ -1245,6 +1245,12 @@ impl State {
         // In single-session deterministic VERIFY when the test command could not start
         // (`tests_passed` is `None`), skip evidence_gaps so VERIFY routes back to SESSION with
         // `TESTS_NOT_RUN` instead of looping `VERIFY -> VERIFY` on `evidence_missing`.
+        // A self-review that rejected the work with a finding list is judged by its findings
+        // first, as the cell does: a blocking finding goes back to green with the baseline set,
+        // and the evidence is checked (and merged) only when the review completes.
+        if stage == SELF_REVIEW && Self::is_listed_rejection(receipt) {
+            return next.judge_self_review(self, receipt);
+        }
         if !(stage == SESSION
             && self.direct_fix_reason.is_none()
             && receipt.tests_passed == Some(false))
@@ -1255,12 +1261,10 @@ impl State {
                 self.single_session,
                 self.direct_fix_reason.is_some(),
                 receipt.coding.as_ref(),
-                !(stage == SELF_REVIEW && Self::is_listed_rejection(receipt)),
+                true,
             );
             if !gaps.is_empty() {
-                next.last_gaps.clone_from(&gaps);
-                let note = format!("The receipt is missing evidence for: {}. Report each checklist item with the commands run and a summary of their output.", gaps.join(", "));
-                return next.revise(&stage, &stage, Some(&note), true, "evidence_missing");
+                return next.evidence_missing(&stage, gaps);
             }
         }
         next.merge_checks(&stage, receipt.coding.as_ref());
@@ -1866,6 +1870,11 @@ impl State {
     /// - A second in a row: stuck ([`REVIEW_STUCK`]); past the cap, [`ROUND_CAP_REACHED`]. Both
     ///   ask for a decision, the Orchestrator's first when it has the authority.
     fn judge_self_review(self, before: &State, receipt: &StepReceipt) -> State {
+        // No `review_approved` is no answer: back to green, whatever the list says (the cell's
+        // `answered`), so a reply that leaves the field out and lists only nits cannot pass.
+        if receipt.review_approved.is_none() {
+            return self.revise(SELF_REVIEW, GREEN, None, true, "review_not_approved");
+        }
         let tests_failed = receipt.tests_passed == Some(false);
         if !tests_failed {
             match &receipt.review_issues {
@@ -1877,7 +1886,7 @@ impl State {
                     );
                 }
                 Some(list) if !list.iter().any(ReviewIssue::is_blocking) => {
-                    return self.complete_self_review(list.clone());
+                    return self.complete_self_review(receipt, list.clone());
                 }
                 _ => {}
             }
@@ -2272,8 +2281,25 @@ impl State {
         self.terminal(COMPLETE, "completed", &message)
     }
 
-    /// The self-review passes with `notes` kept for the parent and the PR.
-    fn complete_self_review(mut self, notes: Vec<ReviewIssue>) -> State {
+    /// The self-review passes with `notes` kept for the parent and the PR. A listed rejection
+    /// reaches here before any evidence check: it must still show evidence for its checklist
+    /// (a failed item is allowed, the finding list says what failed), and its checks and
+    /// documents are merged now.
+    fn complete_self_review(mut self, receipt: &StepReceipt, notes: Vec<ReviewIssue>) -> State {
+        if Self::is_listed_rejection(receipt) {
+            let gaps = evidence_gaps_for_mode(
+                SELF_REVIEW,
+                self.single_session,
+                self.direct_fix_reason.is_some(),
+                receipt.coding.as_ref(),
+                false,
+            );
+            if !gaps.is_empty() {
+                return self.evidence_missing(SELF_REVIEW, gaps);
+            }
+            self.merge_checks(SELF_REVIEW, receipt.coding.as_ref());
+            self.merge_documents(receipt);
+        }
         let message = if notes.is_empty() {
             "The change is tested and reviewed."
         } else {
@@ -2340,6 +2366,13 @@ impl State {
 
     /// Spends one attempt of `from`'s budget, failed for `code`, and goes to `to` as a
     /// revision. When the green budget runs out the task goes to debugging.
+    /// The receipt left checklist items without evidence: the stage runs again.
+    fn evidence_missing(mut self, stage: &str, gaps: Vec<String>) -> State {
+        let note = format!("The receipt is missing evidence for: {}. Report each checklist item with the commands run and a summary of their output.", gaps.join(", "));
+        self.last_gaps = gaps;
+        self.revise(stage, stage, Some(&note), true, "evidence_missing")
+    }
+
     fn revise(
         mut self,
         from: &str,
@@ -5467,5 +5500,63 @@ mod tests {
         );
         let again = back_to_self_review(s);
         assert!(again.brief().contains("Re-check every earlier finding (sum-fp) and keep their ids, and review everything the latest fix touched"), "{}", again.brief());
+    }
+
+    /// The cell's `A_receipt_without_review_approved_never_passes_even_with_only_minor_findings`:
+    /// a reply that leaves `review_approved` out is no answer, whatever its list says.
+    #[test]
+    fn a_receipt_without_review_approved_never_passes_even_with_only_minor_findings() {
+        let mut r = self_review(true, vec![issue("temp_dirs", "minor", "test")]);
+        r.review_approved = None;
+        let s = at_self_review().advance(Some(&r), 0);
+        assert_eq!(s.stage, GREEN, "{:?}", s.failures);
+        assert!(s.is_revision);
+        assert_eq!(
+            rerun(&s),
+            (Some("review_not_approved"), Some(SELF_REVIEW), 1)
+        );
+        assert!(s.review_notes.is_empty());
+    }
+
+    /// Findings are judged before the evidence: a listed rejection with a blocking finding and
+    /// no checklist evidence goes back to green with the finding named and the baseline set,
+    /// not to `evidence_missing`. The evidence is checked when the review completes.
+    #[test]
+    fn a_blocking_finding_is_judged_before_missing_evidence() {
+        let mut r = self_review(false, vec![issue("ac2", "major", "acceptance")]);
+        r.coding.as_mut().unwrap().checks = None;
+        let s = at_self_review().advance(Some(&r), 0);
+        assert_eq!(s.stage, GREEN, "{:?}", s.failures);
+        assert_eq!(
+            rerun(&s),
+            (Some("self_review_blocking"), Some(SELF_REVIEW), 1)
+        );
+        assert_eq!(
+            s.self_review_baseline,
+            Some(vec![issue("ac2", "major", "acceptance")])
+        );
+        let notes = s.last_notes.clone().unwrap_or_default();
+        assert!(notes.contains("ac2 (major, acceptance)"), "{notes}");
+        // Nothing blocking: the review would complete, so its evidence is checked now.
+        let mut r = self_review(false, vec![issue("nan", "major", "edge_case")]);
+        r.coding.as_mut().unwrap().checks = None;
+        let s = at_self_review().advance(Some(&r), 0);
+        assert_eq!(s.stage, SELF_REVIEW);
+        assert_eq!(rerun(&s).0, Some("evidence_missing"));
+        assert!(!s.last_gaps.is_empty());
+    }
+
+    /// #819's `a_new_plan_finding_on_the_last_attempt_does_not_settle`, under the progress
+    /// rule: nothing settles on a count, so a new plan finding after a repeated one is another
+    /// fix round at green, never a completed run.
+    #[test]
+    fn a_new_plan_finding_after_a_repeated_one_is_another_fix_round() {
+        let s = rounds(&[
+            (false, vec![issue("p1", "major", "plan")]),
+            (false, vec![issue("p1", "major", "plan")]),
+            (false, vec![issue("p2", "major", "plan")]),
+        ]);
+        assert_eq!(s.stage, GREEN, "{:?}", s.failures);
+        assert!(s.pending.is_none());
     }
 }

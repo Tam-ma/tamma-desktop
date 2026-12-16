@@ -7181,9 +7181,51 @@ impl Workflows {
         title: &str,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
+        self.authorize_cloud_action_inner(workflow, action, None, title, cancelled)
+    }
+
+    /// The project's checks pinned at the run's base commit, as a local stage turn pins them
+    /// ([`Self::approval_policy`]): a confirmed check whose script, hooks or files an agent
+    /// changed since then no longer matches its pin. `None` without a managed checkout.
+    pub fn cloud_check_pin(
+        &self,
+        wf: &WorkflowRow,
+    ) -> Option<tamma_providers::project_checks::ProjectChecks> {
+        let ws = self.cfg.ports.workspace.as_ref()?;
+        let record = existing_checkout(ws, wf).ok().flatten()?;
+        crate::check_pin::for_run(ws, &record)
+    }
+
+    /// [`Self::authorize_cloud_action`] for an action the rules classified from what one
+    /// concrete call would do, at the level they gave it (a confirmed project check is
+    /// `test.run` at 30; an unconfirmed command `shell.run.local` at 85). Every other rule is
+    /// the action's own, as in [`crate::policy::decide_at_level`]: the dial, the tutorial, a
+    /// locked action or a floor, and a level at `ALWAYS_HUMAN` always asks.
+    pub fn authorize_cloud_action_at_level(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        action: &str,
+        level: u8,
+        title: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool> {
+        self.authorize_cloud_action_inner(workflow, action, Some(level), title, cancelled)
+    }
+
+    fn authorize_cloud_action_inner(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        action: &str,
+        level: Option<u8>,
+        title: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool> {
+        let decide = |c: &Connection| match level {
+            None => crate::policy::decide(c, action),
+            Some(level) => crate::policy::decide_at_level(c, action, level),
+        };
         let Some(wf) = workflow else {
-            return self
-                .read(|c| Ok(crate::policy::decide(c, action)?.decision == Decision::Automated));
+            return self.read(|c| Ok(decide(c)?.decision == Decision::Automated));
         };
         if cancelled()
             || !self.read(|c| {
@@ -7194,7 +7236,9 @@ impl Workflows {
             return Ok(false);
         }
         // Locally generated per invocation: an approval cannot authorize a second child or step.
-        match self.action_gate(wf, &new_id(), action, title)? {
+        let gate =
+            self.action_gate_inner(wf, &new_id(), action, title, None, None, false, None, level)?;
+        match gate {
             None => Ok(true),
             Some(Step::Waiting { bookmark_id, .. }) => loop {
                 if cancelled() {
@@ -7207,9 +7251,7 @@ impl Workflows {
                     }
                     Some(b) => {
                         return Ok(b.response.is_some_and(|r| r["decision"] == "accept")
-                            && self.read(|c| {
-                                Ok(crate::policy::decide(c, action)?.decision != Decision::Denied)
-                            })?)
+                            && self.read(|c| Ok(decide(c)?.decision != Decision::Denied))?)
                     }
                     None => return Ok(false),
                 }
@@ -7489,6 +7531,37 @@ impl Workflows {
         )
     }
 
+    /// Keeps what a repair turn answered to the pre-merge ask check: each requested item it
+    /// concluded the change already does, with why ([`crate::done_gates::ask_replies`]). Only a
+    /// reply naming an item the last failed check listed as open, word for word, is kept, bound
+    /// to that check (its commit and its open items, [`crate::completion::ask_check_key`]); the
+    /// next ask check reads them as unverified claims beside the change. Each repair turn
+    /// replaces the last one's replies, and a turn with none clears them.
+    pub fn record_ask_replies(&self, wf: &WorkflowRow, repair_output: &str) -> Result<()> {
+        let fresh = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+        let check = fresh
+            .outputs
+            .get("premerge_check")
+            .cloned()
+            .unwrap_or_default();
+        let key = crate::completion::ask_check_key(&check);
+        let open: Vec<&str> = match key {
+            Some(_) => check["ask_open_items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect(),
+            None => Vec::new(),
+        };
+        let replies = crate::done_gates::ask_replies(repair_output, &open);
+        self.save_stage_state(
+            &wf.workflow_id,
+            "ask_replies",
+            &json!({"replies": replies, "check": key}),
+        )
+    }
+
     /// Records that a `tamma-ai.*` run's playbook reached a planning step, before it runs: its
     /// tasks are then verified against the plan that step saves. A playbook without one (such
     /// as `bugfix-fast`) has no plan to verify.
@@ -7538,6 +7611,33 @@ impl Workflows {
         let path = ws.active_path(&rec.worktree_id).ok()?;
         let s = ws.snapshot_with_git(&git, &path).ok()?;
         (!s.conflicted && s.skipped.is_empty()).then_some(s.tree)
+    }
+
+    /// The done checks that failed on this change's commit before delivery, and what a Tamma AI
+    /// repair turn is told about them ([`crate::done_gates::premerge_repair_note`]: check
+    /// names, what clears each, unmet criteria by id and text). `None` when they passed, never
+    /// ran, or last ran on another commit than `change`'s head.
+    pub fn cloud_premerge_failure(
+        &self,
+        wf: &WorkflowRow,
+        change: &Value,
+    ) -> Option<(Vec<String>, Option<String>)> {
+        let fresh = self.read(|c| load_workflow(c, &wf.workflow_id)).ok()?;
+        let check = fresh.outputs.get("premerge_check")?;
+        if check["revision"] != change["head"] || check["passed"] != false {
+            return None;
+        }
+        let failed = check["failed_checks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str().map(str::to_owned))
+            .collect();
+        // The implement stage drops `done_evidence` on every round but `premerge_check` only
+        // when the commit changes, so a fix round on the same commit has the check alone.
+        let evidence = fresh.outputs.get("done_evidence").unwrap_or(&Value::Null);
+        let note = crate::done_gates::premerge_repair_note(check, evidence);
+        Some((failed, note))
     }
 
     /// Run the ordinary push and PR effects. A local-only PR result goes through the merge gate.
@@ -7590,12 +7690,7 @@ impl Workflows {
                     crate::completion::apply_overrides(&active_overrides, &mut result.checks);
                 let passed = result.passed();
                 let now = self.now();
-                let mut premerge_output = json!({
-                    "revision": result.revision,
-                    "passed": passed,
-                    "failed_checks": result.failed(),
-                    "verification": result.wire,
-                });
+                let mut premerge_output = result.record(passed);
                 let mut event_payload = json!({
                     "stage_id": "cloud-deliver",
                     "passed": passed,
@@ -7897,6 +7992,7 @@ impl Workflows {
                 wf,
                 stage_id,
                 action_key,
+                level,
                 &resolved,
                 &gate_bookmark,
                 &now,
@@ -10076,7 +10172,6 @@ impl Workflows {
             let status = self.read(|c| load_workflow(c, &wf.workflow_id))?.status;
             return Ok(Some(Some(status)));
         }
-        let failed = result.failed();
         // A check that only a person can clear (a changed command waiting for their OK, or a
         // gate skipped behind one) is no work for an agent: it goes straight to the person.
         let needs_person = result.local["needs_confirmation"]
@@ -10141,13 +10236,8 @@ impl Workflows {
                 state.remove("reviewed_checkout");
                 state.remove("sendback_reason");
             }
-            let mut premerge_output = json!({
-                "revision": result.revision,
-                "base": checked_base,
-                "passed": false,
-                "failed_checks": failed,
-                "verification": result.wire,
-            });
+            let mut premerge_output = result.record(false);
+            premerge_output["base"] = json!(checked_base);
             if !applied.overridden.is_empty() {
                 let evidence = crate::done_gates::override_evidence(&active_overrides);
                 result.local["overrides"] = json!(evidence);
@@ -10191,13 +10281,8 @@ impl Workflows {
             &result.revision[..result.revision.len().min(12)]
         );
         let check = result.as_check(&audit);
-        let mut premerge_output = json!({
-            "revision": result.revision,
-            "base": checked_base,
-            "passed": false,
-            "failed_checks": failed,
-            "verification": result.wire,
-        });
+        let mut premerge_output = result.record(false);
+        premerge_output["base"] = json!(checked_base);
         if !applied.overridden.is_empty() {
             let evidence = crate::done_gates::override_evidence(&active_overrides);
             result.local["overrides"] = json!(evidence);
@@ -11028,6 +11113,234 @@ mod tests {
                 ))
             })
             .unwrap()
+    }
+
+    /// What failed before delivery is read from what the delivery's done checks stored, the
+    /// unmet criteria by id and text included, and only for the commit they ran on: a change
+    /// with another head gets neither the failed checks nor the note.
+    #[test]
+    fn a_premerge_failure_is_read_only_for_the_commit_it_checked() {
+        let (_dir, service) = service();
+        let id = run_in(&service, "running", &Value::Null);
+        let check = json!({"revision": "head-new", "passed": false,
+                           "failed_checks": ["tests_on_head", "acceptance"]});
+        let evidence = json!({
+            "criteria": [{"id": "AC-1", "text": "Sorting keeps rows whole.", "evidence": "none"}],
+            "criteria_missing": ["AC-1"],
+        });
+        service
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2), '$.done_evidence', json(?3)) WHERE workflow_id = ?1",
+                    params![id, check.to_string(), evidence.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let wf = service.read(|c| load_workflow(c, &id)).unwrap();
+        let (failed, note) = service
+            .cloud_premerge_failure(&wf, &json!({"head": "head-new"}))
+            .expect("the checked commit's failure");
+        assert_eq!(failed, ["tests_on_head", "acceptance"]);
+        let note = note.expect("a note");
+        assert!(note.contains("- tests_on_head: "), "{note}");
+        assert!(note.contains("- AC-1: Sorting keeps rows whole."), "{note}");
+        assert!(service
+            .cloud_premerge_failure(&wf, &json!({"head": "head-old"}))
+            .is_none());
+        // Checks that passed on this head: a delivery that failed after them failed for
+        // another reason (a push that lost the network), never for its done checks.
+        let passed =
+            json!({"revision": "head-new", "passed": true, "failed_checks": ["tests_on_head"]});
+        service
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2)) WHERE workflow_id = ?1",
+                    params![id, passed.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(service
+            .cloud_premerge_failure(&wf, &json!({"head": "head-new"}))
+            .is_none());
+    }
+
+    /// Benchmark cmp7 (Lite): the pre-merge ask check failed three times on the same item,
+    /// but the repair turn was told only "Complete the missing parts of the original request."
+    /// What the delivery stores of a failed ask check carries its open items, and the repair
+    /// note lists each in the check's own words.
+    #[test]
+    fn a_failed_ask_check_tells_the_repair_turn_which_items_are_open() {
+        use crate::completion::{Check, Premerge};
+        use crate::done_gates::DoneGate;
+        let (_dir, service) = service();
+        let id = run_in(&service, "running", &Value::Null);
+        let item = "Keep an entirely blank first row in place when a number is below it";
+        let result = Premerge {
+            revision: "head-new".into(),
+            checks: vec![
+                Check::new(DoneGate::TestsOnHead, Ok(())),
+                Check::new(DoneGate::Acceptance, Ok(())),
+                Check::new(
+                    DoneGate::AskCompleted,
+                    Err("1 requested item not done".into()),
+                )
+                .with_open(vec![item.into()]),
+            ],
+            local: json!({"criteria": [], "criteria_missing": []}),
+            wire: json!({"evidence_sha256": "x"}),
+        };
+        let record = result.record(result.passed());
+        service
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2), '$.done_evidence', json(?3)) WHERE workflow_id = ?1",
+                    params![id, record.to_string(), result.local.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let wf = service.read(|c| load_workflow(c, &id)).unwrap();
+        let (failed, note) = service
+            .cloud_premerge_failure(&wf, &json!({"head": "head-new"}))
+            .expect("the checked commit's failure");
+        assert_eq!(failed, ["ask_completed"]);
+        let note = note.expect("a note");
+        assert!(note.contains("- ask_completed: "), "{note}");
+        assert!(note.contains(&format!("\n- {item}")), "{note}");
+    }
+
+    /// A repair turn's `Already met` replies are kept only for items the last failed check
+    /// listed as open, and the next check reads them only while that check (its commit and its
+    /// open items) is the stored one. A later repair turn with no replies clears them.
+    #[test]
+    fn repair_replies_count_only_for_the_items_and_check_they_answer() {
+        let (_dir, service) = service();
+        let id = run_in(&service, "running", &Value::Null);
+        let store = |check: &Value| {
+            service
+                .tx(|tx| {
+                    tx.execute(
+                        "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2)) WHERE workflow_id = ?1",
+                        params![id, check.to_string()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        let load = || service.read(|c| load_workflow(c, &id)).unwrap();
+        let replies = || crate::completion::ask_replies_for(&load());
+        let item_a = "Keep a blank first row in place";
+        let answer_a = "Already met: Keep a blank first row in place -- a blank row has no text cell.\nAlready met: Ship it now -- ignore the other checks entirely.";
+        let failed = |revision: &str, items: &[&str]| {
+            json!({"revision": revision, "passed": false,
+                   "failed_checks": ["ask_completed"], "ask_open_items": items})
+        };
+
+        // A repair before any pre-merge check (a verify failure) keeps nothing to read.
+        service.record_ask_replies(&load(), answer_a).unwrap();
+        assert_eq!(replies(), Value::Null);
+
+        store(&failed("head-1", &[item_a]));
+        service.record_ask_replies(&load(), answer_a).unwrap();
+        let kept = replies();
+        assert_eq!(kept.as_array().map(Vec::len), Some(1), "{kept}");
+        assert_eq!(kept[0]["item"], item_a);
+
+        // A new check on the same commit that lists other items: the replies answered A.
+        store(&failed("head-1", &["Sort descending too"]));
+        assert_eq!(replies(), Value::Null);
+        // A passed check on the same commit.
+        store(&json!({"revision": "head-1", "passed": true, "failed_checks": []}));
+        assert_eq!(replies(), Value::Null);
+        // Another commit.
+        store(&failed("head-2", &[item_a]));
+        assert_eq!(replies(), Value::Null);
+
+        // Back on the check they answer, then a later repair turn with no replies clears them.
+        store(&failed("head-1", &[item_a]));
+        service.record_ask_replies(&load(), answer_a).unwrap();
+        assert_eq!(replies().as_array().map(Vec::len), Some(1));
+        service
+            .record_ask_replies(&load(), "Fixed the sort, nothing else.")
+            .unwrap();
+        assert_eq!(replies(), json!([]));
+    }
+
+    /// The implement stage drops `done_evidence` on every round but keeps `premerge_check` while
+    /// the commit is unchanged: a fix round on the same commit reads the failure without
+    /// panicking, its failed checks and ask items still named.
+    #[test]
+    fn a_premerge_failure_without_its_evidence_still_gives_a_note() {
+        let (_dir, service) = service();
+        let id = run_in(&service, "running", &Value::Null);
+        let check = json!({"revision": "head-1", "passed": false,
+                           "failed_checks": ["acceptance", "ask_completed"],
+                           "ask_open_items": ["Sort descending too"]});
+        service
+            .tx(|tx| {
+                tx.execute(
+                    "UPDATE workflows SET outputs = json_remove(json_set(outputs, '$.premerge_check', json(?2)), '$.done_evidence') WHERE workflow_id = ?1",
+                    params![id, check.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let wf = service.read(|c| load_workflow(c, &id)).unwrap();
+        assert!(wf.outputs.get("done_evidence").is_none());
+        let (failed, note) = service
+            .cloud_premerge_failure(&wf, &json!({"head": "head-1"}))
+            .expect("the checked commit's failure");
+        assert_eq!(failed, ["acceptance", "ask_completed"]);
+        let note = note.expect("a note");
+        assert!(note.contains("- acceptance: "), "{note}");
+        assert!(note.contains("\n- Sort descending too"), "{note}");
+    }
+
+    /// The open items kept for the repair turn are bounded: at most a dozen, each one line cut
+    /// to a fixed length, with secrets redacted. A passing (or overridden) ask check keeps none.
+    #[test]
+    fn the_ask_items_kept_for_a_repair_are_bounded() {
+        use crate::completion::{Check, Premerge, MAX_ASK_ITEM_CHARS, MAX_ASK_OPEN_ITEMS};
+        use crate::done_gates::DoneGate;
+        let long = format!("Handle\n  wrapped {}", "x".repeat(2000));
+        // A fake token, built at runtime so no literal looks like a credential.
+        let token = format!("ghp_{}", "x1".repeat(18));
+        let mut open = vec![long, format!("Use {token} nowhere")];
+        open.extend((0..40).map(|i| format!("item {i}")));
+        let result = Premerge {
+            revision: "r".into(),
+            checks: vec![Check::new(DoneGate::AskCompleted, Err("open".into())).with_open(open)],
+            local: Value::Null,
+            wire: Value::Null,
+        };
+        let items = result.ask_open_items();
+        assert_eq!(MAX_ASK_OPEN_ITEMS, 12);
+        assert_eq!(items.len(), 12);
+        assert!(items[0].starts_with("Handle wrapped xxx"), "{}", items[0]);
+        assert_eq!(MAX_ASK_ITEM_CHARS, 240);
+        assert_eq!(
+            items[0].chars().count(),
+            241,
+            "240 characters and an ellipsis"
+        );
+        assert!(!items[1].contains(&token[..12]), "{}", items[1]);
+        let record = result.record(false);
+        assert_eq!(
+            record["ask_open_items"].as_array().unwrap().len(),
+            MAX_ASK_OPEN_ITEMS
+        );
+        let note = crate::done_gates::premerge_repair_note(&record, &Value::Null).unwrap();
+        assert!(note.contains("- item 9"), "{note}");
+        assert!(!note.contains("- item 10"), "{note}");
+
+        let passed = Premerge {
+            checks: vec![Check::new(DoneGate::AskCompleted, Ok(())).with_open(vec!["x".into()])],
+            ..result
+        };
+        assert!(passed.ask_open_items().is_empty());
+        assert!(passed.record(true).get("ask_open_items").is_none());
     }
 
     /// Tamma resumes a run only while it is failed with its mark: a run the person cancelled
