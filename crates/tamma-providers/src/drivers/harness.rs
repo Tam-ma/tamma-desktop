@@ -1054,11 +1054,24 @@ impl HarnessDriver {
                 ];
                 if let Some(t) = &req.native_thread_id {
                     a.push(format!("--resume={}", safe_token("native thread id", t)?));
+                } else if req.require_native_resume {
+                    return Err(ProviderError::new(
+                        ErrorKind::Unsupported,
+                        "native session resume requires a session id",
+                    )
+                    .with_code(crate::driver::ReasonCode::SessionNotResumed));
                 }
                 a.extend(["--".into(), prompt]);
                 a
             }
             TurnParser::CodexJsonl => {
+                if req.require_native_resume {
+                    return Err(ProviderError::new(
+                        ErrorKind::Unsupported,
+                        "Codex exec harness transport does not support native session resume",
+                    )
+                    .with_code(crate::driver::ReasonCode::SessionNotResumed));
+                }
                 vec![
                     "exec".into(),
                     "--json".into(),
@@ -1068,7 +1081,16 @@ impl HarnessDriver {
                     prompt,
                 ]
             }
-            TurnParser::None => Vec::new(),
+            TurnParser::None => {
+                if req.require_native_resume {
+                    return Err(ProviderError::new(
+                        ErrorKind::Unsupported,
+                        "this CLI harness transport does not support native session resume",
+                    )
+                    .with_code(crate::driver::ReasonCode::SessionNotResumed));
+                }
+                Vec::new()
+            }
         })
     }
 }
@@ -2306,5 +2328,55 @@ mod r19_findings {
         ] {
             assert_eq!(limit_kind(t), Some(ErrorKind::QuotaExhausted), "{t}");
         }
+    }
+
+    #[test]
+    fn cli_harness_require_native_resume_fails_closed_for_transports_without_resume() {
+        let mut req = TurnRequest::new("wf-1", "att-1", "gpt-6.2-astra", "DELTA_ONLY");
+        req.native_thread_id = Some("th-prior".into());
+        req.require_native_resume = true;
+
+        // CodexJsonl (`codex exec`) never passes native_thread_id -> must return SessionNotResumed.
+        let codex_driver = HarnessDriver::new(HarnessSpec::for_driver(&DriverKind::Codex));
+        let err = codex_driver
+            .turn_args(&req)
+            .expect_err("CodexJsonl CLI harness cannot natively resume");
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{err:?}");
+        assert_eq!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{err:?}"
+        );
+
+        // TurnParser::None ignores native_thread_id -> must return SessionNotResumed.
+        let mut none_spec = HarnessSpec::for_driver(&DriverKind::Codex);
+        none_spec.parser = TurnParser::None;
+        let none_driver = HarnessDriver::new(none_spec);
+        let err = none_driver
+            .turn_args(&req)
+            .expect_err("TurnParser::None CLI harness cannot natively resume");
+        assert_eq!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{err:?}"
+        );
+
+        // ClaudeJson passes `--resume=<id>` when present, and fails closed if id is missing.
+        let claude_driver = HarnessDriver::new(HarnessSpec::for_driver(&DriverKind::ClaudeAgent));
+        let args = claude_driver
+            .turn_args(&req)
+            .expect("ClaudeJson supports --resume=<id>");
+        assert!(args.iter().any(|a| a == "--resume=th-prior"), "{args:?}");
+
+        let mut missing_id = req;
+        missing_id.native_thread_id = None;
+        let err = claude_driver
+            .turn_args(&missing_id)
+            .expect_err("require_native_resume without native_thread_id must fail closed");
+        assert_eq!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{err:?}"
+        );
     }
 }

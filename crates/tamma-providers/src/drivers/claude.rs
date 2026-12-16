@@ -1309,6 +1309,13 @@ impl ClaudeDriver {
                 "forking requires a native session to fork from",
             ));
         }
+        if req.require_native_resume && resume.is_none() {
+            return Err(ProviderError::new(
+                ErrorKind::Unsupported,
+                "native session resume requires a session id",
+            )
+            .with_code(crate::driver::ReasonCode::SessionNotResumed));
+        }
         crate::driver::validate_restrictions(req.allowed_tools.as_deref(), req.max_turns)?;
         let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
         validate_servers(&servers)?;

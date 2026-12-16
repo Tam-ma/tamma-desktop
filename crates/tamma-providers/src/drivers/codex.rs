@@ -1640,7 +1640,24 @@ impl CodexDriver {
             ),
             other => other,
         }
-        .map_err(|e| call_error(method, e, conn))?;
+        .map_err(|e| {
+            let rpc_err = matches!(e, CallError::Rpc(_));
+            let mut pe = call_error(method, e, conn);
+            if method == "thread/resume"
+                && req.require_native_resume
+                && rpc_err
+                && !matches!(
+                    pe.kind,
+                    ErrorKind::AuthExpired
+                        | ErrorKind::RateLimited
+                        | ErrorKind::QuotaExhausted
+                        | ErrorKind::Cancelled
+                )
+            {
+                pe.code = Some(crate::driver::ReasonCode::SessionNotResumed);
+            }
+            pe
+        })?;
         let id = v
             .pointer("/thread/id")
             .and_then(Value::as_str)
@@ -1905,11 +1922,24 @@ impl CodexDriver {
             return Err(ProviderError::unsupported(
                 "forking requires a native session to fork from",
             ));
+        } else if req.require_native_resume {
+            return Err(ProviderError::new(
+                ErrorKind::Unsupported,
+                "native session resume requires a session id",
+            )
+            .with_code(crate::driver::ReasonCode::SessionNotResumed));
         }
         validate_servers(&merge_servers(&ctx.mcp_servers, &req.mcp_servers))?;
         for attempt in 0..2 {
             let mut conn = match self.acquire(ctx, &exec.cancel)? {
                 Acquire::Ready(c) => c,
+                Acquire::NoAppServer(_) if req.require_native_resume => {
+                    return Err(ProviderError::new(
+                        ErrorKind::Unsupported,
+                        "Codex session could not be resumed because app-server is unavailable",
+                    )
+                    .with_code(crate::driver::ReasonCode::SessionNotResumed));
+                }
                 Acquire::NoAppServer(_)
                     if transport == CodexTransport::Auto && !req.fork_session =>
                 {
@@ -2003,6 +2033,13 @@ impl CodexDriver {
             return Err(ProviderError::unsupported(
                 "native session fork needs the Codex app-server transport",
             ));
+        }
+        if req.require_native_resume {
+            return Err(ProviderError::new(
+                ErrorKind::Unsupported,
+                "Codex exec transport does not support native session resume",
+            )
+            .with_code(crate::driver::ReasonCode::SessionNotResumed));
         }
         let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
         validate_servers(&servers)?;

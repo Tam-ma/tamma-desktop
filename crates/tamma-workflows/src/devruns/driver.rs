@@ -3575,6 +3575,7 @@ impl Workflows {
         let reply = match reply {
             Ok(reply) => reply,
             Err(e) if e.outcome_unknown => {
+                self.clear_last_stage_session(row)?;
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::Conflict,
                     RECONCILE_TURN,
@@ -3582,8 +3583,10 @@ impl Workflows {
                 ));
             }
             // The daemon is stopping: nothing is counted or recorded, and no new turn starts
-            // here; the step runs after the restart.
+            // here; the step runs after the restart. Clear any stored same-stage session so the
+            // retry after restart starts fresh rather than reusing an interrupted turn's session.
             Err(e) if e.reason.as_deref() == Some(crate::ports::DAEMON_STOPPING) => {
+                self.clear_last_stage_session(row)?;
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::Conflict,
                     crate::ports::DAEMON_STOPPING,
@@ -3933,6 +3936,21 @@ impl Workflows {
             .dev_agent
             .as_ref()
             .is_some_and(|a| a.is_stopping())
+    }
+
+    /// Clears `last_stage_session` for the active step without touching attempt counts.
+    fn clear_last_stage_session(&self, row: &DevRunRow) -> Result<()> {
+        self.tx(|tx| {
+            let r = store::load(tx, &row.run_id)?;
+            if r.status != status::ACTIVE || r.step_seq != row.step_seq {
+                return Ok(());
+            }
+            let mut facts = store::data(tx, &row.run_id)?.facts;
+            if facts.last_stage_session.take().is_some() {
+                store::save_facts(tx, &row.run_id, &facts)?;
+            }
+            Ok(())
+        })
     }
 
     /// Counts a stopped turn of the row's step. `true`: the step may run again uncounted (a

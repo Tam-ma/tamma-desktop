@@ -3310,3 +3310,128 @@ fn acp_require_native_resume_fails_closed_without_load_session_never_opens_sessi
     drop(driver);
     launcher.join();
 }
+
+#[test]
+fn acp_without_load_session_still_sends_prompt_when_require_native_resume_is_false() {
+    // Non-strict callers (such as Implementer::implement report-repair) keep their existing
+    // behavior on a restarted ACP without `loadSession`: open `session/new` and deliver the prompt.
+    let f = fixture("antigravity", json!({}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        let _ = acp_handshake(&a, json!({"loadSession": false}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-new-report"}));
+        let set_model = a.expect("session/set_model");
+        assert_eq!(set_model["params"]["modelId"], "gemini-3-flash");
+        a.reply(&set_model, json!({}));
+        let p = a.expect("session/prompt");
+        assert_eq!(p["params"]["sessionId"], "s-new-report");
+        a.notify(
+            "session/update",
+            update(
+                "s-new-report",
+                json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": r#"{"changed_files":["a.js"],"summary":"Done"}"#}}),
+            ),
+        );
+        a.reply(&p, json!({"stopReason": "end_turn"}));
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::Antigravity, &launcher);
+    let (_sink, exec) = collecting();
+    let mut req = turn("gemini-3-flash", "Return ONLY the JSON report");
+    req.native_thread_id = Some("s-prior-session".into());
+    req.require_native_resume = false;
+    let out = driver.run_turn_streaming(&f.ctx, &req, &exec).expect(
+        "non-strict caller should still run report-repair prompt on ACP without loadSession",
+    );
+    assert!(out.output.contains("Done"), "{}", out.output);
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn codex_auto_require_native_resume_fails_closed_when_app_server_exits_never_falls_back_to_exec() {
+    // Auto transport: app-server exits before `initialize` -> `Acquire::NoAppServer`.
+    // With `require_native_resume = true`, CodexDriver MUST return `SessionNotResumed`
+    // BEFORE falling back to `codex exec`, so a delta prompt is never sent to a fresh process.
+    let f = fixture("codex", json!({}));
+    let launcher = MockLauncher::with(vec![script(drop)]);
+    let driver = codex(&launcher);
+    let (_sink, exec) = collecting();
+    let mut req = turn("gpt-6.2-astra", "DELTA_ONLY_PROMPT");
+    req.native_thread_id = Some("th-prior".into());
+    req.require_native_resume = true;
+    let err = driver
+        .run_turn_streaming(&f.ctx, &req, &exec)
+        .expect_err("must return SessionNotResumed rather than falling back to codex exec");
+    assert_eq!(err.kind, ErrorKind::Unsupported, "{err:?}");
+    assert_eq!(
+        err.code,
+        Some(tamma_providers::driver::ReasonCode::SessionNotResumed),
+        "{err:?}"
+    );
+    assert_eq!(
+        launcher.launches().len(),
+        1,
+        "must never launch a second `codex exec` process after app-server fails"
+    );
+    assert!(
+        !launcher.launches()[0].args.iter().any(|a| a == "exec"),
+        "only app-server probe should have launched: {:?}",
+        launcher.launches()[0].args
+    );
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn codex_exec_require_native_resume_fails_closed_without_launching() {
+    let f = fixture("codex", json!({"transport": "exec"}));
+    let launcher = MockLauncher::with(vec![]);
+    let driver = codex(&launcher);
+    let (_sink, exec) = collecting();
+    let mut req = turn("gpt-6.2-astra", "DELTA_ONLY_PROMPT");
+    req.native_thread_id = Some("th-prior".into());
+    req.require_native_resume = true;
+    let err = driver
+        .run_turn_streaming(&f.ctx, &req, &exec)
+        .expect_err("codex exec does not support native resume");
+    assert_eq!(err.kind, ErrorKind::Unsupported, "{err:?}");
+    assert_eq!(
+        err.code,
+        Some(tamma_providers::driver::ReasonCode::SessionNotResumed),
+        "{err:?}"
+    );
+    assert!(
+        launcher.launches().is_empty(),
+        "must fail closed before launching codex exec"
+    );
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn codex_thread_resume_rpc_error_returns_session_not_resumed_when_strict() {
+    let f = fixture("codex", json!({}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        let resume = a.expect("thread/resume");
+        assert_eq!(resume["params"]["threadId"], "th-missing");
+        a.fail(&resume, -32000, "thread not found");
+        a.wait_eof();
+    })]);
+    let driver = codex(&launcher);
+    let (_sink, exec) = collecting();
+    let mut req = turn("gpt-6.2-astra", "DELTA_ONLY_PROMPT");
+    req.native_thread_id = Some("th-missing".into());
+    req.require_native_resume = true;
+    let err = driver
+        .run_turn_streaming(&f.ctx, &req, &exec)
+        .expect_err("strict thread/resume failure must report SessionNotResumed");
+    assert_eq!(
+        err.code,
+        Some(tamma_providers::driver::ReasonCode::SessionNotResumed),
+        "{err:?}"
+    );
+    drop(driver);
+    launcher.join();
+}

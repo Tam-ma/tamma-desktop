@@ -1467,6 +1467,13 @@ impl ExtraHarnessDriver {
                 ctx.instance.driver
             )));
         }
+        if req.require_native_resume && req.native_thread_id.is_none() {
+            return Err(ProviderError::new(
+                ErrorKind::Unsupported,
+                "native session resume requires a session id",
+            )
+            .with_code(crate::driver::ReasonCode::SessionNotResumed));
+        }
         let mut env = Vec::new();
         let mut mcp_file = None;
         let (program, args, opening, codec) = match self.harness {

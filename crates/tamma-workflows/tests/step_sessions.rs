@@ -173,6 +173,90 @@ fn every_workflow_step_starts_a_fresh_session_and_the_report_resumes_the_edits()
         report.native_thread_id.is_some(),
         "the report resumes the edits' session"
     );
+    assert!(
+        !report.require_native_resume,
+        "report-repair must not set require_native_resume (strict resume is exact_session_resume only)"
+    );
+}
+
+#[test]
+fn implement_report_repair_keeps_require_native_resume_false_and_recovers_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = ScriptedFactory::new();
+    let mut config = HubConfig::new(dir.path().join("providers"));
+    config.factory = factory.clone();
+    config.clock = Arc::new(SystemClock);
+    config.ambient = AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+    let hub = Arc::new(
+        ProviderHub::open(
+            config,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    hub.register(spec(json!({
+        "instance_id": "a", "driver": "claude", "account": "a@example.com",
+        "account_home": "isolated", "display_name": "Tool", "models": ["m"],
+    })))
+    .unwrap();
+    hub.set_chain(spec(json!({"chain": {
+        "id": "implementer", "scope": {"role": "implementer"},
+        "entries": [{"instance_id": "a", "model": "m"}],
+    }})))
+    .unwrap();
+    // Turn 1 returns plain prose (unreadable as JSON), triggering the report-repair follow-up.
+    // Turn 2 returns the repaired JSON report.
+    factory.account("a").next_turn(spec(json!({
+        "output": "Edited src/move.js.",
+        "native_thread_id": "s-impl",
+    })));
+    factory.account("a").next_turn(spec(json!({
+        "output": r#"{"changed_files":["src/move.js"],"summary":"Added move endpoint"}"#,
+        "native_thread_id": "s-impl",
+    })));
+
+    let turns = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
+    let agent = HubAgent::new(hub, turns);
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let worktree = tamma_core::paths::canonicalize(&worktree).unwrap();
+
+    let report = agent
+        .implement(&ImplementRequest {
+            stage_id: None,
+            approval_policy: Default::default(),
+            project_id: "proj".into(),
+            workflow_id: WF.into(),
+            worktree_path: worktree,
+            phase: ImplementPhase::Green,
+            plan: json!({"summary": "Plan."}),
+            test_spec: None,
+            design_brief: None,
+            diagnosis: None,
+            attempt: 0,
+            role_prompt: None,
+            context: Vec::new(),
+            requirements: None,
+            checks: None,
+            open_review: None,
+            env_facts: None,
+            person_notes: Vec::new(),
+        })
+        .unwrap();
+
+    assert!(!report.derived, "report-repair must recover real report");
+    assert_eq!(report.summary, "Added move endpoint");
+    assert_eq!(report.changed_files, vec!["src/move.js"]);
+
+    let requests = factory.account("a").requests();
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+    assert!(requests[1].input.contains("Return ONLY the JSON report"));
+    assert!(requests[1].native_thread_id.is_some());
+    assert!(
+        !requests[1].require_native_resume,
+        "report-repair must leave require_native_resume=false so ACP without loadSession still runs it"
+    );
 }
 
 #[test]

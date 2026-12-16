@@ -9074,7 +9074,7 @@ impl ProviderHub {
                     max_output_tokens: spec.max_output_tokens,
                     mcp_servers: spec.mcp_servers.clone(),
                     fork_session: false,
-                    require_native_resume: spec.required_session.is_some(),
+                    require_native_resume: spec.exact_session_resume,
                     allowed_tools: spec.allowed_tools.clone(),
                     max_turns: spec.max_turns,
                     options,
@@ -9379,7 +9379,7 @@ impl ProviderHub {
                     return Ok(v);
                 }
                 Err(mut err) => {
-                    if spec.required_session.is_some()
+                    if spec.exact_session_resume
                         && !tool_activity
                         && err.code == Some(crate::driver::ReasonCode::SessionNotResumed)
                     {

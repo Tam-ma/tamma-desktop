@@ -12348,6 +12348,93 @@ fn stopped_same_stage_retry_clears_last_stage_session_and_restarts_fresh() {
     );
 }
 
+/// Regression test (#853 Finding 2): when a same-stage retry is interrupted by daemon shutdown
+/// (`DAEMON_STOPPING`), `last_stage_session` is cleared before returning so that reopening and
+/// resuming starts the third RED call fresh (`[None, Some(prior), None]`), never reusing the
+/// interrupted retry's session.
+#[test]
+fn daemon_stopping_on_red_retry_clears_last_stage_session_before_reopen_resume() {
+    const EXISTING: &str = "test('existing_ok', () => {});\n";
+    const NEW_RED: &str = "test('ac1_move', () => {});\n";
+    const BASELINE_OUT: &str =
+        "test existing_ok ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored;\n";
+    const RED_OLD_BROKE_OUT: &str = "test existing_ok ... FAILED\ntest ac1_move ... FAILED\n\nfailures:\n    existing_ok\n    ac1_move\n\ntest result: FAILED. 0 passed; 2 failed; 0 ignored;\n";
+    const RED_OK_OUT: &str = "test existing_ok ... ok\ntest ac1_move ... FAILED\n\nfailures:\n    ac1_move\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored;\n";
+    const PASS2_OUT: &str =
+        "test existing_ok ... ok\ntest ac1_move ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored;\n";
+
+    let f = fx();
+    let wf = f.open();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/existing.test.js"), EXISTING).unwrap();
+    git(&f.repo, &["add", "-A"]);
+    git(&f.repo, &["commit", "-q", "--no-verify", "-m", "existing"]);
+
+    design_ok(&f.agent);
+    // Red 1 breaks an existing test (`old_test_broke`), recording `last_stage_session`.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red 1.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/move.test.js", NEW_RED)],
+    );
+    // Red 2 attempts to resume Red 1's session, then is interrupted by daemon shutdown.
+    f.agent.fail(
+        Kind::Coding,
+        coding::RED,
+        tamma_workflows::ports::PortError {
+            reason: Some(tamma_workflows::ports::DAEMON_STOPPING.into()),
+            ..tamma_workflows::ports::PortError::fatal("Tamma is stopping")
+        },
+    );
+    f.runner.push(0, BASELINE_OUT);
+    f.runner.push(101, RED_OLD_BROKE_OUT);
+    f.runner.push(0, BASELINE_OUT);
+
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    assert_eq!(wf.devrun_drive(&id).unwrap(), "active");
+    drop(wf);
+
+    // Reopen Workflows (simulating daemon restart) and resume the run.
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red 3.", "checks": ok_checks_coding(coding::RED)}),
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(101, RED_OK_OUT);
+    f.runner.push(0, PASS2_OUT);
+    f.runner.push(0, PASS2_OUT);
+    f.runner.push(0, PASS2_OUT);
+
+    wf.devruns_resume(json!({})).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed");
+
+    let reds: Vec<_> = f
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == coding::RED)
+        .collect();
+    assert_eq!(
+        reds.len(),
+        3,
+        "expected initial + DAEMON_STOPPING retry + fresh post-restart rerun"
+    );
+    assert!(reds[0].resume_session.is_none());
+    assert!(
+        reds[1].resume_session.is_some(),
+        "second RED call (before DAEMON_STOPPING) should carry prior session"
+    );
+    assert!(
+        reds[2].resume_session.is_none(),
+        "third RED call (after DAEMON_STOPPING + reopen) must start fresh, not reuse prior session: {:?}",
+        reds[2].resume_session
+    );
+}
+
 /// Combined stacked test (#851 + #853): remote restore -> resumed GREEN -> `red_review`.
 /// On a `brain` coding run, GREEN attempt 1 edits an existing tracked test without a reason
 /// (rejected); Desktop restores the tracked test before GREEN attempt 2; GREEN attempt 2
