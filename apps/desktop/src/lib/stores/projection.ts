@@ -1393,7 +1393,6 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const health = orc ? providerHealthText(p["providerHealth"]) : null;
       // A Tamma AI run paused on a question: the thread answers it under this note.
       const brainRunId = orc && str(p, "kind") === "tamma_ai.waiting" ? str(p, "runId") : null;
-      if (brainRunId) effects.push({ type: "brain.waits.refresh" });
       pushThread(state, projectId, {
         kind: "message",
         id,
@@ -2693,6 +2692,17 @@ export function applyStoredEvents(
       // An account's harness started or stopped hiding Tamma's tools (#677).
       ev.type === "PROVIDER.ACCOUNT.TOOLS_HIDDEN" ||
       (ev.type === "ORC.MESSAGE.APPENDED" && (ev.payload as Payload | undefined)?.["kind"] === "provider.health");
+    if (
+      !suppressTransients &&
+      ev.type === "ORC.MESSAGE.APPENDED" &&
+      ev.payload &&
+      typeof ev.payload === "object" &&
+      (ev.payload as Payload)["kind"] === "tamma_ai.waiting" &&
+      str(ev.payload as Payload, "runId") &&
+      !effects.some((e) => e.type === "brain.waits.refresh")
+    ) {
+      effects.push({ type: "brain.waits.refresh" });
+    }
     if (!suppressTransients && limitsChanged && !effects.some((e) => e.type === "limits.read")) effects.push({type: "limits.read"});
   }
   if (suppressTransients) {

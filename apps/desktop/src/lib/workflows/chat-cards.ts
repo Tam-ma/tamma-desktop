@@ -155,6 +155,8 @@ function waitsSince(row: ChatRow, brainWaits: readonly BrainWait[], now: number)
   return itemAwaitsPerson(row) ? row.at : -Infinity;
 }
 
+export type WaitingRow = { id: string; since: number; onlyWhenAtBottom?: boolean };
+
 /**
  * The rows waiting on the person and when each started to wait, oldest first (ties in thread
  * order). The chat brings a row into view when it newly appears here or waits again later: a
@@ -164,12 +166,14 @@ export function waitingRows(
   rows: readonly ChatRow[],
   brainWaits: readonly BrainWait[] = [],
   now = Date.now(),
-): { id: string; since: number }[] {
+): WaitingRow[] {
   return rows
     .flatMap((row, index) => {
       const since = waitsSince(row, brainWaits, now);
-      return since > -Infinity ? [{ id: row.id, since, index }] : [];
+      if (since <= -Infinity) return [];
+      const onlyWhenAtBottom = row.kind === "message" && row.brainRunId ? true : undefined;
+      return [{ id: row.id, since, index, ...(onlyWhenAtBottom ? { onlyWhenAtBottom } : {}) }];
     })
     .sort((a, b) => a.since - b.since || a.index - b.index)
-    .map(({ id, since }) => ({ id, since }));
+    .map(({ id, since, onlyWhenAtBottom }) => ({ id, since, ...(onlyWhenAtBottom ? { onlyWhenAtBottom } : {}) }));
 }

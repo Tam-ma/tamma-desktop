@@ -1599,6 +1599,7 @@ impl BrainService {
             .iter()
             .filter(|c| c.status == status::COMPLETED)
             .count());
+        v["has_waiting_descendant"] = json!(self.has_waiting_descendant(&r.run_id));
         Ok(v)
     }
 
@@ -1648,7 +1649,72 @@ impl BrainService {
             .collect()
     }
 
-    /// `brain.run.pending`: the questions and approvals a run (or one of its child runs) is
+    /// Returns true when `run_id` has `ancestor_id` in its `parent_run_id` chain.
+    /// Bounded by `MAX_WORKFLOW_DEPTH` so corrupted parent cycles cannot loop.
+    fn is_descendant_of(&self, run_id: &str, ancestor_id: &str) -> bool {
+        if run_id == ancestor_id {
+            return false;
+        }
+        let mut cur = run_id.to_owned();
+        for _ in 0..=limits::MAX_WORKFLOW_DEPTH {
+            let Some(parent) = self
+                .store
+                .run(&cur)
+                .ok()
+                .flatten()
+                .and_then(|r| r.parent_run_id)
+            else {
+                return false;
+            };
+            if parent == ancestor_id {
+                return true;
+            }
+            if parent == cur {
+                return false;
+            }
+            cur = parent;
+        }
+        false
+    }
+
+    /// True when any descendant of `root_id` currently awaits a human answer — either via a live
+    /// in-memory wait or a persisted descendant row in `awaiting_human`.
+    fn has_waiting_descendant(&self, root_id: &str) -> bool {
+        if self
+            .waits
+            .all()
+            .iter()
+            .any(|w| self.is_descendant_of(&w.run_id, root_id))
+        {
+            return true;
+        }
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(root_id.to_owned());
+        let mut frontier = vec![root_id.to_owned()];
+        for _ in 0..=limits::MAX_WORKFLOW_DEPTH {
+            if frontier.is_empty() {
+                break;
+            }
+            let mut next = Vec::new();
+            for parent in frontier {
+                let Ok(children) = self.store.runs(100, Some(&parent)) else {
+                    continue;
+                };
+                for child in children {
+                    if child.status == status::AWAITING_HUMAN {
+                        return true;
+                    }
+                    if seen.insert(child.run_id.clone()) {
+                        next.push(child.run_id);
+                    }
+                }
+            }
+            frontier = next;
+        }
+        false
+    }
+
+    /// `brain.run.pending`: the questions and approvals a run (or any descendant run) is
     /// waiting on, or those of every paused run. Memory only; never stored.
     pub fn run_pending(&self, p: RunPendingParams) -> BrainResult<Value> {
         let Some(run_id) = p.run_id else {
@@ -1659,10 +1725,13 @@ impl BrainService {
             .store
             .run(&run_id)?
             .ok_or_else(|| BrainClientError::NotFound(format!("brain run `{run_id}`")))?;
-        let children = self.store.runs(100, Some(&r.run_id))?;
-        let mut ids = vec![r.run_id.as_str()];
-        ids.extend(children.iter().map(|c| c.run_id.as_str()));
-        let pending = self.attach_root_ids(self.waits.pending(&ids));
+        let matching: Vec<_> = self
+            .waits
+            .all()
+            .into_iter()
+            .filter(|w| w.run_id == r.run_id || self.is_descendant_of(&w.run_id, &r.run_id))
+            .collect();
+        let pending = self.attach_root_ids(matching);
         Ok(json!({
             "run_id": r.run_id,
             "status": r.status,
