@@ -2594,6 +2594,7 @@ fn collect_console_errors(
         cursor.network_unsynced = false;
     }
 
+    let mut favicon_404_network_count = 0usize;
     let mut failed_network: Vec<FailedNetworkEntry> = raw_network
         .iter()
         .filter_map(|n| {
@@ -2605,8 +2606,10 @@ fn collect_console_errors(
             if status < 400 {
                 return None;
             }
-            // Ignore automatic browser /favicon.ico 404 probes on local dev servers.
+            // Ignore automatic browser /favicon.ico 404 probes on local dev servers, while
+            // counting them so a matching URL-less 404 console entry is also dropped.
             if tamma_computer_use::browser::backend::is_favicon_ico_url(raw_url) && status == 404 {
+                favicon_404_network_count = favicon_404_network_count.saturating_add(1);
                 return None;
             }
             let method = n["method"].as_str().unwrap_or("GET").to_owned();
@@ -2637,6 +2640,21 @@ fn collect_console_errors(
                 .map(strip_url_credentials);
             let inline_urls = extract_inline_urls(text);
             let status_hint = extract_http_error_status(text);
+            // Never report automatic browser /favicon.ico 404 probes as findings.
+            if status_hint == Some(404) || text.contains("404") {
+                let explicit_favicon = entry_url
+                    .as_deref()
+                    .is_some_and(tamma_computer_use::browser::backend::is_favicon_ico_url);
+                let inline_only_favicon = entry_url.is_none()
+                    && !inline_urls.is_empty()
+                    && inline_urls
+                        .iter()
+                        .all(|u| tamma_computer_use::browser::backend::is_favicon_ico_url(u));
+                if explicit_favicon || inline_only_favicon {
+                    favicon_404_network_count = favicon_404_network_count.saturating_sub(1);
+                    return None;
+                }
+            }
             Some(ParsedConsoleError {
                 text,
                 entry_url,
@@ -2737,9 +2755,11 @@ fn collect_console_errors(
         }
     }
 
+    let network_in_sync = !was_network_unsynced && !network_read_failed && reached_network_end;
+    let mut blocking_added = 0usize;
     for (idx, item) in parsed.iter().enumerate() {
-        let message = if let Some(clean_url) = item.entry_url.as_deref() {
-            if let Some(net_idx) = matched_net[idx] {
+        if let Some(clean_url) = item.entry_url.as_deref() {
+            let message = if let Some(net_idx) = matched_net[idx] {
                 let net = &failed_network[net_idx];
                 if item.text.contains(clean_url) {
                     format!("[{state}] console error: {}", item.text)
@@ -2753,10 +2773,12 @@ fn collect_console_errors(
                 format!("[{state}] console error: {}", item.text)
             } else {
                 format!("[{state}] console error: {} — {clean_url}", item.text)
-            }
+            };
+            push_finding(out, "console_errors", "blocking", message);
+            blocking_added += 1;
         } else if let Some(net_idx) = matched_net[idx] {
             let net = &failed_network[net_idx];
-            if item.status_hint == Some(net.status) {
+            let message = if item.status_hint == Some(net.status) {
                 format!(
                     "[{state}] console error: {} — {} {}",
                     item.text, net.method, net.url
@@ -2766,14 +2788,34 @@ fn collect_console_errors(
                     "[{state}] console error: {} — {} {} ({})",
                     item.text, net.method, net.url, net.status
                 )
+            };
+            push_finding(out, "console_errors", "blocking", message);
+            blocking_added += 1;
+        } else if item.inline_urls.is_empty()
+            && item.status_hint == Some(404)
+            && is_network_console_message(item.text)
+        {
+            if network_in_sync && favicon_404_network_count > 0 {
+                favicon_404_network_count -= 1;
+                continue;
             }
+            push_finding(
+                out,
+                "console_errors",
+                "warning",
+                format!("[{state}] console error: {} — URL unknown", item.text),
+            );
         } else {
-            format!("[{state}] console error: {}", item.text)
-        };
-
-        push_finding(out, "console_errors", "blocking", message);
+            push_finding(
+                out,
+                "console_errors",
+                "blocking",
+                format!("[{state}] console error: {}", item.text),
+            );
+            blocking_added += 1;
+        }
     }
-    parsed.len()
+    blocking_added
 }
 
 fn capture_and_save(
@@ -4728,7 +4770,16 @@ mod rev580r6 {
             &mut cursor,
             &mut findings,
         );
-        assert_eq!(added_transient, 1);
+        assert_eq!(
+            added_transient, 0,
+            "URL-less 404 without network correlation must be a non-blocking warning"
+        );
+        let transient_finding = findings.last().expect("warning finding recorded");
+        assert_eq!(transient_finding.severity, "warning");
+        assert_eq!(
+            transient_finding.message,
+            "[transient] console error: Failed to load resource: the server responded with a status of 404 (Not Found) — URL unknown"
+        );
         assert_eq!(cursor.seen_console, 4);
         assert_eq!(
             cursor.seen_failed_network, 4,
@@ -4780,10 +4831,19 @@ mod rev580r6 {
             &mut cursor,
             &mut recovery_findings,
         );
-        assert_eq!(added_recovery, 1);
+        assert_eq!(
+            added_recovery, 0,
+            "unsynced URL-less 404 must be a non-blocking warning"
+        );
         assert_eq!(cursor.seen_console, 5);
         assert_eq!(cursor.seen_failed_network, 6);
         assert!(!cursor.network_unsynced);
+        assert_eq!(recovery_findings[0].severity, "warning");
+        assert!(
+            recovery_findings[0].message.contains("URL unknown"),
+            "unknown-URL 404 warning should say URL unknown: {}",
+            recovery_findings[0].message
+        );
         assert!(
             !recovery_findings[0].message.contains("old-stale.js"),
             "stale response from failed read must not misattribute on recovery: {}",
@@ -4990,6 +5050,134 @@ mod rev580r6 {
         assert!(
             !overflow_cursor.network_unsynced,
             "must clear unsynced once pagination drains to the end"
+        );
+    }
+
+    #[test]
+    fn collect_console_errors_drops_favicon_404_and_warns_on_unknown_url_404() {
+        use tamma_computer_use::browser::backend::{ConsoleEntry, NetworkEntry};
+        use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
+        use tamma_computer_use::{
+            memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        let mut cfg = RuntimeConfig::new(tmp.path().join("native"));
+        let mut backends = Backends::platform_default();
+        backends.browser = vec![Arc::new(fake.clone())];
+        cfg.backends = backends;
+        cfg.clock = Arc::new(ManualClock::new(0));
+        let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+        let session = rt
+            .browser
+            .open_headless_session("t-fav", Some("http://127.0.0.1:4173/".into()))
+            .unwrap();
+
+        // 1. Explicit, inline, and network-paired /favicon.ico 404s never become findings.
+        fake.set_console(vec![
+            ConsoleEntry {
+                level: "error".into(),
+                text:
+                    "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                        .into(),
+                url: Some("http://127.0.0.1:4173/favicon.ico".into()),
+            },
+            ConsoleEntry {
+                level: "error".into(),
+                text: "Failed to load http://127.0.0.1:4173/favicon.ico?v=1 (404)".into(),
+                url: None,
+            },
+            ConsoleEntry {
+                level: "error".into(),
+                text:
+                    "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                        .into(),
+                url: None,
+            },
+        ]);
+        fake.set_network(vec![
+            NetworkEntry {
+                method: "GET".into(),
+                url: "http://127.0.0.1:4173/favicon.ico".into(),
+                status: 404,
+                resource_type: "other".into(),
+                request_headers: Vec::new(),
+            },
+            NetworkEntry {
+                method: "GET".into(),
+                url: "http://127.0.0.1:4173/favicon.ico?v=1".into(),
+                status: 404,
+                resource_type: "other".into(),
+                request_headers: Vec::new(),
+            },
+            NetworkEntry {
+                method: "GET".into(),
+                url: "http://127.0.0.1:4173/favicon.ico".into(),
+                status: 404,
+                resource_type: "other".into(),
+                request_headers: Vec::new(),
+            },
+        ]);
+        let mut cursor = ConsoleErrorCursor::default();
+        let mut findings = Vec::new();
+        let blocking = collect_console_errors(
+            &rt.browser,
+            "t-fav",
+            &session.session_id,
+            "initial",
+            &mut cursor,
+            &mut findings,
+        );
+        assert_eq!(blocking, 0, "favicon 404s must not count as blocking");
+        assert!(
+            findings.is_empty(),
+            "favicon 404s must never produce findings: {findings:?}"
+        );
+
+        // 2. A URL-less console 404 with no matching network entry becomes a non-blocking
+        //    warning saying the URL is unknown, while a URL-less 500 stays blocking.
+        let mut console_entries = vec![
+            ConsoleEntry {
+                level: "error".into(),
+                text: "e0".into(),
+                url: None,
+            };
+            3
+        ];
+        console_entries.push(ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                .into(),
+            url: None,
+        });
+        console_entries.push(ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: the server responded with a status of 500 (Internal Server Error)"
+                .into(),
+            url: None,
+        });
+        fake.set_console(console_entries);
+        let mut unknown_findings = Vec::new();
+        let blocking_next = collect_console_errors(
+            &rt.browser,
+            "t-fav",
+            &session.session_id,
+            "after-click",
+            &mut cursor,
+            &mut unknown_findings,
+        );
+        assert_eq!(blocking_next, 1, "only the 500 should count as blocking");
+        assert_eq!(unknown_findings.len(), 2, "{unknown_findings:?}");
+        assert_eq!(unknown_findings[0].severity, "warning");
+        assert_eq!(
+            unknown_findings[0].message,
+            "[after-click] console error: Failed to load resource: the server responded with a status of 404 (Not Found) — URL unknown"
+        );
+        assert_eq!(unknown_findings[1].severity, "blocking");
+        assert_eq!(
+            unknown_findings[1].message,
+            "[after-click] console error: Failed to load resource: the server responded with a status of 500 (Internal Server Error)"
         );
     }
 }

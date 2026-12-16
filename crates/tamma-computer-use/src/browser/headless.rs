@@ -29,6 +29,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const NAV_TIMEOUT: Duration = Duration::from_secs(25);
 const SHUTDOWN_CDP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PENDING_REQUEST_METHODS: usize = 1024;
+const MAX_RECENT_FAILED_URLS: usize = 256;
 
 /// Environment variable to override the Chromium / Chrome binary path.
 pub const HEADLESS_BROWSER_ENV: &str = "TAMMA_HEADLESS_BROWSER";
@@ -347,20 +348,37 @@ impl Drop for ChromeProcessGuard {
 #[derive(Debug, Default)]
 struct RequestMethodTracker {
     next_seq: u64,
-    methods: HashMap<String, (u64, String)>,
+    methods: HashMap<String, (u64, String, Option<String>)>,
     order: VecDeque<(u64, String)>,
+    next_failed_seq: u64,
+    recent_failed_urls: HashMap<String, (u64, String)>,
+    failed_order: VecDeque<(u64, String)>,
 }
 
 impl RequestMethodTracker {
+    #[cfg(test)]
     fn record(&mut self, request_id: &str, method: &str) {
-        let method = method.trim();
-        if method.is_empty() {
+        self.record_request(request_id, Some(method), None);
+    }
+
+    fn record_request(&mut self, request_id: &str, method: Option<&str>, url: Option<&str>) {
+        let method = method.map(str::trim).filter(|m| !m.is_empty());
+        let url = url.map(str::trim).filter(|u| !u.is_empty());
+        if method.is_none() && url.is_none() {
             return;
         }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
+        let prev = self.methods.get(request_id);
+        let resolved_method = method
+            .map(str::to_owned)
+            .or_else(|| prev.map(|(_, m, _)| m.clone()))
+            .unwrap_or_else(|| "GET".to_owned());
+        let resolved_url = url
+            .map(str::to_owned)
+            .or_else(|| prev.and_then(|(_, _, u)| u.clone()));
         self.methods
-            .insert(request_id.to_owned(), (seq, method.to_owned()));
+            .insert(request_id.to_owned(), (seq, resolved_method, resolved_url));
         self.order.push_back((seq, request_id.to_owned()));
         while self.methods.len() > MAX_PENDING_REQUEST_METHODS {
             let Some((oldest_seq, oldest_id)) = self.order.pop_front() else {
@@ -369,7 +387,7 @@ impl RequestMethodTracker {
             if self
                 .methods
                 .get(&oldest_id)
-                .is_some_and(|(current_seq, _)| *current_seq == oldest_seq)
+                .is_some_and(|(current_seq, _, _)| *current_seq == oldest_seq)
             {
                 self.methods.remove(&oldest_id);
             }
@@ -377,14 +395,56 @@ impl RequestMethodTracker {
         self.compact_order_if_needed();
     }
 
+    fn record_failed_url(&mut self, request_id: &str, url: &str) {
+        let url = url.trim();
+        if url.is_empty() {
+            return;
+        }
+        let seq = self.next_failed_seq;
+        self.next_failed_seq = self.next_failed_seq.wrapping_add(1);
+        self.recent_failed_urls
+            .insert(request_id.to_owned(), (seq, url.to_owned()));
+        self.failed_order.push_back((seq, request_id.to_owned()));
+        while self.recent_failed_urls.len() > MAX_RECENT_FAILED_URLS {
+            let Some((oldest_seq, oldest_id)) = self.failed_order.pop_front() else {
+                break;
+            };
+            if self
+                .recent_failed_urls
+                .get(&oldest_id)
+                .is_some_and(|(current_seq, _)| *current_seq == oldest_seq)
+            {
+                self.recent_failed_urls.remove(&oldest_id);
+            }
+        }
+        if self.failed_order.len() > MAX_RECENT_FAILED_URLS * 2 {
+            self.failed_order.retain(|(seq, id)| {
+                self.recent_failed_urls
+                    .get(id)
+                    .is_some_and(|(current_seq, _)| current_seq == seq)
+            });
+        }
+    }
+
     fn get(&self, request_id: &str) -> Option<&str> {
         self.methods
             .get(request_id)
-            .map(|(_, method)| method.as_str())
+            .map(|(_, method, _)| method.as_str())
+    }
+
+    fn url(&self, request_id: &str) -> Option<&str> {
+        self.recent_failed_urls
+            .get(request_id)
+            .map(|(_, url)| url.as_str())
+            .or_else(|| {
+                self.methods
+                    .get(request_id)
+                    .and_then(|(_, _, url)| url.as_deref())
+            })
     }
 
     fn remove(&mut self, request_id: &str) -> Option<String> {
-        let removed = self.methods.remove(request_id).map(|(_, method)| method);
+        let removed = self.methods.remove(request_id).map(|(_, method, _)| method);
         if self.methods.is_empty() {
             self.order.clear();
         } else {
@@ -398,7 +458,7 @@ impl RequestMethodTracker {
             self.order.retain(|(seq, id)| {
                 self.methods
                     .get(id)
-                    .is_some_and(|(current_seq, _)| current_seq == seq)
+                    .is_some_and(|(current_seq, _, _)| current_seq == seq)
             });
         }
     }
@@ -439,6 +499,11 @@ impl TabSessionRef<'_> {
             .unwrap_or("GET")
             .to_owned();
         if !url.is_empty() {
+            if status >= 400 {
+                if let Some(id) = req_id {
+                    self.request_methods.record_failed_url(id, &url);
+                }
+            }
             self.network.push(NetworkEntry {
                 method,
                 url,
@@ -515,13 +580,19 @@ impl TabSessionRef<'_> {
                     let entry = &ev.params["entry"];
                     let level = entry["level"].as_str().unwrap_or("info");
                     let text = entry["text"].as_str().unwrap_or_default();
-                    let raw_url = entry["url"].as_str().unwrap_or_default();
+                    let network_req_url = entry["networkRequestId"]
+                        .as_str()
+                        .and_then(|id| self.request_methods.url(id))
+                        .map(str::to_owned);
+                    let url = non_empty_url(entry["url"].as_str())
+                        .or(network_req_url)
+                        .or_else(|| first_frame_url(&entry["stackTrace"]));
                     // Ignore automatic browser /favicon.ico 404 probes on local dev servers.
-                    let is_favicon_probe =
-                        super::backend::is_favicon_ico_url(raw_url) && text.contains("404");
+                    let is_favicon_probe = url
+                        .as_deref()
+                        .is_some_and(super::backend::is_favicon_ico_url)
+                        && text.contains("404");
                     if !text.is_empty() && !is_favicon_probe {
-                        let url = non_empty_url(entry["url"].as_str())
-                            .or_else(|| first_frame_url(&entry["stackTrace"]));
                         self.console.push(ConsoleEntry {
                             level: if level == "error" {
                                 "error".to_owned()
@@ -545,9 +616,11 @@ impl TabSessionRef<'_> {
                         if !matches!(rtype.unwrap_or_default(), "WebSocket" | "EventSource") {
                             self.in_flight.insert(req_id.to_owned());
                         }
-                        if let Some(method) = ev.params["request"]["method"].as_str() {
-                            self.request_methods.record(req_id, method);
-                        }
+                        self.request_methods.record_request(
+                            req_id,
+                            ev.params["request"]["method"].as_str(),
+                            ev.params["request"]["url"].as_str(),
+                        );
                     }
                 }
                 "Network.loadingFinished" => {

@@ -287,6 +287,65 @@ fn response_log_preserves_the_method_of_its_request() {
 }
 
 #[test]
+fn log_entry_resolves_url_from_network_request_id_and_drops_favicon_404() {
+    let (backend, worker) = tab_fixture();
+    let event = |method: &str, params: Value| CdpEvent {
+        method: method.into(),
+        session_id: Some("session".into()),
+        params,
+    };
+    backend
+        .with_tab("tab", |t| {
+            t.ingest(vec![
+                event(
+                    "Network.requestWillBeSent",
+                    json!({"requestId":"fav-1","type":"Other","request":{"method":"GET","url":"https://fixture.invalid/favicon.ico"}}),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({"requestId":"fav-1","type":"Other","response":{"url":"https://fixture.invalid/favicon.ico","status":404}}),
+                ),
+                event("Network.loadingFinished", json!({"requestId":"fav-1"})),
+                // Even when Log.entryAdded omits `url` after loadingFinished, `networkRequestId`
+                // resolves to /favicon.ico and the 404 is suppressed.
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","networkRequestId":"fav-1"}}),
+                ),
+                // Stack-trace-only /favicon.ico 404 is also suppressed.
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","stackTrace":{"callFrames":[{"url":"https://fixture.invalid/favicon.ico?v=2"}]}}}),
+                ),
+                // Non-favicon 404 whose `url` is omitted resolves via `networkRequestId` and is kept.
+                event(
+                    "Network.requestWillBeSent",
+                    json!({"requestId":"app-1","type":"Script","request":{"method":"GET","url":"https://fixture.invalid/missing.js"}}),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({"requestId":"app-1","type":"Script","response":{"url":"https://fixture.invalid/missing.js","status":404}}),
+                ),
+                event("Network.loadingFinished", json!({"requestId":"app-1"})),
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","networkRequestId":"app-1"}}),
+                ),
+            ]);
+            Ok(())
+        })
+        .unwrap();
+    let console = backend.console("tab").unwrap();
+    drop(backend);
+    worker.join().unwrap();
+    assert_eq!(console.len(), 1, "{console:?}");
+    assert_eq!(
+        console[0].url.as_deref(),
+        Some("https://fixture.invalid/missing.js")
+    );
+}
+
+#[test]
 fn screenshot_decode_errors_do_not_publish_a_capture() {
     for (image, hint) in [(json!({}), "data"), (json!({"data":"!"}), "invalid")] {
         let (backend, worker) = fixture_with_image(image);

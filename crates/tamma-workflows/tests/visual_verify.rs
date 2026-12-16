@@ -1635,6 +1635,114 @@ fn fake_broker_console_error_findings_include_scrubbed_urls_and_network_fallback
     }
 }
 
+#[test]
+fn favicon_404_is_ignored_and_unknown_url_404_is_non_blocking_warning() {
+    use tamma_computer_use::browser::backend::{ConsoleEntry, NetworkEntry};
+
+    // Case A: only /favicon.ico 404 (console + network) -> zero findings, passes without blocking.
+    {
+        let (h, repo) = Harness::new().with_git();
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        fake.set_console(vec![ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                .into(),
+            url: None,
+        }]);
+        fake.set_network(vec![NetworkEntry {
+            method: "GET".into(),
+            url: "http://127.0.0.1:4173/favicon.ico".into(),
+            status: 404,
+            resource_type: "other".into(),
+            request_headers: Vec::new(),
+        }]);
+        let rt = fake_native_runtime(&h.base.join("native-favicon-only"), fake);
+        let h = h.with_native(rt);
+        let wf = h.open();
+        wf.governance_dial_set(json!({"value": 100}), "local:test")
+            .unwrap();
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/fav.txt", "fav\n")]);
+        h.runner.outcomes(&[false, true]);
+
+        let s = wf
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.issue-to-pr",
+                    "issue_id": "CONSOLE-FAVICON-1",
+                    "project_id": "web-app",
+                    "repo_path": repo.to_string_lossy(),
+                    "test_command": ["cargo", "test"],
+                    "preview_url": "http://127.0.0.1:4173/",
+                    "visual_verify": "enabled",
+                }),
+                "local:test",
+            )
+            .unwrap();
+        let vv = &s["outputs"]["visual_verify"];
+        assert_eq!(vv["passed"], true, "{vv}");
+        assert_eq!(vv["blocks_completion"], false, "{vv}");
+        assert_eq!(vv["checks"]["console_errors"]["passed"], true, "{vv}");
+        assert_eq!(vv["checks"]["console_errors"]["issue_count"], 0, "{vv}");
+        assert!(
+            vv["findings"].as_array().unwrap().is_empty(),
+            "favicon 404 must produce no findings: {vv}"
+        );
+    }
+
+    // Case B: URL-less console 404 with empty network log -> non-blocking warning saying URL unknown.
+    {
+        let (h, repo) = Harness::new().with_git();
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        fake.set_console(vec![ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                .into(),
+            url: None,
+        }]);
+        fake.set_network(vec![]);
+        let rt = fake_native_runtime(&h.base.join("native-unknown-404"), fake);
+        let h = h.with_native(rt);
+        let wf = h.open();
+        wf.governance_dial_set(json!({"value": 100}), "local:test")
+            .unwrap();
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/u404.txt", "u404\n")]);
+        h.runner.outcomes(&[false, true]);
+
+        let s = wf
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.issue-to-pr",
+                    "issue_id": "CONSOLE-UNKNOWN-404",
+                    "project_id": "web-app",
+                    "repo_path": repo.to_string_lossy(),
+                    "test_command": ["cargo", "test"],
+                    "preview_url": "http://127.0.0.1:4173/",
+                    "visual_verify": "enabled",
+                }),
+                "local:test",
+            )
+            .unwrap();
+        let vv = &s["outputs"]["visual_verify"];
+        assert_eq!(vv["passed"], true, "{vv}");
+        assert_eq!(vv["blocks_completion"], false, "{vv}");
+        assert_eq!(vv["checks"]["console_errors"]["passed"], true, "{vv}");
+        assert_eq!(vv["checks"]["console_errors"]["issue_count"], 0, "{vv}");
+        let findings = vv["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{vv}");
+        assert_eq!(findings[0]["check"], "console_errors");
+        assert_eq!(findings[0]["severity"], "warning");
+        assert!(
+            findings[0]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("URL unknown"),
+            "unknown-URL 404 warning must say URL unknown: {vv}"
+        );
+    }
+}
+
 // =========================================================================
 // Real headless Chrome integration tests
 // =========================================================================
@@ -2307,6 +2415,107 @@ fn headless_missing_script_404_finding_names_the_missing_url() {
     assert!(
         console_findings.contains("GET http://127.0.0.1:"),
         "404 console finding should include method and URL: {console_findings}"
+    );
+}
+
+#[test]
+fn headless_server_returning_404_for_favicon_produces_no_finding() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop.clone();
+    let favicon_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let favicon_hits_srv = favicon_hits.clone();
+    let seen_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_paths_srv = seen_paths.clone();
+    let handle = std::thread::spawn(move || {
+        let html = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>No Favicon</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Roombook</h1><p>Clean page without icon link.</p></body></html>";
+        while !stop_flag.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    seen_paths_srv.lock().unwrap().push(path.to_owned());
+                    let (status, ct, body): (&str, &str, &[u8]) = if path == "/" {
+                        ("200 OK", "text/html; charset=utf-8", html)
+                    } else {
+                        if path.starts_with("/favicon.ico") {
+                            favicon_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        }
+                        (
+                            "404 Not Found",
+                            "application/json",
+                            b"{\"error\":\"not found\"}",
+                        )
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/fav404.txt", "ok\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "UI-FAVICON-404",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": format!("http://127.0.0.1:{}/", addr.port()),
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+
+    let vv = &s["outputs"]["visual_verify"];
+    assert_chrome_ran(vv);
+    assert!(
+        favicon_hits.load(Ordering::SeqCst) >= 1,
+        "headless Chrome should have requested /favicon.ico; seen={:?}, vv={vv}",
+        *seen_paths.lock().unwrap()
+    );
+    assert_eq!(vv["passed"], true, "{vv}");
+    assert_eq!(vv["blocks_completion"], false, "{vv}");
+    assert_eq!(vv["checks"]["console_errors"]["passed"], true, "{vv}");
+    assert!(
+        vv["findings"].as_array().unwrap().is_empty(),
+        "404 from /favicon.ico must never become a finding: {vv}"
     );
 }
 
