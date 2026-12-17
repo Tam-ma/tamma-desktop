@@ -3606,3 +3606,235 @@ fn acp_session_cache_prefers_newer_prompt_model_over_earlier_config_update() {
     drop(driver);
     launcher.join();
 }
+
+#[cfg(unix)]
+#[test]
+fn codex_failed_exec_normalizes_inclusive_usage_identically_to_success() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = fixture("codex", json!({}));
+    let fake_codex = f.root.join("fake-codex-fail");
+    // Inclusive usage: 100 input (80 cached => 20 uncached) + 30 output (10 reasoning => 20 non-reasoning) = 130 total.
+    std::fs::write(
+        &fake_codex,
+        r#"#!/bin/sh
+echo '{"type":"thread.started","thread_id":"th-inc"}'
+echo '{"type":"turn.started","model":"gpt-5-primary"}'
+echo '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":30,"reasoning_output_tokens":10}}'
+echo '{"type":"turn.failed","error":{"message":"rate limit reached"}}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut ctx = f.ctx.clone();
+    ctx.instance.config = json!({
+        "transport": "exec",
+        "binary": fake_codex.to_string_lossy(),
+    });
+    let driver = CodexDriver::new();
+    let (_sink, exec) = collecting();
+    let err = driver
+        .run_turn_streaming(&ctx, &turn("gpt-5-primary", "go"), &exec)
+        .unwrap_err();
+    let partial = err
+        .partial_outcome
+        .as_deref()
+        .expect("failed codex exec with usage must attach partial_outcome");
+    assert_eq!(partial.usage.input_tokens, 20);
+    assert_eq!(partial.usage.cached_input_tokens, 80);
+    assert_eq!(partial.usage.output_tokens, 20);
+    assert_eq!(partial.usage.reasoning_tokens, 10);
+    assert_eq!(partial.usage.total(), 130);
+}
+
+#[cfg(unix)]
+#[test]
+fn antigravity_cancelled_turn_reads_session_log_delta_into_partial_outcome() {
+    use tamma_agy_usage::fixture::{step, usage, SCHEMA};
+    use tamma_providers::drivers::antigravity_errors::gemini_home;
+
+    let f = fixture("antigravity", json!({}));
+    fake_agy(&f, Some("1.5.21"));
+    let conversations = gemini_home(&f.ctx)
+        .unwrap()
+        .join("antigravity-acp/conversations");
+    std::fs::create_dir_all(&conversations).unwrap();
+    let second_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        * 1000;
+    let db_path = conversations.join("s-cancel.db");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(SCHEMA).unwrap();
+    drop(db);
+
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-cancel"}));
+        let p = a.expect("session/prompt");
+        // Write 550 logged tokens (120 in + 30 out + 400 cached) under "Gemini 3.1 Pro" before cancel.
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute(
+            "INSERT INTO steps (idx, step_type, metadata) VALUES (1, 15, ?1)",
+            [step(
+                1016,
+                "Gemini 3.1 Pro",
+                second_ms,
+                usage(1016, 120, 30, 400, 5, "resp-cancel"),
+            )],
+        )
+        .unwrap();
+        a.reply(&p, json!({"stopReason": "cancelled"}));
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::Antigravity, &launcher);
+    let err = driver.run_turn(&f.ctx, &turn("", "hi")).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Cancelled);
+    let partial = err
+        .partial_outcome
+        .as_deref()
+        .expect("cancelled Antigravity turn must read session-log delta");
+    assert!(partial.usage_from_session_log);
+    assert_eq!(partial.model.as_deref(), Some("gemini-3.1-pro"));
+    assert_eq!(partial.usage.total(), 550);
+    assert_eq!(partial.usage.input_tokens, 120);
+    assert_eq!(partial.usage.output_tokens, 25);
+    assert_eq!(partial.usage.reasoning_tokens, 5);
+    assert_eq!(partial.usage.cached_input_tokens, 400);
+    assert_eq!(partial.model_usage.len(), 1);
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn codex_and_acp_preserve_explicit_per_model_usage_alongside_aggregate() {
+    // 1. Codex app-server: model-tagged `thread/tokenUsage/updated` fills `model_usage`.
+    let f_codex = fixture("codex", json!({}));
+    let c_launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        let st = a.expect("thread/start");
+        a.reply(
+            &st,
+            json!({"thread": {"id": "th-mu"}, "model": "gpt-5-primary"}),
+        );
+        let tu = a.expect("turn/start");
+        a.reply(&tu, json!({"turn": {"id": "tu-mu"}}));
+        a.notify(
+            "thread/tokenUsage/updated",
+            json!({
+                "threadId": "th-mu", "turnId": "tu-mu",
+                "tokenUsage": {"last": {"model": "gpt-5-primary", "inputTokens": 100, "outputTokens": 20}}
+            }),
+        );
+        a.notify(
+            "thread/tokenUsage/updated",
+            json!({
+                "threadId": "th-mu", "turnId": "tu-mu",
+                "tokenUsage": {"last": {"model": "gpt-5-helper", "inputTokens": 50, "outputTokens": 10}}
+            }),
+        );
+        a.notify(
+            "turn/completed",
+            json!({"threadId": "th-mu", "turnId": "tu-mu", "turn": {"id": "tu-mu", "status": "completed"}}),
+        );
+        a.wait_eof();
+    })]);
+    let c_driver = CodexDriver::new()
+        .with_launcher(c_launcher.clone())
+        .with_limits(limits());
+    let (_s, exec) = collecting();
+    let c_out = c_driver
+        .run_turn_streaming(&f_codex.ctx, &turn("gpt-5-primary", "go"), &exec)
+        .unwrap();
+    assert_eq!(c_out.usage.input_tokens, 150);
+    assert_eq!(c_out.usage.output_tokens, 30);
+    assert_eq!(c_out.model_usage.len(), 2, "{:?}", c_out.model_usage);
+    assert_eq!(
+        c_out
+            .model_usage
+            .iter()
+            .find(|e| e.model == "gpt-5-primary")
+            .unwrap()
+            .usage
+            .input_tokens,
+        100
+    );
+    assert_eq!(
+        c_out
+            .model_usage
+            .iter()
+            .find(|e| e.model == "gpt-5-helper")
+            .unwrap()
+            .usage
+            .input_tokens,
+        50
+    );
+    drop(c_driver);
+    c_launcher.join();
+
+    // 2. ACP: model-tagged `usage_update` notifications fill `model_usage` alongside aggregate.
+    let f_acp = fixture("acpRegistry:kimi-code", json!({}));
+    let bin = f_acp.root.join("kimi-bin");
+    std::fs::write(&bin, "").unwrap();
+    let mut ctx = f_acp.ctx.clone();
+    ctx.instance.config = json!({"binary": bin.to_string_lossy()});
+    let a_launcher = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-mu"}));
+        let p = a.expect("session/prompt");
+        a.notify(
+            "session/update",
+            json!({
+                "sessionId": "s-mu",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "model": "kimi-primary",
+                    "usage": {"inputTokens": 80, "outputTokens": 15}
+                }
+            }),
+        );
+        a.notify(
+            "session/update",
+            json!({
+                "sessionId": "s-mu",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "model": "kimi-helper",
+                    "usage": {"inputTokens": 40, "outputTokens": 5}
+                }
+            }),
+        );
+        a.reply(&p, json!({"stopReason": "end_turn", "text": "done"}));
+        a.wait_eof();
+    })]);
+    let a_driver = acp(DriverKind::AcpRegistry("kimi-code".into()), &a_launcher);
+    let a_out = a_driver.run_turn(&ctx, &turn("", "hi")).unwrap();
+    assert_eq!(a_out.usage.input_tokens, 120);
+    assert_eq!(a_out.usage.output_tokens, 20);
+    assert_eq!(a_out.model_usage.len(), 2, "{:?}", a_out.model_usage);
+    assert_eq!(
+        a_out
+            .model_usage
+            .iter()
+            .find(|e| e.model == "kimi-primary")
+            .unwrap()
+            .usage
+            .input_tokens,
+        80
+    );
+    assert_eq!(
+        a_out
+            .model_usage
+            .iter()
+            .find(|e| e.model == "kimi-helper")
+            .unwrap()
+            .usage
+            .input_tokens,
+        40
+    );
+    drop(a_driver);
+    a_launcher.join();
+}

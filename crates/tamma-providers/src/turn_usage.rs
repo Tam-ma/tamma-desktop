@@ -900,22 +900,18 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
                 priced_entries[0].cost_usd = Some(format_usd(rep_cost));
                 priced_entries[0].cost_source = CostSource::ProviderReported;
             } else {
-                let any_entry_reported = priced_entries
+                // Keep each entry's own cost (whether provider-reported or priced from its own
+                // tokens); never erase an entry's priced cost and never compute shares. When no
+                // entry has a cost at all, attach the untied turn total under `"unknown"`;
+                // otherwise keep the authoritative turn total and flag `split_mismatch` whenever
+                // entries disagree with it or leave any entry unpriced.
+                let any_entry_cost = priced_entries.iter().any(|e| e.cost_micros.is_some());
+                let any_entry_unpriced = priced_entries.iter().any(|e| e.cost_micros.is_none());
+                let entry_cost_sum: i64 = priced_entries
                     .iter()
-                    .any(|e| e.cost_source == CostSource::ProviderReported);
-                let reported_sum: i64 = priced_entries
-                    .iter()
-                    .filter(|e| e.cost_source == CostSource::ProviderReported)
                     .filter_map(|e| e.cost_micros)
                     .fold(0i64, |acc, v| acc.saturating_add(v));
-                for e in &mut priced_entries {
-                    if e.cost_source != CostSource::ProviderReported {
-                        e.cost_micros = None;
-                        e.cost_usd = None;
-                        e.cost_source = CostSource::Unpriced;
-                    }
-                }
-                if !any_entry_reported {
+                if !any_entry_cost {
                     priced_entries.push(PricedModelUsage {
                         model: "unknown".to_owned(),
                         usage: TokenUsage::default(),
@@ -924,7 +920,7 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
                         cost_usd: Some(format_usd(rep_cost)),
                         cost_source: CostSource::ProviderReported,
                     });
-                } else if reported_sum != rep_cost {
+                } else if entry_cost_sum != rep_cost || any_entry_unpriced {
                     push_unique(&mut notes, cost_note::SPLIT_MISMATCH);
                 }
             }

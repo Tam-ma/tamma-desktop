@@ -457,6 +457,11 @@ struct AcpTurn {
     streamed_usage: Option<TokenUsage>,
     prompt_reported: crate::driver::UsageReported,
     streamed_reported: crate::driver::UsageReported,
+    /// Per-model usage accumulated from model-tagged `session/prompt` responses.
+    prompt_model_usage: Vec<crate::driver::ModelTokenUsage>,
+    /// Latest per-model usage snapshot from model-tagged `usage_update` notifications.
+    streamed_model_usage:
+        std::collections::BTreeMap<String, (TokenUsage, crate::driver::UsageReported)>,
     models: crate::driver::TurnModelTracker,
     /// Authoritative model reported directly by this turn's `session/prompt` response.
     prompt_model: Option<String>,
@@ -582,14 +587,22 @@ impl AcpTurn {
             }
             Some("usage_update") => {
                 let u = update.get("usage").unwrap_or(update);
+                let tagged_model = str_at(update, "model")
+                    .or_else(|| str_at(update, "modelId"))
+                    .or_else(|| str_at(u, "model"))
+                    .or_else(|| str_at(u, "modelId"));
+                if let Some(m) = tagged_model {
+                    self.models.observe(Some(m));
+                }
                 if has_token_counts(u) {
                     let usage = acp_usage(u);
+                    let rep = acp_usage_reported(u);
                     self.streamed_usage = Some(usage);
-                    self.streamed_reported = acp_usage_reported(u);
-                    exec.sink.on_event(TurnEvent::UsageUpdated(usage));
-                }
-                if let Some(m) = str_at(update, "model").or_else(|| str_at(update, "modelId")) {
-                    self.models.observe(Some(m));
+                    self.streamed_reported = self.streamed_reported.union(rep);
+                    if let Some(m) = tagged_model {
+                        self.streamed_model_usage.insert(m.to_owned(), (usage, rep));
+                    }
+                    exec.sink.on_event(TurnEvent::UsageUpdated(self.usage()));
                 }
             }
             Some("config_option_update") => {
@@ -604,7 +617,21 @@ impl AcpTurn {
 
     fn usage(&self) -> TokenUsage {
         if self.prompt_usage == TokenUsage::default() {
-            self.streamed_usage.unwrap_or_default()
+            let mut base = self.streamed_usage.unwrap_or_default();
+            if self.streamed_model_usage.len() > 1 {
+                let mut sum = TokenUsage::default();
+                for (u, _) in self.streamed_model_usage.values() {
+                    sum = add_usage(sum, *u);
+                }
+                base.input_tokens = base.input_tokens.max(sum.input_tokens);
+                base.output_tokens = base.output_tokens.max(sum.output_tokens);
+                base.cached_input_tokens = base.cached_input_tokens.max(sum.cached_input_tokens);
+                base.reasoning_tokens = base.reasoning_tokens.max(sum.reasoning_tokens);
+                base.cache_write_input_tokens = base
+                    .cache_write_input_tokens
+                    .max(sum.cache_write_input_tokens);
+            }
+            base
         } else {
             self.prompt_usage
         }
@@ -616,6 +643,24 @@ impl AcpTurn {
         } else {
             self.prompt_reported
         }
+    }
+
+    fn model_usage(&self) -> Vec<crate::driver::ModelTokenUsage> {
+        let mut out = if self.prompt_usage != TokenUsage::default() {
+            self.prompt_model_usage.clone()
+        } else {
+            self.streamed_model_usage
+                .iter()
+                .map(|(model, (usage, rep))| crate::driver::ModelTokenUsage {
+                    model: model.clone(),
+                    usage: *usage,
+                    reported: rep.any().then_some(*rep),
+                    reported_cost_micros: None,
+                })
+                .collect()
+        };
+        out.sort_by(|a, b| a.model.cmp(&b.model));
+        out
     }
 }
 
@@ -1266,10 +1311,11 @@ impl AcpDriver {
         let mut queued_steer: Vec<String> = Vec::new();
         let mut cancelled_at: Option<Instant> = None;
 
-        let attach_acp_partial = |mut e: ProviderError, st: &AcpTurn| -> ProviderError {
-            if e.partial_outcome.is_some() || st.usage().total() == 0 {
-                return e;
-            }
+        // Shared outcome builder used for BOTH completed turns and failed/cancelled turns so
+        // Antigravity/Kimi session-log deltas and per-model counts are always collected once.
+        let build_acp_outcome = |st: &AcpTurn| -> TurnOutcome {
+            // Current-turn prompt evidence beats session config updates, which beat the
+            // cached session model from an earlier turn.
             let authoritative = st
                 .prompt_model
                 .as_deref()
@@ -1279,7 +1325,7 @@ impl AcpDriver {
             tracker.observe(authoritative);
             tracker.merge(st.models.primary.as_deref(), &st.models.aux);
             let (model, aux_models) = tracker.finish();
-            e = e.with_partial_outcome(TurnOutcome {
+            let mut outcome = TurnOutcome {
                 output: st.output.clone(),
                 native_thread_id: Some(st.session_id.clone()),
                 usage: st.usage(),
@@ -1290,12 +1336,34 @@ impl AcpDriver {
                 model,
                 launched_model: launched_model.clone(),
                 aux_models,
-                model_usage: Vec::new(),
+                model_usage: st.model_usage(),
                 usage_reported: st.reported().any().then(|| st.reported()),
                 usage_from_session_log: false,
                 single_request: false,
                 tool_activity: false,
-            });
+            };
+            if !st.reported().any() {
+                self.fill_from_session_log(
+                    ctx,
+                    &st.session_id,
+                    started_wall_ms,
+                    usage_baseline.as_ref(),
+                    &mut outcome,
+                );
+            }
+            outcome
+        };
+        let attach_acp_partial = |mut e: ProviderError, st: &AcpTurn| -> ProviderError {
+            if e.partial_outcome.is_some() {
+                return e;
+            }
+            let partial = build_acp_outcome(st);
+            if partial.usage.total() > 0
+                || partial.reported_cost_micros.is_some()
+                || !partial.model_usage.is_empty()
+            {
+                e = e.with_partial_outcome(partial);
+            }
             e
         };
 
@@ -1382,10 +1450,11 @@ impl AcpDriver {
                             exec.sink.on_event(TurnEvent::TextDelta { text });
                         }
                     }
-                    if let Some(m) = current_session_model(&v) {
+                    let resp_model = if let Some(m) = current_session_model(&v) {
                         st.prompt_model = Some(m.clone());
                         st.last_config_model = Some(m.clone());
                         st.models.observe(Some(&m));
+                        Some(m)
                     } else if let Some(m) = str_at(&v, "model")
                         .or_else(|| str_at(&v, "modelId"))
                         .map(str::trim)
@@ -1393,10 +1462,27 @@ impl AcpDriver {
                     {
                         st.prompt_model = Some(m.to_owned());
                         st.models.observe(Some(m));
-                    }
+                        Some(m.to_owned())
+                    } else {
+                        None
+                    };
                     if let Some(u) = v.get("usage").filter(|u| has_token_counts(u)) {
-                        st.prompt_usage = add_usage(st.prompt_usage, acp_usage(u));
-                        st.prompt_reported = st.prompt_reported.union(acp_usage_reported(u));
+                        let u_val = acp_usage(u);
+                        let u_rep = acp_usage_reported(u);
+                        st.prompt_usage = add_usage(st.prompt_usage, u_val);
+                        st.prompt_reported = st.prompt_reported.union(u_rep);
+                        if let Some(m) = resp_model
+                            .as_deref()
+                            .or_else(|| str_at(u, "model"))
+                            .or_else(|| str_at(u, "modelId"))
+                        {
+                            crate::driver::merge_model_usage(
+                                &mut st.prompt_model_usage,
+                                m,
+                                u_val,
+                                u_rep.any().then_some(u_rep),
+                            );
+                        }
                     }
                     exec.sink.on_event(TurnEvent::UsageUpdated(st.usage()));
                     let stop = str_at(&v, "stopReason");
@@ -1498,51 +1584,18 @@ impl AcpDriver {
         };
         let outcome = result
             .map(|()| {
-                // Current-turn prompt evidence beats session config updates, which beat the
-                // cached session model from an earlier turn.
-                let authoritative = st
-                    .prompt_model
-                    .as_deref()
-                    .or(st.last_config_model.as_deref())
-                    .or(effective_model.as_deref());
-                let mut tracker = crate::driver::TurnModelTracker::default();
-                tracker.observe(authoritative);
-                tracker.merge(st.models.primary.as_deref(), &st.models.aux);
-                let (model, aux_models) = tracker.finish();
+                let mut outcome = build_acp_outcome(&st);
+                if outcome.usage_reported.is_none() {
+                    outcome.usage_reported = Some(st.reported());
+                }
                 if let Some(latest) = st
                     .prompt_model
                     .as_ref()
                     .or(st.last_config_model.as_ref())
-                    .or(model.as_ref())
+                    .or(outcome.model.as_ref())
                 {
                     conn.session_models
                         .insert(st.session_id.clone(), latest.clone());
-                }
-                let mut outcome = TurnOutcome {
-                    output: st.output.clone(),
-                    native_thread_id: Some(st.session_id.clone()),
-                    usage: st.usage(),
-                    reported_cost_micros: None,
-                    reported_cost_is_incremental: false,
-                    headers: Vec::new(),
-                    usage_id: None,
-                    model,
-                    launched_model: launched_model.clone(),
-                    aux_models,
-                    model_usage: Vec::new(),
-                    usage_reported: Some(st.reported()),
-                    usage_from_session_log: false,
-                    single_request: false,
-                    tool_activity: false,
-                };
-                if !st.reported().any() {
-                    self.fill_from_session_log(
-                        ctx,
-                        &st.session_id,
-                        started_wall_ms,
-                        usage_baseline.as_ref(),
-                        &mut outcome,
-                    );
                 }
                 outcome
             })

@@ -1551,12 +1551,31 @@ fn provider_reported_cost_per_model_grouping_incomplete_pricing_and_legacy_norma
         &[GroupBy::Model],
     );
     assert_eq!(s_rep.total.equivalent_cost_micros, 420_000);
+    assert!(
+        reported_known
+            .cost_notes
+            .iter()
+            .any(|n| n == tamma_providers::turn_usage::cost_note::SPLIT_MISMATCH),
+        "{:?}",
+        reported_known.cost_notes
+    );
+    // Per-model breakdown keeps each entry's own priced cost ($0.00015 Sonnet, $0.005 Haiku)
+    // while the authoritative turn total stays $0.42.
     assert_eq!(
         s_rep.groups[&GroupBy::Model]
             .iter()
-            .map(|r| r.equivalent_cost_micros)
-            .sum::<i64>(),
-        420_000
+            .find(|r| r.key == "claude-sonnet-4-5")
+            .unwrap()
+            .equivalent_cost_micros,
+        150
+    );
+    assert_eq!(
+        s_rep.groups[&GroupBy::Model]
+            .iter()
+            .find(|r| r.key == "claude-haiku-4-5")
+            .unwrap()
+            .equivalent_cost_micros,
+        5_000
     );
 
     let reported_unknown = price_turn(
@@ -1866,9 +1885,10 @@ fn untied_turn_level_reported_cost_stays_under_unknown_without_allocating_to_mod
     assert_eq!(helper.cost_micros, None);
     assert_eq!(helper.cost_source, CostSource::Unpriced);
 
-    // Turn-level $0.42 over two models with no per-model cost keeps the untied $0.42 on
-    // `"unknown"` without inventing shares on Sonnet or Haiku.
-    let untied_both = price_turn(
+    // Turn-level $0.42 over two named models with no per-model reported cost:
+    // - Priced models keep their own token-priced entries (Sonnet $0.00015, Haiku $0.005 — never
+    //   erased), while the authoritative turn total stays $0.42 and `split_mismatch` is flagged.
+    let priced_vs_total = price_turn(
         &p,
         TurnFacts {
             turn_id: "t-p1-2-both".into(),
@@ -1917,27 +1937,88 @@ fn untied_turn_level_reported_cost_stays_under_unknown_without_allocating_to_mod
             single_request: false,
         },
     );
+    assert_eq!(priced_vs_total.equivalent_cost_micros, Some(420_000));
     assert_eq!(
-        untied_both
-            .trace
-            .model_usage
-            .iter()
-            .find(|e| e.model == "claude-sonnet-4-5")
-            .unwrap()
-            .cost_source,
-        CostSource::Unpriced
+        priced_vs_total.trace.cost_source,
+        Some(CostSource::ProviderReported)
     );
-    assert_eq!(
-        untied_both
-            .trace
-            .model_usage
+    assert!(
+        priced_vs_total
+            .cost_notes
             .iter()
-            .find(|e| e.model == "claude-haiku-4-5")
-            .unwrap()
-            .cost_source,
-        CostSource::Unpriced
+            .any(|n| n == tamma_providers::turn_usage::cost_note::SPLIT_MISMATCH),
+        "{:?}",
+        priced_vs_total.cost_notes
     );
-    let unk = untied_both
+    let sonnet_entry = priced_vs_total
+        .trace
+        .model_usage
+        .iter()
+        .find(|e| e.model == "claude-sonnet-4-5")
+        .unwrap();
+    let haiku_entry = priced_vs_total
+        .trace
+        .model_usage
+        .iter()
+        .find(|e| e.model == "claude-haiku-4-5")
+        .unwrap();
+    assert_eq!(sonnet_entry.cost_micros, Some(150));
+    assert_eq!(sonnet_entry.cost_source, CostSource::ModelPriced);
+    assert_eq!(haiku_entry.cost_micros, Some(5_000));
+    assert_eq!(haiku_entry.cost_source, CostSource::ModelPriced);
+
+    // When NO entry has a cost at all (unpriced models with no per-model cost), keep the untied
+    // $0.42 on `"unknown"` (`ProviderReported`) without inventing shares.
+    let untied_unpriced = price_turn(
+        &p,
+        TurnFacts {
+            turn_id: "t-p1-2-unpriced".into(),
+            at_ms: 1_700_000_000_000,
+            project_id: Some("p1".into()),
+            run_id: Some("r1".into()),
+            role: "developer".into(),
+            agent_id: "a1".into(),
+            account_id: "claude-work".into(),
+            provider: "claude".into(),
+            billing: "api".into(),
+            model: "custom-model-a".into(),
+            model_source: ModelSource::Reported,
+            pricing_model: None,
+            model_usage: vec![
+                ModelTokenUsage {
+                    model: "custom-model-a".into(),
+                    usage: TokenUsage {
+                        output_tokens: 10,
+                        ..TokenUsage::default()
+                    },
+                    reported: Some(UsageReported::all()),
+                    reported_cost_micros: None,
+                },
+                ModelTokenUsage {
+                    model: "custom-model-b".into(),
+                    usage: TokenUsage {
+                        output_tokens: 1_000,
+                        ..TokenUsage::default()
+                    },
+                    reported: Some(UsageReported::all()),
+                    reported_cost_micros: None,
+                },
+            ],
+            multi_model_single_total: false,
+            tokens: TurnTokens {
+                input: TokenCount::reported(0),
+                output: TokenCount::reported(1_010),
+                cache_read: TokenCount::reported(0),
+                cache_write: TokenCount::reported(0),
+                reasoning: TokenCount::NOT_REPORTED,
+            },
+            usage_source: UsageSource::Turn,
+            duration_ms: Some(1_000),
+            provider_reported_cost_micros: Some(420_000),
+            single_request: false,
+        },
+    );
+    let unk = untied_unpriced
         .trace
         .model_usage
         .iter()
@@ -1945,7 +2026,11 @@ fn untied_turn_level_reported_cost_stays_under_unknown_without_allocating_to_mod
         .unwrap();
     assert_eq!(unk.cost_micros, Some(420_000));
     assert_eq!(unk.cost_source, CostSource::ProviderReported);
-    let s = summarize([&untied_both], &TotalsFilter::default(), &[GroupBy::Model]);
+    let s = summarize(
+        [&untied_unpriced],
+        &TotalsFilter::default(),
+        &[GroupBy::Model],
+    );
     assert_eq!(s.total.equivalent_cost_micros, 420_000);
     assert_eq!(
         s.groups[&GroupBy::Model]

@@ -2225,3 +2225,86 @@ fn claude_error_max_turns_preserves_reported_charge_and_model_in_partial_outcome
         "partial_outcome must not serialize in TurnFailed: {serialized}"
     );
 }
+
+#[test]
+fn claude_eof_preserves_stream_event_usage_and_reconciles_pending_followup() {
+    let wire = StreamJsonWire;
+
+    // 1. Streamed `message_start` (100 in) + `message_delta` (25 out) then abrupt EOF without
+    //    `assistant` or `result`: partial_outcome must carry all 125 tokens + reported model.
+    let (peer1, _seen1) = mock(|m| {
+        m.recv();
+        m.emit(json!({
+            "type": "stream_event", "session_id": "s-eof-stream",
+            "event": {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_stream_1",
+                    "model": "claude-sonnet-4-5",
+                    "usage": {"input_tokens": 100, "output_tokens": 0}
+                }
+            }
+        }));
+        m.emit(json!({
+            "type": "stream_event", "session_id": "s-eof-stream",
+            "event": {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 25}
+            }
+        }));
+        m.wait_eof();
+    });
+    let (_s1, exec1) = collecting();
+    let err1 = drive_session_restricted(
+        peer1,
+        &wire,
+        &[wire.user_frame("go")],
+        &exec1,
+        limits(),
+        None,
+        None,
+    )
+    .unwrap_err();
+    let p1 = err1
+        .partial_outcome
+        .as_deref()
+        .expect("EOF after stream_event usage must attach 125 tokens via partial_outcome");
+    assert_eq!(p1.model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(p1.usage.input_tokens, 100);
+    assert_eq!(p1.usage.output_tokens, 25);
+    assert_eq!(p1.usage.total(), 125);
+
+    // 2. Result 1 completes with $0.10, then a follow-up assistant message spends $0.20 before
+    //    EOF without a second result frame: must reconcile to $0.30 (not $0.10).
+    let (peer2, _seen2) = mock(|m| {
+        m.recv();
+        m.emit(json!({
+            "type": "assistant", "session_id": "s-eof-follow", "requestId": "req-1", "costUSD": 0.10,
+            "message": {"id": "m-1", "model": "claude-sonnet-4-5", "usage": {"output_tokens": 10}, "content": [{"type": "text", "text": "one"}]}
+        }));
+        m.emit(json!({
+            "type": "result", "subtype": "success", "is_error": false, "session_id": "s-eof-follow",
+            "result": "one", "model": "claude-sonnet-4-5",
+            "usage": {"output_tokens": 10}
+        }));
+        m.emit(json!({
+            "type": "assistant", "session_id": "s-eof-follow", "requestId": "req-2", "costUSD": 0.20,
+            "message": {"id": "m-2", "model": "claude-sonnet-4-5", "usage": {"output_tokens": 50}, "content": [{"type": "text", "text": "two"}]}
+        }));
+        m.wait_eof();
+    });
+    let (_s2, exec2) = collecting();
+    let out2 = drive_session_restricted(
+        peer2,
+        &wire,
+        &[wire.user_frame("go")],
+        &exec2,
+        limits(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(out2.usage.output_tokens, 60);
+    assert_eq!(out2.reported_cost_micros, Some(300_000));
+}

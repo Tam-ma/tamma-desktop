@@ -1302,6 +1302,29 @@ fn responses_usage(acc: &mut Acc, response: &Value) {
             u64_at(u, "/output_tokens").unwrap_or(0),
             u64_at(u, "/output_tokens_details/reasoning_tokens").unwrap_or(0),
         );
+        if let Some(c) = usd_to_micros(u.get("cost")) {
+            acc.cost = Some(c);
+        }
+    }
+    if let Some(c) = usd_to_micros(response.get("cost")) {
+        acc.cost = Some(c);
+    }
+}
+
+fn chat_usage(acc: &mut Acc, v: &Value) {
+    if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+        acc.openai_usage(
+            u64_at(u, "/prompt_tokens").unwrap_or(0),
+            u64_at(u, "/prompt_tokens_details/cached_tokens").unwrap_or(0),
+            u64_at(u, "/completion_tokens").unwrap_or(0),
+            u64_at(u, "/completion_tokens_details/reasoning_tokens").unwrap_or(0),
+        );
+        if let Some(c) = usd_to_micros(u.get("cost")) {
+            acc.cost = Some(c);
+        }
+    }
+    if let Some(c) = usd_to_micros(v.get("cost")) {
+        acc.cost = Some(c);
     }
 }
 
@@ -1361,13 +1384,21 @@ fn decode_responses(
             acc.done = true;
         }
         "response.failed" => {
-            let err = v.pointer("/response/error").unwrap_or(&Value::Null);
+            let response = v.get("response").unwrap_or(&Value::Null);
+            acc.id(str_at(response, "/id"));
+            responses_usage(acc, response);
+            responses_usage(acc, v);
+            let err = response.get("error").unwrap_or(&Value::Null);
             return Err(classify_stream_error(
                 str_at(err, "/code").unwrap_or_default(),
                 str_at(err, "/message").unwrap_or("the response failed"),
             ));
         }
         "error" => {
+            if let Some(response) = v.get("response") {
+                responses_usage(acc, response);
+            }
+            responses_usage(acc, v);
             let err = v.get("error").filter(|e| e.is_object()).unwrap_or(v);
             return Err(classify_stream_error(
                 str_at(err, "/code")
@@ -1382,6 +1413,8 @@ fn decode_responses(
 }
 
 fn decode_chat(acc: &mut Acc, v: &Value, sink: &dyn TurnEventSink) -> Result<(), ProviderError> {
+    acc.id(str_at(v, "/id"));
+    chat_usage(acc, v);
     if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
         let code = err
             .get("code")
@@ -1398,7 +1431,6 @@ fn decode_chat(acc: &mut Acc, v: &Value, sink: &dyn TurnEventSink) -> Result<(),
                 .unwrap_or("the stream reported an error"),
         ));
     }
-    acc.id(str_at(v, "/id"));
     if let Some(choice) = v.pointer("/choices/0") {
         let delta = choice.get("delta").unwrap_or(&Value::Null);
         let reasoning = str_at(delta, "/reasoning").or_else(|| str_at(delta, "/reasoning_content"));
@@ -1428,17 +1460,6 @@ fn decode_chat(acc: &mut Acc, v: &Value, sink: &dyn TurnEventSink) -> Result<(),
         }
         if choice.get("finish_reason").is_some_and(|f| !f.is_null()) {
             acc.done = true;
-        }
-    }
-    if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
-        acc.openai_usage(
-            u64_at(u, "/prompt_tokens").unwrap_or(0),
-            u64_at(u, "/prompt_tokens_details/cached_tokens").unwrap_or(0),
-            u64_at(u, "/completion_tokens").unwrap_or(0),
-            u64_at(u, "/completion_tokens_details/reasoning_tokens").unwrap_or(0),
-        );
-        if let Some(c) = usd_to_micros(u.get("cost")) {
-            acc.cost = Some(c);
         }
     }
     Ok(())

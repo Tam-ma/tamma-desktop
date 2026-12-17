@@ -273,6 +273,27 @@ describe("aggregation", () => {
     const sumCustom = summarize([unpricedWithTokens], customRates, prices);
     expect(sumCustom.hasKnownCost).toBe(true);
     expect(sumCustom.cost.total).toBeCloseTo(0.01, 6);
+
+    // P2-9: legacy Jev event carrying only `usage.cost_usd` (`reportedUsd: 0.42`) is protected
+    // from custom pricing overrides (stays $0.42, never overwritten to $0.01).
+    const legacyJev = rec({
+      id: "jev-legacy",
+      turnId: "jev-legacy",
+      provider: "TypeSafe",
+      account: "TypeSafe/Jev",
+      model: "unknown",
+      input: 1000,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      reportedUsd: 0.42,
+    });
+    const jevOverride = sanitizeOverrides({ unknown: { inputPerM: 10, outputPerM: 10 } });
+    const sumLegacyJev = summarize([legacyJev], jevOverride, prices);
+    expect(sumLegacyJev.cost.total).toBeCloseTo(0.42, 6);
+    expect(sumLegacyJev.cost.other).toBeCloseTo(0.42, 6);
+    expect(trend([legacyJev], "24h", NOW, jevOverride, prices).reduce((a, p) => a + p.cost, 0)).toBeCloseTo(0.42, 6);
+    expect(modelBreakdown([legacyJev], jevOverride, prices)[0]!.cost).toBeCloseTo(0.42, 6);
   });
 
   it("filters by range and environment", () => {

@@ -404,10 +404,6 @@ struct OpenCodeCodec {
     streamed: HashMap<String, usize>,
     tools_started: HashSet<String>,
     tools_done: HashSet<String>,
-    usage: TokenUsage,
-    usage_reported: crate::driver::UsageReported,
-    cost: Option<i64>,
-    cost_incomplete: bool,
     saw_step_finish: bool,
     models: crate::driver::TurnModelTracker,
     /// Models reported on execution frames keyed by OpenCode `messageID`, so a later
@@ -418,8 +414,10 @@ struct OpenCodeCodec {
     /// next `step_finish` / `step_start` so it never leaks into a following message.
     unkeyed_step_model: Option<String>,
     /// Steps kept pending until finalization so out-of-order `message.updated` model metadata
-    /// attaches to the matching `messageID` instead of collapsing into `"unknown"`.
+    /// attaches to the matching `messageID` and replayed `step-finish` parts deduplicate by ID.
     pending_steps: Vec<PendingOpenCodeStep>,
+    /// Deduplication index from OpenCode `part.id` to its slot in `pending_steps`.
+    step_index_by_part_id: HashMap<String, usize>,
 }
 
 impl OpenCodeCodec {
@@ -481,8 +479,29 @@ impl OpenCodeCodec {
         }
     }
 
-    /// Adds a step's tokens and reports the turn's running total, so a turn that fails after a
-    /// step still has what it spent recorded.
+    /// Computes aggregate tokens, reporting flags, and cost directly from the deduplicated
+    /// `pending_steps` so replayed `step-finish` parts can never double-count or drift.
+    fn totals(&self) -> (TokenUsage, crate::driver::UsageReported, Option<i64>, bool) {
+        let mut usage = TokenUsage::default();
+        let mut reported = crate::driver::UsageReported::default();
+        let mut cost: Option<i64> = None;
+        let mut cost_incomplete = false;
+        for step in &self.pending_steps {
+            usage = add_usage(usage, step.usage);
+            if let Some(r) = step.reported {
+                reported = reported.union(r);
+            }
+            if let Some(c) = step.cost_micros {
+                cost = Some(cost.unwrap_or(0).saturating_add(c));
+            } else if step.usage.total() > 0 {
+                cost_incomplete = true;
+            }
+        }
+        (usage, reported, cost, cost_incomplete)
+    }
+
+    /// Adds a step's tokens (deduplicated by OpenCode `part.id`) and reports the turn's running
+    /// total, so a turn that fails after a step still has what it spent recorded.
     fn step_finish(
         &mut self,
         part: &Value,
@@ -506,32 +525,71 @@ impl OpenCodeCodec {
             cache_write: t.pointer("/cache/write").and_then(Value::as_u64).is_some(),
         };
         let step_cost = usd_micros(part.get("cost"));
-        self.usage = add_usage(self.usage, step_usage);
-        self.usage_reported = self.usage_reported.union(step_reported);
-        if let Some(c) = step_cost {
-            self.cost = Some(self.cost.unwrap_or(0).saturating_add(c));
-        } else if step_usage.total() > 0 {
-            self.cost_incomplete = true;
-        }
         // Keep per-step usage pending by `messageID` until finalization so model metadata
         // arriving after `step_finish` still resolves to its real model (while never inheriting
-        // an earlier message's model).
+        // an earlier message's model). Deduplicate replayed `step-finish` updates by `part.id`.
         let unkeyed = self.unkeyed_step_model.take();
         let explicit_model = frame_model
             .map(str::to_owned)
             .or_else(|| frame_msg_id.is_none().then_some(unkeyed).flatten());
-        self.pending_steps.push(PendingOpenCodeStep {
-            explicit_model,
-            message_id: frame_msg_id.map(str::to_owned),
-            usage: step_usage,
-            reported: step_reported.any().then_some(step_reported),
-            cost_micros: step_cost,
-        });
-        out.push(Inbound::Event(TurnEvent::UsageUpdated(self.usage)));
+        let part_id = s_at(part, "/id")
+            .or_else(|| s_at(part, "/partID"))
+            .map(str::to_owned);
+        let reported_opt = step_reported.any().then_some(step_reported);
+        if let Some(idx) = part_id
+            .as_deref()
+            .and_then(|pid| self.step_index_by_part_id.get(pid).copied())
+        {
+            let existing = &mut self.pending_steps[idx];
+            existing.usage.input_tokens = existing.usage.input_tokens.max(step_usage.input_tokens);
+            existing.usage.output_tokens =
+                existing.usage.output_tokens.max(step_usage.output_tokens);
+            existing.usage.cached_input_tokens = existing
+                .usage
+                .cached_input_tokens
+                .max(step_usage.cached_input_tokens);
+            existing.usage.reasoning_tokens = existing
+                .usage
+                .reasoning_tokens
+                .max(step_usage.reasoning_tokens);
+            existing.usage.cache_write_input_tokens = existing
+                .usage
+                .cache_write_input_tokens
+                .max(step_usage.cache_write_input_tokens);
+            existing.reported = match (existing.reported, reported_opt) {
+                (Some(a), Some(b)) => Some(a.union(b)),
+                (a, b) => a.or(b),
+            };
+            existing.cost_micros = match (existing.cost_micros, step_cost) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            if existing.explicit_model.is_none() {
+                existing.explicit_model = explicit_model;
+            }
+            if existing.message_id.is_none() {
+                existing.message_id = frame_msg_id.map(str::to_owned);
+            }
+        } else {
+            let idx = self.pending_steps.len();
+            self.pending_steps.push(PendingOpenCodeStep {
+                explicit_model,
+                message_id: frame_msg_id.map(str::to_owned),
+                usage: step_usage,
+                reported: reported_opt,
+                cost_micros: step_cost,
+            });
+            if let Some(pid) = part_id {
+                self.step_index_by_part_id.insert(pid, idx);
+            }
+        }
+        let (usage, _, _, _) = self.totals();
+        out.push(Inbound::Event(TurnEvent::UsageUpdated(usage)));
     }
 
     fn final_outcome(&self) -> Final {
         let (model, aux_models) = self.models.clone().finish();
+        let (usage, usage_reported, cost, cost_incomplete) = self.totals();
         let mut model_usage: Vec<crate::driver::ModelTokenUsage> = Vec::new();
         for step in &self.pending_steps {
             let resolved = step
@@ -555,18 +613,14 @@ impl OpenCodeCodec {
         }
         model_usage.sort_by(|a, b| a.model.cmp(&b.model));
         Final {
-            usage: Some(self.usage),
-            cost_micros: if self.cost_incomplete {
-                None
-            } else {
-                self.cost
-            },
+            usage: Some(usage),
+            cost_micros: if cost_incomplete { None } else { cost },
             output: None,
             native_thread_id: self.session.0.clone(),
             model,
             aux_models,
             model_usage,
-            usage_reported: self.usage_reported.any().then_some(self.usage_reported),
+            usage_reported: usage_reported.any().then_some(usage_reported),
         }
     }
 
@@ -793,8 +847,7 @@ impl Codec for OpenCodeCodec {
     }
 
     fn partial_outcome(&self) -> Option<Final> {
-        (self.usage.total() > 0 || self.cost.is_some() || !self.pending_steps.is_empty())
-            .then(|| self.final_outcome())
+        (!self.pending_steps.is_empty()).then(|| self.final_outcome())
     }
 }
 
@@ -1301,7 +1354,7 @@ impl Codec for GeminiCodec {
                     .get("input")
                     .and_then(Value::as_u64)
                     .unwrap_or_else(|| n_at(s, "/input_tokens").saturating_sub(cached));
-                let usage = s.is_object().then(|| TokenUsage {
+                let mut usage = s.is_object().then(|| TokenUsage {
                     input_tokens: input,
                     output_tokens: n_at(s, "/output_tokens"),
                     cached_input_tokens: cached,
@@ -1337,6 +1390,24 @@ impl Codec for GeminiCodec {
                         }
                     }
                     model_usage.sort_by(|a, b| a.model.cmp(&b.model));
+                }
+                // Derive missing aggregate totals from `stats.models` so error or success results
+                // carrying only per-model stats never report 0 aggregate tokens.
+                if !model_usage.is_empty() {
+                    let mut sum = TokenUsage::default();
+                    for entry in &model_usage {
+                        sum = add_usage(sum, entry.usage);
+                    }
+                    let mut combined = usage.unwrap_or_default();
+                    combined.input_tokens = combined.input_tokens.max(sum.input_tokens);
+                    combined.output_tokens = combined.output_tokens.max(sum.output_tokens);
+                    combined.cached_input_tokens =
+                        combined.cached_input_tokens.max(sum.cached_input_tokens);
+                    combined.reasoning_tokens = combined.reasoning_tokens.max(sum.reasoning_tokens);
+                    combined.cache_write_input_tokens = combined
+                        .cache_write_input_tokens
+                        .max(sum.cache_write_input_tokens);
+                    usage = Some(combined);
                 }
                 if let Some(u_val) = usage.filter(|u| u.total() > 0) {
                     self.usage = Some(u_val);

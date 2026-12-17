@@ -250,6 +250,24 @@ function priceAll(records: readonly UsageRecord[], overrides: Readonly<Record<st
         usedOverride: false,
       };
     }
+    // Legacy provider-reported cost (`usage.cost_usd` -> `reportedUsd`, e.g. legacy Jev events)
+    // is also authoritative and must be protected before resolving viewer overrides or book rates.
+    if (record.reportedUsd != null) {
+      const usd = Math.max(0, record.reportedUsd);
+      const { price, source } = resolvePrice(model, overrides, book);
+      return {
+        model,
+        record,
+        price: null,
+        source,
+        split: { standard: 0, premium: 0 },
+        other: usd,
+        unpriced: !price,
+        incomplete: record.incompletePricing === true,
+        hasKnownCost: true,
+        usedOverride: false,
+      };
+    }
     const canApplyCustom = !turnHasStoredCost && recordTokens > 0 && hasCustomRate(overrides[model]);
     if (!canApplyCustom && (record.costSource !== undefined || record.storedCostUsd !== undefined)) {
       return {

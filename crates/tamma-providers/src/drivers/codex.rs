@@ -1165,6 +1165,7 @@ struct CodexTurn {
     tools_done: HashSet<String>,
     usage: TokenUsage,
     usage_reported: crate::driver::UsageReported,
+    model_usage: Vec<crate::driver::ModelTokenUsage>,
     last_error: Option<String>,
     /// True once the peer emits any non-user-echo model/tool/reasoning/usage frame for this turn.
     saw_activity: bool,
@@ -1178,6 +1179,29 @@ enum Step {
 }
 
 impl CodexTurn {
+    fn build_outcome(&self, launched_model: Option<&str>) -> TurnOutcome {
+        let (reported_model, aux_models) = self.models.clone().finish();
+        let mut model_usage = self.model_usage.clone();
+        model_usage.sort_by(|a, b| a.model.cmp(&b.model));
+        TurnOutcome {
+            output: self.output(),
+            native_thread_id: Some(self.thread_id.clone()),
+            usage: self.usage,
+            reported_cost_micros: None,
+            reported_cost_is_incremental: false,
+            headers: Vec::new(),
+            usage_id: (!self.turn_id.is_empty()).then(|| self.turn_id.clone()),
+            model: reported_model,
+            launched_model: launched_model.map(str::to_owned),
+            aux_models,
+            model_usage,
+            usage_reported: Some(self.usage_reported),
+            usage_from_session_log: false,
+            single_request: false,
+            tool_activity: false,
+        }
+    }
+
     fn output(&self) -> String {
         assemble_codex_messages(self.message_order.iter().filter_map(|id| {
             let text = self.finals.get(id).or_else(|| self.deltas.get(id))?;
@@ -1332,8 +1356,35 @@ impl CodexTurn {
             "thread/tokenUsage/updated" => {
                 self.saw_activity = true;
                 if let Some(last) = params.pointer("/tokenUsage/last") {
-                    self.usage = add_usage(self.usage, codex_usage(last));
-                    self.usage_reported = self.usage_reported.union(codex_usage_reported(last));
+                    let delta = codex_usage(last);
+                    let rep = codex_usage_reported(last);
+                    self.usage = add_usage(self.usage, delta);
+                    self.usage_reported = self.usage_reported.union(rep);
+                    let tagged_model = [
+                        "/tokenUsage/last/model",
+                        "/tokenUsage/model",
+                        "/model",
+                        "/turn/model",
+                        "/thread/model",
+                    ]
+                    .iter()
+                    .find_map(|p| {
+                        params
+                            .pointer(p)
+                            .and_then(Value::as_str)
+                            .and_then(|s| safe_token("model", s).ok())
+                    });
+                    if let Some(m) = tagged_model {
+                        self.models.observe(Some(m));
+                        if delta.total() > 0 {
+                            crate::driver::merge_model_usage(
+                                &mut self.model_usage,
+                                m,
+                                delta,
+                                rep.any().then_some(rep),
+                            );
+                        }
+                    }
                     exec.sink.on_event(TurnEvent::UsageUpdated(self.usage));
                 }
             }
@@ -1761,27 +1812,10 @@ impl CodexDriver {
         let mut interrupted_at: Option<Instant> = None;
 
         let attach_codex_partial = |mut e: ProviderError, st: &CodexTurn| -> ProviderError {
-            if e.partial_outcome.is_some() || st.usage.total() == 0 {
+            if e.partial_outcome.is_some() || (st.usage.total() == 0 && st.model_usage.is_empty()) {
                 return e;
             }
-            let (reported_model, aux_models) = st.models.clone().finish();
-            e = e.with_partial_outcome(TurnOutcome {
-                output: st.output(),
-                native_thread_id: Some(st.thread_id.clone()),
-                usage: st.usage,
-                reported_cost_micros: None,
-                reported_cost_is_incremental: false,
-                headers: Vec::new(),
-                usage_id: (!st.turn_id.is_empty()).then(|| st.turn_id.clone()),
-                model: reported_model,
-                launched_model: model.map(str::to_owned),
-                aux_models,
-                model_usage: Vec::new(),
-                usage_reported: Some(st.usage_reported),
-                usage_from_session_log: false,
-                single_request: false,
-                tool_activity: false,
-            });
+            e = e.with_partial_outcome(st.build_outcome(model));
             e
         };
         let done = loop {
@@ -1875,25 +1909,8 @@ impl CodexDriver {
                 Frame::Response { .. } => {}
             }
         };
-        let (reported_model, aux_models) = st.models.clone().finish();
         let result = done
-            .map(|()| TurnOutcome {
-                output: st.output(),
-                native_thread_id: Some(st.thread_id.clone()),
-                usage: st.usage,
-                reported_cost_micros: None,
-                reported_cost_is_incremental: false,
-                headers: Vec::new(),
-                usage_id: (!st.turn_id.is_empty()).then(|| st.turn_id.clone()),
-                model: reported_model,
-                launched_model: model.map(str::to_owned),
-                aux_models,
-                model_usage: Vec::new(),
-                usage_reported: Some(st.usage_reported),
-                usage_from_session_log: false,
-                single_request: false,
-                tool_activity: false,
-            })
+            .map(|()| st.build_outcome(model))
             .map_err(|e| attach_codex_partial(e, &st));
         let reusable = conn.alive();
         (result, reusable)
@@ -2100,22 +2117,27 @@ impl CodexDriver {
         let mut stream_models = crate::driver::TurnModelTracker::default();
         let mut last_usage = TokenUsage::default();
         let mut last_reported = crate::driver::UsageReported::default();
+        let mut exec_model_usage: Vec<crate::driver::ModelTokenUsage> = Vec::new();
         let launched = super::harness::optional_model(&req.model)?.map(str::to_owned);
         let attach_exec_partial = |mut e: ProviderError,
                                    usage: TokenUsage,
                                    reported: crate::driver::UsageReported,
                                    models: &crate::driver::TurnModelTracker,
+                                   model_usage: &[crate::driver::ModelTokenUsage],
                                    launched: &Option<String>|
          -> ProviderError {
-            if e.partial_outcome.is_some() || usage.total() == 0 {
+            if e.partial_outcome.is_some() || (usage.total() == 0 && model_usage.is_empty()) {
                 return e;
             }
             let (primary, aux) = models.clone().finish();
+            let mut mu = model_usage.to_vec();
+            mu.sort_by(|a, b| a.model.cmp(&b.model));
             e = e.with_partial_outcome(TurnOutcome {
                 usage,
                 model: primary,
                 launched_model: launched.clone(),
                 aux_models: aux,
+                model_usage: mu,
                 usage_reported: reported.any().then_some(reported),
                 ..TurnOutcome::default()
             });
@@ -2129,6 +2151,7 @@ impl CodexDriver {
                     last_usage,
                     last_reported,
                     &stream_models,
+                    &exec_model_usage,
                     &launched,
                 ));
             }
@@ -2139,6 +2162,7 @@ impl CodexDriver {
                     last_usage,
                     last_reported,
                     &stream_models,
+                    &exec_model_usage,
                     &launched,
                 ));
             }
@@ -2224,28 +2248,45 @@ impl CodexDriver {
                 _ => {}
             }
             if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
-                let u_val = TokenUsage {
-                    input_tokens: u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
-                    output_tokens: u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
-                    cached_input_tokens: u
-                        .get("cached_input_tokens")
+                // Codex exec JSONL counts are inclusive just like app-server (`input_tokens`
+                // includes `cached_input_tokens`, `output_tokens` includes
+                // `reasoning_output_tokens`), so normalize with `TokenUsage::from_inclusive`.
+                let u_val = TokenUsage::from_inclusive(
+                    u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    u.get("cached_input_tokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(0),
-                    reasoning_tokens: u
-                        .get("reasoning_output_tokens")
+                    u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    u.get("reasoning_output_tokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(0),
-                    cache_write_input_tokens: 0,
-                };
+                    0,
+                );
+                let u_rep = crate::driver::UsageReported::from_keys(
+                    u,
+                    "input_tokens",
+                    "output_tokens",
+                    Some("cached_input_tokens"),
+                    None,
+                );
                 if u_val.total() > 0 {
                     last_usage = add_usage(last_usage, u_val);
-                    last_reported = last_reported.union(crate::driver::UsageReported::from_keys(
-                        u,
-                        "input_tokens",
-                        "output_tokens",
-                        Some("cached_input_tokens"),
-                        None,
-                    ));
+                    last_reported = last_reported.union(u_rep);
+                    let u_model = ["/usage/model", "/model", "/turn/model", "/item/model"]
+                        .iter()
+                        .find_map(|p| {
+                            v.pointer(p)
+                                .and_then(Value::as_str)
+                                .and_then(|s| safe_token("model", s).ok())
+                        });
+                    if let Some(m) = u_model {
+                        crate::driver::merge_model_usage(
+                            &mut exec_model_usage,
+                            m,
+                            u_val,
+                            u_rep.any().then_some(u_rep),
+                        );
+                    }
                 }
             }
             // Keep only what the final parse needs (tool output is not buffered).
@@ -2268,6 +2309,10 @@ impl CodexDriver {
                 let (primary, aux) = stream_models.finish();
                 o.model = primary;
                 o.aux_models = aux;
+                if o.model_usage.is_empty() && !exec_model_usage.is_empty() {
+                    exec_model_usage.sort_by(|a, b| a.model.cmp(&b.model));
+                    o.model_usage = exec_model_usage;
+                }
                 if o.launched_model.is_none() {
                     o.launched_model = launched;
                 }
@@ -2282,6 +2327,7 @@ impl CodexDriver {
                     last_usage,
                     last_reported,
                     &stream_models,
+                    &exec_model_usage,
                     &launched,
                 ))
             }
@@ -2290,6 +2336,7 @@ impl CodexDriver {
                 last_usage,
                 last_reported,
                 &stream_models,
+                &exec_model_usage,
                 &launched,
             )),
         }

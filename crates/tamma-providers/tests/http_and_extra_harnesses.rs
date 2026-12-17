@@ -3651,3 +3651,137 @@ fn anthropic_early_eof_preserves_in_flight_usage_and_merges_with_completed_round
     assert_eq!(p2.model_usage[0].usage.input_tokens, 150);
     assert_eq!(p2.model_usage[0].usage.output_tokens, 35);
 }
+
+#[test]
+fn http_responses_failed_and_openrouter_error_preserve_usage_and_cost() {
+    // 1. OpenAI Responses API `response.failed` carrying 150 tokens.
+    let failed_resp = Canned::sse(vec![
+        sse_data(&json!({
+            "type": "response.created",
+            "response": {"id": "resp_fail_1", "model": "gpt-5"}
+        })),
+        sse_data(&json!({
+            "type": "response.failed",
+            "response": {
+                "id": "resp_fail_1",
+                "model": "gpt-5",
+                "usage": {"input_tokens": 100, "output_tokens": 50},
+                "error": {"code": "server_error", "message": "upstream failed"}
+            }
+        })),
+    ]);
+    let (base1, _rx1) = serve(vec![failed_resp]);
+    let (_t1, ctx1) = mk_ctx(
+        "openaiApi",
+        json!({"api_mode": "responses", "base_url": base1}),
+        Some(CANARY),
+    );
+    let (_s1, exec1) = collecting();
+    let err1 = http_driver(HttpApi::OpenAi)
+        .run_turn_streaming(&ctx1, &req("gpt-5", "hi"), &exec1)
+        .unwrap_err();
+    let p1 = err1
+        .partial_outcome
+        .as_deref()
+        .expect("response.failed must attach its 150 tokens via partial_outcome");
+    assert_eq!(p1.model.as_deref(), Some("gpt-5"));
+    assert_eq!(p1.usage.input_tokens, 100);
+    assert_eq!(p1.usage.output_tokens, 50);
+    assert_eq!(p1.usage.total(), 150);
+
+    // 2. OpenRouter chat stream error frame carrying $0.42 reported cost and tokens.
+    let or_err = Canned::sse(vec![sse_data(&json!({
+        "id": "gen_err_1",
+        "model": "anthropic/claude-sonnet-4.5",
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.42},
+        "error": {"code": 502, "message": "upstream provider overloaded"}
+    }))]);
+    let (base2, _rx2) = serve(vec![or_err]);
+    let (_t2, ctx2) = mk_ctx("openrouter", json!({"base_url": base2}), Some(CANARY));
+    let (_s2, exec2) = collecting();
+    let err2 = http_driver(HttpApi::OpenRouter)
+        .run_turn_streaming(&ctx2, &req("anthropic/claude-sonnet-4.5", "hi"), &exec2)
+        .unwrap_err();
+    let p2 = err2
+        .partial_outcome
+        .as_deref()
+        .expect("OpenRouter error frame must preserve $0.42 cost via partial_outcome");
+    assert_eq!(p2.model.as_deref(), Some("anthropic/claude-sonnet-4.5"));
+    assert_eq!(p2.reported_cost_micros, Some(420_000));
+    assert_eq!(p2.usage.total(), 15);
+}
+
+#[test]
+fn opencode_replayed_step_finish_with_same_part_id_does_not_double_count() {
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({
+            "type": "message.updated",
+            "properties": {"sessionID": "oc-dup", "info": {"id": "m1", "role": "assistant", "modelID": "claude-sonnet-4-5"}}
+        }));
+        // Same `step-finish` part replayed twice with identical `part.id`.
+        for _ in 0..2 {
+            p.emit(json!({
+                "type": "message.part.updated",
+                "properties": {
+                    "sessionID": "oc-dup",
+                    "part": {
+                        "id": "part_sf_1",
+                        "type": "step-finish",
+                        "messageID": "m1",
+                        "cost": 0.10,
+                        "tokens": {"input": 100, "output": 10}
+                    }
+                }
+            }));
+        }
+        p.emit(json!({"type": "session.idle", "properties": {"sessionID": "oc-dup"}}));
+    });
+    let (_t, ctx) = mk_ctx("opencode", json!({}), None);
+    let (_s, exec) = collecting();
+    let out = harness(ExtraHarness::OpenCode, connector)
+        .run_turn_streaming(&ctx, &req("claude-sonnet-4-5", "hi"), &exec)
+        .unwrap();
+    assert_eq!(out.usage.input_tokens, 100);
+    assert_eq!(out.usage.output_tokens, 10);
+    assert_eq!(out.usage.total(), 110);
+    assert_eq!(out.reported_cost_micros, Some(100_000));
+    assert_eq!(out.model_usage.len(), 1);
+    assert_eq!(out.model_usage[0].usage.total(), 110);
+    assert_eq!(out.model_usage[0].reported_cost_micros, Some(100_000));
+}
+
+#[test]
+fn gemini_error_with_only_stats_models_derives_aggregate_usage() {
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({
+            "type": "result",
+            "session_id": "gem-err-stats",
+            "status": "error",
+            "error": {"message": "429 quota exceeded"},
+            "stats": {
+                "models": {
+                    "gemini-4-neon": {
+                        "tokens": {"input": 100, "candidates": 30}
+                    }
+                }
+            }
+        }));
+    });
+    let (_t, ctx) = mk_ctx("gemini", json!({}), None);
+    let (_s, exec) = collecting();
+    let err = harness(ExtraHarness::Gemini, connector)
+        .run_turn_streaming(&ctx, &req("gemini-4-neon", "hi"), &exec)
+        .unwrap_err();
+    let partial = err
+        .partial_outcome
+        .as_deref()
+        .expect("Gemini error with stats.models must preserve derived aggregate usage");
+    assert_eq!(partial.usage.input_tokens, 100);
+    assert_eq!(partial.usage.output_tokens, 30);
+    assert_eq!(partial.usage.total(), 130);
+    assert_eq!(partial.model_usage.len(), 1);
+    assert_eq!(partial.model_usage[0].model, "gemini-4-neon");
+    assert_eq!(partial.model_usage[0].usage.total(), 130);
+}

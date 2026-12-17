@@ -2115,10 +2115,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       );
       let turnSplitMismatch = costNotes.includes("split_mismatch");
       if (validSplits.length > 0 && turnCostSource === "provider_reported" && parsedTurnCostUsd !== undefined && !turnSplitMismatch) {
-        let anyReported = false;
-        let reportedSum = 0;
+        let anyEntryCost = false;
+        let anyEntryUnpriced = false;
+        let entryCostSum = 0;
         for (const entry of validSplits) {
-          const rawEntrySource = str(entry, "cost_source");
           const entryMicros = num(entry, "cost_micros");
           const entryCostStr = str(entry, "cost_usd");
           const entryUsd =
@@ -2127,12 +2127,14 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
               : entryCostStr !== null && Number.isFinite(Number(entryCostStr))
                 ? Number(entryCostStr)
                 : null;
-          if (rawEntrySource === "provider_reported" && entryUsd !== null) {
-            anyReported = true;
-            reportedSum += entryUsd;
+          if (entryUsd !== null) {
+            anyEntryCost = true;
+            entryCostSum += entryUsd;
+          } else {
+            anyEntryUnpriced = true;
           }
         }
-        if (anyReported && Math.abs(reportedSum - parsedTurnCostUsd) > 1e-6) {
+        if (anyEntryCost && (Math.abs(entryCostSum - parsedTurnCostUsd) > 1e-6 || anyEntryUnpriced)) {
           turnSplitMismatch = true;
         }
       }

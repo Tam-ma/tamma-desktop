@@ -355,12 +355,36 @@ pub(crate) struct StreamState {
     /// `dedupe_key`s already consumed by an earlier `Inbound::Result` frame in this session, so
     /// repeated blocks or multi-result turns never double-count the same message.
     consumed_usage_keys: HashSet<String>,
+    /// Active Anthropic `stream_event` message tracking so `message_start` + `message_delta`
+    /// usage is preserved on early EOF and dedupes cleanly when `assistant` arrives later.
+    active_stream_key: Option<String>,
+    active_stream_model: Option<String>,
+    active_stream_ignored: bool,
+    stream_msg_seq: u64,
     saw_partial: bool,
     started_tools: HashSet<String>,
     completed_tools: HashSet<String>,
 }
 
 impl StreamState {
+    fn observe_model(&mut self, model: &str, is_primary: bool) {
+        if is_primary {
+            match &self.primary_model {
+                None => self.primary_model = Some(model.to_owned()),
+                Some(existing)
+                    if existing != model && !self.aux_models.iter().any(|a| a == model) =>
+                {
+                    self.aux_models.push(model.to_owned());
+                }
+                _ => {}
+            }
+        } else if self.primary_model.as_deref() != Some(model)
+            && !self.aux_models.iter().any(|a| a == model)
+        {
+            self.aux_models.push(model.to_owned());
+        }
+    }
+
     fn record_usage_entry(
         &mut self,
         dedupe_key: Option<String>,
@@ -421,6 +445,17 @@ impl StreamState {
         } else {
             None
         };
+        // If `stream_event` (`message_start` / `message_delta`) already recorded usage under the
+        // `message_id:`-only key before `requestId` was known, promote it into `message_id:request_id`
+        // so `assistant` never double-counts the same message.
+        if let (Some(mid), Some(_), Some(full_key)) = (message_id, request_id, &base_key) {
+            let stream_key = format!("{mid}:");
+            if stream_key != *full_key {
+                if let Some((m, u, rep, cost)) = self.deduped_usage.remove(&stream_key) {
+                    self.record_usage_entry(Some(full_key.clone()), m, u, rep, cost);
+                }
+            }
+        }
         let msg_cost = frame
             .get("costUSD")
             .and_then(Value::as_f64)
@@ -779,26 +814,98 @@ impl Wire for StreamJsonWire {
             }
             "stream_event" => {
                 st.note_session(&v, &mut out);
+                let is_primary = v.get("parent_tool_use_id").is_none_or(Value::is_null);
                 let ev = v.get("event").unwrap_or(&Value::Null);
-                if str_at(ev, "type") == Some("content_block_delta") {
-                    let delta = ev.get("delta").unwrap_or(&Value::Null);
-                    match str_at(delta, "type") {
-                        Some("text_delta") => {
-                            st.saw_partial = true;
-                            if let Some(t) = str_at(delta, "text") {
-                                out.push(Inbound::Event(TurnEvent::TextDelta { text: t.into() }));
+                let frame_cost = v
+                    .get("costUSD")
+                    .or_else(|| ev.get("costUSD"))
+                    .and_then(Value::as_f64)
+                    .filter(|c| c.is_finite() && *c >= 0.0)
+                    .map(|c| (c * 1_000_000.0).round() as i64);
+                match str_at(ev, "type") {
+                    Some("message_start") => {
+                        let msg = ev.get("message").unwrap_or(&Value::Null);
+                        let raw_model = str_at(msg, "model");
+                        let norm_model = raw_model.and_then(normalize_claude_model);
+                        if raw_model.is_some() && norm_model.is_none() {
+                            // Skip `<synthetic>` (or rejected placeholder) streamed messages just
+                            // like `"assistant"` frames do.
+                            st.active_stream_key = None;
+                            st.active_stream_model = None;
+                            st.active_stream_ignored = true;
+                        } else {
+                            st.active_stream_ignored = false;
+                            let msg_id = str_at(msg, "id");
+                            let req_id = str_at(&v, "requestId");
+                            let key = if msg_id.is_some() || req_id.is_some() {
+                                format!("{}:{}", msg_id.unwrap_or(""), req_id.unwrap_or(""))
+                            } else {
+                                st.stream_msg_seq += 1;
+                                format!("stream:{}", st.stream_msg_seq)
+                            };
+                            if let Some(m) = norm_model.as_deref() {
+                                st.observe_model(m, is_primary);
+                            }
+                            let model = norm_model
+                                .or_else(|| st.primary_model.clone())
+                                .or_else(|| st.init_model.clone());
+                            st.active_stream_key = Some(key.clone());
+                            st.active_stream_model = model.clone();
+                            if let Some(u) = msg.get("usage").filter(|u| u.is_object()) {
+                                let usage = claude_usage(u);
+                                let rep = claude_usage_reported(u);
+                                let model_key = model.unwrap_or_else(|| "unknown".to_owned());
+                                st.record_usage_entry(Some(key), model_key, usage, rep, frame_cost);
                             }
                         }
-                        Some("thinking_delta") => {
-                            st.saw_partial = true;
-                            if let Some(t) = str_at(delta, "thinking") {
-                                out.push(Inbound::Event(TurnEvent::ThinkingDelta {
-                                    text: t.into(),
-                                }));
-                            }
-                        }
-                        _ => {}
                     }
+                    Some("message_delta") => {
+                        if !st.active_stream_ignored {
+                            if let Some(u) = ev.get("usage").filter(|u| u.is_object()) {
+                                let usage = claude_usage(u);
+                                let rep = claude_usage_reported(u);
+                                let key = st.active_stream_key.clone().unwrap_or_else(|| {
+                                    st.stream_msg_seq += 1;
+                                    format!("stream:{}", st.stream_msg_seq)
+                                });
+                                let model_key = st
+                                    .active_stream_model
+                                    .clone()
+                                    .or_else(|| st.primary_model.clone())
+                                    .or_else(|| st.init_model.clone())
+                                    .unwrap_or_else(|| "unknown".to_owned());
+                                st.record_usage_entry(Some(key), model_key, usage, rep, frame_cost);
+                            }
+                        }
+                    }
+                    Some("message_stop") => {
+                        st.active_stream_key = None;
+                        st.active_stream_model = None;
+                        st.active_stream_ignored = false;
+                    }
+                    Some("content_block_delta") => {
+                        let delta = ev.get("delta").unwrap_or(&Value::Null);
+                        match str_at(delta, "type") {
+                            Some("text_delta") => {
+                                st.saw_partial = true;
+                                if let Some(t) = str_at(delta, "text") {
+                                    out.push(Inbound::Event(TurnEvent::TextDelta {
+                                        text: t.into(),
+                                    }));
+                                }
+                            }
+                            Some("thinking_delta") => {
+                                st.saw_partial = true;
+                                if let Some(t) = str_at(delta, "thinking") {
+                                    out.push(Inbound::Event(TurnEvent::ThinkingDelta {
+                                        text: t.into(),
+                                    }));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
                 }
             }
             "assistant" => {
@@ -812,19 +919,7 @@ impl Wire for StreamJsonWire {
                     .and_then(Value::as_str)
                     .and_then(normalize_claude_model)
                 {
-                    if is_primary {
-                        match &st.primary_model {
-                            None => st.primary_model = Some(m.clone()),
-                            Some(existing)
-                                if existing != &m && !st.aux_models.iter().any(|a| a == &m) =>
-                            {
-                                st.aux_models.push(m.clone());
-                            }
-                            _ => {}
-                        }
-                    } else if !st.aux_models.iter().any(|a| a == &m) {
-                        st.aux_models.push(m.clone());
-                    }
+                    st.observe_model(&m, is_primary);
                     st.record_assistant_usage(&v, &m);
                 }
                 let blocks = v
@@ -1559,7 +1654,15 @@ fn drive_inner(
         ));
     }
     match (outcome, legacy) {
-        (Some(Ok(o)), _) => Ok(o),
+        (Some(Ok(mut o)), _) => {
+            // Reconcile any pending streamed follow-up messages observed after the last `result`
+            // frame before EOF so follow-up tokens and reported cost are never lost.
+            if let Some(pending) = partial_from_stream_state(&mut st, launched_model) {
+                o = merge_outcome(o, pending);
+                exec.sink.on_event(TurnEvent::UsageUpdated(o.usage));
+            }
+            Ok(o)
+        }
         (Some(Err(e)), _) => Err(attach_claude_partial(e, None, &mut st, launched_model)),
         (None, Some(v)) => {
             let streamed_usage = st.take_per_model_usage();
