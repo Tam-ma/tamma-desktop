@@ -3445,9 +3445,13 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
     );
     assert_eq!(vv_fb_fwd["blocks_completion"], true, "{vv_fb_fwd}");
 
-    // Case 13b: Reverse transition: relative `<base href="./">` frozen at `/app/` stays frozen
-    // across `history.replaceState(null, '', '/')`. Appending and removing `favicon.ico` resolves
-    // solely to `/app/favicon.ico` (200 OK) and MUST NOT false-positive on the automatic `/favicon.ico` 404.
+    // Case 13b (documented accepted fail-closed tradeoff): Relative `<base href="./">` frozen at
+    // `/app/` across `history.replaceState(null, '', '/')` followed by a transient (added +
+    // removed) relative `favicon.ico`. Because an isolated-world light-DOM observer cannot see
+    // shadow-root `<base>` insertions that recompute a frozen relative base, historical batches
+    // where a frozen relative `<base>` differs from `docUrl` fail closed by resolving against both
+    // `prevKnownBase` (`/app/`) and `docUrl` (`/`). This narrow false positive is intentionally
+    // accepted so shadow-root `<base>` recomputations never fail open.
     let frozen_base_rev_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Frozen Base Reverse</title><base href=\"./\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Frozen Base Reverse</h1><p>Relative base frozen at /app/ across replaceState /.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, 50); });</script></body></html>".to_owned();
     let (vv_fb_rev, paths_fb_rev) = run_custom_at(
         "/app/",
@@ -3461,14 +3465,10 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
         "Chrome should auto-probe /favicon.ico and fetch /app/favicon.ico; seen={paths_fb_rev:?}, vv={vv_fb_rev}"
     );
     assert_eq!(
-        vv_fb_rev["passed"], true,
-        "relative <base href=\"./\"> frozen at /app/ across replaceState('/') must not false-positive: {vv_fb_rev}"
+        vv_fb_rev["passed"], false,
+        "documented fail-closed tradeoff: relative <base href=\"./\"> + replaceState('/') + transient relative icon resolves against both prevKnownBase and docUrl: {vv_fb_rev}"
     );
-    assert_eq!(vv_fb_rev["blocks_completion"], false, "{vv_fb_rev}");
-    assert!(
-        vv_fb_rev["findings"].as_array().unwrap().is_empty(),
-        "expected zero findings for frozen-base reverse: {vv_fb_rev}"
-    );
+    assert_eq!(vv_fb_rev["blocks_completion"], true, "{vv_fb_rev}");
 
     // Case 14: Appending and removing relative `favicon.ico` inside a page `navigate` listener
     // during `history.pushState` (14a) or `history.replaceState` (14b) from `/app/` to `/`
@@ -3593,9 +3593,10 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
     );
     assert_eq!(vv_db_block["blocks_completion"], true, "{vv_db_block}");
 
-    // 17b: `/app/` -> `replaceState('/')` -> detached base append -> append & remove `favicon.ico`
-    // still resolves to frozen `/app/` (`/app/favicon.ico` 200 OK) and MUST NOT false-positive.
-    let detached_base_pass_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Detached Base Pass</title><base href=\"./\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Detached Base Pass</h1><div id=\"box\"></div><p>Appends base to removed container.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/'); const box = document.getElementById('box'); box.remove(); box.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, 50); });</script></body></html>".to_owned();
+    // 17b: `/app/` -> `replaceState('/')` -> detached base append -> append persistent `favicon.ico`
+    // still resolves via live frozen `/app/` (`liveBase`, `/app/favicon.ico` 200 OK) and MUST NOT
+    // false-positive (detached `<base>` must not trigger a light-DOM base recomputation).
+    let detached_base_pass_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Detached Base Pass</title><base href=\"./\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Detached Base Pass</h1><div id=\"box\"></div><p>Appends base to removed container.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/'); const box = document.getElementById('box'); box.remove(); box.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); }, 50); });</script></body></html>".to_owned();
     let (vv_db_pass, paths_db_pass) = run_custom_at(
         "/app/",
         detached_base_pass_html,
@@ -3853,31 +3854,95 @@ fn headless_cross_doc_nav_svg_base_and_shadow_base_regressions() {
     );
     assert_eq!(vv_sm_nav["blocks_completion"], true, "{vv_sm_nav}");
 
-    // Regression 6: Reverse shadow-root recomputation with a separate 30 ms timer (`/` ->
-    // `replaceState('/app/')` -> attach open shadow root + append `<base>` -> 30 ms later
-    // append & remove relative `favicon.ico` which resolves to `/app/favicon.ico` 200 OK) MUST
-    // NOT false-positive on Chrome's earlier automatic `/favicon.ico` 404.
-    let shadow_rev_timer_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shadow Reverse Timer</title><base href=\"./\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Shadow Reverse Timer</h1><div id=\"host\"></div><p>Reverse shadow base then 30ms later transient icon.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/app/'); const sr = document.getElementById('host').attachShadow({ mode: 'open' }); sr.append(document.createElement('base')); setTimeout(() => { const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, 30); }, 50); });</script></body></html>".to_owned();
-    let (vv_srev, paths_srev) = run_site(
-        "/",
-        vec![("/", shadow_rev_timer_html)],
-        "UI-SHADOW-REV-TIMER",
-        &["/app/favicon.ico"],
+    // Regression 6a: Closed shadow-root `<base>` recomputation (even when removed before
+    // observation and followed by a later `base.target = '_self'`) MUST still fail closed and
+    // block the real `/favicon.ico` 404.
+    let closed_shadow_base_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Closed Shadow Base</title><base id=\"b\" href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Closed Shadow Base</h1><div id=\"host\"></div><p>Closed shadow base + remove + later base.target.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/'); const sr = document.getElementById('host').attachShadow({ mode: 'closed' }); const sb = document.createElement('base'); sr.append(sb); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); sb.remove(); document.getElementById('b').target = '_self'; }, 50); });</script></body></html>".to_owned();
+    let (vv_cshadow, paths_cshadow) = run_site(
+        "/app/",
+        vec![("/app/", closed_shadow_base_html)],
+        "UI-CLOSED-SHADOW-BASE",
+        &["/ok.ico", "/app/favicon.ico"],
         None,
     );
     assert!(
-        paths_srev.iter().any(|p| p == "/favicon.ico")
-            && paths_srev.iter().any(|p| p == "/app/favicon.ico"),
-        "Chrome should auto-probe /favicon.ico and fetch /app/favicon.ico; seen={paths_srev:?}, vv={vv_srev}"
+        paths_cshadow.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should request /favicon.ico after closed shadow base recompute; seen={paths_cshadow:?}, vv={vv_cshadow}"
     );
     assert_eq!(
-        vv_srev["passed"], true,
-        "reverse shadow base recompute with 30ms timer must not false-positive on auto /favicon.ico 404: {vv_srev}"
+        vv_cshadow["passed"], false,
+        "closed shadow-root <base> recomputing frozen base to / must block real /favicon.ico 404: {vv_cshadow}"
     );
-    assert_eq!(vv_srev["blocks_completion"], false, "{vv_srev}");
+    assert_eq!(vv_cshadow["blocks_completion"], true, "{vv_cshadow}");
+
+    // Regression 6b: Mutating `target` on a shadow-root `<base>` does NOT recompute Chromium's
+    // frozen `/` base across `replaceState('/app/')`. Dropping shadow-root `<base>` heuristics
+    // ensures a subsequent transient relative `favicon.ico` (real `/favicon.ico` 404) still blocks.
+    let shadow_target_noop_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shadow Base Target</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Shadow Base Target</h1><div id=\"host\"></div><p>Mutates target on shadow base.</p><script>const sr = document.getElementById('host').attachShadow({ mode: 'open' }); const sb = document.createElement('base'); sr.append(sb); window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/app/'); sb.target = '_self'; const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, 50); });</script></body></html>".to_owned();
+    let (vv_starget, paths_starget) = run_site(
+        "/",
+        vec![("/", shadow_target_noop_html)],
+        "UI-SHADOW-BASE-TARGET",
+        &["/ok.ico", "/app/favicon.ico"],
+        None,
+    );
     assert!(
-        vv_srev["findings"].as_array().unwrap().is_empty(),
-        "expected zero findings for reverse shadow base with timer: {vv_srev}"
+        paths_starget.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should keep frozen / base despite shadowBase.target = '_self'; seen={paths_starget:?}, vv={vv_starget}"
+    );
+    assert_eq!(
+        vv_starget["passed"], false,
+        "shadow <base> target mutation must not hide real /favicon.ico 404: {vv_starget}"
+    );
+    assert_eq!(vv_starget["blocks_completion"], true, "{vv_starget}");
+
+    // Regression 6c: Uppercase HTML-namespace `createElementNS(HTML_NS, 'LINK')` has
+    // `localName === 'LINK'` (case-sensitive) and is ignored by Chrome for icon fetching; the
+    // observer must compare `localName` case-sensitively so automatic `/favicon.ico` 404 passes.
+    let uppercase_ns_link_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Uppercase NS LINK</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Uppercase NS LINK</h1><p>Inserts createElementNS HTML LINK.</p><script>const el = document.createElementNS('http://www.w3.org/1999/xhtml', 'LINK'); el.setAttribute('rel', 'icon'); el.setAttribute('href', '/favicon.ico'); document.head.append(el);</script></body></html>".to_owned();
+    let (vv_upper_ns, paths_upper_ns) = run_site(
+        "/",
+        vec![("/", uppercase_ns_link_html)],
+        "UI-UPPERCASE-NS-LINK",
+        &[],
+        None,
+    );
+    assert!(
+        paths_upper_ns.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should still auto-probe /favicon.ico; seen={paths_upper_ns:?}, vv={vv_upper_ns}"
+    );
+    assert_eq!(
+        vv_upper_ns["passed"], true,
+        "createElementNS(HTML_NS, 'LINK') must not false-positive on automatic /favicon.ico 404: {vv_upper_ns}"
+    );
+    assert_eq!(vv_upper_ns["blocks_completion"], false, "{vv_upper_ns}");
+    assert!(
+        vv_upper_ns["findings"].as_array().unwrap().is_empty(),
+        "expected zero findings for createElementNS(HTML_NS, 'LINK'): {vv_upper_ns}"
+    );
+
+    // Regression 6d: Large (>32 MiB) hidden DOM attribute must NOT exceed CDP's 32 MiB frame
+    // limit or close the CDP connection (`DOM.enable` / `DOM.getDocument` are not used).
+    let huge_attr_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Large Attribute</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Large Attribute</h1><div id=\"big\" hidden></div><p>Clean page with 33 MiB hidden attribute.</p><script>document.getElementById('big').setAttribute('data-big', 'a'.repeat(33 * 1024 * 1024));</script></body></html>".to_owned();
+    let (vv_huge, paths_huge) = run_site(
+        "/",
+        vec![("/", huge_attr_html)],
+        "UI-LARGE-DOM-ATTR",
+        &[],
+        None,
+    );
+    assert!(
+        paths_huge.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should auto-probe /favicon.ico; seen={paths_huge:?}, vv={vv_huge}"
+    );
+    assert_eq!(
+        vv_huge["passed"], true,
+        "33 MiB hidden attribute must not trip CDP frame limit or fail visual_verify: {vv_huge}"
+    );
+    assert_eq!(vv_huge["blocks_completion"], false, "{vv_huge}");
+    assert!(
+        vv_huge["findings"].as_array().unwrap().is_empty(),
+        "expected zero findings for 33 MiB hidden attribute page: {vv_huge}"
     );
 
     // Regression 7: Click-driven cross-document navigation (`<a href="/page2">Go Page 2</a>`)

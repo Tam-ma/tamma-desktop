@@ -383,9 +383,6 @@ struct RequestMethodTracker {
     declared_loader_order: VecDeque<String>,
     /// Active isolated-world `executionContextId` for [`DECLARED_ICONS_WORLD_NAME`] per `frameId`.
     icon_worlds_by_frame: HashMap<String, i64>,
-    /// True when the document changed and `DOM.getDocument(pierce: true)` should be re-issued to
-    /// receive `DOM.shadowRootPushed` events on the new document.
-    dom_needs_sync: bool,
 }
 
 impl RequestMethodTracker {
@@ -906,12 +903,8 @@ impl TabSessionRef<'_> {
                 }
                 "Page.domContentEventFired"
                 | "Page.loadEventFired"
-                | "Page.navigatedWithinDocument"
-                | "DOM.shadowRootPushed" => {
+                | "Page.navigatedWithinDocument" => {
                     saw_favicon_candidate = true;
-                }
-                "DOM.documentUpdated" => {
-                    self.request_methods.dom_needs_sync = true;
                 }
                 "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {
                     let mut changed = false;
@@ -933,7 +926,6 @@ impl TabSessionRef<'_> {
                     }
                     if changed {
                         *self.document_seq += 1;
-                        self.request_methods.dom_needs_sync = true;
                     }
                 }
                 _ => {}
@@ -970,30 +962,9 @@ struct HeadlessTab {
     /// True when `Page.addScriptToEvaluateOnNewDocument` installed [`DECLARED_ICONS_OBSERVER_JS`]
     /// in [`DECLARED_ICONS_WORLD_NAME`] (always true in production `open_tab`).
     observer_installed: bool,
-    /// True when `DOM.enable` succeeded in `open_tab`, allowing `DOM.getDocument` to arm
-    /// `DOM.shadowRootPushed` notifications for dynamically-attached shadow roots.
-    dom_tracking_enabled: bool,
 }
 
 impl HeadlessTab {
-    fn sync_dom_for_shadow_events(&mut self) {
-        if !self.dom_tracking_enabled || !self.process.request_methods.dom_needs_sync {
-            return;
-        }
-        if self
-            .cdp
-            .send_with_timeout(
-                Some(&self.session_id),
-                "DOM.getDocument",
-                json!({ "depth": -1, "pierce": true }),
-                Duration::from_secs(2),
-            )
-            .is_ok()
-        {
-            self.process.request_methods.dom_needs_sync = false;
-        }
-    }
-
     fn ingest(&mut self, events: Vec<CdpEvent>) {
         let should_snapshot_icons = TabSessionRef {
             session_id: &self.session_id,
@@ -1007,7 +978,6 @@ impl HeadlessTab {
         .ingest(events);
         if should_snapshot_icons && self.observer_installed {
             self.snapshot_declared_icons_now();
-            self.sync_dom_for_shadow_events();
         }
     }
 
@@ -1553,7 +1523,6 @@ impl BrowserBackend for HeadlessChromiumBackend {
         cdp.send(Some(&session_id), "Runtime.enable", json!({}))?;
         cdp.send(Some(&session_id), "Log.enable", json!({}))?;
         cdp.send(Some(&session_id), "Network.enable", json!({}))?;
-        let dom_tracking_enabled = cdp.send(Some(&session_id), "DOM.enable", json!({})).is_ok();
         cdp.send(
             Some(&session_id),
             "Page.addScriptToEvaluateOnNewDocument",
@@ -1590,7 +1559,6 @@ impl BrowserBackend for HeadlessChromiumBackend {
                 network: Vec::new(),
                 in_flight: HashSet::new(),
                 observer_installed: true,
-                dom_tracking_enabled,
             },
         );
         Ok(tab_id)
@@ -2265,7 +2233,6 @@ mod tests {
             network: Vec::new(),
             in_flight: HashSet::new(),
             observer_installed: false,
-            dom_tracking_enabled: false,
         };
         tab.ingest(vec![CdpEvent {
             session_id: Some("session".to_owned()),
