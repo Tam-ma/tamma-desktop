@@ -61,6 +61,10 @@ pub enum InputKind {
     StageResult,
     /// Caller-provided reference material, separate from workflow evidence.
     SuppliedContext,
+    /// The spec flow's epic (goal, scope, success measures).
+    Epic,
+    /// The spec flow's stories, each with its acceptance criteria.
+    Stories,
 }
 
 impl InputKind {
@@ -82,6 +86,8 @@ impl InputKind {
             InputKind::Evidence => "evidence",
             InputKind::StageResult => "stage_result",
             InputKind::SuppliedContext => "supplied_context",
+            InputKind::Epic => "epic",
+            InputKind::Stories => "stories",
         }
     }
 }
@@ -101,6 +107,8 @@ pub fn of_document(key: crate::documents::DocumentTypeKey) -> InputKind {
         K::Review => InputKind::ReviewHistory,
         K::AcceptanceCriteria => InputKind::Requirements,
         K::Diagnosis | K::TriageDecision | K::ThreatModel | K::Prose => InputKind::StageResult,
+        K::Epic => InputKind::Epic,
+        K::Stories => InputKind::Stories,
     }
 }
 
@@ -112,6 +120,8 @@ pub fn of_stage(stage: &str) -> Option<InputKind> {
         "plan" | "brief" => InputKind::Plan,
         "test_spec" => InputKind::TestSpec,
         "ux_design" => InputKind::Design,
+        "epic" => InputKind::Epic,
+        "stories" => InputKind::Stories,
         _ => return None,
     })
 }
@@ -176,6 +186,33 @@ pub fn needs(workflow: &str, stage: &str) -> &'static [InputKind] {
             Findings,
             Ambiguity,
             Plan,
+            ReviewHistory,
+        ],
+        // --- adl.spec: research → epic → stories -----------------------------------------
+        ("adl", "epic") => &[Request, Answers, Requirements, Findings, ReviewHistory],
+        ("adl", "epic:review") => &[
+            Request,
+            Answers,
+            Requirements,
+            Findings,
+            Epic,
+            ReviewHistory,
+        ],
+        ("adl", "stories") => &[
+            Request,
+            Answers,
+            Requirements,
+            Findings,
+            Epic,
+            ReviewHistory,
+        ],
+        ("adl", "stories:review") => &[
+            Request,
+            Answers,
+            Requirements,
+            Findings,
+            Epic,
+            Stories,
             ReviewHistory,
         ],
         ("adl", "test_spec") => &[Request, Answers, Requirements, Plan, Design],
@@ -1059,6 +1096,21 @@ mod tests {
         assert!(needs("adl.plan", "plan:review").contains(&Plan));
     }
 
+    /// The spec flow's documents are their own inputs: the stories read the epic, and each
+    /// review reads what it reviews.
+    #[test]
+    fn the_stories_read_the_epic_and_their_reviews_read_them() {
+        use crate::documents::DocumentTypeKey as K;
+        assert_eq!(of_document(K::Epic), Epic);
+        assert_eq!(of_document(K::Stories), Stories);
+        assert_eq!(of_stage("epic"), Some(Epic));
+        assert_eq!(of_stage("stories"), Some(Stories));
+        assert!(needs("adl.spec", "stories").contains(&Epic));
+        assert!(needs("adl.spec", "epic:review").contains(&Epic));
+        assert!(needs("adl.spec", "stories:review").contains(&Stories));
+        assert!(needs("adl.spec", "epic").contains(&Findings));
+    }
+
     /// For one stage: with every needed input available, leaving any one of them out of the
     /// turn stops it, and naming them all lets it run.
     fn each_needed_input_is_enforced(workflow: &str, stage: &str) {
@@ -1102,6 +1154,10 @@ mod tests {
         adl_ambiguity: "adl.issue-to-pr", "ambiguity";
         adl_plan: "adl.plan", "plan";
         adl_plan_review: "adl.issue-to-pr", "plan:review";
+        spec_epic: "adl.spec", "epic";
+        spec_epic_review: "adl.spec", "epic:review";
+        spec_stories: "adl.spec", "stories-r2";
+        spec_stories_review: "adl.spec", "stories:review";
         adl_test_spec: "adl.issue-to-pr", "test_spec";
         adl_ux_design: "adl.issue-to-pr", "ux_design";
         adl_implement_red: "adl.issue-to-pr", "implement:red";

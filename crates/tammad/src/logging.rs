@@ -109,6 +109,26 @@ pub fn install_panic_hook() {
     }));
 }
 
+fn redact_json_strings(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) => {
+            let redacted = redact::redact(s);
+            *s = redact::redact_personal(&redacted).into_owned();
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_json_strings(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values_mut() {
+                redact_json_strings(val);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Redacts secrets and personal details in one rendered log line and fits it into `budget`
 /// bytes, reserving space for the newline. Returns an empty string if even `{}\n` cannot fit.
 pub fn sanitize_line(raw: &str, budget: usize) -> String {
@@ -117,12 +137,14 @@ pub fn sanitize_line(raw: &str, budget: usize) -> String {
     }
     // Secret values Tamma holds are hidden first (last line of defence), then shape-based rules.
     let raw = raw.trim_end_matches('\n');
-    // JSON lines: scrub the decoded strings (an escaped value is still found), then the text.
+    // JSON lines: scrub decoded strings first (so JSON-escaped backslashes like `\\'` inside
+    // ANSI-C `$'...'` shell strings are decoded before pattern redaction), then the serialized text.
     let decoded = serde_json::from_str::<serde_json::Value>(raw)
         .ok()
         .map(|mut v| {
             tamma_secrets::guard::scrub_json(&mut v);
             tamma_secrets::guard::hide_secret_refs_json(&mut v);
+            redact_json_strings(&mut v);
             v.to_string()
         });
     let scrubbed = tamma_secrets::guard::scrub(decoded.as_deref().unwrap_or(raw));
@@ -461,5 +483,23 @@ mod tests {
         assert_eq!(bytes.last(), Some(&b'\n'));
         let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(record["truncated"], true);
+    }
+
+    #[test]
+    fn json_log_sanitizer_scrubs_ansi_c_quoted_escaped_apostrophe() {
+        let raw = serde_json::json!({
+            "level": "INFO",
+            "fields": {
+                "command": "export API_TOKEN=$'sample\\' private value'; npm test"
+            }
+        })
+        .to_string();
+        let line = sanitize_line(&raw, DEFAULT_LOG_BUDGET);
+        let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+        let cmd = parsed["fields"]["command"].as_str().unwrap();
+        assert!(!cmd.contains("sample"), "{cmd}");
+        assert!(!cmd.contains("private value"), "{cmd}");
+        assert!(cmd.contains("npm test"), "{cmd}");
+        assert_eq!(cmd, "export API_TOKEN=$'[REDACTED]'; npm test");
     }
 }
