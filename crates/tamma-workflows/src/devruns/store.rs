@@ -600,6 +600,16 @@ pub struct Facts {
     /// change) and existing behaviour.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub existing_test_conflict: Vec<String>,
+    /// Working-tree git blob snapshot of every pre-existing tracked test file and tracked test
+    /// helper captured when the run started (before the model runs). Used as the comparison and
+    /// restore baseline so uncommitted user edits are never overwritten or misattributed to the
+    /// model, and files whose `#[cfg(test)]` module is later deleted stay tracked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base_tracked_snapshot: Vec<(String, Option<String>)>,
+    /// Transient escalation reason when a changed existing tracked test cannot be verified
+    /// against the base implementation (no runnable test command, or base fails to build).
+    #[serde(skip)]
+    pub base_verify_escalation: Option<String>,
     /// The guarded test files as they were at each red hash a step may be held to: red's, and
     /// a green change with a reason a reviewer may accept. Tamma puts them back when a step
     /// edits them without a reason, or the reviewer rejects the change (newest last).

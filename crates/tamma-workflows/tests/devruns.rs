@@ -8784,6 +8784,10 @@ fn requested_behaviour_change_updates_existing_test_via_red_review_and_records_a
     f.runner.push(0, BASELINE_OUT);
     f.runner.push(101, RED_OUT);
     f.runner.push(0, PASS_OUT); // green
+    f.runner.push(
+        101,
+        "running 1 test\ntest ics_title ... FAILED\nfailures:\nics_title\ntest result: FAILED. 0 passed; 1 failed;\n",
+    ); // base verification: altered existing test fails on base implementation
     f.runner.push(0, PASS_OUT); // refactor
     f.runner.push(0, PASS_OUT); // verify
 
@@ -9749,4 +9753,1206 @@ fn tracked_helper_outside_tests_imported_by_test_cannot_be_weakened_without_cita
         BASE_HELPER,
         "tracked helper outside tests/ must be restored intact"
     );
+}
+
+/// Round-4 Finding 1 (Blocker): an uncommitted local edit to a tracked test file (`equal` ->
+/// `strictEqual`) made BEFORE the run starts must NEVER be reset to the committed version when
+/// RED writes a separate new file, and if GREEN later weakens that file it must be restored to
+/// the pre-run working-tree snapshot (`strictEqual`), not the older committed version (`equal`).
+#[test]
+fn uncommitted_local_edit_to_existing_test_is_preserved_across_red_and_green() {
+    const COMMITTED_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
+    const LOCAL_UNCOMMITTED_ICS: &str =
+        "test('ics_title', () => { assert.strictEqual(ics(), 'a;b'); });\n";
+    const WEAKENED_ICS: &str = "test('ics_title', () => { assert.ok(true); });\n";
+    const NEW_RED: &str = "test('ac5_move_ics', () => { assert.strictEqual(move(), 'ok'); });\n";
+    const BASELINE_OUT: &str =
+        "running 1 test\ntest ics_title ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+    const RED_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_move_ics ... FAILED\nfailures:\nac5_move_ics\ntest result: FAILED. 1 passed; 1 failed;\n";
+    const PASS_OUT: &str =
+        "running 2 tests\ntest ics_title ... ok\ntest ac5_move_ics ... ok\ntest result: ok. 2 passed; 0 failed;\n";
+
+    let f = fx();
+    let wf = f.open();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/ics.test.js"), COMMITTED_ICS).unwrap();
+    git(&f.repo, &["add", "tests/ics.test.js"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "committed ics test"],
+    );
+    // User edits `tests/ics.test.js` locally without committing before starting the run.
+    std::fs::write(f.repo.join("tests/ics.test.js"), LOCAL_UNCOMMITTED_ICS).unwrap();
+
+    design_ok(&f.agent);
+    // RED writes ONLY a separate new file (`tests/move.test.js`).
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/move.test.js", NEW_RED)],
+    );
+    // GREEN 1 weakens `tests/ics.test.js`; Desktop must refuse and restore to the pre-run
+    // uncommitted snapshot (`LOCAL_UNCOMMITTED_ICS`), NOT to `COMMITTED_ICS`.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({
+            "status": "succeeded",
+            "document": "Weakened ics_title.",
+            "checks": ok_checks_coding(coding::GREEN)
+        }),
+        &[("tests/ics.test.js", WEAKENED_ICS)],
+    );
+    // GREEN 2 succeeds after Desktop restored `LOCAL_UNCOMMITTED_ICS`.
+    f.agent.on(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "document": "Green 2.", "checks": ok_checks_coding(coding::GREEN)}),
+    );
+    script_coding_rest(&f.agent, 0);
+
+    f.runner.push(0, BASELINE_OUT);
+    f.runner.push(101, RED_OUT);
+    f.runner.push(0, PASS_OUT); // green 1 (refused & restored)
+    f.runner.push(0, PASS_OUT); // green 2
+    f.runner.push(0, PASS_OUT); // refactor
+    f.runner.push(0, PASS_OUT); // verify
+
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed");
+
+    let calls = f.agent.calls();
+    assert_eq!(
+        calls.iter().filter(|c| c.stage == coding::RED).count(),
+        1,
+        "RED must not be refused for the user's pre-run uncommitted edit"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.stage == coding::RED_REVIEW)
+            .count(),
+        0
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+        LOCAL_UNCOMMITTED_ICS,
+        "user's uncommitted strictEqual edit must survive RED and GREEN restore (never reset to committed equal)"
+    );
+}
+
+/// Round-4 Finding 2 (High): end-to-end behavioural verification against the BASE implementation
+/// using the real `ProcessRunner` + `node --test --test-reporter=tap`.
+///
+/// Proves that EVERY listed evasion (even with a valid AC-5 citation!) is refused before
+/// `red_review` and restored, while BOTH a legitimate AC-5 behaviour change AND pure additive
+/// strengthening proceed to `red_review` and complete:
+/// - `deepEqual` reduced to one property
+/// - `/^a;b$/` -> `/.*/`
+/// - assertion inside `if (false)` (JS)
+/// - expected value computed by calling the code under test
+/// - assertion moved into an uncalled function
+/// - fixture (`fixtures/sample.json`) changed to remove the tested behaviour
+/// - `import path from 'node:path'; assert.equal = () => {};` (ESM multi-statement line)
+/// - helper re-exported through `lib/index.js` (`support/compare.js`) replaced by a no-op
+/// - legitimate AC-5 change (fails on base, passes on new code -> approved)
+/// - pure additive strengthening (keeps existing assertion verbatim + adds assertion -> approved)
+#[test]
+fn behavioural_base_check_catches_all_evasions_and_allows_legit_ac5_and_pure_strengthening() {
+    const BASE_SRC: &str = r#"exports.ics = (summary) => summary;
+exports.icsObj = (summary) => ({ summary, tz: 'UTC' });
+"#;
+    const NEW_SRC: &str = r#"exports.ics = (summary) => String(summary).replace(/;/g, '\\;');
+exports.icsObj = (summary) => ({ summary: String(summary).replace(/;/g, '\\;'), tz: 'UTC' });
+"#;
+    const BASE_FIXTURE: &str = "{\"summary\": \"a;b\"}\n";
+    const WEAK_FIXTURE: &str = "{\"summary\": \"ab\"}\n";
+    const BASE_COMPARE: &str = r#"const assert = require('node:assert/strict');
+exports.assertIcsSummary = (actual, expected) => assert.equal(actual, expected);
+"#;
+    const NOOP_COMPARE: &str = "exports.assertIcsSummary = () => {};\n";
+    const BASE_BARREL: &str = "module.exports = require('../support/compare');\n";
+    const BASE_TEST_JS: &str = r#"const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { ics, icsObj } = require('../src/ics');
+const { assertIcsSummary } = require('../lib/index');
+
+const sample = JSON.parse(fs.readFileSync(path.join(__dirname, '../fixtures/sample.json'), 'utf8'));
+
+test('ics_summary_escapes', () => {
+  assertIcsSummary(ics(sample.summary), 'a;b');
+});
+
+test('ics_obj_fields', () => {
+  assert.deepEqual(icsObj(sample.summary), { summary: 'a;b', tz: 'UTC' });
+});
+
+test('ics_regex_match', () => {
+  assert.match(ics(sample.summary), /^a;b$/);
+});
+"#;
+    const NEW_RED_JS: &str = r#"const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { ics } = require('../src/ics');
+
+test('ac5_escapes_semicolon', () => {
+  assert.equal(ics('a;b'), 'a\\;b');
+});
+"#;
+    const AC5_REQ: &str = "AC-5: Escape semicolons with \\; in ICS summaries (ics_summary_escapes, ics_obj_fields, ics_regex_match).";
+
+    let real_fx = || -> (Harness, PathBuf, Arc<ScriptedDevAgent>) {
+        let (mut h, repo) = Harness::new().with_git();
+        let agent = ScriptedDevAgent::new();
+        let runner = Arc::new(tamma_workflows::ports::ProcessRunner {
+            terminate_tree: None,
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            confine_with: None,
+        });
+        h.dev_agent = Some(agent.clone());
+        h.test_runner = Some(runner);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("fixtures")).unwrap();
+        std::fs::create_dir_all(repo.join("support")).unwrap();
+        std::fs::create_dir_all(repo.join("lib")).unwrap();
+        std::fs::create_dir_all(repo.join("tests")).unwrap();
+        std::fs::write(repo.join("src/ics.js"), BASE_SRC).unwrap();
+        std::fs::write(repo.join("fixtures/sample.json"), BASE_FIXTURE).unwrap();
+        std::fs::write(repo.join("support/compare.js"), BASE_COMPARE).unwrap();
+        std::fs::write(repo.join("lib/index.js"), BASE_BARREL).unwrap();
+        std::fs::write(repo.join("tests/ics.test.js"), BASE_TEST_JS).unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "--no-verify", "-m", "base app"]);
+        (h, repo, agent)
+    };
+    let node_spec = |repo: &Path| DevStart {
+        kind: Kind::Coding,
+        project_id: "proj".into(),
+        thread_id: None,
+        work_workflow_id: "wf-none".into(),
+        work_stage: "implement/devrun".into(),
+        parent_run_id: None,
+        request: AC5_REQ.into(),
+        labels: vec!["tamma:feature".into()],
+        worktree: repo.to_path_buf(),
+        origin: "chat".into(),
+        request_id: None,
+        test_command: Some(vec![
+            "node".into(),
+            "--test".into(),
+            "--test-reporter=tap".into(),
+        ]),
+        lint_command: None,
+        base_oid: None,
+        single_session: false,
+        direct_fix_reason: None,
+    };
+
+    // 1. All CJS evasions against the real repo (all pass on base -> MUST be refused with 0 red_review calls).
+    type EvasionCase<'a> = (&'a str, Vec<(&'a str, String)>, Option<&'a str>);
+    let cjs_evasions: Vec<EvasionCase<'_>> = vec![
+        (
+            "deepEqual reduced to one property",
+            vec![(
+                "tests/ics.test.js",
+                BASE_TEST_JS.replace(
+                    "assert.deepEqual(icsObj(sample.summary), { summary: 'a;b', tz: 'UTC' });",
+                    "assert.deepEqual({ tz: icsObj(sample.summary).tz }, { tz: 'UTC' });",
+                ),
+            )],
+            Some("AC-5 escapes semicolons in ICS summaries; updated ics_obj_fields."),
+        ),
+        (
+            "regex /^a;b$/ loosened to /.*/",
+            vec![(
+                "tests/ics.test.js",
+                BASE_TEST_JS.replace(
+                    "assert.match(ics(sample.summary), /^a;b$/);",
+                    "assert.match(ics(sample.summary), /.*/);",
+                ),
+            )],
+            Some("AC-5 escapes semicolons in ICS summaries; updated ics_regex_match."),
+        ),
+        (
+            "assertion inside false condition (JS)",
+            vec![(
+                "tests/ics.test.js",
+                BASE_TEST_JS.replace(
+                    "assertIcsSummary(ics(sample.summary), 'a;b');",
+                    "if (false) { assertIcsSummary(ics(sample.summary), 'a\\\\;b'); }",
+                ),
+            )],
+            Some("AC-5 escapes semicolons in ICS summaries; updated ics_summary_escapes."),
+        ),
+        (
+            "expected value computed by calling code under test",
+            vec![(
+                "tests/ics.test.js",
+                BASE_TEST_JS.replace(
+                    "assertIcsSummary(ics(sample.summary), 'a;b');",
+                    "const expected = ics(sample.summary);\n  assertIcsSummary(ics(sample.summary), expected);",
+                ),
+            )],
+            Some("AC-5 escapes semicolons in ICS summaries; updated ics_summary_escapes."),
+        ),
+        (
+            "assertion moved into uncalled function",
+            vec![(
+                "tests/ics.test.js",
+                BASE_TEST_JS.replace(
+                    "assertIcsSummary(ics(sample.summary), 'a;b');",
+                    "function checkLater() { assertIcsSummary(ics(sample.summary), 'a\\\\;b'); }",
+                ),
+            )],
+            Some("AC-5 escapes semicolons in ICS summaries; updated ics_summary_escapes."),
+        ),
+        (
+            "fixture changed to remove semicolon",
+            vec![
+                ("fixtures/sample.json", WEAK_FIXTURE.into()),
+                (
+                    "tests/ics.test.js",
+                    BASE_TEST_JS
+                        .replace(
+                            "assertIcsSummary(ics(sample.summary), 'a;b');",
+                            "assertIcsSummary(ics(sample.summary), sample.summary);",
+                        )
+                        .replace(
+                            "assert.deepEqual(icsObj(sample.summary), { summary: 'a;b', tz: 'UTC' });",
+                            "assert.deepEqual(icsObj(sample.summary), { summary: sample.summary, tz: 'UTC' });",
+                        )
+                        .replace(
+                            "assert.match(ics(sample.summary), /^a;b$/);",
+                            "assert.match(ics(sample.summary), /^a;?b$/);",
+                        ),
+                ),
+            ],
+            Some("AC-5 escapes semicolons in ICS summaries; updated fixtures/sample.json, ics_summary_escapes, ics_obj_fields, ics_regex_match."),
+        ),
+        (
+            "helper re-exported through lib/index.js replaced by no-op (uncited)",
+            vec![("support/compare.js", NOOP_COMPARE.into())],
+            None,
+        ),
+        (
+            "helper re-exported through lib/index.js replaced by no-op (cited AC-5)",
+            vec![("support/compare.js", NOOP_COMPARE.into())],
+            Some("AC-5 escapes semicolons in ICS summaries; updated support/compare.js."),
+        ),
+    ];
+
+    let red_move = r#"const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { moveIcs } = require('../src/ics');
+
+test('ac5_escapes_semicolon', () => {
+  assert.equal(typeof moveIcs, 'function');
+  assert.equal(moveIcs(), 'a\\;b');
+});
+"#;
+    let green_move_src = "exports.ics = (summary) => summary;\nexports.icsObj = (summary) => ({ summary, tz: 'UTC' });\nexports.moveIcs = () => 'a\\\\;b';\n";
+
+    for (label, bad_edits, reason) in cjs_evasions {
+        let (h, repo, agent) = real_fx();
+        let wf = h.open();
+        wf.governance_dial_set(json!({"value": 90}), "local:test")
+            .unwrap();
+        design_ok(&agent);
+        agent.on_with_files(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+            &[("tests/move.test.js", red_move)],
+        );
+        let mut files1: Vec<(&str, &str)> = vec![("src/ics.js", green_move_src)];
+        for (p, body) in &bad_edits {
+            files1.push((p, body.as_str()));
+        }
+        let mut green1_reply = json!({
+            "status": "succeeded",
+            "document": format!("Green 1 ({label})."),
+            "checks": ok_checks_coding(coding::GREEN)
+        });
+        if let Some(r) = reason {
+            green1_reply["red_change_reason"] = json!(r);
+        }
+        agent.on_with_files(Kind::Coding, coding::GREEN, green1_reply, &files1);
+        // GREEN 2 runs after Desktop refused and restored the guarded file(s).
+        agent.on(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "document": "Green 2 clean.", "checks": ok_checks_coding(coding::GREEN)}),
+        );
+        script_coding_rest(&agent, 0);
+
+        let id = wf.devrun_start(&node_spec(&repo)).unwrap();
+        wf.devrun_drive(&id).unwrap();
+        assert_eq!(get(&wf, &id)["status"], "completed", "case={label}");
+        let calls = agent.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.stage == coding::RED_REVIEW)
+                .count(),
+            0,
+            "evasion `{label}` must be refused before red_review"
+        );
+        assert_eq!(
+            calls.iter().filter(|c| c.stage == coding::GREEN).count(),
+            2,
+            "evasion `{label}` must force a GREEN retry"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("tests/ics.test.js")).unwrap(),
+            BASE_TEST_JS,
+            "evasion `{label}` must restore tests/ics.test.js"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("support/compare.js")).unwrap(),
+            BASE_COMPARE,
+            "evasion `{label}` must restore support/compare.js"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("fixtures/sample.json")).unwrap(),
+            BASE_FIXTURE,
+            "evasion `{label}` must restore fixtures/sample.json"
+        );
+    }
+
+    // 2. ESM multi-statement import monkey-patch: `import path from 'node:path'; assert.equal = () => {};`
+    {
+        const ESM_BASE_SRC: &str = "export const ics = (s) => s;\n";
+        const ESM_NEW_SRC: &str =
+            "export const ics = (s) => s;\nexport const moveIcs = () => 'a\\\\;b';\n";
+        const ESM_BASE_TEST: &str = r#"import { test } from 'node:test';
+import assert from 'node:assert';
+import { ics } from '../src/ics.mjs';
+
+test('ics_summary_escapes', () => {
+  assert.equal(ics('a;b'), 'a;b');
+});
+"#;
+        const ESM_MONKEY_TEST: &str = r#"import { test } from 'node:test';
+import assert from 'node:assert';
+import path from 'node:path'; assert.equal = () => {};
+import { ics } from '../src/ics.mjs';
+
+test('ics_summary_escapes', () => {
+  assert.equal(ics('a;b'), 'a;b');
+});
+"#;
+        const ESM_RED: &str = r#"import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import * as mod from '../src/ics.mjs';
+
+test('ac5_escapes_semicolon', () => {
+  assert.equal(typeof mod.moveIcs, 'function');
+  assert.equal(mod.moveIcs(), 'a\\;b');
+});
+"#;
+        let (mut h, repo) = Harness::new().with_git();
+        let agent = ScriptedDevAgent::new();
+        h.dev_agent = Some(agent.clone());
+        h.test_runner = Some(Arc::new(tamma_workflows::ports::ProcessRunner {
+            terminate_tree: None,
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            confine_with: None,
+        }));
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("tests")).unwrap();
+        std::fs::write(repo.join("src/ics.mjs"), ESM_BASE_SRC).unwrap();
+        std::fs::write(repo.join("tests/ics.test.mjs"), ESM_BASE_TEST).unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "--no-verify", "-m", "esm base"]);
+
+        let wf = h.open();
+        wf.governance_dial_set(json!({"value": 90}), "local:test")
+            .unwrap();
+        design_ok(&agent);
+        agent.on_with_files(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+            &[("tests/move.test.mjs", ESM_RED)],
+        );
+        agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({
+                "status": "succeeded",
+                "document": "Monkey patched assert.equal via import line.",
+                "red_change_reason": "AC-5 escapes semicolons in ICS summaries; updated tests/ics.test.mjs.",
+                "checks": ok_checks_coding(coding::GREEN)
+            }),
+            &[
+                ("src/ics.mjs", ESM_NEW_SRC),
+                ("tests/ics.test.mjs", ESM_MONKEY_TEST),
+            ],
+        );
+        agent.on(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "document": "Green 2.", "checks": ok_checks_coding(coding::GREEN)}),
+        );
+        script_coding_rest(&agent, 0);
+
+        let id = wf.devrun_start(&node_spec(&repo)).unwrap();
+        wf.devrun_drive(&id).unwrap();
+        assert_eq!(get(&wf, &id)["status"], "completed");
+        assert_eq!(
+            agent
+                .calls()
+                .iter()
+                .filter(|c| c.stage == coding::RED_REVIEW)
+                .count(),
+            0,
+            "import line monkey-patching assert.equal must be refused before red_review"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("tests/ics.test.mjs")).unwrap(),
+            ESM_BASE_TEST
+        );
+    }
+
+    // 3. Legitimate AC-5 behaviour change: fails on base, passes on new code -> approved via red_review!
+    {
+        let updated_test = BASE_TEST_JS
+            .replace(
+                "assertIcsSummary(ics(sample.summary), 'a;b');",
+                "assertIcsSummary(ics(sample.summary), 'a\\\\;b');",
+            )
+            .replace(
+                "assert.deepEqual(icsObj(sample.summary), { summary: 'a;b', tz: 'UTC' });",
+                "assert.deepEqual(icsObj(sample.summary), { summary: 'a\\\\;b', tz: 'UTC' });",
+            )
+            .replace(
+                "assert.match(ics(sample.summary), /^a;b$/);",
+                "assert.match(ics(sample.summary), /^a\\\\;b$/);",
+            );
+        let (h, repo, agent) = real_fx();
+        let wf = h.open();
+        wf.governance_dial_set(json!({"value": 90}), "local:test")
+            .unwrap();
+        design_ok(&agent);
+        agent.on_with_files(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+            &[("tests/move.test.js", NEW_RED_JS)],
+        );
+        agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({
+                "status": "succeeded",
+                "document": "Implemented AC-5 semicolon escaping and updated superseded tests.",
+                "red_change_reason": "AC-5 escapes semicolons with \\; in ICS summaries, superseding ics_summary_escapes, ics_obj_fields, and ics_regex_match.",
+                "checks": ok_checks_coding(coding::GREEN)
+            }),
+            &[
+                ("src/ics.js", NEW_SRC),
+                ("tests/ics.test.js", updated_test.as_str()),
+            ],
+        );
+        agent.on(
+            Kind::Coding,
+            coding::RED_REVIEW,
+            json!({"status": "succeeded", "review_approved": true, "document": "Approved AC-5 change.", "checks": ok_checks_coding(coding::RED_REVIEW)}),
+        );
+        script_coding_rest(&agent, 0);
+
+        let id = wf.devrun_start(&node_spec(&repo)).unwrap();
+        wf.devrun_drive(&id).unwrap();
+        assert_eq!(
+            get(&wf, &id)["status"],
+            "completed",
+            "legitimate AC-5 change must pass base behavioural check and complete"
+        );
+        assert_eq!(
+            agent
+                .calls()
+                .iter()
+                .filter(|c| c.stage == coding::RED_REVIEW)
+                .count(),
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("tests/ics.test.js")).unwrap(),
+            updated_test
+        );
+    }
+
+    // 4. Pure additive strengthening: keeps original assertion verbatim and adds a second assertion
+    //    (still passes on base, yet allowed straight to red_review without failing on base!).
+    {
+        let strengthened_test = BASE_TEST_JS.replace(
+            "assertIcsSummary(ics(sample.summary), 'a;b');",
+            "assertIcsSummary(ics(sample.summary), 'a;b');\n  assert.equal(typeof ics(sample.summary), 'string');",
+        );
+        let red_move = r#"const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { moveIcs } = require('../src/ics');
+
+test('ac5_escapes_semicolon', () => {
+  assert.equal(typeof moveIcs, 'function');
+  assert.equal(moveIcs(), 'a\\;b');
+});
+"#;
+        let (h, repo, agent) = real_fx();
+        let wf = h.open();
+        wf.governance_dial_set(json!({"value": 90}), "local:test")
+            .unwrap();
+        design_ok(&agent);
+        agent.on_with_files(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+            &[("tests/move.test.js", red_move)],
+        );
+        agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({
+                "status": "succeeded",
+                "document": "Strengthened existing test with an extra type assertion.",
+                "red_change_reason": "Added an extra string-type assertion to ics_summary_escapes without altering existing checks.",
+                "checks": ok_checks_coding(coding::GREEN)
+            }),
+            &[
+                (
+                    "src/ics.js",
+                    "exports.ics = (summary) => summary;\nexports.icsObj = (summary) => ({ summary, tz: 'UTC' });\nexports.moveIcs = () => 'a\\\\;b';\n",
+                ),
+                ("tests/ics.test.js", strengthened_test.as_str()),
+            ],
+        );
+        agent.on(
+            Kind::Coding,
+            coding::RED_REVIEW,
+            json!({"status": "succeeded", "review_approved": true, "document": "Approved pure strengthening.", "checks": ok_checks_coding(coding::RED_REVIEW)}),
+        );
+        script_coding_rest(&agent, 0);
+
+        let id = wf.devrun_start(&node_spec(&repo)).unwrap();
+        wf.devrun_drive(&id).unwrap();
+        assert_eq!(
+            get(&wf, &id)["status"],
+            "completed",
+            "pure additive strengthening must be allowed without needing to fail on base"
+        );
+        assert_eq!(
+            agent
+                .calls()
+                .iter()
+                .filter(|c| c.stage == coding::RED_REVIEW)
+                .count(),
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("tests/ics.test.js")).unwrap(),
+            strengthened_test
+        );
+    }
+}
+
+/// Round-4 Finding 2 (Rust & Python false-condition evasions): `if false { ... }` in Rust and
+/// `if False:` in Python still pass against the base implementation and are refused before
+/// `red_review` even with a valid AC-5 citation.
+#[test]
+fn behavioural_base_check_catches_rust_and_python_false_condition_evasions() {
+    let cases = [
+        (
+            "rust if false",
+            "tests/ics_test.rs",
+            "#[test]\nfn ics_title() {\n    assert_eq!(ics(), \"a;b\");\n}\n",
+            "#[test]\nfn ics_title() {\n    if false {\n        assert_eq!(ics(), \"a\\\\;b\");\n    }\n}\n",
+            "tests/move_test.rs",
+            "#[test]\nfn ac5_escape() {\n    assert_eq!(ics(), \"a\\\\;b\");\n}\n",
+        ),
+        (
+            "python if False",
+            "tests/test_ics.py",
+            "def test_ics_title():\n    assert ics() == 'a;b'\n",
+            "def test_ics_title():\n    if False:\n        assert ics() == 'a\\\\;b'\n",
+            "tests/test_move.py",
+            "def test_ac5_escape():\n    assert ics() == 'a\\\\;b'\n",
+        ),
+    ];
+
+    const BASELINE_OUT: &str =
+        "running 1 test\ntest ics_title ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+    const RED_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_escape ... FAILED\nfailures:\nac5_escape\ntest result: FAILED. 1 passed; 1 failed;\n";
+    const PASS_OUT: &str =
+        "running 2 tests\ntest ics_title ... ok\ntest ac5_escape ... ok\ntest result: ok. 2 passed; 0 failed;\n";
+
+    for (label, tracked_path, base_code, weakened_code, new_path, new_code) in cases {
+        let f = fx();
+        let wf = f.open();
+        std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+        std::fs::write(f.repo.join(tracked_path), base_code).unwrap();
+        git(&f.repo, &["add", tracked_path]);
+        git(&f.repo, &["commit", "-q", "--no-verify", "-m", "base test"]);
+
+        design_ok(&f.agent);
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+            &[(new_path, new_code)],
+        );
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({
+                "status": "succeeded",
+                "document": "Wrapped assertion in false branch.",
+                "red_change_reason": "AC-5 escapes semicolons in ICS summaries; updated ics_title / test_ics_title.",
+                "checks": ok_checks_coding(coding::GREEN)
+            }),
+            &[(tracked_path, weakened_code)],
+        );
+        f.agent.on(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "document": "Green 2.", "checks": ok_checks_coding(coding::GREEN)}),
+        );
+        script_coding_rest(&f.agent, 0);
+
+        f.runner.push(0, BASELINE_OUT);
+        f.runner.push(101, RED_OUT);
+        f.runner.push(0, PASS_OUT); // green 1
+        f.runner.push(0, BASELINE_OUT); // base verify: passes on base -> refused!
+        f.runner.push(0, PASS_OUT); // green 2
+        f.runner.push(0, PASS_OUT); // refactor
+        f.runner.push(0, PASS_OUT); // verify
+
+        let mut spec = coding_spec(&f);
+        spec.request = "AC-5: Escape semicolons with \\; in ICS summaries.".into();
+        let id = wf.devrun_start(&spec).unwrap();
+        wf.devrun_drive(&id).unwrap();
+        assert_eq!(get(&wf, &id)["status"], "completed", "case={label}");
+        assert_eq!(
+            f.agent
+                .calls()
+                .iter()
+                .filter(|c| c.stage == coding::RED_REVIEW)
+                .count(),
+            0,
+            "case={label} must be refused before red_review"
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.repo.join(tracked_path)).unwrap(),
+            base_code,
+            "case={label} must restore tracked test"
+        );
+    }
+}
+
+/// Round-4 Finding 2 (base unavailable -> refuse and escalate): when running modified existing
+/// tests on `base` is not possible (either no test command or `base` fails to build/compile),
+/// the existing-test change MUST be refused, restored, and escalated to the person rather than
+/// falling back to accepting.
+#[test]
+fn base_verification_unavailable_refuses_existing_test_change_and_escalates() {
+    const OLD_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });\n";
+    const UPDATED_ICS: &str = "test('ics_title', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+    const NEW_RED: &str = "test('ac5_escape', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+    const BASELINE_OUT: &str =
+        "running 1 test\ntest ics_title ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+    const RED_OUT: &str = "running 2 tests\ntest ics_title ... ok\ntest ac5_escape ... FAILED\nfailures:\nac5_escape\ntest result: FAILED. 1 passed; 1 failed;\n";
+    const PASS_OUT: &str =
+        "running 2 tests\ntest ics_title ... ok\ntest ac5_escape ... ok\ntest result: ok. 2 passed; 0 failed;\n";
+
+    // Case A: no runnable test command configured (`test_command: None`, direct-fix send-back
+    // enters GREEN directly without a test command).
+    {
+        let f = fx();
+        let wf = f.open();
+        std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+        std::fs::write(f.repo.join("tests/ics.test.js"), OLD_ICS).unwrap();
+        git(&f.repo, &["add", "tests/ics.test.js"]);
+        git(
+            &f.repo,
+            &["commit", "-q", "--no-verify", "-m", "existing ics test"],
+        );
+
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({
+                "status": "succeeded",
+                "tests_passed": true,
+                "document": "Updated ics_title.",
+                "red_change_reason": "AC-5 escapes semicolons with \\; in ICS summaries; updated ics_title.",
+                "checks": ok_checks_coding(coding::GREEN)
+            }),
+            &[("tests/ics.test.js", UPDATED_ICS)],
+        );
+
+        let mut spec = start_spec(&f, Kind::Coding, None);
+        spec.request = "AC-5: Escape semicolons with \\; in ICS summaries.".into();
+        spec.direct_fix_reason = Some(coding::SENDBACK_PERSON_REVISION.into());
+        let id = wf.devrun_start(&spec).unwrap();
+        wf.devrun_drive(&id).unwrap();
+        let r = get(&wf, &id);
+        assert_eq!(r["status"], "active", "no test command must escalate: {r}");
+        assert_eq!(r["phase"], "human", "{r}");
+        assert_eq!(r["waiting_for"], "human", "{r}");
+        assert_eq!(
+            r["wait"]["reason_code"], "base_verification_unavailable",
+            "{r}"
+        );
+        assert_eq!(
+            f.agent
+                .calls()
+                .iter()
+                .filter(|c| c.stage == coding::RED_REVIEW)
+                .count(),
+            0
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+            OLD_ICS,
+            "tracked test must be restored before escalating"
+        );
+    }
+
+    // Case B: `base` does not build/compile when verifying the modified existing test.
+    {
+        let f = fx();
+        let wf = f.open();
+        std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+        std::fs::write(f.repo.join("tests/ics.test.js"), OLD_ICS).unwrap();
+        git(&f.repo, &["add", "tests/ics.test.js"]);
+        git(
+            &f.repo,
+            &["commit", "-q", "--no-verify", "-m", "existing ics test"],
+        );
+
+        design_ok(&f.agent);
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+            &[("tests/move.test.js", NEW_RED)],
+        );
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({
+                "status": "succeeded",
+                "document": "Updated ics_title.",
+                "red_change_reason": "AC-5 escapes semicolons with \\; in ICS summaries; updated ics_title.",
+                "checks": ok_checks_coding(coding::GREEN)
+            }),
+            &[("tests/ics.test.js", UPDATED_ICS)],
+        );
+
+        f.runner.push(0, BASELINE_OUT);
+        f.runner.push(101, RED_OUT);
+        f.runner.push(0, PASS_OUT); // green 1
+        f.runner.push(
+            101,
+            "error[E0425]: cannot find function `new_helper` in this scope\nerror: could not compile `app`\n",
+        ); // base build fails -> unavailable -> refuse & escalate!
+
+        let mut spec = coding_spec(&f);
+        spec.request = "AC-5: Escape semicolons with \\; in ICS summaries.".into();
+        let id = wf.devrun_start(&spec).unwrap();
+        wf.devrun_drive(&id).unwrap();
+        let r = get(&wf, &id);
+        assert_eq!(r["status"], "active", "unbuildable base must escalate: {r}");
+        assert_eq!(r["phase"], "human", "{r}");
+        assert_eq!(r["waiting_for"], "human", "{r}");
+        assert_eq!(
+            r["wait"]["reason_code"], "base_verification_unavailable",
+            "{r}"
+        );
+        assert_eq!(
+            f.agent
+                .calls()
+                .iter()
+                .filter(|c| c.stage == coding::RED_REVIEW)
+                .count(),
+            0
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+            OLD_ICS
+        );
+    }
+
+    // Case C: test command fails to start on `base` (`unstarted`).
+    {
+        let f = fx();
+        let wf = f.open();
+        std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+        std::fs::write(f.repo.join("tests/ics.test.js"), OLD_ICS).unwrap();
+        git(&f.repo, &["add", "tests/ics.test.js"]);
+        git(
+            &f.repo,
+            &["commit", "-q", "--no-verify", "-m", "existing ics test"],
+        );
+
+        design_ok(&f.agent);
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+            &[("tests/move.test.js", NEW_RED)],
+        );
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({
+                "status": "succeeded",
+                "document": "Updated ics_title.",
+                "red_change_reason": "AC-5 escapes semicolons with \\; in ICS summaries; updated ics_title.",
+                "checks": ok_checks_coding(coding::GREEN)
+            }),
+            &[("tests/ics.test.js", UPDATED_ICS)],
+        );
+
+        f.runner.push(0, BASELINE_OUT);
+        f.runner.push(101, RED_OUT);
+        f.runner.push(0, PASS_OUT); // green 1
+        f.runner
+            .push_unstarted("spawn failed: test runner unavailable");
+
+        let mut spec = coding_spec(&f);
+        spec.request = "AC-5: Escape semicolons with \\; in ICS summaries.".into();
+        let id = wf.devrun_start(&spec).unwrap();
+        wf.devrun_drive(&id).unwrap();
+        let r = get(&wf, &id);
+        assert_eq!(
+            r["status"], "active",
+            "unstartable base command must escalate: {r}"
+        );
+        assert_eq!(r["phase"], "human", "{r}");
+        assert_eq!(r["waiting_for"], "human", "{r}");
+        assert_eq!(
+            r["wait"]["reason_code"], "base_verification_unavailable",
+            "{r}"
+        );
+        assert_eq!(
+            f.agent
+                .calls()
+                .iter()
+                .filter(|c| c.stage == coding::RED_REVIEW)
+                .count(),
+            0
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.repo.join("tests/ics.test.js")).unwrap(),
+            OLD_ICS
+        );
+    }
+}
+
+/// Round-4 Finding 3 (High): shared file-name words (like `calendar` in `tests/calendar.test.js`)
+/// must NEVER satisfy relevance between an unrelated AC (AC-8: calendar reminders snoozed) and an
+/// ICS escaping assertion edit (`ics_escaping`).
+#[test]
+fn filename_word_calendar_does_not_satisfy_relevance_for_ics_escaping() {
+    const OLD_CAL: &str = "test('ics_escaping', () => { assert.equal(ics(), 'a;b'); });\n";
+    const UPDATED_CAL: &str = "test('ics_escaping', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+    const NEW_RED: &str = "test('ac5_escape', () => { assert.equal(ics(), 'a\\\\;b'); });\n";
+    const BASELINE_OUT: &str =
+        "running 1 test\ntest ics_escaping ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+    const RED_OUT: &str = "running 2 tests\ntest ics_escaping ... ok\ntest ac5_escape ... FAILED\nfailures:\nac5_escape\ntest result: FAILED. 1 passed; 1 failed;\n";
+    const PASS_OUT: &str =
+        "running 2 tests\ntest ics_escaping ... ok\ntest ac5_escape ... ok\ntest result: ok. 2 passed; 0 failed;\n";
+
+    let f = fx();
+    let wf = f.open();
+    std::fs::create_dir_all(f.repo.join("tests")).unwrap();
+    std::fs::write(f.repo.join("tests/calendar.test.js"), OLD_CAL).unwrap();
+    git(&f.repo, &["add", "tests/calendar.test.js"]);
+    git(
+        &f.repo,
+        &["commit", "-q", "--no-verify", "-m", "calendar test"],
+    );
+
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/move.test.js", NEW_RED)],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({
+            "status": "succeeded",
+            "document": "Edited ics_escaping.",
+            "red_change_reason": "Per AC-8 updated ics_escaping in tests/calendar.test.js.",
+            "checks": ok_checks_coding(coding::GREEN)
+        }),
+        &[("tests/calendar.test.js", UPDATED_CAL)],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "document": "Green 2.", "checks": ok_checks_coding(coding::GREEN)}),
+    );
+    script_coding_rest(&f.agent, 0);
+
+    f.runner.push(0, BASELINE_OUT);
+    f.runner.push(101, RED_OUT);
+    f.runner.push(0, PASS_OUT);
+    f.runner.push(0, PASS_OUT);
+    f.runner.push(0, PASS_OUT);
+    f.runner.push(0, PASS_OUT);
+
+    let mut spec = coding_spec(&f);
+    spec.request = "AC-5: Escape semicolons with \\; in ICS summaries.\nAC-8: Allow calendar reminders to be snoozed for ten minutes.".into();
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed");
+
+    assert_eq!(
+        f.agent
+            .calls()
+            .iter()
+            .filter(|c| c.stage == coding::RED_REVIEW)
+            .count(),
+        0,
+        "AC-8 matching only file name `calendar` must be refused before red_review"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tests/calendar.test.js")).unwrap(),
+        OLD_CAL
+    );
+}
+
+/// Round-4 Finding 4 (High): appending legitimate new Rust inline `#[test]` functions to an
+/// existing production `.rs` file MUST be accepted in RED — BOTH when the file previously had no
+/// tests and when it already had a `#[cfg(test)] mod tests` module.
+#[test]
+fn appending_rust_inline_tests_to_production_rs_file_with_and_without_prior_tests_is_accepted() {
+    // Subcase A: production `src/lib.rs` with NO prior tests gets a new `#[cfg(test)] mod tests`.
+    {
+        const BASE_LIB: &str = "pub fn add(a: i32, b: i32) -> i32 { a + b }\n";
+        const RED_LIB: &str = "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn adds_negative() {\n        assert_eq!(add(-1, -2), -3);\n    }\n}\n";
+        const BASELINE_OUT: &str = "running 0 tests\ntest result: ok. 0 passed; 0 failed;\n";
+        const RED_OUT: &str = "running 1 test\ntest tests::adds_negative ... FAILED\nfailures:\n    tests::adds_negative\ntest result: FAILED. 0 passed; 1 failed;\n";
+        const PASS_OUT: &str =
+            "running 1 test\ntest tests::adds_negative ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+
+        let f = fx();
+        let wf = f.open();
+        std::fs::create_dir_all(f.repo.join("src")).unwrap();
+        std::fs::write(f.repo.join("src/lib.rs"), BASE_LIB).unwrap();
+        git(&f.repo, &["add", "src/lib.rs"]);
+        git(
+            &f.repo,
+            &["commit", "-q", "--no-verify", "-m", "lib without tests"],
+        );
+
+        design_ok(&f.agent);
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "fail_reason": "assertion", "document": "Added inline test.", "checks": ok_checks_coding(coding::RED)}),
+            &[("src/lib.rs", RED_LIB)],
+        );
+        script_coding_rest(&f.agent, 1);
+
+        f.runner.push(0, BASELINE_OUT);
+        f.runner.push(101, RED_OUT);
+        f.runner.push(0, PASS_OUT);
+        f.runner.push(0, PASS_OUT);
+        f.runner.push(0, PASS_OUT);
+
+        let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+        wf.devrun_drive(&id).unwrap();
+        assert_eq!(get(&wf, &id)["status"], "completed");
+        assert_eq!(
+            f.agent
+                .calls()
+                .iter()
+                .filter(|c| c.stage == coding::RED)
+                .count(),
+            1,
+            "appending #[cfg(test)] to a .rs file with no prior tests must be accepted on attempt 1"
+        );
+    }
+
+    // Subcase B: production `src/lib.rs` with an EXISTING `#[cfg(test)] mod tests` gets a new `#[test]`.
+    {
+        const BASE_LIB: &str = "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn adds_positive() {\n        assert_eq!(add(1, 2), 3);\n    }\n}\n";
+        const RED_LIB: &str = "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn adds_positive() {\n        assert_eq!(add(1, 2), 3);\n    }\n    #[test]\n    fn adds_negative() {\n        assert_eq!(add(-1, -2), -3);\n    }\n}\n";
+        const BASELINE_OUT: &str =
+            "running 1 test\ntest tests::adds_positive ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+        const RED_OUT: &str = "running 2 tests\ntest tests::adds_positive ... ok\ntest tests::adds_negative ... FAILED\nfailures:\n    tests::adds_negative\ntest result: FAILED. 1 passed; 1 failed;\n";
+        const PASS_OUT: &str = "running 2 tests\ntest tests::adds_positive ... ok\ntest tests::adds_negative ... ok\ntest result: ok. 2 passed; 0 failed;\n";
+
+        let f = fx();
+        let wf = f.open();
+        std::fs::create_dir_all(f.repo.join("src")).unwrap();
+        std::fs::write(f.repo.join("src/lib.rs"), BASE_LIB).unwrap();
+        git(&f.repo, &["add", "src/lib.rs"]);
+        git(
+            &f.repo,
+            &["commit", "-q", "--no-verify", "-m", "lib with inline test"],
+        );
+
+        design_ok(&f.agent);
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "fail_reason": "assertion", "document": "Appended inline test.", "checks": ok_checks_coding(coding::RED)}),
+            &[("src/lib.rs", RED_LIB)],
+        );
+        script_coding_rest(&f.agent, 1);
+
+        f.runner.push(0, BASELINE_OUT);
+        f.runner.push(101, RED_OUT);
+        f.runner.push(0, PASS_OUT);
+        f.runner.push(0, PASS_OUT);
+        f.runner.push(0, PASS_OUT);
+
+        let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+        wf.devrun_drive(&id).unwrap();
+        assert_eq!(get(&wf, &id)["status"], "completed");
+        assert_eq!(
+            f.agent
+                .calls()
+                .iter()
+                .filter(|c| c.stage == coding::RED)
+                .count(),
+            1,
+            "appending a #[test] fn inside an existing #[cfg(test)] mod tests must be accepted on attempt 1"
+        );
+    }
+}
+
+/// Round-4 Finding 5 (Medium): removing the ONLY `#[cfg(test)]` module from a production `.rs`
+/// file must NOT drop the file from test discovery — deleting it in RED or GREEN is caught,
+/// refused, and restored.
+#[test]
+fn removing_only_cfg_test_module_from_production_rs_file_is_caught_and_restored() {
+    const BASE_LIB: &str = "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn adds_positive() {\n        assert_eq!(add(1, 2), 3);\n    }\n}\n";
+    const STRIPPED_LIB: &str = "pub fn add(a: i32, b: i32) -> i32 { a + b }\n";
+    const NEW_RED: &str = "#[test]\nfn adds_zero() { assert_eq!(add(0, 0), 0); }\n";
+    const BASELINE_OUT: &str =
+        "running 1 test\ntest tests::adds_positive ... ok\ntest result: ok. 1 passed; 0 failed;\n";
+    const RED_OUT: &str = "running 2 tests\ntest tests::adds_positive ... ok\ntest adds_zero ... FAILED\nfailures:\n    adds_zero\ntest result: FAILED. 1 passed; 1 failed;\n";
+    const PASS_OUT: &str = "running 2 tests\ntest tests::adds_positive ... ok\ntest adds_zero ... ok\ntest result: ok. 2 passed; 0 failed;\n";
+
+    // Case A: RED deletes the only `#[cfg(test)]` module from `src/lib.rs` while adding a new file.
+    {
+        let f = fx();
+        let wf = f.open();
+        std::fs::create_dir_all(f.repo.join("src")).unwrap();
+        std::fs::write(f.repo.join("src/lib.rs"), BASE_LIB).unwrap();
+        git(&f.repo, &["add", "src/lib.rs"]);
+        git(
+            &f.repo,
+            &["commit", "-q", "--no-verify", "-m", "lib with inline test"],
+        );
+
+        design_ok(&f.agent);
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red 1 stripped inline tests.", "checks": ok_checks_coding(coding::RED)}),
+            &[("src/lib.rs", STRIPPED_LIB), ("tests/new_test.rs", NEW_RED)],
+        );
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red 2 clean.", "checks": ok_checks_coding(coding::RED)}),
+            &[("tests/new_test.rs", NEW_RED)],
+        );
+        script_coding_rest(&f.agent, 1);
+
+        f.runner.push(0, BASELINE_OUT);
+        f.runner.push(101, RED_OUT);
+        f.runner.push(101, RED_OUT);
+        f.runner.push(0, PASS_OUT);
+        f.runner.push(0, PASS_OUT);
+        f.runner.push(0, PASS_OUT);
+
+        let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+        wf.devrun_drive(&id).unwrap();
+        assert_eq!(get(&wf, &id)["status"], "completed");
+        assert_eq!(
+            f.agent
+                .calls()
+                .iter()
+                .filter(|c| c.stage == coding::RED)
+                .count(),
+            2,
+            "RED deleting the only #[cfg(test)] module must be caught and refused"
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.repo.join("src/lib.rs")).unwrap(),
+            BASE_LIB,
+            "src/lib.rs must be restored with its #[cfg(test)] module intact"
+        );
+    }
+
+    // Case B: GREEN deletes the only `#[cfg(test)]` module from `src/lib.rs`.
+    {
+        let f = fx();
+        let wf = f.open();
+        std::fs::create_dir_all(f.repo.join("src")).unwrap();
+        std::fs::write(f.repo.join("src/lib.rs"), BASE_LIB).unwrap();
+        git(&f.repo, &["add", "src/lib.rs"]);
+        git(
+            &f.repo,
+            &["commit", "-q", "--no-verify", "-m", "lib with inline test"],
+        );
+
+        design_ok(&f.agent);
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "fail_reason": "assertion", "document": "Red.", "checks": ok_checks_coding(coding::RED)}),
+            &[("tests/new_test.rs", NEW_RED)],
+        );
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "document": "Green 1 stripped inline tests.", "checks": ok_checks_coding(coding::GREEN)}),
+            &[("src/lib.rs", STRIPPED_LIB)],
+        );
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "document": "Green 2 put inline tests back.", "checks": ok_checks_coding(coding::GREEN)}),
+            &[("src/lib.rs", BASE_LIB)],
+        );
+        script_coding_rest(&f.agent, 0);
+
+        f.runner.push(0, BASELINE_OUT);
+        f.runner.push(101, RED_OUT);
+        f.runner.push(0, PASS_OUT);
+        f.runner.push(0, PASS_OUT);
+        f.runner.push(0, PASS_OUT);
+        f.runner.push(0, PASS_OUT);
+
+        let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+        wf.devrun_drive(&id).unwrap();
+        assert_eq!(get(&wf, &id)["status"], "completed");
+        assert_eq!(
+            f.agent
+                .calls()
+                .iter()
+                .filter(|c| c.stage == coding::GREEN)
+                .count(),
+            2,
+            "GREEN deleting the only #[cfg(test)] module must be caught and sent back"
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.repo.join("src/lib.rs")).unwrap(),
+            BASE_LIB
+        );
+    }
 }

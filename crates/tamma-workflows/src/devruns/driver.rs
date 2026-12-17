@@ -1706,6 +1706,7 @@ impl Workflows {
         for path in plan.left.drain(..) {
             let is_pure_tracked_helper = facts.tracked_test_files.contains(&path)
                 && !trusted::is_test_path(&path)
+                && !path.ends_with(".rs")
                 && !trusted::holds_tests(root, &path);
             if is_pure_tracked_helper {
                 let kept = snap
@@ -2231,6 +2232,125 @@ impl Workflows {
         result
     }
 
+    /// Runs `cmd` in a scratch checkout of `base` with ONLY the modified guarded test/helper
+    /// files overlaid (leaving all production code at `base`), verifying that altered pre-existing
+    /// tests actually FAIL against the base implementation.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_changed_tests_fail_on_base(
+        &self,
+        root: &Path,
+        run_id: &str,
+        step_seq: u32,
+        git: Option<&tamma_git::Git>,
+        facts: &Facts,
+        validated: &tracked_guard::ValidatedTrackedEdits,
+    ) -> BaseVerify {
+        let Some(cmd) = facts.test_command.as_ref().filter(|c| !c.is_empty()) else {
+            return BaseVerify::Unavailable(
+                "No runnable test command is configured to verify the changed existing test(s) against the base implementation.".into(),
+            );
+        };
+        let Some(git) = git else {
+            return BaseVerify::Unavailable(
+                "Git is unavailable to check out the base implementation for verifying the changed existing test(s).".into(),
+            );
+        };
+        let base = facts.base_oid.as_deref().unwrap_or("HEAD");
+        let parent = match self.run_baseline_dir(run_id) {
+            Ok(p) => p,
+            Err(e) => {
+                return BaseVerify::Unavailable(format!(
+                    "Could not create scratch folder to verify changed existing test(s) on base: {e}"
+                ));
+            }
+        };
+        let scratch = match tempfile::Builder::new()
+            .prefix(&format!("base-verify-{step_seq}-"))
+            .tempdir_in(&parent)
+        {
+            Ok(s) => s,
+            Err(e) => {
+                return BaseVerify::Unavailable(format!(
+                    "Could not create scratch checkout to verify changed existing test(s) on base: {e}"
+                ));
+            }
+        };
+        let outcome = (|| -> std::result::Result<crate::ports::CommandOutcome, String> {
+            let target = scratch.path().to_string_lossy().into_owned();
+            git.cmd(root)
+                .args([
+                    "clone",
+                    "--quiet",
+                    "--shared",
+                    "--no-checkout",
+                    ".",
+                    &target,
+                ])
+                .run()
+                .map_err(|e| format!("base scratch clone failed: {e}"))?;
+            git.cmd(scratch.path())
+                .args(["checkout", "--quiet", "--detach", base])
+                .run()
+                .map_err(|e| format!("base checkout failed: {e}"))?;
+            apply_guarded_overlay(root, scratch.path(), &validated.changed_files)?;
+            link_dependency_folders(root, scratch.path())?;
+            let out = runner_report::run_with_report(
+                self.cfg.ports.runner.as_ref(),
+                scratch.path(),
+                cmd,
+                self.cfg.limits.test_timeout,
+            );
+            if !ran(&out) {
+                return Err("the test command did not start on the base implementation".into());
+            }
+            Ok(out)
+        })();
+        if let Err(e) = scratch.close() {
+            tracing::warn!(run_id, error = %e, "base-verify scratch checkout could not be removed");
+        }
+        self.remove_run_baseline_dir(run_id);
+
+        let base_out = match outcome {
+            Ok(o) => o,
+            Err(why) => {
+                return BaseVerify::Unavailable(format!(
+                    "Could not run the modified existing test(s) against the base implementation ({why})."
+                ));
+            }
+        };
+        let text = base_out.full_text();
+        let base_failing = trusted::failing_tests(&base_out);
+        let base_counts = trusted::parse_counts(&base_out);
+        if trusted::compile_error(text)
+            || (!base_out.passed()
+                && base_failing.is_empty()
+                && base_counts.total.unwrap_or(0) == 0)
+        {
+            return BaseVerify::Unavailable(
+                "The base implementation could not build or run tests with the modified existing test(s).".into(),
+            );
+        }
+
+        for name in &validated.altered_tests_needing_base_fail {
+            let failed_on_base = base_failing
+                .iter()
+                .any(|f| f == name || trusted::leaf_of(f) == name.as_str());
+            if !failed_on_base {
+                return BaseVerify::Refused(format!(
+                    "Refused edit to existing tracked test `{name}`: running the modified test against the base implementation still passes (or did not fail `{name}`), so the edit weakens or bypasses the test instead of verifying a requested behaviour change. Restoring tracked test files."
+                ));
+            }
+        }
+        if validated.helper_or_shared_needs_base_fail
+            && (base_out.passed() || base_failing.is_empty())
+        {
+            return BaseVerify::Refused(
+                "Refused edit to tracked test helper or shared test setup: running the test suite against the base implementation still passes with zero failures, so the edit weakens or bypasses existing checks instead of asserting a requested behaviour change. Restoring tracked test/helper files.".into(),
+            );
+        }
+        BaseVerify::Confirmed
+    }
+
     /// The old tests' run once more at baseline: in a scratch checkout of `base` in the run's
     /// private temp folder, never in the run worktree, with the worktree's dependency folders
     /// cloned (APFS `cp -c`) or linked in. Any step that fails skips the re-run, with why.
@@ -2454,6 +2574,67 @@ impl Workflows {
                 .as_ref()
                 .map(|g| trusted::dirty_files(g, &root))
                 .unwrap_or_default();
+            // Snapshot every pre-existing tracked test file and transitive tracked test helper
+            // from the working tree BEFORE the model runs so uncommitted local edits are preserved
+            // as the baseline (never wiped on restore) and files whose `#[cfg(test)]` module is
+            // later deleted stay tracked.
+            let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
+            let initial_tracked_tests = git
+                .as_ref()
+                .map(|g| trusted::tracked_test_files(g, &root))
+                .unwrap_or_default();
+            let (initial_tracked, _) = tracked_guard::base_tracked_test_and_helper_files(
+                git.as_ref(),
+                &root,
+                base_ref,
+                &initial_tracked_tests,
+                &[],
+            );
+            if let Some(g) = git.as_ref() {
+                if let Some(snap) = trusted::snapshot_files(g, &root, &initial_tracked) {
+                    facts.base_tracked_snapshot = snap;
+                }
+            }
+            let saved = facts.clone();
+            self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
+        } else if kind == Kind::Coding
+            && facts.direct_fix_reason.is_some()
+            && matches!(stage.as_str(), coding::GREEN | coding::SESSION)
+            && facts.base_tracked_snapshot.is_empty()
+            && facts.tracked_test_files.is_empty()
+        {
+            if facts.base_oid.is_none() {
+                facts.base_oid = git.as_ref().and_then(|g| {
+                    g.cmd(&root)
+                        .args(["rev-parse", "HEAD"])
+                        .run()
+                        .ok()
+                        .map(|o| o.text())
+                        .filter(|s| !s.is_empty())
+                });
+            }
+            let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
+            let initial_tracked_tests = git
+                .as_ref()
+                .map(|g| trusted::tracked_test_files(g, &root))
+                .unwrap_or_default();
+            let (initial_tracked, initial_guarded) =
+                tracked_guard::base_tracked_test_and_helper_files(
+                    git.as_ref(),
+                    &root,
+                    base_ref,
+                    &initial_tracked_tests,
+                    &[],
+                );
+            if let Some(g) = git.as_ref() {
+                if let Some(snap) = trusted::snapshot_files(g, &root, &initial_tracked) {
+                    facts.base_tracked_snapshot = snap;
+                }
+            }
+            facts.tracked_test_files = initial_tracked;
+            if facts.guarded_test_files.is_empty() {
+                facts.guarded_test_files = initial_guarded;
+            }
             let saved = facts.clone();
             self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
         }
@@ -2979,6 +3160,9 @@ impl Workflows {
                 &mut parsed.documents,
             )?,
         }
+        if let Some(reason) = facts.base_verify_escalation.take() {
+            return self.devrun_tracked_verify_stop(row, facts, &reason);
+        }
         // A required check the step could not run here is said once, when first reported,
         // unless Tamma's own measuring above settled it.
         if !stopped && kind == Kind::Coding {
@@ -3095,6 +3279,65 @@ impl Workflows {
                 tx,
                 &r,
                 "The agent cannot run commands: its shell keeps refusing every command, whatever it runs. Tamma stopped instead of retrying; the card shows the error it saw.",
+                &now,
+            )?;
+            Ok(None)
+        })
+    }
+
+    /// Stops and escalates to the person when a modified existing tracked test cannot be verified
+    /// against the base implementation (no runnable test command, or base fails to build).
+    fn devrun_tracked_verify_stop(
+        &self,
+        row: &DevRunRow,
+        facts: Facts,
+        reason: &str,
+    ) -> Result<Option<StepReceipt>> {
+        const BASE_VERIFY_UNAVAILABLE: &str = "base_verification_unavailable";
+        let now_ms = self.now_ms();
+        let now = self.now();
+        self.tx(|tx| {
+            let mut r = store::load(tx, &row.run_id)?;
+            if r.status != status::ACTIVE
+                || r.phase != phase::STEP
+                || r.step_seq != row.step_seq
+                || r.pending_receipt.is_some()
+            {
+                return Ok(None);
+            }
+            let wait_id = format!("wait-base-verify-{}", r.step_seq);
+            r.phase = phase::HUMAN.into();
+            r.waiting_for = "human".into();
+            r.wait = Some(crate::requirements::ReqWait {
+                wait_id: wait_id.clone(),
+                stage_id: r.stage.clone(),
+                kind: "escalation".into(),
+                reason_code: Some(BASE_VERIFY_UNAVAILABLE.into()),
+                question: format!(
+                    "Existing tracked test(s) were modified, but Tamma could not verify the change against the base implementation: {reason} Tamma refused and restored the existing test(s) rather than accepting them unverified. Review and guide how to proceed, or stop."
+                ),
+                options: vec![
+                    crate::requirements::WaitChoice::new(coding::CHOICE_RETRY, "Try again"),
+                    crate::requirements::WaitChoice::new(coding::CHOICE_ABORT, "Stop"),
+                ],
+                questions: Vec::new(),
+                expires_at_ms: None,
+            });
+            r.updated_at_ms = now_ms;
+            store::save(tx, &r)?;
+            store::save_facts(tx, &row.run_id, &facts)?;
+            devrun_event(
+                tx,
+                "DEVRUN.RUN.WAITING",
+                &r,
+                json!({"waitId": wait_id, "reasonCode": BASE_VERIFY_UNAVAILABLE, "questions": 0}),
+            )?;
+            thread_note(
+                tx,
+                &r,
+                &format!(
+                    "Existing tracked test(s) were edited, but Tamma could not run them against the base implementation to verify the behaviour change ({reason}). Tamma refused and restored the existing test(s) and is waiting on your decision."
+                ),
                 &now,
             )?;
             Ok(None)
@@ -3252,7 +3495,11 @@ impl Workflows {
                 guarded.dedup();
                 let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
                 let (tracked, expanded_guarded) = tracked_guard::base_tracked_test_and_helper_files(
-                    git, root, base_ref, &guarded,
+                    git,
+                    root,
+                    base_ref,
+                    &guarded,
+                    &facts.base_tracked_snapshot,
                 );
                 facts.tracked_test_files = tracked;
                 facts.guarded_test_files = expanded_guarded;
@@ -3262,13 +3509,15 @@ impl Workflows {
                 // Red records its hash this build's way from now on: a run saved before the
                 // guarded files were kept is checked the old way only until red measures again.
                 facts.whole_file_red_hash = false;
-                // RED may append new failing tests (including to a tracked file), but MUST NEVER
-                // modify, weaken, or delete pre-existing tracked tests or tracked test helpers
-                // relative to `base`: refuse and restore from `base` before snapshotting.
+                // RED may append new failing tests (including to a tracked file or inline Rust
+                // module), but MUST NEVER modify, weaken, or delete pre-existing tracked tests or
+                // tracked test helpers relative to the pre-run baseline: refuse and restore to
+                // the pre-run snapshot (never wiping uncommitted local edits the user already had).
                 let red_base_edits = tracked_guard::find_base_tracked_edits(
                     git,
                     root,
                     base_ref,
+                    &facts.base_tracked_snapshot,
                     &facts.tracked_test_files,
                 );
                 if !red_base_edits.is_empty() {
@@ -3279,8 +3528,13 @@ impl Workflows {
                         .map(tracked_guard::TrackedFileChange::summary)
                         .collect::<Vec<_>>()
                         .join(", ");
-                    let _ =
-                        tracked_guard::restore_paths_from_base(git, root, base_ref, &edited_paths);
+                    let _ = tracked_guard::restore_paths_from_baseline(
+                        git,
+                        root,
+                        base_ref,
+                        &facts.base_tracked_snapshot,
+                        &edited_paths,
+                    );
                     let refusal_note = format!(
                         "Refused in `red`: pre-existing tracked test/helper file(s) were modified relative to base ({detail}). Leave existing tracked tests and test helpers unchanged during `red` (only add new failing tests; when requirements explicitly ask to change existing behaviour, update the superseded existing test in `green` with a `red_change_reason` citing that requirement). Restored to base."
                     );
@@ -3612,6 +3866,11 @@ impl Workflows {
                 // test helpers against `base_oid` BEFORE recording a proposal or forwarding
                 // `red_change_reason` to `red_review`. Also refuse oversized guarded-test diffs
                 // rather than truncating them silently for review.
+                let mut green_base_verify: Option<(
+                    tracked_guard::ValidatedTrackedEdits,
+                    bool,
+                    Option<String>,
+                )> = None;
                 if stage == coding::GREEN {
                     let held = facts
                         .held_red_sha256
@@ -3640,6 +3899,7 @@ impl Workflows {
                         None
                     };
                     let mut tracked_refused = false;
+                    let mut validated_edits = tracked_guard::ValidatedTrackedEdits::default();
                     if !already_approved {
                         let corpus = self.requirements_corpus(run_id, work);
                         match tracked_guard::validate_tracked_test_changes(
@@ -3649,8 +3909,11 @@ impl Workflows {
                             human_reason.as_deref(),
                             &corpus,
                         ) {
-                            Ok(changed_tracked) => {
-                                facts.changed_tracked_test_files = changed_tracked;
+                            Ok(validated) => {
+                                facts
+                                    .changed_tracked_test_files
+                                    .clone_from(&validated.changed_files);
+                                validated_edits = validated;
                             }
                             Err(refusal) => {
                                 tracked_refused = true;
@@ -3663,21 +3926,24 @@ impl Workflows {
                                     _ => refusal,
                                 });
                                 if !hash_changed {
-                                    // Defense-in-depth: if a weakened tracked test somehow matched
-                                    // `held`, restore directly from `base` and refuse acceptance.
                                     let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
                                     let edited: Vec<String> =
                                         tracked_guard::find_base_tracked_edits(
                                             git,
                                             root,
                                             base_ref,
+                                            &facts.base_tracked_snapshot,
                                             &facts.tracked_test_files,
                                         )
                                         .into_iter()
                                         .map(|e| e.path)
                                         .collect();
-                                    let _ = tracked_guard::restore_paths_from_base(
-                                        git, root, base_ref, &edited,
+                                    let _ = tracked_guard::restore_paths_from_baseline(
+                                        git,
+                                        root,
+                                        base_ref,
+                                        &facts.base_tracked_snapshot,
+                                        &edited,
                                     );
                                     c.red_tests_sha256 = None;
                                 }
@@ -3724,6 +3990,10 @@ impl Workflows {
                             }
                         }
                     }
+                    if !tracked_refused && validated_edits.needs_base_verification() {
+                        green_base_verify =
+                            Some((validated_edits, hash_changed, raw_reason.clone()));
+                    }
                     if !tracked_refused && raw_reason.is_some() {
                         keep_red_snapshot(git, root, facts, false);
                         if let Some(sha) = checked_hash.as_ref() {
@@ -3750,6 +4020,58 @@ impl Workflows {
                     Some(o) => o.passed(),
                     None => receipt.tests_passed.unwrap_or(true),
                 };
+                // Behavioural check against BASE implementation: whenever a passing GREEN edit
+                // alters an existing tracked test or tracked helper (not pure additive
+                // strengthening), run the modified test/helper against `base` and require it to
+                // fail there. If running tests on `base` is impossible, refuse and escalate.
+                if let Some((validated, hash_changed, _)) = green_base_verify {
+                    if passed || run.is_none() {
+                        match self.verify_changed_tests_fail_on_base(
+                            root, run_id, step_seq, git, facts, &validated,
+                        ) {
+                            BaseVerify::Confirmed => {}
+                            BaseVerify::Refused(refusal) => {
+                                let c = receipt.coding.get_or_insert_with(Default::default);
+                                c.red_change_reason = None;
+                                facts.proposed_red_tests_sha256 = None;
+                                facts.proposed_red_change_reason = None;
+                                facts.changed_tracked_test_files.clear();
+                                facts.notes = Some(match facts.notes.take() {
+                                    Some(n) if !n.trim().is_empty() => format!("{n}\n\n{refusal}"),
+                                    _ => refusal,
+                                });
+                                if !hash_changed {
+                                    let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
+                                    let _ = tracked_guard::restore_paths_from_baseline(
+                                        git,
+                                        root,
+                                        base_ref,
+                                        &facts.base_tracked_snapshot,
+                                        &validated.changed_files,
+                                    );
+                                    c.red_tests_sha256 = None;
+                                }
+                            }
+                            BaseVerify::Unavailable(why) => {
+                                let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
+                                let _ = tracked_guard::restore_paths_from_baseline(
+                                    git,
+                                    root,
+                                    base_ref,
+                                    &facts.base_tracked_snapshot,
+                                    &validated.changed_files,
+                                );
+                                let c = receipt.coding.get_or_insert_with(Default::default);
+                                c.red_change_reason = None;
+                                facts.proposed_red_tests_sha256 = None;
+                                facts.proposed_red_change_reason = None;
+                                facts.changed_tracked_test_files.clear();
+                                facts.base_verify_escalation = Some(why);
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
                 let output = run
                     .as_ref()
                     .map(|o| {
@@ -3999,8 +4321,13 @@ impl Workflows {
             guarded.sort();
             guarded.dedup();
             let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
-            let (tracked, expanded_guarded) =
-                tracked_guard::base_tracked_test_and_helper_files(git, root, base_ref, &guarded);
+            let (tracked, expanded_guarded) = tracked_guard::base_tracked_test_and_helper_files(
+                git,
+                root,
+                base_ref,
+                &guarded,
+                &facts.base_tracked_snapshot,
+            );
             facts.tracked_test_files = tracked;
             facts.guarded_test_files = expanded_guarded;
             if facts.held_red_sha256.is_none() {
@@ -4186,6 +4513,7 @@ impl Workflows {
             root,
             base_ref,
             &inspected.guarded,
+            &facts.base_tracked_snapshot,
         );
         facts.tracked_test_files = tracked;
         facts.guarded_test_files = expanded_guarded;
@@ -4449,6 +4777,7 @@ impl Workflows {
             None
         };
         let mut tracked_refused = false;
+        let mut session_validated = tracked_guard::ValidatedTrackedEdits::default();
         if !already_approved {
             let corpus = self.requirements_corpus(run_id, work);
             match tracked_guard::validate_tracked_test_changes(
@@ -4458,8 +4787,11 @@ impl Workflows {
                 human_reason.as_deref(),
                 &corpus,
             ) {
-                Ok(changed_tracked) => {
-                    facts.changed_tracked_test_files = changed_tracked;
+                Ok(validated) => {
+                    facts
+                        .changed_tracked_test_files
+                        .clone_from(&validated.changed_files);
+                    session_validated = validated;
                 }
                 Err(refusal) => {
                     tracked_refused = true;
@@ -4477,13 +4809,19 @@ impl Workflows {
                             git,
                             root,
                             base_ref,
+                            &facts.base_tracked_snapshot,
                             &facts.tracked_test_files,
                         )
                         .into_iter()
                         .map(|e| e.path)
                         .collect();
-                        let _ =
-                            tracked_guard::restore_paths_from_base(git, root, base_ref, &edited);
+                        let _ = tracked_guard::restore_paths_from_baseline(
+                            git,
+                            root,
+                            base_ref,
+                            &facts.base_tracked_snapshot,
+                            &edited,
+                        );
                         c.head_red_tests_sha256 = None;
                     }
                 }
@@ -4551,6 +4889,60 @@ impl Workflows {
             Some(o) => o.passed(),
             None => receipt.tests_passed.unwrap_or(true),
         };
+        if !tracked_refused
+            && session_validated.needs_base_verification()
+            && (passed || run.is_none())
+        {
+            match self.verify_changed_tests_fail_on_base(
+                root,
+                run_id,
+                step_seq,
+                git,
+                facts,
+                &session_validated,
+            ) {
+                BaseVerify::Confirmed => {}
+                BaseVerify::Refused(refusal) => {
+                    let c = receipt.coding.get_or_insert_with(Default::default);
+                    c.red_change_reason = None;
+                    facts.proposed_red_tests_sha256 = None;
+                    facts.proposed_red_change_reason = None;
+                    facts.changed_tracked_test_files.clear();
+                    facts.notes = Some(match facts.notes.take() {
+                        Some(n) if !n.trim().is_empty() => format!("{n}\n\n{refusal}"),
+                        _ => refusal,
+                    });
+                    if !hash_changed {
+                        let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
+                        let _ = tracked_guard::restore_paths_from_baseline(
+                            git,
+                            root,
+                            base_ref,
+                            &facts.base_tracked_snapshot,
+                            &session_validated.changed_files,
+                        );
+                        c.head_red_tests_sha256 = None;
+                    }
+                }
+                BaseVerify::Unavailable(why) => {
+                    let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
+                    let _ = tracked_guard::restore_paths_from_baseline(
+                        git,
+                        root,
+                        base_ref,
+                        &facts.base_tracked_snapshot,
+                        &session_validated.changed_files,
+                    );
+                    let c = receipt.coding.get_or_insert_with(Default::default);
+                    c.red_change_reason = None;
+                    facts.proposed_red_tests_sha256 = None;
+                    facts.proposed_red_change_reason = None;
+                    facts.changed_tracked_test_files.clear();
+                    facts.base_verify_escalation = Some(why);
+                    return Ok(());
+                }
+            }
+        }
         let green_output = run
             .as_ref()
             .map(|o| {
@@ -6885,6 +7277,64 @@ fn snapshot_files_from_scratch(
 /// Non-test paths are ignored so implementation files are never overlaid onto a red tree.
 /// Unsafe paths (`..`, absolute paths, backslash traversal, symlinks, or paths escaping
 /// `root` or `scratch`) are refused. Returns the sorted, deduplicated relative paths overlaid.
+/// Outcome of verifying altered existing tracked tests/helpers against the `base` implementation.
+enum BaseVerify {
+    Confirmed,
+    Refused(String),
+    Unavailable(String),
+}
+
+/// Overlays modified guarded test/helper files from `root` onto a scratch checkout of `base`.
+/// Unlike `apply_test_overlay`, this also allows tracked test helpers and fixtures (not just
+/// `is_test_path`), while rejecting unsafe paths, path traversal, and symlinks.
+fn apply_guarded_overlay(
+    root: &Path,
+    scratch: &Path,
+    paths: &[String],
+) -> std::result::Result<(), String> {
+    for rel in paths {
+        if rel.is_empty()
+            || rel.contains('\0')
+            || rel.contains('\\')
+            || !Path::new(rel)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(format!("refused unsafe overlay path: {rel}"));
+        }
+        let src = trusted::contained_file(root, rel)
+            .ok_or_else(|| format!("refused overlay path outside worktree: {rel}"))?;
+        if trusted::is_symlink(&src) {
+            return Err(format!("refused symlink in overlay: {rel}"));
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let bytes =
+            std::fs::read(&src).map_err(|e| format!("could not read guarded file {rel}: {e}"))?;
+        let dst = trusted::contained_file(scratch, rel)
+            .ok_or_else(|| format!("refused overlay target outside scratch checkout: {rel}"))?;
+        if trusted::is_symlink(&dst) {
+            return Err(format!("refused symlink target in scratch checkout: {rel}"));
+        }
+        if let Some(dir) = dst.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("could not create directory for overlay {rel}: {e}"))?;
+        }
+        let dst = trusted::contained_file(scratch, rel)
+            .ok_or_else(|| format!("refused overlay target outside scratch checkout: {rel}"))?;
+        if trusted::is_symlink(&dst) {
+            return Err(format!("refused symlink target in scratch checkout: {rel}"));
+        }
+        std::fs::write(&dst, bytes)
+            .map_err(|e| format!("could not write guarded overlay file {rel}: {e}"))?;
+    }
+    Ok(())
+}
+
 fn apply_test_overlay(
     root: &Path,
     scratch: &Path,

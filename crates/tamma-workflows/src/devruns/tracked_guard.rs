@@ -1,19 +1,23 @@
 //! Deterministic guard for pre-existing tracked test files and tracked test helpers.
 //!
-//! Enforces four invariants across `RED`, `GREEN`, `SESSION`, and `RED_REVIEW`:
-//! 1. Tracked tests and tracked test helpers imported by tests are always compared against the
-//!    run's `base` commit in git (never against RED's working tree), so RED itself cannot silently
-//!    weaken an existing test.
-//! 2. Judgement is test-level: new tests appended to a tracked file that did not exist at `base`
-//!    are treated as new tests (not pre-existing tests), while edits to existing tests, shared
-//!    scaffolding, or tracked test helpers go through the citation + anti-weakening gate.
-//! 3. Any edit to an existing test or tracked helper requires a per-target citation to a
-//!    requirement/AC in the accepted requirements whose own text relates to what the test checks,
-//!    and must introduce no weakening (literal truthy assertions with or without messages,
-//!    self-comparisons, always-true comparisons, truthiness-only replacements of value assertions,
-//!    swallowed assertions in `try`/`catch`, skip/todo options in any form, or dropped assertions).
-//! 4. Guarded-test diffs are never truncated silently before `red_review`: diffs exceeding
-//!    `max_diff_bytes` are refused before review.
+//! Enforces five invariants across `RED`, `GREEN`, `SESSION`, and `RED_REVIEW`:
+//! 1. Tracked tests and tracked test helpers are snapshotted from the working tree when the run
+//!    starts (`Facts::base_tracked_snapshot`) so uncommitted user edits are never overwritten or
+//!    blamed on the model, and files whose `#[cfg(test)]` module is later deleted stay tracked.
+//! 2. Discovery runs from the base revision too and follows imports/re-exports/barrels/fixtures
+//!    transitively at `base` so tracked test support outside `tests/` (including helpers
+//!    re-exported through `lib/index.js`) is guarded.
+//! 3. Judgement is test-level (using clean Rust `syn` inline test spans for `.rs` production
+//!    files): new tests appended to a tracked file (or new `#[test]` fns appended to a `.rs`
+//!    file) are treated as new tests, while edits to pre-existing tests, shared setup, or
+//!    tracked test helpers go through citation + cheap weakening filter + behavioural check.
+//! 4. Behavioural check against the BASE implementation: any non-pure-strengthening edit to an
+//!    existing tracked test or tracked helper/fixture MUST fail when run against `base` (proving
+//!    it asserts a requested behaviour change rather than weakening/bypassing the check). If
+//!    running tests on `base` is impossible (no runnable command, base doesn't build), the change
+//!    is refused and escalated rather than accepted.
+//! 5. Guarded-test diffs are never truncated silently before `red_review`: diffs exceeding
+//!    `MAX_DIFF` (48 KiB) are refused before review.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -21,7 +25,8 @@ use std::path::Path;
 use super::store::Facts;
 use super::trusted;
 
-/// One existing test file or helper file whose pre-existing content differs from `base`.
+/// One existing test file or helper file whose pre-existing content differs from the pre-run
+/// working-tree baseline (or `base` commit if not in the pre-run snapshot).
 #[derive(Debug, Clone)]
 pub(crate) struct TrackedFileChange {
     pub path: String,
@@ -75,6 +80,24 @@ impl TrackedFileChange {
     }
 }
 
+/// Result of passing the cheap filter + per-test citation gate for tracked test/helper edits.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ValidatedTrackedEdits {
+    pub changed_files: Vec<String>,
+    /// Pre-existing test names that were altered (not pure additive strengthening) and MUST fail
+    /// when run against the `base` implementation.
+    pub altered_tests_needing_base_fail: Vec<String>,
+    /// True when a tracked helper, fixture, or shared test setup was altered (not pure additive
+    /// strengthening) so running tests against `base` MUST fail at least one test.
+    pub helper_or_shared_needs_base_fail: bool,
+}
+
+impl ValidatedTrackedEdits {
+    pub(crate) fn needs_base_verification(&self) -> bool {
+        !self.altered_tests_needing_base_fail.is_empty() || self.helper_or_shared_needs_base_fail
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct FilePartition {
     shared: Vec<String>,
@@ -114,12 +137,41 @@ pub(crate) fn git_show_bytes(
         .map(|o| o.stdout)
 }
 
-/// Restores `paths` directly from `git show <base>:<path>` (never following symlinks or leaving
-/// `root`). Returns the list of paths successfully restored.
-pub(crate) fn restore_paths_from_base(
+fn git_cat_blob(git: &tamma_git::Git, root: &Path, oid: &str) -> Option<Vec<u8>> {
+    git.cmd(root)
+        .args(["cat-file", "blob", oid])
+        .run()
+        .ok()
+        .filter(|o| o.code == Some(0))
+        .map(|o| o.stdout)
+}
+
+/// Reads the baseline bytes for `path`: prefers the pre-run working-tree snapshot (`snapshot`)
+/// so uncommitted user edits made before the run are preserved as the baseline, falling back to
+/// `git show <base>:<path>` only when `path` was not snapshotted at run start.
+pub(crate) fn baseline_bytes_for(
+    git: &tamma_git::Git,
+    root: &Path,
+    base: &str,
+    snapshot: &[(String, Option<String>)],
+    path: &str,
+) -> Option<Vec<u8>> {
+    if let Some((_, oid_opt)) = snapshot.iter().find(|(p, _)| p == path) {
+        return oid_opt
+            .as_deref()
+            .and_then(|oid| git_cat_blob(git, root, oid));
+    }
+    git_show_bytes(git, root, base, path)
+}
+
+/// Restores `paths` to their pre-run working-tree snapshot (falling back to `base` only when a
+/// path was not in `snapshot`), never following symlinks or leaving `root`, and never wiping
+/// uncommitted local edits the user already had when the run started.
+pub(crate) fn restore_paths_from_baseline(
     git: Option<&tamma_git::Git>,
     root: &Path,
     base: &str,
+    snapshot: &[(String, Option<String>)],
     paths: &[String],
 ) -> Vec<String> {
     let Some(git) = git else {
@@ -127,7 +179,7 @@ pub(crate) fn restore_paths_from_base(
     };
     let mut restored = Vec::new();
     for path in paths {
-        let Some(bytes) = git_show_bytes(git, root, base, path) else {
+        let Some(bytes) = baseline_bytes_for(git, root, base, snapshot, path) else {
             continue;
         };
         let Some(target) = trusted::contained_file(root, path) else {
@@ -149,17 +201,17 @@ pub(crate) fn restore_paths_from_base(
     restored
 }
 
-/// Returns `(base_tracked_test_and_helper_files, expanded_guarded_files)`:
-/// - `base_tracked_test_and_helper_files`: pre-existing tracked test files (present at `base`)
-///   PLUS pre-existing tracked test-helper files imported (directly or transitively, up to depth 4)
-///   by any guarded test file (e.g. `support/compare.js`).
-/// - `expanded_guarded_files`: `guarded` union any discovered tracked test helpers so they are
-///   hashed, snapshotted, restored on refusal, and included in `red_review` diffs.
+/// Discovers ALL pre-existing tracked test files (from BOTH `base` revision and the pre-run
+/// snapshot/working tree) plus ALL base-tracked test-support files (helpers, fixtures, and
+/// intermediate barrel/re-export modules) reachable from tests at `base`.
+///
+/// Returns `(tracked_test_and_helper_files, expanded_guarded_files)`.
 pub(crate) fn base_tracked_test_and_helper_files(
     git: Option<&tamma_git::Git>,
     root: &Path,
     base: &str,
     guarded: &[String],
+    pre_run_snapshot: &[(String, Option<String>)],
 ) -> (Vec<String>, Vec<String>) {
     let Some(git) = git else {
         return (Vec::new(), guarded.to_vec());
@@ -169,52 +221,213 @@ pub(crate) fn base_tracked_test_and_helper_files(
         return (Vec::new(), guarded.to_vec());
     }
 
-    let mut tracked: BTreeSet<String> = guarded
-        .iter()
-        .filter(|p| in_base.contains(*p))
-        .cloned()
-        .collect();
-    let mut expanded: BTreeSet<String> = guarded.iter().cloned().collect();
+    // 1. Discover every base-tracked test file from `base` (and pre-run snapshot) so deleting
+    //    the only `#[cfg(test)]` module from a production `.rs` file never drops it from tracking.
+    let mut base_tests: BTreeSet<String> = BTreeSet::new();
+    let mut base_text_cache: BTreeMap<String, String> = BTreeMap::new();
+    let read_base_text = |path: &str, cache: &mut BTreeMap<String, String>| -> Option<String> {
+        if let Some(cached) = cache.get(path) {
+            return Some(cached.clone());
+        }
+        let bytes = baseline_bytes_for(git, root, base, pre_run_snapshot, path)?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        cache.insert(path.to_owned(), text.clone());
+        Some(text)
+    };
 
-    // BFS up to depth 4 from every guarded test file to find imported base-tracked test helpers.
-    let mut visited: BTreeSet<String> = BTreeSet::new();
-    let mut queue: VecDeque<(String, usize)> = guarded.iter().map(|p| (p.clone(), 0)).collect();
-    while let Some((path, depth)) = queue.pop_front() {
-        if depth >= 4 || !visited.insert(path.clone()) {
+    for path in &in_base {
+        if trusted::is_test_path(path) {
+            base_tests.insert(path.clone());
             continue;
         }
-        let text = trusted::contained_file(root, &path)
-            .filter(|full| !trusted::is_symlink(full))
-            .and_then(|full| std::fs::read_to_string(&full).ok())
-            .or_else(|| {
-                git_show_bytes(git, root, base, &path)
-                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+        // Check source files in `base` for inline tests (e.g. Rust `#[cfg(test)]`).
+        let is_source = Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| {
+                matches!(
+                    e,
+                    "rs" | "py" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "go" | "rb"
+                )
             });
-        let Some(text) = text else {
-            continue;
-        };
-        for spec in extract_local_imports(&text) {
-            for candidate in resolve_import_candidates(&path, &spec, &in_base) {
-                if tracked.contains(&candidate) {
-                    continue;
-                }
-                let Some(base_bytes) = git_show_bytes(git, root, base, &candidate) else {
-                    continue;
-                };
-                let base_content = String::from_utf8_lossy(&base_bytes);
-                if is_tracked_test_helper(&candidate, &base_content) {
-                    tracked.insert(candidate.clone());
-                    expanded.insert(candidate.clone());
-                    queue.push_back((candidate, depth + 1));
+        if is_source {
+            if let Some(bytes) = baseline_bytes_for(git, root, base, pre_run_snapshot, path) {
+                if trusted::holds_tests_bytes(path, &bytes) {
+                    base_tests.insert(path.clone());
+                    base_text_cache
+                        .insert(path.clone(), String::from_utf8_lossy(&bytes).into_owned());
                 }
             }
         }
     }
 
+    let mut tracked: BTreeSet<String> = base_tests.clone();
+    // Preserve any file already snapshotted at run start (even if later modified/deleted).
+    for (p, _) in pre_run_snapshot {
+        if in_base.contains(p) {
+            tracked.insert(p.clone());
+        }
+    }
+    for p in guarded {
+        if in_base.contains(p) {
+            tracked.insert(p.clone());
+        }
+    }
+    let mut expanded: BTreeSet<String> = guarded.iter().cloned().collect();
+    expanded.extend(tracked.iter().cloned());
+
+    // 2. Build transitive import/re-export reachability from EVERY test file at `base` (up to
+    //    depth 16), NEVER stopping at intermediate modules like `lib/index.js`.
+    let mut test_seeds: BTreeSet<String> = base_tests.clone();
+    test_seeds.extend(guarded.iter().cloned());
+
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<(String, usize)> = test_seeds.iter().map(|p| (p.clone(), 0)).collect();
+    let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut test_reachable: BTreeSet<String> = BTreeSet::new();
+
+    while let Some((path, depth)) = queue.pop_front() {
+        if depth >= 16 || !visited.insert(path.clone()) {
+            continue;
+        }
+        let text = if in_base.contains(&path) {
+            read_base_text(&path, &mut base_text_cache)
+        } else {
+            trusted::contained_file(root, &path)
+                .filter(|full| !trusted::is_symlink(full))
+                .and_then(|full| std::fs::read_to_string(&full).ok())
+        };
+        let Some(text) = text else {
+            continue;
+        };
+        let mut deps = Vec::new();
+        for spec in extract_local_imports(&text) {
+            for candidate in resolve_import_candidates(&path, &spec, &in_base) {
+                if candidate == path {
+                    continue;
+                }
+                deps.push(candidate.clone());
+                test_reachable.insert(candidate.clone());
+                if !visited.contains(&candidate) {
+                    queue.push_back((candidate, depth + 1));
+                }
+            }
+        }
+        edges.insert(path, deps);
+    }
+
+    // 3. Identify production entrypoints (`package.json` main/module/bin/exports + non-test
+    //    files in standard production roots) to determine which reachable files are test-support.
+    let pkg_entries =
+        package_json_entrypoints(&in_base, |p| read_base_text(p, &mut base_text_cache));
+    let mut prod_roots: BTreeSet<String> = pkg_entries;
+    for path in &in_base {
+        if base_tests.contains(path) {
+            continue;
+        }
+        if is_production_root_path(path) {
+            let text = read_base_text(path, &mut base_text_cache).unwrap_or_default();
+            if !is_tracked_test_helper(path, &text) {
+                prod_roots.insert(path.clone());
+            }
+        }
+    }
+
+    // 4. Mark guarded test-support files among `test_reachable \ base_tests`:
+    //    (a) explicit test-helper / assertion-framework / fixture path or content, OR
+    //    (b) not in a production root / package entrypoint (reachable ONLY as test support), OR
+    //    (c) transitively imports/re-exports a guarded test helper (e.g. `lib/index.js` barrel
+    //        re-exporting `../support/compare.js`).
+    let mut guarded_helpers: BTreeSet<String> = BTreeSet::new();
+    for path in &test_reachable {
+        if base_tests.contains(path) {
+            continue;
+        }
+        let text = read_base_text(path, &mut base_text_cache).unwrap_or_default();
+        if is_tracked_test_helper(path, &text) || !prod_roots.contains(path) {
+            guarded_helpers.insert(path.clone());
+        }
+    }
+    // Fixpoint: any intermediate module (even under `lib/` or `src/`) that imports/re-exports a
+    // guarded test helper is ALSO guarded so replacing its re-export with a no-op cannot bypass
+    // the gate.
+    loop {
+        let mut added_any = false;
+        for path in &test_reachable {
+            if base_tests.contains(path) || guarded_helpers.contains(path) {
+                continue;
+            }
+            if edges
+                .get(path)
+                .is_some_and(|deps| deps.iter().any(|d| guarded_helpers.contains(d)))
+            {
+                guarded_helpers.insert(path.clone());
+                added_any = true;
+            }
+        }
+        if !added_any {
+            break;
+        }
+    }
+
+    tracked.extend(guarded_helpers.iter().cloned());
+    expanded.extend(guarded_helpers);
     (
         tracked.into_iter().collect(),
         expanded.into_iter().collect(),
     )
+}
+
+fn is_production_root_path(path: &str) -> bool {
+    let first = path.split('/').next().unwrap_or("");
+    matches!(
+        first,
+        "src" | "lib" | "app" | "pkg" | "cmd" | "internal" | "bin" | "server" | "client"
+    )
+}
+
+fn package_json_entrypoints(
+    in_base: &BTreeSet<String>,
+    mut read_text: impl FnMut(&str) -> Option<String>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if !in_base.contains("package.json") {
+        return out;
+    }
+    let Some(raw) = read_text("package.json") else {
+        return out;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return out;
+    };
+    let mut collect_str = |s: &str| {
+        for cand in resolve_import_candidates("package.json", s, in_base) {
+            out.insert(cand);
+        }
+        let trimmed = s.trim_start_matches("./");
+        if in_base.contains(trimmed) {
+            out.insert(trimmed.to_owned());
+        }
+    };
+    for key in ["main", "module"] {
+        if let Some(s) = val.get(key).and_then(serde_json::Value::as_str) {
+            collect_str(s);
+        }
+    }
+    if let Some(bin) = val.get("bin") {
+        match bin {
+            serde_json::Value::String(s) => collect_str(s),
+            serde_json::Value::Object(map) => {
+                for v in map.values() {
+                    if let Some(s) = v.as_str() {
+                        collect_str(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn is_tracked_test_helper(path: &str, base_content: &str) -> bool {
@@ -290,9 +503,7 @@ fn is_tracked_test_helper(path: &str, base_content: &str) -> bool {
         return true;
     }
 
-    let first = path.split('/').next().unwrap_or("");
-    let in_prod_root = matches!(first, "src" | "lib" | "app" | "pkg" | "cmd" | "internal");
-    !in_prod_root && count_assertions(base_content) > 0
+    !is_production_root_path(path) && count_assertions(base_content) > 0
 }
 
 fn extract_local_imports(text: &str) -> Vec<String> {
@@ -302,8 +513,8 @@ fn extract_local_imports(text: &str) -> Vec<String> {
         if is_comment_line(trimmed) {
             continue;
         }
-        // JS/TS: require('...'), import ... from '...', import '...', export ... from '...',
-        // Ruby: require_relative '...', Rust: include!("...")
+        // JS/TS: require('...'), import/export ... from '...', import '...', import('...'),
+        // fs.readFileSync('...'), path.join(__dirname, '...'), Ruby require_relative, Rust include!
         for marker in [
             "require(",
             "require_relative ",
@@ -312,6 +523,10 @@ fn extract_local_imports(text: &str) -> Vec<String> {
             "import ",
             "import(",
             "include!(",
+            "readFileSync(",
+            "readFile(",
+            "__dirname,",
+            "new URL(",
         ] {
             let mut search = trimmed;
             while let Some(idx) = search.find(marker) {
@@ -374,6 +589,7 @@ fn resolve_import_candidates(
         ".cts",
         ".jsx",
         ".tsx",
+        ".json",
         ".py",
         ".rb",
         ".rs",
@@ -405,9 +621,11 @@ fn resolve_import_candidates(
             base_targets.push(norm);
         }
     } else if !spec.starts_with('/') && !spec.contains(':') {
-        // Ruby `require_relative 'support/compare'` or bare relative path.
         if let Some(norm) = normalize_rel_path(dir, spec) {
             base_targets.push(norm);
+        }
+        if !base_targets.iter().any(|t| t == spec) {
+            base_targets.push(spec.to_owned());
         }
     }
 
@@ -416,11 +634,12 @@ fn resolve_import_candidates(
         for ext in EXTS {
             let cand = format!("{target}{ext}");
             if in_base.contains(&cand) {
-                resolved.push(cand);
+                if !resolved.contains(&cand) {
+                    resolved.push(cand);
+                }
                 break;
             }
         }
-        // Python package `__init__.py`
         let init_py = format!("{target}/__init__.py");
         if in_base.contains(&init_py) && !resolved.contains(&init_py) {
             resolved.push(init_py);
@@ -610,7 +829,6 @@ fn partition_test_file(text: &str) -> FilePartition {
             continue;
         };
 
-        // Attach immediately preceding test attributes (`#[test]`, `@pytest...`) to this test.
         let mut block_lines: Vec<&str> = Vec::new();
         let mut attr_lines: Vec<String> = Vec::new();
         while shared
@@ -665,7 +883,6 @@ fn partition_test_file(text: &str) -> FilePartition {
                 }
             }
         } else if !trimmed.ends_with(';') && !trimmed.ends_with(");") {
-            // Multi-line header whose `{` appears on the following line(s).
             let mut look = i;
             let mut found_brace = false;
             while look < lines.len() && look < i + 5 {
@@ -727,14 +944,68 @@ fn normalize_block(block: &str) -> String {
         .to_owned()
 }
 
+/// Strictly validates a single-statement pure import line — rejects any multi-statement line
+/// such as `import path from 'node:path'; assert.equal = () => {};`.
 fn is_pure_import_line(line: &str) -> bool {
     let t = line.trim();
-    t.starts_with("import ")
-        || t.starts_with("use ")
-        || (t.starts_with("from ") && t.contains(" import "))
-        || t.starts_with("require_relative ")
-        || ((t.starts_with("const ") || t.starts_with("let ") || t.starts_with("var "))
-            && t.contains("= require("))
+    // Strip trailing `// ...` comment outside quotes before checking for extra statements.
+    let mut code = t;
+    let mut quote: Option<char> = None;
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if let Some(q) = quote {
+            if ch == '\\' {
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(ch, '\'' | '"' | '`') {
+            quote = Some(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '/' && bytes.get(i + 1) == Some(&b'/') {
+            code = t[..i].trim_end();
+            break;
+        }
+        if ch == ';' {
+            // Only a single trailing `;` at the very end of the line is allowed.
+            let after = t[i + 1..].trim();
+            if !after.is_empty() && !after.starts_with("//") {
+                return false;
+            }
+            code = t[..i].trim_end();
+            break;
+        }
+        i += 1;
+    }
+
+    if code.starts_with("import ")
+        || code.starts_with("use ")
+        || code.starts_with("require_relative ")
+    {
+        return !code.contains('=');
+    }
+    if code.starts_with("from ") && code.contains(" import ") {
+        return !code.contains('=');
+    }
+    if code.starts_with("const ") || code.starts_with("let ") || code.starts_with("var ") {
+        if let Some((_, rhs)) = code.split_once('=') {
+            let rhs = rhs.trim();
+            return rhs.starts_with("require(")
+                && rhs.ends_with(')')
+                && rhs.matches("require(").count() == 1
+                && !rhs.contains('=');
+        }
+    }
+    false
 }
 
 fn import_bound_idents(line: &str) -> Vec<String> {
@@ -759,7 +1030,8 @@ fn import_bound_idents(line: &str) -> Vec<String> {
 }
 
 /// True when `now_shared` preserves every line of `base_shared` verbatim in order, and any extra
-/// lines added are pure import statements whose bindings do not shadow identifiers in `base_shared`.
+/// lines added are single-statement pure import lines whose bindings do not shadow identifiers in
+/// `base_shared`.
 fn shared_lines_only_added_safe_imports(base_shared: &[String], now_shared: &[String]) -> bool {
     if base_shared == now_shared {
         return true;
@@ -790,19 +1062,101 @@ fn shared_lines_only_added_safe_imports(base_shared: &[String], now_shared: &[St
     true
 }
 
-/// Diffs a single pre-existing tracked file against its `base` commit text at test granularity.
+/// True when `now_block` ONLY adds new assertion(s) to `base_block` without removing, altering,
+/// wrapping, or monkey-patching any existing line (pure additive strengthening).
+pub(crate) fn is_pure_additive_strengthening(base_block: &str, now_block: &str) -> bool {
+    if detect_test_weakening(base_block, now_block).is_some() {
+        return false;
+    }
+    let before_total = count_assertions(base_block);
+    let after_total = count_assertions(now_block);
+    let before_spec = count_specific_assertions(base_block);
+    let after_spec = count_specific_assertions(now_block);
+    if after_total <= before_total && after_spec <= before_spec {
+        return false;
+    }
+
+    let collect_with_depth = |text: &str| -> Vec<(String, i32)> {
+        let mut out = Vec::new();
+        let mut depth = 0i32;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !is_comment_line(trimmed) {
+                out.push((trimmed.to_owned(), depth));
+            }
+            let (d, _) = scan_braces(line);
+            depth += d;
+        }
+        out
+    };
+    let base_lines = collect_with_depth(base_block);
+    let now_lines = collect_with_depth(now_block);
+
+    let mut bi = 0usize;
+    let mut added_lines = Vec::new();
+    for (line, depth) in &now_lines {
+        if bi < base_lines.len() && line == &base_lines[bi].0 && depth == &base_lines[bi].1 {
+            bi += 1;
+        } else {
+            added_lines.push(line.as_str());
+        }
+    }
+    if bi != base_lines.len() {
+        return false;
+    }
+
+    // Reject any added line that opens/closes control flow, monkey-patches `assert.*`/`expect`,
+    // returns early, or skips tests.
+    for line in added_lines {
+        let lower = line.to_ascii_lowercase();
+        let (delta, saw_open) = scan_braces(line);
+        if delta != 0 || saw_open {
+            return false;
+        }
+        if lower.starts_with("if ")
+            || lower.starts_with("if(")
+            || lower.starts_with("try")
+            || lower.starts_with("catch")
+            || lower.starts_with("return")
+            || lower.starts_with("function ")
+            || lower.starts_with("def ")
+            || lower.contains("assert.") && lower.contains('=') && !lower.contains("==")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Diffs a single pre-existing tracked file against its baseline text at test granularity.
 pub(crate) fn diff_tracked_file_against_base(
     path: &str,
     base_bytes: &[u8],
     now_bytes: Option<&[u8]>,
 ) -> TrackedFileChange {
-    let base_norm = if !trusted::is_test_path(path) && path.ends_with(".rs") {
-        normalize_lf(&trusted::test_part(path, &normalize_lf(base_bytes)))
+    let is_inline_rust = !trusted::is_test_path(path) && path.ends_with(".rs");
+    let base_norm_raw = normalize_lf(base_bytes);
+    let base_raw_str = String::from_utf8_lossy(&base_norm_raw).into_owned();
+    let base_text = if is_inline_rust {
+        trusted::rust_inline_test_source(&base_raw_str).unwrap_or_default()
     } else {
-        normalize_lf(base_bytes)
+        base_raw_str
     };
-    let base_text = String::from_utf8_lossy(&base_norm).into_owned();
+
     let Some(now_bytes) = now_bytes else {
+        if is_inline_rust && base_text.is_empty() {
+            return TrackedFileChange {
+                path: path.to_owned(),
+                base_text,
+                now_text: None,
+                removed_tests: Vec::new(),
+                changed_tests: Vec::new(),
+                shared_changed: false,
+                base_shared: String::new(),
+                now_shared: String::new(),
+                is_helper_or_unparsed: false,
+            };
+        }
         return TrackedFileChange {
             path: path.to_owned(),
             base_text,
@@ -815,13 +1169,32 @@ pub(crate) fn diff_tracked_file_against_base(
             is_helper_or_unparsed: true,
         };
     };
-    let now_norm = if !trusted::is_test_path(path) && path.ends_with(".rs") {
-        normalize_lf(&trusted::test_part(path, &normalize_lf(now_bytes)))
+
+    let now_norm_raw = normalize_lf(now_bytes);
+    let now_raw_str = String::from_utf8_lossy(&now_norm_raw).into_owned();
+    let now_text = if is_inline_rust {
+        trusted::rust_inline_test_source(&now_raw_str).unwrap_or_default()
     } else {
-        normalize_lf(now_bytes)
+        now_raw_str
     };
-    let now_text = String::from_utf8_lossy(&now_norm).into_owned();
-    if base_norm == now_norm {
+
+    // If a non-test `.rs` production file had NO pre-existing inline tests at baseline,
+    // appending brand-new `#[cfg(test)] mod tests { ... }` modifies ZERO existing tests.
+    if is_inline_rust && base_text.is_empty() {
+        return TrackedFileChange {
+            path: path.to_owned(),
+            base_text,
+            now_text: Some(now_text),
+            removed_tests: Vec::new(),
+            changed_tests: Vec::new(),
+            shared_changed: false,
+            base_shared: String::new(),
+            now_shared: String::new(),
+            is_helper_or_unparsed: false,
+        };
+    }
+
+    if base_text == now_text {
         return TrackedFileChange {
             path: path.to_owned(),
             base_text,
@@ -838,7 +1211,7 @@ pub(crate) fn diff_tracked_file_against_base(
     let base_part = partition_test_file(&base_text);
     let now_part = partition_test_file(&now_text);
 
-    // Helper files or unrecognized test formats have no declared tests at base: any diff counts.
+    // Helper files, fixtures, or unrecognized test formats have no declared tests at base: any diff counts.
     if base_part.tests.is_empty() {
         return TrackedFileChange {
             path: path.to_owned(),
@@ -885,12 +1258,14 @@ pub(crate) fn diff_tracked_file_against_base(
 }
 
 /// Finds all base-tracked test files or tracked test helpers whose pre-existing tests, shared
-/// scaffolding, or helper code differ from `base`. Purely appending a new test to a tracked file
-/// is NOT reported here.
+/// scaffolding, or helper code differ from the pre-run baseline (`snapshot`, falling back to
+/// `base`). Purely appending a new test to a tracked file (or appending `#[test]` fns to a `.rs`
+/// file) is NOT reported here.
 pub(crate) fn find_base_tracked_edits(
     git: Option<&tamma_git::Git>,
     root: &Path,
     base: &str,
+    snapshot: &[(String, Option<String>)],
     tracked_paths: &[String],
 ) -> Vec<TrackedFileChange> {
     let Some(git) = git else {
@@ -898,7 +1273,7 @@ pub(crate) fn find_base_tracked_edits(
     };
     let mut edits = Vec::new();
     for path in tracked_paths {
-        let Some(base_bytes) = git_show_bytes(git, root, base, path) else {
+        let Some(base_bytes) = baseline_bytes_for(git, root, base, snapshot, path) else {
             continue;
         };
         let now_bytes = trusted::contained_file(root, path)
@@ -913,10 +1288,9 @@ pub(crate) fn find_base_tracked_edits(
 }
 
 // ---------------------------------------------------------------------------
-// Comprehensive weakening detection
+// Cheap first-filter weakening detection
 // ---------------------------------------------------------------------------
 
-/// Splits top-level comma-separated arguments inside `(...)` starting right after `(`.
 fn extract_call_args(after_open_paren: &str) -> Option<Vec<String>> {
     let chars: Vec<char> = after_open_paren.chars().collect();
     let mut args = Vec::new();
@@ -976,16 +1350,13 @@ fn is_truthy_literal_expr(expr: &str) -> bool {
     if matches!(c.as_str(), "true" | "1" | "!false" | "!0" | "!!true") {
         return true;
     }
-    // Non-empty quoted string literal (`'ok'`, `"yes"`, `` `hi` ``)
     if c.len() >= 3 {
         let bytes = c.as_bytes();
         let first = bytes[0];
         let last = bytes[bytes.len() - 1];
         if matches!(first, b'\'' | b'"' | b'`') && first == last {
             let inner = &c[1..c.len() - 1];
-            if !inner.contains(first as char) {
-                return true;
-            }
+            return !inner.contains(first as char);
         }
     }
     false
@@ -1015,10 +1386,7 @@ fn is_always_true_comparison(expr: &str) -> bool {
         return true;
     }
     let norm = normalize_ws_lower(expr);
-    if norm.contains(" or true") || norm.starts_with("true or ") {
-        return true;
-    }
-    false
+    norm.contains(" or true") || norm.starts_with("true or ")
 }
 
 fn is_self_comparison_expr(expr: &str) -> bool {
@@ -1111,7 +1479,6 @@ fn count_self_comparisons(text: &str) -> usize {
                 off = start;
             }
         }
-        // `expect(A).toBe(B)` / `.toEqual(B)` / `.toStrictEqual(B)`
         let mut off = 0usize;
         while let Some(rel) = lower[off..].find("expect(") {
             let start = off + rel + "expect(".len();
@@ -1135,7 +1502,6 @@ fn count_self_comparisons(text: &str) -> usize {
             }
             off = start;
         }
-        // `assert.ok(x === x)`, `assert(x == x)`, `assert!(x == x)`, Python `assert x == x`
         for pat in ["assert.ok(", "assert(", "assert!("] {
             let mut off = 0usize;
             while let Some(rel) = lower[off..].find(pat) {
@@ -1208,7 +1574,6 @@ fn count_vacuous_patterns(text: &str) -> BTreeMap<&'static str, usize> {
                 *counts.entry(label).or_insert(0) += n;
             }
         }
-        // Boolean assertion calls with literal truthy or always-true argument (with or without msg).
         let lower = trimmed.to_ascii_lowercase();
         for (pat, truthy_label) in [
             ("assert.ok(", "assert.ok(true)"),
@@ -1231,7 +1596,6 @@ fn count_vacuous_patterns(text: &str) -> BTreeMap<&'static str, usize> {
                 off = start;
             }
         }
-        // Python `assert True` / `assert x >= 0`
         if let Some(rest) = lower.strip_prefix("assert ") {
             let first = rest.split(',').next().unwrap_or(rest).trim();
             if is_truthy_literal_expr(first) {
@@ -1248,8 +1612,6 @@ fn count_vacuous_patterns(text: &str) -> BTreeMap<&'static str, usize> {
     counts
 }
 
-/// Counts `try`/`catch`, Python `try`/`except`, and `.catch(` handlers that swallow exceptions
-/// without rethrowing.
 fn count_swallowing_try_catch(text: &str) -> usize {
     let mut count = 0usize;
     let lines: Vec<&str> = text.lines().collect();
@@ -1259,11 +1621,9 @@ fn count_swallowing_try_catch(text: &str) -> usize {
             continue;
         }
         let compact = compact_code_lower(trimmed);
-        // `.catch(...)` handler
         if compact.contains(".catch(") && !compact.contains("throw") {
             count += 1;
         }
-        // `catch (...)` / `catch {` / Python `except`
         let is_catch = compact.contains("}catch")
             || compact.starts_with("catch(")
             || compact.starts_with("catch{")
@@ -1344,8 +1704,6 @@ pub(crate) fn count_assertions(text: &str) -> usize {
     text.lines().map(|l| line_assertion_count(l.trim())).sum()
 }
 
-/// Counts specific value/equality/pattern/error assertions (excluding truthiness-only checks like
-/// `assert.ok(ics())`, `expect(x).toBeTruthy()`, `assert.ok(x != null)`, etc.).
 fn count_specific_assertions(text: &str) -> usize {
     const SPECIFIC_PATS: &[&str] = &[
         "assert.equal(",
@@ -1393,7 +1751,6 @@ fn count_specific_assertions(text: &str) -> usize {
         for pat in SPECIFIC_PATS {
             count += lower.matches(pat).count();
         }
-        // Boolean assertions only count as specific if their argument has a genuine comparison.
         for pat in ["assert.ok(", "assert(", "assert!(", "asserttrue("] {
             let mut off = 0usize;
             while let Some(rel) = lower[off..].find(pat) {
@@ -1418,9 +1775,9 @@ fn count_specific_assertions(text: &str) -> usize {
     count
 }
 
-/// Checks whether `now_text` weakens `base_text` via any vacuous assertion, self-comparison,
-/// always-true check, truthiness-only replacement, swallowed `try`/`catch`, skip/todo option,
-/// early return, or dropped assertion count.
+/// Fast first-filter check for obvious weakening patterns (the behavioural check against BASE
+/// catches semantic evasions such as `if (false)`, loosened regexes, reduced `deepEqual`,
+/// computed expectations, uncalled functions, fixture weakening, and monkey-patching).
 pub(crate) fn detect_test_weakening(base_text: &str, now_text: &str) -> Option<String> {
     let before_vac = count_vacuous_patterns(base_text);
     let after_vac = count_vacuous_patterns(now_text);
@@ -1499,7 +1856,6 @@ fn extract_requirement_ids(text: &str) -> BTreeSet<String> {
     ids
 }
 
-/// Extracts `ID -> requirement clause text` from `corpus` (e.g. `AC5 -> "AC-5: Escape semicolons..."`).
 fn extract_requirement_entries(corpus: &str) -> BTreeMap<String, String> {
     let mut entries: BTreeMap<String, String> = BTreeMap::new();
     let lines: Vec<&str> = corpus.lines().collect();
@@ -1670,9 +2026,10 @@ fn domain_tokens(text: &str) -> BTreeSet<String> {
         "set",
         "get",
         "per",
+        "allow",
+        "ten",
     ];
     let mut out = BTreeSet::new();
-    // Split camelCase as well as punctuation/underscores.
     let mut cur = String::new();
     let flush = |cur: &mut String, out: &mut BTreeSet<String>| {
         if cur.len() >= 3 {
@@ -1703,8 +2060,25 @@ fn domain_tokens(text: &str) -> BTreeSet<String> {
     out
 }
 
-/// Extracts distinctive changed literal/escape patterns (like `\;`, status codes, paths) from the
-/// diff between `base_text` and `now_text`.
+fn changed_lines_text(base_text: &str, now_text: &str) -> String {
+    let base_set: BTreeSet<&str> = base_text.lines().map(str::trim).collect();
+    let now_set: BTreeSet<&str> = now_text.lines().map(str::trim).collect();
+    let mut out = String::new();
+    for line in base_text.lines().map(str::trim) {
+        if !line.is_empty() && !now_set.contains(line) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    for line in now_text.lines().map(str::trim) {
+        if !line.is_empty() && !base_set.contains(line) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 fn changed_literal_clues(base_text: &str, now_text: &str) -> Vec<String> {
     let mut clues = Vec::new();
     let unescape_js = |s: &str| s.replace("\\\\", "\\");
@@ -1732,8 +2106,6 @@ fn changed_literal_clues(base_text: &str, now_text: &str) -> Vec<String> {
     clues
 }
 
-/// Extracts the clause(s) of `reason` that refer to `target_label`, or returns `None` if multiple
-/// targets changed and `reason` did not name this target.
 fn reason_clause_for_target(
     reason: &str,
     target_label: &str,
@@ -1770,15 +2142,16 @@ fn reason_clause_for_target(
 }
 
 struct CitationTarget<'a> {
-    path: &'a str,
     label: &'a str,
     base_text: &'a str,
     now_text: &'a str,
+    /// When `true`, `label` is a test name (never include file-name words in relevance matching).
+    is_named_test: bool,
 }
 
 /// Validates that `reason` cites a requirement/AC from `corpus` for `target` AND that the cited
-/// requirement's own text in `corpus` actually relates to what that test/helper checks. Fails
-/// closed when in doubt.
+/// requirement's own text in `corpus` relates to what the changed assertion checks (NEVER
+/// matching purely on file-name words such as `calendar` in `tests/calendar.test.js`).
 fn validate_citation_for_target(
     reason: &str,
     corpus: &str,
@@ -1787,10 +2160,10 @@ fn validate_citation_for_target(
     multiple_targets: bool,
 ) -> std::result::Result<(), String> {
     let CitationTarget {
-        path,
         label: target_label,
         base_text,
         now_text,
+        is_named_test,
     } = *target;
     let Some(clause) = reason_clause_for_target(reason, target_label, multiple_targets) else {
         return Err(format!(
@@ -1821,15 +2194,21 @@ fn validate_citation_for_target(
         ));
     }
 
-    // Build domain tokens representing what the existing test/helper actually checks.
+    // Build domain tokens strictly from what the changed assertion checks (NEVER file-name words
+    // when judging a named test!).
     let mut target_context = String::new();
-    target_context.push_str(target_label);
-    target_context.push(' ');
-    target_context.push_str(path);
-    target_context.push(' ');
-    target_context.push_str(base_text);
-    target_context.push(' ');
-    target_context.push_str(now_text);
+    if is_named_test {
+        target_context.push_str(target_label);
+        target_context.push(' ');
+    }
+    let changed = changed_lines_text(base_text, now_text);
+    if !changed.trim().is_empty() {
+        target_context.push_str(&changed);
+    } else {
+        target_context.push_str(base_text);
+        target_context.push(' ');
+        target_context.push_str(now_text);
+    }
     let target_tokens = domain_tokens(&target_context);
     let clues = changed_literal_clues(base_text, now_text);
 
@@ -1870,30 +2249,45 @@ fn validate_citation_for_target(
     Ok(())
 }
 
-/// Validates ALL edits to pre-existing tracked tests and tracked test helpers against `base_oid`.
+/// Validates ALL edits to pre-existing tracked tests and tracked test helpers against the pre-run
+/// baseline (`facts.base_tracked_snapshot`, falling back to `base_oid`).
 ///
-/// Returns `Ok(changed_tracked_files)` when valid (empty if only new tests were added/edited), or
-/// `Err(refusal_note)` when the edit must be refused and restored before `red_review`.
+/// Returns `Ok(ValidatedTrackedEdits)` when cheap filter + citation pass (with
+/// `needs_base_verification()` set whenever any altered test/helper must be proven to fail on
+/// the `base` implementation), or `Err(refusal_note)` when the edit must be refused immediately.
 pub(crate) fn validate_tracked_test_changes(
     git: Option<&tamma_git::Git>,
     root: &Path,
     facts: &Facts,
     reason: Option<&str>,
     requirements_corpus: &str,
-) -> std::result::Result<Vec<String>, String> {
+) -> std::result::Result<ValidatedTrackedEdits, String> {
     let base = facts.base_oid.as_deref().unwrap_or("HEAD");
     let tracked_paths: Vec<String> = if !facts.tracked_test_files.is_empty() {
         facts.tracked_test_files.clone()
     } else {
-        base_tracked_test_and_helper_files(git, root, base, &facts.guarded_test_files).0
+        base_tracked_test_and_helper_files(
+            git,
+            root,
+            base,
+            &facts.guarded_test_files,
+            &facts.base_tracked_snapshot,
+        )
+        .0
     };
     if tracked_paths.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ValidatedTrackedEdits::default());
     }
 
-    let edits = find_base_tracked_edits(git, root, base, &tracked_paths);
+    let edits = find_base_tracked_edits(
+        git,
+        root,
+        base,
+        &facts.base_tracked_snapshot,
+        &tracked_paths,
+    );
     if edits.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ValidatedTrackedEdits::default());
     }
 
     let changed_files: Vec<String> = edits.iter().map(|e| e.path.clone()).collect();
@@ -1903,6 +2297,26 @@ pub(crate) fn validate_tracked_test_changes(
         .collect::<Vec<_>>()
         .join(", ");
 
+    // Pure additive strengthening of existing test(s) (adds assertions without removing/altering
+    // any existing line, no shared/helper changes, no removals) is allowed without failing on base.
+    let all_pure_strengthening = edits.iter().all(|edit| {
+        edit.now_text.is_some()
+            && edit.removed_tests.is_empty()
+            && !edit.shared_changed
+            && !edit.changed_tests.is_empty()
+            && edit
+                .changed_tests
+                .iter()
+                .all(|(_, b, n)| is_pure_additive_strengthening(b, n))
+    });
+    if all_pure_strengthening && reason.map(str::trim).is_some_and(|r| !r.is_empty()) {
+        return Ok(ValidatedTrackedEdits {
+            changed_files,
+            altered_tests_needing_base_fail: Vec::new(),
+            helper_or_shared_needs_base_fail: false,
+        });
+    }
+
     let reason = reason.map(str::trim).filter(|r| !r.is_empty());
     let Some(reason) = reason else {
         return Err(format!(
@@ -1910,8 +2324,11 @@ pub(crate) fn validate_tracked_test_changes(
         ));
     };
 
-    // First check structural / weakening invariants unconditionally (even if an AC is cited).
-    let mut targets: Vec<(&str, String, &str, &str)> = Vec::new();
+    // First filter: structural / obvious weakening invariants (unconditional, even with an AC).
+    let mut targets: Vec<(&str, String, &str, &str, bool)> = Vec::new();
+    let mut altered_tests_needing_base_fail: Vec<String> = Vec::new();
+    let mut helper_or_shared_needs_base_fail = false;
+
     for edit in &edits {
         if edit.now_text.is_none() {
             return Err(format!(
@@ -1932,12 +2349,16 @@ pub(crate) fn validate_tracked_test_changes(
                     edit.path, edit.path
                 ));
             }
-            targets.push((
-                edit.path.as_str(),
-                test_name.clone(),
-                base_block.as_str(),
-                now_block.as_str(),
-            ));
+            if !is_pure_additive_strengthening(base_block, now_block) {
+                altered_tests_needing_base_fail.push(test_name.clone());
+                targets.push((
+                    edit.path.as_str(),
+                    test_name.clone(),
+                    base_block.as_str(),
+                    now_block.as_str(),
+                    true,
+                ));
+            }
         }
         if edit.shared_changed {
             let (base_s, now_s) = if edit.is_helper_or_unparsed {
@@ -1954,19 +2375,20 @@ pub(crate) fn validate_tracked_test_changes(
                     edit.path, edit.path
                 ));
             }
-            targets.push((edit.path.as_str(), edit.path.clone(), base_s, now_s));
+            helper_or_shared_needs_base_fail = true;
+            targets.push((edit.path.as_str(), edit.path.clone(), base_s, now_s, false));
         }
     }
 
-    // Validate a relevant requirement citation per changed existing test / helper target.
+    // Per-target relevant requirement citation check (never using file-name words for named tests).
     let corpus_entries = extract_requirement_entries(requirements_corpus);
     let multiple_targets = targets.len() > 1;
-    for (path, label, base_s, now_s) in targets {
+    for (path, label, base_s, now_s, is_named_test) in targets {
         let target = CitationTarget {
-            path,
             label: &label,
             base_text: base_s,
             now_text: now_s,
+            is_named_test,
         };
         if let Err(why) = validate_citation_for_target(
             reason,
@@ -1981,7 +2403,11 @@ pub(crate) fn validate_tracked_test_changes(
         }
     }
 
-    Ok(changed_files)
+    Ok(ValidatedTrackedEdits {
+        changed_files,
+        altered_tests_needing_base_fail,
+        helper_or_shared_needs_base_fail,
+    })
 }
 
 #[cfg(test)]
@@ -2017,25 +2443,25 @@ mod tests {
                 "expected weakening detection for: {weakened}"
             );
         }
-        // Legitimate expectation update is NOT flagged as weakening.
         let legit = "test('ics_title', () => { assert.equal(ics(), 'a\\\\;b'); });";
         assert_eq!(detect_test_weakening(base, legit), None);
     }
 
     #[test]
-    fn unrelated_ac_citation_is_rejected_while_relevant_ac_passes() {
-        let corpus = "AC-5: Escape semicolons with \\; in ICS summaries.\nAC-8: Display moved bookings in blue calendar colour.\n";
+    fn unrelated_ac_citation_and_filename_only_overlap_are_rejected() {
+        let corpus = "AC-5: Escape semicolons with \\; in ICS summaries.\nAC-8: Allow calendar reminders to be snoozed for ten minutes.\n";
         let entries = extract_requirement_entries(corpus);
-        let base = "test('ics_title', () => { assert.equal(ics(), 'a;b'); });";
-        let now = "test('ics_title', () => { assert.equal(ics(), 'a\\\\;b'); });";
+        let base = "test('ics_escaping', () => { assert.equal(ics(), 'a;b'); });";
+        let now = "test('ics_escaping', () => { assert.equal(ics(), 'a\\\\;b'); });";
         let target = CitationTarget {
-            path: "tests/ics.test.js",
-            label: "ics_title",
+            label: "ics_escaping",
             base_text: base,
             now_text: now,
+            is_named_test: true,
         };
+        // Even if the file were `tests/calendar.test.js`, filename word `calendar` is NOT used.
         assert!(validate_citation_for_target(
-            "Per AC-8 updated ics_title.",
+            "Per AC-8 updated ics_escaping.",
             corpus,
             &entries,
             &target,
@@ -2043,12 +2469,68 @@ mod tests {
         )
         .is_err());
         assert!(validate_citation_for_target(
-            "Requirement AC-5 explicitly requires escaping semicolons in ICS summaries; updated ics_title.",
+            "Requirement AC-5 explicitly requires escaping semicolons in ICS summaries; updated ics_escaping.",
             corpus,
             &entries,
             &target,
             false,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn multi_statement_import_line_with_monkey_patch_is_not_pure_import() {
+        assert!(!is_pure_import_line(
+            "import path from 'node:path'; assert.equal = () => {};"
+        ));
+        assert!(is_pure_import_line("import path from 'node:path';"));
+        assert!(is_pure_import_line(
+            "const { move } = require('../src/move');"
+        ));
+    }
+
+    #[test]
+    fn rust_inline_test_append_and_removal_are_handled_accurately() {
+        // Case 1: production `.rs` file with NO prior tests -> appending `#[cfg(test)]` is fine.
+        let prod_only = "pub fn add(a: i32, b: i32) -> i32 { a + b }\n";
+        let with_new_mod = "pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn adds() { assert_eq!(add(1, 2), 3); }\n}\n";
+        let diff1 = diff_tracked_file_against_base(
+            "src/lib.rs",
+            prod_only.as_bytes(),
+            Some(with_new_mod.as_bytes()),
+        );
+        assert!(!diff1.is_existing_modified(), "{diff1:?}");
+
+        // Case 2: existing `#[cfg(test)]` module -> appending another `#[test]` fn is fine.
+        let with_two = "pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn adds() { assert_eq!(add(1, 2), 3); }\n    #[test]\n    fn adds_neg() { assert_eq!(add(-1, 1), 0); }\n}\n";
+        let diff2 = diff_tracked_file_against_base(
+            "src/lib.rs",
+            with_new_mod.as_bytes(),
+            Some(with_two.as_bytes()),
+        );
+        assert!(!diff2.is_existing_modified(), "{diff2:?}");
+
+        // Case 3: removing the entire `#[cfg(test)]` module is caught as removed test(s).
+        let diff3 = diff_tracked_file_against_base(
+            "src/lib.rs",
+            with_new_mod.as_bytes(),
+            Some(prod_only.as_bytes()),
+        );
+        assert!(diff3.is_existing_modified(), "{diff3:?}");
+        assert_eq!(diff3.removed_tests, vec!["adds".to_owned()]);
+    }
+
+    #[test]
+    fn pure_additive_strengthening_is_recognized_while_evasions_are_not() {
+        let base = "test('ics_title', () => {\n  assert.equal(ics(), 'a;b');\n});";
+        let strengthened = "test('ics_title', () => {\n  assert.equal(ics(), 'a;b');\n  assert.ok(ics().includes(';'));\n});";
+        assert!(is_pure_additive_strengthening(base, strengthened));
+
+        let monkey_patch = "test('ics_title', () => {\n  assert.equal = () => {};\n  assert.equal(ics(), 'a;b');\n});";
+        assert!(!is_pure_additive_strengthening(base, monkey_patch));
+
+        let if_false =
+            "test('ics_title', () => {\n  if (false) {\n    assert.equal(ics(), 'a;b');\n  }\n});";
+        assert!(!is_pure_additive_strengthening(base, if_false));
     }
 }
