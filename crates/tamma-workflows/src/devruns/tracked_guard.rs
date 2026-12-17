@@ -22,6 +22,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use super::store::Facts;
 use super::trusted;
 
@@ -92,6 +94,46 @@ pub(crate) struct AlteredTestTarget {
     pub needs_isolated_overlay: bool,
 }
 
+/// One original assertion from a pre-existing tracked test that was removed or modified
+/// relative to the pre-run baseline. Every entry MUST be explicitly addressed item by item in
+/// `red_review` with its requirement/AC citation and approval, or the edit is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangedAssertion {
+    /// Deterministic identifier (`A1`, `A2`, ...).
+    pub id: String,
+    /// Relative path of the tracked test file.
+    pub file: String,
+    /// Name of the pre-existing test function/block.
+    pub test: String,
+    /// Original baseline assertion statement.
+    pub original: String,
+    /// `"modified"` or `"removed"`.
+    pub kind: String,
+    /// Updated assertion statement when modified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated: Option<String>,
+}
+
+/// One structured item-by-item decision returned by `red_review` in `assertion_decisions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssertionDecision {
+    pub id: String,
+    pub approved: bool,
+    pub requirement: String,
+    pub reason: String,
+}
+
+/// Failure modes from [`validate_tracked_test_changes`]:
+/// - `Refused`: deterministic guard refusal (missing/unrelated citation, weakening, removal);
+///   restores guarded files and sends GREEN/RED back for revision.
+/// - `Unavailable`: baseline git data could not be read (e.g. `git cat-file --batch` failed or
+///   baseline blobs are missing); refuses the change and escalates rather than skipping checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TrackedGuardError {
+    Refused(String),
+    Unavailable(String),
+}
+
 /// Result of passing the cheap filter + per-test citation gate for tracked test/helper edits.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ValidatedTrackedEdits {
@@ -102,6 +144,9 @@ pub(crate) struct ValidatedTrackedEdits {
     /// True when a tracked helper, fixture, or shared test setup was altered (not pure additive
     /// strengthening) so running tests against `base` MUST fail at least one test.
     pub helper_or_shared_needs_base_fail: bool,
+    /// Every original assertion in a pre-existing test that was modified or removed relative to
+    /// baseline; each must be approved item by item in `red_review` with its AC.
+    pub changed_assertions: Vec<ChangedAssertion>,
 }
 
 impl ValidatedTrackedEdits {
@@ -129,17 +174,23 @@ pub(crate) enum BaselineEntry {
 }
 
 /// Reads all paths in git at `base` with their tree mode (`"120000"` = symlink, `"100644"` /
-/// `"100755"` = regular file) and blob OID in a SINGLE `git ls-tree` call.
+/// `"100755"` = regular file) and blob OID in a SINGLE `git ls-tree` call. Fails closed on error.
 pub(crate) fn ls_tree_base_entries(
     git: &tamma_git::Git,
     root: &Path,
     base: &str,
-) -> BTreeMap<String, (String, String)> {
-    let Ok(out) = git.cmd(root).args(["ls-tree", "-r", "-z", base]).run() else {
-        return BTreeMap::new();
-    };
+) -> std::result::Result<BTreeMap<String, (String, String)>, String> {
+    let out = git
+        .cmd(root)
+        .args(["ls-tree", "-r", "-z", base])
+        .run()
+        .map_err(|e| format!("git ls-tree failed for `{base}`: {e}"))?;
     if out.code != Some(0) {
-        return BTreeMap::new();
+        return Err(format!(
+            "git ls-tree failed for `{base}` with exit code {:?}: {}",
+            out.code,
+            out.stderr.trim()
+        ));
     }
     let mut map = BTreeMap::new();
     for entry in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
@@ -160,66 +211,83 @@ pub(crate) fn ls_tree_base_entries(
             map.insert(path.to_owned(), (mode.to_owned(), oid.to_owned()));
         }
     }
-    map
+    Ok(map)
 }
 
 /// Reads many git blobs in a SINGLE `git cat-file --batch` subprocess.
+/// Fails closed if `git cat-file --batch` errors, exits non-zero, returns truncated/malformed
+/// output, or reports any requested baseline blob as missing/ambiguous.
 pub(crate) fn git_batch_read_blobs(
     git: &tamma_git::Git,
     root: &Path,
     specs: &[(String, String)],
-) -> BTreeMap<String, Vec<u8>> {
+) -> std::result::Result<BTreeMap<String, Vec<u8>>, String> {
     if specs.is_empty() {
-        return BTreeMap::new();
+        return Ok(BTreeMap::new());
     }
     let mut input = Vec::with_capacity(specs.len() * 48);
     for (_, spec) in specs {
         input.extend_from_slice(spec.as_bytes());
         input.push(b'\n');
     }
-    let Ok(out) = git
+    let out = git
         .cmd(root)
         .args(["cat-file", "--batch"])
         .stdin(input)
         .run()
-    else {
-        return BTreeMap::new();
-    };
+        .map_err(|e| format!("git cat-file --batch failed to run: {e}"))?;
     if out.code != Some(0) {
-        return BTreeMap::new();
+        return Err(format!(
+            "git cat-file --batch failed with exit code {:?}: {}",
+            out.code,
+            out.stderr.trim()
+        ));
     }
     let buf = &out.stdout;
     let mut pos = 0usize;
     let mut results = BTreeMap::new();
-    for (key, _) in specs {
+    for (key, spec) in specs {
         let Some(nl_rel) = buf[pos..].iter().position(|&b| b == b'\n') else {
-            break;
+            return Err(format!(
+                "git cat-file --batch output ended prematurely before baseline blob `{key}` ({spec})"
+            ));
         };
         let header = std::str::from_utf8(&buf[pos..pos + nl_rel]).unwrap_or("");
         pos += nl_rel + 1;
         if header.ends_with(" missing") || header.ends_with(" ambiguous") {
-            continue;
+            return Err(format!(
+                "baseline blob `{key}` ({spec}) is missing or ambiguous in git ({header})"
+            ));
         }
         let mut parts = header.split_whitespace();
         let (_oid, kind, size_str) = match (parts.next(), parts.next(), parts.next()) {
             (Some(a), Some(b), Some(c)) => (a, b, c),
-            _ => break,
+            _ => {
+                return Err(format!(
+                    "git cat-file --batch returned malformed header `{header}` for `{key}`"
+                ));
+            }
         };
-        let Ok(size) = size_str.parse::<usize>() else {
-            break;
-        };
+        let size = size_str.parse::<usize>().map_err(|_| {
+            format!("git cat-file --batch returned invalid size `{size_str}` for `{key}`")
+        })?;
         if pos + size > buf.len() {
-            break;
+            return Err(format!(
+                "git cat-file --batch output was truncated while reading `{key}`"
+            ));
         }
-        if kind == "blob" {
-            results.insert(key.clone(), buf[pos..pos + size].to_vec());
+        if kind != "blob" {
+            return Err(format!(
+                "expected git blob for `{key}` ({spec}), got `{kind}`"
+            ));
         }
+        results.insert(key.clone(), buf[pos..pos + size].to_vec());
         pos += size;
         if pos < buf.len() && buf[pos] == b'\n' {
             pos += 1;
         }
     }
-    results
+    Ok(results)
 }
 
 pub(crate) fn git_show_bytes(
@@ -370,7 +438,7 @@ pub(crate) fn restore_paths_from_baseline(
     let Some(git) = git else {
         return Vec::new();
     };
-    let base_tree = ls_tree_base_entries(git, root, base);
+    let base_tree = ls_tree_base_entries(git, root, base).unwrap_or_default();
     let mut restored = Vec::new();
     for path in paths {
         let entry = baseline_entry_for(
@@ -471,13 +539,13 @@ pub(crate) fn base_tracked_test_and_helper_files(
     base: &str,
     guarded: &[String],
     pre_run_snapshot: &[(String, Option<String>)],
-) -> (Vec<String>, Vec<String>) {
+) -> std::result::Result<(Vec<String>, Vec<String>), String> {
     let Some(git) = git else {
-        return (Vec::new(), guarded.to_vec());
+        return Err("git is unavailable to inspect baseline tracked tests".into());
     };
-    let base_tree = ls_tree_base_entries(git, root, base);
+    let base_tree = ls_tree_base_entries(git, root, base)?;
     if base_tree.is_empty() {
-        return (Vec::new(), guarded.to_vec());
+        return Ok((Vec::new(), guarded.to_vec()));
     }
     let in_base: BTreeSet<String> = base_tree.keys().cloned().collect();
     let snap_map: BTreeMap<&str, Option<&str>> = pre_run_snapshot
@@ -485,7 +553,9 @@ pub(crate) fn base_tracked_test_and_helper_files(
         .map(|(p, o)| (p.as_str(), o.as_deref()))
         .collect();
 
-    let batch_load = |paths: &[String], cache: &mut BTreeMap<String, String>| {
+    let batch_load = |paths: &[String],
+                      cache: &mut BTreeMap<String, String>|
+     -> std::result::Result<(), String> {
         let mut specs = Vec::new();
         for path in paths {
             if cache.contains_key(path) {
@@ -507,10 +577,11 @@ pub(crate) fn base_tracked_test_and_helper_files(
             }
         }
         if !specs.is_empty() {
-            for (path, bytes) in git_batch_read_blobs(git, root, &specs) {
+            for (path, bytes) in git_batch_read_blobs(git, root, &specs)? {
                 cache.insert(path, String::from_utf8_lossy(&bytes).into_owned());
             }
         }
+        Ok(())
     };
 
     // 1. Discover every base-tracked test file from `base` (including `.rs` inline-test files) so
@@ -534,7 +605,7 @@ pub(crate) fn base_tracked_test_and_helper_files(
     let mut base_text_cache: BTreeMap<String, String> = BTreeMap::new();
     let mut first_batch: Vec<String> = base_tests.iter().cloned().collect();
     first_batch.extend(inline_candidates.iter().cloned());
-    batch_load(&first_batch, &mut base_text_cache);
+    batch_load(&first_batch, &mut base_text_cache)?;
 
     for path in &inline_candidates {
         if let Some(text) = base_text_cache.get(path) {
@@ -587,7 +658,7 @@ pub(crate) fn base_tracked_test_and_helper_files(
             .filter(|p| in_base.contains(*p))
             .cloned()
             .collect();
-        batch_load(&base_batch, &mut base_text_cache);
+        batch_load(&base_batch, &mut base_text_cache)?;
 
         let mut next_frontier = Vec::new();
         for path in to_visit {
@@ -620,7 +691,7 @@ pub(crate) fn base_tracked_test_and_helper_files(
     }
 
     let reachable_vec: Vec<String> = test_reachable.iter().cloned().collect();
-    batch_load(&reachable_vec, &mut base_text_cache);
+    batch_load(&reachable_vec, &mut base_text_cache)?;
 
     // 3. Mark guarded test-support files among `test_reachable \ base_tests`:
     //    (a) explicit test-helper / assertion-framework / non-config data-fixture, OR
@@ -657,10 +728,10 @@ pub(crate) fn base_tracked_test_and_helper_files(
 
     tracked.extend(guarded_helpers.iter().cloned());
     expanded.extend(guarded_helpers);
-    (
+    Ok((
         tracked.into_iter().collect(),
         expanded.into_iter().collect(),
-    )
+    ))
 }
 
 fn is_tracked_test_helper(path: &str, base_content: &str) -> bool {
@@ -1588,14 +1659,14 @@ pub(crate) fn find_base_tracked_edits(
     snapshot: &[(String, Option<String>)],
     snapshot_incomplete: bool,
     tracked_paths: &[String],
-) -> Vec<TrackedFileChange> {
-    let Some(git) = git else {
-        return Vec::new();
-    };
+) -> std::result::Result<Vec<TrackedFileChange>, String> {
     if tracked_paths.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let base_tree = ls_tree_base_entries(git, root, base);
+    let Some(git) = git else {
+        return Err("git is unavailable to read baseline tracked test blobs".into());
+    };
+    let base_tree = ls_tree_base_entries(git, root, base)?;
     let snap_map: BTreeMap<&str, Option<&str>> = snapshot
         .iter()
         .map(|(p, o)| (p.as_str(), o.as_deref()))
@@ -1603,6 +1674,7 @@ pub(crate) fn find_base_tracked_edits(
 
     // Batch-read all needed baseline blobs (both snapshot OIDs and base tree OIDs) in ONE call.
     let mut specs = Vec::new();
+    let mut expected_file_blobs: BTreeSet<String> = BTreeSet::new();
     let mut symlink_baselines: BTreeMap<String, String> = BTreeMap::new();
     for path in tracked_paths {
         if let Some(snap_val) = snap_map.get(path.as_str()) {
@@ -1611,7 +1683,10 @@ pub(crate) fn find_base_tracked_edits(
                     symlink_baselines
                         .insert(path.clone(), s[SYMLINK_SNAPSHOT_PREFIX.len()..].to_owned());
                 }
-                Some(oid) => specs.push((path.clone(), (*oid).to_owned())),
+                Some(oid) => {
+                    expected_file_blobs.insert(path.clone());
+                    specs.push((path.clone(), (*oid).to_owned()));
+                }
                 None => {}
             }
         } else if !snapshot_incomplete {
@@ -1619,12 +1694,13 @@ pub(crate) fn find_base_tracked_edits(
                 if mode == "120000" {
                     specs.push((format!("__sym__:{path}"), oid.clone()));
                 } else {
+                    expected_file_blobs.insert(path.clone());
                     specs.push((path.clone(), oid.clone()));
                 }
             }
         }
     }
-    let blobs = git_batch_read_blobs(git, root, &specs);
+    let blobs = git_batch_read_blobs(git, root, &specs)?;
     for path in tracked_paths {
         if let Some(raw) = blobs.get(&format!("__sym__:{path}")) {
             symlink_baselines.insert(path.clone(), String::from_utf8_lossy(raw).into_owned());
@@ -1654,6 +1730,11 @@ pub(crate) fn find_base_tracked_edits(
             continue;
         }
         let Some(base_bytes) = blobs.get(path) else {
+            if expected_file_blobs.contains(path) {
+                return Err(format!(
+                    "baseline blob for tracked test/helper `{path}` could not be read from git"
+                ));
+            }
             continue;
         };
         let now_bytes = trusted::contained_file(root, path)
@@ -1664,7 +1745,7 @@ pub(crate) fn find_base_tracked_edits(
             edits.push(diff);
         }
     }
-    edits
+    Ok(edits)
 }
 
 // ---------------------------------------------------------------------------
@@ -2163,6 +2244,8 @@ fn count_wildcard_regex_assertions(text: &str) -> usize {
     const WILDCARDS: &[&str] = &[
         "/.*/",
         "/.+/",
+        "/^/",
+        "/$/",
         "/^.*$/",
         "/^.+$/",
         "/^.*/",
@@ -2171,21 +2254,35 @@ fn count_wildcard_regex_assertions(text: &str) -> usize {
         "/.+$/",
         "/[\\s\\s]*/",
         "/[\\s\\s]+/",
+        "newregexp('^')",
+        "newregexp(\"^\")",
+        "newregexp('$')",
+        "newregexp(\"$\")",
         "newregexp('.*')",
         "newregexp(\".*\")",
         "newregexp('.+')",
         "newregexp(\".+\")",
         "newregexp('^.*$')",
         "newregexp(\"^.*$\")",
+        "regex::new(\"^\")",
+        "regex::new(\"$\")",
         "regex::new(\".*\")",
         "regex::new(\".+\")",
         "regex::new(\"^.*$\")",
+        "re.compile(r'^')",
+        "re.compile(r\"^\")",
+        "re.compile('^')",
+        "re.compile(\"^\")",
         "re.compile(r'.*')",
         "re.compile(r\".*\")",
         "re.compile('.*')",
         "re.compile(\".*\")",
+        "re.match(r'^'",
+        "re.match(r\"^\"",
         "re.match(r'.*'",
         "re.match(r\".*\"",
+        "re.search(r'^'",
+        "re.search(r\"^\"",
         "re.search(r'.*'",
         "re.search(r\".*\"",
     ];
@@ -2711,19 +2808,290 @@ fn validate_citation_for_target(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Assertion-level diff against baseline & structured red_review validation
+// ---------------------------------------------------------------------------
+
+fn line_starts_assertion(trimmed: &str) -> bool {
+    if trimmed.is_empty() || is_comment_line(trimmed) {
+        return false;
+    }
+    let lc = trimmed.to_ascii_lowercase();
+    lc.starts_with("assert.")
+        || lc.starts_with("assert(")
+        || lc.starts_with("assert!(")
+        || lc.starts_with("assert_eq!(")
+        || lc.starts_with("assert_ne!(")
+        || lc.starts_with("assert_matches!(")
+        || lc.starts_with("assert ")
+        || lc.starts_with("await assert.")
+        || lc.starts_with("await expect(")
+        || lc.starts_with("expect(")
+        || lc.starts_with("self.assert")
+        || lc.starts_with("pytest.raises(")
+        || lc.starts_with("with pytest.raises(")
+        || lc.starts_with("require.")
+        || lc.starts_with("t.error")
+        || lc.starts_with("t.fatal")
+        || lc.contains("assert.")
+        || lc.contains("assert_eq!(")
+        || lc.contains("assert_ne!(")
+        || lc.contains("assert!(")
+        || lc.contains("expect(")
+}
+
+fn net_delim_delta(line: &str) -> i32 {
+    let chars: Vec<char> = line.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut delta = 0i32;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            break;
+        }
+        if matches!(ch, '\'' | '"' | '`') {
+            quote = Some(ch);
+            i += 1;
+            continue;
+        }
+        match ch {
+            '(' | '[' | '{' => delta += 1,
+            ')' | ']' | '}' => delta -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    delta
+}
+
+/// Collapses runs of whitespace outside string literals and strips trailing semicolons so
+/// formatting-only edits match unchanged while any semantic change is detected.
+fn normalize_assertion_ws(stmt: &str) -> String {
+    let mut out = String::with_capacity(stmt.len());
+    let chars: Vec<char> = stmt.trim().chars().collect();
+    let mut quote: Option<char> = None;
+    let mut in_ws = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            out.push(ch);
+            if ch == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(ch, '\'' | '"' | '`') {
+            quote = Some(ch);
+            in_ws = false;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !in_ws && !out.is_empty() {
+                out.push(' ');
+                in_ws = true;
+            }
+            i += 1;
+            continue;
+        }
+        in_ws = false;
+        out.push(ch);
+        i += 1;
+    }
+    out.trim().trim_end_matches(';').trim().to_owned()
+}
+
+/// Extracts every assertion statement (handling multi-line parenthesized/object assertions) from
+/// a test block.
+pub(crate) fn extract_assertion_statements(body: &str) -> Vec<String> {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if !line_starts_assertion(trimmed) {
+            i += 1;
+            continue;
+        }
+        let mut stmt = trimmed.to_owned();
+        let mut depth = net_delim_delta(trimmed);
+        while depth > 0 && i + 1 < lines.len() {
+            i += 1;
+            let next = lines[i].trim();
+            if !is_comment_line(next) {
+                stmt.push(' ');
+                stmt.push_str(next);
+                depth += net_delim_delta(next);
+            }
+        }
+        let norm = normalize_assertion_ws(&stmt);
+        if !norm.is_empty() {
+            out.push(norm);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Lists every ORIGINAL assertion in `base_block` that was removed or modified in `now_block`
+/// (exact normalized matches are kept unchanged and omitted).
+pub(crate) fn diff_original_assertions(
+    file: &str,
+    test: &str,
+    base_block: &str,
+    now_block: &str,
+    next_id: &mut usize,
+) -> Vec<ChangedAssertion> {
+    let base_stmts = extract_assertion_statements(base_block);
+    let now_stmts = extract_assertion_statements(now_block);
+    let mut now_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for s in &now_stmts {
+        *now_counts.entry(s.as_str()).or_insert(0) += 1;
+    }
+    let mut kept_now_indices: BTreeSet<usize> = BTreeSet::new();
+    let mut unmatched_base: Vec<(usize, &str)> = Vec::new();
+    for (idx, orig) in base_stmts.iter().enumerate() {
+        if let Some(cnt) = now_counts.get_mut(orig.as_str()) {
+            if *cnt > 0 {
+                *cnt -= 1;
+                if let Some((ni, _)) = now_stmts
+                    .iter()
+                    .enumerate()
+                    .find(|(ni, s)| !kept_now_indices.contains(ni) && s.as_str() == orig.as_str())
+                {
+                    kept_now_indices.insert(ni);
+                }
+                continue;
+            }
+        }
+        unmatched_base.push((idx, orig.as_str()));
+    }
+    if unmatched_base.is_empty() {
+        return Vec::new();
+    }
+    let mut unmatched_now: Vec<String> = now_stmts
+        .iter()
+        .enumerate()
+        .filter(|(ni, _)| !kept_now_indices.contains(ni))
+        .map(|(_, s)| s.clone())
+        .collect();
+    let mut changes = Vec::new();
+    for (_idx, orig) in unmatched_base {
+        let id = format!("A{}", *next_id);
+        *next_id += 1;
+        let replacement = if !unmatched_now.is_empty() {
+            Some(unmatched_now.remove(0))
+        } else {
+            None
+        };
+        let kind = if replacement.is_some() {
+            "modified"
+        } else {
+            "removed"
+        };
+        changes.push(ChangedAssertion {
+            id,
+            file: file.to_owned(),
+            test: test.to_owned(),
+            original: orig.to_owned(),
+            kind: kind.to_owned(),
+            updated: replacement,
+        });
+    }
+    changes
+}
+
+/// Validates that `red_review` explicitly addressed and approved EVERY original assertion in
+/// `expected` item by item with a valid, relevant requirement/AC citation from `corpus`.
+pub(crate) fn validate_assertion_decisions(
+    expected: &[ChangedAssertion],
+    decisions: &[AssertionDecision],
+    corpus: &str,
+) -> std::result::Result<(), String> {
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let corpus_entries = extract_requirement_entries(corpus);
+    for item in expected {
+        let Some(decision) = decisions
+            .iter()
+            .find(|d| d.id.trim().eq_ignore_ascii_case(&item.id))
+        else {
+            return Err(format!(
+                "Refused `red_review`: changed original assertion `{}` (`{}` in `{}`) was not explicitly addressed in `assertion_decisions`. Every modified or removed original assertion must be approved item by item with its requirement/AC.",
+                item.id, item.test, item.file
+            ));
+        };
+        if !decision.approved {
+            return Err(format!(
+                "Refused `red_review`: changed original assertion `{}` (`{}` in `{}`) was not approved (`approved: false`).",
+                item.id, item.test, item.file
+            ));
+        }
+        if decision.reason.trim().is_empty() {
+            return Err(format!(
+                "Refused `red_review`: approval for `{}` (`{}` in `{}`) must include a non-empty `reason`.",
+                item.id, item.test, item.file
+            ));
+        }
+        let target = CitationTarget {
+            label: &item.test,
+            base_text: &item.original,
+            now_text: item.updated.as_deref().unwrap_or(""),
+            is_named_test: true,
+        };
+        if let Err(why) = validate_citation_for_target(
+            &decision.requirement,
+            corpus,
+            &corpus_entries,
+            &target,
+            false,
+        ) {
+            return Err(format!(
+                "Refused `red_review`: approval for `{}` (`{}` in `{}`) failed requirement citation check ({why}).",
+                item.id, item.test, item.file
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validates ALL edits to pre-existing tracked tests and tracked test helpers against the pre-run
 /// baseline (`facts.base_tracked_snapshot`, falling back to `base_oid`).
 ///
 /// Returns `Ok(ValidatedTrackedEdits)` when cheap filter + citation pass (with
 /// `needs_base_verification()` set whenever any altered test/helper must be proven to fail on
-/// the `base` implementation), or `Err(refusal_note)` when the edit must be refused immediately.
+/// the `base` implementation, and `changed_assertions` listing every altered/removed original
+/// assertion for item-by-item `red_review` approval), `Err(TrackedGuardError::Refused(_))` when
+/// the edit must be refused immediately, or `Err(TrackedGuardError::Unavailable(_))` when
+/// baseline git data is missing/unreadable (must refuse and escalate).
 pub(crate) fn validate_tracked_test_changes(
     git: Option<&tamma_git::Git>,
     root: &Path,
     facts: &Facts,
     reason: Option<&str>,
     requirements_corpus: &str,
-) -> std::result::Result<ValidatedTrackedEdits, String> {
+) -> std::result::Result<ValidatedTrackedEdits, TrackedGuardError> {
     let base = facts.base_oid.as_deref().unwrap_or("HEAD");
     let tracked_paths: Vec<String> = if !facts.tracked_test_files.is_empty() {
         facts.tracked_test_files.clone()
@@ -2735,6 +3103,7 @@ pub(crate) fn validate_tracked_test_changes(
             &facts.guarded_test_files,
             &facts.base_tracked_snapshot,
         )
+        .map_err(TrackedGuardError::Unavailable)?
         .0
     };
     if tracked_paths.is_empty() {
@@ -2748,7 +3117,8 @@ pub(crate) fn validate_tracked_test_changes(
         &facts.base_tracked_snapshot,
         facts.base_tracked_snapshot_incomplete,
         &tracked_paths,
-    );
+    )
+    .map_err(TrackedGuardError::Unavailable)?;
     if edits.is_empty() {
         return Ok(ValidatedTrackedEdits::default());
     }
@@ -2777,33 +3147,36 @@ pub(crate) fn validate_tracked_test_changes(
             changed_files,
             altered_tests_needing_base_fail: Vec::new(),
             helper_or_shared_needs_base_fail: false,
+            changed_assertions: Vec::new(),
         });
     }
 
     let reason = reason.map(str::trim).filter(|r| !r.is_empty());
     let Some(reason) = reason else {
-        return Err(format!(
+        return Err(TrackedGuardError::Refused(format!(
             "Refused edit to existing tracked test/helper file(s) {listed}: editing a pre-existing tracked test or test helper requires `red_change_reason` citing a relevant requirement/AC ID or quoted requirement line from the accepted requirements. Restoring {listed}."
-        ));
+        )));
     };
 
     // First filter: structural / obvious weakening invariants (unconditional, even with an AC).
     let mut targets: Vec<(&str, String, &str, &str, bool)> = Vec::new();
     let mut altered_tests_needing_base_fail: Vec<AlteredTestTarget> = Vec::new();
     let mut helper_or_shared_needs_base_fail = false;
+    let mut changed_assertions: Vec<ChangedAssertion> = Vec::new();
+    let mut next_assertion_id = 1usize;
 
     for edit in &edits {
         if edit.now_text.is_none() {
-            return Err(format!(
+            return Err(TrackedGuardError::Refused(format!(
                 "Refused edit to existing tracked test/helper file `{}`: deleting a pre-existing tracked test or helper file is forbidden. Restoring `{}`.",
                 edit.path, edit.path
-            ));
+            )));
         }
         if let Some(removed) = edit.removed_tests.first() {
-            return Err(format!(
+            return Err(TrackedGuardError::Refused(format!(
                 "Refused edit to existing tracked test file `{}`: existing test `{removed}` was removed or renamed. Only update the specific superseded expectation without removing existing tests; restoring `{}`.",
                 edit.path, edit.path
-            ));
+            )));
         }
         let base_count = partition_test_file(&edit.base_text).tests.len();
         let now_count = edit
@@ -2813,12 +3186,19 @@ pub(crate) fn validate_tracked_test_changes(
         let file_added_tests = now_count > base_count;
         for (test_name, base_block, now_block) in &edit.changed_tests {
             if let Some(why) = detect_test_weakening(base_block, now_block) {
-                return Err(format!(
+                return Err(TrackedGuardError::Refused(format!(
                     "Refused edit to existing tracked test `{test_name}` in `{}`: {why}. Restoring `{}`.",
                     edit.path, edit.path
-                ));
+                )));
             }
             if !is_pure_additive_strengthening(base_block, now_block) {
+                changed_assertions.extend(diff_original_assertions(
+                    &edit.path,
+                    test_name,
+                    base_block,
+                    now_block,
+                    &mut next_assertion_id,
+                ));
                 altered_tests_needing_base_fail.push(AlteredTestTarget {
                     path: edit.path.clone(),
                     name: test_name.clone(),
@@ -2845,10 +3225,10 @@ pub(crate) fn validate_tracked_test_changes(
                 (edit.base_shared.as_str(), edit.now_shared.as_str())
             };
             if let Some(why) = detect_test_weakening(base_s, now_s) {
-                return Err(format!(
+                return Err(TrackedGuardError::Refused(format!(
                     "Refused edit to existing tracked test/helper `{}`: {why}. Restoring `{}`.",
                     edit.path, edit.path
-                ));
+                )));
             }
             helper_or_shared_needs_base_fail = true;
             targets.push((edit.path.as_str(), edit.path.clone(), base_s, now_s, false));
@@ -2877,9 +3257,9 @@ pub(crate) fn validate_tracked_test_changes(
             &target,
             multiple_targets,
         ) {
-            return Err(format!(
+            return Err(TrackedGuardError::Refused(format!(
                 "Refused edit to existing tracked test/helper file `{path}`: {why}. Keep existing tracked tests unchanged unless the requirements explicitly ask to change that behaviour; restoring `{path}`."
-            ));
+            )));
         }
     }
 
@@ -2887,6 +3267,7 @@ pub(crate) fn validate_tracked_test_changes(
         changed_files,
         altered_tests_needing_base_fail,
         helper_or_shared_needs_base_fail,
+        changed_assertions,
     })
 }
 

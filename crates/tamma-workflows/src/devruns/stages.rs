@@ -583,7 +583,7 @@ fn reply_contract(kind: Kind, stage: &str, direct_fix: bool) -> String {
         (Kind::Coding, coding::SESSION) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"red_change_reason\": \"only when you had to change a red test: why\", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
         (Kind::Coding, coding::RED) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"checks\": [{\"id\": \"acceptance\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\"}]",
         (Kind::Coding, coding::GREEN | coding::REFACTOR) => ", \"red_change_reason\": \"only when you had to change a red test: why\", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
-        (Kind::Coding, coding::RED_REVIEW) => ", \"review_approved\": true | false, \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
+        (Kind::Coding, coding::RED_REVIEW) => ", \"review_approved\": true | false, \"assertion_decisions\": [{\"id\": \"A1\", \"approved\": true | false, \"requirement\": \"AC-5 or quoted requirement line\", \"reason\": \"why this specific original assertion change is required and preserves all other checks\"}] (required for every item listed under Changed or removed original assertions), \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
         (Kind::Coding, coding::SELF_REVIEW) => ", \"review_approved\": true | false, \"review_issues\": [{\"id\": \"a short stable id (letters, digits, _ or -)\", \"severity\": \"blocking\" | \"major\" | \"minor\" | \"nit\", \"category\": \"acceptance\" | \"plan\" | \"regression\" | \"security\" | \"edge_case\" | \"test\" | \"maintainability\" | \"style\" | \"documentation\" | \"performance\" | \"other\"}], \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
         (Kind::Coding, coding::DESIGN) => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
         (Kind::Coding, coding::VERIFY) => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"unavailable\" (only run or traces) | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
@@ -807,6 +807,24 @@ pub fn prompt(
                         "tamma-changed-tracked-tests",
                         &f.changed_tracked_test_files.join("\n")
                     )
+                ));
+            }
+            if !f.changed_tracked_assertions.is_empty() {
+                let mut listing = String::new();
+                for item in &f.changed_tracked_assertions {
+                    listing.push_str(&format!(
+                        "- {} [{} :: {}] ({}):\n  before: {}\n",
+                        item.id, item.file, item.test, item.kind, item.original
+                    ));
+                    if let Some(after) = &item.updated {
+                        listing.push_str(&format!("  after:  {after}\n"));
+                    } else {
+                        listing.push_str("  after:  <removed>\n");
+                    }
+                }
+                context.push_str(&format!(
+                    "\n### Changed or removed original assertions (item-by-item approval required)\nEvery original assertion below was modified or removed from a pre-existing tracked test. In `assertion_decisions`, address EVERY item (`A1`, `A2`, ...) explicitly with its `id`, `approved`, `requirement` (the specific AC/requirement from the accepted requirements), and `reason`. Refuse (`approved: false` and `review_approved: false`) if any original property, field, or constraint was dropped or loosened instead of updated strictly for the cited requirement:\n{}\n",
+                    fence("tamma-changed-assertions", listing.trim_end())
                 ));
             }
             if let Some(reason) = &f.red_change_reason {
@@ -1078,6 +1096,8 @@ pub struct Parsed {
     pub questions: Vec<WireQuestion>,
     /// Each `n/a` the driver checks before it is accepted ([`coding::na_needs_check`]).
     pub na_claims: Vec<coding::NaClaim>,
+    /// Structured per-assertion approval decisions from `red_review`.
+    pub assertion_decisions: Vec<super::tracked_guard::AssertionDecision>,
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -1119,6 +1139,7 @@ pub fn read_reply(kind: Kind, stage: &str, round: u32, raw: &str, facts: &Facts)
         facts: facts.clone(),
         questions: Vec::new(),
         na_claims: Vec::new(),
+        assertion_decisions: Vec::new(),
     };
     let Some(v) = extract_json_object(raw) else {
         out.facts.notes =
@@ -1138,6 +1159,39 @@ pub fn read_reply(kind: Kind, stage: &str, round: u32, raw: &str, facts: &Facts)
     }
     if let Some(b) = v["review_approved"].as_bool() {
         r.review_approved = Some(b);
+    }
+    if kind == Kind::Coding && stage == coding::RED_REVIEW {
+        if let Some(list) = v["assertion_decisions"].as_array() {
+            for item in list.iter().take(128) {
+                let Some(id) = item["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let Some(approved) = item["approved"].as_bool() else {
+                    continue;
+                };
+                let requirement = item["requirement"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(1_000)
+                    .collect();
+                let reason = item["reason"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(2_000)
+                    .collect();
+                out.assertion_decisions
+                    .push(super::tracked_guard::AssertionDecision {
+                        id: id.to_owned(),
+                        approved,
+                        requirement,
+                        reason,
+                    });
+            }
+        }
     }
     if kind == Kind::Coding && stage == coding::SELF_REVIEW {
         r.review_issues = super::receipt::read_review_issues(&v["review_issues"]);

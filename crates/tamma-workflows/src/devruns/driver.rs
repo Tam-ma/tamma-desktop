@@ -399,6 +399,13 @@ fn copy_dependency_folders_with_cow(
             })?;
         }
         if allow_cow && clone_dir(&from, &to) {
+            contain_scratch_symlinks(&to, &canon_root, &canon_scratch).map_err(|e| {
+                let _ = std::fs::remove_dir_all(&to);
+                format!(
+                    "dependency folder `{}` contains a symlink escaping scratch: {e}",
+                    rel.display()
+                )
+            })?;
             continue;
         }
         // A clone that failed part way is removed before attempting an isolated copy.
@@ -439,10 +446,129 @@ fn copy_dependency_folders_with_cow(
     Ok(())
 }
 
+/// Lexically normalizes `.` and `..` components without touching the filesystem.
+fn lexical_normalize_path(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Validates and, where needed, rewrites a symlink target inside a scratch dependency copy so it
+/// can NEVER resolve back into `canon_root` or outside `canon_scratch`:
+/// - absolute targets inside `canon_scratch` are kept;
+/// - absolute targets inside `canon_root` are rewritten to the matching path inside `canon_scratch`;
+/// - relative targets that stay lexically inside `canon_scratch` are kept;
+/// - relative targets that escape `canon_scratch` into `canon_root` (e.g. `../../root/packages/lib`)
+///   are rewritten into `canon_scratch`;
+/// - any target resolving outside both `canon_scratch` and `canon_root` fails closed.
+fn contain_symlink_target(
+    dst_path: &Path,
+    raw_target: &Path,
+    canon_root: &Path,
+    canon_scratch: &Path,
+) -> std::io::Result<std::path::PathBuf> {
+    if raw_target.is_absolute() {
+        let norm = lexical_normalize_path(raw_target);
+        if norm.starts_with(canon_scratch) {
+            return Ok(norm);
+        }
+        if let Ok(rel) = norm.strip_prefix(canon_root) {
+            return Ok(canon_scratch.join(rel));
+        }
+        return Err(std::io::Error::other(format!(
+            "refused external symlink target `{}` at `{}`",
+            raw_target.display(),
+            dst_path.display()
+        )));
+    }
+    let dst_parent = dst_path.parent().unwrap_or(canon_scratch);
+    let resolved_in_scratch = lexical_normalize_path(&dst_parent.join(raw_target));
+    if resolved_in_scratch.starts_with(canon_scratch) {
+        return Ok(raw_target.to_path_buf());
+    }
+    if let Ok(rel_from_scratch) = dst_path.strip_prefix(canon_scratch) {
+        let orig_path = canon_root.join(rel_from_scratch);
+        let orig_parent = orig_path.parent().unwrap_or(canon_root);
+        let resolved_in_root = lexical_normalize_path(&orig_parent.join(raw_target));
+        if let Ok(rel_in_root) = resolved_in_root.strip_prefix(canon_root) {
+            return Ok(canon_scratch.join(rel_in_root));
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "refused escaping relative symlink target `{}` at `{}`",
+        raw_target.display(),
+        dst_path.display()
+    )))
+}
+
+/// Walks a cloned dependency directory inside `canon_scratch` and rewrites any symlink whose
+/// target resolves back into `canon_root` (or refuses external symlinks), recording
+/// `ACT.FILES.CHANGED` when any symlink is rewritten.
+fn contain_scratch_symlinks(
+    dir: &Path,
+    canon_root: &Path,
+    canon_scratch: &Path,
+) -> std::io::Result<()> {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut rewritten = 0usize;
+    while let Some(cur) = stack.pop() {
+        for entry in std::fs::read_dir(&cur)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                let raw_target = std::fs::read_link(&path)?;
+                let safe_target =
+                    contain_symlink_target(&path, &raw_target, canon_root, canon_scratch)?;
+                if safe_target != raw_target {
+                    std::fs::remove_file(&path)?;
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(&safe_target, &path)?;
+                    #[cfg(not(unix))]
+                    {
+                        let is_dir = std::fs::metadata(&safe_target).is_ok_and(|m| m.is_dir());
+                        if is_dir {
+                            std::os::windows::fs::symlink_dir(&safe_target, &path)?;
+                        } else {
+                            std::os::windows::fs::symlink_file(&safe_target, &path)?;
+                        }
+                    }
+                    rewritten += 1;
+                }
+            } else if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    if rewritten > 0 {
+        let mut body = serde_json::Map::new();
+        body.insert("count".into(), json!(rewritten));
+        tamma_core::act_own::record(tamma_core::act_own::OwnAct {
+            event_type: tamma_core::act_events::FILES_CHANGED,
+            action_id: "fs.write",
+            key: format!("scratch_symlink_contain:{}", dir.display()),
+            body,
+            fold: true,
+        });
+    }
+    Ok(())
+}
+
 /// Recursively copies `from` into `to` without symlinking back into `canon_root`: regular files
-/// are copied, relative symlinks (e.g. `node_modules/.bin/*` and monorepo workspace links) are
-/// preserved relative to `scratch`, and absolute symlinks inside `canon_root` are rewritten into
-/// `canon_scratch`. Fails closed if any symlink points outside `canon_root` or copy fails.
+/// are copied, relative symlinks that remain inside `canon_scratch` are preserved, and absolute
+/// or escaping-relative symlinks pointing inside `canon_root` are rewritten into `canon_scratch`.
+/// Fails closed if any symlink points outside `canon_root` or copy fails.
 fn copy_dir_isolated(
     from: &Path,
     to: &Path,
@@ -468,16 +594,8 @@ fn copy_dir_isolated(
             let meta = std::fs::symlink_metadata(&src_path)?;
             if meta.file_type().is_symlink() {
                 let target = std::fs::read_link(&src_path)?;
-                let new_target = if target.is_relative() {
-                    target
-                } else if let Ok(rel) = target.strip_prefix(canon_root) {
-                    canon_scratch.join(rel)
-                } else {
-                    return Err(std::io::Error::other(format!(
-                        "refused external symlink in dependency folder: {}",
-                        src_path.display()
-                    )));
-                };
+                let new_target =
+                    contain_symlink_target(&dst_path, &target, canon_root, canon_scratch)?;
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(&new_target, &dst_path)?;
                 #[cfg(not(unix))]
@@ -1359,6 +1477,9 @@ impl Workflows {
     }
 
     fn devrun_pass(&self, run_id: &str) -> Result<String> {
+        // Recover any persisted in-place base-verification restore journal left behind by a
+        // previous crash or cancellation before touching the run.
+        self.recover_base_verify_journal(run_id)?;
         loop {
             let row = self.read(|c| store::load(c, run_id))?;
             if row.status != status::ACTIVE {
@@ -2411,20 +2532,57 @@ impl Workflows {
         flag
     }
 
-    /// Runs `cmd` in a scratch checkout of `base` with ONLY the modified guarded test/helper
-    /// files (and for `.rs` production files, ONLY their inline test spans) overlaid, verifying
-    /// that EVERY altered pre-existing test fails against the base implementation.
+    /// Replays and clears any persisted [`store::BaseVerifyJournal`] left behind by a crash or
+    /// cancellation during in-place base verification.
+    fn recover_base_verify_journal(&self, run_id: &str) -> Result<()> {
+        let Some(journal) = self
+            .read(|c| store::data(c, run_id))
+            .ok()
+            .and_then(|d| d.facts.base_verify_journal)
+        else {
+            return Ok(());
+        };
+        let git = self
+            .cfg
+            .ports
+            .workspace
+            .as_ref()
+            .map(|ws| ws.git().clone())
+            .ok_or_else(|| {
+                WorkflowError::internal(
+                    "git is unavailable to replay pending base-verification restore journal",
+                )
+            })?;
+        restore_base_verify_journal(&git, &journal).map_err(|why| {
+            WorkflowError::internal(format!(
+                "could not replay pending base-verification restore journal: {why}"
+            ))
+        })?;
+        self.tx(|tx| {
+            let mut data = store::data(tx, run_id)?;
+            data.facts.base_verify_journal = None;
+            store::save_facts(tx, run_id, &data.facts)
+        })?;
+        Ok(())
+    }
+
+    /// Runs `cmd` **in place** in `root` with a crash-safe restore journal persisted to the run
+    /// store (`Facts::base_verify_journal`), swapping ONLY the changed files to their `base`
+    /// versions while keeping the real dependency directories (`node_modules`, `.venv`, `target`)
+    /// untouched (zero dependency copying, zero scratch symlink containment risk, O(changed files)
+    /// overhead even for multi-gigabyte dependency trees).
     ///
-    /// When multiple tests changed, duplicate names exist, or new tests were added to the same
-    /// file, verifies each altered test in isolation so a failure in another file or sibling test
-    /// can never mask a loosened assertion. Propagates run cancellation promptly to the test
-    /// process and removes the scratch checkout on return.
+    /// Overlays ONLY the modified guarded test/helper files (and for `.rs` production files, ONLY
+    /// their inline test spans) onto `base`, verifying that EVERY altered pre-existing test fails
+    /// against the base implementation. A `Drop` guard always restores the exact pre-swap working
+    /// tree and clears the journal (on normal return, early exit, cancellation, or panic), and
+    /// `recover_base_verify_journal` replays the persisted journal on resume after a hard crash.
     #[allow(clippy::too_many_arguments)]
     fn verify_changed_tests_fail_on_base(
         &self,
         root: &Path,
         run_id: &str,
-        step_seq: u32,
+        _step_seq: u32,
         git: Option<&tamma_git::Git>,
         facts: &Facts,
         validated: &tracked_guard::ValidatedTrackedEdits,
@@ -2436,7 +2594,7 @@ impl Workflows {
         };
         let Some(git) = git else {
             return BaseVerify::Unavailable(
-                "Git is unavailable to check out the base implementation for verifying the changed existing test(s).".into(),
+                "Git is unavailable to verify the changed existing test(s) against the base implementation.".into(),
             );
         };
         let cancel_flag = self.devrun_test_cancel_flag(run_id);
@@ -2444,56 +2602,148 @@ impl Workflows {
             return BaseVerify::Unavailable("Run cancelled during base verification.".into());
         }
         let base = facts.base_oid.as_deref().unwrap_or("HEAD");
-        let parent = match self.run_baseline_dir(run_id) {
-            Ok(p) => p,
-            Err(e) => {
+        let base_tree = match tracked_guard::ls_tree_base_entries(git, root, base) {
+            Ok(t) => t,
+            Err(why) => {
                 return BaseVerify::Unavailable(format!(
-                    "Could not create scratch folder to verify changed existing test(s) on base: {e}"
-                ));
-            }
-        };
-        let scratch = match tempfile::Builder::new()
-            .prefix(&format!("base-verify-{step_seq}-"))
-            .tempdir_in(&parent)
-        {
-            Ok(s) => s,
-            Err(e) => {
-                return BaseVerify::Unavailable(format!(
-                    "Could not create scratch checkout to verify changed existing test(s) on base: {e}"
+                    "Could not inspect base tree `{base}` for base verification ({why})."
                 ));
             }
         };
 
-        let setup_res: std::result::Result<(), String> = (|| {
-            let target = scratch.path().to_string_lossy().into_owned();
-            git.cmd(root)
-                .args([
-                    "clone",
-                    "--quiet",
-                    "--shared",
-                    "--no-checkout",
-                    ".",
-                    &target,
-                ])
-                .run()
-                .map_err(|e| format!("base scratch clone failed: {e}"))?;
-            git.cmd(scratch.path())
-                .args(["checkout", "--quiet", "--detach", base])
-                .run()
-                .map_err(|e| format!("base checkout failed: {e}"))?;
-            link_dependency_folders(root, scratch.path())?;
-            Ok(())
-        })();
+        // Determine the exact set of files that differ between `base` and the current working tree
+        // (excluding dependency directories). Cost is proportional ONLY to changed files.
+        let mut swap_paths: std::collections::BTreeSet<String> = trusted::dirty_files(git, root)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        swap_paths.extend(validated.changed_files.iter().cloned());
+        swap_paths.retain(|p| {
+            !p.is_empty()
+                && !p.starts_with(".git/")
+                && p != ".git"
+                && !p.split('/').any(|seg| DEPENDENCY_FOLDERS.contains(&seg))
+        });
+        let swap_list: Vec<String> = swap_paths.into_iter().collect();
+
+        let (journal_entries, saved_blobs) =
+            match snapshot_working_tree_for_journal(git, root, &swap_list) {
+                Ok(v) => v,
+                Err(why) => {
+                    return BaseVerify::Unavailable(format!(
+                        "Could not snapshot working tree before in-place base verification ({why})."
+                    ));
+                }
+            };
+
+        // Batch-read the `base` blobs for every path in `swap_list` that exists in `base`.
+        let mut base_blob_specs: Vec<(String, String)> = Vec::new();
+        let mut base_entries: Vec<(String, Option<String>)> = Vec::with_capacity(swap_list.len());
+        let mut base_symlink_keys: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for rel in &swap_list {
+            if let Some((mode, oid)) = base_tree.get(rel) {
+                if mode == "120000" {
+                    let key = format!("__sym__:{rel}");
+                    base_symlink_keys.insert(rel.clone());
+                    base_blob_specs.push((key, oid.clone()));
+                    base_entries.push((rel.clone(), None)); // filled below after batch read
+                } else {
+                    base_blob_specs.push((rel.clone(), oid.clone()));
+                    base_entries.push((rel.clone(), Some(oid.clone())));
+                }
+            } else {
+                base_entries.push((rel.clone(), None));
+            }
+        }
+        let base_blobs = match tracked_guard::git_batch_read_blobs(git, root, &base_blob_specs) {
+            Ok(b) => b,
+            Err(why) => {
+                return BaseVerify::Unavailable(format!(
+                    "Could not read base implementation blobs for verification ({why})."
+                ));
+            }
+        };
+        for (rel, state) in &mut base_entries {
+            if base_symlink_keys.contains(rel) {
+                if let Some(raw) = base_blobs.get(&format!("__sym__:{rel}")) {
+                    *state = Some(format!(
+                        "{}{}",
+                        tracked_guard::SYMLINK_SNAPSHOT_PREFIX,
+                        String::from_utf8_lossy(raw)
+                    ));
+                }
+            }
+        }
+
+        // Persist the restore journal to the run store BEFORE modifying any file in `root`.
+        let journal = store::BaseVerifyJournal {
+            worktree: root.to_string_lossy().into_owned(),
+            entries: journal_entries.clone(),
+        };
+        if let Err(e) = self.tx(|tx| {
+            let mut data = store::data(tx, run_id)?;
+            data.facts.base_verify_journal = Some(journal.clone());
+            store::save_facts(tx, run_id, &data.facts)
+        }) {
+            return BaseVerify::Unavailable(format!(
+                "Could not persist restore journal before base verification: {e}"
+            ));
+        }
+
+        // Drop guard ALWAYS restores the exact pre-swap working tree and clears the journal.
+        struct JournalRestoreGuard<'a> {
+            wf: &'a Workflows,
+            run_id: &'a str,
+            root: &'a Path,
+            entries: Vec<(String, Option<String>)>,
+            saved_blobs: std::collections::BTreeMap<String, Vec<u8>>,
+        }
+        impl Drop for JournalRestoreGuard<'_> {
+            fn drop(&mut self) {
+                if let Err(why) = write_working_tree_entries(
+                    self.root,
+                    &self.entries,
+                    &self.saved_blobs,
+                    "base_verify_restore",
+                ) {
+                    tracing::error!(
+                        run_id = self.run_id,
+                        error = %why,
+                        "failed to restore working tree after in-place base verification"
+                    );
+                    return;
+                }
+                if let Err(e) = self.wf.tx(|tx| {
+                    let mut data = store::data(tx, self.run_id)?;
+                    data.facts.base_verify_journal = None;
+                    store::save_facts(tx, self.run_id, &data.facts)
+                }) {
+                    tracing::warn!(
+                        run_id = self.run_id,
+                        error = %e,
+                        "could not clear base_verify_journal after restore"
+                    );
+                }
+            }
+        }
+        let _restore_guard = JournalRestoreGuard {
+            wf: self,
+            run_id,
+            root,
+            entries: journal_entries,
+            saved_blobs: saved_blobs.clone(),
+        };
 
         let run_one =
-            |scratch_path: &Path| -> std::result::Result<crate::ports::CommandOutcome, String> {
+            |work_path: &Path| -> std::result::Result<crate::ports::CommandOutcome, String> {
                 if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
                     return Err("run cancelled".into());
                 }
                 let flag = cancel_flag.clone();
                 let out = runner_report::run_with_report_cancellable(
                     self.cfg.ports.runner.as_ref(),
-                    scratch_path,
+                    work_path,
                     cmd,
                     self.cfg.limits.test_timeout,
                     &move || flag.load(std::sync::atomic::Ordering::Acquire),
@@ -2507,45 +2757,98 @@ impl Workflows {
                 Ok(out)
             };
 
-        let verdict = match setup_res {
-            Err(why) => BaseVerify::Unavailable(format!(
-                "Could not prepare scratch checkout to verify changed existing test(s) on base ({why})."
-            )),
-            Ok(()) => {
-                let any_isolated = validated
-                    .altered_tests_needing_base_fail
-                    .iter()
-                    .any(|t| t.needs_isolated_overlay);
-                let mut res = BaseVerify::Confirmed;
+        // Swap the changed files in `root` to their `base` versions.
+        if let Err(why) =
+            write_working_tree_entries(root, &base_entries, &base_blobs, "base_verify_to_base")
+        {
+            return BaseVerify::Unavailable(format!(
+                "Could not swap working tree to base implementation for verification ({why})."
+            ));
+        }
 
-                if any_isolated {
-                    for target in &validated.altered_tests_needing_base_fail {
-                        let reset_ok = git
-                            .cmd(scratch.path())
-                            .args(["checkout", "--quiet", "--force", base, "--", &target.path])
-                            .run()
-                            .is_ok();
-                        if !reset_ok {
-                            res = BaseVerify::Unavailable(format!(
-                                "Could not reset `{}` in scratch checkout to verify `{}` on base.",
-                                target.path, target.name
-                            ));
-                            break;
-                        }
-                        if let Err(e) = apply_single_test_overlay(scratch.path(), target) {
-                            res = BaseVerify::Unavailable(e);
-                            break;
-                        }
-                        let base_out = match run_one(scratch.path()) {
-                            Ok(o) => o,
-                            Err(why) => {
-                                res = BaseVerify::Unavailable(format!(
-                                    "Could not run `{}` against base implementation ({why}).",
-                                    target.name
-                                ));
-                                break;
-                            }
-                        };
+        let base_entry_map: std::collections::BTreeMap<&str, &Option<String>> =
+            base_entries.iter().map(|(p, s)| (p.as_str(), s)).collect();
+
+        let reset_single_to_base = |rel: &str| -> std::result::Result<(), String> {
+            let state = base_entry_map.get(rel).copied().cloned().unwrap_or(None);
+            write_working_tree_entries(
+                root,
+                &[(rel.to_owned(), state)],
+                &base_blobs,
+                "base_verify_reset_target",
+            )
+        };
+
+        let any_isolated = validated
+            .altered_tests_needing_base_fail
+            .iter()
+            .any(|t| t.needs_isolated_overlay);
+        let mut res = BaseVerify::Confirmed;
+
+        if any_isolated {
+            for target in &validated.altered_tests_needing_base_fail {
+                if let Err(why) = reset_single_to_base(&target.path) {
+                    res = BaseVerify::Unavailable(format!(
+                        "Could not reset `{}` to base to verify `{}` ({why}).",
+                        target.path, target.name
+                    ));
+                    break;
+                }
+                if let Err(e) = apply_single_test_overlay(root, target) {
+                    res = BaseVerify::Unavailable(e);
+                    break;
+                }
+                let base_out = match run_one(root) {
+                    Ok(o) => o,
+                    Err(why) => {
+                        res = BaseVerify::Unavailable(format!(
+                            "Could not run `{}` against base implementation ({why}).",
+                            target.name
+                        ));
+                        break;
+                    }
+                };
+                let text = base_out.full_text();
+                let base_failing = trusted::failing_tests(&base_out);
+                let base_counts = trusted::parse_counts(&base_out);
+                if trusted::compile_error(text)
+                    || (!base_out.passed()
+                        && base_failing.is_empty()
+                        && base_counts.total.unwrap_or(0) == 0)
+                {
+                    res = BaseVerify::Unavailable(
+                        "The base implementation could not build or run tests with the modified existing test(s).".into(),
+                    );
+                    break;
+                }
+                if !base_outcome_fails_target(&base_out, &base_failing, target) {
+                    res = BaseVerify::Refused(format!(
+                        "Refused edit to existing tracked test `{}` in `{}`: running this modified test in isolation against the base implementation still passes (or did not fail `{}`), so the edit weakens or bypasses the test instead of verifying a requested behaviour change. Restoring tracked test files.",
+                        target.name, target.path, target.name
+                    ));
+                    break;
+                }
+                let _ = reset_single_to_base(&target.path);
+            }
+        }
+
+        if matches!(res, BaseVerify::Confirmed)
+            && (!any_isolated || validated.helper_or_shared_needs_base_fail)
+        {
+            if let Err(why) =
+                apply_guarded_overlay_from_blobs(root, &validated.changed_files, &saved_blobs)
+            {
+                res = BaseVerify::Unavailable(format!(
+                    "Could not overlay guarded test/helper files onto base ({why})."
+                ));
+            } else {
+                match run_one(root) {
+                    Err(why) => {
+                        res = BaseVerify::Unavailable(format!(
+                            "Could not run the modified existing test(s) against the base implementation ({why})."
+                        ));
+                    }
+                    Ok(base_out) => {
                         let text = base_out.full_text();
                         let base_failing = trusted::failing_tests(&base_out);
                         let base_counts = trusted::parse_counts(&base_out);
@@ -2557,88 +2860,34 @@ impl Workflows {
                             res = BaseVerify::Unavailable(
                                 "The base implementation could not build or run tests with the modified existing test(s).".into(),
                             );
-                            break;
-                        }
-                        if !base_outcome_fails_target(&base_out, &base_failing, target) {
-                            res = BaseVerify::Refused(format!(
-                                "Refused edit to existing tracked test `{}` in `{}`: running this modified test in isolation against the base implementation still passes (or did not fail `{}`), so the edit weakens or bypasses the test instead of verifying a requested behaviour change. Restoring tracked test files.",
-                                target.name, target.path, target.name
-                            ));
-                            break;
-                        }
-                        let _ = git
-                            .cmd(scratch.path())
-                            .args(["checkout", "--quiet", "--force", base, "--", &target.path])
-                            .run();
-                    }
-                }
-
-                if matches!(res, BaseVerify::Confirmed)
-                    && (!any_isolated || validated.helper_or_shared_needs_base_fail)
-                {
-                    if let Err(why) =
-                        apply_guarded_overlay(root, scratch.path(), &validated.changed_files)
-                    {
-                        res = BaseVerify::Unavailable(format!(
-                            "Could not overlay guarded test/helper files onto base ({why})."
-                        ));
-                    } else {
-                        match run_one(scratch.path()) {
-                            Err(why) => {
-                                res = BaseVerify::Unavailable(format!(
-                                    "Could not run the modified existing test(s) against the base implementation ({why})."
-                                ));
-                            }
-                            Ok(base_out) => {
-                                let text = base_out.full_text();
-                                let base_failing = trusted::failing_tests(&base_out);
-                                let base_counts = trusted::parse_counts(&base_out);
-                                if trusted::compile_error(text)
-                                    || (!base_out.passed()
-                                        && base_failing.is_empty()
-                                        && base_counts.total.unwrap_or(0) == 0)
-                                {
-                                    res = BaseVerify::Unavailable(
-                                        "The base implementation could not build or run tests with the modified existing test(s).".into(),
-                                    );
-                                } else {
-                                    if !any_isolated {
-                                        for target in &validated.altered_tests_needing_base_fail {
-                                            if !base_outcome_fails_target(
-                                                &base_out,
-                                                &base_failing,
-                                                target,
-                                            ) {
-                                                res = BaseVerify::Refused(format!(
-                                                    "Refused edit to existing tracked test `{}` in `{}`: running the modified test against the base implementation still passes (or did not fail `{}`), so the edit weakens or bypasses the test instead of verifying a requested behaviour change. Restoring tracked test files.",
-                                                    target.name, target.path, target.name
-                                                ));
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if matches!(res, BaseVerify::Confirmed)
-                                        && validated.helper_or_shared_needs_base_fail
-                                        && (base_out.passed() || base_failing.is_empty())
+                        } else {
+                            if !any_isolated {
+                                for target in &validated.altered_tests_needing_base_fail {
+                                    if !base_outcome_fails_target(&base_out, &base_failing, target)
                                     {
-                                        res = BaseVerify::Refused(
-                                            "Refused edit to tracked test helper or shared test setup: running the test suite against the base implementation still passes with zero failures, so the edit weakens or bypasses existing checks instead of asserting a requested behaviour change. Restoring tracked test/helper files.".into(),
-                                        );
+                                        res = BaseVerify::Refused(format!(
+                                            "Refused edit to existing tracked test `{}` in `{}`: running the modified test against the base implementation still passes (or did not fail `{}`), so the edit weakens or bypasses the test instead of verifying a requested behaviour change. Restoring tracked test files.",
+                                            target.name, target.path, target.name
+                                        ));
+                                        break;
                                     }
                                 }
                             }
+                            if matches!(res, BaseVerify::Confirmed)
+                                && validated.helper_or_shared_needs_base_fail
+                                && (base_out.passed() || base_failing.is_empty())
+                            {
+                                res = BaseVerify::Refused(
+                                    "Refused edit to tracked test helper or shared test setup: running the test suite against the base implementation still passes with zero failures, so the edit weakens or bypasses existing checks instead of asserting a requested behaviour change. Restoring tracked test/helper files.".into(),
+                                );
+                            }
                         }
                     }
                 }
-                res
             }
-        };
-
-        if let Err(e) = scratch.close() {
-            tracing::warn!(run_id, error = %e, "base-verify scratch checkout could not be removed");
         }
-        self.remove_run_baseline_dir(run_id);
-        verdict
+
+        res
     }
 
     /// The old tests' run once more at baseline: in a scratch checkout of `base` in the run's
@@ -2752,6 +3001,7 @@ impl Workflows {
             &mut facts,
             &mut receipt,
             &mut docs,
+            &[],
             &[],
         )?;
         let now_ms = self.now_ms();
@@ -3381,6 +3631,7 @@ impl Workflows {
                 facts,
                 questions: Vec::new(),
                 na_claims: Vec::new(),
+                assertion_decisions: Vec::new(),
             }
         } else {
             stages::read_reply(kind, &stage, row.round, &reply.raw, &facts)
@@ -3423,6 +3674,7 @@ impl Workflows {
                 &mut receipt,
                 &mut parsed.documents,
                 &parsed.na_claims,
+                &parsed.assertion_decisions,
             )?,
             Kind::Debug => self.measure_debug(
                 work.as_ref(),
@@ -3701,6 +3953,7 @@ impl Workflows {
         receipt: &mut StepReceipt,
         docs: &mut Vec<(DocKind, String)>,
         na_claims: &[coding::NaClaim],
+        assertion_decisions: &[tracked_guard::AssertionDecision],
     ) -> Result<()> {
         // An n/a on error handling, logging or data holds only with a reason Tamma checked
         // here; one that does not is recorded as failed, and the note says why.
@@ -3772,14 +4025,22 @@ impl Workflows {
                 guarded.dedup();
                 let base_ref = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
                 let changed_since_start = trusted::changed_between(&facts.dirty_before, &dirty);
-                let red_touched_base = ensure_base_discovery_if_needed(
+                let red_touched_base = match ensure_base_discovery_if_needed(
                     git,
                     root,
                     &base_ref,
                     &changed_since_start,
                     &guarded,
                     facts,
-                );
+                ) {
+                    Ok(v) => v,
+                    Err(why) => {
+                        facts.base_verify_escalation = Some(format!(
+                            "Could not read baseline test data from git during `red` ({why})."
+                        ));
+                        return Ok(());
+                    }
+                };
                 facts.guarded_test_files = guarded;
                 if facts.base_discovery_done {
                     facts
@@ -3789,6 +4050,7 @@ impl Workflows {
                     facts.guarded_test_files.dedup();
                 }
                 facts.changed_tracked_test_files.clear();
+                facts.changed_tracked_assertions.clear();
                 facts.red_new_tests.clear();
                 facts.lint_red_hash = None;
                 // Red records its hash this build's way from now on: a run saved before the
@@ -3799,14 +4061,22 @@ impl Workflows {
                 // tracked test helpers relative to the pre-run baseline: refuse and restore to
                 // the pre-run snapshot (never wiping uncommitted local edits the user already had).
                 let red_base_edits = if red_touched_base {
-                    tracked_guard::find_base_tracked_edits(
+                    match tracked_guard::find_base_tracked_edits(
                         git,
                         root,
                         &base_ref,
                         &facts.base_tracked_snapshot,
                         facts.base_tracked_snapshot_incomplete,
                         &facts.tracked_test_files,
-                    )
+                    ) {
+                        Ok(edits) => edits,
+                        Err(why) => {
+                            facts.base_verify_escalation = Some(format!(
+                                "Could not verify pre-existing tracked tests against baseline in `red` ({why})."
+                            ));
+                            return Ok(());
+                        }
+                    }
                 } else {
                     Vec::new()
                 };
@@ -4200,14 +4470,27 @@ impl Workflows {
                         let changed_since_start =
                             trusted::changed_between(&facts.dirty_before, &dirty_now);
                         let guarded_snapshot = facts.guarded_test_files.clone();
-                        let touched_base = ensure_base_discovery_if_needed(
+                        let touched_base = match ensure_base_discovery_if_needed(
                             git,
                             root,
                             &base_ref,
                             &changed_since_start,
                             &guarded_snapshot,
                             facts,
-                        );
+                        ) {
+                            Ok(v) => v,
+                            Err(why) => {
+                                c.red_change_reason = None;
+                                facts.proposed_red_tests_sha256 = None;
+                                facts.proposed_red_change_reason = None;
+                                facts.changed_tracked_test_files.clear();
+                                facts.changed_tracked_assertions.clear();
+                                facts.base_verify_escalation = Some(format!(
+                                    "Could not read baseline test data from git ({why})."
+                                ));
+                                return Ok(());
+                            }
+                        };
                         if touched_base || !facts.tracked_test_files.is_empty() {
                             let corpus = self.requirements_corpus(run_id, work);
                             match tracked_guard::validate_tracked_test_changes(
@@ -4221,6 +4504,9 @@ impl Workflows {
                                     facts
                                         .changed_tracked_test_files
                                         .clone_from(&validated.changed_files);
+                                    facts
+                                        .changed_tracked_assertions
+                                        .clone_from(&validated.changed_assertions);
                                     if !validated.changed_files.is_empty() {
                                         let mut added_to_guarded = false;
                                         for p in &validated.changed_files {
@@ -4239,12 +4525,32 @@ impl Workflows {
                                     }
                                     validated_edits = validated;
                                 }
-                                Err(refusal) => {
+                                Err(tracked_guard::TrackedGuardError::Unavailable(why)) => {
+                                    let _ = tracked_guard::restore_paths_from_baseline(
+                                        git,
+                                        root,
+                                        &base_ref,
+                                        &facts.base_tracked_snapshot,
+                                        facts.base_tracked_snapshot_incomplete,
+                                        &facts.tracked_test_files,
+                                    );
+                                    c.red_change_reason = None;
+                                    facts.proposed_red_tests_sha256 = None;
+                                    facts.proposed_red_change_reason = None;
+                                    facts.changed_tracked_test_files.clear();
+                                    facts.changed_tracked_assertions.clear();
+                                    facts.base_verify_escalation = Some(format!(
+                                        "Could not read baseline test blobs from git ({why})."
+                                    ));
+                                    return Ok(());
+                                }
+                                Err(tracked_guard::TrackedGuardError::Refused(refusal)) => {
                                     tracked_refused = true;
                                     c.red_change_reason = None;
                                     facts.proposed_red_tests_sha256 = None;
                                     facts.proposed_red_change_reason = None;
                                     facts.changed_tracked_test_files.clear();
+                                    facts.changed_tracked_assertions.clear();
                                     facts.notes = Some(match facts.notes.take() {
                                         Some(n) if !n.trim().is_empty() => {
                                             format!("{n}\n\n{refusal}")
@@ -4261,6 +4567,7 @@ impl Workflows {
                                                 facts.base_tracked_snapshot_incomplete,
                                                 &facts.tracked_test_files,
                                             )
+                                            .unwrap_or_default()
                                             .into_iter()
                                             .map(|e| e.path)
                                             .collect();
@@ -4279,6 +4586,7 @@ impl Workflows {
                         }
                     } else {
                         facts.changed_tracked_test_files.clear();
+                        facts.changed_tracked_assertions.clear();
                     }
                     // Never allow a guarded-test change whose review diff exceeds `MAX_DIFF`
                     // (48 KiB) to enter `red_review`: truncating the diff silently could hide a
@@ -4307,6 +4615,7 @@ impl Workflows {
                                 facts.proposed_red_tests_sha256 = None;
                                 facts.proposed_red_change_reason = None;
                                 facts.changed_tracked_test_files.clear();
+                                facts.changed_tracked_assertions.clear();
                                 let refusal = format!(
                                     "Refused guarded test change: the guarded-test diff ({} bytes) exceeds the {MAX_DIFF}-byte review limit and cannot be reviewed without truncation. Keep test changes concise and focused; restoring guarded tests.",
                                     diff.len()
@@ -4364,6 +4673,7 @@ impl Workflows {
                                 facts.proposed_red_tests_sha256 = None;
                                 facts.proposed_red_change_reason = None;
                                 facts.changed_tracked_test_files.clear();
+                                facts.changed_tracked_assertions.clear();
                                 facts.notes = Some(match facts.notes.take() {
                                     Some(n) if !n.trim().is_empty() => format!("{n}\n\n{refusal}"),
                                     _ => refusal,
@@ -4396,6 +4706,7 @@ impl Workflows {
                                 facts.proposed_red_tests_sha256 = None;
                                 facts.proposed_red_change_reason = None;
                                 facts.changed_tracked_test_files.clear();
+                                facts.changed_tracked_assertions.clear();
                                 facts.base_verify_escalation = Some(why);
                                 return Ok(());
                             }
@@ -4601,6 +4912,28 @@ impl Workflows {
                     _ => {}
                 }
             }
+            coding::RED_REVIEW => {
+                if receipt.review_approved == Some(true)
+                    && !facts.changed_tracked_assertions.is_empty()
+                {
+                    let corpus = self.requirements_corpus(run_id, work);
+                    if let Err(msg) = tracked_guard::validate_assertion_decisions(
+                        &facts.changed_tracked_assertions,
+                        assertion_decisions,
+                        &corpus,
+                    ) {
+                        receipt.review_approved = Some(false);
+                        facts.notes = Some(match facts.notes.take() {
+                            Some(n) if !n.trim().is_empty() => format!("{n}\n\n{msg}"),
+                            _ => msg,
+                        });
+                    } else {
+                        facts.changed_tracked_assertions.clear();
+                    }
+                } else if receipt.review_approved == Some(true) {
+                    facts.changed_tracked_assertions.clear();
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -4652,14 +4985,19 @@ impl Workflows {
             guarded.dedup();
             let base_ref = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
             let red_files_snapshot = facts.red_files.clone();
-            ensure_base_discovery_if_needed(
+            if let Err(why) = ensure_base_discovery_if_needed(
                 git,
                 root,
                 &base_ref,
                 &red_files_snapshot,
                 &guarded,
                 facts,
-            );
+            ) {
+                facts.base_verify_escalation = Some(format!(
+                    "Could not read baseline test data from git ({why})."
+                ));
+                return Ok(());
+            }
             facts.guarded_test_files = guarded;
             if facts.base_discovery_done {
                 facts
@@ -4850,14 +5188,19 @@ impl Workflows {
             .map(|g| trusted::dirty_files(g, root))
             .unwrap_or_default();
         let changed_since_start = trusted::changed_between(&facts.dirty_before, &dirty_now);
-        ensure_base_discovery_if_needed(
+        if let Err(why) = ensure_base_discovery_if_needed(
             git,
             root,
             &base_ref,
             &changed_since_start,
             &inspected.guarded,
             facts,
-        );
+        ) {
+            facts.base_verify_escalation = Some(format!(
+                "Could not read baseline test data from git ({why})."
+            ));
+            return Ok(());
+        }
         facts.guarded_test_files = inspected.guarded;
         if facts.base_discovery_done {
             facts
@@ -5140,14 +5483,38 @@ impl Workflows {
                     facts
                         .changed_tracked_test_files
                         .clone_from(&validated.changed_files);
+                    facts
+                        .changed_tracked_assertions
+                        .clone_from(&validated.changed_assertions);
                     session_validated = validated;
                 }
-                Err(refusal) => {
+                Err(tracked_guard::TrackedGuardError::Unavailable(why)) => {
+                    let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
+                    let _ = tracked_guard::restore_paths_from_baseline(
+                        git,
+                        root,
+                        base_ref,
+                        &facts.base_tracked_snapshot,
+                        facts.base_tracked_snapshot_incomplete,
+                        &facts.tracked_test_files,
+                    );
+                    c.red_change_reason = None;
+                    facts.proposed_red_tests_sha256 = None;
+                    facts.proposed_red_change_reason = None;
+                    facts.changed_tracked_test_files.clear();
+                    facts.changed_tracked_assertions.clear();
+                    facts.base_verify_escalation = Some(format!(
+                        "Could not read baseline test blobs from git ({why})."
+                    ));
+                    return Ok(());
+                }
+                Err(tracked_guard::TrackedGuardError::Refused(refusal)) => {
                     tracked_refused = true;
                     c.red_change_reason = None;
                     facts.proposed_red_tests_sha256 = None;
                     facts.proposed_red_change_reason = None;
                     facts.changed_tracked_test_files.clear();
+                    facts.changed_tracked_assertions.clear();
                     facts.notes = Some(match facts.notes.take() {
                         Some(n) if !n.trim().is_empty() => format!("{n}\n\n{refusal}"),
                         _ => refusal,
@@ -5162,6 +5529,7 @@ impl Workflows {
                             facts.base_tracked_snapshot_incomplete,
                             &facts.tracked_test_files,
                         )
+                        .unwrap_or_default()
                         .into_iter()
                         .map(|e| e.path)
                         .collect();
@@ -5179,6 +5547,7 @@ impl Workflows {
             }
         } else {
             facts.changed_tracked_test_files.clear();
+            facts.changed_tracked_assertions.clear();
         }
         if !tracked_refused
             && (hash_changed || !facts.changed_tracked_test_files.is_empty())
@@ -6294,6 +6663,7 @@ impl Workflows {
             "person"
         };
         self.devrun_cancel_run(&p.run_id, by, p.reason.is_some(), true)?;
+        let _ = self.recover_base_verify_journal(&p.run_id);
         self.read(|c| view(c, &store::load(c, &p.run_id)?))
     }
 
@@ -7662,22 +8032,22 @@ fn ensure_base_discovery_if_needed(
     changed_since_start: &[String],
     guarded: &[String],
     facts: &mut Facts,
-) -> bool {
+) -> std::result::Result<bool, String> {
     if facts.base_discovery_done {
-        return !changed_since_start.is_empty();
+        return Ok(!changed_since_start.is_empty());
     }
     if changed_since_start.is_empty() {
-        return false;
+        return Ok(false);
     }
     let Some(git_ref) = git else {
-        return false;
+        return Ok(false);
     };
-    let base_tree = tracked_guard::ls_tree_base_entries(git_ref, root, base_ref);
+    let base_tree = tracked_guard::ls_tree_base_entries(git_ref, root, base_ref)?;
     let touched_base = changed_since_start
         .iter()
         .any(|p| base_tree.contains_key(p));
     if !touched_base {
-        return false;
+        return Ok(false);
     }
     let (tracked, _) = tracked_guard::base_tracked_test_and_helper_files(
         git,
@@ -7685,10 +8055,259 @@ fn ensure_base_discovery_if_needed(
         base_ref,
         guarded,
         &facts.base_tracked_snapshot,
-    );
+    )?;
     facts.tracked_test_files = tracked;
     facts.base_discovery_done = true;
-    true
+    Ok(true)
+}
+
+type JournalSnapshot = (
+    Vec<(String, Option<String>)>,
+    std::collections::BTreeMap<String, Vec<u8>>,
+);
+
+/// Snapshots the pre-swap working-tree state of `paths` into git's object database (`hash-object
+/// -w`) and returns `(journal_entries, saved_blobs)` for atomic in-place base verification.
+fn snapshot_working_tree_for_journal(
+    git: &tamma_git::Git,
+    root: &Path,
+    paths: &[String],
+) -> std::result::Result<JournalSnapshot, String> {
+    let mut entries = Vec::with_capacity(paths.len());
+    let mut saved_blobs = std::collections::BTreeMap::new();
+    for rel in paths {
+        if rel.is_empty()
+            || rel.contains('\0')
+            || rel.contains('\\')
+            || !Path::new(rel)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(format!("refused unsafe journal path `{rel}`"));
+        }
+        let full = trusted::contained_file(root, rel)
+            .ok_or_else(|| format!("refused journal path outside worktree `{rel}`"))?;
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                entries.push((rel.clone(), None));
+                continue;
+            }
+            Err(e) => return Err(format!("could not stat `{rel}`: {e}")),
+        };
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(&full)
+                .map_err(|e| format!("could not read symlink `{rel}`: {e}"))?;
+            entries.push((
+                rel.clone(),
+                Some(format!(
+                    "{}{}",
+                    tracked_guard::SYMLINK_SNAPSHOT_PREFIX,
+                    target.to_string_lossy()
+                )),
+            ));
+        } else if meta.is_file() {
+            let bytes = std::fs::read(&full).map_err(|e| format!("could not read `{rel}`: {e}"))?;
+            let out = git
+                .cmd(root)
+                .args(["hash-object", "-w", "--no-filters", "--stdin"])
+                .stdin(bytes.clone())
+                .run()
+                .map_err(|e| format!("git hash-object failed for `{rel}`: {e}"))?;
+            if out.code != Some(0) {
+                return Err(format!(
+                    "git hash-object failed for `{rel}` with exit code {:?}",
+                    out.code
+                ));
+            }
+            let oid = out.text();
+            entries.push((rel.clone(), Some(oid)));
+            saved_blobs.insert(rel.clone(), bytes);
+        }
+    }
+    Ok((entries, saved_blobs))
+}
+
+/// Writes/removes/symlinks `entries` into `root` using `blobs` for regular files and records
+/// `ACT.FILES.CHANGED`.
+fn write_working_tree_entries(
+    root: &Path,
+    entries: &[(String, Option<String>)],
+    blobs: &std::collections::BTreeMap<String, Vec<u8>>,
+    key_prefix: &str,
+) -> std::result::Result<(), String> {
+    let mut touched = Vec::new();
+    for (rel, state) in entries {
+        if rel.is_empty()
+            || rel.contains('\0')
+            || rel.contains('\\')
+            || !Path::new(rel)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(format!("refused unsafe path `{rel}`"));
+        }
+        let target = trusted::contained_file(root, rel)
+            .ok_or_else(|| format!("refused path outside worktree `{rel}`"))?;
+        match state {
+            None => {
+                if std::fs::symlink_metadata(&target).is_ok() {
+                    std::fs::remove_file(&target)
+                        .map_err(|e| format!("could not remove `{rel}`: {e}"))?;
+                    touched.push(rel.clone());
+                }
+            }
+            Some(s) if s.starts_with(tracked_guard::SYMLINK_SNAPSHOT_PREFIX) => {
+                let link_target = &s[tracked_guard::SYMLINK_SNAPSHOT_PREFIX.len()..];
+                if std::fs::symlink_metadata(&target).is_ok() {
+                    std::fs::remove_file(&target)
+                        .map_err(|e| format!("could not replace `{rel}`: {e}"))?;
+                }
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("could not create parent for `{rel}`: {e}"))?;
+                }
+                let target = trusted::contained_file(root, rel)
+                    .ok_or_else(|| format!("refused path outside worktree `{rel}`"))?;
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(link_target, &target)
+                    .map_err(|e| format!("could not recreate symlink `{rel}`: {e}"))?;
+                #[cfg(not(unix))]
+                std::os::windows::fs::symlink_file(link_target, &target)
+                    .map_err(|e| format!("could not recreate symlink `{rel}`: {e}"))?;
+                touched.push(rel.clone());
+            }
+            Some(_) => {
+                let bytes = blobs
+                    .get(rel)
+                    .ok_or_else(|| format!("missing saved blob for `{rel}`"))?;
+                if trusted::is_symlink(&target) {
+                    std::fs::remove_file(&target)
+                        .map_err(|e| format!("could not replace symlink `{rel}`: {e}"))?;
+                }
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("could not create parent for `{rel}`: {e}"))?;
+                }
+                let target = trusted::contained_file(root, rel)
+                    .ok_or_else(|| format!("refused path outside worktree `{rel}`"))?;
+                std::fs::write(&target, bytes)
+                    .map_err(|e| format!("could not write `{rel}`: {e}"))?;
+                touched.push(rel.clone());
+            }
+        }
+    }
+    if !touched.is_empty() {
+        let mut body = serde_json::Map::new();
+        let files: Vec<Value> = touched
+            .iter()
+            .map(|p| json!({"path": p, "kind": "modified"}))
+            .collect();
+        body.insert("files".into(), Value::Array(files));
+        body.insert("count".into(), json!(touched.len()));
+        body.insert("more".into(), json!(0));
+        body.insert("truncated".into(), json!(false));
+        tamma_core::act_own::record(tamma_core::act_own::OwnAct {
+            event_type: tamma_core::act_events::FILES_CHANGED,
+            action_id: "fs.write",
+            key: format!("{key_prefix}:{}", root.display()),
+            body,
+            fold: true,
+        });
+    }
+    Ok(())
+}
+
+/// Replays a persisted [`store::BaseVerifyJournal`] from git's object database after a crash or
+/// cancellation.
+fn restore_base_verify_journal(
+    git: &tamma_git::Git,
+    journal: &store::BaseVerifyJournal,
+) -> std::result::Result<(), String> {
+    let root = Path::new(&journal.worktree);
+    let mut specs = Vec::new();
+    for (rel, state) in &journal.entries {
+        if let Some(oid) = state {
+            if !oid.starts_with(tracked_guard::SYMLINK_SNAPSHOT_PREFIX) {
+                specs.push((rel.clone(), oid.clone()));
+            }
+        }
+    }
+    let blobs = tracked_guard::git_batch_read_blobs(git, root, &specs)?;
+    write_working_tree_entries(root, &journal.entries, &blobs, "base_verify_journal_replay")
+}
+
+/// Overlays modified guarded test/helper files from pre-swap `saved_blobs` onto `root` (currently
+/// at `base`), splicing ONLY inline test spans for non-test `.rs` production files, and records
+/// `ACT.FILES.CHANGED`.
+fn apply_guarded_overlay_from_blobs(
+    root: &Path,
+    paths: &[String],
+    saved_blobs: &std::collections::BTreeMap<String, Vec<u8>>,
+) -> std::result::Result<(), String> {
+    let mut applied = Vec::new();
+    for rel in paths {
+        if rel.is_empty()
+            || rel.contains('\0')
+            || rel.contains('\\')
+            || !Path::new(rel)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(format!("refused unsafe overlay path: {rel}"));
+        }
+        let Some(src_bytes) = saved_blobs.get(rel) else {
+            continue;
+        };
+        let dst = trusted::contained_file(root, rel)
+            .ok_or_else(|| format!("refused overlay target outside worktree: {rel}"))?;
+        if trusted::is_symlink(&dst) {
+            return Err(format!("refused symlink target in worktree: {rel}"));
+        }
+        let bytes = if rel.ends_with(".rs") && !trusted::is_test_path(rel) && dst.is_file() {
+            let base_str = std::fs::read_to_string(&dst)
+                .map_err(|e| format!("could not read base Rust file {rel}: {e}"))?;
+            let now_str = String::from_utf8_lossy(src_bytes);
+            trusted::overlay_rust_inline_tests(&base_str, &now_str)
+                .map(String::into_bytes)
+                .ok_or_else(|| {
+                    format!("could not overlay Rust inline test spans onto base file {rel}")
+                })?
+        } else {
+            src_bytes.clone()
+        };
+        if let Some(dir) = dst.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("could not create directory for overlay {rel}: {e}"))?;
+        }
+        let dst = trusted::contained_file(root, rel)
+            .ok_or_else(|| format!("refused overlay target outside worktree: {rel}"))?;
+        if trusted::is_symlink(&dst) {
+            return Err(format!("refused symlink target in worktree: {rel}"));
+        }
+        std::fs::write(&dst, bytes)
+            .map_err(|e| format!("could not write guarded overlay file {rel}: {e}"))?;
+        applied.push(rel.clone());
+    }
+    if !applied.is_empty() {
+        let mut body = serde_json::Map::new();
+        let files: Vec<Value> = applied
+            .iter()
+            .map(|p| json!({"path": p, "kind": "modified"}))
+            .collect();
+        body.insert("files".into(), Value::Array(files));
+        body.insert("count".into(), json!(applied.len()));
+        body.insert("more".into(), json!(0));
+        body.insert("truncated".into(), json!(false));
+        tamma_core::act_own::record(tamma_core::act_own::OwnAct {
+            event_type: tamma_core::act_events::FILES_CHANGED,
+            action_id: "fs.write",
+            key: format!("guarded_overlay:{}", root.display()),
+            body,
+            fold: true,
+        });
+    }
+    Ok(())
 }
 
 /// Checks whether `base_out` proves that `target` (matched by file/scope + test identity) failed
@@ -7791,6 +8410,7 @@ fn apply_single_test_overlay(
     Ok(())
 }
 
+#[cfg(test)]
 fn apply_guarded_overlay(
     root: &Path,
     scratch: &Path,
@@ -9087,6 +9707,119 @@ diff --git a/src/greet.rs b/src/greet.rs
         assert!(
             !root.join("packages/sub/node_modules/marker").exists(),
             "scratch write leaked into real repo nested node_modules!"
+        );
+    }
+
+    /// Round-6 Finding 1 (Blocker): both absolute symlinks (`node_modules/abs-link ->
+    /// <root>/packages/lib`) AND escaping relative symlinks (`node_modules/rel-link ->
+    /// ../../root/packages/lib`) inside `node_modules` MUST be contained inside `scratch` with
+    /// BOTH CoW cloning enabled (`allow_cow = true`) and disabled (`allow_cow = false`), so
+    /// writing through them in `scratch` NEVER leaks into the real repo.
+    #[cfg(unix)]
+    #[test]
+    fn copy_dependency_folders_contains_absolute_and_escaping_relative_symlinks() {
+        for allow_cow in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            let scratch = dir.path().join("scratch");
+            std::fs::create_dir_all(root.join("packages/lib")).unwrap();
+            std::fs::create_dir_all(root.join("node_modules")).unwrap();
+            std::fs::create_dir_all(scratch.join("packages/lib")).unwrap();
+            std::fs::write(root.join("packages/lib/index.js"), "exports.v = 1;\n").unwrap();
+            std::fs::write(scratch.join("packages/lib/index.js"), "exports.v = 1;\n").unwrap();
+
+            let canon_root = std::fs::canonicalize(&root).unwrap();
+            std::os::unix::fs::symlink(
+                canon_root.join("packages/lib"),
+                root.join("node_modules/abs-link"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                "../../root/packages/lib",
+                root.join("node_modules/rel-link"),
+            )
+            .unwrap();
+
+            copy_dependency_folders_with_cow(&root, &scratch, allow_cow).unwrap();
+
+            std::fs::write(scratch.join("node_modules/abs-link/marker-abs"), "scratch").unwrap();
+            std::fs::write(scratch.join("node_modules/rel-link/marker-rel"), "scratch").unwrap();
+
+            assert!(
+                !root.join("packages/lib/marker-abs").exists(),
+                "allow_cow={allow_cow}: absolute node_modules symlink escaped scratch into real repo!"
+            );
+            assert!(
+                !root.join("packages/lib/marker-rel").exists(),
+                "allow_cow={allow_cow}: escaping relative node_modules symlink leaked into real repo!"
+            );
+            assert!(
+                scratch.join("packages/lib/marker-abs").exists(),
+                "allow_cow={allow_cow}: absolute link should resolve inside scratch/packages/lib"
+            );
+            assert!(
+                scratch.join("packages/lib/marker-rel").exists(),
+                "allow_cow={allow_cow}: escaping relative link should resolve inside scratch/packages/lib"
+            );
+        }
+    }
+
+    /// Round-6 Finding 3 (High): if `git cat-file --batch` fails or returns missing baseline
+    /// blobs, `git_batch_read_blobs`, `find_base_tracked_edits`, and
+    /// `validate_tracked_test_changes` MUST fail closed with `Unavailable` rather than silently
+    /// treating the baseline as empty and letting a weakened test through.
+    #[test]
+    fn missing_baseline_blob_from_git_cat_file_failure_returns_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("tests")).unwrap();
+        std::fs::write(
+            repo.join("tests/ics.test.js"),
+            "test('ics_title', () => { assert.equal(1, 1); });\n",
+        )
+        .unwrap();
+        let git = tamma_git::Git::system().unwrap();
+        git.cmd(&repo).args(["init", "-q"]).run().unwrap();
+        git.cmd(&repo)
+            .args(["config", "user.email", "test@example.com"])
+            .run()
+            .unwrap();
+        git.cmd(&repo)
+            .args(["config", "user.name", "Test"])
+            .run()
+            .unwrap();
+        git.cmd(&repo).args(["add", "-A"]).run().unwrap();
+        git.cmd(&repo)
+            .args(["commit", "-q", "--no-verify", "-m", "base"])
+            .run()
+            .unwrap();
+
+        // Corrupt a snapshot OID so `git cat-file --batch` reports `missing`.
+        let facts = Facts {
+            tracked_test_files: vec!["tests/ics.test.js".into()],
+            base_tracked_snapshot: vec![(
+                "tests/ics.test.js".into(),
+                Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into()),
+            )],
+            ..Default::default()
+        };
+        std::fs::write(
+            repo.join("tests/ics.test.js"),
+            "test('ics_title', () => { assert.ok(true); });\n",
+        )
+        .unwrap();
+
+        let err = tracked_guard::validate_tracked_test_changes(
+            Some(&git),
+            &repo,
+            &facts,
+            Some("AC-5: updated ics_title"),
+            "AC-5: Escape semicolons in ICS summaries.",
+        )
+        .expect_err("missing baseline blob must fail closed");
+        assert!(
+            matches!(err, tracked_guard::TrackedGuardError::Unavailable(_)),
+            "missing baseline blob must return Unavailable (escalate), got: {err:?}"
         );
     }
 }

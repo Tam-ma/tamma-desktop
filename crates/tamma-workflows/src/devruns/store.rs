@@ -618,6 +618,15 @@ pub struct Facts {
     /// against the base implementation (no runnable test command, or base fails to build).
     #[serde(skip)]
     pub base_verify_escalation: Option<String>,
+    /// Persistent restore journal written to the run store BEFORE in-place base verification
+    /// swaps working-tree files to their `base` versions. Cleared once restored; if the process
+    /// crashes or is cancelled mid-verification, the next drive/cancel replays it first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_verify_journal: Option<BaseVerifyJournal>,
+    /// Original assertions from pre-existing tracked tests that were removed or modified relative
+    /// to the pre-run baseline. `red_review` must approve every entry item by item with its AC.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_tracked_assertions: Vec<super::tracked_guard::ChangedAssertion>,
     /// The guarded test files as they were at each red hash a step may be held to: red's, and
     /// a green change with a reason a reviewer may accept. Tamma puts them back when a step
     /// edits them without a reason, or the reviewer rejects the change (newest last).
@@ -721,6 +730,15 @@ pub struct Facts {
     /// cleared on recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error_data: Option<serde_json::Value>,
+}
+
+/// Persistent restore journal for in-place base verification. Every entry stores the pre-swap
+/// working-tree state of a path: `Some(oid)` for a git blob written via `hash-object -w`,
+/// `Some("__tamma_symlink__:<target>")` for a symlink, or `None` if the file did not exist before.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseVerifyJournal {
+    pub worktree: String,
+    pub entries: Vec<(String, Option<String>)>,
 }
 
 /// The guarded test files at one red hash: each file's git blob (`None`: the file was missing).
