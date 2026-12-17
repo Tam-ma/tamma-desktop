@@ -2150,3 +2150,165 @@ fn claude_missing_session_uuid_containing_429_or_401_still_returns_session_not_r
         }
     }
 }
+
+/// Round-9 Finding (Medium): under strict resume, contradictory `session_id`s across frames (e.g.
+/// `system/init` or an intermediate frame reports a fresh session id while the final `result`
+/// reports the requested id) MUST NEVER succeed on EITHER `stream-json` or `agent_sdk`.
+/// Before tool activity it returns `SessionNotResumed` (`!outcome_uncertain`); after tool activity
+/// (such as a `Write`) it returns uncertain `Unknown` (`outcome_uncertain = true`).
+#[test]
+fn claude_strict_resume_rejects_contradictory_init_and_result_session_ids() {
+    let cases: [(&str, Value, &dyn Wire); 2] = [
+        (
+            "stream-json",
+            StreamJsonWire.user_frame("delta"),
+            &StreamJsonWire,
+        ),
+        (
+            "agent-sdk",
+            json!({"type": "start", "protocol": BRIDGE_PROTOCOL_VERSION, "prompt": "delta"}),
+            &BridgeWire,
+        ),
+    ];
+    for (label, opening, wire) in cases {
+        let wrap = move |msg: Value| {
+            if label == "stream-json" {
+                msg
+            } else {
+                json!({"type": "sdk_message", "message": msg})
+            }
+        };
+
+        // 1. Init reports a different session id, no tool activity, final result reports requested
+        //    id -> SessionNotResumed (not uncertain), no TurnCompleted.
+        let (sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "system", "subtype": "init", "session_id": "th-fresh"
+            })));
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "success", "is_error": false, "result": "ok",
+                "session_id": "th-prior", "uuid": "u-1", "total_cost_usd": 0.01,
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            })));
+            m.wait_eof();
+        });
+        let err = drive_session_with_strict_resume(
+            peer,
+            wire,
+            std::slice::from_ref(&opening),
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect_err("contradictory init/result session ids must fail strict resume");
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{label}: {err:?}");
+        assert_eq!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{label}: {err:?}"
+        );
+        assert!(!err.outcome_uncertain, "{label}: {err:?}");
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, TurnEvent::TurnCompleted(_))),
+            "{label}: contradictory resume before work must not emit TurnCompleted"
+        );
+
+        // 2. Init reports a different session id, a Write tool runs, final result reports requested
+        //    id -> uncertain Unknown (never SessionNotResumed), no TurnCompleted.
+        let (sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "system", "subtype": "init", "session_id": "th-fresh"
+            })));
+            m.emit(wrap(json!({
+                "type": "assistant", "session_id": "th-fresh",
+                "message": {"content": [{"type": "tool_use", "id": "tu-write-1", "name": "Write", "input": {"file_path": "a.txt", "content": "hi"}}]}
+            })));
+            m.emit(wrap(json!({
+                "type": "user", "session_id": "th-fresh",
+                "message": {"content": [{"type": "tool_result", "tool_use_id": "tu-write-1", "content": "ok", "is_error": false}]}
+            })));
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "success", "is_error": false, "result": "wrote file",
+                "session_id": "th-prior", "uuid": "u-2", "total_cost_usd": 0.02,
+                "usage": {"input_tokens": 20, "output_tokens": 10},
+            })));
+            m.wait_eof();
+        });
+        let err = drive_session_with_strict_resume(
+            peer,
+            wire,
+            std::slice::from_ref(&opening),
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect_err("contradictory init/result session ids after Write must fail strict resume");
+        assert_eq!(err.kind, ErrorKind::Unknown, "{label}: {err:?}");
+        assert_ne!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{label}: contradictory resume after Write must not return SessionNotResumed"
+        );
+        assert!(err.outcome_uncertain, "{label}: {err:?}");
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, TurnEvent::TurnCompleted(_))),
+            "{label}: contradictory resume after Write must not emit TurnCompleted"
+        );
+
+        // 3. Init and final result match, but an intermediate frame reports a different session id
+        //    during a Write -> uncertain Unknown, no TurnCompleted.
+        let (sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "system", "subtype": "init", "session_id": "th-prior"
+            })));
+            m.emit(wrap(json!({
+                "type": "assistant", "session_id": "th-mid-other",
+                "message": {"content": [{"type": "tool_use", "id": "tu-write-2", "name": "Write", "input": {"file_path": "b.txt", "content": "hi"}}]}
+            })));
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "success", "is_error": false, "result": "wrote file",
+                "session_id": "th-prior", "uuid": "u-3", "total_cost_usd": 0.02,
+                "usage": {"input_tokens": 20, "output_tokens": 10},
+            })));
+            m.wait_eof();
+        });
+        let err = drive_session_with_strict_resume(
+            peer,
+            wire,
+            std::slice::from_ref(&opening),
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect_err("mid-turn session id drift must fail strict resume");
+        assert_eq!(err.kind, ErrorKind::Unknown, "{label}: {err:?}");
+        assert_ne!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{label}: mid-turn session id drift after Write must not return SessionNotResumed"
+        );
+        assert!(err.outcome_uncertain, "{label}: {err:?}");
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, TurnEvent::TurnCompleted(_))),
+            "{label}: mid-turn session id drift must not emit TurnCompleted"
+        );
+    }
+}

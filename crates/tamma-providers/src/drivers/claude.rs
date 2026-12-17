@@ -325,6 +325,7 @@ pub(crate) enum Inbound {
 #[derive(Debug, Default)]
 pub(crate) struct StreamState {
     session_id: Option<String>,
+    seen_session_ids: Vec<String>,
     saw_partial: bool,
     saw_assistant: bool,
     started_tools: HashSet<String>,
@@ -332,7 +333,28 @@ pub(crate) struct StreamState {
 }
 
 impl StreamState {
+    fn observe_session_id(&mut self, v: &Value) {
+        if let Some(id) = v
+            .get("session_id")
+            .or_else(|| v.get("sessionId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if !self.seen_session_ids.iter().any(|seen| seen == id) {
+                self.seen_session_ids.push(id.to_owned());
+            }
+        }
+    }
+
+    fn first_mismatched_session(&self, expected: &str) -> Option<&str> {
+        self.seen_session_ids
+            .iter()
+            .map(String::as_str)
+            .find(|id| *id != expected)
+    }
+
     fn note_session(&mut self, v: &Value, out: &mut Vec<Inbound>) {
+        self.observe_session_id(v);
         if self.session_id.is_some() {
             return;
         }
@@ -591,6 +613,7 @@ impl Wire for StreamJsonWire {
 
     fn decode(&self, v: Value, st: &mut StreamState) -> Vec<Inbound> {
         let mut out = Vec::new();
+        st.observe_session_id(&v);
         let Some(kind) = str_at(&v, "type").map(str::to_owned) else {
             if v.get("result").is_some() {
                 out.push(Inbound::Legacy(v));
@@ -841,6 +864,7 @@ impl Wire for BridgeWire {
     }
 
     fn decode(&self, v: Value, st: &mut StreamState) -> Vec<Inbound> {
+        st.observe_session_id(&v);
         match str_at(&v, "type") {
             Some("sdk_message") => match v.get("message") {
                 Some(m) if m.is_object() => StreamJsonWire.decode(m.clone(), st),
@@ -957,6 +981,7 @@ pub(crate) fn drive_session(
 struct DriveObserved {
     saw_model_work: bool,
     saw_tools: bool,
+    mismatched_session_id: Option<String>,
     stderr: String,
 }
 
@@ -973,14 +998,18 @@ fn validate_claude_strict_resume(
     result: Result<TurnOutcome, ProviderError>,
     saw_tools: bool,
     saw_model_work: bool,
+    mismatched_session_id: Option<&str>,
     stderr: &str,
 ) -> Result<TurnOutcome, ProviderError> {
     match result {
         Ok(o) => {
-            if o.native_thread_id.as_deref() == Some(expected) {
+            let mismatch = mismatched_session_id.or_else(|| {
+                (o.native_thread_id.as_deref() != Some(expected))
+                    .then(|| o.native_thread_id.as_deref().unwrap_or("<none>"))
+            });
+            let Some(got) = mismatch else {
                 return Ok(o);
-            }
-            let got = o.native_thread_id.as_deref().unwrap_or("<none>");
+            };
             if saw_tools || o.tool_activity {
                 Err(ProviderError::new(
                     ErrorKind::Unknown,
@@ -999,7 +1028,7 @@ fn validate_claude_strict_resume(
                 .with_code(crate::driver::ReasonCode::SessionNotResumed))
             }
         }
-        Err(e) => {
+        Err(mut e) => {
             // Detect explicit pre-work missing-session diagnostics before numeric 429/401
             // classification so UUIDs containing `429` or `401` still trigger a fresh retry.
             if !saw_tools
@@ -1012,6 +1041,31 @@ fn validate_claude_strict_resume(
                     .with_code(crate::driver::ReasonCode::SessionNotResumed);
                 err.outcome_uncertain = false;
                 return Err(err);
+            }
+            if let Some(got) = mismatched_session_id {
+                if e.kind != ErrorKind::Cancelled {
+                    if saw_tools {
+                        e.outcome_uncertain = true;
+                    } else if !saw_model_work
+                        && !matches!(
+                            e.kind,
+                            ErrorKind::AuthExpired
+                                | ErrorKind::QuotaExhausted
+                                | ErrorKind::RateLimited
+                        )
+                    {
+                        let mut err = ProviderError::new(
+                            ErrorKind::Unsupported,
+                            format!(
+                                "Claude session could not be resumed: expected `{expected}`, got `{got}` ({})",
+                                e.message
+                            ),
+                        )
+                        .with_code(crate::driver::ReasonCode::SessionNotResumed);
+                        err.outcome_uncertain = false;
+                        return Err(err);
+                    }
+                }
             }
             Err(e)
         }
@@ -1058,6 +1112,7 @@ pub(crate) fn drive_session_with_strict_resume(
             result,
             saw_tools,
             obs.saw_model_work,
+            obs.mismatched_session_id.as_deref(),
             &obs.stderr,
         );
     }
@@ -1111,6 +1166,7 @@ fn drive_inner(
                 DriveObserved {
                     saw_model_work: false,
                     saw_tools: false,
+                    mismatched_session_id: None,
                     stderr,
                 },
             );
@@ -1151,6 +1207,8 @@ fn drive_inner(
                         saw_tools: !st.started_tools.is_empty()
                             || !st.completed_tools.is_empty()
                             || saw_approval_allowed,
+                        mismatched_session_id: expected_strict_resume
+                            .and_then(|exp| st.first_mismatched_session(exp).map(str::to_owned)),
                         stderr: peer.take_stderr(),
                     },
                 );
@@ -1169,6 +1227,8 @@ fn drive_inner(
                     saw_tools: !st.started_tools.is_empty()
                         || !st.completed_tools.is_empty()
                         || saw_approval_allowed,
+                    mismatched_session_id: expected_strict_resume
+                        .and_then(|exp| st.first_mismatched_session(exp).map(str::to_owned)),
                     stderr: peer.take_stderr(),
                 },
             );
@@ -1203,7 +1263,7 @@ fn drive_inner(
                     exec.sink
                         .on_event(TurnEvent::ApprovalRequested(req.clone()));
                     let session_mismatched = expected_strict_resume
-                        .is_some_and(|exp| st.session_id.as_deref().is_some_and(|got| got != exp));
+                        .is_some_and(|exp| st.first_mismatched_session(exp).is_some());
                     let decision = if interrupted_at.is_some() {
                         ApprovalDecision::deny("the turn is being cancelled")
                     } else if session_mismatched {
@@ -1309,6 +1369,8 @@ fn drive_inner(
         saw_tools: !st.started_tools.is_empty()
             || !st.completed_tools.is_empty()
             || saw_approval_allowed,
+        mismatched_session_id: expected_strict_resume
+            .and_then(|exp| st.first_mismatched_session(exp).map(str::to_owned)),
         stderr,
     };
     (result, obs)
