@@ -16,12 +16,13 @@ We replace hand-edited flat global role chains with `ModelRoutingConfig`, which 
 
 A pure resolver derives the flat `ProviderChain` (plus warnings and per-model breakdowns) from these three lists and each account's **verified** model catalog.
 
-**Runtime changes required:** Deriving a flat `ProviderChain` alone is not enough. Five targeted runtime updates are required in `tamma-providers` and `tammad`:
-- **`hub.rs` (`preferred()` at lines 3019–3064 AND `advance` at lines 3510–3524):** Group same-company subscriptions and recovered-sibling advancement **within each canonical model slice**, never across models.
-- **`hub/model_size.rs` (lines 187–198):** Enforce role model-order precedence when Jev P3 model sizing applies, so it never silently swaps to an unranked model or jumps ahead of the user's configured order without policy approval.
+**Runtime changes required:** Deriving a flat `ProviderChain` alone is not enough. Six targeted runtime updates are required in `tamma-providers` and `tammad`:
+- **`hub.rs` (`preferred()` at lines 3019–3064, `too_small` at lines 3444–3458, and `advance` at lines 3510–3524):** Keep same-company subscription grouping, `ContextTooSmall` sibling suppression, and recovered-sibling advancement **within each canonical model slice**, never across models.
+- **`hub/model_size.rs` (lines 187–198):** Enforce role model-order precedence when Jev P3 model sizing applies, so it never silently swaps to an unranked model.
+- **`chains.rs` (`tier_of` at lines 290–297 and `upsert` at lines 372–380):** Match `ModelTier.models` by canonical model slug in addition to exact wire ID so equivalent wire IDs (`claude-opus-5-5`, `claude-opus-5-5-high`, `opencode/claude-opus-5-5`) classify in the same compatible tier.
 - **`hub.rs` (`StateOracle::context_needed` at lines 1439, 3310) & `roles.rs:656`:** Do not treat auto-derived `(account, model)` pairs as explicitly hand-picked pairs that bypass context-window checks or weak-model standing.
 - **`roles.rs` (`class_of` at lines 606–619 and `reviewer_order` at lines 801–841):** Judge reviewer independence by canonical model and model vendor (not `driver.vendor()`), and do not synthesize unranked models from `account.models`.
-- **`tammad/src/ipc/governance.rs` (lines 324–328 and 565–579):** Gate new mutating routing RPCs as Desktop-session-only, and add the matching constrained unattended-setup exception for `tamma unattended ranking --accept-suggested`.
+- **`tammad/src/ipc/governance.rs` (lines 324–328 and 565–579):** Gate new mutating routing RPCs as Desktop-session-only, and add a strict server-generated `accept_suggested: true` unattended-setup exception for `tamma unattended ranking --accept-suggested`.
 
 ```text
   Verified per-account catalogs (refreshed on add / login / startup / 5m schedule)
@@ -214,13 +215,25 @@ pub type ProviderGroupKey = String;
 pub struct RoleModelEntry {
     /// Canonical model slug (e.g. "claude-opus-5-5", "gemini-4-neon").
     pub canonical_model: String,
-    /// Optional explicit compatible model tier (preserved from migrated entries or tier rules).
+    /// Optional model-wide compatible tier (matched by canonical model slug in chains.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
-    /// Optional migrated entry-level allow_roles (roles and/or task_types; chains.rs:683).
+    /// Optional model-wide allow_roles (roles and/or task_types; chains.rs:683).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_roles: Vec<String>,
-    /// Optional migrated entry-level deny_roles (roles and/or task_types; chains.rs:683).
+    /// Optional model-wide deny_roles (roles and/or task_types; chains.rs:683).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_roles: Vec<String>,
+}
+
+/// Preserved per-(role, account, canonical_model) metadata from legacy flat chains when two
+/// accounts serving the same canonical model had different tiers or role/task_type filters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyEntryOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_roles: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny_roles: Vec<String>,
 }
@@ -234,14 +247,19 @@ pub struct ModelRoutingConfig {
     #[serde(default)]
     pub migrated: bool,
     /// List 1: per work role (`chat`, `developer`, `tester`, `architect`, `reviewer`, `writer`, `ux_designer`, `lead`)
-    /// ordered list of canonical models (no accounts). Presence of a key means the role is configured
+    /// ordered list of unique canonical models (no accounts). Presence of a key means the role is configured
     /// (distinguishing an unserved configured role from an unconfigured role).
     #[serde(default)]
     pub role_models: BTreeMap<String, Vec<RoleModelEntry>>,
     /// Durable per-role SwitchPolicy (including role_models allow/deny rules), stored independently of
     /// materialized ChainConfig.chains so an unserved role never loses its policy or rules.
+    /// Updated atomically alongside ChainConfig on `provider.routing.switching.set`.
     #[serde(default)]
     pub role_policies: BTreeMap<String, SwitchPolicy>,
+    /// Migrated account-specific entry overrides, keyed by `"{work_role}|{folded_instance_id}|{canonical_model}"`.
+    /// Applied to the matching derived ChainEntry without duplicating canonical models in `role_models`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub legacy_entry_overrides: BTreeMap<String, LegacyEntryOverride>,
     /// Roles explicitly edited/accepted by the user (never auto-modified on later refreshes).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub customized_roles: BTreeSet<String>,
@@ -286,34 +304,60 @@ pub struct ResolvedRoleChain {
 Resolution steps for one `WorkRole`:
 1. Build `CatalogIndex` over all live (`state != Removed`), enabled, active accounts:
    - Include `verified_models` (`Live` or `CachedStale`), `Builtin` (signed-in Claude Code), and explicit `custom_models`/`default_model`. Never include `Failed`/`Unsupported` fallback guesses or unauthenticated accounts (`InstanceState::AuthRequired`).
-2. For each `RoleModelEntry` in `routing.role_models[role]`:
-   - **Step A (Native company accounts):** Walk `provider_accounts[native_vendor]` (plus any enabled native accounts not yet listed, sorted by `created_at_ms`, `instance_id`). For each account serving `canonical_model`, emit `ChainEntry` carrying `entry.tier`, `entry.allow_roles`, and `entry.deny_roles`. Record `instance_id` in `seen_for_model`.
-   - **Step B (Third-party providers, by provider then account):** Walk `third_party_providers` (plus any unlisted third-party-eligible provider key). For each provider key `P`, walk `provider_accounts[P]` (plus any unlisted enabled accounts of `P`). Skip accounts already in `seen_for_model`. For each account serving `canonical_model`, emit `ChainEntry` with the entry's `tier`, `allow_roles`, and `deny_roles`.
+2. For each unique `RoleModelEntry` in `routing.role_models[role]` (deduplicated by `canonical_model` so duplicate `(instance_id, model)` pairs can never violate `chains.rs:353–358`):
+   - **Step A (Native company accounts):** Walk `provider_accounts[native_vendor]` (plus any enabled native accounts not yet listed, sorted by `created_at_ms`, `instance_id`). For each account serving `canonical_model`, emit `ChainEntry` applying any `legacy_entry_overrides["{role}|{folded_id}|{canonical_model}"]` over the entry's `tier`, `allow_roles`, and `deny_roles`. Record `instance_id` in `seen_for_model`.
+   - **Step B (Third-party providers, by provider then account):** Walk `third_party_providers` (plus any unlisted third-party-eligible provider key). For each provider key `P`, walk `provider_accounts[P]` (plus any unlisted enabled accounts of `P`). Skip accounts already in `seen_for_model`. For each account serving `canonical_model`, emit `ChainEntry` with the same override/entry metadata merge.
    - **Step C (Unserved model):** If neither step emitted an entry, omit from `entries` and push `RoutingWarning::ModelUnserved { role, canonical_model, reason }` (`NoProviderOffers` | `AllServingAccountsDisabled` | `AuthRequired` | `DiscoveryFailed`).
-3. **Respect `chains.rs:335` bounds (1–64 entries) & durable unserved state:**
+3. **Compatible tier matching across equivalent wire IDs (`chains.rs:290–297`, `chains.rs:372–380`):**
+   Update `ChainConfig::tier_of` and `ChainConfig::upsert` tier validation so `ModelTier.models` matches entries by **canonical model slug** as well as exact wire ID. That way a tier listing `"claude-opus-5-5"` accepts and classifies `claude-opus-5-5`, `claude-opus-5-5-high`, and `opencode/claude-opus-5-5` identically.
+4. **Respect `chains.rs:335` bounds (1–64 entries) & durable unserved state:**
    - If `entries.is_empty()`: return `chain: None` + `RoutingWarning::RoleUnserved { role }`. Remove any stale materialized chain from `ChainConfig.chains`, **while keeping `routing.role_models[role]` and `routing.role_policies[role]` intact**.
    - If `entries.len() > 64`: truncate to the first 64 entries and emit `RoutingWarning::ChainTruncated { role, total_entries, kept: 64 }`.
-4. Attach `routing.role_policies[role]` (defaulting to `ChainConfig.default_policy`) to the derived `ProviderChain`.
+5. Attach `routing.role_policies[role]` (defaulting to `ChainConfig.default_policy`) to the derived `ProviderChain`.
 
-### 5.2 Distinguishing Unconfigured vs Configured-but-Unserved (`hub.rs:7054`)
+### 5.2 Shared Readiness Predicate Across All Admission Paths (`hub.rs:7054, 7410–7484`, `tammad/src/ipc/providers.rs:69–110`)
 
-`ProviderHub::ranking_error` (`hub.rs:7054`) must check `ModelRoutingConfig` before `ChainConfig::is_ranked`:
-- **Unconfigured** (`!routing.role_models.contains_key(work_role)` and no legacy saved chain): return `ROLES.NEEDS_RANKING` (unchanged).
-- **Configured but unserved** (`routing.role_models.contains_key(work_role)` and derived `chain.is_none()`): return a distinct `ROLES.UNSERVED` conflict/suspension naming the configured models and why none can run (never `ROLES.NEEDS_RANKING`), while preserving `role_policies[work_role]`.
+Today `ranking_error` (`hub.rs:7054`), `missing_rankings` / `require_rankings` (`hub.rs:7410–7448`, called by Chat `orc.chat` at `tammad/src/ipc/providers.rs:69–88`), and `require_ready_for` (`hub.rs:7454–7485`, called by workflows and `brain.run.start` at `tammad/src/ipc/providers.rs:94–102`) each inspect `chains.is_ranked` independently.
 
-### 5.3 Runtime Model-First Failover (`hub.rs:3019–3064`, `hub.rs:3510–3524`, `hub/model_size.rs:187–198`)
+Introduce **one** shared predicate on `HubState`:
 
-Three runtime paths must respect canonical-model slices on derived chains:
+```rust
+pub enum RoleReadiness {
+    /// Served by a scoped chain (project/task_type/phase) OR a non-empty global chain.
+    Ready,
+    /// Configured in ModelRoutingConfig.role_models with no scoped override and 0 served entries.
+    Unserved { work_role: &'static str, models: Vec<String> },
+    /// Neither a scoped override nor ModelRoutingConfig.role_models configures this role.
+    Unconfigured { work_role: &'static str },
+}
+```
+
+Evaluation order in `HubState::role_readiness(&self, req: &RoutingRequest)`:
+1. If any **scoped override** (`project`, `task_type`, or `phase`) in `ChainConfig.chains` matches `req` → `Ready`.
+2. Else if a materialized global chain in `ChainConfig.chains` matches `req` → `Ready`.
+3. Else if `routing.role_models.contains_key(work_role)` → `Unserved { work_role, models }`.
+4. Else → `Unconfigured { work_role }`.
+
+All admission paths (`ranking_error`, `missing_rankings`, `require_rankings`, `require_ready_for`, `require_turn_ranked`) call `role_readiness`:
+- `Unconfigured` → `ROLES.NEEDS_RANKING` (unchanged).
+- `Unserved` → `ROLES.UNSERVED` naming the configured models and why none can run (never `NEEDS_RANKING`), while preserving `role_policies[work_role]`.
+
+### 5.3 Runtime Model-First Failover (`hub.rs:3019–3064, 3444–3458, 3510–3524`, `hub/model_size.rs:187–198`)
+
+Four runtime paths must respect canonical-model slices on derived chains:
 
 1. **`HubState::preferred()` (`hub.rs:3019–3064`):**
    - Today `preferred()` groups all runnable subscription candidates by `inst.driver.vendor()` across the **entire** chain, so Antigravity's Neon (Google, position 5) can jump ahead of OpenCode's Opus (position 4) when Antigravity's Opus (position 3) hits quota or threshold.
    - **Fix:** Partition candidates by `entry_canonical_models[d.position]` in role order. Run same-company subscription grouping **inside each canonical-model slice only**, exhausting all runnable/eligible accounts for model #1 (`Opus 5.5`) before evaluating any candidate for model #2 (`Gemini 4 Neon`).
-2. **Recovered-sibling `advance` check (`hub.rs:3510–3524`):**
-   - Today `advance` checks `sw[cur.position + 1..].iter().any(|d| d.eligible && sibling(d))` across the whole chain. If `cur` is `(claude-2, opus)` and `claude-1` recovered for `opus` (`position < cur.position`), a later sibling `(claude-3, sonnet)` for model #2 would wrongly set `advance = true` and exclude the recovered `(claude-1, opus)`!
+2. **`ContextTooSmall` sibling suppression (`hub.rs:3444–3458` & `tests/weak_model_fallback.rs:819`):**
+   - Today `too_small` (`hub.rs:3448–3458`) becomes `false` whenever ANY other eligible model on `cur.instance_id` fits the prompt, causing `chains.rs:698–705` to exclude a larger-context sibling subscription for model #1 (`ActiveSubscriptionHasQuota`) in favor of model #2 on the current account (enforced today by `tests/weak_model_fallback.rs:819`).
+   - **Fix:** On derived model-routing chains, scope the `!plain.iter().any(...)` check in `hub.rs:3452–3458` to entries sharing the **same canonical model** as `cur.position`. A larger-context sibling for model #1 (`claude-2` Opus) then takes the turn instead of downgrading to model #2 (`claude-1` Sonnet). Update `tests/weak_model_fallback.rs:819` (keeping legacy flat-chain coverage or updating to scoped override) and add a derived-chain regression test.
+3. **Recovered-sibling `advance` check (`hub.rs:3510–3524`):**
+   - Today `advance` checks `sw[cur.position + 1..].iter().any(|d| d.eligible && sibling(d))` across the whole chain, so a later sibling offering model #2 can exclude a recovered sibling offering model #1.
    - **Fix:** Restrict both `sibling(d)` and the `advance` exclusion filter to entries sharing the **same canonical model** as `cur.position`.
-3. **Model sizing (`crates/tamma-providers/src/hub/model_size.rs:187–198`):**
-   - Today `Hint::apply` in `DecisionMode::Act` can replace `*selected` with `pair.small` or `pair.large` on `selected.instance_id`, potentially jumping out of the role's model priority order.
-   - **Fix:** Enforce the owner-decided precedence rule (§9): recommended default is that model sizing may only switch to a model that is also ranked in `role_models[role]` (matched by canonical slug) on the same account, and never overrides when the role's #1 model was explicitly chosen or when the target model is unranked.
+4. **Model sizing (`crates/tamma-providers/src/hub/model_size.rs:187–198`):**
+   - Today `Hint::apply` in `DecisionMode::Act` can replace `*selected` with `pair.small` or `pair.large` on `selected.instance_id`.
+   - **Fix:** Enforce the owner-decided precedence rule (§10): recommended default allows model sizing to switch only to a model that is also ranked in `role_models[role]` (matched by canonical slug) on the same account, never to an unranked model.
 
 ### 5.4 Context Window Checks & Standing (`hub.rs:1439, 3310`, `roles.rs:656`)
 
@@ -335,7 +379,7 @@ Three runtime paths must respect canonical-model slices on derived chains:
 
 ### 6.1 Pre-Fill (Verified, Active, Signed-In Only)
 
-1. Collect eligible accounts: enabled, `InstanceState::Active`, and authenticated (`known_signed_in` for subscriptions; paid API & project-restricted inclusion governed by Lawh choice §9).
+1. Collect eligible accounts: enabled, `InstanceState::Active`, and authenticated (`known_signed_in` for subscriptions; paid API & project-restricted inclusion governed by Lawh choice §10).
 2. Collect each eligible account's verified canonical models (`Live` / `CachedStale`, plus `Builtin` for signed-in Claude Code). Exclude weak models (`suggestions::weak_model`) and `Failed`/`Unsupported` accounts.
 3. Filter `roles/suggestions.json` (`SuggestionTable::shipped()`) per role to models present in that verified set.
 4. For `reviewer`, place a verified model from a different vendor than `developer`'s #1 model first when available.
@@ -362,34 +406,44 @@ When `!state.routing.migrated` and `!state.chains.chains.is_empty()`:
 1. **Inspect primary AND secondary chains:** Walk all global saved chains across every `WorkRole` and all of its `routing_roles` (`implementer`/`debugger`/`repairer`/`devops`, `architect`/`planner`, `reviewer`/`security`, `researcher`/`analyst`/`triager`).
 2. **Derive `provider_accounts` and `third_party_providers`:** Record first-seen native accounts per company and first-seen third-party providers (plus per-provider accounts) across chains in priority order (`chat → developer → architect → reviewer → tester → lead → writer → ux_designer`), appending remaining live accounts.
 3. **Derive `role_models` & preserve entry restrictions/tiers:**
-   - For each `WorkRole`, map entries from its primary chain to `RoleModelEntry { canonical_model, tier, allow_roles, deny_roles }` (resolving empty `model: ""` via `account.default_model` or first verified/built-in model).
-   - **Preserve `ChainEntry.allow_roles`, `ChainEntry.deny_roles` (including `task_type` filters, `chains.rs:683`), and explicit `ChainEntry.tier` verbatim on `RoleModelEntry`** instead of flattening them into `RoleModels`!
+   - For each `WorkRole`, deduplicate entries by `canonical_model` (preserving first-seen order) into `role_models[work_role]` so no duplicate canonical model ever generates duplicate `(instance_id, model)` pairs (`chains.rs:353–358`). Resolve empty `model: ""` via `account.default_model` or first verified/built-in model (empty legacy entries with no default/verified/built-in catalog — such as Cursor or Gemini CLI — follow the owner's Lawh decision in §10).
+   - **Preserve `ChainEntry.allow_roles`, `ChainEntry.deny_roles` (including `task_type` filters, `chains.rs:683`), and explicit `ChainEntry.tier` verbatim:**
+     - If every migrated entry for `(work_role, canonical_model)` shares the same `tier` / `allow_roles` / `deny_roles`, store them on `RoleModelEntry`.
+     - If different accounts serving the same `canonical_model` had different restrictions or tiers, store each account's metadata in `routing.legacy_entry_overrides["{work_role}|{folded_instance_id}|{canonical_model}"]` so nothing is lost and no duplicate entries are emitted!
    - Copy each role's `SwitchPolicy` (including `role_models` allow/deny) into durable `routing.role_policies[role]`.
-   - When secondary routing roles differ from the primary role, handle according to the Lawh decision (§9) and record adjusted roles in `migration_notice`.
+   - When secondary routing roles differ from the primary role, handle according to the Lawh decision (§10) and record adjusted roles in `migration_notice`.
 4. **Preserve project/task/phase chains:** Any chain with `scope.project.is_some()`, `scope.task_type.is_some()`, or `scope.phase.is_some()` remains untouched in `ChainConfig.chains` and keeps winning via `ChainScope::specificity()`.
 5. **Mark customized & save atomically:** Add migrated roles to `customized_roles`, set `migrated = true`, save atomically, and emit `PROVIDER_FAILOVER.MODEL_ROUTING.MIGRATED`.
 
-### 7.2 Direct Global Chain Writes & All Flat-Ranking Writers
+### 7.2 Direct Global Chain Writes, Switching Policy Writer & All Flat-Ranking Writers
 
+- **`provider.routing.switching.set` (`hub.rs:6985–6998`, `chains.rs:435–444`, called by Desktop `daemon.svelte.ts:1934`):**
+  Update `ProviderHub::set_switching` to atomically apply `SwitchingSettings` (`mode`, `preemptive_threshold_pct`, `auto_return_on_recovery`) to **both** `chains` (default + materialized + scoped chains) AND every entry in `routing.role_policies` (including unserved roles, preserving each role's `role_models` allow/deny rules). Without this, the next catalog refresh or routing recomputation would silently revert switching settings.
 - **`tammad/src/ipc/providers.rs:551–561` (`provider.routing.chain.set`, `provider.routing.chain.remove`, `provider.roles.set`):**
   - Scoped chains (`project`, `task_type`, or `phase` set) continue to be written/removed via `provider.routing.chain.set` / `.remove`.
   - Once `routing.migrated` is true, direct writes/removals targeting global role chains (`desktop-<routing_role>` with no project/task/phase scope) through `chain.set`, `chain.remove`, or legacy `provider.roles.set` return an explicit `InvalidRequest` / `Conflict` error directing callers to `provider.routing.set`, preventing silent divergence between `ModelRoutingConfig` and materialized `ChainConfig.chains`.
 - **`crates/tamma-providers/src/hub.rs:7208` (`offer_accounts_locked`):** Replace direct flat `roles::offer_accounts` mutations with `ModelRoutingConfig` auto-updates.
 - **`apps/desktop/src/lib/settings/rolesPrompt.svelte.ts:166` (`useSuggested`):** Call `provider.routing.set` accepting the pre-filled model order.
-- **`crates/tamma-cli/src/unattended.rs:406` (`ranking --accept-suggested`):** Call `provider.routing.set` with `accept_suggested: true` (using the constrained unattended-setup path in §8.1).
+- **`crates/tamma-cli/src/unattended.rs:406` (`ranking --accept-suggested`):** Call `provider.routing.set` with `{"accept_suggested": true, "expected_revision": rev}` (using the server-generated unattended path in §8.1).
 
 ---
 
 ## 8. IPC, Authorization & DCB Events
 
-### 8.1 JSON-RPC Methods & Governance (`crates/tammad/src/ipc/governance.rs`)
+### 8.1 JSON-RPC Methods, Tauri `DaemonOp` & Governance (`crates/tammad/src/ipc/governance.rs`)
 
-- **`provider.routing.get`:** Returns `revision`, `role_models`, `role_policies`, `customized_roles`, `provider_accounts`, `third_party_providers`, per-role `resolved` (`model_accounts`, `warnings`), `available_models`, and `migration_notice`.
-- **`provider.routing.set`** (CAS on `expected_revision`): Updates `role_models`, `provider_accounts`, `third_party_providers`, `role_policies`/`rules`, or `accept_suggested`; recomputes derived chains atomically.
-- **`provider.routing.migration.dismiss`:** Clears `migration_notice`.
-- **`provider.accounts.models.refresh_all`:** Triggers immediate discovery for all enabled accounts.
+- **New RPC methods (`crates/tammad/src/ipc/providers.rs`) and production Tauri wiring (`apps/desktop/src-tauri/src/daemon_ops.rs` `DaemonOp` enum at line 254 + `plan()` dispatch at line 2341, plus `apps/desktop/src/lib/ipc/daemon-ops.ts` and test coverage in `daemon_op_cases.rs`):**
+  - **`provider.routing.get`** (`provider_routing_get`): Returns `revision`, `role_models`, `role_policies`, `customized_roles`, `provider_accounts`, `third_party_providers`, per-role `resolved` (`model_accounts`, `warnings`), `available_models`, and `migration_notice`.
+  - **`provider.routing.set`** (`provider_routing_set`, CAS on `expected_revision`): Updates `role_models`, `provider_accounts`, `third_party_providers`, `role_policies`/`rules`, or `accept_suggested: true`; recomputes derived chains atomically.
+  - **`provider.routing.migration.dismiss`** (`provider_routing_migration_dismiss`): Clears `migration_notice`.
+  - **`provider.accounts.models.refresh_all`** (`provider_accounts_models_refresh_all`): Triggers immediate discovery for all enabled accounts.
 - **Desktop-only gate (`governance.rs:324–328`):** Add `"provider.routing.set"` and `"provider.routing.migration.dismiss"` to the Desktop-session-only list alongside `"provider.roles.set" | "provider.routing.chain.set" | "provider.routing.chain.remove"`.
-- **Unattended CLI exception (`governance.rs:565–579`):** Add a tightly constrained `unattended_setup` exception for `"provider.routing.set"` permitting ONLY `only_keys(raw, &["accept_suggested", "expected_revision"])` with `accept_suggested == true` (or `role_models` + `expected_revision` with no `rules`/`policies`, matching the exact security posture of `provider.roles.set` at lines 565–579 so unattended setup can accept pre-filled model rankings without ever touching allow/deny rules or switching policies).
+- **Unattended CLI exception (`governance.rs:565–579`):** Permit `"provider.routing.set"` under `unattended_setup` **ONLY** when:
+  ```rust
+  only_keys(raw, &["accept_suggested", "expected_revision"])
+      && field("accept_suggested") == Some(&Value::Bool(true))
+  ```
+  The daemon itself generates the pre-filled model orders from verified signed-in accounts on the server side. Unattended callers can NEVER supply `role_models`, `tier`, `allow_roles`, `deny_roles`, or `role_policies`, preventing restriction smuggling.
 
 ### 8.2 DCB Events (`crates/tamma-providers/src/events.rs`)
 
@@ -433,3 +487,5 @@ Keep the existing two pages under **Settings → AI accounts**:
 6. **Model-sizing (TypeSafe Jev P3) precedence vs role model order:** Allow Jev P3 `small`/`large` sizing only when the target canonical model is also in the role's model list [Recommended] vs. disable Jev P3 overrides whenever the user has customized the role's model order vs. let Jev P3 freely pick its configured `small`/`large` pair ahead of role order.
 7. **Unreconcilable secondary routing-role chains during migration (e.g., `security` differing from `reviewer`, or `planner` from `architect`):** Unify into the primary work-role model order and list adjusted secondary roles in the dismissible migration notice [Recommended] vs. keep differing secondary chains as read-only legacy overrides until the user saves that work role vs. append unique secondary-role models to the end of the work-role list.
 8. **Whether automatic pre-fill lets runs execute without explicit user acceptance:** Keep first-run confirmation (`ROLES.NEEDS_RANKING` / "Accept suggested order") until the user accepts or saves in Settings [Recommended] vs. let runs execute immediately on pre-filled lists from verified signed-in accounts with a one-time info banner.
+9. **Account-specific restrictions inside one canonical model that cannot be expressed cleanly in the model-only UI:** Preserve them in hidden `legacy_entry_overrides` per `(role, account, canonical_model)` until the user edits that role (with a migration notice) [Recommended] vs. union/tighten to the strictest restriction across all accounts serving that model vs. drop per-account restrictions on migration with an explicit warning.
+10. **Legacy entries with an empty `model: ""` and no `default_model`, verified catalog, or built-in catalog (e.g., Cursor or Gemini CLI saved with `model: ""`):** Drop the unmappable entry from `role_models` and flag it in the dismissible migration notice (prompting the user to set a default/custom model) [Recommended] vs. keep a synthetic `<driver>:default` placeholder entry so the account keeps running until edited vs. pause migration for that role and leave its legacy flat chain active until the user resolves it.

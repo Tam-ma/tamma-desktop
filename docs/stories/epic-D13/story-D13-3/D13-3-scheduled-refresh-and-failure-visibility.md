@@ -22,7 +22,7 @@ So that catalogs stay fresh and broken accounts are surfaced immediately.
 - **Daemon background scheduler (`crates/tammad/src/daemon.rs`):**
   - Keep startup `refresh_stale_catalogs()` and add a cancellable Tokio loop waking every **5 minutes** (matching the 5-minute shortest retry backoff) to run `hub.refresh_due_catalogs()` on a blocking thread.
 - **Bulk refresh RPC:**
-  - Add `provider.accounts.models.refresh_all` in `crates/tammad/src/ipc/providers.rs`, `apps/desktop/src-tauri/src/daemon_op_cases.rs`, and `apps/desktop/src/lib/ipc/daemon-ops.ts`.
+  - Add `provider.accounts.models.refresh_all` in `crates/tammad/src/ipc/providers.rs`, the production `DaemonOp` enum and `plan()` dispatch in `apps/desktop/src-tauri/src/daemon_ops.rs` (lines 254 & 2341), TypeScript `apps/desktop/src/lib/ipc/daemon-ops.ts`, and test cases in `apps/desktop/src-tauri/src/daemon_op_cases.rs`.
 - **Loud failure events (`crates/tamma-providers/src/events.rs`):**
   - Add `PROVIDER.ACCOUNT.MODELS_DISCOVERY_FAILED` emitted whenever discovery fails or returns empty.
   - Enrich `PROVIDER.ACCOUNT.MODELS_REFRESHED` with `catalogSource`, `verifiedModelCount`, `canonicalModelCount`, `discoveryError`, and `discoveryFailureKind`.

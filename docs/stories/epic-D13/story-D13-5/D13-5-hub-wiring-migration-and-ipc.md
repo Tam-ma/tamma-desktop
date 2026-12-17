@@ -13,42 +13,44 @@ So that upgrading loses nothing, unserved roles stay distinct from unconfigured 
 
 ## Scope
 
-- **Hub persistence & materialization (`crates/tamma-providers/src/hub.rs`):**
+- **Hub persistence, shared readiness predicate & switching sync (`crates/tamma-providers/src/hub.rs`):**
   - Add `routing: ModelRoutingConfig` to `HubState` (`#[serde(default)]`).
   - Recompute and materialize derived global `ProviderChain`s (and parallel `entry_canonical_models`) on every routing update, account register/remove/enable/disable, and catalog refresh.
-  - Update `ProviderHub::ranking_error` (`hub.rs:7054`) to distinguish **unconfigured** (`ROLES.NEEDS_RANKING`) from **configured-but-unserved** (`ROLES.UNSERVED`), preserving durable `role_policies` even when a role has 0 served entries.
+  - Introduce **one** shared `HubState::role_readiness(req) -> RoleReadiness` (`Ready | Unserved | Unconfigured`, honoring scoped overrides first) and route ALL admission paths through it: `ranking_error` (`hub.rs:7054`), `missing_rankings` / `require_rankings` (`hub.rs:7410–7448`, Chat `orc.chat` via `tammad/src/ipc/providers.rs:69–88`), and `require_ready_for` (`hub.rs:7454–7485`, workflows & `brain.run.start` via `tammad/src/ipc/providers.rs:94–102`).
+  - Update `ProviderHub::set_switching` (`hub.rs:6985–6998`, called by `provider.routing.switching.set` / Desktop `daemon.svelte.ts:1934`) to atomically apply `SwitchingSettings` to **both** `chains` and every entry in durable `routing.role_policies` (including unserved roles, preserving `role_models` allow/deny rules).
 - **One-time startup migration (`model_routing.rs` + `hub.rs`):**
   - Inspect primary AND secondary routing chains across all `WORK_ROLES` (`implementer`/`debugger`/`repairer`/`devops`, `architect`/`planner`, `reviewer`/`security`, `researcher`/`analyst`/`triager`).
-  - Derive `provider_accounts`, `third_party_providers`, and `role_models`; resolve empty `model: ""` via `account.default_model` or first verified/built-in model.
-  - Preserve `ChainEntry.allow_roles`, `ChainEntry.deny_roles` (including `task_type` filters, `chains.rs:683`), explicit `ChainEntry.tier`, and per-role `SwitchPolicy` verbatim (never flattening entry filters into `RoleModels`).
+  - Derive `provider_accounts`, `third_party_providers`, and unique `role_models`; resolve empty `model: ""` via `account.default_model` or first verified/built-in model (handling empty entries with no catalog per §10 Lawh decision).
+  - Preserve `ChainEntry.allow_roles`, `ChainEntry.deny_roles` (including `task_type` filters, `chains.rs:683`), explicit `ChainEntry.tier`, and per-role `SwitchPolicy` verbatim — storing per-account differences inside one canonical model in `legacy_entry_overrides` so no restrictions are lost and no duplicate `(instance_id, model)` pairs are generated.
   - Keep project-, task-, and phase-scoped chains untouched in `ChainConfig.chains`.
   - Mark migrated roles in `customized_roles`, set `migrated = true`, record `migration_notice` when secondary chains or entries were adjusted, save atomically, and emit `PROVIDER_FAILOVER.MODEL_ROUTING.MIGRATED`.
 - **Guard direct global chain writes & update all flat-ranking writers:**
   - `tammad/src/ipc/providers.rs:551–561`: keep `provider.routing.chain.set` / `.remove` working for scoped (`project`/`task_type`/`phase`) chains; once migrated, reject direct global role writes/removals through `chain.set`, `chain.remove`, and `provider.roles.set` with a clear error pointing to `provider.routing.set`.
   - `crates/tamma-providers/src/hub.rs:7208` (`offer_accounts_locked`): replace direct flat `roles::offer_accounts` mutations with `ModelRoutingConfig` auto-updates.
   - `apps/desktop/src/lib/settings/rolesPrompt.svelte.ts:166` (`useSuggested`): call `provider.routing.set`.
-  - `crates/tamma-cli/src/unattended.rs:406` (`ranking --accept-suggested`): call `provider.routing.set` with `accept_suggested: true`.
-- **IPC, Tauri ops & Governance (`crates/tammad/src/ipc/`):**
-  - Add `provider.routing.get`, `provider.routing.set` (CAS on `expected_revision`), and `provider.routing.migration.dismiss` in `providers.rs`, `daemon_op_cases.rs`, and `daemon-ops.ts`.
+  - `crates/tamma-cli/src/unattended.rs:406` (`ranking --accept-suggested`): call `provider.routing.set` with `{"accept_suggested": true, "expected_revision": rev}`.
+- **IPC, Tauri `DaemonOp` & Governance (`crates/tammad/src/ipc/`):**
+  - Add `provider.routing.get`, `provider.routing.set` (CAS on `expected_revision`), and `provider.routing.migration.dismiss` in `crates/tammad/src/ipc/providers.rs`, the production `DaemonOp` enum and `plan()` dispatch in `apps/desktop/src-tauri/src/daemon_ops.rs` (lines 254 & 2341), TypeScript `apps/desktop/src/lib/ipc/daemon-ops.ts`, and test cases in `apps/desktop/src-tauri/src/daemon_op_cases.rs`.
   - Gate `"provider.routing.set"` and `"provider.routing.migration.dismiss"` as Desktop-session-only in `crates/tammad/src/ipc/governance.rs:324–328`.
-  - Add the constrained `unattended_setup` exception for `"provider.routing.set"` at `crates/tammad/src/ipc/governance.rs:565` (allowing only `accept_suggested` / `role_models` + `expected_revision` with no `rules` or `role_policies`, matching `provider.roles.set`'s security boundary).
+  - Add the strict `unattended_setup` exception for `"provider.routing.set"` at `crates/tammad/src/ipc/governance.rs:565` permitting **ONLY** `only_keys(raw, &["accept_suggested", "expected_revision"])` with `accept_suggested == true` (server-generated pre-fill only — never accepting `role_models`, `tier`, `allow_roles`, `deny_roles`, or `role_policies`).
   - Add `PROVIDER_FAILOVER.MODEL_ROUTING.UPDATED` and `PROVIDER_FAILOVER.MODEL_ROUTING.MIGRATED` events in `events.rs`.
 
 ## Acceptance Criteria
 
-1. **D13-5.AC1 · Primary, secondary, tier & task-type restriction migration.** Migrating saved chains preserves `SwitchPolicy` in `role_policies`, preserves `ChainEntry.allow_roles`/`deny_roles` (including `task_type` filters) and explicit `tier` on `RoleModelEntry`, preserves scoped chains, and records adjusted secondary chains in `migration_notice`.
-2. **D13-5.AC2 · Unserved vs unconfigured distinction.** Removing all serving accounts for a configured role keeps its `role_models` and `role_policies` intact and returns `ROLES.UNSERVED` (not `ROLES.NEEDS_RANKING`); restoring an account resumes routing with the original policy.
+1. **D13-5.AC1 · Primary, secondary, per-account restriction & tier migration.** Migrating saved chains preserves `SwitchPolicy` in `role_policies`, preserves model-wide and per-account `allow_roles`/`deny_roles` (including `task_type` filters) and explicit `tier` via `legacy_entry_overrides` without generating duplicate `(instance_id, model)` pairs, preserves scoped chains, and records adjusted secondary chains in `migration_notice`.
+2. **D13-5.AC2 · Shared readiness predicate & durable switching sync.** `ranking_error`, `missing_rankings` / `require_rankings` (`orc.chat`), and `require_ready_for` (workflows & `brain.run.start`) all use `role_readiness`, honoring scoped overrides first and returning `ROLES.UNSERVED` (not `NEEDS_RANKING`) for configured-but-unserved roles. `provider.routing.switching.set` atomically updates durable `routing.role_policies` (including unserved roles) so switching settings never revert on later catalog refresh.
 3. **D13-5.AC3 · All flat-ranking writers & direct global chain writes handled.** `hub.rs:offer_accounts_locked`, `rolesPrompt.svelte.ts`, and `tamma-cli/src/unattended.rs` all write through `ModelRoutingConfig`. Direct global writes/removals via `provider.routing.chain.set`/`.remove`/`provider.roles.set` after migration are rejected cleanly while scoped chains continue working.
-4. **D13-5.AC4 · Desktop-only auth + working unattended CLI setup.** Non-Desktop / agent callers are refused on `provider.routing.set` and `provider.routing.migration.dismiss`; `tamma unattended ranking --accept-suggested` succeeds through the constrained unattended-setup exception (and attempting to pass `rules` or `role_policies` from unattended mode is refused).
-5. **D13-5.AC5 · Idempotency, CAS & events.** Re-opening after migration + edits preserves edits; stale `expected_revision` returns conflict; updates emit `MODEL_ROUTING.UPDATED` and `CHAIN.UPDATED` with zero secrets or paths.
+4. **D13-5.AC4 · Desktop-only auth + strict unattended CLI exception.** Non-Desktop / agent callers are refused on `provider.routing.set` and `provider.routing.migration.dismiss`; `tamma unattended ranking --accept-suggested` succeeds with `{"accept_suggested": true, "expected_revision": ...}` only, and any unattended payload carrying `role_models`, `tier`, `allow_roles`, `deny_roles`, `rules`, or `role_policies` is refused.
+5. **D13-5.AC5 · Idempotency, CAS, production Tauri ops & events.** Re-opening after migration + edits preserves edits; stale `expected_revision` returns conflict; updates emit `MODEL_ROUTING.UPDATED` and `CHAIN.UPDATED` with zero secrets or paths; `daemon_ops.rs` production enum/dispatch and `daemon_op_cases.rs` pass.
 
 ## Tests
 
-- Migration & unserved state tests in `crates/tamma-providers/tests/model_routing_migration.rs`:
-  - Legacy flat chains with differing secondary role (`security` vs `reviewer`), empty `model: ""`, `task_type` entry `deny_roles`, explicit `tier`, and a project-scoped chain migrate cleanly and idempotently.
-  - Removing the only serving account yields `ROLES.UNSERVED` (not `NEEDS_RANKING`) and preserves `role_policies`; re-adding the account restores the derived chain with its policy intact.
+- Migration, readiness & switching tests in `crates/tamma-providers/tests/model_routing_migration.rs`:
+  - Legacy flat chains with differing secondary role (`security` vs `reviewer`), two accounts on Opus with differing `task_type` `deny_roles`, explicit `tier`, empty `model: ""`, and a project-scoped chain migrate cleanly without duplicates and idempotently.
+  - Removing the only serving account causes `ranking_error`, `require_rankings`, and `require_ready_for` to all return `ROLES.UNSERVED` (not `NEEDS_RANKING`) while a project-scoped override still returns `Ready`.
+  - Calling `set_switching` updates `routing.role_policies` (including an unserved role) and survives a subsequent catalog refresh without reverting.
   - Direct global `set_chain` / `remove_chain` refused after migration; project-scoped `set_chain` succeeds.
 - Daemon RPC & governance tests in `crates/tammad/tests/provider_turns.rs` and `crates/tamma-cli/tests/unattended.rs`:
   - Non-Desktop caller rejected on `provider.routing.set` and `provider.routing.migration.dismiss`.
-  - Unattended `provider.routing.set` with `accept_suggested: true` succeeds; unattended call attempting to alter `role_policies` / `rules` is rejected.
-  - `apps/desktop/src-tauri` `cargo check --locked` and `daemon_op_cases` tests pass.
+  - Unattended `provider.routing.set` with `{"accept_suggested": true, "expected_revision": ...}` succeeds; unattended payload passing `role_models` (with or without `tier`/`allow_roles`/`deny_roles`) or `role_policies` is rejected.
+  - `apps/desktop/src-tauri` `cargo check --locked` and `daemon_ops.rs` / `daemon_op_cases.rs` tests pass.

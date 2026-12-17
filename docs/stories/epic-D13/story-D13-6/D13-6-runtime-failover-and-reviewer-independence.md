@@ -3,7 +3,7 @@
 **Status:** drafted  
 **Priority:** P0  
 **PR:** PR B — Routing  
-**Architecture:** [MODEL-ROUTING.md §5.3–5.5](../../../architecture/MODEL-ROUTING.md#53-runtime-model-first-failover-hubrs30193064-hubrs35103524-hubmodel_sizers187198)
+**Architecture:** [MODEL-ROUTING.md §5.3–5.5](../../../architecture/MODEL-ROUTING.md#53-runtime-model-first-failover-hubrs30193064-34443458-35103524-hubmodel_sizers187198)
 
 ## User Story
 
@@ -17,6 +17,8 @@ Depends on `D13-5` (`ProviderHub` wired to `ModelRoutingConfig` and `entry_canon
 
 - **Model-first failover in `ProviderHub` (`crates/tamma-providers/src/hub.rs:3019–3064`):**
   - Update `HubState::preferred()` so derived chains evaluate canonical-model slices in role order, keeping same-company subscription grouping **inside each canonical-model slice only**.
+- **`ContextTooSmall` sibling suppression scoping (`crates/tamma-providers/src/hub.rs:3444–3458`):**
+  - On derived chains, scope the `!plain.iter().any(...)` check in `too_small` (`hub.rs:3452–3458`) to candidates sharing the **same canonical model** as `cur.position`, so a larger-context sibling for model #1 (`claude-2` Opus) is not suppressed by model #2 (`claude-1` Sonnet) on the current account. Update `tests/weak_model_fallback.rs:819` (`issue_589_a_fitting_model_on_the_running_account_keeps_its_sibling_aside`) for legacy/scoped chains and add a derived-chain regression test.
 - **Recovered-sibling `advance` scoping (`crates/tamma-providers/src/hub.rs:3510–3524`):**
   - Restrict `sibling(d)` and `advance` in `hub.rs:3506–3524` to candidates sharing the **same canonical model** as `cur.position`, so a later sibling offering model #2 never excludes a recovered sibling offering model #1.
 - **Model sizing interaction (`crates/tamma-providers/src/hub/model_size.rs:187–198`):**
@@ -36,7 +38,9 @@ Depends on `D13-5` (`ProviderHub` wired to `ModelRoutingConfig` and `entry_canon
    - `antigravity` over threshold on Opus (with Neon under threshold on Antigravity) → `opencode` (Opus), **not** `antigravity` (Neon).
    - `opencode` Opus quota-out → `antigravity` (Neon) → `opencode` (Neon).
    - `claude` past threshold (95%) with `claude-msd` at 25% → `claude-msd` before `antigravity`/`opencode`.
-2. **D13-6.AC2 · Recovered-sibling `advance` scoped to same model (`hub.rs:3510–3524`).** When `claude-2` (Opus) hits quota, `claude-1` (Opus) has recovered at an earlier position, and `claude-3` appears later offering model #2 (Sonnet), failover selects recovered `claude-1` (Opus) — not `claude-3` (Sonnet) or third-party.
+2. **D13-6.AC2 · `ContextTooSmall` and recovered-sibling `advance` scoped to same model (`hub.rs:3444–3458, 3510–3524`).**
+   - When `claude-1` (Opus) fails `ContextTooSmall` and `claude-2` (Opus) has a larger context window while `claude-1` (Sonnet, model #2) also fits, failover selects `claude-2` (Opus) — not `claude-1` (Sonnet).
+   - When `claude-2` (Opus) hits quota, `claude-1` (Opus) has recovered at an earlier position, and `claude-3` appears later offering model #2 (Sonnet), failover selects recovered `claude-1` (Opus) — not `claude-3` (Sonnet) or third-party.
 3. **D13-6.AC3 · Model sizing obeys role precedence (`hub/model_size.rs:187–198`).** With Jev P3 in `DecisionMode::Act`, `Hint::apply` cannot replace the selected model with a model absent from the role's model list (and follows the confirmed Lawh precedence rule).
 4. **D13-6.AC4 · Context-window checks enforced on derived entries (`hub.rs:1439, 3310`).** A large prompt exceeding a derived third-party entry's `context_tokens` excludes that entry with `Exclusion::ContextTooSmall` instead of bypassing the check.
 5. **D13-6.AC5 · Canonical reviewer independence (`roles.rs:606–619, 801–841`).** Work authored on `claude` (`claude-opus-5-5`) reviewed on `antigravity` (`claude-opus-5-5-high`) or `opencode` (`opencode/claude-opus-5-5`) records `FreshSession` (never `CrossProvider`); `claude-fable-5-2` records `CrossModel`; `gemini-4-neon` or `gpt-6.2-astra` records `CrossProvider`. `reviewer_order` never injects unranked models.
@@ -45,6 +49,7 @@ Depends on `D13-5` (`ProviderHub` wired to `ModelRoutingConfig` and `entry_canon
 
 - End-to-end `ProviderHub::select` and `ProviderHub::run_turn` tests in `crates/tamma-providers/tests/model_routing_failover.rs` (running against the real wired hub from D13-5):
   - Full failover sequence including per-model Opus quota exhaustion on Antigravity while Neon remains available, and Antigravity Opus over-threshold while Neon is under threshold.
+  - `ContextTooSmall` sibling regression test (`hub.rs:3444–3458`): larger-context `claude-2` (Opus) beats `claude-1` (Sonnet) on a derived chain when `claude-1` (Opus) is too small; existing `tests/weak_model_fallback.rs:819` updated accordingly.
   - Recovered-sibling test (`hub.rs:3510–3524`): `claude-1` (Opus, recovered) is selected when `claude-2` (Opus) exhausts even though `claude-3` offers model #2 (Sonnet) later in the chain.
   - Model-sizing test (`hub/model_size.rs:187–198`): Jev P3 `Act` mode respects role model-order precedence and never swaps to an unranked model.
   - Context-window test: derived entry with small `config.context_tokens` is excluded with `ContextTooSmall`.
