@@ -288,6 +288,18 @@ async fn a_chat_request_gathers_requirements_on_tamma_ai_then_starts_the_issue_c
             args: json!({"definition_id": "adl.triage", "test_command": ["cargo", "test"]}),
         }],
     });
+    // At dial 0 (below 55), the orchestrator replies after proposing the start and wakes on
+    // the ask and approve waits, leaving them for the person instead of echoing the wake prompt
+    // (which carries the draft).
+    for _ in 0..4 {
+        chat.push(ChatReply {
+            models: Default::default(),
+            text: "Please review and answer.".into(),
+            provider_instance_id: None,
+            output_tokens: 1,
+            tool_calls: Vec::new(),
+        });
+    }
     let proposed = c
         .call("orc.chat", json!({"project_id": "shop", "text": REQUEST}))
         .await
@@ -390,8 +402,8 @@ async fn a_restart_at_each_wait_resumes_the_same_step_and_the_person_finishes_it
     assert_eq!(listed["runs"][0]["waiting_for_you"], true, "{listed}");
     answer(&mut c, &after).await;
 
-    // Full automation still leaves a Tamma AI approval to the person.
-    c.call("governance.dial.set", json!({"value": 100}))
+    // Below the acceptance-criteria level (55), a Tamma AI approval still waits for the person.
+    c.call("governance.dial.set", json!({"value": 50}))
         .await
         .unwrap();
     let approve = waiting_at(&mut c, "approve").await;

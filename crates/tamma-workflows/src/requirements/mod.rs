@@ -85,6 +85,8 @@ pub struct ReqWait {
     pub options: Vec<WaitChoice>,
     #[serde(default)]
     pub questions: Vec<ReqQuestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
     #[serde(default)]
     pub expires_at_ms: Option<i64>,
 }

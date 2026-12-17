@@ -51,6 +51,8 @@ pub const CHOICE_PROCEED: &str = "proceed";
 pub const CHOICE_ESCALATE: &str = "escalate";
 pub const CHOICE_APPROVE: &str = "approve";
 pub const CHOICE_CHANGE: &str = "change";
+/// The action catalog key governing requirements approval waits.
+pub const APPROVE_ACTION_KEY: &str = "doc.accept.acceptance_criteria";
 /// Every choice a requirements wait offers (`requirements.respond`). Desktop's shell checks
 /// the same list (`tests/shell_contract.rs` keeps the two equal).
 pub const CHOICES: &[&str] = &[
@@ -71,6 +73,8 @@ pub struct PendingWait {
     pub options: Vec<WaitChoice>,
     #[serde(default)]
     pub questions: Vec<ReqQuestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
     pub expires_at_ms: i64,
 }
 
@@ -164,6 +168,7 @@ impl State {
                 question: w.question.clone(),
                 options: w.options.clone(),
                 questions: w.questions.clone(),
+                action_key: w.action_key.clone(),
                 expires_at_ms: Some(w.expires_at_ms),
             });
         }
@@ -401,6 +406,7 @@ impl State {
                 WaitChoice::new(CHOICE_ESCALATE, "Hand it to a person"),
             ],
             questions,
+            action_key: None,
             expires_at_ms: self.expiry(now_ms),
         });
         self
@@ -419,6 +425,7 @@ impl State {
                 WaitChoice::new(CHOICE_CHANGE, "Ask for a change"),
             ],
             questions: Vec::new(),
+            action_key: Some(APPROVE_ACTION_KEY.into()),
             expires_at_ms: self.expiry(now_ms),
         });
         self

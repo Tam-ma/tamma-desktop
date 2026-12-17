@@ -1046,6 +1046,7 @@ impl State {
                 question: w.question.clone(),
                 options: w.options.clone(),
                 questions: Vec::new(),
+                action_key: None,
                 expires_at_ms: (w.expires_at_ms > 0).then_some(w.expires_at_ms),
             });
         }
@@ -2130,6 +2131,7 @@ impl State {
             question: truncate(&q, 4_000),
             options,
             questions: Vec::new(),
+            action_key: None,
             expires_at_ms: 0,
         });
         self
@@ -2344,6 +2346,7 @@ impl State {
             question: missing_tool::question(stage_label(&stage, false), t),
             options: missing_tool::options(t),
             questions: Vec::new(),
+            action_key: None,
             expires_at_ms: 0,
         });
         self
@@ -2551,6 +2554,7 @@ impl State {
                 WaitChoice::new(CHOICE_ABORT, "Stop the run"),
             ],
             questions: Vec::new(),
+            action_key: None,
             expires_at_ms,
         });
         self
@@ -2680,6 +2684,7 @@ impl State {
                 WaitChoice::new(CHOICE_ABORT, "Stop"),
             ],
             questions: Vec::new(),
+            action_key: None,
             expires_at_ms: 0,
         });
         self
@@ -2706,6 +2711,7 @@ impl State {
                 WaitChoice::new(CHOICE_ABORT, "Stop"),
             ],
             questions: Vec::new(),
+            action_key: None,
             expires_at_ms: 0,
         });
         self

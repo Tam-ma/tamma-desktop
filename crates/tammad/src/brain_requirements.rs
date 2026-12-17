@@ -231,6 +231,7 @@ pub(crate) fn wait(a: &AwaitHumanDirective) -> ReqWait {
             .map(|o| WaitChoice::new(&o.id, &o.label))
             .collect(),
         questions: questions(&a.questions),
+        action_key: a.action_key.clone(),
         expires_at_ms: (a.expires_at_ms > 0)
             .then(|| i64::try_from(a.expires_at_ms).ok())
             .flatten(),
@@ -250,6 +251,7 @@ fn active_wait(a: &ActiveWait) -> ReqWait {
             .map(|o| WaitChoice::new(&o.id, &o.label))
             .collect(),
         questions: questions(&a.questions),
+        action_key: a.action_key.clone(),
         expires_at_ms: a
             .expires_at_ms
             .filter(|v| *v > 0)
@@ -508,8 +510,21 @@ mod tests {
             panic!("await")
         };
         assert_eq!(w.kind, "question");
+        assert_eq!(w.action_key, None);
         assert_eq!(w.questions[0].id, "r1q1");
         assert_eq!(w.expires_at_ms, Some(9));
+        let d: Decision = serde_json::from_value(json!({"kind": "await_human", "body": {
+            "wait_id": "w2", "step_seq": 4, "stage_id": "approve", "kind": "plan_decision",
+            "question": "Approve?", "options": [{"id": "approve", "label": "Approve"}],
+            "action_key": "doc.accept.acceptance_criteria", "expires_at_ms": 0}}))
+        .unwrap();
+        let ReqDecision::Await(w) = decision(d) else {
+            panic!("await")
+        };
+        assert_eq!(
+            w.action_key.as_deref(),
+            Some("doc.accept.acceptance_criteria")
+        );
         let d: Decision = serde_json::from_value(json!({"kind": "complete", "body": {
             "run_id": "run-1", "steps_executed": 5, "receipt_chain_hash": "c",
             "document": {"kind": "other", "sha256": "b", "byte_len": 2}, "assumed": true,

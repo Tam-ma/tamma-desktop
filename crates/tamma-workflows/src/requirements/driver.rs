@@ -479,7 +479,8 @@ pub(crate) struct ApprovedRequirements {
     /// The document: what is built, the acceptance criteria, what is out of scope and the
     /// assumptions.
     pub document: String,
-    /// `automation` when the automation level approved it; the person otherwise.
+    /// `orchestrator` (or legacy `automation`) when approved on the person's behalf; the person
+    /// otherwise.
     pub approved_by: Option<String>,
     /// The questions asked while the requirements were gathered and the person's answers
     /// (empty when none were asked).
@@ -508,13 +509,21 @@ impl ApprovedRequirements {
         })
     }
 
+    fn approval_line(&self) -> &'static str {
+        match self.approved_by.as_deref() {
+            Some(crate::orc::asks::BY) => {
+                "Approved by the orchestrator (automation level, not read by the person)."
+            }
+            Some("automation") => {
+                "Approved by the person's automation level, not read by the person."
+            }
+            _ => "Approved by the person.",
+        }
+    }
+
     /// The document as text, headed by who approved it (the body of [`Self::agent_input`]).
     pub(crate) fn text(&self) -> String {
-        let by = if self.approved_by.as_deref() == Some("automation") {
-            "Approved by the person's automation level, not read by the person."
-        } else {
-            "Approved by the person."
-        };
+        let by = self.approval_line();
         format!(
             "Approved requirements and acceptance criteria. {by} Plan and build to them; the reviews check the work against them. Name each acceptance criterion's id (AC-n) in the test that covers it.{}\n\n{}",
             self.open_points_rule(),
@@ -542,11 +551,7 @@ impl ApprovedRequirements {
 
     /// The document as a stage input (`acceptance-criteria`), headed by who approved it.
     pub(crate) fn agent_input(&self) -> crate::ports::AgentInput {
-        let by = if self.approved_by.as_deref() == Some("automation") {
-            "Approved by the person's automation level, not read by the person."
-        } else {
-            "Approved by the person."
-        };
+        let by = self.approval_line();
         crate::ports::AgentInput {
             document_id: self.input_id(),
             document_type: DocumentTypeKey::AcceptanceCriteria,
@@ -1422,9 +1427,13 @@ impl Workflows {
                     let questions = w.questions.len();
                     let wait_id = w.wait_id.clone();
                     let kind = w.kind.clone();
+                    let wait_action_key = w.action_key.clone();
                     row.wait = Some(w);
-                    // A server run's wait is answered by the person only: automation approves
-                    // local runs, never a Tamma AI wait, and never a document that settles
+                    // Both Local and Brain approval waits follow the automation level of the
+                    // action the wait names (e.g. `doc.accept.acceptance_criteria`); a wait
+                    // that names no action keeps asking the person. At or above the level, the
+                    // orchestrator approves on the person's behalf; below the level, it
+                    // escalates to the person. Never auto-approve a document that settles
                     // anything by assumption, whether in place of an answer or on the writer's
                     // own reading: the person sees those (unless they chose to skip questions).
                     let assumes = row.assumed
@@ -1453,15 +1462,19 @@ impl Workflows {
                     };
                     let late = unwritten && late_used < u64::from(MAX_LATE_CHANGES);
                     let automated = !unwritten
-                        && row.engine == "local"
                         && row.stage == APPROVE
                         && !on_assumptions
-                        && crate::policy::decide(tx, &DocumentTypeKey::AcceptanceCriteria.action_key())?.automated;
+                        && wait_action_key
+                            .as_deref()
+                            .filter(|k| !k.trim().is_empty())
+                            .map(|k| Ok::<bool, WorkflowError>(crate::policy::decide(tx, k)?.automated))
+                            .transpose()?
+                            .unwrap_or(false);
                     if fresh {
                         let note: String = if late {
-                            "Your message arrived after Tamma wrote the requirements; Tamma writes them again with it.".into()
+                            "Your message arrived after the requirements were written; they are being written again with it.".into()
                         } else if unwritten {
-                            "Tamma wrote the requirements, but a message you sent while it wrote them may be missing. Check them, then approve the requirements or ask for a change.".into()
+                            "The requirements have been written, but a message you sent while they were being written may be missing. Check them, then approve the requirements or ask for a change.".into()
                         } else if row.stage == ASK {
                             if questions == 1 {
                                 format!("Tamma has a question before planning (round {}).", row.round)
@@ -1469,11 +1482,11 @@ impl Workflows {
                                 format!("Tamma has {questions} questions before planning (round {}).", row.round)
                             }
                         } else if automated {
-                            "Tamma wrote the requirements; your automation level approves them.".into()
+                            "The requirements have been written; your automation level approves them.".into()
                         } else if on_assumptions {
-                            "Tamma wrote the requirements with assumptions for you to check. Check them, then approve the requirements or ask for a change.".into()
+                            "The requirements have been written with assumptions for you to check. Check them, then approve the requirements or ask for a change.".into()
                         } else {
-                            "Tamma wrote the requirements. Approve them or ask for a change.".into()
+                            "The requirements have been written. Approve them or ask for a change.".into()
                         };
                         // The Orchestrator's run asks the Orchestrator first: no card and no
                         // note reach the person unless it gives them the question.
@@ -1522,10 +1535,20 @@ impl Workflows {
                         row.phase = phase::RESPOND.into();
                         row.pending_choice = Some(policy::CHOICE_APPROVE.into());
                         row.choice_at_ms = Some(now_ms);
-                        row.answered_by = Some("automation".into());
+                        row.answered_by = Some(crate::orc::asks::BY.into());
                         // No computer answered this round; an earlier person's device is stale.
                         row.answered_on_device_id = None;
-                        event(tx, "REQUIREMENTS.RUN.ANSWERED", &row, json!({"waitId": wait_id, "choice": policy::CHOICE_APPROVE, "answeredBy": "automation", "answers": 0}))?;
+                        event(
+                            tx,
+                            "REQUIREMENTS.RUN.ANSWERED",
+                            &row,
+                            json!({
+                                "waitId": wait_id,
+                                "choice": policy::CHOICE_APPROVE,
+                                "answeredBy": crate::orc::asks::BY,
+                                "answers": 0
+                            }),
+                        )?;
                     }
                 }
                 ReqDecision::Complete { document, assumed, next_workflow_id } => {
@@ -1869,8 +1892,7 @@ impl Workflows {
         note: &str,
         now: &str,
     ) -> Result<bool> {
-        // A Tamma AI run's wait is answered by the person only.
-        let Some(wait) = row.wait.as_ref().filter(|_| row.engine == "local") else {
+        let Some(wait) = row.wait.as_ref() else {
             return Ok(false);
         };
         let Some(wf) =
@@ -1979,10 +2001,14 @@ impl Workflows {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
             if automated_only && choice == policy::CHOICE_APPROVE {
-                crate::orc::asks::person_only(
-                    tx,
-                    &DocumentTypeKey::AcceptanceCriteria.action_key(),
-                )?;
+                match wait.action_key.as_deref().filter(|k| !k.trim().is_empty()) {
+                    Some(key) => crate::orc::asks::person_only(tx, key)?,
+                    None => {
+                        return Err(WorkflowError::invalid(
+                            "This approval names no action key, so only the person can approve it.",
+                        ));
+                    }
+                }
             }
             if choice == policy::CHOICE_ANSWER && answers.is_empty() && note.is_none() {
                 return Err(WorkflowError::invalid("Answer at least one question."));

@@ -1095,6 +1095,7 @@ impl DevBackend for RecoveryDevBackend {
                         },
                     ],
                     questions: Vec::new(),
+                    action_key: None,
                     expires_at_ms: None,
                     reason_code: Some("blocked".into()),
                 }),

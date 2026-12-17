@@ -1892,13 +1892,20 @@ fn req_wait(r: &mut ReqRun, run_id: &str, stage: &str, questions: Vec<Value>) ->
     r.waiting = Some((wait_id.clone(), stage.to_owned(), questions.clone()));
     r.wait_expires_at_ms = now_ms() + 86_400_000;
     let token = req_mint(r, run_id);
-    req_ok(
-        token,
-        json!({"kind": "await_human", "body": {
-            "wait_id": wait_id, "step_seq": r.step_seq + 1, "stage_id": stage, "kind": kind,
-            "question": question, "options": options, "questions": questions,
-            "expires_at_ms": r.wait_expires_at_ms}}),
-    )
+    let mut body = json!({
+        "wait_id": wait_id,
+        "step_seq": r.step_seq + 1,
+        "stage_id": stage,
+        "kind": kind,
+        "question": question,
+        "options": options,
+        "questions": questions,
+        "expires_at_ms": r.wait_expires_at_ms,
+    });
+    if stage == "approve" {
+        body["action_key"] = json!("doc.accept.acceptance_criteria");
+    }
+    req_ok(token, json!({"kind": "await_human", "body": body}))
 }
 
 fn requirements_start(ctx: &Ctx, st: &mut State, body: &Value, v2: bool) -> (u16, Value) {

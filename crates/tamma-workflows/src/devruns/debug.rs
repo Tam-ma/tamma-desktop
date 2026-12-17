@@ -435,6 +435,7 @@ impl State {
                 question: w.question.clone(),
                 options: w.options.clone(),
                 questions: w.questions.clone(),
+                action_key: None,
                 expires_at_ms: (w.expires_at_ms > 0).then_some(w.expires_at_ms),
             });
         }
@@ -1000,6 +1001,7 @@ impl State {
             question,
             options,
             questions,
+            action_key: None,
             expires_at_ms,
         });
     }

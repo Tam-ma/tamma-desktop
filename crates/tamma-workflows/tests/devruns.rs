@@ -8967,6 +8967,7 @@ fn file_issue_approval(step_seq: u32) -> tamma_workflows::devruns::DevDecision {
         question: "File the issue \"Tech debt: self-review findings sum_order\"?".into(),
         options: choices.to_vec(),
         questions: Vec::new(),
+        action_key: None,
         expires_at_ms: None,
     })
 }
