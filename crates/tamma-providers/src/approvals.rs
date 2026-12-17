@@ -211,6 +211,11 @@ pub struct ReadPolicy {
     /// backends that do not remap `/tmp` (such as macOS Seatbelt) keep literal `/tmp` outside.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private_tmp_mounted: bool,
+    /// Optional tighter walk cap for latency-bounded classification paths (such as held
+    /// out-of-allowlist rules checks that must complete within 100 ms). `None` uses the
+    /// matcher's default 150 ms budget.
+    #[serde(skip)]
+    pub walk_cap: Option<std::time::Duration>,
     /// The turn is a workflow step's (research, plan, implement, a review, a coding or debug
     /// step, a requirements step), never the Orchestrator's chat or a person's own turn. An
     /// agent putting itself to sleep there is never right (supervisor's ruling): a wake-up or
@@ -547,6 +552,9 @@ impl ReadPolicy {
         );
         if let Some(sr) = &tamma_endpoints.state_root {
             match_ctx = match_ctx.with_state_root(sr);
+        }
+        if let Some(cap) = self.walk_cap {
+            match_ctx = match_ctx.with_walk_cap(cap);
         }
 
         let mut shape_parts: Vec<PartDecision> = Vec::new();
@@ -896,18 +904,43 @@ impl ReadPolicy {
                         false,
                     )
                 } else {
-                    let raw_path = eff_req.input["file_path"].as_str().unwrap_or("");
+                    let mut paths: Vec<&str> = Vec::new();
+                    if let Some(p) = eff_req.input["file_path"].as_str() {
+                        paths.push(p);
+                    }
+                    if let Some(edits) = eff_req.input["edits"].as_array() {
+                        for edit in edits {
+                            if let Some(p) =
+                                edit["file_path"].as_str().or_else(|| edit["path"].as_str())
+                            {
+                                if !paths.contains(&p) {
+                                    paths.push(p);
+                                }
+                            }
+                        }
+                    }
                     let protected_dep = canonical_root
                         .as_ref()
                         .zip(validated_cwd.as_ref())
-                        .is_some_and(|(r, cwd)| targets_protected_dep_path(r, cwd, raw_path));
-                    let cls = classify_call(
-                        matrix,
-                        &match_ctx,
-                        &ToolCall::Edit {
-                            path: raw_path.to_owned(),
-                        },
-                    );
+                        .is_some_and(|(r, cwd)| {
+                            paths.iter().any(|p| targets_protected_dep_path(r, cwd, p))
+                        });
+                    let cls = if paths.len() > 1 {
+                        let calls: Vec<ToolCall> = paths
+                            .into_iter()
+                            .map(|p| ToolCall::Edit { path: p.to_owned() })
+                            .collect();
+                        classify_step(matrix, &match_ctx, &calls)
+                    } else {
+                        let raw_path = paths.first().copied().unwrap_or("");
+                        classify_call(
+                            matrix,
+                            &match_ctx,
+                            &ToolCall::Edit {
+                                path: raw_path.to_owned(),
+                            },
+                        )
+                    };
                     (cls, protected_dep)
                 };
                 // Only raise level (never lower `fs.write.outside` 101 to 85!).
@@ -2664,6 +2697,9 @@ impl ReadPolicy {
         );
         if let Some(sr) = &tamma_endpoints.state_root {
             ctx = ctx.with_state_root(sr);
+        }
+        if let Some(cap) = self.walk_cap {
+            ctx = ctx.with_walk_cap(cap);
         }
         if crate::run_ports::mentions_loopback(command)
             || command.contains("curl")

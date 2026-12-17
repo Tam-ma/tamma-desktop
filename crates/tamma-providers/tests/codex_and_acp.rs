@@ -1548,7 +1548,21 @@ fn acp_fs_read_text_file_is_confined_to_the_workspace() {
         a.wait_eof();
     })]);
     let driver = acp(DriverKind::Antigravity, &launcher);
-    driver.run_turn(&f.ctx, &turn("", "read")).unwrap();
+    // `fs/read_text_file` routes through `exec.decide` (including sensitive-file checks);
+    // attach an allow-all handler here to isolate confinement testing.
+    struct AllowAllReads;
+    impl tamma_providers::driver::ApprovalHandler for AllowAllReads {
+        fn decide(
+            &self,
+            _req: &tamma_providers::driver::ApprovalRequest,
+        ) -> tamma_providers::driver::ApprovalDecision {
+            tamma_providers::driver::ApprovalDecision::AllowOnce
+        }
+    }
+    let exec = TurnExecutionContext::default().with_approvals(Arc::new(AllowAllReads));
+    driver
+        .run_turn_streaming(&f.ctx, &turn("", "read"), &exec)
+        .unwrap();
     drop(driver);
     launcher.join();
 
@@ -1954,9 +1968,10 @@ fn codex_exec_fails_closed_while_app_server_advertises_allowlist_enforcement() {
         let driver = codex(&launcher);
         let caps = driver.capabilities(&f.ctx);
         assert!(caps.enforces_tool_allowlist, "{transport}");
+        assert!(caps.tool_allowlist_requires_read, "{transport}");
         assert!(!caps.enforces_max_turns, "{transport}");
         assert!(caps.satisfies(Some(&["read".into()]), Some(24)));
-        assert!(caps.satisfies(Some(&[]), None));
+        assert!(!caps.satisfies(Some(&[]), None));
         assert!(caps.satisfies(None, Some(24)));
     }
     // `codex exec` has no approval channel: tool-restricted turns fail closed before launching.

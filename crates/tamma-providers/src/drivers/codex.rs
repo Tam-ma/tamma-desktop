@@ -1425,6 +1425,65 @@ enum Acquire {
     NoAppServer(ProviderError),
 }
 
+/// Codex built-in tool features that execute without an app-server approval RPC and must be
+/// disabled on every tool-restricted turn (`allowed_tools.is_some()`).
+const RESTRICTED_DISABLED_CODEX_FEATURES: &[&str] = &[
+    "features.multi_agent",
+    "features.multi_agent_v2",
+    "features.apps",
+    "features.browser_use",
+    "features.computer_use",
+    "features.image_generation",
+    "features.plugins",
+    "features.in_app_browser",
+    "features.js_repl",
+];
+
+/// Reads user-configured `[mcp_servers.<name>]` keys from the Codex home's `config.toml` so a
+/// restricted turn can disable every server explicitly (`mcp_servers.<name>.enabled = false`).
+/// Returns `Err` if `config.toml` exists but cannot be read or parsed (fail closed).
+fn codex_home_mcp_server_names(ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
+    let codex_home = ctx
+        .env
+        .get("CODEX_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            ctx.env
+                .get("HOME")
+                .filter(|s| !s.is_empty())
+                .map(|h| PathBuf::from(h).join(".codex"))
+        });
+    let Some(home) = codex_home else {
+        return Ok(Vec::new());
+    };
+    let path = home.join("config.toml");
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(ProviderError::new(
+                ErrorKind::Unsupported,
+                format!("cannot read Codex config.toml to disable MCP servers on a restricted turn: {e}"),
+            ));
+        }
+    };
+    let parsed: toml::Value = toml::from_str(&raw).map_err(|e| {
+        ProviderError::new(
+            ErrorKind::Unsupported,
+            format!(
+                "cannot parse Codex config.toml to disable MCP servers on a restricted turn: {e}"
+            ),
+        )
+    })?;
+    let names = parsed
+        .get("mcp_servers")
+        .and_then(toml::Value::as_table)
+        .map(|tbl| tbl.keys().cloned().collect())
+        .unwrap_or_default();
+    Ok(names)
+}
+
 impl CodexDriver {
     pub fn new() -> Self {
         CodexDriver {
@@ -1550,6 +1609,7 @@ impl CodexDriver {
         self.pool.put(slot, conn);
     }
 
+    #[cfg(test)]
     pub(crate) fn thread_params(
         ctx: &DriverContext,
         model: &str,
@@ -1558,11 +1618,35 @@ impl CodexDriver {
         no_native_agents: bool,
         allowed_tools: Option<&[String]>,
     ) -> Value {
-        let read_only =
-            allowed_tools.is_some_and(|tools| !crate::tool_allowlist::allows_write(tools));
-        // Restricted turns always use `"untrusted"` approvalPolicy so Codex asks Tamma before
-        // running untrusted commands or file edits, regardless of `config.approval_policy`.
-        let approval_policy = if allowed_tools.is_some() {
+        Self::thread_params_with_disabled_mcp(
+            ctx,
+            model,
+            servers,
+            options,
+            no_native_agents,
+            allowed_tools,
+            &[],
+        )
+    }
+
+    pub(crate) fn thread_params_with_disabled_mcp(
+        ctx: &DriverContext,
+        model: &str,
+        servers: &[McpServerSpec],
+        options: Option<&TurnOptions>,
+        no_native_agents: bool,
+        allowed_tools: Option<&[String]>,
+        disabled_user_mcp: &[String],
+    ) -> Value {
+        let restricted = allowed_tools.is_some();
+        // Only enter native `read-only` sandbox when the step permits neither writes nor shell
+        // execution (`plan`, `review`). `readRun` steps (e.g. running tests) need the workspace
+        // sandbox so build caches/test outputs succeed while Desktop's gate blocks disallowed edits.
+        let strictly_read_only =
+            allowed_tools.is_some_and(crate::tool_allowlist::is_strictly_read_only);
+        // Restricted turns always use `"untrusted"` approvalPolicy and route approvals directly
+        // to the client (`approvalsReviewer: "user"`, never `auto_review`).
+        let approval_policy = if restricted {
             "untrusted".to_owned()
         } else {
             Self::approval_policy(&ctx.instance)
@@ -1571,13 +1655,32 @@ impl CodexDriver {
             "model": (!model.is_empty()).then_some(model),
             "approvalPolicy": approval_policy,
         });
+        if restricted {
+            p["approvalsReviewer"] = json!("user");
+        }
         if let Some(cwd) = &ctx.cwd {
             p["cwd"] = json!(cwd.to_string_lossy());
         }
-        let mut config = codex_mcp_config(servers);
-        if read_only {
-            // Native read-only sandbox (defense in depth): never start a read-only step with
-            // `workspace-write` or the shared-folder `:workspace` profile.
+        // On a restricted turn, never inject MCP servers (Codex `mcpToolCall` runs without an
+        // app-server approval RPC) and disable web search, sub-agents, apps, and user-configured
+        // MCP servers from `CODEX_HOME/config.toml`.
+        let mut config = if restricted {
+            Map::new()
+        } else {
+            codex_mcp_config(servers)
+        };
+        if restricted {
+            config.insert("web_search".into(), json!("disabled"));
+            for feature in RESTRICTED_DISABLED_CODEX_FEATURES {
+                config.insert((*feature).into(), json!(false));
+            }
+            for name in disabled_user_mcp {
+                config.insert(format!("mcp_servers.{name}.enabled"), json!(false));
+            }
+        }
+        if strictly_read_only {
+            // Native read-only sandbox (defense in depth): never start a strictly read-only step
+            // with `workspace-write` or the shared-folder `:workspace` profile.
             p["sandbox"] = json!(READ_ONLY_SANDBOX);
         } else if ctx.instance.account_home != crate::registry::AccountHome::Isolated {
             // On the person's own Codex folder, its `config.toml` must not loosen the sandbox (for
@@ -1620,13 +1723,19 @@ impl CodexDriver {
         servers: &[McpServerSpec],
         exec: &TurnExecutionContext,
     ) -> Result<(String, Option<String>), ProviderError> {
-        let mut params = Self::thread_params(
+        let disabled_user_mcp = if req.allowed_tools.is_some() {
+            codex_home_mcp_server_names(ctx)?
+        } else {
+            Vec::new()
+        };
+        let mut params = Self::thread_params_with_disabled_mcp(
             ctx,
             model,
             servers,
             req.options.as_ref(),
             req.no_native_agents,
             req.allowed_tools.as_deref(),
+            &disabled_user_mcp,
         );
         let method = match req.native_thread_id.as_deref() {
             Some(id) => {
@@ -1718,7 +1827,8 @@ impl CodexDriver {
         }
         if let Some(tools) = req.allowed_tools.as_deref() {
             turn_params["approvalPolicy"] = json!("untrusted");
-            if !crate::tool_allowlist::allows_write(tools) {
+            turn_params["approvalsReviewer"] = json!("user");
+            if crate::tool_allowlist::is_strictly_read_only(tools) {
                 turn_params["sandboxPolicy"] = json!({
                     "type": "readOnly",
                     "networkAccess": false,
@@ -1946,6 +2056,13 @@ impl CodexDriver {
             return Err(ProviderError::unsupported(
                 "forking requires a native session to fork from",
             ));
+        }
+        if let Some(tools) = req.allowed_tools.as_deref() {
+            if !crate::tool_allowlist::allows_read(tools) {
+                return Err(ProviderError::unsupported(
+                    "Codex app-server cannot enforce a zero-read tool allowlist (built-in safe read commands run without approval)",
+                ));
+            }
         }
         validate_servers(&merge_servers(&ctx.mcp_servers, &req.mcp_servers))?;
         for attempt in 0..2 {
@@ -2292,6 +2409,7 @@ impl ProviderDriver for CodexDriver {
                 c.usage_probe = true;
                 c.model_discovery = true;
                 c.enforces_tool_allowlist = true;
+                c.tool_allowlist_requires_read = true;
                 c.notes.push(if t == CodexTransport::Auto {
                     "transport: persistent codex app-server (exec fallback when unavailable and unrestricted)"
                         .into()
@@ -2299,7 +2417,7 @@ impl ProviderDriver for CodexDriver {
                     "transport: persistent codex app-server".into()
                 });
                 c.notes.push(
-                    "tool allowlist enforced via app-server approvals and read-only sandbox on non-write steps"
+                    "tool allowlist enforced via app-server approvals (approvalsReviewer=user, MCP/web_search/collab/apps disabled, read-only sandbox on strictly read-only steps; zero-read allowlists fail closed)"
                         .into(),
                 );
                 c

@@ -173,6 +173,7 @@ fn default_caps() -> Capabilities {
         quiet_health: true,
         enforces_tool_allowlist: true,
         tool_allowlist_empty_only: false,
+        tool_allowlist_requires_read: false,
         enforces_max_turns: true,
         supports_command_sandbox: false,
         notes: vec!["deterministic scripted shim".into()],

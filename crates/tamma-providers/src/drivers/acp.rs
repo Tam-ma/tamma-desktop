@@ -616,7 +616,29 @@ pub struct AcpDriver {
     clock: Arc<dyn crate::clock::Clock>,
 }
 
+/// ACP registry agent slugs verified to gate every operation via `session/request_permission`
+/// in `default` mode and advertise a read-only/`plan` mode for strictly read-only turns.
+///
+/// Verified via protocol handshake + tool-gating tests:
+/// - `antigravity` (`DriverKind::Antigravity`, `agy acp`): `default` mode asks before edits and
+///   commands via `session/request_permission`, advertises `plan` mode, and `fs/read_text_file`
+///   is gated pre-execution through `exec.decide`.
+/// - `kimi-code` (`kimi acp`): `default` mode uses manual approvals via
+///   `session/request_permission`, advertises `plan` mode, and `fs/read_text_file` is gated
+///   pre-execution through `exec.decide`.
+///
+/// Any unverified `acpRegistry:*` agent stays `enforces_tool_allowlist = false` (fail closed).
+const VERIFIED_ALLOWLIST_ACP_SLUGS: &[&str] = &["kimi-code"];
+
 impl AcpDriver {
+    /// Whether this ACP agent is in the verified pre-execution permission-gating allowlist.
+    fn is_verified_allowlist_agent(&self) -> bool {
+        match &self.kind {
+            DriverKind::Antigravity => true,
+            DriverKind::AcpRegistry(slug) => VERIFIED_ALLOWLIST_ACP_SLUGS.contains(&slug.as_str()),
+            _ => false,
+        }
+    }
     /// `kind` should be [`DriverKind::Antigravity`] or [`DriverKind::AcpRegistry`]; any other
     /// kind reports no structured turns.
     pub fn new(kind: DriverKind) -> Self {
@@ -938,8 +960,19 @@ impl AcpDriver {
         cwd: &Path,
         exec: &TurnExecutionContext,
     ) -> Result<(String, Option<String>), ProviderError> {
-        let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
-        validate_servers(&servers)?;
+        if req.allowed_tools.is_some() && !self.is_verified_allowlist_agent() {
+            return Err(ProviderError::unsupported(format!(
+                "`{}` is not in the verified ACP permission-gating allowlist for tool-restricted turns",
+                self.kind,
+            )));
+        }
+        let servers = if req.allowed_tools.is_some() {
+            Vec::new()
+        } else {
+            let s = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
+            validate_servers(&s)?;
+            s
+        };
         let mcp = acp_mcp_servers(&servers);
         let cwd_s = cwd.to_string_lossy().into_owned();
         let model = (!req.model.is_empty())
@@ -963,7 +996,11 @@ impl AcpDriver {
             .and_then(Value::as_bool)
             == Some(true);
         let (session_id, opened) = match resume {
-            Some(id) if req.mcp_servers.is_empty() && conn.sessions.contains(id) => {
+            Some(id)
+                if req.mcp_servers.is_empty()
+                    && req.allowed_tools.is_none()
+                    && conn.sessions.contains(id) =>
+            {
                 (id.to_owned(), Value::Null)
             }
             Some(id) if can_load => {
@@ -1035,24 +1072,51 @@ impl AcpDriver {
                 }
             }
         }
-        // Native read-only defense in depth: if the session advertises a read-only/plan mode and
-        // the turn's allowlist permits no writes, switch into it before prompting.
-        if req
-            .allowed_tools
-            .as_deref()
-            .is_some_and(|tools| !crate::tool_allowlist::allows_write(tools))
-        {
-            if let Some(mode_id) = advertised_read_only_mode(&opened) {
-                let current = opened
-                    .pointer("/modes/currentModeId")
-                    .and_then(Value::as_str);
+        // Mode enforcement on restricted turns:
+        // - Strictly read-only turns (no writes AND no shell/run) MUST enter an advertised
+        //   read-only/`plan` mode; if none is advertised or `session/set_mode` fails, fail closed.
+        // - Turns that allow shell execution (`readRun` / write steps) MUST NOT enter `plan` mode
+        //   (e.g. Kimi `plan` forbids all tool execution); if the session opened in an auto-approve
+        //   mode (`auto` / `yolo` / `accept-edits`), switch back to `default` (fail closed on error)
+        //   so manual `session/request_permission` gating stays active.
+        if let Some(tools) = req.allowed_tools.as_deref() {
+            let current = opened
+                .pointer("/modes/currentModeId")
+                .and_then(Value::as_str);
+            if crate::tool_allowlist::is_strictly_read_only(tools) {
+                let Some(mode_id) = advertised_read_only_mode(&opened) else {
+                    return Err(ProviderError::unsupported(format!(
+                        "`{}` did not advertise a read-only/plan mode for this strictly read-only turn",
+                        self.kind,
+                    )));
+                };
                 if current != Some(mode_id.as_str()) {
-                    let _ = call(
+                    call(
                         conn,
                         "session/set_mode",
                         json!({"sessionId": session_id, "modeId": mode_id}),
-                    );
+                    )
+                    .map_err(|e| {
+                        ProviderError::unsupported(format!(
+                            "`{}` failed to enter read-only/plan mode `{mode_id}`: {}",
+                            self.kind, e.message,
+                        ))
+                    })?;
                 }
+            } else if matches!(current, Some("auto" | "yolo" | "accept-edits")) {
+                call(
+                    conn,
+                    "session/set_mode",
+                    json!({"sessionId": session_id, "modeId": "default"}),
+                )
+                .map_err(|e| {
+                    ProviderError::unsupported(format!(
+                        "`{}` failed to switch from `{}` to manual approval mode `default`: {}",
+                        self.kind,
+                        current.unwrap_or_default(),
+                        e.message,
+                    ))
+                })?;
             }
         }
         Ok((session_id, effective_model))
@@ -1118,35 +1182,30 @@ impl AcpDriver {
                 let path = str_at(params, "path").unwrap_or_default();
                 let line = params.get("line").and_then(Value::as_u64);
                 let limit = params.get("limit").and_then(Value::as_u64);
-                if let Some(allowed) = allowed_tools {
-                    let read_req = ApprovalRequest {
-                        request_id: match id {
-                            Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        },
-                        tool_name: "read: fs/read_text_file".into(),
-                        input: json!({ "path": path }),
-                        tool_use_id: None,
-                        suggestions: None,
-                        tool_set: Some(crate::tool_actions::ToolSet::Acp),
-                    };
-                    if !crate::tool_allowlist::permits(
-                        allowed,
-                        &read_req.tool_name,
-                        &crate::tool_allowlist::ToolCategory::Read,
-                    ) {
-                        let violation = crate::tool_allowlist::AllowlistViolation {
-                            tool_name: "read".into(),
-                            category: crate::tool_allowlist::ToolCategory::Read,
-                            allowed_tools: allowed.to_vec(),
-                        };
-                        if let ApprovalDecision::Deny { reason } =
-                            exec.decide_outside_allowlist(&read_req, &violation)
-                        {
-                            conn.respond_error(id, INVALID_PARAMS, &reason);
-                            return;
-                        }
-                    }
+                let foreign = str_at(params, "sessionId").is_some_and(|s| s != st.session_id);
+                let read_req = ApprovalRequest {
+                    request_id: match id {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    },
+                    tool_name: "read: fs/read_text_file".into(),
+                    input: json!({ "path": path }),
+                    tool_use_id: None,
+                    suggestions: None,
+                    tool_set: Some(crate::tool_actions::ToolSet::Acp),
+                };
+                exec.sink
+                    .on_event(TurnEvent::ApprovalRequested(read_req.clone()));
+                // Route every `fs/read_text_file` through the same allowlist + `exec.decide`
+                // gate as other reads (including sensitive-file checks such as `.env` / secrets).
+                let decision = if cancelling || foreign {
+                    ApprovalDecision::deny("the turn is being cancelled")
+                } else {
+                    crate::tool_allowlist::decide(exec, allowed_tools, Some(cwd), &read_req)
+                };
+                if let ApprovalDecision::Deny { reason } = decision {
+                    conn.respond_error(id, INVALID_PARAMS, &reason);
+                    return;
                 }
                 match read_text_file_confined(cwd, path, line, limit) {
                     Ok(content) => {
@@ -1827,11 +1886,18 @@ impl ProviderDriver for AcpDriver {
         c.native_fork = false;
         c.native_rollback = false;
         c.cancellation = true;
-        c.enforces_tool_allowlist = true;
-        c.notes.push(
-            "tool allowlist enforced via ACP session/request_permission (plus read-only mode when advertised)"
-                .into(),
-        );
+        c.enforces_tool_allowlist = self.is_verified_allowlist_agent();
+        if c.enforces_tool_allowlist {
+            c.notes.push(
+                "tool allowlist enforced via verified ACP session/request_permission + fs/read_text_file gate (and mandatory read-only/plan mode on strictly read-only turns)"
+                    .into(),
+            );
+        } else {
+            c.notes.push(
+                "unverified ACP registry agent: enforces_tool_allowlist stays false (fail closed)"
+                    .into(),
+            );
+        }
         c.notes
             .push("transport: persistent ACP stdio (JSON-RPC 2.0)".into());
         c.notes
@@ -2022,6 +2088,15 @@ impl ProviderDriver for AcpDriver {
             crate::driver::validate_restrictions(req.allowed_tools.as_deref(), req.max_turns)
         {
             return finish_turn(exec, Err(e));
+        }
+        if req.allowed_tools.is_some() && !self.is_verified_allowlist_agent() {
+            return finish_turn(
+                exec,
+                Err(ProviderError::unsupported(format!(
+                    "`{}` is not in the verified ACP permission-gating allowlist for tool-restricted turns",
+                    self.kind,
+                ))),
+            );
         }
         if exec.cancel.is_cancelled() {
             return finish_turn(

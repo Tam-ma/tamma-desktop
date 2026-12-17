@@ -9071,7 +9071,11 @@ impl ProviderHub {
                     mcp_servers: spec.mcp_servers.clone(),
                     fork_session: false,
                     allowed_tools: spec.allowed_tools.clone(),
-                    max_turns: spec.max_turns,
+                    max_turns: if caps.enforces_max_turns {
+                        spec.max_turns
+                    } else {
+                        None
+                    },
                     options,
                     no_native_agents: spec.role.as_deref() == Some(ORCHESTRATOR_ROLE),
                     own_mcp_only: crate::roles::work_role_id(spec.role.as_deref()) != "chat",

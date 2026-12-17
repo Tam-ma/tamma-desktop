@@ -109,6 +109,10 @@ impl Agent {
         self.emit(json!({"id": req["id"], "result": result}));
     }
 
+    fn reply_error(&self, req: &Value, code: i64, message: &str) {
+        self.emit(json!({"id": req["id"], "error": {"code": code, "message": message}}));
+    }
+
     fn notify(&self, method: &str, params: Value) {
         self.emit(json!({"method": method, "params": params}));
     }
@@ -575,9 +579,21 @@ fn acp_empty_allowlist_denies_fs_read_text_file() {
             json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": false}}),
         );
         let new = a.expect("session/new");
-        a.reply(&new, json!({"sessionId": "s-1"}));
+        a.reply(
+            &new,
+            json!({
+                "sessionId": "s-1",
+                "modes": {
+                    "currentModeId": "default",
+                    "availableModes": [{"id": "default", "name": "Default"}, {"id": "plan", "name": "Plan"}]
+                }
+            }),
+        );
         let set_model = a.expect("session/set_model");
         a.reply(&set_model, json!({}));
+        let set_mode = a.expect("session/set_mode");
+        assert_eq!(set_mode["params"]["modeId"], "plan");
+        a.reply(&set_mode, json!({}));
         let prompt = a.expect("session/prompt");
 
         let fs_resp = a.request(
@@ -806,6 +822,7 @@ impl ApprovalHandler for RecordingOrchHandler {
         &self,
         _req: &ApprovalRequest,
         violation: &AllowlistViolation,
+        _cancelled: &std::sync::atomic::AtomicBool,
     ) -> (ApprovalDecision, bool) {
         self.seen_violations.lock().unwrap().push(violation.clone());
         if self.allow_outside {
@@ -877,9 +894,12 @@ fn out_of_allowlist_call_is_held_for_orchestrator_handler_and_honors_allow_or_de
 // 5. Chain selector (`ProviderHub`): Codex / Antigravity / Kimi / OpenCode-bridge are NOT skipped.
 // ---------------------------------------------------------------------------------------------
 
+type SeenMaxTurns = Arc<Mutex<Vec<(String, Option<u16>)>>>;
+
 #[derive(Debug)]
 struct RealCapsStubDriver {
     inner: Arc<dyn ProviderDriver>,
+    seen_max_turns: SeenMaxTurns,
 }
 
 impl ProviderDriver for RealCapsStubDriver {
@@ -893,9 +913,13 @@ impl ProviderDriver for RealCapsStubDriver {
 
     fn run_turn(
         &self,
-        _ctx: &DriverContext,
+        ctx: &DriverContext,
         req: &TurnRequest,
     ) -> Result<tamma_providers::driver::TurnOutcome, tamma_providers::driver::ProviderError> {
+        self.seen_max_turns
+            .lock()
+            .unwrap()
+            .push((ctx.instance.instance_id.to_string(), req.max_turns));
         Ok(tamma_providers::driver::TurnOutcome {
             output: format!("ran on {}", req.model),
             native_thread_id: Some("t-1".into()),
@@ -913,12 +937,17 @@ impl ProviderDriver for RealCapsStubDriver {
 }
 
 #[derive(Debug)]
-struct RealCapsFactory;
+struct RealCapsFactory {
+    seen_max_turns: SeenMaxTurns,
+}
 
 impl DriverFactory for RealCapsFactory {
     fn driver(&self, instance: &ProviderInstance) -> Arc<dyn ProviderDriver> {
         let inner = tamma_providers::drivers::OfficialDriverFactory.driver(instance);
-        Arc::new(RealCapsStubDriver { inner })
+        Arc::new(RealCapsStubDriver {
+            inner,
+            seen_max_turns: Arc::clone(&self.seen_max_turns),
+        })
     }
 }
 
@@ -939,12 +968,15 @@ fn chain_selector_selects_codex_antigravity_kimi_and_opencode_bridge_for_restric
             std::fs::set_permissions(p, perms).unwrap();
         }
     }
+    let seen_max_turns = Arc::new(Mutex::new(Vec::new()));
     let sink: EventSink = Arc::new(|_| {});
     let hub = Arc::new(
         ProviderHub::open(
             HubConfig {
                 providers_dir: dir.path().join("providers"),
-                factory: Arc::new(RealCapsFactory),
+                factory: Arc::new(RealCapsFactory {
+                    seen_max_turns: Arc::clone(&seen_max_turns),
+                }),
                 clock: Arc::new(SystemClock),
                 ambient: AmbientEnv::Fixed(vec![
                     ("PATH".into(), "/usr/bin:/bin".into()),
@@ -1026,6 +1058,47 @@ fn chain_selector_selects_codex_antigravity_kimi_and_opencode_bridge_for_restric
             "chain selector must pick {head} instead of skipping to Claude: {res}"
         );
     }
+
+    // P2-12: `max_turns` is forwarded ONLY to drivers with `enforces_max_turns == true` (Claude);
+    // drivers that cannot enforce `max_turns` receive `None`.
+    {
+        let seen = seen_max_turns.lock().unwrap();
+        for (id, forwarded) in seen.iter() {
+            assert_eq!(
+                *forwarded, None,
+                "driver {id} does not enforce max_turns so hub must forward None, got {forwarded:?}"
+            );
+        }
+    }
+    hub.set_chain(
+        serde_json::from_value(json!({
+            "chain": {
+                "id": "brain-claude",
+                "scope": {"role": "planner"},
+                "entries": [{"instance_id": "claude-fallback", "model": "m"}]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let claude_res = hub
+        .run_turn(
+            serde_json::from_value(json!({
+                "workflow_id": "wf-claude-cap",
+                "role": "planner",
+                "task": "plan",
+                "input": "plan this change",
+                "allowed_tools": ["Read", "Grep", "Glob"],
+                "max_turns": 24,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(claude_res["status"], "completed");
+    assert_eq!(
+        seen_max_turns.lock().unwrap().last().cloned(),
+        Some(("claude-fallback".into(), Some(24)))
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1161,4 +1234,488 @@ fn http_api_has_no_hidden_default_round_cap_when_max_turns_is_none() {
     let out = driver.run_turn_streaming(&ctx, &req, &exec).unwrap();
     assert_eq!(out.output, "finished after 26 tool rounds");
     assert_eq!(requests.load(Ordering::SeqCst), 27);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 7. P1-3: Codex restricted turns disable MCP (injected + user config.toml), web_search,
+//    and ungated built-in features, set approvalsReviewer=user, and fail closed on zero-read.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn codex_restricted_turn_disables_mcp_web_search_and_ungated_features_and_rejects_zero_read() {
+    let mut f = fixture(
+        "codex",
+        json!({"transport": "app_server"}),
+        AccountHome::Isolated,
+    );
+    let codex_home = std::path::PathBuf::from(
+        f.ctx
+            .env
+            .get("CODEX_HOME")
+            .expect("isolated codex fixture sets CODEX_HOME"),
+    );
+    std::fs::create_dir_all(&codex_home).unwrap();
+    std::fs::write(
+        codex_home.join("config.toml"),
+        "[mcp_servers.user_srv]\ncommand = \"/bin/echo\"\nargs = [\"hi\"]\n",
+    )
+    .unwrap();
+    f.ctx
+        .mcp_servers
+        .push(tamma_providers::driver::McpServerSpec {
+            name: "injected_srv".into(),
+            command: "/bin/echo".into(),
+            args: vec!["hi".into()],
+            env: Default::default(),
+        });
+
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        let init = a.expect("initialize");
+        a.reply(&init, json!({}));
+        let _ = a.expect("initialized");
+        let start = a.expect("thread/start");
+        assert_eq!(start["params"]["approvalPolicy"], "untrusted");
+        assert_eq!(start["params"]["approvalsReviewer"], "user");
+        assert_eq!(start["params"]["sandbox"], "read-only");
+        let cfg = &start["params"]["config"];
+        assert_eq!(cfg["web_search"], "disabled", "{cfg}");
+        assert_eq!(cfg["features.multi_agent"], false, "{cfg}");
+        assert_eq!(cfg["features.multi_agent_v2"], false, "{cfg}");
+        assert_eq!(cfg["features.apps"], false, "{cfg}");
+        assert_eq!(cfg["features.browser_use"], false, "{cfg}");
+        assert_eq!(cfg["features.computer_use"], false, "{cfg}");
+        assert_eq!(cfg["features.image_generation"], false, "{cfg}");
+        assert_eq!(cfg["features.plugins"], false, "{cfg}");
+        assert_eq!(cfg["mcp_servers.user_srv.enabled"], false, "{cfg}");
+        assert!(
+            cfg.get("mcp_servers.injected_srv.command").is_none(),
+            "injected MCP server must not be passed on a restricted turn: {cfg}"
+        );
+        a.reply(&start, json!({"thread": {"id": "th-r"}}));
+
+        let ts = a.expect("turn/start");
+        assert_eq!(ts["params"]["approvalPolicy"], "untrusted");
+        assert_eq!(ts["params"]["approvalsReviewer"], "user");
+        assert_eq!(ts["params"]["sandboxPolicy"]["type"], "readOnly");
+        a.reply(&ts, json!({"turn": {"id": "tu-r"}}));
+        a.notify(
+            "item/completed",
+            json!({"threadId": "th-r", "turnId": "tu-r", "item": {"id": "m1", "type": "agentMessage", "text": "clean"}}),
+        );
+        a.notify(
+            "turn/completed",
+            json!({"threadId": "th-r", "turn": {"id": "tu-r", "status": "completed"}}),
+        );
+    })]);
+
+    let driver = CodexDriver::new()
+        .with_launcher(launcher)
+        .with_limits(fast_rpc_limits());
+    let (_sink, exec) = allow_all_exec();
+
+    // Zero-read allowlist fails closed before launching app-server.
+    let mut empty_req = TurnRequest::new("wf-zero", "a1", "gpt-5", "answer directly");
+    empty_req.allowed_tools = Some(Vec::new());
+    let err = driver
+        .run_turn_streaming(&f.ctx, &empty_req, &exec)
+        .expect_err("Codex must fail closed on zero-read allowlist");
+    assert_eq!(err.kind, tamma_providers::driver::ErrorKind::Unsupported);
+    assert!(
+        !driver.capabilities(&f.ctx).satisfies(Some(&[]), None),
+        "Capabilities::satisfies must reject empty allowlist for Codex"
+    );
+
+    // Read-only allowlist succeeds with MCP, web_search, and ungated features disabled.
+    let mut read_req = TurnRequest::new("wf-read", "a1", "gpt-5", "plan");
+    read_req.allowed_tools = Some(vec!["Read".into(), "Grep".into(), "Glob".into()]);
+    let out = driver.run_turn_streaming(&f.ctx, &read_req, &exec).unwrap();
+    assert_eq!(out.output, "clean");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 8. P1-4 & P1-5: ACP per-agent allowlist, fail closed on mode-set error, and fs/read_text_file
+//    routed through `exec.decide` (including sensitive-file `.env` check).
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn acp_unverified_registry_agent_stays_false_and_fails_closed() {
+    let f = fixture("acpRegistry:goose", json!({}), AccountHome::Isolated);
+    let driver = AcpDriver::new(DriverKind::AcpRegistry("goose".into()));
+    let caps = driver.capabilities(&f.ctx);
+    assert!(
+        !caps.enforces_tool_allowlist,
+        "unverified ACP registry agent must keep enforces_tool_allowlist=false"
+    );
+    assert!(!caps.satisfies(Some(&["Read".into()]), None));
+
+    let (_sink, exec) = allow_all_exec();
+    let mut req = TurnRequest::new("wf-unverified", "a1", "m", "plan");
+    req.allowed_tools = Some(vec!["Read".into()]);
+    let err = driver
+        .run_turn_streaming(&f.ctx, &req, &exec)
+        .expect_err("unverified ACP agent must fail closed on restricted turn");
+    assert_eq!(err.kind, tamma_providers::driver::ErrorKind::Unsupported);
+}
+
+#[test]
+fn acp_strictly_read_only_fails_closed_when_set_mode_errors() {
+    let f = fixture("antigravity", json!({}), AccountHome::Isolated);
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        let init = a.expect("initialize");
+        a.reply(
+            &init,
+            json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": false}}),
+        );
+        let new = a.expect("session/new");
+        a.reply(
+            &new,
+            json!({
+                "sessionId": "s-1",
+                "modes": {
+                    "currentModeId": "default",
+                    "availableModes": [{"id": "default", "name": "Default"}, {"id": "plan", "name": "Plan"}]
+                }
+            }),
+        );
+        let set_model = a.expect("session/set_model");
+        a.reply(&set_model, json!({}));
+        let set_mode = a.expect("session/set_mode");
+        assert_eq!(set_mode["params"]["modeId"], "plan");
+        a.reply_error(&set_mode, -32603, "plan mode unavailable");
+    })]);
+
+    let driver = AcpDriver::new(DriverKind::Antigravity)
+        .with_launcher(launcher)
+        .with_limits(fast_rpc_limits());
+    let (_sink, exec) = allow_all_exec();
+    let mut req = TurnRequest::new("wf-mode-err", "a1", "m", "plan");
+    req.allowed_tools = Some(vec!["Read".into(), "Grep".into(), "Glob".into()]);
+    let err = driver
+        .run_turn_streaming(&f.ctx, &req, &exec)
+        .expect_err("mode-set failure on strictly read-only ACP turn must fail closed");
+    assert_eq!(err.kind, tamma_providers::driver::ErrorKind::Unsupported);
+}
+
+struct ReadPolicyHandler {
+    policy: tamma_providers::approvals::ReadPolicy,
+    root: std::path::PathBuf,
+}
+
+impl ApprovalHandler for ReadPolicyHandler {
+    fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision {
+        let decision = self
+            .policy
+            .classify_decision("p", "r", Some(&self.root), req);
+        let preview =
+            tamma_decide::decision::DecisionModule::with_rules(self.policy.dial).preview(&decision);
+        if preview.outcome == tamma_decide::decision::DecisionOutcome::Proceed {
+            ApprovalDecision::AllowOnce
+        } else {
+            ApprovalDecision::deny(format!("denied: {}", preview.action_id))
+        }
+    }
+}
+
+#[test]
+fn acp_fs_read_text_file_routes_through_exec_decide_and_blocks_env_secrets() {
+    let f = fixture("antigravity", json!({}), AccountHome::Isolated);
+    let normal_file = f.work.join("src.rs");
+    let secret_file = f.work.join(".env");
+    std::fs::write(&normal_file, "pub fn ok() {}\n").unwrap();
+    std::fs::write(&secret_file, "SECRET_KEY=top-secret-value\n").unwrap();
+    let normal_for_agent = normal_file.clone();
+    let secret_for_agent = secret_file.clone();
+
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        let init = a.expect("initialize");
+        a.reply(
+            &init,
+            json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": false}}),
+        );
+        let new = a.expect("session/new");
+        a.reply(
+            &new,
+            json!({
+                "sessionId": "s-1",
+                "modes": {
+                    "currentModeId": "default",
+                    "availableModes": [{"id": "default", "name": "Default"}, {"id": "plan", "name": "Plan"}]
+                }
+            }),
+        );
+        let set_model = a.expect("session/set_model");
+        a.reply(&set_model, json!({}));
+        let set_mode = a.expect("session/set_mode");
+        a.reply(&set_mode, json!({}));
+        let prompt = a.expect("session/prompt");
+
+        // `.env` MUST be denied by ReadPolicy via `exec.decide` even though `Read` is allowed.
+        let env_resp = a.request(
+            40,
+            "fs/read_text_file",
+            json!({"sessionId": "s-1", "path": secret_for_agent.to_string_lossy()}),
+        );
+        assert!(
+            env_resp.get("error").is_some(),
+            "fs/read_text_file on .env must be denied by sensitive-file check: {env_resp}"
+        );
+        assert!(!env_resp.to_string().contains("top-secret-value"));
+
+        // Normal workspace file read succeeds through `exec.decide`.
+        let ok_resp = a.request(
+            41,
+            "fs/read_text_file",
+            json!({"sessionId": "s-1", "path": normal_for_agent.to_string_lossy()}),
+        );
+        assert_eq!(ok_resp["result"]["content"], "pub fn ok() {}\n");
+
+        a.notify(
+            "session/update",
+            json!({
+                "sessionId": "s-1",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "checked"}}
+            }),
+        );
+        a.reply(&prompt, json!({"stopReason": "end_turn"}));
+    })]);
+
+    let driver = AcpDriver::new(DriverKind::Antigravity)
+        .with_launcher(launcher)
+        .with_limits(fast_rpc_limits());
+    let policy = tamma_providers::approvals::ReadPolicy {
+        dial: 75,
+        worktree_edits: false,
+        ..Default::default()
+    };
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
+        ReadPolicyHandler {
+            policy,
+            root: f.work.clone(),
+        },
+    ));
+    let mut req = TurnRequest::new("wf-env", "a1", "m", "inspect");
+    req.allowed_tools = Some(vec!["Read".into(), "Grep".into(), "Glob".into()]);
+    let out = driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
+    assert_eq!(out.output, "checked");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 9. P1-7: `readRun` steps (`Read`, `Grep`, `Glob`, `Bash`) use normal sandbox / default mode
+//    (NOT Codex `read-only` sandbox or ACP `plan` mode), allow test commands, and deny edits.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn codex_read_run_uses_workspace_sandbox_runs_test_command_and_denies_edit() {
+    let f = fixture(
+        "codex",
+        json!({"transport": "app_server"}),
+        AccountHome::Isolated,
+    );
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        let init = a.expect("initialize");
+        a.reply(&init, json!({}));
+        let _ = a.expect("initialized");
+        let start = a.expect("thread/start");
+        assert_eq!(start["params"]["approvalPolicy"], "untrusted");
+        assert_eq!(start["params"]["approvalsReviewer"], "user");
+        assert_ne!(
+            start["params"].get("sandbox").and_then(Value::as_str),
+            Some("read-only"),
+            "readRun step must NOT enter read-only sandbox: {start}"
+        );
+        a.reply(&start, json!({"thread": {"id": "th-rr"}}));
+
+        let ts = a.expect("turn/start");
+        assert_eq!(ts["params"]["approvalPolicy"], "untrusted");
+        assert_ne!(
+            ts["params"]
+                .pointer("/sandboxPolicy/type")
+                .and_then(Value::as_str),
+            Some("readOnly"),
+            "readRun turn must NOT set readOnly sandboxPolicy: {ts}"
+        );
+        a.reply(&ts, json!({"turn": {"id": "tu-rr"}}));
+
+        // 1) Running a test command is allowed.
+        let test_resp = a.request(
+            1,
+            "item/commandExecution/requestApproval",
+            json!({"threadId": "th-rr", "turnId": "tu-rr", "itemId": "c1", "command": "cargo test"}),
+        );
+        assert_eq!(test_resp["result"]["decision"], "accept");
+
+        // 2) File edit is still denied by Desktop allowlist gate.
+        let edit_resp = a.request(
+            2,
+            "item/fileChange/requestApproval",
+            json!({"threadId": "th-rr", "turnId": "tu-rr", "itemId": "f1", "changes": [{"path": "src/lib.rs"}]}),
+        );
+        assert_eq!(edit_resp["result"]["decision"], "decline");
+
+        a.notify(
+            "item/completed",
+            json!({"threadId": "th-rr", "turnId": "tu-rr", "item": {"id": "m1", "type": "agentMessage", "text": "tests passed"}}),
+        );
+        a.notify(
+            "turn/completed",
+            json!({"threadId": "th-rr", "turn": {"id": "tu-rr", "status": "completed"}}),
+        );
+    })]);
+
+    let driver = CodexDriver::new()
+        .with_launcher(launcher)
+        .with_limits(fast_rpc_limits());
+    let (_sink, exec) = allow_all_exec();
+    let mut req = TurnRequest::new("wf-codex-rr", "a1", "gpt-5", "run tests");
+    req.allowed_tools = Some(vec![
+        "Read".into(),
+        "Grep".into(),
+        "Glob".into(),
+        "Bash".into(),
+    ]);
+    let out = driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
+    assert_eq!(out.output, "tests passed");
+}
+
+#[test]
+fn acp_read_run_skips_plan_mode_runs_test_command_and_denies_edit() {
+    for kind in [
+        DriverKind::Antigravity,
+        DriverKind::AcpRegistry("kimi-code".into()),
+    ] {
+        let f = fixture(&kind.to_string(), json!({}), AccountHome::Isolated);
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            let init = a.expect("initialize");
+            a.reply(
+                &init,
+                json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": false}}),
+            );
+            let new = a.expect("session/new");
+            a.reply(
+                &new,
+                json!({
+                    "sessionId": "s-rr",
+                    "modes": {
+                        "currentModeId": "default",
+                        "availableModes": [
+                            {"id": "default", "name": "Default"},
+                            {"id": "plan", "name": "Plan"}
+                        ]
+                    }
+                }),
+            );
+            let set_model = a.expect("session/set_model");
+            a.reply(&set_model, json!({}));
+            // Must go directly to `session/prompt` WITHOUT calling `session/set_mode` to `plan`!
+            let prompt = a.expect("session/prompt");
+
+            let options = json!([
+                {"optionId": "allow_once", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}
+            ]);
+            // 1) Test command execution is allowed.
+            let run_resp = a.request(
+                10,
+                "session/request_permission",
+                json!({
+                    "sessionId": "s-rr",
+                    "toolCall": {
+                        "toolCallId": "tc-run",
+                        "kind": "execute",
+                        "title": "Run tests",
+                        "rawInput": {"command": "cargo test"}
+                    },
+                    "options": options
+                }),
+            );
+            assert_eq!(run_resp["result"]["outcome"]["optionId"], "allow_once");
+
+            // 2) File edit is denied.
+            let edit_resp = a.request(
+                11,
+                "session/request_permission",
+                json!({
+                    "sessionId": "s-rr",
+                    "toolCall": {
+                        "toolCallId": "tc-edit",
+                        "kind": "edit",
+                        "title": "Edit lib.rs",
+                        "rawInput": {"file_path": "src/lib.rs"}
+                    },
+                    "options": options
+                }),
+            );
+            assert_eq!(edit_resp["result"]["outcome"]["optionId"], "reject_once");
+
+            a.notify(
+                "session/update",
+                json!({
+                    "sessionId": "s-rr",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "tests ok"}}
+                }),
+            );
+            a.reply(&prompt, json!({"stopReason": "end_turn"}));
+        })]);
+
+        let driver = AcpDriver::new(kind)
+            .with_launcher(launcher)
+            .with_limits(fast_rpc_limits());
+        let (_sink, exec) = allow_all_exec();
+        let mut req = TurnRequest::new("wf-acp-rr", "a1", "m", "run tests");
+        req.allowed_tools = Some(vec![
+            "Read".into(),
+            "Grep".into(),
+            "Glob".into(),
+            "Bash".into(),
+        ]);
+        let out = driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
+        assert_eq!(out.output, "tests ok");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 10. P2-9: `rg --files --hidden -g '!.git'` (and `--no-ignore`, `-uu`) classify as level 0 read.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn rg_files_hidden_no_ignore_and_uu_classify_as_level_0_read() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    let policy = tamma_providers::approvals::ReadPolicy {
+        dial: 0,
+        worktree_edits: false,
+        ..Default::default()
+    };
+    for cmd in [
+        "rg --files --hidden -g '!.git'",
+        "rg --files --no-ignore",
+        "rg --files -uu",
+        "rg --files -.",
+    ] {
+        let req = ApprovalRequest {
+            request_id: "rg-1".into(),
+            tool_name: "Bash".into(),
+            input: json!({"command": cmd}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
+        };
+        let decision = policy.classify_decision("p", "r", Some(dir.path()), &req);
+        let preview = tamma_decide::decision::DecisionModule::with_rules(0).preview(&decision);
+        assert_eq!(
+            preview.action_id, "fs.read",
+            "command `{cmd}` should classify as fs.read, got {preview:?}"
+        );
+        assert_eq!(
+            preview.level, 0,
+            "command `{cmd}` should be level 0, got {preview:?}"
+        );
+        assert_eq!(
+            preview.outcome,
+            tamma_decide::decision::DecisionOutcome::Proceed,
+            "command `{cmd}` should auto-allow at dial 0: {preview:?}"
+        );
+    }
 }

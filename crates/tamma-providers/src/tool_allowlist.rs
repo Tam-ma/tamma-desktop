@@ -93,10 +93,6 @@ impl AllowlistViolation {
 }
 
 /// Whether `allowed_tools` permits any file-writing tool (`edit`, `write`, `apply_patch`, …).
-///
-/// Drivers use `!allows_write(tools)` to enable native read-only defense-in-depth (e.g. Codex
-/// `sandbox: "read-only"`, ACP `session/set_mode` to `plan`/`read-only`) on every non-writing
-/// step.
 pub fn allows_write(allowed_tools: &[String]) -> bool {
     allowed_tools.iter().any(|t| {
         matches!(
@@ -104,6 +100,38 @@ pub fn allows_write(allowed_tools: &[String]) -> bool {
             "edit" | "Edit" | "edit_file" | "write" | "Write" | "MultiEdit" | "apply_patch"
         )
     })
+}
+
+/// Whether `allowed_tools` permits any shell/command execution tool (`bash`, `shell`,
+/// `run_tests`, `run_lint`, …).
+pub fn allows_shell(allowed_tools: &[String]) -> bool {
+    allowed_tools.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "bash" | "Bash" | "shell" | "execute" | "run" | "run_tests" | "run_lint"
+        )
+    })
+}
+
+/// Whether `allowed_tools` permits any read/search tool (`read`, `grep`, `glob`, `search`, …).
+pub fn allows_read(allowed_tools: &[String]) -> bool {
+    allowed_tools.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "read" | "Read" | "read_file" | "grep" | "Grep" | "search" | "glob" | "Glob"
+        )
+    })
+}
+
+/// Whether `allowed_tools` permits neither writes nor shell execution (`plan`, `review`, etc.).
+///
+/// Drivers enable native read-only / plan modes (Codex `sandbox: "read-only"`, ACP
+/// `session/set_mode` to `plan` / `read-only`) ONLY when this returns `true`. Steps that
+/// allow shell execution without writes (`readRun`, e.g. running tests) must stay in the
+/// normal workspace sandbox / default approval mode so test runners can write build caches
+/// while the Desktop pre-execution gate blocks disallowed edits.
+pub fn is_strictly_read_only(allowed_tools: &[String]) -> bool {
+    !allows_write(allowed_tools) && !allows_shell(allowed_tools)
 }
 
 /// Maps `req` to its [`ToolCategory`], optionally using `cwd` to recognize pure read-only

@@ -298,6 +298,9 @@ pub struct MatchContext {
     /// Test builds only: a shipped build always uses `MAX_WALK_DURATION`.
     #[cfg(any(test, feature = "test-fixtures"))]
     walk_budget: std::time::Duration,
+    /// Optional tighter walk cap for latency-bounded paths (e.g. held tool-call rules gate).
+    /// Can only shorten the walk budget; never exceeds `MAX_WALK_DURATION`.
+    walk_cap: Option<std::time::Duration>,
 }
 
 impl Default for MatchContext {
@@ -343,6 +346,7 @@ impl Default for MatchContext {
             tree_walk_entry_cap: MAX_TREE_WALK_ENTRIES,
             #[cfg(any(test, feature = "test-fixtures"))]
             walk_budget: MAX_WALK_DURATION,
+            walk_cap: None,
         }
     }
 }
@@ -422,18 +426,32 @@ impl MatchContext {
         self
     }
 
+    /// Tightens the recursive walk deadline for latency-bounded paths (e.g. the 100 ms
+    /// held-call rules gate). Can only shorten the budget; never exceeds `MAX_WALK_DURATION`.
+    pub fn with_walk_cap(mut self, cap: std::time::Duration) -> Self {
+        self.walk_cap = Some(cap.min(MAX_WALK_DURATION));
+        self
+    }
+
     /// The deadline for walks that start now.
     #[cfg(any(test, feature = "test-fixtures"))]
     fn walk_deadline_from_now(&self) -> std::time::Instant {
         let now = std::time::Instant::now();
-        now.checked_add(self.walk_budget)
+        let budget = match self.walk_cap {
+            Some(cap) => self.walk_budget.min(cap),
+            None => self.walk_budget,
+        };
+        now.checked_add(budget)
             .unwrap_or_else(|| now + MAX_WALK_DURATION)
     }
 
     /// The deadline for walks that start now.
     #[cfg(not(any(test, feature = "test-fixtures")))]
     fn walk_deadline_from_now(&self) -> std::time::Instant {
-        std::time::Instant::now() + MAX_WALK_DURATION
+        let budget = self
+            .walk_cap
+            .map_or(MAX_WALK_DURATION, |cap| cap.min(MAX_WALK_DURATION));
+        std::time::Instant::now() + budget
     }
 
     /// Returns a fresh working clone with canonicalized existing roots and a clean per-call cache/budget.

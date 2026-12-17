@@ -58,6 +58,7 @@ fn held_tool_call_allows_within_dial_and_records_audit_event() {
         role_denied: None,
         title: "Apply this edit in the project worktree?",
         card: None,
+        started_at: None,
     };
     let decision = wf
         .authorize_held_tool_call(Some(&row), &call, || false)
@@ -105,6 +106,7 @@ fn held_tool_call_denies_hard_refusal_and_disabled_policy_immediately() {
         role_denied: None,
         title: "Read this file?",
         card: None,
+        started_at: None,
     };
     let res = wf
         .authorize_held_tool_call(Some(&row), &secret_call, || false)
@@ -132,6 +134,7 @@ fn held_tool_call_denies_hard_refusal_and_disabled_policy_immediately() {
         role_denied: Some("Reviewer role may not run shell commands."),
         title: "Run command?",
         card: None,
+        started_at: None,
     };
     let res = wf
         .authorize_held_tool_call(Some(&row), &role_call, || false)
@@ -180,6 +183,7 @@ fn held_tool_call_escalates_above_dial_and_honors_person_accept_and_deny() {
                 role_denied: None,
                 title: "Run this project command?",
                 card: None,
+                started_at: None,
             };
             wf_worker
                 .authorize_held_tool_call(Some(&row_worker), &call, || false)
@@ -278,6 +282,7 @@ fn held_tool_call_rules_decision_p99_is_under_100ms() {
                 role_denied: None,
                 title: "Edit file?",
                 card: None,
+                started_at: None,
             }
         } else {
             HeldToolCall {
@@ -289,6 +294,7 @@ fn held_tool_call_rules_decision_p99_is_under_100ms() {
                 role_denied: None,
                 title: "Read secret?",
                 card: None,
+                started_at: None,
             }
         };
         let t0 = Instant::now();
@@ -340,4 +346,132 @@ fn held_tool_call_rules_decision_p99_is_under_100ms() {
             "recorded decisionMs={recorded_ms} >= 100"
         );
     }
+}
+
+struct EscalatingHeldHandler {
+    wf: Arc<tamma_workflows::service::Workflows>,
+    row: WorkflowRow,
+}
+
+impl tamma_providers::driver::ApprovalHandler for EscalatingHeldHandler {
+    fn decide(
+        &self,
+        _req: &tamma_providers::driver::ApprovalRequest,
+    ) -> tamma_providers::driver::ApprovalDecision {
+        tamma_providers::driver::ApprovalDecision::deny("unused")
+    }
+
+    fn decide_outside_allowlist(
+        &self,
+        _req: &tamma_providers::driver::ApprovalRequest,
+        violation: &tamma_providers::tool_allowlist::AllowlistViolation,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> (tamma_providers::driver::ApprovalDecision, bool) {
+        let call = HeldToolCall {
+            step: "plan",
+            tool_call: &violation.tool_name,
+            action_key: "shell.run.local",
+            level: Some(85), // above dial 75 -> escalates & opens bookmark
+            hard_refusal: None,
+            role_denied: None,
+            title: "Run this project command?",
+            card: None,
+            started_at: Some(Instant::now()),
+        };
+        match self
+            .wf
+            .authorize_held_tool_call(Some(&self.row), &call, || {
+                cancelled.load(std::sync::atomic::Ordering::Acquire)
+            }) {
+            Ok(HeldToolDecision::Allow { .. }) => {
+                (tamma_providers::driver::ApprovalDecision::AllowOnce, true)
+            }
+            Ok(HeldToolDecision::Deny { reason, .. }) => (
+                tamma_providers::driver::ApprovalDecision::deny(reason),
+                false,
+            ),
+            Err(_) => (
+                tamma_providers::driver::ApprovalDecision::deny("error"),
+                false,
+            ),
+        }
+    }
+}
+
+#[test]
+fn held_tool_call_timeout_cancels_worker_and_closes_bookmark_preventing_late_accept() {
+    let h = Harness::new();
+    let wf = Arc::new(h.open());
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let row = start_running_workflow(&h, &wf);
+
+    let exec = tamma_providers::driver::TurnExecutionContext::default()
+        .with_approval_timeout(std::time::Duration::from_millis(80))
+        .with_approvals(Arc::new(EscalatingHeldHandler {
+            wf: Arc::clone(&wf),
+            row: row.clone(),
+        }));
+    let req = tamma_providers::driver::ApprovalRequest {
+        request_id: "r-timeout".into(),
+        tool_name: "Bash".into(),
+        input: json!({"command": "echo hi"}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
+    };
+    let violation = tamma_providers::tool_allowlist::AllowlistViolation {
+        tool_name: "Bash".into(),
+        category: tamma_providers::tool_allowlist::ToolCategory::Shell,
+        allowed_tools: vec!["Read".into()],
+    };
+
+    let decision = exec.decide_outside_allowlist(&req, &violation);
+    assert!(
+        !decision.is_allow(),
+        "timed-out escalation must deny: {decision:?}"
+    );
+
+    // The action bookmark must now be closed and its pending task cancelled so no late accept can land.
+    let inbox = wf
+        .task_inbox(json!({"workflow_id": row.workflow_id}))
+        .unwrap();
+    let pending_action_tasks: Vec<_> = inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["action_key"] == "shell.run.local")
+        .collect();
+    assert!(
+        pending_action_tasks.is_empty(),
+        "escalation task must be cancelled after timeout: {pending_action_tasks:?}"
+    );
+    let bms = wf
+        .workflow_bookmarks(json!({"workflow_id": row.workflow_id}))
+        .unwrap();
+    let action_bms: Vec<_> = bms["bookmarks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|bm| bm["gate"] == "action")
+        .collect();
+    assert!(!action_bms.is_empty(), "expected action bookmark to exist");
+    for bm in action_bms {
+        assert!(
+            bm["closed_at"].is_string(),
+            "bookmark must be closed after approval timeout: {bm}"
+        );
+        assert_eq!(bm["consumed_by"], "system:timeout");
+    }
+
+    // No `DECISION.AUDIT.MADE` event with `outcome == "proceed"` was ever recorded.
+    let proceeded: Vec<_> = h
+        .events_of(DECISION_MADE_EVENT)
+        .into_iter()
+        .filter(|e| e["outsideAllowlist"] == true && e["outcome"] == "proceed")
+        .collect();
+    assert!(
+        proceeded.is_empty(),
+        "timed-out escalation must never record Proceed: {proceeded:?}"
+    );
 }

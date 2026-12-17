@@ -273,6 +273,11 @@ pub struct Capabilities {
     /// local tools at all (direct HTTP APIs), so it cannot grant a named harness tool.
     #[serde(default)]
     pub tool_allowlist_empty_only: bool,
+    /// Tool-allowlist enforcement holds only when `allowed_tools` permits reads: harnesses whose
+    /// approval policy (e.g. Codex `untrusted`) still allow built-in safe read-only commands
+    /// without an approval RPC cannot guarantee zero-tool (`allowed_tools: []`) enforcement.
+    #[serde(default)]
+    pub tool_allowlist_requires_read: bool,
     /// Turns carrying [`TurnRequest::max_turns`] stop after that many model turns (agentic
     /// steps). A driver that reports `false` fails a turn-budgeted turn closed before any effect.
     #[serde(default)]
@@ -305,6 +310,7 @@ impl Capabilities {
             quiet_health: true,
             enforces_tool_allowlist: false,
             tool_allowlist_empty_only: false,
+            tool_allowlist_requires_read: false,
             enforces_max_turns: false,
             supports_command_sandbox: false,
             notes: Vec::new(),
@@ -322,6 +328,8 @@ impl Capabilities {
             Some(tools) => {
                 self.enforces_tool_allowlist
                     && (tools.is_empty() || !self.tool_allowlist_empty_only)
+                    && (!self.tool_allowlist_requires_read
+                        || crate::tool_allowlist::allows_read(tools))
             }
         }
     }
@@ -1238,11 +1246,14 @@ pub trait ApprovalHandler: Send + Sync {
     ///
     /// Fails closed by default with a clear denial reason so the model can carry on.
     /// Orchestrator-backed handlers override this to consult the rules engine (< 100 ms,
-    /// no model call) to allow, deny, or escalate to the person.
+    /// no model call) to allow, deny, or escalate to the person. `cancelled` becomes `true`
+    /// if the caller's approval timeout expires so any waiting escalation worker cancels and
+    /// closes its bookmark cleanly.
     fn decide_outside_allowlist(
         &self,
         _req: &ApprovalRequest,
         violation: &crate::tool_allowlist::AllowlistViolation,
+        _cancelled: &AtomicBool,
     ) -> (ApprovalDecision, bool) {
         (ApprovalDecision::deny(violation.denial_message()), false)
     }
@@ -1924,12 +1935,26 @@ impl TurnExecutionContext {
         let (tx, rx) = mpsc::channel();
         let owned_req = req.clone();
         let owned_violation = violation.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(handler.decide_outside_allowlist(&owned_req, &owned_violation));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(handler.decide_outside_allowlist(
+                &owned_req,
+                &owned_violation,
+                &worker_cancelled,
+            ));
         });
-        let (decision, may_change) = rx
-            .recv_timeout(self.approval_timeout)
-            .unwrap_or_else(|_| (ApprovalDecision::deny("approval timed out"), false));
+        let (decision, may_change) = match rx.recv_timeout(self.approval_timeout) {
+            Ok(res) => res,
+            Err(_) => {
+                cancelled.store(true, Ordering::Release);
+                // Give the worker a short grace window to observe cancellation and close any
+                // escalated bookmark before returning so a late acceptance cannot proceed.
+                let _ = rx.recv_timeout(Duration::from_millis(250));
+                drop(handle);
+                (ApprovalDecision::deny("approval timed out"), false)
+            }
+        };
         if decision.is_allow() && may_change {
             self.side_effects_allowed.store(true, Ordering::Relaxed);
         }

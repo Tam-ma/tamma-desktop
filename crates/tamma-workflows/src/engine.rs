@@ -7312,6 +7312,10 @@ pub struct HeldToolCall<'a> {
     pub title: &'a str,
     /// Optional rich card summary (redacted shared + local) if escalated to the person.
     pub card: Option<CardSummary<'a>>,
+    /// Optional start instant captured when the harness approval request arrived, so
+    /// `decisionMs` records end-to-end decision time (classification + matcher walks +
+    /// git checks + rules evaluation + audit write). Defaults to `Instant::now()`.
+    pub started_at: Option<std::time::Instant>,
 }
 
 /// Outcome of the orchestrator's rules-only decision on a held tool call.
@@ -7360,7 +7364,7 @@ impl Workflows {
         };
         use crate::governance::shipped_catalog;
 
-        let started = std::time::Instant::now();
+        let started = call.started_at.unwrap_or_else(std::time::Instant::now);
         if cancelled() {
             return Ok(HeldToolDecision::Deny {
                 decider: "rules",
@@ -7630,16 +7634,31 @@ impl Workflows {
                 decision_ms,
             } => loop {
                 if cancelled() {
+                    let now = self.now();
+                    let _ = self.tx(|tx| {
+                        let _ = crate::tasks::consume_bookmark(
+                            tx,
+                            &bookmark_id,
+                            "system:timeout",
+                            &json!({
+                                "decision": "deny",
+                                "reason": "approval timed out or step cancelled",
+                            }),
+                            &now,
+                        )?;
+                        crate::tasks::cancel_task_for_bookmark(tx, &bookmark_id, &now)
+                    });
                     return Ok(HeldToolDecision::Deny {
                         decider: "user",
-                        reason: "the step was cancelled while waiting for approval".to_owned(),
+                        reason: "the step was cancelled or timed out while waiting for approval"
+                            .to_owned(),
                         decision_ms,
                     });
                 }
                 let bookmark = self.read(|c| get_bookmark(c, &bookmark_id))?;
                 match bookmark {
                     Some(b) if b.is_open() => {
-                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        std::thread::sleep(std::time::Duration::from_millis(20));
                     }
                     Some(b) => {
                         let accepted = b.response.is_some_and(|r| r["decision"] == "accept")

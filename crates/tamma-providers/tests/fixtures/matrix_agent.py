@@ -74,8 +74,17 @@ else:
             else:
                 result = {"data": [{"id": "fixture/first"}], "nextCursor": "page-two"}
         elif method == "session/new":
-            result = {"sessionId": session}
-        elif method == "session/set_model":
+            result = {
+                "sessionId": session,
+                "modes": {
+                    "currentModeId": "default",
+                    "availableModes": [
+                        {"id": "default", "name": "Default"},
+                        {"id": "plan", "name": "Plan"},
+                    ],
+                },
+            }
+        elif method in ("session/set_model", "session/set_mode"):
             result = {}
         elif method == "session/prompt":
             notify("session/update", {"sessionId": session, "update": {"sessionUpdate": "agent_message_chunk",

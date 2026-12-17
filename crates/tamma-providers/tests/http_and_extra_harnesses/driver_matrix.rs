@@ -196,14 +196,12 @@ fn saved_accounts_drive_launch_restrictions_and_context_continuity() {
             caps.satisfies(None, Some(1)),
             "{wire}: max_turns never excludes"
         );
-        let enforces_named = matches!(
-            kind,
-            DriverKind::ClaudeAgent
-                | DriverKind::Codex
-                | DriverKind::Antigravity
-                | DriverKind::AcpRegistry(_)
-        );
-        let enforces_empty = protocol == Http || enforces_named;
+        let is_verified_acp = matches!(kind, DriverKind::Antigravity)
+            || matches!(kind, DriverKind::AcpRegistry(ref s) if s == "kimi-code");
+        let enforces_named =
+            matches!(kind, DriverKind::ClaudeAgent | DriverKind::Codex) || is_verified_acp;
+        let enforces_empty =
+            protocol == Http || matches!(kind, DriverKind::ClaudeAgent) || is_verified_acp;
         assert_eq!(caps.satisfies(Some(&[]), None), enforces_empty, "{wire}");
         assert_eq!(
             caps.satisfies(Some(&["Read".into()]), Some(1)),
@@ -523,13 +521,9 @@ fn check_cli_methods(kind: &DriverKind, driver: &dyn ProviderDriver, ctx: &Drive
     }
     req.allowed_tools = Some(vec!["Read".into()]);
     let restricted_result = driver.run_turn(ctx, &req);
-    if matches!(
-        kind,
-        DriverKind::ClaudeAgent
-            | DriverKind::Codex
-            | DriverKind::Antigravity
-            | DriverKind::AcpRegistry(_)
-    ) {
+    let is_verified_acp = matches!(kind, DriverKind::Antigravity)
+        || matches!(kind, DriverKind::AcpRegistry(ref s) if s == "kimi-code");
+    if matches!(kind, DriverKind::ClaudeAgent | DriverKind::Codex) || is_verified_acp {
         assert_eq!(restricted_result.unwrap().output, "fixture reply", "{kind}");
     } else {
         assert_eq!(
