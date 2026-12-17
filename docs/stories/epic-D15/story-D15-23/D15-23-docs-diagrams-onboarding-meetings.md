@@ -4,7 +4,7 @@
 
 ## Behaviour
 
-1. **`docs-task` (Lite/Full):** Keep existing SaaS `docs-task` workflow modes (`task`, `impact` in `DocsWork.cs:18-19`) and existing `docType` values (`user-guide`, `api`, `runbook` in `DocsWork.cs:32-37`); add new `docType` values (`readme`, `contributing`, `migration-guide`, `architecture`, `code-comments`); add Lite pack & Full Desktop cell.
+1. **`docs-task` (Lite/Full):** Keep existing SaaS `docs-task` workflow modes (`task`, `impact` in `DocsWork.cs:18-22`) and existing `docType` wire values (`user` [default per `DocsWorkTests.cs:11`, `plan-system-design.md:62`; `user-guide` may be added only as an alias], `api`, `runbook` in `DocsWork.cs:32-37`); add new `docType` values (`readme`, `contributing`, `migration-guide`, `architecture`, `code-comments`); add Lite pack & Full Desktop cell.
 2. **`diagram-update` & `meeting-actions` (Lite/Full):** Mermaid draft (`architect`) → `diagram.render` exit 0 → review → commit (`diagram-update`); extract actions (`product_owner`, `tech_writer`) → mandatory human confirm → create linked issues (`meeting-actions`).
 3. **`docs-drift-scan`, `onboarding`, `mentorship` (Full):** Scheduled merge-vs-doc drift scan filing issues or starting `docs-task` (`docs-drift-scan`); dev setup check + `CONTRIBUTING` refresh + good-first issues + `mentorship` (`onboarding`); remove simulated coverage fallback in `QualityGateCheckActivity.cs:137,247,314` (`mentorship`).
 
@@ -12,7 +12,7 @@
 
 | Job | Measurable result | Failure case |
 |---|---|---|
-| `docs-task` | Supports `task` & `impact` modes plus all 8 `docType` values (`user-guide`, `api`, `runbook`, `readme`, `contributing`, `migration-guide`, `architecture`, `code-comments`) on Full and Lite (Lite uses only the 9 Lite roles) | Breaking existing `impact` mode or `runbook` `docType`, or referencing non-Lite role on Lite |
+| `docs-task` | Supports `task` & `impact` modes plus all 8 `docType` wire values (`user` [default, optional alias `user-guide`], `api`, `runbook`, `readme`, `contributing`, `migration-guide`, `architecture`, `code-comments`) on Full and Lite (Lite uses only the 9 Lite roles) | Breaking existing `impact` mode or `user`/`runbook` `docType` wire values, or referencing non-Lite role on Lite |
 | `diagram-update` | Mermaid draft passes `tool_proof` from real `diagram.render` exit 0, reviewed and committed | Invalid Mermaid syntax passing gate or committing unrendered diagram |
 | `meeting-actions` | Extracted actions confirmed by human before linked tracker issues are created (Lite uses only 9 Lite roles) | Creating unconfirmed issues or dropping action owners |
 | `docs-drift-scan` | Scheduled scan compares recent merges vs. docs and files drift issues or starts `docs-task` | Schedule failing to trigger or filing empty no-drift issues |

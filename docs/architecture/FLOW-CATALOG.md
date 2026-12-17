@@ -59,12 +59,12 @@ flowchart LR
 
 ## 2. How Flows Are Defined in Brain (Elsa, Editable in Studio)
 
-### 2.1 Closing the Studio Seeding Gap (`WorkflowSeeder.cs:81-110,186-190` vs. `Program.cs:195-211`)
+### 2.1 Closing the Studio Seeding Gap (`WorkflowSeeder.cs:81-110,181-185` vs. `Program.cs:195-211`)
 
 Today on `main`, `WorkflowSeeder` seeds definitions in three distinct groups:
 1. **4 shared code-seeded workflows (`CodeSeededWorkflows()`, `WorkflowSeeder.cs:81-88`):** `DesktopIssueCycleWorkflow`, `DesktopSubtaskWorkflow`, `DesktopTriageWorkflow`, and `DesktopCodingWorkflow` (seeded on both Desktop and SaaS/standalone hosts).
 2. **2 Desktop-only code-seeded workflows (`DesktopOnlySeededWorkflows()`, `WorkflowSeeder.cs:91-95`):** `DesktopRequirementsWorkflow` and `DesktopDebugWorkflow` (seeded only when `Pool == CellPool.Desktop`).
-3. **Separate non-Desktop disk JSON importer (`SeedJsonDirectoryAsync`, `WorkflowSeeder.cs:186-190`):** runs only when `!isDesktopCell` to import static `.json` workflow files from disk on SaaS/standalone hosts.
+3. **Separate non-Desktop disk JSON importer (`SeedJsonDirectoryAsync`, `WorkflowSeeder.cs:181-185`):** runs only when `!isDesktopCell` to import static `.json` workflow files from disk on SaaS/standalone hosts.
 
 Every other code-first `WorkflowBase` subclass—including `GitCommitPushWorkflow`, `RepoHygieneWorkflow`, and all other SaaS workflows—registers via read-only CLR `AddWorkflow<T>()` in `Program.cs:195-211` and **cannot be edited in Elsa Studio**.
 
@@ -166,9 +166,9 @@ Fixing `brain_exec.rs:613` and `tamma-brain-client/src/triage.rs:34,42`:
 2. **Review operation separated from `Role::Reviewer`:**
    - Today `brain_exec.rs:613` extracts review votes only when `role == Role::Reviewer`, which breaks specialist review seats (`developer`, `tester`, `pentester`, `devops`) on `decision.review.*`.
    - Add an explicit operation flag on `StepDirective` / `ExactCall::ProviderTurn` (`review_vote: bool` or `output_schema: "review_vote" | "review_findings"`). `DaemonExecutor` parses `review_approved` / `ReviewVerdict` whenever the directive declares a review operation—regardless of which role ran the turn.
-3. **Triage sanitizer & protocol updates (`tamma-brain-client/src/triage.rs` & `tamma-brain-protocol/src/triage.rs`):**
+3. **End-to-end `executed_role` serialization & triage protocol updates (`tamma-brain-client`, `tamma-brain-protocol`, `BrainCellDtos.cs`, `DesktopTriagePolicy.cs:134-151`):**
    - Update `DESKTOP_TRIAGE_STAGES` to include `"decision.review.pentester"` (keeping `"decision.review.security"` as a legacy v1/v2 alias) and team-split stages per **D-1**.
-   - Add `"executed_role"` to `ALLOWED_RECEIPT_FIELDS` (`&["status", "review_approved", "triage", "executed_role"]`) so the sanitizer preserves `executed_role` on AI triage turns and omits it on bookkeeping steps.
+   - Preserve `executed_role` across the **real production serialization path**—not just the test-checked `ALLOWED_RECEIPT_FIELDS` allowlist: wire it through Desktop's receipt builders (`brain_exec.rs` / `brain_exec/triage.rs`), `tamma-brain-client`/`tamma-brain-protocol` typed `StepReceipt`, Brain's typed `StepReceipt` (`BrainCellDtos.cs`), and Elsa's `DesktopTriagePolicy.ReceiptJsonFor` (`DesktopTriagePolicy.cs:134-151`, which today rebuilds a fresh `StepReceipt` and would drop any uncopied field), plus `ALLOWED_RECEIPT_FIELDS` (`&["status", "review_approved", "triage", "executed_role"]`). Verified end-to-end across Desktop → gateway → Brain → `ReceiptJsonFor` on AI turns (and omitted on bookkeeping steps).
 
 ---
 

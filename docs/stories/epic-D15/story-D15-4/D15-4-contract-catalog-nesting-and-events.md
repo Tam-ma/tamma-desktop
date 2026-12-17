@@ -6,7 +6,7 @@
 
 1. **Checked-in catalog (`schemas/flow-catalog.v1.json`, mirrored in all 3 repos):** Declares all 119 jobs with `job_id`, `area`, `local_id?`, `lite_id?`, `full_id`, `implemented_tiers[]`, `reach`, `pool` (`Desktop`, `Saas`, or `Both`), `ai_roles_by_tier`, and stage/wait/end vocabularies.
 2. **Unified end & event vocabulary (`COMPLETENESS.md` A1–A11, C1–C12, **D-7**):** Terminal ends (`completed`, `failed`, `cancelled`, `halted`) with `terminal: true/false`, attempt `generation`, explicit `RUN.REOPENED`, separate `definitionId`/`runId`, single `turnId`, `status` vs. `outcome`, closed `reasonCode`, required `STAGE.STARTED.role`, and `schema_version` bumps.
-3. **Studio seeding migration (`WorkflowSeeder.cs:81-110,186-190` vs. `Program.cs:195-211`):** Replace the hardcoded 4 shared + 2 Desktop-only code-seeded lists (plus separate non-Desktop disk JSON importer) with a pool-aware DB-seeded registry driven by `flow-catalog.v1.json`, migrating implemented catalog workflows out of read-only CLR registration in `Program.cs:204-209` and replacing `BrainCellBridgeService.RootWorkflows` with `BrainCellFlowRegistry`.
+3. **Studio seeding migration (`WorkflowSeeder.cs:81-110,181-185` vs. `Program.cs:195-211`):** Replace the hardcoded 4 shared + 2 Desktop-only code-seeded lists (plus separate non-Desktop disk JSON importer) with a pool-aware DB-seeded registry driven by `flow-catalog.v1.json`, migrating implemented catalog workflows out of read-only CLR registration in `Program.cs:204-209` and replacing `BrainCellBridgeService.RootWorkflows` with `BrainCellFlowRegistry`.
 
 ## Evidence & Contract Test (`CT-1a`, `CT-1b`, `CT-2`, `CT-4`, `CT-6`)
 
