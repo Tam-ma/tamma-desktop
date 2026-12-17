@@ -2925,7 +2925,7 @@ fn outside_client_item_cannot_check_here_does_not_block_and_uses_distinct_outcom
     assert!(
         s["outputs"]["premerge_check"]["guard_version"]
             .as_u64()
-            .is_some_and(|v| v >= 12),
+            .is_some_and(|v| v >= 13),
         "passing premerge_check must persist bumped guard_version: {s}"
     );
     assert_eq!(
@@ -3666,13 +3666,13 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         .expect("implement base_oid")
         .to_owned();
 
-    // Inject a cached passing premerge_check & ask_read from old guard_version 11,
-    // mimicking a persisted workflow record created before the v12 guard tightened.
+    // Inject a cached passing premerge_check & ask_read from old guard_version 12,
+    // mimicking a persisted workflow record created before the v13 guard tightened.
     let stale_premerge = json!({
         "revision": head,
         "base": base_oid,
         "passed": true,
-        "guard_version": 11,
+        "guard_version": 12,
         "failed_checks": [],
         "verification": {},
     });
@@ -3680,7 +3680,7 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         "stage": "before_merge",
         "ask_read": {
             "head": head,
-            "guard_version": 11,
+            "guard_version": 12,
             "asked": ["Fix the bug"],
             "landing_goal": "local_merge",
             "sources": [[{
@@ -4568,6 +4568,18 @@ fn round13_unified_completion_reply_parser_on_both_paths() {
         ("whitespace reply", "   \n\t "),
         ("null comma fragment", "null,"),
         ("done:false fragment", r#""done":false"#),
+        (
+            "round14: done:false fragment + fenced pass",
+            "\"done\":false\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\n```",
+        ),
+        (
+            "round14: null before valid object",
+            "null\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}",
+        ),
+        (
+            "round14: false after valid object",
+            "{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\nfalse",
+        ),
     ];
 
     for (label, raw) in fail_cases {
@@ -4664,14 +4676,17 @@ fn round13_unified_completion_reply_parser_on_both_paths() {
         all_done(&s);
     }
 
-    // 3. Plain stub prose: #780 fallback on pre-merge (merges & passes when post-merge is valid),
-    //    and fails closed on post-merge.
-    {
+    // 3. Plain stub prose (including prose with English words like "true"): #780 fallback on
+    //    pre-merge (merges & passes when post-merge is valid), and fails closed on post-merge.
+    for stub in [
+        "Acknowledged: Check before merge",
+        "I can't tell whether that is true.",
+    ] {
         let (h, repo) = Harness::new().with_git();
         let wf = open_with_chat(
             &h,
             Arc::new(ReplyModeChat {
-                premerge_text: "Acknowledged: Check before merge",
+                premerge_text: stub,
                 postmerge_text: valid_json,
             }),
         );
@@ -4680,14 +4695,13 @@ fn round13_unified_completion_reply_parser_on_both_paths() {
         h.runner.outcomes(&[false, true, true, true]);
         let s = start(&h, &wf, &repo, Start::default());
         all_done(&s);
-    }
-    {
+
         let (h, repo) = Harness::new().with_git();
         let wf = open_with_chat(
             &h,
             Arc::new(ReplyModeChat {
-                premerge_text: "Acknowledged: Check before merge",
-                postmerge_text: "Acknowledged: Completion check",
+                premerge_text: stub,
+                postmerge_text: stub,
             }),
         );
         h.implementer

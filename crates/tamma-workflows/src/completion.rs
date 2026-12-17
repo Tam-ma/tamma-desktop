@@ -132,7 +132,7 @@ pub(crate) fn is_completed_verdict(verdict: Option<&str>) -> bool {
 /// Version of the `cannot_check_here` guard rules. Bump whenever the guard tightens so
 /// cached passing `premerge_check` and `ask_read` records created under older rules are
 /// discarded and rechecked instead of bypassing push, PR creation, merge, or completion.
-pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 12;
+pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 13;
 
 /// True only when a recorded `outputs.premerge_check` passed for `head` (and `checked_base`,
 /// when provided) under the current [`CANNOT_CHECK_HERE_GUARD_VERSION`].
@@ -363,9 +363,49 @@ enum CompletionJson {
     Object(Value),
 }
 
-fn contains_bare_json_literal(text: &str) -> bool {
-    text.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .any(|tok| matches!(tok, "null" | "true" | "false"))
+fn strip_fence_markers(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(pos) = rest.find("```") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 3..];
+        rest = after
+            .strip_prefix("json")
+            .or_else(|| after.strip_prefix("JSON"))
+            .unwrap_or(after);
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Returns true when `text` contains a JSON-shaped fragment rather than plain prose:
+/// - any `{`, `}`, `[`, or `]`,
+/// - `":` (a quoted key followed by a colon),
+/// - `"done"`, `"cannot_check_here"`, or `"sources"`,
+/// - or any line whose trimmed content (after removing ``` / ```json fence markers) is a lone
+///   JSON literal (`null`, `true`, `false`, a number, or a quoted string) with an optional
+///   trailing comma (e.g. `null,`, `false`, `"x",`).
+fn has_json_fragment(text: &str) -> bool {
+    if text.contains(['{', '}', '[', ']'])
+        || text.contains("\":")
+        || text.contains("\"done\"")
+        || text.contains("\"cannot_check_here\"")
+        || text.contains("\"sources\"")
+    {
+        return true;
+    }
+    text.lines().any(|line| {
+        let stripped = strip_fence_markers(line);
+        let trimmed = stripped.trim();
+        let candidate = trimmed.strip_suffix(',').map_or(trimmed, str::trim_end);
+        if candidate.is_empty() {
+            return false;
+        }
+        matches!(
+            serde_json::from_str::<Value>(candidate),
+            Ok(Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_))
+        )
+    })
 }
 
 /// Parses a completion reply using one uniform rule across all completion paths:
@@ -374,10 +414,10 @@ fn contains_bare_json_literal(text: &str) -> bool {
 ///    (covering bare JSON even when strings contain backticks), else `Malformed`.
 /// 3. Otherwise, scan the entire reply for top-level JSON values via strict stream parsing at
 ///    every `{` and `[` (rejecting stray `}` / `]`, truncated/invalid values, non-objects, or
-///    two+ values anywhere in the reply). Exactly one valid JSON object returns `Object`.
-/// 4. If no JSON value was found, allow the #780 stub fallback (`NonJsonProse`) ONLY when the
-///    reply contains none of `{`, `[`, `"done"`, `"cannot_check_here"`, `"sources"`, or a bare
-///    `null`/`true`/`false` token; otherwise `Malformed`.
+///    two+ values anywhere in the reply). When exactly one valid JSON object is found, verify
+///    the text before and after it contains no JSON fragments via [`has_json_fragment`].
+/// 4. If no JSON value was found, allow the #780 stub fallback (`NonJsonProse`) ONLY when
+///    [`has_json_fragment`] is false; otherwise `Malformed`.
 fn extract_completion_json(raw: &str) -> CompletionJson {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -393,7 +433,7 @@ fn extract_completion_json(raw: &str) -> CompletionJson {
 
     let bytes = trimmed.as_bytes();
     let mut i = 0usize;
-    let mut found: Option<Value> = None;
+    let mut found: Option<(usize, usize, Value)> = None;
     while i < bytes.len() {
         match bytes[i] {
             b'{' | b'[' => {
@@ -404,8 +444,9 @@ fn extract_completion_json(raw: &str) -> CompletionJson {
                         if found.is_some() || !val.is_object() {
                             return CompletionJson::Malformed;
                         }
-                        found = Some(val);
-                        i += stream.byte_offset().max(1);
+                        let consumed = stream.byte_offset().max(1);
+                        found = Some((i, i + consumed, val));
+                        i += consumed;
                     }
                     Some(Err(_)) | None => return CompletionJson::Malformed,
                 }
@@ -415,15 +456,14 @@ fn extract_completion_json(raw: &str) -> CompletionJson {
         }
     }
 
-    if let Some(obj) = found {
+    if let Some((start, end, obj)) = found {
+        if has_json_fragment(&trimmed[..start]) || has_json_fragment(&trimmed[end..]) {
+            return CompletionJson::Malformed;
+        }
         return CompletionJson::Object(obj);
     }
 
-    if trimmed.contains("\"done\"")
-        || trimmed.contains("\"cannot_check_here\"")
-        || trimmed.contains("\"sources\"")
-        || contains_bare_json_literal(trimmed)
-    {
+    if has_json_fragment(trimmed) {
         return CompletionJson::Malformed;
     }
 
@@ -7839,10 +7879,12 @@ mod tests {
 
     #[test]
     fn round12_extract_completion_json_and_duplicate_key_detection() {
-        // Genuinely non-JSON stub prose keeps #780 fallback classification.
+        // Genuinely non-JSON stub prose keeps #780 fallback classification, including natural
+        // English prose that happens to contain words like "true".
         for prose in [
             "Acknowledged: Check before merge",
             "I could not decide.",
+            "I can't tell whether that is true.",
             "Looks good to me!",
             "No provider account is configured, so I can't reason about \"Check before merge\" yet.",
         ] {
@@ -7886,9 +7928,17 @@ mod tests {
             "false",
             "123",
             r#""just a string""#,
+            r#""x","#,
             r#""done":false"#,
             r#""cannot_check_here":true"#,
             r#""sources": []"#,
+            // Round 14: JSON fragments before/after a valid object must fail closed
+            "\"done\":false\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]],\"tasks\":[]}\n```",
+            "null\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]],\"tasks\":[]}",
+            "null {\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]],\"tasks\":[]}",
+            "{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]],\"tasks\":[]}\nfalse",
+            "{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]],\"tasks\":[]} false",
+            "```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]],\"tasks\":[]}\n```\n\"x\",",
             // Array-wrapped assessments (bare, fenced, and after prose)
             r#"[{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true}]],"tasks":[]}]"#,
             "```json\n[{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]],\"tasks\":[]}]\n```",
