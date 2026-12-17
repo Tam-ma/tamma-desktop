@@ -1480,6 +1480,9 @@ export const en = {
 
   "stamp.done": "Done",
   "completion.askedFor": "You asked for:",
+  "completion.cannotCheckHere": "can't be checked here",
+  "completion.cannotCheckHereLabel": "Can't be checked here:",
+  "completion.doneWithOutsideChecks": "Done — outside checks remain",
   "completion.notFinished": "Still in progress — {reason}",
   "completion.defaultReason": "Some items still need work.",
   "completion.nextStepError": "Could not run the next step. Try again.",

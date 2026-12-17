@@ -1380,7 +1380,7 @@ impl Workflows {
                     "no finished issue run is waiting for its completion check",
                 ));
             };
-            let done = verdict == "all_done";
+            let done = crate::completion::is_completed_verdict(Some(verdict.as_str()));
             let state = if done { "done" } else { "not_done" };
             tx.execute(
                 "UPDATE intakes SET state = ?3, done = ?4, progress_seq = progress_seq + 1,

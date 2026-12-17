@@ -1891,25 +1891,61 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
         }
         "WORKFLOW.COMPLETION.CHECKED" => {
             let verdict = p.get("verdict").and_then(Value::as_str);
-            let done = verdict == Some("all_done");
+            let outside_checks: Vec<String> = p
+                .get("cannot_check_here")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| {
+                    let text = entry["text"].as_str()?.trim();
+                    if text.is_empty() {
+                        return None;
+                    }
+                    let dep = entry["dependency"].as_str().unwrap_or_default().trim();
+                    let reason = entry["reason"].as_str().unwrap_or_default().trim();
+                    if !dep.is_empty() && !reason.is_empty() {
+                        Some(format!("{text} ({dep}: {reason})"))
+                    } else if !reason.is_empty() {
+                        Some(format!("{text} ({reason})"))
+                    } else {
+                        Some(text.to_owned())
+                    }
+                })
+                .collect();
+            let done_with_outside = verdict == Some("done_with_outside_checks")
+                || (verdict == Some("all_done") && !outside_checks.is_empty());
+            let plain_all_done = verdict == Some("all_done") && outside_checks.is_empty();
             let checks = p
                 .get("checks")
                 .and_then(Value::as_array)
                 .map_or(0, Vec::len);
+            let title = if plain_all_done {
+                "Done — everything you asked for is finished"
+            } else if done_with_outside {
+                "Done — outside checks remain"
+            } else if verdict == Some("ready_to_merge") {
+                "Ready to merge — your work is on its branch"
+            } else {
+                "Completion checked — some work remains"
+            };
+            let detail = if done_with_outside && !outside_checks.is_empty() {
+                format!(
+                    "{checks} completion checks recorded · Can't be checked here: {}",
+                    outside_checks.join("; ")
+                )
+            } else {
+                format!("{checks} completion checks recorded")
+            };
             let mut completion = item(
                 event,
                 project,
                 run,
                 Some("orchestrator".into()),
                 ActivityCategory::Completion,
-                match verdict {
-                    Some("all_done") => "Done — everything you asked for is finished",
-                    Some("ready_to_merge") => "Ready to merge — your work is on its branch",
-                    _ => "Completion checked — some work remains",
-                },
-                Some(format!("{checks} completion checks recorded")),
+                title,
+                Some(detail),
             );
-            completion.done_stamp = done;
+            completion.done_stamp = plain_all_done;
             completion.tamma_decided = true;
             completion
         }
@@ -5148,5 +5184,63 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn completion_checked_with_outside_checks_projects_as_finished_with_list() {
+        let mut context = ProjectionContext::default();
+
+        // 1. Distinct `done_with_outside_checks` verdict projects as finished with outside list,
+        //    NOT "Completion checked — some work remains", and never carries the plain all_done stamp.
+        let event = case(
+            "WORKFLOW.COMPLETION.CHECKED",
+            json!({
+                "verdict": "done_with_outside_checks",
+                "checks": [{"id": "tests", "ok": true}, {"id": "ask_completed", "ok": true}],
+                "cannot_check_here": [{
+                    "text": "Verify an in-place refresh in a subscribed calendar",
+                    "dependency": "subscribed calendar",
+                    "limitation": "not_installed",
+                    "reason": "Requires a real third-party calendar app"
+                }]
+            }),
+        );
+        let projected = project_event(&mut context, &event).expect("projected");
+        assert_eq!(projected.title, "Done — outside checks remain");
+        assert!(!projected.done_stamp);
+        let detail = projected.detail.as_deref().unwrap_or_default();
+        assert!(
+            detail.contains("Verify an in-place refresh in a subscribed calendar")
+                && detail.contains("subscribed calendar")
+                && detail.contains("Requires a real third-party calendar app"),
+            "detail must list outside checks: {detail}"
+        );
+
+        // 2. Legacy `all_done` event that carries `cannot_check_here` also projects as
+        //    "Done — outside checks remain" with the outside-check list.
+        let legacy = case(
+            "WORKFLOW.COMPLETION.CHECKED",
+            json!({
+                "verdict": "all_done",
+                "checks": [{"id": "tests", "ok": true}],
+                "cannot_check_here": [{
+                    "text": "Verify PayPal checkout completes",
+                    "dependency": "PayPal",
+                    "limitation": "no_account_or_credentials",
+                    "reason": "No PayPal credentials here"
+                }]
+            }),
+        );
+        let projected_legacy = project_event(&mut context, &legacy).expect("projected");
+        assert_eq!(projected_legacy.title, "Done — outside checks remain");
+        assert!(!projected_legacy.done_stamp);
+        let legacy_detail = projected_legacy.detail.as_deref().unwrap_or_default();
+        assert!(
+            legacy_detail.contains("Verify PayPal checkout completes")
+                && legacy_detail.contains("PayPal")
+                && legacy_detail.contains("No PayPal credentials here"),
+            "legacy detail must list outside checks: {legacy_detail}"
+        );
+    }
+
     mod decision_records;
 }
