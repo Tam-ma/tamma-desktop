@@ -2172,3 +2172,56 @@ fn claude_keeps_distinct_same_model_messages_and_prices_uncovered_tokens_separat
         assert_eq!(rec.equivalent_cost_micros, Some(115_000));
     }
 }
+
+#[test]
+fn claude_error_max_turns_preserves_reported_charge_and_model_in_partial_outcome() {
+    let wire = StreamJsonWire;
+    let (peer, _seen) = mock(|m| {
+        m.recv();
+        m.emit(json!({
+            "type": "assistant", "session_id": "s-max-turns", "requestId": "r1",
+            "message": {"id": "m1", "model": "claude-sonnet-4-5", "usage": {"input_tokens": 200, "output_tokens": 50}, "content": [{"type": "text", "text": "working"}]}
+        }));
+        m.emit(json!({
+            "type": "result", "subtype": "error_max_turns", "is_error": true,
+            "session_id": "s-max-turns", "total_cost_usd": 0.42,
+            "usage": {"input_tokens": 200, "output_tokens": 50},
+            "modelUsage": {"claude-sonnet-4-5": {"inputTokens": 200, "outputTokens": 50, "costUSD": 0.42}}
+        }));
+        m.wait_eof();
+    });
+    let (sink, exec) = collecting();
+    let err = drive_session_restricted(
+        peer,
+        &wire,
+        &[wire.user_frame("go")],
+        &exec,
+        limits(),
+        None,
+        Some("claude-haiku-4-5"),
+    )
+    .unwrap_err();
+    let partial = err
+        .partial_outcome
+        .as_deref()
+        .expect("error_max_turns must attach accumulated usage and reported cost");
+    assert_eq!(partial.model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(partial.reported_cost_micros, Some(420_000));
+    assert_eq!(partial.usage.input_tokens, 200);
+    assert_eq!(partial.usage.output_tokens, 50);
+    assert_eq!(partial.model_usage.len(), 1);
+    assert_eq!(partial.model_usage[0].model, "claude-sonnet-4-5");
+    assert_eq!(partial.model_usage[0].reported_cost_micros, Some(420_000));
+
+    // P2-5: TurnFailed serialization must NEVER include `partial_outcome`.
+    let failed_ev = sink
+        .events()
+        .into_iter()
+        .find(|e| matches!(e, TurnEvent::TurnFailed(_)))
+        .expect("TurnFailed event emitted");
+    let serialized = serde_json::to_string(&failed_ev).unwrap();
+    assert!(
+        !serialized.contains("partial_outcome"),
+        "partial_outcome must not serialize in TurnFailed: {serialized}"
+    );
+}

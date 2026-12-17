@@ -1760,6 +1760,30 @@ impl CodexDriver {
         let turn_started = Instant::now();
         let mut interrupted_at: Option<Instant> = None;
 
+        let attach_codex_partial = |mut e: ProviderError, st: &CodexTurn| -> ProviderError {
+            if e.partial_outcome.is_some() || st.usage.total() == 0 {
+                return e;
+            }
+            let (reported_model, aux_models) = st.models.clone().finish();
+            e = e.with_partial_outcome(TurnOutcome {
+                output: st.output(),
+                native_thread_id: Some(st.thread_id.clone()),
+                usage: st.usage,
+                reported_cost_micros: None,
+                reported_cost_is_incremental: false,
+                headers: Vec::new(),
+                usage_id: (!st.turn_id.is_empty()).then(|| st.turn_id.clone()),
+                model: reported_model,
+                launched_model: model.map(str::to_owned),
+                aux_models,
+                model_usage: Vec::new(),
+                usage_reported: Some(st.usage_reported),
+                usage_from_session_log: false,
+                single_request: false,
+                tool_activity: false,
+            });
+            e
+        };
         let done = loop {
             let now = Instant::now();
             if exec.cancel.is_cancelled() && interrupted_at.is_none() {
@@ -1772,7 +1796,7 @@ impl CodexDriver {
             if let Some(at) = interrupted_at {
                 if now.duration_since(at) >= self.limits.cancel_grace {
                     conn.kill();
-                    return (Err(cancelled()), false);
+                    return (Err(attach_codex_partial(cancelled(), &st)), false);
                 }
             }
             if !st.saw_activity
@@ -1781,9 +1805,12 @@ impl CodexDriver {
             {
                 conn.kill();
                 return (
-                    Err(ProviderError::new(
-                        ErrorKind::Unavailable,
-                        "the Codex app-server stalled before producing any response",
+                    Err(attach_codex_partial(
+                        ProviderError::new(
+                            ErrorKind::Unavailable,
+                            "the Codex app-server stalled before producing any response",
+                        ),
+                        &st,
                     )),
                     false,
                 );
@@ -1791,7 +1818,10 @@ impl CodexDriver {
             if exec.working_time(now, started) >= self.limits.turn_timeout {
                 conn.kill();
                 return (
-                    Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()),
+                    Err(attach_codex_partial(
+                        ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),
+                        &st,
+                    )),
                     false,
                 );
             }
@@ -1813,7 +1843,7 @@ impl CodexDriver {
                 Err(ReadErr::Closed) => {
                     let stderr = conn.kill_and_stderr();
                     if interrupted_at.is_some() {
-                        return (Err(cancelled()), false);
+                        return (Err(attach_codex_partial(cancelled(), &st)), false);
                     }
                     let mut e = if stderr.trim().is_empty() {
                         ProviderError::new(
@@ -1826,7 +1856,7 @@ impl CodexDriver {
                     if e.kind == ErrorKind::Unknown {
                         e.kind = ErrorKind::Unavailable;
                     }
-                    return (Err(e.uncertain()), false);
+                    return (Err(attach_codex_partial(e.uncertain(), &st)), false);
                 }
             };
             match frame {
@@ -1846,23 +1876,25 @@ impl CodexDriver {
             }
         };
         let (reported_model, aux_models) = st.models.clone().finish();
-        let result = done.map(|()| TurnOutcome {
-            output: st.output(),
-            native_thread_id: Some(st.thread_id.clone()),
-            usage: st.usage,
-            reported_cost_micros: None,
-            reported_cost_is_incremental: false,
-            headers: Vec::new(),
-            usage_id: (!st.turn_id.is_empty()).then(|| st.turn_id.clone()),
-            model: reported_model,
-            launched_model: model.map(str::to_owned),
-            aux_models,
-            model_usage: Vec::new(),
-            usage_reported: Some(st.usage_reported),
-            usage_from_session_log: false,
-            single_request: false,
-            tool_activity: false,
-        });
+        let result = done
+            .map(|()| TurnOutcome {
+                output: st.output(),
+                native_thread_id: Some(st.thread_id.clone()),
+                usage: st.usage,
+                reported_cost_micros: None,
+                reported_cost_is_incremental: false,
+                headers: Vec::new(),
+                usage_id: (!st.turn_id.is_empty()).then(|| st.turn_id.clone()),
+                model: reported_model,
+                launched_model: model.map(str::to_owned),
+                aux_models,
+                model_usage: Vec::new(),
+                usage_reported: Some(st.usage_reported),
+                usage_from_session_log: false,
+                single_request: false,
+                tool_activity: false,
+            })
+            .map_err(|e| attach_codex_partial(e, &st));
         let reusable = conn.alive();
         (result, reusable)
     }
@@ -2066,17 +2098,49 @@ impl CodexDriver {
         let mut kept = String::new();
         let mut tools = HashSet::new();
         let mut stream_models = crate::driver::TurnModelTracker::default();
+        let mut last_usage = TokenUsage::default();
+        let mut last_reported = crate::driver::UsageReported::default();
         let launched = super::harness::optional_model(&req.model)?.map(str::to_owned);
+        let attach_exec_partial = |mut e: ProviderError,
+                                   usage: TokenUsage,
+                                   reported: crate::driver::UsageReported,
+                                   models: &crate::driver::TurnModelTracker,
+                                   launched: &Option<String>|
+         -> ProviderError {
+            if e.partial_outcome.is_some() || usage.total() == 0 {
+                return e;
+            }
+            let (primary, aux) = models.clone().finish();
+            e = e.with_partial_outcome(TurnOutcome {
+                usage,
+                model: primary,
+                launched_model: launched.clone(),
+                aux_models: aux,
+                usage_reported: reported.any().then_some(reported),
+                ..TurnOutcome::default()
+            });
+            e
+        };
         loop {
             if exec.cancel.is_cancelled() {
                 conn.kill();
-                return Err(cancelled());
+                return Err(attach_exec_partial(
+                    cancelled(),
+                    last_usage,
+                    last_reported,
+                    &stream_models,
+                    &launched,
+                ));
             }
             if exec.working_time(Instant::now(), started) >= self.limits.turn_timeout {
                 conn.kill();
-                return Err(
-                    ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()
-                );
+                return Err(attach_exec_partial(
+                    ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),
+                    last_usage,
+                    last_reported,
+                    &stream_models,
+                    &launched,
+                ));
             }
             let line = match conn.chan.lines.recv_timeout(POLL) {
                 Ok(l) => l,
@@ -2159,6 +2223,31 @@ impl CodexDriver {
                 },
                 _ => {}
             }
+            if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+                let u_val = TokenUsage {
+                    input_tokens: u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    output_tokens: u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    cached_input_tokens: u
+                        .get("cached_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    reasoning_tokens: u
+                        .get("reasoning_output_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    cache_write_input_tokens: 0,
+                };
+                if u_val.total() > 0 {
+                    last_usage = add_usage(last_usage, u_val);
+                    last_reported = last_reported.union(crate::driver::UsageReported::from_keys(
+                        u,
+                        "input_tokens",
+                        "output_tokens",
+                        Some("cached_input_tokens"),
+                        None,
+                    ));
+                }
+            }
             // Keep only what the final parse needs (tool output is not buffered).
             let wanted = match ty.as_str() {
                 "item.completed" => item_ty == "agent_message",
@@ -2188,9 +2277,21 @@ impl CodexDriver {
             Err(e) if e.kind == ErrorKind::Unknown && !stderr.trim().is_empty() => {
                 let mut c = classify_text(&stderr);
                 c.outcome_uncertain = c.kind == ErrorKind::Unknown;
-                Err(c)
+                Err(attach_exec_partial(
+                    c,
+                    last_usage,
+                    last_reported,
+                    &stream_models,
+                    &launched,
+                ))
             }
-            Err(e) => Err(e),
+            Err(e) => Err(attach_exec_partial(
+                e,
+                last_usage,
+                last_reported,
+                &stream_models,
+                &launched,
+            )),
         }
     }
 

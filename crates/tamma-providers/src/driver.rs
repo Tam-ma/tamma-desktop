@@ -126,9 +126,9 @@ pub struct ProviderError {
     pub code: Option<ReasonCode>,
     /// Partial turn usage/model/cost accumulated before a later step/round failed
     /// (for example round 1 of an HTTP tool loop succeeded and charged tokens, then
-    /// round 2 returned HTTP 500). Carried into failure settlement and stripped before
-    /// emitting failure event payloads.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// round 2 returned HTTP 500). Carried into in-process failure settlement only;
+    /// never serialized into `TurnFailed` or failure event payloads.
+    #[serde(skip)]
     pub partial_outcome: Option<Box<TurnOutcome>>,
 }
 

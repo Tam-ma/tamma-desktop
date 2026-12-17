@@ -3,9 +3,10 @@ import { tick } from "svelte";
 import { afterEach, expect, it, vi } from "vitest";
 import { daemon } from "../../stores/daemon.svelte";
 import type { DaemonOp } from "../../ipc/daemon-ops";
-import { trend, type UsageRecord } from "../../usage/model";
+import { modelBreakdown, trend, type UsageRecord } from "../../usage/model";
 import FailoverChain from "./FailoverChain.svelte";
 import ContextBar from "./ContextBar.svelte";
+import ModelDrawer from "./ModelDrawer.svelte";
 import TrendChart from "./TrendChart.svelte";
 import UsageTab from "./UsageTab.svelte";
 import { ui } from "../../stores/ui.svelte";
@@ -271,4 +272,70 @@ it("renders unknown and incomplete cost on TrendChart hover for unpriced and mix
   expect(view.container.querySelector("figcaption")).not.toHaveTextContent("$0.00");
   await fireEvent.mouseEnter(rects[22]!);
   expect(view.container.querySelector("figcaption")).toHaveTextContent(/13:00 · 160 tokens · ≥ \$0\.25, some unknown/);
+});
+
+it("renders each model's own entry cost in ModelDrawer instead of the enclosing turn total", async () => {
+  const now = Date.UTC(2026, 0, 2, 14);
+  const records: UsageRecord[] = [
+    {
+      id: "mm:0",
+      turnId: "mm",
+      at: now,
+      provider: "claude",
+      account: "claude:1",
+      environment: "local",
+      model: "claude-sonnet-4-5",
+      input: 0,
+      output: 100,
+      cacheRead: 0,
+      cacheWrite: 0,
+      speed: "standard",
+      session: "s1",
+      storedCostUsd: 0.3,
+      costSource: "provider_reported",
+      turnCostUsd: 0.42,
+      turnCostSource: "provider_reported",
+      turnSplitMismatch: true,
+    },
+    {
+      id: "mm:1",
+      turnId: "mm",
+      at: now,
+      provider: "claude",
+      account: "claude:1",
+      environment: "local",
+      model: "claude-haiku-4-5",
+      input: 0,
+      output: 1000,
+      cacheRead: 0,
+      cacheWrite: 0,
+      speed: "standard",
+      session: "s1",
+      storedCostUsd: 0.2,
+      costSource: "provider_reported",
+      turnCostUsd: 0.42,
+      turnCostSource: "provider_reported",
+      turnSplitMismatch: true,
+    },
+  ];
+  const rows = modelBreakdown(records);
+  const sonnetRow = rows.find((r) => r.model === "claude-sonnet-4-5")!;
+  const haikuRow = rows.find((r) => r.model === "claude-haiku-4-5")!;
+
+  const sonnetView = render(ModelDrawer, {
+    props: { row: sonnetRow, records, range: "24h", now, onClose: vi.fn() },
+  });
+  const sonnetRects = screen.getByRole("img", { name: "claude-sonnet-4-5 trend: 24 buckets" }).querySelectorAll("rect");
+  await fireEvent.mouseEnter(sonnetRects[23]!);
+  expect(sonnetView.container.ownerDocument.querySelector("figcaption")).toHaveTextContent(/14:00 · 100 tokens · \$0\.30/);
+  expect(sonnetView.container.ownerDocument.querySelector("figcaption")).not.toHaveTextContent("$0.42");
+
+  cleanup();
+  const haikuView = render(ModelDrawer, {
+    props: { row: haikuRow, records, range: "24h", now, onClose: vi.fn() },
+  });
+  const haikuRects = screen.getByRole("img", { name: "claude-haiku-4-5 trend: 24 buckets" }).querySelectorAll("rect");
+  await fireEvent.mouseEnter(haikuRects[23]!);
+  expect(haikuView.container.ownerDocument.querySelector("figcaption")).toHaveTextContent(/14:00 · 1\.0K tokens · \$0\.20/);
+  expect(haikuView.container.ownerDocument.querySelector("figcaption")).not.toHaveTextContent("$0.42");
 });

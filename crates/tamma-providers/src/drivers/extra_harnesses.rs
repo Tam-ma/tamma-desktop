@@ -315,6 +315,11 @@ trait Codec: Send {
     fn on_eof(&mut self) -> Option<Result<Final, ProviderError>> {
         None
     }
+    /// Accumulated spend/model outcome observed so far, attached as `partial_outcome` when the
+    /// turn fails (error frame, cancel, timeout, or early EOF).
+    fn partial_outcome(&self) -> Option<Final> {
+        None
+    }
 }
 
 fn s_at<'a>(v: &'a Value, ptr: &str) -> Option<&'a str> {
@@ -381,6 +386,16 @@ impl SessionNote {
 
 // --- OpenCode --------------------------------------------------------------------------------
 
+#[derive(Debug, Clone)]
+struct PendingOpenCodeStep {
+    /// Model carried directly on `step_finish` or consumed from a preceding unkeyed frame.
+    explicit_model: Option<String>,
+    message_id: Option<String>,
+    usage: TokenUsage,
+    reported: Option<crate::driver::UsageReported>,
+    cost_micros: Option<i64>,
+}
+
 #[derive(Debug, Default)]
 struct OpenCodeCodec {
     interactive: bool,
@@ -396,12 +411,15 @@ struct OpenCodeCodec {
     saw_step_finish: bool,
     models: crate::driver::TurnModelTracker,
     /// Models reported on execution frames keyed by OpenCode `messageID`, so a later
-    /// model-less message never inherits an earlier message's model.
+    /// model-less message never inherits an earlier message's model and model metadata arriving
+    /// *after* `step_finish` still resolves its step at finalization.
     message_models: HashMap<String, String>,
     /// Model reported on an execution frame without a `messageID`; consumed and cleared at the
     /// next `step_finish` / `step_start` so it never leaks into a following message.
     unkeyed_step_model: Option<String>,
-    model_usage: Vec<crate::driver::ModelTokenUsage>,
+    /// Steps kept pending until finalization so out-of-order `message.updated` model metadata
+    /// attaches to the matching `messageID` instead of collapsing into `"unknown"`.
+    pending_steps: Vec<PendingOpenCodeStep>,
 }
 
 impl OpenCodeCodec {
@@ -495,31 +513,46 @@ impl OpenCodeCodec {
         } else if step_usage.total() > 0 {
             self.cost_incomplete = true;
         }
-        // Scope model attribution strictly to this message/step: consume any unkeyed step model
-        // once and never let an earlier message's model bleed into a model-less later message.
+        // Keep per-step usage pending by `messageID` until finalization so model metadata
+        // arriving after `step_finish` still resolves to its real model (while never inheriting
+        // an earlier message's model).
         let unkeyed = self.unkeyed_step_model.take();
-        let scoped_model = match frame_msg_id {
-            Some(mid) => self.message_models.get(mid).map(String::as_str),
-            None => unkeyed.as_deref(),
-        };
-        let step_model = frame_model
-            .or(scoped_model)
-            .or_else(|| step_cost.is_some().then_some("unknown"));
-        if let Some(m) = step_model {
-            crate::driver::merge_model_usage_with_cost(
-                &mut self.model_usage,
-                m,
-                step_usage,
-                step_reported.any().then_some(step_reported),
-                step_cost,
-            );
-        }
+        let explicit_model = frame_model
+            .map(str::to_owned)
+            .or_else(|| frame_msg_id.is_none().then_some(unkeyed).flatten());
+        self.pending_steps.push(PendingOpenCodeStep {
+            explicit_model,
+            message_id: frame_msg_id.map(str::to_owned),
+            usage: step_usage,
+            reported: step_reported.any().then_some(step_reported),
+            cost_micros: step_cost,
+        });
         out.push(Inbound::Event(TurnEvent::UsageUpdated(self.usage)));
     }
 
     fn final_outcome(&self) -> Final {
         let (model, aux_models) = self.models.clone().finish();
-        let mut model_usage = self.model_usage.clone();
+        let mut model_usage: Vec<crate::driver::ModelTokenUsage> = Vec::new();
+        for step in &self.pending_steps {
+            let resolved = step
+                .explicit_model
+                .as_deref()
+                .or_else(|| {
+                    step.message_id
+                        .as_deref()
+                        .and_then(|mid| self.message_models.get(mid).map(String::as_str))
+                })
+                .or_else(|| step.cost_micros.is_some().then_some("unknown"));
+            if let Some(m) = resolved {
+                crate::driver::merge_model_usage_with_cost(
+                    &mut model_usage,
+                    m,
+                    step.usage,
+                    step.reported,
+                    step.cost_micros,
+                );
+            }
+        }
         model_usage.sort_by(|a, b| a.model.cmp(&b.model));
         Final {
             usage: Some(self.usage),
@@ -757,6 +790,11 @@ impl Codec for OpenCodeCodec {
     /// `opencode run` exits once the session idles; a finished step is its completion signal.
     fn on_eof(&mut self) -> Option<Result<Final, ProviderError>> {
         (!self.interactive && self.saw_step_finish).then(|| Ok(self.final_outcome()))
+    }
+
+    fn partial_outcome(&self) -> Option<Final> {
+        (self.usage.total() > 0 || self.cost.is_some() || !self.pending_steps.is_empty())
+            .then(|| self.final_outcome())
     }
 }
 
@@ -1014,6 +1052,29 @@ impl Codec for PiCodec {
         let id = self.next_id("tamma-steer");
         Some(json!({"type": "steer", "id": id, "message": text}))
     }
+
+    fn partial_outcome(&self) -> Option<Final> {
+        if self.usage.total() == 0 && self.cost.is_none() && self.model_usage.is_empty() {
+            return None;
+        }
+        let (model, aux_models) = self.models.clone().finish();
+        let mut model_usage = self.model_usage.clone();
+        model_usage.sort_by(|a, b| a.model.cmp(&b.model));
+        Some(Final {
+            usage: Some(self.usage),
+            cost_micros: if self.cost_incomplete {
+                None
+            } else {
+                self.cost
+            },
+            output: None,
+            native_thread_id: None,
+            model,
+            aux_models,
+            model_usage,
+            usage_reported: self.usage_reported.any().then_some(self.usage_reported),
+        })
+    }
 }
 
 // --- Cursor CLI ------------------------------------------------------------------------------
@@ -1023,6 +1084,7 @@ struct CursorCodec {
     session: SessionNote,
     tools_started: HashSet<String>,
     models: crate::driver::TurnModelTracker,
+    usage: Option<TokenUsage>,
 }
 
 /// `{"readToolCall": {"args": …, "result": …}}` → (`read`, inner object).
@@ -1100,6 +1162,17 @@ impl Codec for CursorCodec {
             }
             "result" => {
                 let text = s_at(&v, "/result").unwrap_or_default();
+                let u = v.get("usage").unwrap_or(&Value::Null);
+                let usage = u.is_object().then(|| TokenUsage {
+                    input_tokens: n_at(u, "/inputTokens"),
+                    output_tokens: n_at(u, "/outputTokens"),
+                    cached_input_tokens: n_at(u, "/cacheReadTokens"),
+                    reasoning_tokens: 0,
+                    cache_write_input_tokens: n_at(u, "/cacheWriteTokens"),
+                });
+                if let Some(u_val) = usage.filter(|u| u.total() > 0) {
+                    self.usage = Some(u_val);
+                }
                 if v.get("is_error").and_then(Value::as_bool).unwrap_or(false)
                     || s_at(&v, "/subtype").is_some_and(|s| s != "success")
                 {
@@ -1110,14 +1183,6 @@ impl Codec for CursorCodec {
                     };
                     out.push(Inbound::Done(Err(classify_text(msg))));
                 } else {
-                    let u = v.get("usage").unwrap_or(&Value::Null);
-                    let usage = u.is_object().then(|| TokenUsage {
-                        input_tokens: n_at(u, "/inputTokens"),
-                        output_tokens: n_at(u, "/outputTokens"),
-                        cached_input_tokens: n_at(u, "/cacheReadTokens"),
-                        reasoning_tokens: 0,
-                        cache_write_input_tokens: n_at(u, "/cacheWriteTokens"),
-                    });
                     let (model, aux_models) = self.models.clone().finish();
                     out.push(Inbound::Done(Ok(Final {
                         usage,
@@ -1140,6 +1205,21 @@ impl Codec for CursorCodec {
         }
         out
     }
+
+    fn partial_outcome(&self) -> Option<Final> {
+        let usage = self.usage.filter(|u| u.total() > 0)?;
+        let (model, aux_models) = self.models.clone().finish();
+        Some(Final {
+            usage: Some(usage),
+            cost_micros: None,
+            output: None,
+            native_thread_id: self.session.0.clone(),
+            model,
+            aux_models,
+            model_usage: Vec::new(),
+            usage_reported: None,
+        })
+    }
 }
 
 // --- Gemini CLI ------------------------------------------------------------------------------
@@ -1149,6 +1229,8 @@ struct GeminiCodec {
     session: SessionNote,
     last_error: Option<String>,
     models: crate::driver::TurnModelTracker,
+    usage: Option<TokenUsage>,
+    model_usage: Vec<crate::driver::ModelTokenUsage>,
 }
 
 impl Codec for GeminiCodec {
@@ -1213,52 +1295,56 @@ impl Codec for GeminiCodec {
                 self.last_error = s_at(&v, "/message").map(str::to_owned);
             }
             "result" => {
-                if s_at(&v, "/status") == Some("success") {
-                    let s = v.get("stats").unwrap_or(&Value::Null);
-                    let cached = n_at(s, "/cached");
-                    let input = s
-                        .get("input")
-                        .and_then(Value::as_u64)
-                        .unwrap_or_else(|| n_at(s, "/input_tokens").saturating_sub(cached));
-                    let usage = s.is_object().then(|| TokenUsage {
-                        input_tokens: input,
-                        output_tokens: n_at(s, "/output_tokens"),
-                        cached_input_tokens: cached,
-                        reasoning_tokens: 0,
-                        cache_write_input_tokens: 0,
-                    });
-                    let mut model_usage = Vec::new();
-                    if let Some(map) = s.get("models").and_then(Value::as_object) {
-                        for (k, mv) in map {
-                            let Ok(m) = safe_token("model", k) else {
-                                continue;
-                            };
-                            let tok = mv.get("tokens").unwrap_or(mv);
-                            let cached_m = n_at(tok, "/cached");
-                            let input_m = tok
-                                .get("input")
-                                .and_then(Value::as_u64)
-                                .or_else(|| tok.get("prompt").and_then(Value::as_u64))
-                                .unwrap_or_else(|| {
-                                    n_at(tok, "/input_tokens").saturating_sub(cached_m)
-                                });
-                            let output_m = tok
-                                .get("candidates")
-                                .and_then(Value::as_u64)
-                                .unwrap_or_else(|| n_at(tok, "/output_tokens"));
-                            let mu = TokenUsage {
-                                input_tokens: input_m,
-                                output_tokens: output_m,
-                                cached_input_tokens: cached_m,
-                                reasoning_tokens: n_at(tok, "/thoughts"),
-                                cache_write_input_tokens: 0,
-                            };
-                            if mu.total() > 0 {
-                                crate::driver::merge_model_usage(&mut model_usage, m, mu, None);
-                            }
+                let s = v.get("stats").unwrap_or(&Value::Null);
+                let cached = n_at(s, "/cached");
+                let input = s
+                    .get("input")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_else(|| n_at(s, "/input_tokens").saturating_sub(cached));
+                let usage = s.is_object().then(|| TokenUsage {
+                    input_tokens: input,
+                    output_tokens: n_at(s, "/output_tokens"),
+                    cached_input_tokens: cached,
+                    reasoning_tokens: 0,
+                    cache_write_input_tokens: 0,
+                });
+                let mut model_usage = Vec::new();
+                if let Some(map) = s.get("models").and_then(Value::as_object) {
+                    for (k, mv) in map {
+                        let Ok(m) = safe_token("model", k) else {
+                            continue;
+                        };
+                        let tok = mv.get("tokens").unwrap_or(mv);
+                        let cached_m = n_at(tok, "/cached");
+                        let input_m = tok
+                            .get("input")
+                            .and_then(Value::as_u64)
+                            .or_else(|| tok.get("prompt").and_then(Value::as_u64))
+                            .unwrap_or_else(|| n_at(tok, "/input_tokens").saturating_sub(cached_m));
+                        let output_m = tok
+                            .get("candidates")
+                            .and_then(Value::as_u64)
+                            .unwrap_or_else(|| n_at(tok, "/output_tokens"));
+                        let mu = TokenUsage {
+                            input_tokens: input_m,
+                            output_tokens: output_m,
+                            cached_input_tokens: cached_m,
+                            reasoning_tokens: n_at(tok, "/thoughts"),
+                            cache_write_input_tokens: 0,
+                        };
+                        if mu.total() > 0 {
+                            crate::driver::merge_model_usage(&mut model_usage, m, mu, None);
                         }
-                        model_usage.sort_by(|a, b| a.model.cmp(&b.model));
                     }
+                    model_usage.sort_by(|a, b| a.model.cmp(&b.model));
+                }
+                if let Some(u_val) = usage.filter(|u| u.total() > 0) {
+                    self.usage = Some(u_val);
+                }
+                if !model_usage.is_empty() {
+                    self.model_usage = model_usage.clone();
+                }
+                if s_at(&v, "/status") == Some("success") {
                     let (model, aux_models) = self.models.clone().finish();
                     out.push(Inbound::Done(Ok(Final {
                         usage,
@@ -1281,6 +1367,23 @@ impl Codec for GeminiCodec {
             _ => {}
         }
         out
+    }
+
+    fn partial_outcome(&self) -> Option<Final> {
+        if self.usage.is_none_or(|u| u.total() == 0) && self.model_usage.is_empty() {
+            return None;
+        }
+        let (model, aux_models) = self.models.clone().finish();
+        Some(Final {
+            usage: self.usage,
+            cost_micros: None,
+            output: None,
+            native_thread_id: self.session.0.clone(),
+            model,
+            aux_models,
+            model_usage: self.model_usage.clone(),
+            usage_reported: None,
+        })
     }
 }
 
@@ -1324,6 +1427,46 @@ fn drive(
     let mut done: Option<Result<Final, ProviderError>> = None;
     let mut interrupted_at: Option<Instant> = None;
 
+    let attach_partial = |mut e: ProviderError,
+                          codec: &dyn Codec,
+                          last_usage: Option<TokenUsage>,
+                          native: Option<&str>|
+     -> ProviderError {
+        if e.partial_outcome.is_some() {
+            return e;
+        }
+        if let Some(fin) = codec.partial_outcome() {
+            let usage = fin.usage.or(last_usage).unwrap_or_default();
+            if usage.total() > 0 || fin.cost_micros.is_some() || !fin.model_usage.is_empty() {
+                e = e.with_partial_outcome(TurnOutcome {
+                    output: String::new(),
+                    native_thread_id: fin.native_thread_id.or_else(|| native.map(str::to_owned)),
+                    usage,
+                    reported_cost_micros: fin.cost_micros,
+                    reported_cost_is_incremental: fin.cost_micros.is_some(),
+                    headers: Vec::new(),
+                    usage_id: None,
+                    model: fin.model,
+                    launched_model: None,
+                    aux_models: fin.aux_models,
+                    model_usage: fin.model_usage,
+                    usage_reported: fin.usage_reported,
+                    usage_from_session_log: false,
+                    single_request: false,
+                    tool_activity: false,
+                });
+            }
+        } else if let Some(usage) = last_usage.filter(|u| u.total() > 0) {
+            e = e.with_partial_outcome(TurnOutcome {
+                output: String::new(),
+                native_thread_id: native.map(str::to_owned),
+                usage,
+                ..TurnOutcome::default()
+            });
+        }
+        e
+    };
+
     loop {
         let now = Instant::now();
         if exec.cancel.is_cancelled() && interrupted_at.is_none() {
@@ -1332,19 +1475,34 @@ fn drive(
                 Some(f) if peer.send(&f) => {}
                 _ => {
                     peer.control.kill();
-                    return Err(cancelled());
+                    return Err(attach_partial(
+                        cancelled(),
+                        codec,
+                        last_usage,
+                        native.as_deref(),
+                    ));
                 }
             }
         }
         if let Some(at) = interrupted_at {
             if now.duration_since(at) >= limits.cancel_grace {
                 peer.control.kill();
-                return Err(cancelled());
+                return Err(attach_partial(
+                    cancelled(),
+                    codec,
+                    last_usage,
+                    native.as_deref(),
+                ));
             }
         }
         if exec.working_time(now, started) >= limits.turn_timeout {
             peer.control.kill();
-            return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+            return Err(attach_partial(
+                ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),
+                codec,
+                last_usage,
+                native.as_deref(),
+            ));
         }
         if done.is_none() && interrupted_at.is_none() && peer.stdin.is_some() {
             while let Some(steer) = exec.try_steer() {
@@ -1416,7 +1574,12 @@ fn drive(
     }
     let stderr = peer.take_stderr();
     if interrupted_at.is_some() {
-        return Err(cancelled());
+        return Err(attach_partial(
+            cancelled(),
+            codec,
+            last_usage,
+            native.as_deref(),
+        ));
     }
     if done.is_none() {
         done = codec.on_eof();
@@ -1435,7 +1598,7 @@ fn drive(
                 native_thread_id: fin.native_thread_id.or(native),
                 usage,
                 reported_cost_micros: fin.cost_micros,
-                reported_cost_is_incremental: false,
+                reported_cost_is_incremental: fin.cost_micros.is_some(),
                 headers: Vec::new(),
                 usage_id: None,
                 model: fin.model,
@@ -1448,17 +1611,22 @@ fn drive(
                 tool_activity: false,
             })
         }
-        Some(Err(e)) => Err(e),
+        Some(Err(e)) => Err(attach_partial(e, codec, last_usage, native.as_deref())),
         None if !stderr.trim().is_empty() => {
             let mut e = classify_text(&stderr);
             e.outcome_uncertain = e.kind == ErrorKind::Unknown;
-            Err(e)
+            Err(attach_partial(e, codec, last_usage, native.as_deref()))
         }
-        None => Err(ProviderError::new(
-            ErrorKind::Unknown,
-            "the harness session ended without a result",
-        )
-        .uncertain()),
+        None => Err(attach_partial(
+            ProviderError::new(
+                ErrorKind::Unknown,
+                "the harness session ended without a result",
+            )
+            .uncertain(),
+            codec,
+            last_usage,
+            native.as_deref(),
+        )),
     }
 }
 
@@ -2020,9 +2188,18 @@ impl ProviderDriver for ExtraHarnessDriver {
             let mut codec = prepared.codec.build();
             let launched = super::harness::optional_model(&req.model)?.map(str::to_owned);
             let mut r = drive(peer, codec.as_mut(), &prepared.opening, exec, self.limits);
-            if let Ok(o) = &mut r {
-                if o.launched_model.is_none() {
-                    o.launched_model = launched;
+            match &mut r {
+                Ok(o) => {
+                    if o.launched_model.is_none() {
+                        o.launched_model = launched;
+                    }
+                }
+                Err(e) => {
+                    if let Some(p) = e.partial_outcome.as_deref_mut() {
+                        if p.launched_model.is_none() {
+                            p.launched_model = launched;
+                        }
+                    }
                 }
             }
             // The per-session MCP config lives exactly as long as the session.

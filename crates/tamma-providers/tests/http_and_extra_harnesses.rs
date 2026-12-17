@@ -3447,3 +3447,207 @@ fn opencode_modelless_second_message_does_not_inherit_first_message_model() {
         assert!(rec.has_incomplete_pricing(), "{label}");
     }
 }
+
+#[test]
+fn opencode_error_after_reported_spend_preserves_partial_outcome_and_omits_it_from_turn_failed() {
+    // P1-1 + P2-5: OpenCode reports $0.42 on claude-sonnet-4-5 then hits HTTP 429.
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({
+            "type": "message.updated",
+            "properties": {"sessionID": "oc-429", "info": {"id": "m1", "role": "assistant", "modelID": "claude-sonnet-4-5"}}
+        }));
+        p.emit(json!({
+            "type": "message.part.updated",
+            "properties": {
+                "sessionID": "oc-429",
+                "part": {"type": "step-finish", "messageID": "m1", "cost": 0.42, "tokens": {"input": 100, "output": 50}}
+            }
+        }));
+        p.emit(json!({
+            "type": "error",
+            "sessionID": "oc-429",
+            "error": {"name": "APIError", "data": {"message": "429 Too Many Requests: rate limit exceeded"}}
+        }));
+    });
+    let (_t, ctx) = mk_ctx("opencode", json!({}), None);
+    let (sink, exec) = collecting();
+    let err = harness(ExtraHarness::OpenCode, connector)
+        .run_turn_streaming(&ctx, &req("claude-haiku-4-5", "hi"), &exec)
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::RateLimited);
+    let partial = err
+        .partial_outcome
+        .as_deref()
+        .expect("OpenCode 429 after $0.42 spend must preserve partial_outcome");
+    assert_eq!(partial.model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(partial.reported_cost_micros, Some(420_000));
+    assert!(partial.reported_cost_is_incremental);
+    assert_eq!(partial.usage.input_tokens, 100);
+    assert_eq!(partial.usage.output_tokens, 50);
+    assert_eq!(partial.model_usage.len(), 1);
+    assert_eq!(partial.model_usage[0].model, "claude-sonnet-4-5");
+    assert_eq!(partial.model_usage[0].reported_cost_micros, Some(420_000));
+
+    let failed_ev = sink
+        .events()
+        .into_iter()
+        .find(|e| matches!(e, TurnEvent::TurnFailed(_)))
+        .expect("TurnFailed event emitted");
+    let serialized = serde_json::to_string(&failed_ev).unwrap();
+    assert!(
+        !serialized.contains("partial_outcome"),
+        "partial_outcome must not serialize in TurnFailed: {serialized}"
+    );
+}
+
+#[test]
+fn opencode_late_model_metadata_after_step_finish_resolves_each_message_model() {
+    // P2-6: model metadata arriving *after* step-finish must resolve each pending message ID
+    // instead of collapsing both models into `"unknown"` 1,010 tokens / $0.30.
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({
+            "type": "message.part.updated",
+            "properties": {
+                "sessionID": "oc-late",
+                "part": {"type": "step-finish", "messageID": "m1", "cost": 0.10, "tokens": {"input": 0, "output": 10}}
+            }
+        }));
+        p.emit(json!({
+            "type": "message.updated",
+            "properties": {"sessionID": "oc-late", "info": {"id": "m1", "role": "assistant", "modelID": "claude-sonnet-4-5"}}
+        }));
+        p.emit(json!({
+            "type": "message.part.updated",
+            "properties": {
+                "sessionID": "oc-late",
+                "part": {"type": "step-finish", "messageID": "m2", "cost": 0.20, "tokens": {"input": 0, "output": 1000}}
+            }
+        }));
+        p.emit(json!({
+            "type": "message.updated",
+            "properties": {"sessionID": "oc-late", "info": {"id": "m2", "role": "assistant", "modelID": "claude-haiku-4-5"}}
+        }));
+        p.emit(json!({"type": "session.idle", "properties": {"sessionID": "oc-late"}}));
+    });
+    let (_t, ctx) = mk_ctx("opencode", json!({}), None);
+    let (_s, exec) = collecting();
+    let out = harness(ExtraHarness::OpenCode, connector)
+        .run_turn_streaming(&ctx, &req("claude-sonnet-4-5", "hi"), &exec)
+        .unwrap();
+    assert_eq!(out.usage.output_tokens, 1_010);
+    assert_eq!(out.reported_cost_micros, Some(300_000));
+    assert_eq!(out.model_usage.len(), 2, "{:?}", out.model_usage);
+    assert!(
+        out.model_usage.iter().all(|e| e.model != "unknown"),
+        "late model metadata must resolve both named models: {:?}",
+        out.model_usage
+    );
+    let sonnet = out
+        .model_usage
+        .iter()
+        .find(|e| e.model == "claude-sonnet-4-5")
+        .unwrap();
+    let haiku = out
+        .model_usage
+        .iter()
+        .find(|e| e.model == "claude-haiku-4-5")
+        .unwrap();
+    assert_eq!(sonnet.usage.output_tokens, 10);
+    assert_eq!(sonnet.reported_cost_micros, Some(100_000));
+    assert_eq!(haiku.usage.output_tokens, 1_000);
+    assert_eq!(haiku.reported_cost_micros, Some(200_000));
+}
+
+#[test]
+fn anthropic_early_eof_preserves_in_flight_usage_and_merges_with_completed_rounds_once() {
+    // 1. Single-round Anthropic stream reports 100 input / 25 output tokens then EOFs before message_stop.
+    let early_eof = Canned::sse(vec![
+        sse_data(&json!({
+            "type": "message_start",
+            "message": {"id": "msg_eof1", "model": "claude-sonnet-4-5", "usage": {"input_tokens": 100, "output_tokens": 0}}
+        })),
+        sse_data(&json!({
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": "partial"}
+        })),
+        sse_data(&json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 25}
+        })),
+    ]);
+    let (base1, _rx1) = serve(vec![early_eof]);
+    let (_t1, ctx1) = mk_ctx("anthropicApi", json!({"base_url": base1}), Some(CANARY));
+    let (_s1, exec1) = collecting();
+    let err1 = http_driver(HttpApi::Anthropic)
+        .run_turn_streaming(&ctx1, &req("claude-sonnet-4-5", "hi"), &exec1)
+        .unwrap_err();
+    let p1 = err1
+        .partial_outcome
+        .as_deref()
+        .expect("early EOF after Anthropic usage must attach partial_outcome");
+    assert_eq!(p1.model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(p1.usage.input_tokens, 100);
+    assert_eq!(p1.usage.output_tokens, 25);
+    assert_eq!(p1.model_usage.len(), 1);
+    assert_eq!(p1.model_usage[0].usage.input_tokens, 100);
+    assert_eq!(p1.model_usage[0].usage.output_tokens, 25);
+
+    // 2. Multi-round Anthropic tool loop: round 1 completes (50 in / 10 out), round 2 streams
+    //    100 in / 25 out then EOFs early. Completed + in-flight merge ONCE (150 in / 35 out).
+    let round1 = Canned::sse(vec![
+        sse_data(&json!({
+            "type": "message_start",
+            "message": {"id": "msg_r1", "model": "claude-sonnet-4-5", "usage": {"input_tokens": 50, "output_tokens": 0}}
+        })),
+        sse_data(&json!({
+            "type": "content_block_start", "index": 0,
+            "content_block": {"type": "tool_use", "id": "tu_1", "name": "tamma_mcp_call", "input": {}}
+        })),
+        sse_data(&json!({
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": r#"{"server":"notes","tool":"read_note","arguments":{}}"#}
+        })),
+        sse_data(&json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use"},
+            "usage": {"output_tokens": 10}
+        })),
+        sse_data(&json!({"type": "message_stop"})),
+    ]);
+    let round2_eof = Canned::sse(vec![
+        sse_data(&json!({
+            "type": "message_start",
+            "message": {"id": "msg_r2", "model": "claude-sonnet-4-5", "usage": {"input_tokens": 100, "output_tokens": 0}}
+        })),
+        sse_data(&json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 25}
+        })),
+    ]);
+    let (base2, _rx2) = serve(vec![round1, round2_eof]);
+    let (_t2, mut ctx2) = mk_ctx("anthropicApi", json!({"base_url": base2}), Some(CANARY));
+    ctx2.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+    let factory = Arc::new(InProcessTammaFactory::default());
+    let (_s2, exec2) = collecting();
+    let exec2 = exec2.with_approvals(Arc::new(FnApprovals(|_: &ApprovalRequest| {
+        ApprovalDecision::AllowOnce
+    })));
+    let err2 = http_driver(HttpApi::Anthropic)
+        .with_tool_host(factory)
+        .run_turn_streaming(&ctx2, &req("claude-sonnet-4-5", "hi"), &exec2)
+        .unwrap_err();
+    let p2 = err2
+        .partial_outcome
+        .as_deref()
+        .expect("round 1 + in-flight round 2 must attach partial_outcome");
+    assert_eq!(p2.model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(p2.usage.input_tokens, 150);
+    assert_eq!(p2.usage.output_tokens, 35);
+    assert_eq!(p2.model_usage.len(), 1);
+    assert_eq!(p2.model_usage[0].usage.input_tokens, 150);
+    assert_eq!(p2.model_usage[0].usage.output_tokens, 35);
+}

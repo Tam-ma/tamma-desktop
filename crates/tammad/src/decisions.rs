@@ -298,12 +298,20 @@ impl DecisionService {
             event.correlation_id = Some(correlation);
             event
         };
+        let usage_record = (e.input_tokens > 0)
+            .then(|| decision_usage_record(&self.pricing, correlation, e, usage));
+        let record_cost_usd = usage_record
+            .as_ref()
+            .and_then(|r| r.equivalent_cost_micros)
+            .map(|m| m as f64 / 1_000_000.0);
         let mut payload = json!(e);
         payload["mode"] = json!(point.mode);
         payload["kind"] = json!(DECISION_EVALUATED);
+        if let Some(c) = record_cost_usd {
+            payload["cost_usd"] = json!(c);
+        }
         let mut events = vec![event(tamma_decide::DECISION_EVENT_TYPE, payload)];
-        if e.input_tokens > 0 {
-            let record = decision_usage_record(&self.pricing, correlation, e, usage);
+        if let Some(record) = usage_record {
             let mut finish = json!({
                 "accountId": record.account_id,
                 "role": record.role,
@@ -311,7 +319,7 @@ impl DecisionService {
                 "usage": {
                     "input_tokens": e.input_tokens,
                     "output_tokens": e.output_tokens.unwrap_or(0),
-                    "cost_usd": e.cost_usd,
+                    "cost_usd": record_cost_usd,
                 },
             });
             if let Some(run_id) = &record.run_id {
@@ -341,7 +349,7 @@ impl DecisionService {
                     "model": e.model,
                     "input_tokens": e.input_tokens,
                     "output_tokens": e.output_tokens,
-                    "cost_usd": e.cost_usd,
+                    "cost_usd": record_cost_usd.unwrap_or(e.cost_usd),
                     "latency_ms": e.latency_ms,
                 }),
             ));
@@ -2280,6 +2288,16 @@ retry_budget = 1
         assert_eq!(finish.payload["costSource"], usage.payload["costSource"]);
         assert_eq!(finish.payload["costSource"], "model_priced");
         assert_eq!(finish.payload["costBasis"], usage.payload["cost_basis"]);
+        // P2-7: nested usage.cost_usd and top-level costUsd share the exact same record rounding.
+        assert_eq!(finish.payload["costMicros"], 11);
+        assert_eq!(finish.payload["costUsd"], "0.000011");
+        let nested_usd = finish.payload["usage"]["cost_usd"]
+            .as_f64()
+            .expect("nested usage.cost_usd must be populated");
+        assert!(
+            (nested_usd - 0.000011).abs() < 1e-12,
+            "nested usage.cost_usd ({nested_usd}) must match rounded costUsd (0.000011)"
+        );
 
         // When an evaluation omits its model, the usage record and finish event stay
         // unresolved/unknown instead of claiming a fake model id.

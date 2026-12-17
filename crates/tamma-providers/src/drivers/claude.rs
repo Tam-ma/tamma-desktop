@@ -669,7 +669,14 @@ pub(crate) fn with_rejection(
         {
             e
         }
-        Ok(o) if is_claude_limit_notice(&o.output) => claude_limit_notice_error(&o.output),
+        Ok(o) if is_claude_limit_notice(&o.output) => {
+            let mut err = claude_limit_notice_error(&o.output);
+            if o.usage.total() > 0 || o.reported_cost_micros.is_some() || !o.model_usage.is_empty()
+            {
+                err = err.with_partial_outcome(o);
+            }
+            err
+        }
         other => return other,
     };
     e.kind = ErrorKind::QuotaExhausted;
@@ -1222,6 +1229,114 @@ pub(crate) fn drive_session_restricted(
     result
 }
 
+fn enrich_claude_outcome(
+    o: &mut TurnOutcome,
+    streamed_usage: &[crate::driver::ModelTokenUsage],
+    st: &StreamState,
+) {
+    if !streamed_usage.is_empty() {
+        crate::driver::reconcile_model_usage(&mut o.model_usage, streamed_usage);
+    }
+    if !o.model_usage.is_empty() {
+        let mut sum = crate::driver::TokenUsage::default();
+        let mut sum_rep = crate::driver::UsageReported::default();
+        let mut all_have_cost = true;
+        let mut sum_cost: i64 = 0;
+        for entry in &o.model_usage {
+            sum = super::codex::add_usage(sum, entry.usage);
+            if let Some(r) = entry.reported {
+                sum_rep = sum_rep.union(r);
+            }
+            if let Some(c) = entry.reported_cost_micros {
+                sum_cost = sum_cost.saturating_add(c);
+            } else if entry.usage.total() > 0 {
+                all_have_cost = false;
+            }
+        }
+        let has_uncovered_top_usage = o.usage.input_tokens > sum.input_tokens
+            || o.usage.output_tokens > sum.output_tokens
+            || o.usage.cached_input_tokens > sum.cached_input_tokens
+            || o.usage.cache_write_input_tokens > sum.cache_write_input_tokens
+            || o.usage.reasoning_tokens > sum.reasoning_tokens;
+        o.usage.input_tokens = o.usage.input_tokens.max(sum.input_tokens);
+        o.usage.output_tokens = o.usage.output_tokens.max(sum.output_tokens);
+        o.usage.cached_input_tokens = o.usage.cached_input_tokens.max(sum.cached_input_tokens);
+        o.usage.cache_write_input_tokens = o
+            .usage
+            .cache_write_input_tokens
+            .max(sum.cache_write_input_tokens);
+        o.usage_reported = Some(o.usage_reported.unwrap_or_default().union(sum_rep));
+        if o.reported_cost_micros.is_none()
+            && all_have_cost
+            && !has_uncovered_top_usage
+            && o.model_usage
+                .iter()
+                .any(|e| e.reported_cost_micros.is_some())
+        {
+            o.reported_cost_micros = Some(sum_cost);
+            o.reported_cost_is_incremental = true;
+        }
+    }
+    if !st.aux_models.is_empty() {
+        let mut tracker = crate::driver::TurnModelTracker::default();
+        tracker.merge(o.model.as_deref(), &o.aux_models);
+        for m in &st.aux_models {
+            tracker.observe_aux(Some(m.as_str()));
+        }
+        let (primary, aux) = tracker.finish();
+        o.model = primary;
+        o.aux_models = aux;
+    }
+}
+
+fn partial_from_stream_state(
+    st: &mut StreamState,
+    launched_model: Option<&str>,
+) -> Option<TurnOutcome> {
+    let streamed = st.take_per_model_usage();
+    if streamed.is_empty() {
+        return None;
+    }
+    let mut o = TurnOutcome {
+        native_thread_id: st.session_id.clone(),
+        model: st.primary_model.clone().or_else(|| st.init_model.clone()),
+        launched_model: launched_model.map(str::to_owned),
+        ..TurnOutcome::default()
+    };
+    enrich_claude_outcome(&mut o, &streamed, st);
+    (o.usage.total() > 0 || o.reported_cost_micros.is_some() || !o.model_usage.is_empty())
+        .then_some(o)
+}
+
+fn attach_claude_partial(
+    mut err: ProviderError,
+    prev_outcome: Option<Result<TurnOutcome, ProviderError>>,
+    st: &mut StreamState,
+    launched_model: Option<&str>,
+) -> ProviderError {
+    let prev_partial = match prev_outcome {
+        Some(Ok(o)) => Some(o),
+        Some(Err(mut pe)) => pe.partial_outcome.take().map(|b| *b),
+        None => None,
+    };
+    let err_partial = err.partial_outcome.take().map(|b| *b);
+    let stream_partial = partial_from_stream_state(st, launched_model);
+    let mut combined = match (prev_partial, err_partial) {
+        (Some(a), Some(b)) => Some(merge_outcome(a, b)),
+        (a, b) => a.or(b),
+    };
+    combined = match (combined, stream_partial) {
+        (Some(a), Some(b)) => Some(merge_outcome(a, b)),
+        (a, b) => a.or(b),
+    };
+    if let Some(p) = combined {
+        if p.usage.total() > 0 || p.reported_cost_micros.is_some() || !p.model_usage.is_empty() {
+            err = err.with_partial_outcome(p);
+        }
+    }
+    err
+}
+
 fn drive_inner(
     peer: &mut Peer,
     wire: &dyn Wire,
@@ -1268,12 +1383,22 @@ fn drive_inner(
         if let Some(at) = interrupted_at {
             if now.duration_since(at) >= limits.cancel_grace {
                 peer.process.kill();
-                return Err(cancelled());
+                return Err(attach_claude_partial(
+                    cancelled(),
+                    outcome.take(),
+                    &mut st,
+                    launched_model,
+                ));
             }
         }
         if exec.working_time(now, started) >= limits.turn_timeout {
             peer.process.kill();
-            return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+            return Err(attach_claude_partial(
+                ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),
+                outcome.take(),
+                &mut st,
+                launched_model,
+            ));
         }
         if outcome.is_none() && interrupted_at.is_none() && peer.stdin_open() {
             while let Some(text) = exec.try_steer() {
@@ -1323,82 +1448,46 @@ fn drive_inner(
                     // double-count earlier messages.
                     let streamed_usage = st.take_per_model_usage();
                     let streamed_primary = st.primary_model.as_deref().or(st.init_model.as_deref());
-                    let parsed = with_rejection(
-                        claude_result_after_with_models(
-                            &v,
-                            rejection.is_some(),
-                            streamed_primary,
-                            launched_model,
-                        )
-                        .map(|mut o| {
-                            if !streamed_usage.is_empty() {
-                                crate::driver::reconcile_model_usage(
-                                    &mut o.model_usage,
-                                    &streamed_usage,
-                                );
-                            }
-                            if !o.model_usage.is_empty() {
-                                let mut sum = TokenUsage::default();
-                                let mut sum_rep = crate::driver::UsageReported::default();
-                                let mut all_have_cost = true;
-                                let mut sum_cost: i64 = 0;
-                                for entry in &o.model_usage {
-                                    sum = super::codex::add_usage(sum, entry.usage);
-                                    if let Some(r) = entry.reported {
-                                        sum_rep = sum_rep.union(r);
-                                    }
-                                    if let Some(c) = entry.reported_cost_micros {
-                                        sum_cost = sum_cost.saturating_add(c);
-                                    } else if entry.usage.total() > 0 {
-                                        all_have_cost = false;
-                                    }
-                                }
-                                let has_uncovered_top_usage = o.usage.input_tokens
-                                    > sum.input_tokens
-                                    || o.usage.output_tokens > sum.output_tokens
-                                    || o.usage.cached_input_tokens > sum.cached_input_tokens
-                                    || o.usage.cache_write_input_tokens
-                                        > sum.cache_write_input_tokens
-                                    || o.usage.reasoning_tokens > sum.reasoning_tokens;
-                                o.usage.input_tokens = o.usage.input_tokens.max(sum.input_tokens);
-                                o.usage.output_tokens =
-                                    o.usage.output_tokens.max(sum.output_tokens);
-                                o.usage.cached_input_tokens =
-                                    o.usage.cached_input_tokens.max(sum.cached_input_tokens);
-                                o.usage.cache_write_input_tokens = o
-                                    .usage
-                                    .cache_write_input_tokens
-                                    .max(sum.cache_write_input_tokens);
-                                o.usage_reported =
-                                    Some(o.usage_reported.unwrap_or_default().union(sum_rep));
-                                if o.reported_cost_micros.is_none()
-                                    && all_have_cost
-                                    && !has_uncovered_top_usage
-                                    && o.model_usage
-                                        .iter()
-                                        .any(|e| e.reported_cost_micros.is_some())
-                                {
-                                    o.reported_cost_micros = Some(sum_cost);
-                                    o.reported_cost_is_incremental = true;
-                                }
-                            }
-                            if !st.aux_models.is_empty() {
-                                let mut tracker = crate::driver::TurnModelTracker::default();
-                                tracker.merge(o.model.as_deref(), &o.aux_models);
-                                for m in &st.aux_models {
-                                    tracker.observe_aux(Some(m.as_str()));
-                                }
-                                let (primary, aux) = tracker.finish();
-                                o.model = primary;
-                                o.aux_models = aux;
-                            }
-                            o
-                        }),
-                        rejection.as_ref(),
+                    let raw = claude_result_after_with_models(
+                        &v,
+                        rejection.is_some(),
+                        streamed_primary,
+                        launched_model,
                     );
+                    let enriched = match raw {
+                        Ok(mut o) => {
+                            enrich_claude_outcome(&mut o, &streamed_usage, &st);
+                            Ok(o)
+                        }
+                        Err(mut e) => {
+                            if let Some(partial) = e.partial_outcome.as_deref_mut() {
+                                enrich_claude_outcome(partial, &streamed_usage, &st);
+                            } else if !streamed_usage.is_empty() {
+                                let mut p = TurnOutcome {
+                                    native_thread_id: st.session_id.clone(),
+                                    model: streamed_primary.map(str::to_owned),
+                                    launched_model: launched_model.map(str::to_owned),
+                                    ..TurnOutcome::default()
+                                };
+                                enrich_claude_outcome(&mut p, &streamed_usage, &st);
+                                if p.usage.total() > 0
+                                    || p.reported_cost_micros.is_some()
+                                    || !p.model_usage.is_empty()
+                                {
+                                    e = e.with_partial_outcome(p);
+                                }
+                            }
+                            Err(e)
+                        }
+                    };
+                    let parsed = with_rejection(enriched, rejection.as_ref());
                     let used = match &parsed {
                         Ok(o) => Some(o.usage),
-                        Err(_) => v.get("usage").map(claude_usage),
+                        Err(e) => e
+                            .partial_outcome
+                            .as_deref()
+                            .map(|p| p.usage)
+                            .or_else(|| v.get("usage").map(claude_usage)),
                     };
                     if let Some(used) = used {
                         spent = super::codex::add_usage(spent, used);
@@ -1406,8 +1495,34 @@ fn drive_inner(
                     }
                     outcome = Some(match (outcome.take(), parsed) {
                         (Some(Ok(prev)), Ok(next)) => Ok(merge_outcome(prev, next)),
-                        (Some(Err(e)), _) | (_, Err(e)) => Err(e),
-                        (None, Ok(next)) => Ok(next),
+                        (Some(Ok(prev)), Err(mut e)) => {
+                            let combined = match e.partial_outcome.take() {
+                                Some(p) => merge_outcome(prev, *p),
+                                None => prev,
+                            };
+                            Err(e.with_partial_outcome(combined))
+                        }
+                        (Some(Err(mut prev_e)), Ok(next)) => {
+                            let combined = match prev_e.partial_outcome.take() {
+                                Some(p) => merge_outcome(*p, next),
+                                None => next,
+                            };
+                            Err(prev_e.with_partial_outcome(combined))
+                        }
+                        (Some(Err(mut prev_e)), Err(mut next_e)) => {
+                            let combined = match (
+                                prev_e.partial_outcome.take(),
+                                next_e.partial_outcome.take(),
+                            ) {
+                                (Some(a), Some(b)) => Some(merge_outcome(*a, *b)),
+                                (a, b) => a.or(b).map(|b| *b),
+                            };
+                            if let Some(p) = combined {
+                                prev_e = prev_e.with_partial_outcome(p);
+                            }
+                            Err(prev_e)
+                        }
+                        (None, res) => res,
                     });
                     // Ending input lets the harness finish any queued input and exit.
                     peer.close_stdin();
@@ -1417,7 +1532,12 @@ fn drive_inner(
                     // Stop reading: a later frame (a v1 bridge's own `error` after an
                     // incompatible `ready`, or an `approval_request`) must neither replace this
                     // error nor be acted on. Teardown below is bounded by `exit_grace`.
-                    outcome = Some(Err(e));
+                    outcome = Some(Err(attach_claude_partial(
+                        e,
+                        outcome.take(),
+                        &mut st,
+                        launched_model,
+                    )));
                     peer.close_stdin();
                     break 'frames;
                 }
@@ -1431,34 +1551,38 @@ fn drive_inner(
     }
     let stderr = peer.take_stderr();
     if interrupted_at.is_some() {
-        return Err(cancelled());
+        return Err(attach_claude_partial(
+            cancelled(),
+            outcome.take(),
+            &mut st,
+            launched_model,
+        ));
     }
     match (outcome, legacy) {
-        (Some(r), _) => r,
+        (Some(Ok(o)), _) => Ok(o),
+        (Some(Err(e)), _) => Err(attach_claude_partial(e, None, &mut st, launched_model)),
         (None, Some(v)) => {
+            let streamed_usage = st.take_per_model_usage();
             let streamed_primary = st.primary_model.as_deref().or(st.init_model.as_deref());
-            let r = with_rejection(
-                claude_result_after_with_models(
-                    &v,
-                    rejection.is_some(),
-                    streamed_primary,
-                    launched_model,
-                )
-                .map(|mut o| {
-                    if !st.aux_models.is_empty() {
-                        let mut tracker = crate::driver::TurnModelTracker::default();
-                        tracker.merge(o.model.as_deref(), &o.aux_models);
-                        for m in &st.aux_models {
-                            tracker.observe_aux(Some(m.as_str()));
-                        }
-                        let (primary, aux) = tracker.finish();
-                        o.model = primary;
-                        o.aux_models = aux;
-                    }
-                    o
-                }),
-                rejection.as_ref(),
+            let raw = claude_result_after_with_models(
+                &v,
+                rejection.is_some(),
+                streamed_primary,
+                launched_model,
             );
+            let enriched = match raw {
+                Ok(mut o) => {
+                    enrich_claude_outcome(&mut o, &streamed_usage, &st);
+                    Ok(o)
+                }
+                Err(mut e) => {
+                    if let Some(partial) = e.partial_outcome.as_deref_mut() {
+                        enrich_claude_outcome(partial, &streamed_usage, &st);
+                    }
+                    Err(e)
+                }
+            };
+            let r = with_rejection(enriched, rejection.as_ref());
             if let Ok(o) = &r {
                 exec.sink.on_event(TurnEvent::UsageUpdated(o.usage));
             }
@@ -1467,13 +1591,18 @@ fn drive_inner(
         (None, None) if !stderr.trim().is_empty() => {
             let mut e = classify_text(&stderr);
             e.outcome_uncertain = e.kind == ErrorKind::Unknown;
-            Err(e)
+            Err(attach_claude_partial(e, None, &mut st, launched_model))
         }
-        (None, None) => Err(ProviderError::new(
-            ErrorKind::Unknown,
-            "the Claude session ended without a result",
-        )
-        .uncertain()),
+        (None, None) => Err(attach_claude_partial(
+            ProviderError::new(
+                ErrorKind::Unknown,
+                "the Claude session ended without a result",
+            )
+            .uncertain(),
+            None,
+            &mut st,
+            launched_model,
+        )),
     }
 }
 

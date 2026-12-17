@@ -877,43 +877,15 @@ pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, Pro
     claude_result_after_with_models(v, rejected, None, None)
 }
 
-/// [`claude_result_after`] with the streamed primary assistant/init model and the model we
-/// launched with, so helper models in `modelUsage` never overwrite the primary model.
-pub fn claude_result_after_with_models(
+/// Builds the [`TurnOutcome`] usage/model/cost payload from a Claude `result` frame. Shared by
+/// both successful results and error results (e.g. `error_max_turns`) so spend before a failure
+/// is preserved via [`ProviderError::partial_outcome`].
+fn claude_result_outcome(
     v: &Value,
-    rejected: bool,
+    text: &str,
     streamed_primary: Option<&str>,
     launched_model: Option<&str>,
-) -> Result<TurnOutcome, ProviderError> {
-    let text = v.get("result").and_then(Value::as_str).unwrap_or_default();
-    if v.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
-        let detail = if text.is_empty() {
-            v.get("errors")
-                .and_then(Value::as_array)
-                .map(|errs| {
-                    errs.iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                })
-                .filter(|s| !s.is_empty())
-                .or_else(|| v.get("subtype").and_then(Value::as_str).map(str::to_owned))
-                .unwrap_or_else(|| "claude reported an error".to_owned())
-        } else {
-            text.to_owned()
-        };
-        return Err(classify_text(&detail));
-    }
-    // Claude Code may send its plan-limit notice as an ordinary reply. The model wrote
-    // nothing then; a reply with output tokens is the model's own text.
-    let no_output = v
-        .pointer("/usage/output_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        == 0;
-    if !rejected && no_output && is_claude_limit_notice(text) {
-        return Err(claude_limit_notice_error(text));
-    }
+) -> TurnOutcome {
     let usage = v.get("usage").cloned().unwrap_or(Value::Null);
     // Preserve Claude's session total for the hub to turn into a per-turn cost.
     let cost = v
@@ -987,7 +959,7 @@ pub fn claude_result_after_with_models(
             .max(sum.cache_write_input_tokens);
         total_reported = total_reported.union(sum_reported);
     }
-    Ok(TurnOutcome {
+    TurnOutcome {
         output: text.to_owned(),
         native_thread_id: v
             .get("session_id")
@@ -1007,7 +979,60 @@ pub fn claude_result_after_with_models(
         usage_from_session_log: false,
         single_request: false,
         tool_activity: false,
-    })
+    }
+}
+
+fn outcome_has_spend(o: &TurnOutcome) -> bool {
+    o.usage.total() > 0 || o.reported_cost_micros.is_some() || !o.model_usage.is_empty()
+}
+
+/// [`claude_result_after`] with the streamed primary assistant/init model and the model we
+/// launched with, so helper models in `modelUsage` never overwrite the primary model.
+pub fn claude_result_after_with_models(
+    v: &Value,
+    rejected: bool,
+    streamed_primary: Option<&str>,
+    launched_model: Option<&str>,
+) -> Result<TurnOutcome, ProviderError> {
+    let text = v.get("result").and_then(Value::as_str).unwrap_or_default();
+    let outcome = claude_result_outcome(v, text, streamed_primary, launched_model);
+    if v.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
+        let detail = if text.is_empty() {
+            v.get("errors")
+                .and_then(Value::as_array)
+                .map(|errs| {
+                    errs.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .filter(|s| !s.is_empty())
+                .or_else(|| v.get("subtype").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_else(|| "claude reported an error".to_owned())
+        } else {
+            text.to_owned()
+        };
+        let mut err = classify_text(&detail);
+        if outcome_has_spend(&outcome) {
+            err = err.with_partial_outcome(outcome);
+        }
+        return Err(err);
+    }
+    // Claude Code may send its plan-limit notice as an ordinary reply. The model wrote
+    // nothing then; a reply with output tokens is the model's own text.
+    let no_output = v
+        .pointer("/usage/output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        == 0;
+    if !rejected && no_output && is_claude_limit_notice(text) {
+        let mut err = claude_limit_notice_error(text);
+        if outcome_has_spend(&outcome) {
+            err = err.with_partial_outcome(outcome);
+        }
+        return Err(err);
+    }
+    Ok(outcome)
 }
 
 /// Whether `line` is a standalone Codex UI leaf directive such as

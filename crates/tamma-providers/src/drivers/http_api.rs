@@ -1620,42 +1620,79 @@ async fn stream_turn(
     let mut framer = Framer::for_dialect(plan.dialect);
     let mut acc = Acc::default();
     let mut stream = resp.bytes_stream();
+    let attach_stream_partial = |mut err: ProviderError, acc: &Acc| -> ProviderError {
+        if err.partial_outcome.is_some() || (acc.usage.total() == 0 && acc.cost.is_none()) {
+            return err;
+        }
+        let (reported_model, aux_models) = acc.models.clone().finish();
+        err = err.with_partial_outcome(TurnOutcome {
+            output: acc.text.clone(),
+            native_thread_id: None,
+            usage: acc.usage,
+            reported_cost_micros: acc.cost,
+            reported_cost_is_incremental: acc.cost.is_some(),
+            headers: headers.clone(),
+            usage_id: acc.usage_id.clone(),
+            model: reported_model,
+            launched_model: model.clone(),
+            aux_models,
+            model_usage: Vec::new(),
+            usage_reported: acc.reported.any().then_some(acc.reported),
+            usage_from_session_log: false,
+            single_request: true,
+            tool_activity: false,
+        });
+        err
+    };
     loop {
         let next = tokio::select! {
             n = tokio::time::timeout(limits.idle_timeout, stream.next()) => n,
-            () = wait_cancelled(control) => return Err(cancelled_error(true)),
+            () = wait_cancelled(control) => return Err(attach_stream_partial(cancelled_error(true), &acc)),
             () = tokio::time::sleep_until(deadline) => {
-                return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+                return Err(attach_stream_partial(
+                    ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),
+                    &acc,
+                ));
             }
         };
         let payloads = match next {
             Err(_) => {
-                return Err(ProviderError::new(
-                    ErrorKind::Unavailable,
-                    "the endpoint stopped streaming",
-                )
-                .uncertain());
+                return Err(attach_stream_partial(
+                    ProviderError::new(ErrorKind::Unavailable, "the endpoint stopped streaming")
+                        .uncertain(),
+                    &acc,
+                ));
             }
             Ok(None) => {
-                let rest = framer.finish()?;
+                let rest = framer
+                    .finish()
+                    .map_err(|e| attach_stream_partial(e, &acc))?;
                 for p in rest {
-                    feed(plan.dialect, &mut acc, &p, sink)?;
+                    feed(plan.dialect, &mut acc, &p, sink)
+                        .map_err(|e| attach_stream_partial(e, &acc))?;
                 }
                 break;
             }
-            Ok(Some(Err(e))) => return Err(transport_error(e).uncertain()),
-            Ok(Some(Ok(chunk))) => framer.push(&chunk)?,
+            Ok(Some(Err(e))) => {
+                return Err(attach_stream_partial(transport_error(e).uncertain(), &acc))
+            }
+            Ok(Some(Ok(chunk))) => framer
+                .push(&chunk)
+                .map_err(|e| attach_stream_partial(e, &acc))?,
         };
         for p in payloads {
-            feed(plan.dialect, &mut acc, &p, sink)?;
+            feed(plan.dialect, &mut acc, &p, sink).map_err(|e| attach_stream_partial(e, &acc))?;
         }
     }
     if !acc.done {
-        return Err(ProviderError::new(
-            ErrorKind::Unavailable,
-            "the stream ended before the response completed",
-        )
-        .uncertain());
+        return Err(attach_stream_partial(
+            ProviderError::new(
+                ErrorKind::Unavailable,
+                "the stream ended before the response completed",
+            )
+            .uncertain(),
+            &acc,
+        ));
     }
     let calls = acc.tool_calls();
     let (reported_model, aux_models) = acc.models.finish();
@@ -2045,6 +2082,38 @@ impl HttpApiDriver {
             {
                 Ok(v) => v,
                 Err(mut e) => {
+                    // Merge any in-flight stream spend from this failed round ONCE with the
+                    // completed rounds so nothing is dropped or double-counted.
+                    if let Some(in_flight) = e.partial_outcome.take() {
+                        add_usage(&mut usage, &in_flight.usage);
+                        if let Some(c) = in_flight.reported_cost_micros {
+                            cost = Some(cost.unwrap_or(0).saturating_add(c));
+                        } else if in_flight.usage.total() > 0 {
+                            cost_incomplete = true;
+                        }
+                        if let Some(r) = in_flight.usage_reported {
+                            reported = reported.union(r);
+                        }
+                        let round_model = in_flight.model.as_deref().or_else(|| {
+                            in_flight
+                                .reported_cost_micros
+                                .is_some()
+                                .then_some("unknown")
+                        });
+                        if let Some(m) = round_model {
+                            crate::driver::merge_model_usage_with_cost(
+                                &mut per_model_usage,
+                                m,
+                                in_flight.usage,
+                                in_flight.usage_reported,
+                                in_flight.reported_cost_micros,
+                            );
+                        }
+                        models.merge(in_flight.model.as_deref(), &in_flight.aux_models);
+                        if usage.total() > 0 {
+                            exec.sink.on_event(TurnEvent::UsageUpdated(usage));
+                        }
+                    }
                     if let Some(partial) = build_partial(
                         usage,
                         cost,

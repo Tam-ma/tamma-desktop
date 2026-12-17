@@ -208,6 +208,73 @@ describe("aggregation", () => {
     expect(fmtCost(sumMixed.cost.total, { hasKnownCost: sumMixed.hasKnownCost, incompletePricing: sumMixed.incompletePricing })).toBe("≥ $0.30, some unknown");
   });
 
+  it("keeps stored daemon turn totals immutable under custom pricing and keeps no-token turns unknown", () => {
+    const customRates = sanitizeOverrides({
+      "claude-sonnet-4-5": { inputPerM: 100, outputPerM: 100_000 },
+      "custom-unpriced": { inputPerM: 10, outputPerM: 10 },
+    });
+    // P1-3a: stored $0.015 turn (model_priced) stays $0.015 under custom pricing (never $0.10).
+    const storedTurn = rec({
+      id: "stored-1",
+      turnId: "stored-1",
+      model: "claude-sonnet-4-5",
+      input: 0,
+      output: 1000,
+      cacheRead: 0,
+      storedCostUsd: 0.015,
+      costSource: "model_priced",
+      turnCostUsd: 0.015,
+      turnCostSource: "model_priced",
+    });
+    const sumStored = summarize([storedTurn], customRates, prices);
+    expect(sumStored.cost.total).toBeCloseTo(0.015, 6);
+    expect(trend([storedTurn], "24h", NOW, customRates, prices).reduce((a, p) => a + p.cost, 0)).toBeCloseTo(0.015, 6);
+    expect(modelBreakdown([storedTurn], customRates, prices)[0]!.cost).toBeCloseTo(0.015, 6);
+
+    // P1-3b: no-token turn stays "unknown" under custom pricing (never turns into $0.00).
+    const noTokens = rec({
+      id: "no-tok-1",
+      turnId: "no-tok-1",
+      model: "claude-sonnet-4-5",
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      storedCostUsd: null,
+      costSource: "unpriced",
+      incompletePricing: true,
+      turnCostUsd: null,
+      turnCostSource: "unpriced",
+      turnIncompletePricing: true,
+    });
+    const sumNoTok = summarize([noTokens], customRates, prices);
+    expect(sumNoTok.hasKnownCost).toBe(false);
+    expect(fmtCost(sumNoTok.cost.total, { hasKnownCost: sumNoTok.hasKnownCost, incompletePricing: sumNoTok.incompletePricing })).toBe("unknown");
+    const ptNoTok = trend([noTokens], "24h", NOW, customRates, prices).find((p) => p.hasKnownCost === false);
+    expect(ptNoTok).toBeDefined();
+    expect(modelBreakdown([noTokens], customRates, prices)[0]!.hasKnownCost).toBe(false);
+
+    // Custom pricing STILL applies when a turn has no stored cost AND has reported tokens.
+    const unpricedWithTokens = rec({
+      id: "unp-tok-1",
+      turnId: "unp-tok-1",
+      model: "custom-unpriced",
+      input: 0,
+      output: 1000,
+      cacheRead: 0,
+      cacheWrite: 0,
+      storedCostUsd: null,
+      costSource: "unpriced",
+      incompletePricing: true,
+      turnCostUsd: null,
+      turnCostSource: "unpriced",
+      turnIncompletePricing: true,
+    });
+    const sumCustom = summarize([unpricedWithTokens], customRates, prices);
+    expect(sumCustom.hasKnownCost).toBe(true);
+    expect(sumCustom.cost.total).toBeCloseTo(0.01, 6);
+  });
+
   it("filters by range and environment", () => {
     const records = [rec(), rec({ id: "old", at: NOW - 3 * 86_400_000 }), rec({ id: "vps", environment: "Build VPS" })];
     expect(filterRecords(records, { range: "24h", environment: "all", now: NOW }).map((r) => r.id)).toEqual(["r1", "vps"]);

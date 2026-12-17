@@ -1266,6 +1266,39 @@ impl AcpDriver {
         let mut queued_steer: Vec<String> = Vec::new();
         let mut cancelled_at: Option<Instant> = None;
 
+        let attach_acp_partial = |mut e: ProviderError, st: &AcpTurn| -> ProviderError {
+            if e.partial_outcome.is_some() || st.usage().total() == 0 {
+                return e;
+            }
+            let authoritative = st
+                .prompt_model
+                .as_deref()
+                .or(st.last_config_model.as_deref())
+                .or(effective_model.as_deref());
+            let mut tracker = crate::driver::TurnModelTracker::default();
+            tracker.observe(authoritative);
+            tracker.merge(st.models.primary.as_deref(), &st.models.aux);
+            let (model, aux_models) = tracker.finish();
+            e = e.with_partial_outcome(TurnOutcome {
+                output: st.output.clone(),
+                native_thread_id: Some(st.session_id.clone()),
+                usage: st.usage(),
+                reported_cost_micros: None,
+                reported_cost_is_incremental: false,
+                headers: Vec::new(),
+                usage_id: None,
+                model,
+                launched_model: launched_model.clone(),
+                aux_models,
+                model_usage: Vec::new(),
+                usage_reported: st.reported().any().then(|| st.reported()),
+                usage_from_session_log: false,
+                single_request: false,
+                tool_activity: false,
+            });
+            e
+        };
+
         let result = loop {
             let now = Instant::now();
             if exec.cancel.is_cancelled() && cancelled_at.is_none() {
@@ -1275,13 +1308,16 @@ impl AcpDriver {
             if let Some(at) = cancelled_at {
                 if now.duration_since(at) >= self.limits.cancel_grace {
                     conn.kill();
-                    return (Err(cancelled()), false);
+                    return (Err(attach_acp_partial(cancelled(), &st)), false);
                 }
             }
             if exec.working_time(now, started) >= self.limits.turn_timeout {
                 conn.kill();
                 return (
-                    Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()),
+                    Err(attach_acp_partial(
+                        ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),
+                        &st,
+                    )),
                     false,
                 );
             }
@@ -1296,7 +1332,7 @@ impl AcpDriver {
                 Err(ReadErr::Closed) => {
                     let stderr = conn.kill_and_stderr();
                     if cancelled_at.is_some() {
-                        return (Err(cancelled()), false);
+                        return (Err(attach_acp_partial(cancelled(), &st)), false);
                     }
                     let limit = (self.kind == DriverKind::Antigravity)
                         .then(|| antigravity_errors::limit_error(&stderr, wall_now()))
@@ -1311,7 +1347,7 @@ impl AcpDriver {
                     if e.kind == ErrorKind::Unknown {
                         e.kind = ErrorKind::Unavailable;
                     }
-                    return (Err(e.uncertain()), false);
+                    return (Err(attach_acp_partial(e.uncertain(), &st)), false);
                 }
             };
             match frame {
@@ -1460,55 +1496,57 @@ impl AcpDriver {
                 Frame::Response { .. } => {}
             }
         };
-        let outcome = result.map(|()| {
-            // Current-turn prompt evidence beats session config updates, which beat the
-            // cached session model from an earlier turn.
-            let authoritative = st
-                .prompt_model
-                .as_deref()
-                .or(st.last_config_model.as_deref())
-                .or(effective_model.as_deref());
-            let mut tracker = crate::driver::TurnModelTracker::default();
-            tracker.observe(authoritative);
-            tracker.merge(st.models.primary.as_deref(), &st.models.aux);
-            let (model, aux_models) = tracker.finish();
-            if let Some(latest) = st
-                .prompt_model
-                .as_ref()
-                .or(st.last_config_model.as_ref())
-                .or(model.as_ref())
-            {
-                conn.session_models
-                    .insert(st.session_id.clone(), latest.clone());
-            }
-            let mut outcome = TurnOutcome {
-                output: st.output.clone(),
-                native_thread_id: Some(st.session_id.clone()),
-                usage: st.usage(),
-                reported_cost_micros: None,
-                reported_cost_is_incremental: false,
-                headers: Vec::new(),
-                usage_id: None,
-                model,
-                launched_model,
-                aux_models,
-                model_usage: Vec::new(),
-                usage_reported: Some(st.reported()),
-                usage_from_session_log: false,
-                single_request: false,
-                tool_activity: false,
-            };
-            if !st.reported().any() {
-                self.fill_from_session_log(
-                    ctx,
-                    &st.session_id,
-                    started_wall_ms,
-                    usage_baseline.as_ref(),
-                    &mut outcome,
-                );
-            }
-            outcome
-        });
+        let outcome = result
+            .map(|()| {
+                // Current-turn prompt evidence beats session config updates, which beat the
+                // cached session model from an earlier turn.
+                let authoritative = st
+                    .prompt_model
+                    .as_deref()
+                    .or(st.last_config_model.as_deref())
+                    .or(effective_model.as_deref());
+                let mut tracker = crate::driver::TurnModelTracker::default();
+                tracker.observe(authoritative);
+                tracker.merge(st.models.primary.as_deref(), &st.models.aux);
+                let (model, aux_models) = tracker.finish();
+                if let Some(latest) = st
+                    .prompt_model
+                    .as_ref()
+                    .or(st.last_config_model.as_ref())
+                    .or(model.as_ref())
+                {
+                    conn.session_models
+                        .insert(st.session_id.clone(), latest.clone());
+                }
+                let mut outcome = TurnOutcome {
+                    output: st.output.clone(),
+                    native_thread_id: Some(st.session_id.clone()),
+                    usage: st.usage(),
+                    reported_cost_micros: None,
+                    reported_cost_is_incremental: false,
+                    headers: Vec::new(),
+                    usage_id: None,
+                    model,
+                    launched_model: launched_model.clone(),
+                    aux_models,
+                    model_usage: Vec::new(),
+                    usage_reported: Some(st.reported()),
+                    usage_from_session_log: false,
+                    single_request: false,
+                    tool_activity: false,
+                };
+                if !st.reported().any() {
+                    self.fill_from_session_log(
+                        ctx,
+                        &st.session_id,
+                        started_wall_ms,
+                        usage_baseline.as_ref(),
+                        &mut outcome,
+                    );
+                }
+                outcome
+            })
+            .map_err(|e| attach_acp_partial(e, &st));
         let reusable = conn.alive();
         (outcome, reusable)
     }
