@@ -508,6 +508,58 @@ fn approval_safety_check<'a>(
         .ok_or(ApprovalBlock::NoActionKey)
 }
 
+/// Evaluates whether a requirements approval wait may be approved automatically or by the
+/// orchestrator. Applies [`approval_safety_check`] and enforces `doc.accept.acceptance_criteria`
+/// as the minimum level: if Brain names a different action key, the stricter of the two levels
+/// applies and a warning event (`REQUIREMENTS.APPROVE.ACTION_KEY_MISMATCH`) is recorded.
+fn evaluate_approval_policy(
+    tx: &Connection,
+    row: &RequirementsRunRow,
+    data: &store::LocalData,
+    wait: &super::ReqWait,
+) -> Result<std::result::Result<bool, ApprovalBlock>> {
+    let key = match approval_safety_check(row, data, wait) {
+        Ok(k) => k,
+        Err(block) => return Ok(Err(block)),
+    };
+    let base = crate::policy::decide(tx, policy::APPROVE_ACTION_KEY)?;
+    let canonical = tamma_decide::matrix::shipped_matrix().canonical_action_id(key);
+    if canonical == Some(policy::APPROVE_ACTION_KEY) {
+        return Ok(Ok(!base.always_escalate
+            && base.decision == crate::governance::Decision::Automated
+            && base.automated));
+    }
+    let other = crate::policy::decide(tx, key)?;
+    tracing::warn!(
+        run_id = %row.run_id,
+        wait_id = %wait.wait_id,
+        action_key = key,
+        expected = policy::APPROVE_ACTION_KEY,
+        action_min_autonomy = other.min_autonomy,
+        expected_min_autonomy = base.min_autonomy,
+        "requirements approval wait named an unexpected action key; applying the stricter level"
+    );
+    event(
+        tx,
+        "REQUIREMENTS.APPROVE.ACTION_KEY_MISMATCH",
+        row,
+        json!({
+            "waitId": wait.wait_id,
+            "actionKey": key,
+            "expectedActionKey": policy::APPROVE_ACTION_KEY,
+            "actionMinAutonomy": other.min_autonomy,
+            "expectedMinAutonomy": base.min_autonomy,
+        }),
+    )?;
+    let allowed = !base.always_escalate
+        && !other.always_escalate
+        && base.decision == crate::governance::Decision::Automated
+        && other.decision == crate::governance::Decision::Automated
+        && base.automated
+        && other.automated;
+    Ok(Ok(allowed))
+}
+
 /// Where why a requirements write was sent back is kept for its next attempt.
 const RETRY_SCOPE: &str = "requirements.retry";
 /// Where every change the person asked for at approval is kept, in order (keyed by the
@@ -1452,7 +1504,13 @@ impl Workflows {
                             Some(Verdict::Clarify | Verdict::Escalate)
                         );
                         let reason = match (prev_phase.as_str(), prev_stage.as_str()) {
-                            (phase::RESPOND, ASK) if choice.as_deref() == Some(policy::CHOICE_PROCEED) => Some("user_skipped"),
+                            (phase::RESPOND, ASK) if choice.as_deref() == Some(policy::CHOICE_PROCEED) => {
+                                if row.answered_by.as_deref() == Some("person") {
+                                    Some("user_skipped")
+                                } else {
+                                    Some("skipped_not_by_person")
+                                }
+                            }
                             (phase::STEP, ASSESS) if clarify_or_escalate && row.round >= row.max_rounds => Some("round_cap"),
                             (phase::STEP, ASSESS) if clarify_or_escalate => Some("no_new_questions"),
                             (phase::STEP, ASK) => Some("no_new_questions"),
@@ -1526,10 +1584,7 @@ impl Workflows {
                     };
                     let late = unwritten && late_used < u64::from(MAX_LATE_CHANGES);
                     let automated = row.stage == APPROVE
-                        && match approval_safety_check(&row, &data, &w) {
-                            Ok(key) => crate::policy::decide(tx, key)?.automated,
-                            Err(_) => false,
-                        };
+                        && matches!(evaluate_approval_policy(tx, &row, &data, &w)?, Ok(true));
                     row.wait = Some(w);
                     if fresh {
                         let note: String = if late {
@@ -1587,6 +1642,7 @@ impl Workflows {
                         row.phase = phase::RESPOND.into();
                         row.pending_choice = Some(policy::CHOICE_CHANGE.into());
                         row.choice_at_ms = Some(now_ms);
+                        row.answered_by = Some("late_answer".into());
                         // Nobody clicked the approval card: no person's wait to count, and
                         // no computer answered it.
                         row.answered_on_device_id = None;
@@ -2062,9 +2118,19 @@ impl Workflows {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
             let mut data = store::data(tx, run_id)?;
+            if automated_only && choice == policy::CHOICE_PROCEED {
+                return Err(WorkflowError::invalid(
+                    "Only the person can skip the requirements questions.",
+                ));
+            }
             if automated_only && choice == policy::CHOICE_APPROVE {
-                match approval_safety_check(&row, &data, &wait) {
-                    Ok(key) => crate::orc::asks::person_only(tx, key)?,
+                match evaluate_approval_policy(tx, &row, &data, &wait)? {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(WorkflowError::invalid(
+                            "Only the person can decide this: their settings keep it for them. Give them the question with workflow.ask_person.",
+                        ));
+                    }
                     Err(ApprovalBlock::Unwritten) => {
                         return Err(WorkflowError::invalid(
                             "A message arrived while the requirements were written, so only the person can approve them.",
@@ -2383,12 +2449,16 @@ impl Workflows {
                     if data_changed {
                         store::save_data(tx, &row.run_id, &data)?;
                     }
-                    let should_approve = r.stage == APPROVE
-                        && r.wait.as_ref().is_some_and(|wait| {
-                            approval_safety_check(&r, &data, wait).is_ok_and(|key| {
-                                crate::policy::decide(tx, key).is_ok_and(|d| d.automated)
-                            })
-                        });
+                    let should_approve = if r.stage == APPROVE {
+                        match r.wait.as_ref() {
+                            Some(wait) => {
+                                matches!(evaluate_approval_policy(tx, &r, &data, wait)?, Ok(true))
+                            }
+                            None => false,
+                        }
+                    } else {
+                        false
+                    };
                     if should_approve {
                         let wait_id = w.wait_id.clone();
                         r.phase = phase::RESPOND.into();
@@ -2810,10 +2880,13 @@ impl Workflows {
                 if !take_held(&mut data, message_id) {
                     return Err(held_gone());
                 }
-                // The document is written and on its way to approval: it is written again
-                // with this message before the person is asked to approve it.
-                let unwritten =
-                    row.phase == phase::STEP && row.stage == WRITE && row.pending_receipt.is_some();
+                // The document is written (on its way to approval, or waiting at approval while
+                // held for the orchestrator): mark it unwritten so the document is rewritten or
+                // goes to the person rather than being approved without this message.
+                let unwritten = (row.phase == phase::STEP
+                    && row.stage == WRITE
+                    && row.pending_receipt.is_some())
+                    || (row.phase == phase::HUMAN && row.stage == APPROVE);
                 data.answers.push(AnswerRound {
                     round: row.round,
                     answers: Vec::new(),

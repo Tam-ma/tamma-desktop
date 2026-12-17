@@ -153,6 +153,8 @@ struct FakeBrain {
     offline: AtomicBool,
     /// When set, strips `action_key` from returned waits (simulating a wait that names no action).
     drop_action_key: AtomicBool,
+    /// When set, replaces `action_key` on returned approve waits (testing mismatch / stricter floor).
+    override_action_key: Mutex<Option<String>>,
     /// The next cancel says it arrived, then waits until the test lets it go on.
     cancel_hold: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
@@ -175,6 +177,12 @@ impl FakeBrain {
         if self.drop_action_key.load(Ordering::SeqCst) {
             if let ReqDecision::Await(ref mut w) = decision {
                 w.action_key = None;
+            }
+        } else if let Some(key) = self.override_action_key.lock().unwrap().clone() {
+            if let ReqDecision::Await(ref mut w) = decision {
+                if w.stage_id == policy::APPROVE {
+                    w.action_key = Some(key);
+                }
             }
         }
         let mut runs = self.runs.lock().unwrap();
@@ -5658,5 +5666,213 @@ fn brain_escalate_with_no_rounds_left_marks_approve_wait_assumed_and_asks_person
             .iter()
             .any(|m| m.contains("\"choice\":\"approve\"")),
         "must not auto-approve an assumed Brain escalate wait"
+    );
+}
+
+/// P1-a: Only the person may choose `proceed` (skip questions). At level 75, the orchestrator
+/// cannot grant itself the `user_skipped` exception via `workflow.answer(choice: "proceed")`.
+#[test]
+fn orchestrator_cannot_skip_questions_with_proceed_to_gain_user_skipped_exception() {
+    for with_brain in [false, true] {
+        let h = Harness::new();
+        let model = Model::new();
+        let brain = with_brain.then(FakeBrain::new);
+        let wf = open(&h, &model, brain.as_ref(), 3);
+        wf.set_waker(Arc::new(|_, _| {}));
+        set_dial(&wf, 75);
+        model.push("assess", vague());
+        model.push(
+            "ask",
+            json!({"phase": "questions", "questions": [{"text": "Which format?", "options": ["CSV", "PDF"]}]}),
+        );
+        let (work, run) = start(&wf, "Let people export invoices");
+        let r = get(&wf, &run);
+        assert_eq!(r["stage"], "ask", "{r}");
+        assert_eq!(r["held_for"], "orchestrator", "{r}");
+
+        tamma_says(
+            &h,
+            "Skipping questions.",
+            vec![ToolCall {
+                tool: "workflow.answer".into(),
+                args: json!({"workflow_id": work, "choice": "proceed"}),
+            }],
+        );
+        tamma_says(&h, "Only you can skip these questions.", vec![]);
+        let out = person_says(&wf, "Go ahead");
+        let result = &out["tool_results"][0];
+        assert_eq!(result["tool"], "workflow.answer", "{out}");
+        assert_ne!(result["status"], "completed", "{out}");
+        assert!(
+            result
+                .to_string()
+                .contains("Only the person can skip the requirements questions"),
+            "with_brain={with_brain}: {result}"
+        );
+        let r = get(&wf, &run);
+        assert_eq!(r["status"], "active", "{r}");
+        assert_eq!(r["stage"], "ask", "{r}");
+        assert_eq!(r["assumed"], false, "{r}");
+    }
+}
+
+/// P1-b: A held message routed as an answer while an approval wait is held for the orchestrator
+/// marks the answer unwritten so raising the dial (54 -> 75) and calling `workflow.answer`
+/// approve cannot approve the unchanged document.
+#[test]
+fn held_message_routed_during_orchestrator_held_approval_blocks_approve() {
+    for with_brain in [false, true] {
+        let h = Harness::new();
+        let model = Model::new();
+        let brain = with_brain.then(FakeBrain::new);
+        let wf = open(&h, &model, brain.as_ref(), 3);
+        wf.set_waker(Arc::new(|_, _| {}));
+        set_dial(&wf, 54);
+        let (work, run) = start(
+            &wf,
+            "Add a CSV export button to the invoices page for admins",
+        );
+        let r = get(&wf, &run);
+        assert_eq!(r["stage"], "approve", "{r}");
+        assert_eq!(r["held_for"], "orchestrator", "{r}");
+
+        // Hold a late message on this run (e.g. arrived while write was running) and route it
+        // as an answer while the approval wait is held for the orchestrator.
+        let db = rusqlite::Connection::open(
+            h.base
+                .join("state")
+                .join("workflows")
+                .join("workflows.sqlite"),
+        )
+        .unwrap();
+        let held = json!([{"message_id": "late-msg-1", "text": LATE, "tamma_asked": false}]);
+        db.execute(
+            "UPDATE requirements_data SET held_message = ?2 WHERE run_id = ?1",
+            rusqlite::params![&run, held.to_string()],
+        )
+        .unwrap();
+        drop(db);
+
+        let routed = wf
+            .requirements_route(
+                json!({"run_id": run, "message_id": "late-msg-1", "route": "answer"}),
+                "local:test",
+            )
+            .unwrap();
+        assert_eq!(routed["route"], "answer", "{routed}");
+
+        // Raise the dial above 55: the orchestrator still must not approve the unchanged doc.
+        set_dial(&wf, 75);
+        let refused = approval_refused(&h, &wf, &work, &run);
+        assert!(
+            refused
+                .to_string()
+                .contains("A message arrived while the requirements were written"),
+            "with_brain={with_brain}: {refused}"
+        );
+    }
+}
+
+/// P2-c: An automatic late change sets `row.answered_by = "late_answer"` explicitly so it never
+/// inherits a previous person answerer when sent to Brain.
+#[test]
+fn late_change_sets_answered_by_explicitly_instead_of_reusing_person() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "Which format?", "options": ["CSV", "PDF"]}]}),
+    );
+    let (_, run) = start(&wf, "Let people export invoices");
+    // Person answers round 1 (sets row.answered_by = Some("person")), and write pauses offline
+    // right after saving the document so a late message arrives before approve.
+    let b = brain.clone();
+    model
+        .on_write
+        .set(move || b.offline.store(true, Ordering::SeqCst));
+    answer_all(&wf, &run, "CSV");
+    assert_eq!(get(&wf, &run)["stage"], "write");
+    route_late_answer(&wf, &run);
+    brain.offline.store(false, Ordering::SeqCst);
+    wf.requirements_resume(json!({})).unwrap();
+    assert_eq!(get(&wf, &run)["stage"], "approve");
+
+    let received = brain.received.lock().unwrap();
+    let change = received
+        .iter()
+        .find(|m| m.contains("\"respond\"") && m.contains("\"choice\":\"change\""))
+        .expect("Brain received automatic late change");
+    assert!(
+        change.contains("\"answered_by\":\"late_answer\""),
+        "late change must not reuse prior person attribution: {change}"
+    );
+}
+
+/// P2-d: Requirements approval always uses `doc.accept.acceptance_criteria` (level 55) as the
+/// floor: a lower-level key from Brain cannot lower the threshold, a stricter key raises it,
+/// and any mismatch emits a warning event.
+#[test]
+fn brain_approve_action_key_mismatch_enforces_stricter_level_and_warns() {
+    // 1. Lower-level key (`agent.analyze`, level 1) at dial 40 (< 55): must NOT auto-approve.
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    *brain.override_action_key.lock().unwrap() = Some("agent.analyze".into());
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 40);
+    let (_, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    let r = get(&wf, &run);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    let warns = events(&h, "REQUIREMENTS.APPROVE.ACTION_KEY_MISMATCH");
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert_eq!(warns[0].payload["actionKey"], "agent.analyze");
+    assert_eq!(
+        warns[0].payload["expectedActionKey"],
+        "doc.accept.acceptance_criteria"
+    );
+
+    // 2. Stricter key (`deploy.dev`, level 70) at dial 55: must NOT auto-approve (stricter wins).
+    let h2 = Harness::new();
+    let model2 = Model::new();
+    let brain2 = FakeBrain::new();
+    *brain2.override_action_key.lock().unwrap() = Some("deploy.dev".into());
+    let wf2 = open(&h2, &model2, Some(&brain2), 3);
+    set_dial(&wf2, 55);
+    let (_, run2) = start(
+        &wf2,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    let r2 = get(&wf2, &run2);
+    assert_eq!(r2["status"], "active", "{r2}");
+    assert_eq!(r2["stage"], "approve", "{r2}");
+    assert_eq!(r2["waiting_for_you"], true, "{r2}");
+    let warns2 = events(&h2, "REQUIREMENTS.APPROVE.ACTION_KEY_MISMATCH");
+    assert_eq!(warns2.len(), 1, "{warns2:?}");
+    assert_eq!(warns2[0].payload["actionKey"], "deploy.dev");
+
+    // 3. Stricter key (`deploy.dev`, level 70) at dial 75 (>= both 55 and 70): auto-approves.
+    let h3 = Harness::new();
+    let model3 = Model::new();
+    let brain3 = FakeBrain::new();
+    *brain3.override_action_key.lock().unwrap() = Some("deploy.dev".into());
+    let wf3 = open(&h3, &model3, Some(&brain3), 3);
+    set_dial(&wf3, 75);
+    let (_, run3) = start(
+        &wf3,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    assert_eq!(get(&wf3, &run3)["status"], "completed");
+    assert_eq!(
+        events(&h3, "REQUIREMENTS.APPROVE.ACTION_KEY_MISMATCH").len(),
+        1
     );
 }

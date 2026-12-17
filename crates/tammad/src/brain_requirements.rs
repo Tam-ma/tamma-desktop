@@ -554,6 +554,7 @@ mod tests {
         assert!(w.assumed);
         assert_eq!(w.assumption_reason.as_deref(), Some("round_cap"));
         assert_eq!(wire_answered_by(Some("orchestrator")), AnsweredBy::Auto);
+        assert_eq!(wire_answered_by(Some("late_answer")), AnsweredBy::Auto);
         assert_eq!(wire_answered_by(Some("person")), AnsweredBy::User);
         assert_eq!(wire_answered_by(None), AnsweredBy::User);
         let d: Decision = serde_json::from_value(json!({"kind": "complete", "body": {
