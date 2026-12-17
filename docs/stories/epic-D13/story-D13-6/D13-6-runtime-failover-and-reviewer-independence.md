@@ -3,7 +3,7 @@
 **Status:** drafted  
 **Priority:** P0  
 **PR:** PR B — Routing  
-**Architecture:** [MODEL-ROUTING.md §5.3–5.5](../../../architecture/MODEL-ROUTING.md#53-runtime-model-first-failover-hubrs30193064-34443458-35103524-hubmodel_sizers187198)
+**Architecture:** [MODEL-ROUTING.md §5.3–5.6](../../../architecture/MODEL-ROUTING.md#53-runtime-model-first-failover-hubrs30193064-34443458-35103524-hubmodel_sizers187198)
 
 ## User Story
 
@@ -29,6 +29,10 @@ Depends on `D13-5` (`ProviderHub` wired to `ModelRoutingConfig` and `entry_canon
 - **Canonical reviewer independence (`crates/tamma-providers/src/roles.rs:606–619, 801–841`):**
   - Update `roles::class_of` / `classify` to compare `CanonicalModelId::vendor` and `CanonicalModelId::slug` rather than `account.driver.vendor()`.
   - Update `roles::reviewer_order` so model-routing chains never synthesize unranked models from `account.models`.
+- **Per-provider effort dispatch & fallback (`hub.rs`, `driver.rs`, `drivers/extra_harnesses.rs`):**
+  - Wire resolved `entry_efforts[selected.position]` into turn launch options with precedence: explicit per-turn `TurnSpec.options.reasoning_effort` > `RoleModelEntry.effort` > `default_role_turn_options` (`hub.rs:970`) > provider default.
+  - Register OpenCode `reasoning_effort` in `driver::model_options` and emit `--variant=<level>` on `OpenCodeTransport::Run` (`extra_harnesses.rs:1485`) and `"variant": level` on `ServeBridge` (`extra_harnesses.rs:1508`).
+  - Apply deterministic nearest-supported-level fallback (`resolve_effort_level`: exact → nearest stepping down on ties → provider default) for Claude (`--effort`), Codex (`model_reasoning_effort`), OpenCode (`--variant`), OpenAI API (`reasoning_effort`), and drivers with no effort flag (dropping cleanly without failing the turn). Record `requestedEffort` and `resolvedEffort` in `PROVIDER_RUN.ROLE.RESOLVED`.
 
 ## Acceptance Criteria
 
@@ -44,6 +48,7 @@ Depends on `D13-5` (`ProviderHub` wired to `ModelRoutingConfig` and `entry_canon
 3. **D13-6.AC3 · Model sizing obeys role precedence (`hub/model_size.rs:187–198`).** With Jev P3 in `DecisionMode::Act`, `Hint::apply` cannot replace the selected model with a model absent from the role's model list (and follows the confirmed Lawh precedence rule).
 4. **D13-6.AC4 · Context-window checks enforced on derived entries (`hub.rs:1439, 3310`).** A large prompt exceeding a derived third-party entry's `context_tokens` excludes that entry with `Exclusion::ContextTooSmall` instead of bypassing the check.
 5. **D13-6.AC5 · Canonical reviewer independence (`roles.rs:606–619, 801–841`).** Work authored on `claude` (`claude-opus-5-5`) reviewed on `antigravity` (`claude-opus-5-5-high`) or `opencode` (`opencode/claude-opus-5-5`) records `FreshSession` (never `CrossProvider`); `claude-fable-5-2` records `CrossModel`; `gemini-4-neon` or `gpt-6.2-astra` records `CrossProvider`. `reviewer_order` never injects unranked models.
+6. **D13-6.AC6 · Per-provider effort mapping & fallback.** Role effort dispatches natively on Antigravity (`-low`/`-medium`/`-high` wire ID), Claude (`--effort`), Codex (`model_reasoning_effort`), OpenCode (`--variant` / bridge `variant`), and OpenAI API (`reasoning_effort`). When a provider lacks the requested level (e.g., `max` on Codex/Antigravity, `minimal` on Claude, or any level on an unsupported driver), it steps to the nearest supported level (stepping down on ties) or omits the option cleanly without failing the turn; explicit per-turn `TurnSpec.options` always wins over role effort.
 
 ## Tests
 
@@ -54,3 +59,10 @@ Depends on `D13-5` (`ProviderHub` wired to `ModelRoutingConfig` and `entry_canon
   - Model-sizing test (`hub/model_size.rs:187–198`): Jev P3 `Act` mode respects role model-order precedence and never swaps to an unranked model.
   - Context-window test: derived entry with small `config.context_tokens` is excluded with `ContextTooSmall`.
   - Reviewer independence tests: Claude Opus authored + Antigravity Opus reviewer → `FreshSession`; Claude Opus authored + Antigravity Neon reviewer → `CrossProvider`; no unranked model injected.
+  - Per-provider effort dispatch & fallback tests:
+    - Claude (`stream_json`) receives `--effort=high` (and steps `minimal` → `low`);
+    - Codex receives `model_reasoning_effort="high"` (and steps `max` → `high`);
+    - Antigravity selects `claude-opus-5-5-high` for `High`/`Max` and `gemini-4-neon-medium` for `Medium`;
+    - OpenCode receives `--variant=high` (and bridge `"variant": "high"`);
+    - Driver without effort support (e.g., Ollama / ACP / Claude `agent_sdk`) drops effort cleanly without error;
+    - Explicit per-turn `TurnSpec.options.reasoning_effort` overrides `RoleModelEntry.effort`.

@@ -17,6 +17,7 @@ Available-model discovery is **P0**. Every list, pre-fill, and fallback depends 
 Each work role (`Chat / Orchestrator`, `Developer`, `Tester`, `Architect`, `Reviewer`, `Writer`, `UX Designer`, `Lead`) has an ordered list of **models only**.
 
 - No accounts appear in the editable role list (for example: `Opus 5.5` → `Gemini 4 Neon` → `GPT 6.2 Sol`).
+- Each model row can optionally set a **reasoning effort level** (for example: `Opus 5.5 · High`, `Gemini 4 Neon · Medium`, or `Default`). Each provider applies it using its native mechanism or falls back to its nearest supported level (or provider default) without failing the turn.
 - Users can add, remove, and reorder models with drag-and-drop or keyboard arrows (`Up` / `Down` / `Home` / `End`).
 - Under each model, the app shows the read-only **computed account order** that will serve it (for example: `claude → claude-msd → claude-Hamza → antigravity → opencode`).
 - Models keep their cost marks (`$` / `$$` / `$$$`). Per-role allow/deny rules stay editable.
@@ -77,12 +78,12 @@ At runtime, failover tries every eligible account for the first model (native ac
 ## 3. Acceptance Criteria
 
 1. **Discovery (P0):** Every live-discovery driver has fixture tests covering valid, empty, auth-error, and malformed output. Built-in drivers (Claude Code) and explicitly unsupported drivers (Cursor CLI, Gemini CLI) have fixture tests confirming their documented `builtin` / `unsupported` outcomes (never silent empty lists). Discovery runs on add, login, startup, and schedule, and records failures loudly.
-2. **Canonical identity:** Different provider IDs for the same model map to one canonical model without merging distinct priced models or colliding local models with hosted models.
+2. **Canonical identity & effort mapping:** Different provider IDs for the same model map to one canonical model without merging distinct priced models or colliding local models with hosted models. Per-role effort levels map natively per provider (Antigravity `-low`/`-medium`/`-high` IDs, Claude `--effort`, Codex `model_reasoning_effort`, OpenCode `--variant`, OpenAI API `reasoning_effort`) and fall back deterministically to the nearest supported level or provider default when unsupported.
 3. **Pure resolver & failover:** Derived chains place native accounts before third-party providers (ordered by provider, then account). Runtime failover tries every remaining account for the current model — including across per-model quotas and recovered same-company siblings — before moving to the next model.
 4. **Pre-fill & updates:** Fresh setups pre-fill only from active, signed-in accounts' verified catalogs (plus Claude's explicit built-in list). Adding, removing, disabling, or refreshing a provider updates computed chains and warnings immediately.
 5. **Reviewer independence:** Independence compares the canonical model and model vendor, so Claude Opus and Antigravity Opus are treated as the same model (`fresh_session`), never cross-provider.
 6. **Migration:** Existing saved flat chains (primary and secondary), switching policies, and role/entry restrictions migrate cleanly once on startup; all flat-ranking writers use the new model-routing API.
-7. **Desktop UI:** Roles edits models only and displays read-only account trails and warnings. Accounts groups native accounts by company and shows an ordered third-party provider list. Vitest and TypeScript typecheck pass.
+7. **Desktop UI:** Roles edits models (and optional effort level per model) only and displays read-only account trails and warnings. Accounts groups native accounts by company and shows an ordered third-party provider list. Vitest and TypeScript typecheck pass.
 
 ## 4. Out of Scope
 
@@ -95,7 +96,6 @@ At runtime, failover tries every eligible account for the first model (native ac
 
 Ideas considered during design that the owner did **not** request; kept here for future consideration only:
 
-- Per-role reasoning effort preferences (for example, choosing `High` vs `Medium` on each role model row).
 - Passive learning of new Claude Code model IDs from completed turns.
 - Clickable account chips in the Roles preview that jump to the Accounts page.
 - Automatically appending newly discovered models into roles the user has already customized.

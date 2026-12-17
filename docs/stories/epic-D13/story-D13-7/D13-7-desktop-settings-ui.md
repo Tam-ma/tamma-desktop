@@ -17,7 +17,7 @@ Follow existing Svelte 5 runes (`$state`, `$derived`, `$effect`), `SettingsView`
 
 - **Roles page (`RolesPanel.svelte` + `lib/settings/roles.ts`):**
   - Read and write via `provider.routing.get` / `provider.routing.set`.
-  - Edit **models only** per role (no accounts in the editable list), with drag-and-drop and keyboard reordering (`ArrowUp`, `ArrowDown`, `Home`, `End`) + screen-reader announcements.
+  - Edit **models only** per role (no accounts in the editable list), with an optional **Effort** selector per model row (`Default`, `Minimal`, `Low`, `Medium`, `High`, `Extra high`, `Max`), drag-and-drop, and keyboard reordering (`ArrowUp`, `ArrowDown`, `Home`, `End`) + screen-reader announcements.
   - Model picker populated from verified canonical models across active accounts (with cost marks `$` / `$$` / `$$$`).
   - Read-only **computed account trail** under each model (`claude → claude-msd → claude-Hamza → antigravity → opencode`).
   - Inline warning badge for any unserved model; clear warning if a role has zero served models; non-blocking top banners for account discovery failures and the dismissible migration notice.
@@ -32,7 +32,7 @@ Follow existing Svelte 5 runes (`$state`, `$derived`, `$effect`), `SettingsView`
 
 ## Acceptance Criteria
 
-1. **D13-7.AC1 · Model-only Roles editor.** Role cards edit canonical models only, display each model's read-only computed account trail, and never show account pickers inside role model rows.
+1. **D13-7.AC1 · Model-only Roles editor with effort selector.** Role cards edit canonical models (and each model's optional effort level) only, display each model's read-only computed account trail (updating Antigravity's displayed variant when effort changes), and never show account pickers inside role model rows.
 2. **D13-7.AC2 · Grouped native accounts & provider-level third-party list.** Accounts page groups native accounts by company with working reorder controls, and shows third-party providers ordered by provider (with nested account ordering when a provider has >1 account).
 3. **D13-7.AC3 · Warnings and discovery errors.** Unserved models show an inline warning on the role card; failed discoveries show a plain-English error on the account card and a summary banner on Roles.
 4. **D13-7.AC4 · Live updates.** Adding, removing, or refreshing a provider updates the Roles model picker and computed account trails automatically without restarting the app.
@@ -41,7 +41,7 @@ Follow existing Svelte 5 runes (`$state`, `$derived`, `$effect`), `SettingsView`
 ## Tests
 
 - Vitest component & logic tests in `apps/desktop/src/lib/components/settings/`:
-  - `RolesPanel` tests: model-only add/remove/reorder (drag + keyboard), read-only account trail rendering, unserved model warning, empty-role warning, migration notice dismiss, CAS conflict reload.
+  - `RolesPanel` tests: model-only add/remove/reorder (drag + keyboard), per-model effort dropdown saving & readback, read-only account trail rendering, unserved model warning, empty-role warning, migration notice dismiss, CAS conflict reload.
   - `ProvidersSettingsPanel` tests: native company grouping + reorder, third-party provider reorder + nested multi-account reorder, catalog status badges (`Live` / `Built-in` / `Stale` / `Unsupported` / `Failed`), and Refresh all.
   - Reactive event test: `PROVIDER.ACCOUNT.MODELS_REFRESHED` updates displayed models and trails when clean, and preserves dirty drafts.
 - Full `pnpm exec vitest run` and `pnpm run typecheck` clean.

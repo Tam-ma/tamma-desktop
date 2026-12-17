@@ -10,7 +10,7 @@ TammaDesktop's turn admission and failover use a flat `ProviderChain` (`Vec<Chai
 
 We replace hand-edited flat global role chains with `ModelRoutingConfig`, which stores three short lists:
 
-1. **Role model order:** `role -> [RoleModelEntry]` (models only in the UI; optional migrated entry filters/tiers preserved internally).
+1. **Role model order:** `role -> [RoleModelEntry]` (unique canonical models + optional effort level in the UI; optional migrated entry filters/tiers preserved internally).
 2. **Native company & provider account orders:** `provider_group -> [ProviderInstanceId]` (one ordered list per native company, plus an ordered account list inside each third-party provider).
 3. **Third-party provider order:** `[ThirdPartyProviderKey]` (ordered by **provider**, not individual account; hybrid providers such as Antigravity belong to their native company group for their own models and to `third_party_providers` for other companies' models they verify).
 
@@ -22,6 +22,7 @@ A pure resolver derives the flat `ProviderChain` (plus warnings and per-model br
 - **`chains.rs` (`tier_of` at lines 290–297 and `upsert` at lines 372–380):** Match `ModelTier.models` by canonical model slug in addition to exact wire ID so equivalent wire IDs (`claude-opus-5-5`, `claude-opus-5-5-high`, `opencode/claude-opus-5-5`) classify in the same compatible tier.
 - **`hub.rs` (`StateOracle::context_needed` at lines 1439, 3310) & `roles.rs:656`:** Do not treat auto-derived `(account, model)` pairs as explicitly hand-picked pairs that bypass context-window checks or weak-model standing.
 - **`roles.rs` (`class_of` at lines 606–619 and `reviewer_order` at lines 801–841):** Judge reviewer independence by canonical model and model vendor (not `driver.vendor()`), and do not synthesize unranked models from `account.models`.
+- **`hub.rs` turn dispatch & `drivers/extra_harnesses.rs` (OpenCode):** Pass per-role effort through existing `TurnOptions.reasoning_effort` (Claude `--effort`, Codex `model_reasoning_effort`, OpenAI API `reasoning_effort`), wire OpenCode `--variant` / ServeBridge `variant`, and select matching suffixed wire IDs on Antigravity (`-low`/`-medium`/`-high`) with deterministic fallback when a provider does not support the requested level.
 - **`tammad/src/ipc/governance.rs` (lines 324–328 and 565–579):** Gate new mutating routing RPCs as Desktop-session-only, and add a strict server-generated `accept_suggested: true` unattended-setup exception for `tamma unattended ranking --accept-suggested`.
 
 ```text
@@ -129,10 +130,15 @@ Signature: `parse_model(raw_id: &str, account: &ProviderInstance, pricing: &Pric
 
 ### 2.4 Selecting a Provider Wire ID When Multiple Variants Match
 
-When one account offers multiple wire IDs for the same canonical model:
-1. Prefer an exact non-dated, non-effort full ID (`claude-opus-5-5`) over a short alias (`opus`).
-2. If the provider only exposes effort-suffixed IDs, pick deterministically: `medium` → `high` → `low` → `xhigh` → `minimal` → first listed.
-3. If only dated snapshots exist, pick the newest date.
+Signature: `select_provider_variant(candidates: &[ParsedModel], requested_effort: Option<ReasoningEffort>) -> Option<&ParsedModel>`
+
+When one account offers multiple wire IDs for the same canonical model (for example, Antigravity lists `claude-opus-5-5-low`, `claude-opus-5-5-medium`, `claude-opus-5-5-high`, or Claude Code lists `opus` and `claude-opus-5-5`):
+1. If `requested_effort` is `Some(req)` and any candidate encodes an effort suffix (e.g., Antigravity):
+   - Pick the exact matching effort variant first.
+   - Otherwise pick the nearest supported effort variant on the scale `minimal < low < medium < high < xhigh < max`, preferring stepping **down** over stepping **up** on ties (for example, requesting `xhigh` or `max` picks `-high`; requesting `minimal` when only `-low/-medium/-high` exist picks `-low`).
+2. Otherwise prefer an exact non-dated, non-effort full ID (`claude-opus-5-5`) over a short alias (`opus`).
+3. If the provider only exposes effort-suffixed IDs and `requested_effort` is `None`, pick deterministically: `medium` → `high` → `low` → `xhigh` → `minimal` → first listed.
+4. If only dated snapshots exist, pick the newest date.
 
 ---
 
@@ -211,10 +217,25 @@ Stored inside `HubState` in `TAMMA_HOME/providers/state.json` (atomic writes und
 /// or a third-party provider ("opencode", "antigravity", "openrouter", "orca-router", "pi", "cursor", ...).
 pub type ProviderGroupKey = String;
 
+/// Ordered canonical reasoning effort scale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleModelEntry {
     /// Canonical model slug (e.g. "claude-opus-5-5", "gemini-4-neon").
     pub canonical_model: String,
+    /// Optional reasoning effort preference for this model in this role (None = role/provider default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ReasoningEffort>,
     /// Optional model-wide compatible tier (matched by canonical model slug in chains.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
@@ -294,6 +315,8 @@ pub struct ResolvedRoleChain {
     pub chain: Option<ProviderChain>,
     /// Parallel canonical slug per entry in `chain`, consumed by runtime model-first failover.
     pub entry_canonical_models: Vec<String>,
+    /// Parallel requested effort per entry in `chain`, consumed by turn dispatch effort mapping.
+    pub entry_efforts: Vec<Option<ReasoningEffort>>,
     /// Read-only per-model account breakdown for Settings → Roles.
     pub model_accounts: Vec<ModelAccountBreakdown>,
     /// Visible warnings (unserved models, chain truncated at 64, role has zero serving accounts).
@@ -372,6 +395,32 @@ Four runtime paths must respect canonical-model slices on derived chains:
   - Different `canonical.vendor` (e.g., `anthropic` vs `openai` or `google`) → **`CrossProvider`**.
   - Unknown/empty author model → at most **`FreshSession`**.
 - In `roles::reviewer_order` (`roles.rs:801–841`), when routing via `ModelRoutingConfig`, order only the entries in the derived Reviewer chain and **never** synthesize unranked models from `account.models`.
+
+### 5.6 Effort Mapping Per Provider & Fallback
+
+Each `RoleModelEntry` may carry `effort: Option<ReasoningEffort>`. Precedence at turn dispatch:
+1. Explicit per-turn user override (`TurnSpec.options.reasoning_effort`) wins for that single turn.
+2. Otherwise the selected derived entry's `RoleModelEntry.effort` applies.
+3. Otherwise existing `default_role_turn_options` (`hub.rs:970`) or the provider's own default applies.
+
+#### Per-Provider Effort Mapping
+
+| Provider / Driver | Supported Levels | Native Wire Mechanism |
+|---|---|---|
+| **Antigravity (`antigravity`)** | Levels present in the account's verified suffixed wire IDs (e.g., `-low`, `-medium`, `-high`) | Selected directly as the wire model ID via `select_provider_variant` (e.g., `claude-opus-5-5-high`, `gemini-4-neon-medium`). No separate effort flag sent. |
+| **Claude (`claudeAgent`)** | `low`, `medium`, `high`, `xhigh`, `max` (`drivers/claude.rs:1576`, `stream_json` only) | `TurnOptions.reasoning_effort` → `--effort=<level>` (`drivers/claude.rs:1331`). (`agent_sdk` transport has no effort flag → falls back to default.) |
+| **Codex (`codex`)** | `minimal`, `low`, `medium`, `high` (`gpt-5`/`gpt-6`/`codex`); `low`, `medium`, `high` (`o1`/`o3`/`o4`) (`drivers/codex.rs:2196`) | `TurnOptions.reasoning_effort` → `model_reasoning_effort` (`codex.rs:1569` on `app-server`, `--config=model_reasoning_effort=<level>` at `codex.rs:1986` on `exec`). |
+| **OpenCode (`opencode`)** | `minimal`, `low`, `medium`, `high`, `max` (registered in `driver::model_options`) | `--variant=<level>` on `OpenCodeTransport::Run` (`extra_harnesses.rs:1485`) and `"variant": level` in `ServeBridge` start frame (`extra_harnesses.rs:1508`). |
+| **OpenAI API (`openaiApi`)** | `minimal`, `low`, `medium`, `high` (`drivers/http_api.rs:2089`) | `TurnOptions.reasoning_effort` → `reasoning.effort` / `reasoning_effort` (`http_api.rs:455`). |
+| **Other drivers (`openrouter`, `anthropicApi`, `acpRegistry:*`, `pi`, `cursor`, `gemini`, `ollama`, `lmstudio`)** | Only if `driver::model_options` advertises `reasoning_effort`; otherwise none. | Falls back to provider default without failing the turn. |
+
+#### Deterministic Fallback When an Effort Level Is Unsupported
+
+Never fail a turn or skip an eligible account because it does not offer the exact requested effort:
+1. **Exact match:** Use `requested` if supported by the account's wire IDs (Antigravity) or `driver::model_options`.
+2. **Nearest supported level (step down before stepping up on ties):** Rank supported levels on `minimal (0) < low (1) < medium (2) < high (3) < xhigh (4) < max (5)`. Pick the supported level minimizing `|supported - requested|`, breaking ties toward the **lower** level (e.g., `max` or `xhigh` on Antigravity/Codex steps down to `high`; `minimal` on Claude steps up to `low`).
+3. **No effort support on the provider/model:** Omit the effort flag (or select the default bare/medium wire ID) and run on the provider's default.
+4. **Observability:** Record `requestedEffort` and `resolvedEffort` (or `default` when omitted) in `PROVIDER_RUN.ROLE.RESOLVED` so users and tests can see exact vs stepped-down effort without exposing secrets.
 
 ---
 
@@ -464,13 +513,12 @@ No secrets, emails, or machine paths ever appear in payloads.
 ### 9.1 Desktop Settings UI (`apps/desktop`)
 
 Keep the existing two pages under **Settings → AI accounts**:
-- **`RolesPanel.svelte` (`Roles`):** Reads `provider.routing.get`. Edits model-only lists per role (drag + keyboard arrows), shows read-only computed account trails per model, inline unserved-model warnings, empty-role warning, discovery-failure summary banner, and dismissible migration notice.
+- **`RolesPanel.svelte` (`Roles`):** Reads `provider.routing.get`. Edits model-only lists per role (drag + keyboard arrows) with an optional **Effort** selector per model row (`Default`, `Minimal`, `Low`, `Medium`, `High`, `Extra high`, `Max`), shows read-only computed account trails per model, inline unserved-model warnings, empty-role warning, discovery-failure summary banner, and dismissible migration notice.
 - **`ProvidersSettingsPanel.svelte` (`Accounts`):** Groups native accounts by company with per-company reordering; shows a **Third-party providers** section ordered by provider (with nested account ordering when a provider has >1 account); shows per-account catalog status badge (`Live`, `Built-in`, `Stale`, `Unsupported`, `Discovery failed`) + Refresh / Refresh all.
 - **Live updates:** Refreshes automatically on `MODELS_REFRESHED`, `MODELS_DISCOVERY_FAILED`, and `MODEL_ROUTING.UPDATED` unless the user has unsaved edits.
 
 ### 9.2 Proposals (Not in Scope — Deferred)
 
-- Per-role reasoning effort selectors (`RoleModelEntry.effort`).
 - Passive Claude model learning from completed turns' `actualModel`.
 - Clickable account chips in Roles jumping to Accounts.
 - Auto-appending newly discovered models into already-customized roles.
