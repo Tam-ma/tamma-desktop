@@ -722,6 +722,11 @@ pub struct StepReceipt {
     pub done_checks: Option<Vec<DoneCheckFact>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub premerge_facts: Option<PreMergeFacts>,
+    /// Nested hygiene receipt for `new-project` hygiene stages (`hygiene_scan`, `hygiene_propose`,
+    /// `hygiene_apply`). Top-level hygiene fields remain exclusive to standalone `repo-hygiene` /
+    /// `git-commit-push` (`repo_hygiene.rs:314-319`); `new-project` leaves top-level hygiene fields
+    /// unset and sends `hygiene: Some(HygieneReceipt)` validated by `check_nested_hygiene` and
+    /// projected through `DesktopNewProjectPolicy.ReceiptJsonFor` → `RepoGitPolicy.ProjectHygieneReceipt` (§5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hygiene: Option<HygieneReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1165,15 +1170,26 @@ flowchart TD
     REPORT --> DONE(["Complete"])
 ```
 
-### Proposal Fingerprint Invariant (`repo_hygiene.rs:446-470`, `protocol.rs:506`, `RepoGitPolicy.cs:113-177`)
+### Proposal Fingerprint Invariant & Hygiene Receipt Mapping (`repo_hygiene.rs:446-470`, `protocol.rs:506`, `tamma-brain-protocol/src/repo_hygiene.rs:306-336`, `BrainCellBridgeService.cs:370`, `RepoGitPolicy.cs:113-177`)
 
 Every mutation path inside the `repo-hygiene` step—**including `secret-staged` and `secret-tracked` fixes**—MUST pass through `HygieneAction(Propose)` → `AwaitHuman` approval (recording `approved_fingerprint` locally in `repo_hygiene_proposals`) → `HygieneAction(Apply)`. Before modifying `.gitignore` or untracking files, `hygiene_apply` recomputes `fingerprint(&git, &repo, &row.proposal)` on disk.
 
-Because `protocol.rs:420, 577` strips any `notes` string outside the `receipt_reason` allowlist, `BrainCellBridgeService.cs:370` projects repo receipts through `RepoGitPolicy.ReceiptJsonFor` (`RepoGitPolicy.cs:113-143`) **before** `ReadReceipt`, and `ReceiptJsonFor` currently coerces `ReceiptStatus.NeedsRevision` to `"failed"`, a stale-approval mismatch uses a **closed hygiene apply outcome `"proposal-changed"`** across all 3 repos:
-1. **Desktop (`crates/tamma-brain-client/src/protocol.rs:506`) & TammaBrain (`crates/tamma-brain-protocol/src/repo_hygiene.rs`):** Add `"proposal-changed"` to `HYGIENE_STEPS` for `("repo-hygiene", "apply", &["applied", "skipped", "proposal-changed", "failed"])` (automatically allowlisting it in `receipt_reason()` and `HygieneReceipt::sanitize()`), add **`RepoOutcome::ProposalChanged`** and include it in **`RepoStepId::Apply.outcomes()`** in `tamma-brain-protocol/src/repo_hygiene.rs`, and update `docs/spec/REPO-HYGIENE-CONTRACT.md`.
-2. **Desktop (`crates/tamma-workflows/src/repo_hygiene.rs:469`):** On fingerprint mismatch, return `outcome: "proposal-changed"` with `ReceiptStatus::NeedsRevision`, never `outcome: "failed"`.
-3. **Brain / Elsa (`Tamma.ElsaServer/BrainCell/RepoGitPolicy.cs:113-177`, called from `BrainCellBridgeService.cs:370`):**
-   - In **`RepoGitPolicy.ReceiptJsonFor` (`RepoGitPolicy.cs:113-143`)**: match `(Apply, "proposal-changed") when receipt.Status == ReceiptStatus.NeedsRevision => receipt.Outcome` **before** the `_ when receipt.Status != ReceiptStatus.Succeeded => "failed"` arm, and serialize `status = "needs_revision"` (not `"failed"` or `"succeeded"`) for `"proposal-changed"`.
+Because `protocol.rs:420, 577` strips any `notes` string outside the `receipt_reason` allowlist, `tamma-brain-protocol/src/repo_hygiene.rs:314-319` rejects top-level hygiene fields on non-repo workflows (including `new-project`), and `BrainCellBridgeService.cs:370` only invokes `RepoGitPolicy.ReceiptJsonFor` (which reads top-level `receipt.Outcome` and currently coerces `NeedsRevision` to `"failed"`), standalone `repo-hygiene` and `new-project` share one closed outcome (`"proposal-changed"`) and one projection path across all 3 repos:
+
+1. **Desktop (`crates/tamma-brain-client/src/protocol.rs:506`) & TammaBrain (`crates/tamma-brain-protocol/src/repo_hygiene.rs`):**
+   - Add `"proposal-changed"` to `HYGIENE_STEPS` for `("repo-hygiene", "apply", &["applied", "skipped", "proposal-changed", "failed"])` (automatically allowlisting it in `receipt_reason()` and `HygieneReceipt::sanitize()`), add **`RepoOutcome::ProposalChanged`** to **`RepoStepId::Apply.outcomes()`** in `tamma-brain-protocol/src/repo_hygiene.rs`, and update `docs/spec/REPO-HYGIENE-CONTRACT.md`.
+   - **Nested `StepReceipt.hygiene` validation for `new-project` (`tamma-brain-protocol/src/repo_hygiene.rs:306-336`):** Keep rejecting top-level hygiene fields (`r.outcome`, `r.counts`, `r.rules_added`, `r.files_untracked`) on non-repo workflows (lines 314-319). Add **`check_nested_hygiene(workflow_id, stage_id, r)`** alongside `check_step_receipt`:
+     - When `r.hygiene` is `Some(h)`: permit it **only** when `workflow_id == "new-project"` AND `stage_id` maps to a hygiene step (`"hygiene_scan"` → `RepoStepId::HygieneCheck`, `"hygiene_propose"` → `RepoStepId::Propose`, `"hygiene_apply"` → `RepoStepId::Apply`); reject on any other workflow or stage.
+     - Enforce `h.workflow_id == RepoWorkflowId::RepoHygiene`, `h.step_id == mapped_step`, `RepoWorkflowId::RepoHygiene.accepts(mapped_step, h.outcome)` (including `RepoOutcome::ProposalChanged` for `RepoStepId::Apply`), all counts `<= MAX_HYGIENE_COUNT`, `deny_unknown_fields`, and absence of top-level hygiene fields.
+2. **Desktop (`crates/tamma-workflows/src/repo_hygiene.rs:469` & `brain_exec.rs`):**
+   - On fingerprint mismatch, return `outcome: "proposal-changed"` with `ReceiptStatus::NeedsRevision`, never `outcome: "failed"`.
+   - On standalone `repo-hygiene` runs, populate top-level hygiene fields as today; on `new-project` hygiene stages (`hygiene_scan`, `hygiene_propose`, `hygiene_apply`), leave top-level hygiene fields unset and populate nested `StepReceipt.hygiene: Some(HygieneReceipt)`.
+3. **Brain / Elsa (`BrainCellBridgeService.cs:370`, `RepoGitPolicy.cs:113-177`, `DesktopNewProjectPolicy.cs`):**
+   - Factor `RepoGitPolicy.ReceiptJsonFor` (`RepoGitPolicy.cs:113-143`) into a shared **`RepoGitPolicy.ProjectHygieneReceipt(string repoStep, ReceiptStatus status, ActionOutcome? actionOutcome, string? outcome, IDictionary<string, int>? counts, int? rulesAdded, int? filesUntracked)`**:
+     - Match `(Apply, "proposal-changed") when status == ReceiptStatus.NeedsRevision => outcome` **before** the `_ when status != ReceiptStatus.Succeeded => "failed"` arm, and serialize `status = "needs_revision"` (not `"failed"` or `"succeeded"`) for `"proposal-changed"`.
+     - Standalone `RepoGitPolicy.ReceiptJsonFor` reads top-level `receipt.Outcome`/`Counts`/`RulesAdded`/`FilesUntracked` and calls `ProjectHygieneReceipt`.
+   - In **`BrainCellBridgeService.cs:370`**, add a `new-project` branch: `DesktopNewProjectPolicy.WorkflowId => DesktopNewProjectPolicy.ReceiptJsonFor(directive.StageId!, request.Receipt)`.
+   - For `new-project` hygiene stages (`hygiene_scan` → `HygieneCheck`, `hygiene_propose` → `Propose`, `hygiene_apply` → `Apply`), **`DesktopNewProjectPolicy.ReceiptJsonFor`** extracts nested **`request.Receipt.Hygiene`** (returning `null` → HTTP 400 `invalid_receipt` if missing) and passes its fields + `request.Receipt.Status` + `request.Receipt.ActionOutcome` to **`RepoGitPolicy.ProjectHygieneReceipt`**, producing the exact flat JSON contract (`status`, `outcome`, `counts`, `rules_added`, `files_untracked`) that **`RepoGitPolicy.ReadReceipt` (`RepoGitPolicy.cs:150-177`)** reads.
    - In **`RepoGitPolicy.ReadReceipt` (`RepoGitPolicy.cs:150-177`)**: preserve `outcome == "proposal-changed"` when `status == "needs_revision"` (never coercing to `"failed"`).
    - In **`RepoGitPolicy.Advance` & `DesktopNewProjectPolicy`**: distinguish `"proposal-changed"` (loop cleanly back to `HygieneAction(Propose)`) from `"failed"` (escalate/fail).
 
