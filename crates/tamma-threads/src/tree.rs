@@ -1952,6 +1952,64 @@ impl Threads {
                     [&row.thread_id],
                 )?;
             }
+            let routing_role = crate::delegation::routing_role_of(&resolved, &row.role_id);
+            let effective_role = crate::delegation::effective_role_of(&resolved, &row.role_id);
+            let prev_effective = row
+                .options
+                .get("effective_role")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if prev_effective.as_deref() != Some(effective_role.as_str()) {
+                if !row.options.is_object() {
+                    row.options = json!({});
+                }
+                if let Some(o) = row.options.as_object_mut() {
+                    o.insert("effective_role".into(), json!(effective_role));
+                }
+                tx.execute(
+                    "UPDATE threads SET options = ?2 WHERE thread_id = ?1",
+                    params![row.thread_id, row.options.to_string()],
+                )?;
+                if let Some(previous_role) = prev_effective {
+                    ev(
+                        "THREAD.ROLE.UPDATED",
+                        json!({
+                            "threadId": row.thread_id,
+                            "parentThreadId": row.parent_thread_id,
+                            "projectId": row.project_id,
+                            "persona": row.role_id,
+                            "previousRole": previous_role,
+                            "role": effective_role,
+                            "routingRole": routing_role,
+                        }),
+                    )
+                    .tag("threadId", &row.thread_id)
+                    .tag_opt("parentThreadId", row.parent_thread_id.as_deref())
+                    .tag("projectId", &row.project_id)
+                    .emit(tx)?;
+                    // When the child was already in `working`, `set_state(tx, &mut row, "working")`
+                    // below is a no-op; emit a status projection update immediately so live
+                    // sub-thread consumers don't keep showing the stale admission role while it runs.
+                    if row.is_child() && row.work_state == "working" {
+                        ev(
+                            "SUBTHREAD.STATUS.CHANGED",
+                            json!({
+                                "subThreadId": row.thread_id,
+                                "projectId": row.project_id,
+                                "agent": effective_role,
+                                "persona": row.role_id,
+                                "title": row.title,
+                                "status": desktop_status(&row.work_state),
+                                "workState": row.work_state,
+                            }),
+                        )
+                        .tag("threadId", &row.thread_id)
+                        .tag("projectId", &row.project_id)
+                        .emit(tx)?;
+                    }
+                }
+            }
             set_state(tx, &mut row, "working")?;
             ev(
                 "THREAD.ATTEMPT.STARTED",
@@ -1962,12 +2020,13 @@ impl Threads {
                     "generation": row.generation,
                     "steers": steers.len(),
                     "launch": "local",
+                    "role": effective_role,
+                    "persona": row.role_id,
                 }),
             )
             .tag("threadId", &row.thread_id)
             .tag("projectId", &row.project_id)
             .emit(tx)?;
-            let routing_role = crate::delegation::routing_role_of(&resolved, &row.role_id);
             let agent_token = if resolved.value["agents"]["messaging"]["enabled"] == true { Some(crate::messaging::AgentToken::mint(tx,&row,&attempt_id)?) } else { None };
             let execution=self.steer_execution(&row.thread_id,&attempt_id);
             // Where this one turn starts in the role's ranking: a person's live switch (used

@@ -233,6 +233,7 @@ fn scripted_turn(output: &str) -> TurnOutcome {
         headers: Vec::new(),
         usage_id: None,
         model: Some("m".into()),
+        launched_model: None,
         aux_models: Vec::new(),
         usage_reported: None,
         usage_from_session_log: false,

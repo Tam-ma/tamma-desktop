@@ -46,7 +46,7 @@ use tamma_workflows::ports::{ImplementPhase, Scripted};
 use tamma_workflows::visual_verify::{
     ACTION_BROWSER_CLICK, ACTION_BROWSER_OPEN, ACTION_BROWSER_SCREENSHOT, ACTION_BROWSER_TYPE,
     ACTION_PREVIEW_COMMAND, ACTION_VISUAL_ACCEPT_BLOCKING, ACTION_VISUAL_VERIFY,
-    EVENT_VISUAL_VERIFY_COMPLETED, VISUAL_VERIFY_ROLE,
+    EVENT_VISUAL_VERIFY_COMPLETED,
 };
 
 /// Minimal 1x1 PNG (valid image for the clean fixture page).
@@ -1844,7 +1844,8 @@ fn headless_clean_fixture_passes_saves_artifacts_outside_repo_and_feeds_review()
     assert_eq!(vv["passed"], true, "{vv}");
     assert_eq!(vv["skipped"], false, "{vv}");
     assert_eq!(vv["blocks_completion"], false, "{vv}");
-    assert_eq!(vv["role"], VISUAL_VERIFY_ROLE);
+    assert_eq!(vv["executor"], "tamma");
+    assert!(vv.get("role").is_none(), "{vv}");
     assert_eq!(vv["headless"], true);
     assert_eq!(vv["backend"], "headless_chromium");
     assert_eq!(vv["checks"]["layout"]["passed"], true, "{vv}");
@@ -1913,7 +1914,12 @@ fn headless_clean_fixture_passes_saves_artifacts_outside_repo_and_feeds_review()
         .expect("WORKFLOW.VISUAL_VERIFY.COMPLETED event");
     assert_eq!(vv_event.payload["passed"], true);
     assert_eq!(vv_event.payload["blocks_completion"], false);
-    assert_eq!(vv_event.payload["role"], VISUAL_VERIFY_ROLE);
+    assert_eq!(vv_event.payload["executor"], "tamma");
+    assert!(
+        vv_event.payload.get("role").is_none(),
+        "{}",
+        vv_event.payload
+    );
     assert_eq!(vv_event.payload["headless"], true);
     assert!(
         !serde_json::to_string(&vv_event.payload)
@@ -2285,7 +2291,8 @@ fn broken_layout_detected_feeds_review_and_blocks_completion() {
 
     assert_eq!(vv["passed"], false, "{vv}");
     assert_eq!(vv["blocks_completion"], true, "{vv}");
-    assert_eq!(vv["role"], VISUAL_VERIFY_ROLE);
+    assert_eq!(vv["executor"], "tamma");
+    assert!(vv.get("role").is_none(), "{vv}");
     assert_eq!(vv["headless"], true);
     assert_eq!(
         vv["checks"]["layout"]["passed"], false,
@@ -4202,7 +4209,8 @@ fn auto_detects_ui_asks_at_default_dial_and_respects_disabled_config() {
     assert_eq!(vv["passed"], true, "{vv}");
     assert_eq!(vv["skipped"], false, "{vv}");
     assert_eq!(vv["headless"], true);
-    assert_eq!(vv["role"], VISUAL_VERIFY_ROLE);
+    assert_eq!(vv["executor"], "tamma");
+    assert!(vv.get("role").is_none(), "{vv}");
 
     // Explicitly disabled per project -> skips cleanly, never counts as pass.
     let (h2, repo2) = Harness::new().with_git();
@@ -4704,4 +4712,98 @@ fn the_preview_secret_never_reaches_a_log_while_its_page_opens() {
         "the preview secret reached a log ({} bytes captured)",
         logs.len()
     );
+}
+
+#[test]
+fn visual_verify_records_tamma_executor_with_no_model_role_across_events_and_projections() {
+    let (h, repo) = Harness::new().with_git();
+    std::fs::write(
+        repo.join("index.html"),
+        "<!doctype html><html><body><h1>App</h1></body></html>",
+    )
+    .unwrap();
+    git(&repo, &["add", "index.html"]);
+    git(
+        &repo,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "add ui"],
+    );
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/a.txt", "ok\n")]);
+    h.runner.outcomes(&[false, true]);
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "project_id": "proj",
+                "issue_id": "ISSUE-VV-ROLE",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["true"],
+                "visual_verify": {"enabled": false}
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let id = started["workflow_id"].as_str().unwrap().to_owned();
+    let st = status(&wf, &id);
+    let vv = &st["outputs"]["visual_verify"];
+    assert_eq!(vv["skipped"], true, "{vv}");
+    assert_eq!(vv["executor"], "tamma", "{vv}");
+    assert!(
+        vv.get("role").is_none(),
+        "no model role on visual_verify: {vv}"
+    );
+
+    let vv_stage = st["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["stage_id"] == "visual_verify")
+        .expect("visual_verify stage");
+    assert_eq!(vv_stage["executor"], "tamma", "{vv_stage}");
+    assert!(vv_stage.get("role").is_none(), "{vv_stage}");
+
+    let tree = wf.workflow_tree(&id).unwrap();
+    let vv_node = tree["root"]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["stage_id"] == "visual_verify")
+        .expect("visual_verify tree node");
+    assert_eq!(vv_node["executor"], "tamma", "{vv_node}");
+    assert!(vv_node.get("role_id").is_none(), "{vv_node}");
+
+    let events = h.events.lock().unwrap().clone();
+    let vv_ev = events
+        .iter()
+        .find(|e| e.event_type == EVENT_VISUAL_VERIFY_COMPLETED)
+        .expect("WORKFLOW.VISUAL_VERIFY.COMPLETED");
+    assert_eq!(vv_ev.payload["executor"], "tamma", "{}", vv_ev.payload);
+    assert!(
+        vv_ev.payload.get("role").is_none(),
+        "no model role on event: {}",
+        vv_ev.payload
+    );
+
+    let sub_id = format!("{id}:visual_verify");
+    let sub_events: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.event_type.as_str(),
+                "SUBTHREAD.SPAWN.RECORDED" | "SUBTHREAD.STATUS.CHANGED"
+            ) && e.payload["subThreadId"] == sub_id
+        })
+        .collect();
+    assert!(
+        !sub_events.is_empty(),
+        "expected visual_verify subthread events"
+    );
+    for ev in sub_events {
+        assert_eq!(ev.payload["agent"], "tamma", "{}", ev.payload);
+        assert_eq!(ev.payload["executor"], "tamma", "{}", ev.payload);
+        assert!(ev.payload.get("role").is_none(), "{}", ev.payload);
+    }
 }

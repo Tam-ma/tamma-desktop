@@ -807,10 +807,15 @@ pub struct TurnOutcome {
     /// Stable provider usage id for idempotent ledger entries.
     #[serde(default)]
     pub usage_id: Option<String>,
-    /// The primary model the tool says it ran (may differ from the one requested, e.g. an
-    /// account default or a CLI alias). Never replaced by a higher-token helper model.
+    /// The primary model the tool says it ran (provider-reported only; `None` when not
+    /// reported or when evidence across multiple models is ambiguous). Never replaced by a
+    /// higher-token helper model and never filled from `launched_model`.
     #[serde(default)]
     pub model: Option<String>,
+    /// The model Tamma launched the turn with (from the request / CLI flag / `set_model`),
+    /// kept separate from the provider-reported `model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launched_model: Option<String>,
     /// Helper or subagent models billed alongside the primary `model` in the same turn
     /// (e.g. Claude Code `modelUsage` entries other than the primary model).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -828,6 +833,65 @@ pub struct TurnOutcome {
     /// manage their own internal execution context such as non-streaming ACP).
     #[serde(default)]
     pub tool_activity: bool,
+}
+
+/// Tracks the authoritative provider-reported primary model across a turn and collects any
+/// distinct helper/secondary models in `aux`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnModelTracker {
+    pub primary: Option<String>,
+    pub aux: Vec<String>,
+}
+
+impl TurnModelTracker {
+    /// Observes a model reported by the provider during the turn. The first non-empty reported
+    /// model establishes `primary`; subsequent distinct models are recorded in `aux` rather than
+    /// overwriting `primary`.
+    pub fn observe(&mut self, model: Option<&str>) {
+        let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        match &self.primary {
+            None => {
+                self.aux.retain(|a| a != m);
+                self.primary = Some(m.to_owned());
+            }
+            Some(p) if p == m => {}
+            Some(_) => {
+                if !self.aux.iter().any(|a| a == m) {
+                    self.aux.push(m.to_owned());
+                }
+            }
+        }
+    }
+
+    /// Records a helper/secondary model without ever promoting it to `primary`.
+    pub fn observe_aux(&mut self, model: Option<&str>) {
+        let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if self.primary.as_deref() == Some(m) {
+            return;
+        }
+        if !self.aux.iter().any(|a| a == m) {
+            self.aux.push(m.to_owned());
+        }
+    }
+
+    /// Merges another turn's reported `(primary, aux)` into this tracker, preserving this
+    /// tracker's existing primary when already set.
+    pub fn merge(&mut self, primary: Option<&str>, aux: &[String]) {
+        self.observe(primary);
+        for m in aux {
+            self.observe_aux(Some(m.as_str()));
+        }
+    }
+
+    pub fn finish(mut self) -> (Option<String>, Vec<String>) {
+        self.aux.sort();
+        self.aux.dedup();
+        (self.primary, self.aux)
+    }
 }
 
 /// Confirmed reset-credit redemption outcomes.
@@ -2308,6 +2372,7 @@ mod streaming_tests {
                 headers: Vec::new(),
                 usage_id: None,
                 model: None,
+                launched_model: None,
                 aux_models: Vec::new(),
                 usage_reported: None,
                 usage_from_session_log: false,

@@ -278,6 +278,8 @@ struct Final {
     /// Used only when no text deltas streamed.
     output: Option<String>,
     native_thread_id: Option<String>,
+    model: Option<String>,
+    aux_models: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -388,6 +390,7 @@ struct OpenCodeCodec {
     usage: TokenUsage,
     cost: Option<i64>,
     saw_step_finish: bool,
+    models: crate::driver::TurnModelTracker,
 }
 
 impl OpenCodeCodec {
@@ -471,11 +474,14 @@ impl OpenCodeCodec {
     }
 
     fn final_outcome(&self) -> Final {
+        let (model, aux_models) = self.models.clone().finish();
         Final {
             usage: Some(self.usage),
             cost_micros: self.cost,
             output: None,
             native_thread_id: self.session.0.clone(),
+            model,
+            aux_models,
         }
     }
 
@@ -536,6 +542,20 @@ impl Codec for OpenCodeCodec {
             .or_else(|| props.get("part"))
             .cloned()
             .unwrap_or(Value::Null);
+        for candidate in [
+            s_at(&v, "/model"),
+            s_at(&v, "/modelID"),
+            s_at(&props, "/model"),
+            s_at(&props, "/modelID"),
+            s_at(&props, "/info/modelID"),
+            s_at(&props, "/info/model/modelID"),
+            s_at(&part, "/model"),
+            s_at(&part, "/modelID"),
+        ] {
+            if let Some(m) = candidate.and_then(|s| safe_token("model", s).ok()) {
+                self.models.observe(Some(m));
+            }
+        }
         match kind.as_str() {
             "text" | "reasoning" => {
                 let id = s_at(&part, "/id").unwrap_or("part").to_owned();
@@ -667,6 +687,7 @@ struct PiCodec {
     awaiting_state: bool,
     seq: u64,
     tools_started: HashSet<String>,
+    models: crate::driver::TurnModelTracker,
 }
 
 impl PiCodec {
@@ -683,12 +704,17 @@ impl PiCodec {
         }
         out.push(Inbound::Done(match self.failure.take() {
             Some(e) => Err(e),
-            None => Ok(Final {
-                usage: Some(self.usage),
-                cost_micros: self.cost,
-                output: None,
-                native_thread_id: session_file,
-            }),
+            None => {
+                let (model, aux_models) = self.models.clone().finish();
+                Ok(Final {
+                    usage: Some(self.usage),
+                    cost_micros: self.cost,
+                    output: None,
+                    native_thread_id: session_file,
+                    model,
+                    aux_models,
+                })
+            }
         }));
     }
 }
@@ -723,6 +749,9 @@ impl Codec for PiCodec {
                 let m = v.get("message").unwrap_or(&Value::Null);
                 if s_at(m, "/role") != Some("assistant") {
                     return out;
+                }
+                if let Some(model) = s_at(m, "/model").and_then(|s| safe_token("model", s).ok()) {
+                    self.models.observe(Some(model));
                 }
                 let u = m.get("usage").unwrap_or(&Value::Null);
                 let step = TokenUsage {
@@ -800,6 +829,12 @@ impl Codec for PiCodec {
                 let id = s_at(&v, "/id").unwrap_or_default();
                 let ok = v.get("success").and_then(Value::as_bool).unwrap_or(false);
                 if id == PI_STATE_ID {
+                    if let Some(model) = s_at(&v, "/data/model/id")
+                        .or_else(|| s_at(&v, "/data/model"))
+                        .and_then(|s| safe_token("model", s).ok())
+                    {
+                        self.models.observe(Some(model));
+                    }
                     let file = s_at(&v, "/data/sessionFile").map(str::to_owned);
                     self.finish(file, &mut out);
                 } else if id == PI_PROMPT_ID && !ok {
@@ -838,6 +873,7 @@ impl Codec for PiCodec {
 struct CursorCodec {
     session: SessionNote,
     tools_started: HashSet<String>,
+    models: crate::driver::TurnModelTracker,
 }
 
 /// `{"readToolCall": {"args": …, "result": …}}` → (`read`, inner object).
@@ -859,6 +895,11 @@ impl Codec for CursorCodec {
     fn decode(&mut self, v: Value) -> Vec<Inbound> {
         let mut out = Vec::new();
         self.session.note(s_at(&v, "/session_id"), &mut out);
+        for candidate in [s_at(&v, "/model"), s_at(&v, "/message/model")] {
+            if let Some(m) = candidate.and_then(|s| safe_token("model", s).ok()) {
+                self.models.observe(Some(m));
+            }
+        }
         match s_at(&v, "/type").unwrap_or_default() {
             "assistant" => {
                 let blocks = v
@@ -928,11 +969,14 @@ impl Codec for CursorCodec {
                         reasoning_tokens: 0,
                         cache_write_input_tokens: n_at(u, "/cacheWriteTokens"),
                     });
+                    let (model, aux_models) = self.models.clone().finish();
                     out.push(Inbound::Done(Ok(Final {
                         usage,
                         cost_micros: None,
                         output: Some(text.to_owned()),
                         native_thread_id: self.session.0.clone(),
+                        model,
+                        aux_models,
                     })));
                 }
             }
@@ -953,6 +997,7 @@ impl Codec for CursorCodec {
 struct GeminiCodec {
     session: SessionNote,
     last_error: Option<String>,
+    models: crate::driver::TurnModelTracker,
 }
 
 impl Codec for GeminiCodec {
@@ -963,6 +1008,24 @@ impl Codec for GeminiCodec {
     fn decode(&mut self, v: Value) -> Vec<Inbound> {
         let mut out = Vec::new();
         self.session.note(s_at(&v, "/session_id"), &mut out);
+        for candidate in [s_at(&v, "/model"), s_at(&v, "/stats/model")] {
+            if let Some(m) = candidate.and_then(|s| safe_token("model", s).ok()) {
+                self.models.observe(Some(m));
+            }
+        }
+        if let Some(map) = v.pointer("/stats/models").and_then(Value::as_object) {
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            for key in keys {
+                if let Ok(m) = safe_token("model", key) {
+                    if self.models.primary.is_none() && map.len() == 1 {
+                        self.models.observe(Some(m));
+                    } else {
+                        self.models.observe_aux(Some(m));
+                    }
+                }
+            }
+        }
         match s_at(&v, "/type").unwrap_or_default() {
             "message" if s_at(&v, "/role") == Some("assistant") => {
                 if let Some(t) = s_at(&v, "/content").filter(|t| !t.is_empty()) {
@@ -1013,11 +1076,14 @@ impl Codec for GeminiCodec {
                         reasoning_tokens: 0,
                         cache_write_input_tokens: 0,
                     });
+                    let (model, aux_models) = self.models.clone().finish();
                     out.push(Inbound::Done(Ok(Final {
                         usage,
                         cost_micros: None,
                         output: None,
                         native_thread_id: self.session.0.clone(),
+                        model,
+                        aux_models,
                     })));
                 } else {
                     let msg = s_at(&v, "/error/message")
@@ -1186,8 +1252,9 @@ fn drive(
                 reported_cost_micros: fin.cost_micros,
                 headers: Vec::new(),
                 usage_id: None,
-                model: None,
-                aux_models: Vec::new(),
+                model: fin.model,
+                launched_model: None,
+                aux_models: fin.aux_models,
                 usage_reported: None,
                 usage_from_session_log: false,
                 single_request: false,
@@ -1764,7 +1831,13 @@ impl ProviderDriver for ExtraHarnessDriver {
                 exec.record_agent_pid(pid);
             }
             let mut codec = prepared.codec.build();
-            let r = drive(peer, codec.as_mut(), &prepared.opening, exec, self.limits);
+            let launched = super::harness::optional_model(&req.model)?.map(str::to_owned);
+            let mut r = drive(peer, codec.as_mut(), &prepared.opening, exec, self.limits);
+            if let Ok(o) = &mut r {
+                if o.launched_model.is_none() {
+                    o.launched_model = launched;
+                }
+            }
             // The per-session MCP config lives exactly as long as the session.
             drop(prepared.mcp_file);
             r
@@ -1905,5 +1978,87 @@ mod tests {
         assert!(safe_session_path("t", "-rf").is_err());
         let abs = std::env::temp_dir().join("s.jsonl");
         assert!(safe_session_path("t", &abs.to_string_lossy()).is_ok());
+    }
+
+    #[test]
+    fn extra_harnesses_keep_primary_model_collect_aux_and_handle_missing() {
+        let finish_of = |frames: Vec<Inbound>| -> Final {
+            frames
+                .into_iter()
+                .find_map(|i| match i {
+                    Inbound::Done(Ok(f)) => Some(f),
+                    _ => None,
+                })
+                .expect("done outcome")
+        };
+
+        // Cursor: init carries primary model, secondary assistant message goes to aux_models.
+        let mut cursor = CursorCodec::default();
+        cursor.decode(json!({"type": "system", "subtype": "init", "session_id": "cs-1", "model": "claude-4.5-opus"}));
+        cursor.decode(json!({"type": "assistant", "message": {"model": "claude-4.5-sonnet", "content": [{"type": "text", "text": "ok"}]}}));
+        let fin = finish_of(
+            cursor.decode(json!({"type": "result", "subtype": "success", "result": "ok"})),
+        );
+        assert_eq!(fin.model.as_deref(), Some("claude-4.5-opus"));
+        assert_eq!(fin.aux_models, vec!["claude-4.5-sonnet".to_owned()]);
+        let mut cursor_none = CursorCodec::default();
+        let fin = finish_of(
+            cursor_none.decode(json!({"type": "result", "subtype": "success", "result": "ok"})),
+        );
+        assert_eq!(fin.model, None);
+        assert!(fin.aux_models.is_empty());
+
+        // Gemini: init carries primary model, stats.models secondary entries go to aux_models.
+        let mut gemini = GeminiCodec::default();
+        gemini.decode(json!({"type": "init", "session_id": "gm-1", "model": "gemini-2.5-pro"}));
+        let fin = finish_of(gemini.decode(json!({
+            "type": "result",
+            "status": "success",
+            "stats": {
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "models": {
+                    "gemini-2.5-pro": {},
+                    "gemini-2.5-flash": {}
+                }
+            }
+        })));
+        assert_eq!(fin.model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(fin.aux_models, vec!["gemini-2.5-flash".to_owned()]);
+        let mut gemini_none = GeminiCodec::default();
+        let fin = finish_of(
+            gemini_none.decode(json!({"type": "result", "status": "success", "stats": {}})),
+        );
+        assert_eq!(fin.model, None);
+        assert!(fin.aux_models.is_empty());
+
+        // Pi: assistant message_end carries primary model, second assistant model goes to aux_models.
+        let mut pi = PiCodec::default();
+        pi.decode(json!({"type": "message_end", "message": {"role": "assistant", "model": "claude-opus-4-6", "usage": {"input": 10, "output": 5}}}));
+        pi.decode(json!({"type": "message_end", "message": {"role": "assistant", "model": "claude-haiku-4-5", "usage": {"input": 500, "output": 200}}}));
+        pi.decode(json!({"type": "agent_end"}));
+        let fin = finish_of(pi.decode(json!({"type": "response", "id": PI_STATE_ID, "success": true, "data": {"sessionFile": "/tmp/pi.jsonl"}})));
+        assert_eq!(fin.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(fin.aux_models, vec!["claude-haiku-4-5".to_owned()]);
+        let mut pi_none = PiCodec::default();
+        pi_none.decode(json!({"type": "message_end", "message": {"role": "assistant", "usage": {"input": 1, "output": 1}}}));
+        pi_none.decode(json!({"type": "agent_end"}));
+        let fin =
+            finish_of(pi_none.decode(
+                json!({"type": "response", "id": PI_STATE_ID, "success": true, "data": {}}),
+            ));
+        assert_eq!(fin.model, None);
+        assert!(fin.aux_models.is_empty());
+
+        // OpenCode: keeps first model primary and collects distinct secondary model in aux_models.
+        let mut oc = OpenCodeCodec::default();
+        oc.decode(json!({"type": "step_finish", "sessionID": "oc-1", "part": {"modelID": "anthropic/claude-opus-4-6", "tokens": {"input": 10, "output": 5}}}));
+        oc.decode(json!({"type": "step_finish", "sessionID": "oc-1", "part": {"modelID": "anthropic/claude-sonnet-4-6", "tokens": {"input": 500, "output": 200}}}));
+        let fin = finish_of(oc.decode(json!({"type": "session.idle"})));
+        assert_eq!(fin.model.as_deref(), Some("anthropic/claude-opus-4-6"));
+        assert_eq!(
+            fin.aux_models,
+            vec!["anthropic/claude-sonnet-4-6".to_owned()]
+        );
     }
 }

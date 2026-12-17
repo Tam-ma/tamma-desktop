@@ -1868,5 +1868,96 @@ max_concurrent_instances = 3
     }
 }
 
+#[test]
+fn delegated_child_updates_effective_role_when_routing_changes_before_dispatch() {
+    let fx = Fx::new();
+    let agents = fx.home.join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    let auditor = agents.join("auditor.toml");
+    std::fs::write(
+        &auditor,
+        r#"
+display_name = "Auditor"
+description = "Audits plans."
+prompt_template = "roles/reviewer"
+routing_role = "reviewer"
+default_workspace_mode = "shared"
+max_turns = 4
+max_concurrent_instances = 3
+"#,
+    )
+    .unwrap();
+    let t = fx.threads();
+    let parent = ok(
+        &t,
+        "thread.create",
+        json!({"title": "root", "project_id": "payments", "repo_path": fx.repo_str(), "workspace_mode": "shared"}),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Admit while `auditor` routes as `reviewer`.
+    let child = ok(
+        &t,
+        "thread.delegate",
+        json!({
+            "parent_thread_id": parent,
+            "role": "auditor",
+            "task": "Review architecture",
+            "isolation": "shared",
+        }),
+    )["thread"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Before the queued child executes, change `auditor`'s routing_role to `planner` (`architect`).
+    std::fs::write(
+        &auditor,
+        r#"
+display_name = "Auditor"
+description = "Audits plans."
+prompt_template = "roles/reviewer"
+routing_role = "planner"
+default_workspace_mode = "shared"
+max_turns = 4
+max_concurrent_instances = 3
+"#,
+    )
+    .unwrap();
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    assert_eq!(state(&t, &child), "completed");
+
+    let updated: Vec<_> = fx
+        .events_of("THREAD.ROLE.UPDATED")
+        .into_iter()
+        .filter(|e| e["threadId"] == child)
+        .collect();
+    assert_eq!(updated.len(), 1, "{updated:?}");
+    assert_eq!(updated[0]["previousRole"], "reviewer");
+    assert_eq!(updated[0]["role"], "architect");
+    assert_eq!(updated[0]["persona"], "auditor");
+
+    let statuses: Vec<_> = fx
+        .events_of("SUBTHREAD.STATUS.CHANGED")
+        .into_iter()
+        .filter(|e| e["subThreadId"] == child)
+        .collect();
+    assert!(
+        statuses.len() >= 2,
+        "expected working + completed status changes: {statuses:?}"
+    );
+    for st in &statuses {
+        assert_eq!(st["agent"], "architect", "must not emit stale role: {st}");
+        assert_eq!(st["persona"], "auditor", "{st}");
+    }
+    let completed = statuses
+        .iter()
+        .find(|st| st["workState"] == "completed")
+        .expect("completed SUBTHREAD.STATUS.CHANGED");
+    assert_eq!(completed["agent"], "architect", "{completed}");
+}
+
 #[path = "unit/panel_receipts.rs"]
 mod panel_receipts;

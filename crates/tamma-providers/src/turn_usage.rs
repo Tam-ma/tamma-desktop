@@ -251,6 +251,23 @@ pub struct TurnTrace {
     /// The model routing asked for, when the turn ran another (`model`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_model: Option<String>,
+    /// The model Tamma launched the provider turn with, kept separate from `reported_model`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "launchedModel",
+        alias = "launched_model"
+    )]
+    pub launched_model: Option<String>,
+    /// The primary model authoritatively reported by the provider (`None` when unreported or
+    /// ambiguous). Kept separate from `launched_model`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "reportedModel",
+        alias = "reported_model"
+    )]
+    pub reported_model: Option<String>,
     /// Helper or subagent models billed alongside the primary `model` during this turn.
     #[serde(
         default,

@@ -79,6 +79,7 @@ pub struct Counters {
 }
 
 /// A queued turn: a fixed outcome, or one built from the request it answers.
+#[allow(clippy::large_enum_variant)]
 enum Queued {
     Fixed(Result<TurnOutcome, ProviderError>),
     From(Box<dyn FnOnce(&TurnRequest) -> TurnOutcome + Send>),
@@ -627,6 +628,7 @@ impl ProviderDriver for ScriptedDriver {
             headers: s.headers.clone(),
             usage_id: Some(format!("usage-{}", req.attempt_id)),
             model: None,
+            launched_model: (!req.model.is_empty()).then(|| req.model.clone()),
             aux_models: Vec::new(),
             usage_reported: None,
             usage_from_session_log: false,
@@ -793,6 +795,7 @@ impl ScriptedDriver {
             headers: Vec::new(),
             usage_id: Some(format!("usage-{}", req.attempt_id)),
             model: None,
+            launched_model: (!req.model.is_empty()).then(|| req.model.clone()),
             aux_models: Vec::new(),
             usage_reported: None,
             usage_from_session_log: false,

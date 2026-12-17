@@ -48,8 +48,16 @@ use crate::error::{Result, WorkflowError};
 use crate::governance::shipped_catalog;
 use crate::service::Workflows;
 
-/// Workflow role that owns visual UI verification (never a provider).
+/// Executor that runs deterministic/headless visual UI verification (never a model role).
+pub const VISUAL_VERIFY_EXECUTOR: &str = "tamma";
+
+/// Legacy role constant retained for backward-compatible callers/fixtures; deterministic visual
+/// verification runs under [`VISUAL_VERIFY_EXECUTOR`] with no model role.
 pub const VISUAL_VERIFY_ROLE: &str = "tester";
+
+fn default_visual_verify_executor() -> String {
+    VISUAL_VERIFY_EXECUTOR.to_owned()
+}
 
 /// Governance action id for the visual verify step (provisional browser automation level).
 pub const ACTION_VISUAL_VERIFY: &str = "agent-action:visual-verify";
@@ -632,8 +640,13 @@ pub struct VisualVerifyResult {
     /// Audit trail of every accepted finding (who accepted, which finding, and why).
     #[serde(default)]
     pub acceptances: Vec<VisualFindingAcceptance>,
-    /// Always `"tester"`, never a provider name.
-    pub role: String,
+    /// Executor that ran the check (`"tamma"` for deterministic/headless and skipped checks).
+    #[serde(default = "default_visual_verify_executor")]
+    pub executor: String,
+    /// Model role only when a model turn actually ran visual verification (`None` for
+    /// deterministic/headless or skipped checks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     pub backend: String,
     pub headless: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -661,7 +674,8 @@ impl VisualVerifyResult {
             accepted_by: None,
             accepted_reason: None,
             acceptances: Vec::new(),
-            role: VISUAL_VERIFY_ROLE.to_owned(),
+            executor: VISUAL_VERIFY_EXECUTOR.to_owned(),
+            role: None,
             backend: BackendKind::HeadlessChromium.as_str().to_owned(),
             headless: true,
             url: None,
@@ -823,10 +837,13 @@ pub fn format_review_brief(result: &VisualVerifyResult) -> String {
 }
 
 fn format_check_results(result: &VisualVerifyResult) -> String {
+    let who = match result.role.as_deref().filter(|s| !s.is_empty()) {
+        Some(role) => format!("role: {role}"),
+        None => format!("executor: {}", result.executor),
+    };
     if result.skipped {
         return format!(
-            "Visual UI verification (role: {}): {}",
-            result.role,
+            "Visual UI verification ({who}): {}",
             if result.summary.is_empty() {
                 format!(
                     "Screen checks skipped: {}",
@@ -845,8 +862,7 @@ fn format_check_results(result: &VisualVerifyResult) -> String {
         "FAILED (blocking findings — blocks completion unless fixed or accepted by the user)"
     };
     let mut lines = vec![format!(
-        "Visual UI verification (role: {}, background {}): {} — layout={}, console_errors={}, broken_links={}, broken_images={}, interactions={}, contrast={}, screenshots={}.",
-        result.role,
+        "Visual UI verification ({who}, background {}): {} — layout={}, console_errors={}, broken_links={}, broken_images={}, interactions={}, contrast={}, screenshots={}.",
         result.backend,
         verdict,
         if result.checks.layout.passed { "pass" } else { "fail" },
@@ -926,14 +942,18 @@ pub fn completion_blocker(wf: &WorkflowRow) -> Option<Value> {
             preview.join("; ")
         )
     };
-    Some(json!({
+    let mut blocker = json!({
         "kind": "visual_verify",
         "stage_id": "visual_verify",
-        "role": out["role"].as_str().unwrap_or(VISUAL_VERIFY_ROLE),
+        "executor": out["executor"].as_str().unwrap_or(VISUAL_VERIFY_EXECUTOR),
         "blocks_completion": true,
         "finding_count": blocking_findings.len(),
         "reason": reason,
-    }))
+    });
+    if let Some(role) = out["role"].as_str().filter(|s| !s.is_empty()) {
+        blocker["role"] = json!(role);
+    }
+    Some(blocker)
 }
 
 /// True when the workflow's visual UI check failed with unaccepted blocking findings.
@@ -2268,7 +2288,8 @@ impl Workflows {
             accepted_by: None,
             accepted_reason: None,
             acceptances: Vec::new(),
-            role: VISUAL_VERIFY_ROLE.to_owned(),
+            executor: VISUAL_VERIFY_EXECUTOR.to_owned(),
+            role: None,
             backend: session.backend.as_str().to_owned(),
             headless: session.capabilities.headless && session.backend.is_headless(),
             url: Some(strip_url_credentials(target_url)),
@@ -2309,7 +2330,7 @@ pub(crate) fn emit_visual_verify_event(
         "project_id": wf.project_id,
         "issue_id": wf.issue_id,
         "stage_id": stage_id,
-        "role": result.role,
+        "executor": result.executor,
         "status": result.event_status(),
         "summary": result.summary,
         "passed": result.passed,
@@ -2328,6 +2349,9 @@ pub(crate) fn emit_visual_verify_event(
         "governed_actions": result.governed_actions,
         "design_check_count": result.design_checks.len(),
     });
+    if let Some(role) = result.role.as_deref().filter(|s| !s.is_empty()) {
+        payload["role"] = Value::String(role.to_owned());
+    }
     if let Some(reason) = &result.skip_reason {
         payload["skip_reason"] = Value::String(reason.clone());
     }
@@ -2359,7 +2383,8 @@ fn failed_setup_result(workflow_id: &str, reason: &str) -> VisualVerifyResult {
         accepted_by: None,
         accepted_reason: None,
         acceptances: Vec::new(),
-        role: VISUAL_VERIFY_ROLE.to_owned(),
+        executor: VISUAL_VERIFY_EXECUTOR.to_owned(),
+        role: None,
         backend: BackendKind::HeadlessChromium.as_str().to_owned(),
         headless: true,
         url: None,

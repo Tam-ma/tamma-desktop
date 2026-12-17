@@ -2436,16 +2436,28 @@ fn turn_trace(
     spec: &TurnSpec,
     d: &Dispatch,
     record: &crate::turn_usage::TurnUsageRecord,
-    aux_models: &[String],
+    outcome: &TurnOutcome,
 ) -> crate::turn_usage::TurnTrace {
     let nonempty = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
-    let mut aux: Vec<String> = aux_models
+    let mut aux: Vec<String> = outcome
+        .aux_models
         .iter()
-        .filter(|m| !m.is_empty() && m.as_str() != record.model.as_str())
+        .filter(|m| {
+            !m.is_empty()
+                && (record.model_source != crate::turn_usage::ModelSource::Reported
+                    || m.as_str() != record.model.as_str())
+        })
         .cloned()
         .collect();
     aux.sort();
     aux.dedup();
+    let launched_model = outcome
+        .launched_model
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!d.request.model.is_empty()).then(|| d.request.model.clone()));
+    let reported_model = (record.model_source == crate::turn_usage::ModelSource::Reported)
+        .then(|| record.model.clone());
     crate::turn_usage::TurnTrace {
         live_turn_id: nonempty(&spec.place.live_turn_id),
         sub_thread_id: nonempty(&spec.place.sub_thread_id),
@@ -2457,6 +2469,8 @@ fn turn_trace(
         legacy_routing_role: None,
         requested_model: (!d.selection.model.is_empty() && d.selection.model != record.model)
             .then(|| d.selection.model.clone()),
+        launched_model,
+        reported_model,
         aux_models: aux,
         resumed: d
             .request
@@ -2494,7 +2508,7 @@ fn role_resolved_event(
     d: &Dispatch,
     inst: &ProviderInstance,
     models: &crate::model_kinds::TurnModels,
-    aux_models: &[String],
+    trace: &crate::turn_usage::TurnTrace,
     review: Option<crate::roles::IndependenceCheck>,
     reviewer_model_listed: Option<bool>,
 ) -> ProviderEvent {
@@ -2518,8 +2532,11 @@ fn role_resolved_event(
             "reviewer_model_listed": reviewer_model_listed,
         }),
     );
-    if !aux_models.is_empty() {
-        e.payload["auxModels"] = json!(aux_models);
+    if let Some(m) = trace.launched_model.as_deref().filter(|s| !s.is_empty()) {
+        e.payload["launchedModel"] = json!(m);
+    }
+    if !trace.aux_models.is_empty() {
+        e.payload["auxModels"] = json!(&trace.aux_models);
     }
     if let Some(brain_role) = spec.place.brain_role.as_deref().filter(|s| !s.is_empty()) {
         e.payload["brainRole"] = json!(brain_role);
@@ -9811,6 +9828,9 @@ impl ProviderHub {
             completed.payload["resolvedModel"] = json!(m);
         }
         completed.payload["resolvedModelSource"] = json!(resolved_source);
+        if let Some(m) = &record.trace.launched_model {
+            completed.payload["launchedModel"] = json!(m);
+        }
         if let Some(m) = &models.reported {
             completed.payload["actualModel"] = json!(m);
         }
@@ -9848,7 +9868,7 @@ impl ProviderHub {
             d,
             &inst,
             &models,
-            &record.trace.aux_models,
+            &record.trace,
             review,
             reviewer_model_listed,
         ));
@@ -9908,14 +9928,21 @@ impl ProviderHub {
         outcome: &TurnOutcome,
         now: i64,
     ) -> crate::turn_usage::TurnUsageRecord {
-        use crate::turn_usage::{price_turn, resolve_model, TurnFacts, TurnTokens, UsageSource};
-        let (model, model_source) = resolve_model(
-            outcome.model.as_deref(),
-            &d.selection.model,
-            inst.default_model.as_deref(),
-            &inst.models,
-            &inst.driver.display_provider(),
-        );
+        use crate::turn_usage::{
+            price_turn, resolve_model, ModelSource, TurnFacts, TurnTokens, UsageSource,
+        };
+        let ambiguous_reported = outcome.model.is_none() && outcome.aux_models.len() > 1;
+        let (model, model_source) = if ambiguous_reported {
+            ("unknown".to_owned(), ModelSource::Unresolved)
+        } else {
+            resolve_model(
+                outcome.model.as_deref(),
+                &d.selection.model,
+                inst.default_model.as_deref(),
+                &inst.models,
+                &inst.driver.display_provider(),
+            )
+        };
         let tokens = TurnTokens::from_usage(&outcome.usage, outcome.usage_reported);
         let usage_source = if !tokens.any_reported() {
             UsageSource::None
@@ -9954,7 +9981,7 @@ impl ProviderHub {
                 single_request: outcome.single_request,
             },
         );
-        record.trace = turn_trace(spec, d, &record, &outcome.aux_models);
+        record.trace = turn_trace(spec, d, &record, outcome);
         record
     }
 
@@ -10152,6 +10179,7 @@ impl ProviderHub {
                 headers: Vec::new(),
                 usage_id: None,
                 model: None,
+                launched_model: None,
                 aux_models: Vec::new(),
                 usage_reported: None,
                 usage_from_session_log: false,

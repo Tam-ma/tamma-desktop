@@ -35,6 +35,7 @@ fn outcome(model: Option<&str>, usage: TokenUsage, reported: Option<UsageReporte
         headers: Vec::new(),
         usage_id: None,
         model: model.map(str::to_owned),
+        launched_model: None,
         aux_models: Vec::new(),
         usage_reported: reported,
         usage_from_session_log: false,
@@ -1017,8 +1018,101 @@ fn a_step_turn_records_its_place_and_real_role_and_a_plain_turn_adds_nothing() {
         assert!(plain.get(key).is_none(), "{key} left out: {plain}");
     }
     // An earlier record, stored before these fields existed, still reads.
-    let read: TurnUsageRecord = serde_json::from_value(plain).unwrap();
+    let mut legacy_plain = plain.clone();
+    legacy_plain
+        .as_object_mut()
+        .unwrap()
+        .remove("launchedModel");
+    let read: TurnUsageRecord = serde_json::from_value(legacy_plain).unwrap();
     assert_eq!(read.trace, Default::default());
+}
+
+#[test]
+fn ambiguous_multi_model_turn_records_unknown_and_keeps_launched_model_separate() {
+    let fx = Fixture::new();
+    fx.factory.account("claude-work").next_turn(TurnOutcome {
+        output: "done".into(),
+        native_thread_id: Some("n-ambig".into()),
+        usage: TokenUsage {
+            input_tokens: 100,
+            output_tokens: 20_010,
+            ..TokenUsage::default()
+        },
+        reported_cost_micros: None,
+        headers: Vec::new(),
+        usage_id: Some("u-ambig".into()),
+        model: None,
+        launched_model: Some("opus".into()),
+        aux_models: vec!["claude-opus-4-1".into(), "claude-opus-4-6".into()],
+        usage_reported: Some(UsageReported::all()),
+        usage_from_session_log: false,
+        single_request: false,
+        tool_activity: false,
+    });
+    let res = fx.run("planner", Some("run-ambig"));
+    assert!(res["model_reported"].is_null(), "{res}");
+    let rec = fx.records().pop().unwrap();
+    assert_eq!(rec.model, "unknown");
+    assert_eq!(
+        rec.model_source,
+        tamma_providers::turn_usage::ModelSource::Unresolved
+    );
+    assert_eq!(rec.trace.launched_model.as_deref(), Some("opus"));
+    assert_eq!(rec.trace.reported_model, None);
+    assert_eq!(
+        rec.trace.aux_models,
+        vec!["claude-opus-4-1".to_owned(), "claude-opus-4-6".to_owned()]
+    );
+    let events = fx.events.lock().unwrap().clone();
+    let finish = events
+        .iter()
+        .rev()
+        .find(|e| e.event_type == tamma_providers::events::TURN_COMPLETED)
+        .unwrap();
+    assert_eq!(finish.payload["launchedModel"], "opus");
+    assert!(finish.payload.get("actualModel").is_none(), "{finish:?}");
+    assert_eq!(
+        finish.payload["auxModels"],
+        json!(["claude-opus-4-1", "claude-opus-4-6"])
+    );
+    let resolved = events
+        .iter()
+        .rev()
+        .find(|e| e.event_type == tamma_providers::events::ROLE_RESOLVED)
+        .unwrap();
+    assert_eq!(resolved.payload["launchedModel"], "opus");
+    assert!(resolved.payload["actualModel"].is_null(), "{resolved:?}");
+
+    // When the provider does report a primary model, launched and reported remain two separate fields.
+    fx.factory.account("claude-work").next_turn(TurnOutcome {
+        output: "done".into(),
+        native_thread_id: Some("n-sep".into()),
+        usage: TokenUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+            ..TokenUsage::default()
+        },
+        reported_cost_micros: None,
+        headers: Vec::new(),
+        usage_id: Some("u-sep".into()),
+        model: Some("claude-opus-4-6".into()),
+        launched_model: Some("opus".into()),
+        aux_models: vec!["claude-sonnet-4-6".into()],
+        usage_reported: Some(UsageReported::all()),
+        usage_from_session_log: false,
+        single_request: false,
+        tool_activity: false,
+    });
+    fx.run("planner", Some("run-sep"));
+    let rec = fx.records().pop().unwrap();
+    assert_eq!(rec.model, "claude-opus-4-6");
+    assert_eq!(
+        rec.model_source,
+        tamma_providers::turn_usage::ModelSource::Reported
+    );
+    assert_eq!(rec.trace.launched_model.as_deref(), Some("opus"));
+    assert_eq!(rec.trace.reported_model.as_deref(), Some("claude-opus-4-6"));
+    assert_eq!(rec.trace.aux_models, vec!["claude-sonnet-4-6".to_owned()]);
 }
 
 #[test]

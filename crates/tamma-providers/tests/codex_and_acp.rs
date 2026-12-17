@@ -3283,3 +3283,79 @@ fn codex_active_turn_past_first_activity_timeout_keeps_running_until_completion(
     drop(driver);
     launcher.join();
 }
+
+#[test]
+fn acp_preserves_current_model_id_across_turns_and_collects_aux_models() {
+    let f = fixture("acpRegistry:kimi-code", json!({}));
+    let bin = f.root.join("kimi-bin");
+    std::fs::write(&bin, "").unwrap();
+    let mut ctx = f.ctx.clone();
+    ctx.instance.config = json!({"binary": bin.to_string_lossy()});
+    let launcher = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({}));
+        // Turn 1: agent reports currentModelId on session/new and a helper model on usage_update.
+        let new = a.expect("session/new");
+        a.reply(
+            &new,
+            json!({"sessionId": "s-m1", "models": {"currentModelId": "kimi-code/k3.1-pro"}}),
+        );
+        let p1 = a.expect("session/prompt");
+        a.notify(
+            "session/update",
+            update(
+                "s-m1",
+                json!({"sessionUpdate": "usage_update", "model": "kimi-code/k3-helper", "usage": {"inputTokens": 500, "outputTokens": 100}}),
+            ),
+        );
+        a.notify(
+            "session/update",
+            update(
+                "s-m1",
+                json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "one"}}),
+            ),
+        );
+        a.reply(&p1, json!({"stopReason": "end_turn"}));
+
+        // Turn 2 on the same live session: no session/new, must still report currentModelId.
+        let p2 = a.expect("session/prompt");
+        a.notify(
+            "session/update",
+            update(
+                "s-m1",
+                json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "two"}}),
+            ),
+        );
+        a.reply(&p2, json!({"stopReason": "end_turn"}));
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::AcpRegistry("kimi-code".into()), &launcher);
+    let out1 = driver.run_turn(&ctx, &turn("", "first")).unwrap();
+    assert_eq!(out1.model.as_deref(), Some("kimi-code/k3.1-pro"));
+    assert_eq!(out1.aux_models, vec!["kimi-code/k3-helper".to_owned()]);
+    let mut req2 = turn("", "second");
+    req2.native_thread_id = out1.native_thread_id.clone();
+    let out2 = driver.run_turn(&ctx, &req2).unwrap();
+    assert_eq!(out2.model.as_deref(), Some("kimi-code/k3.1-pro"));
+    assert!(out2.aux_models.is_empty());
+    drop(driver);
+    launcher.join();
+
+    // Missing currentModelId stays None (never fabricated).
+    let launcher_missing = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-m2"}));
+        let p = a.expect("session/prompt");
+        a.reply(&p, json!({"stopReason": "end_turn", "text": "ok"}));
+        a.wait_eof();
+    })]);
+    let driver_missing = acp(
+        DriverKind::AcpRegistry("kimi-code".into()),
+        &launcher_missing,
+    );
+    let out_missing = driver_missing.run_turn(&ctx, &turn("", "hi")).unwrap();
+    assert_eq!(out_missing.model, None);
+    assert!(out_missing.aux_models.is_empty());
+    drop(driver_missing);
+    launcher_missing.join();
+}

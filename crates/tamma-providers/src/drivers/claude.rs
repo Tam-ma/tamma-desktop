@@ -926,12 +926,10 @@ fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
         (false, false) => format!("{}\n\n{}", prev.output, next.output),
     };
     let u = |a: u64, b: u64| a.saturating_add(b);
-    let primary_model = next.model.or(prev.model);
-    let mut aux_models = prev.aux_models;
-    aux_models.extend(next.aux_models);
-    aux_models.retain(|m| primary_model.as_deref() != Some(m.as_str()));
-    aux_models.sort();
-    aux_models.dedup();
+    let mut models = crate::driver::TurnModelTracker::default();
+    models.merge(prev.model.as_deref(), &prev.aux_models);
+    models.merge(next.model.as_deref(), &next.aux_models);
+    let (primary_model, aux_models) = models.finish();
     TurnOutcome {
         output,
         native_thread_id: next.native_thread_id.or(prev.native_thread_id),
@@ -954,6 +952,7 @@ fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
         headers: next.headers,
         usage_id: next.usage_id.or(prev.usage_id),
         model: primary_model,
+        launched_model: prev.launched_model.or(next.launched_model),
         aux_models,
         usage_reported: match (prev.usage_reported, next.usage_reported) {
             (Some(a), Some(b)) => Some(a.union(b)),

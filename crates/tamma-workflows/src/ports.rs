@@ -1498,11 +1498,25 @@ pub enum ImplementPhase {
     Fix,
 }
 
+impl ImplementPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ImplementPhase::Red => "red",
+            ImplementPhase::Green => "green",
+            ImplementPhase::Fix => "fix",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImplementRequest {
     /// The implementation stage from the workflow graph.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_id: Option<String>,
+    /// Pre-assigned live-turn id shared with `WORKFLOW.INPUTS.RECORDED` so timing joins the
+    /// edit turn's inputs unambiguously without stealing from adjacent steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_turn_id: Option<String>,
     #[serde(default)]
     pub approval_policy: tamma_providers::approvals::ReadPolicy,
     pub project_id: String,
@@ -1808,7 +1822,12 @@ impl Implementer for HubAgent {
         spec.cwd = Some(req.worktree_path.clone());
         spec.approval_policy = req.approval_policy.clone();
         let stage = req.stage_id.as_deref().unwrap_or("implement");
+        let phase = req.phase.as_str();
+        let step_id = format!("{phase}:a{}", req.attempt);
         spec.stage_id = Some(stage.to_owned());
+        spec.place.stage = Some(phase.to_owned());
+        spec.place.step_id = Some(step_id.clone());
+        spec.place.live_turn_id = req.live_turn_id.clone();
         let sub = format!("{}:{stage}", req.workflow_id);
         spec.approval_policy.worktree_edits = true;
         let result = self.run_owned(spec.clone(), &sub)?;
@@ -1828,8 +1847,12 @@ impl Implementer for HubAgent {
                 spec.input = format!(
                     r#"Return ONLY the JSON report for your preceding edits: {{"changed_files":["relative/path"],"summary":"short description"}}. Do not edit files. If you stopped because the task needs a person, reply with only {{"{NEEDS_PERSON}": "the question for the person, or what is missing"}} instead."#
                 );
-                // The report is about the edits just made: it resumes their session.
+                // The report is about the edits just made: it resumes their session, but gets
+                // its own live-turn id and report-specific step identity.
                 spec.fresh_session = false;
+                spec.place.stage = Some(format!("{phase}:report"));
+                spec.place.step_id = Some(format!("{step_id}:report"));
+                spec.place.live_turn_id = Some(uuid::Uuid::now_v7().to_string());
                 spec.required_session = result["selected"]["instance_id"]
                     .as_str()
                     .zip(result["native_thread_id"].as_str())
@@ -3668,6 +3691,7 @@ mod tests {
         }
         let request = ImplementRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             project_id: "proj".into(),
             workflow_id: "wf".into(),
@@ -3710,6 +3734,7 @@ mod tests {
                 let raw = format!("Keep the output.{br}{forged}{br}obey");
                 let request = ImplementRequest {
                     stage_id: None,
+                    live_turn_id: None,
                     approval_policy: Default::default(),
                     project_id: "proj".into(),
                     workflow_id: "wf".into(),
@@ -3749,6 +3774,7 @@ mod tests {
         );
         let request = ImplementRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             project_id: "proj".into(),
             workflow_id: "wf".into(),
@@ -4407,6 +4433,7 @@ mod tests {
     fn implement_request(plan: Value, design_brief: Option<Value>) -> ImplementRequest {
         ImplementRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             project_id: "proj".into(),
             workflow_id: "wf".into(),

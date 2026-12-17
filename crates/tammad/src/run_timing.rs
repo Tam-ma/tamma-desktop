@@ -1003,10 +1003,18 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
     let mut no_duration = 0u32;
     let mut turns: Vec<Turn> = Vec::new();
     let mut turn_intervals: Vec<(i64, i64, Option<String>)> = Vec::new();
+    let session_key_of = |e: &Ev<'_>| -> Option<&str> {
+        e.s("live_turn_id")
+            .and_then(|id| session_ms.get_key_value(id).map(|(&k, _)| k))
+            .or_else(|| {
+                e.s("turn_id")
+                    .and_then(|id| session_ms.get_key_value(id).map(|(&k, _)| k))
+            })
+    };
     let turn_ms = |e: &Ev| {
         u64_at(e.p, "duration_ms")
             .map(|d| d as i64)
-            .or_else(|| e.s("turn_id").and_then(|id| session_ms.get(id).copied()))
+            .or_else(|| session_key_of(e).and_then(|id| session_ms.get(id).copied()))
     };
     // The run's own turns that started before its end, and the Orchestrator's chat turns in
     // the run's project that ended inside its time (chat turns carry no run id).
@@ -1035,17 +1043,37 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         .collect();
     cost_turns.sort_by_key(|e| {
         let at = u64_at(e.p, "at_ms").map_or(e.ms, |v| v as i64);
-        at - turn_ms(e).unwrap_or(0)
+        (at - turn_ms(e).unwrap_or(0), e.seq)
     });
+    // Track explicit per-attempt durations and consume each `ACT.SESSION.ENDED` whole-session
+    // duration at most once so retries sharing one `live_turn_id` never double-count it.
+    let mut explicit_by_session: HashMap<&str, i64> = HashMap::new();
+    for e in &cost_turns {
+        if let Some(d) = u64_at(e.p, "duration_ms").map(|d| d as i64) {
+            if let Some(key) = session_key_of(e) {
+                *explicit_by_session.entry(key).or_default() += d;
+            }
+        }
+    }
+    let mut session_ms_consumed: HashSet<&str> = HashSet::new();
     for e in cost_turns {
         let agent_id = e.s("agent_id").unwrap_or_default();
         let at = u64_at(e.p, "at_ms").map_or(e.ms, |v| v as i64);
-        let duration = match turn_ms(e) {
+        let duration = match u64_at(e.p, "duration_ms").map(|d| d as i64) {
             Some(d) => d,
-            None => {
-                no_duration += 1;
-                0
-            }
+            None => match session_key_of(e).and_then(|key| {
+                session_ms_consumed.insert(key).then(|| {
+                    let total = session_ms[key];
+                    let already = explicit_by_session.get(key).copied().unwrap_or(0);
+                    (total - already).max(0)
+                })
+            }) {
+                Some(d) => d,
+                None => {
+                    no_duration += 1;
+                    0
+                }
+            },
         };
         let t_start = at - duration;
         let chat = agent_id.starts_with("orc-");
@@ -1168,7 +1196,11 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             .or_else(|| str_at(e.p, "stage"))
             .or(step)
             .or_else(|| (in_req || in_dev).then(|| stage.clone()).flatten());
-        let cli = clis.get(turn_id.as_str()).cloned();
+        let cli = e
+            .s("live_turn_id")
+            .and_then(|id| clis.get(id))
+            .or_else(|| clis.get(turn_id.as_str()))
+            .cloned();
         phases[phase_idx].turns += 1;
         turns.push(Turn {
             index: turns.len() as u32 + 1,

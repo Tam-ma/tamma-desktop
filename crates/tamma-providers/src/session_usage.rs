@@ -50,6 +50,7 @@ pub struct LoggedUsage {
     pub usage: TokenUsage,
     pub reported: UsageReported,
     pub model: Option<String>,
+    pub aux_models: Vec<String>,
     pub records: usize,
 }
 
@@ -134,8 +135,10 @@ fn parse_kimi_wire_from(mut reader: impl BufRead, since_ms: i64) -> (Option<Logg
         usage: TokenUsage::default(),
         reported: UsageReported::default(),
         model: None,
+        aux_models: Vec::new(),
         records: 0,
     };
+    let mut models = crate::driver::TurnModelTracker::default();
     let mut consumed = 0u64;
     let mut buf = Vec::new();
     loop {
@@ -184,10 +187,14 @@ fn parse_kimi_wire_from(mut reader: impl BufRead, since_ms: i64) -> (Option<Logg
             cache_write: n("inputCacheCreation").is_some(),
         });
         if let Some(m) = v.get("model").and_then(Value::as_str) {
-            out.model = Some(m.chars().take(256).collect());
+            let truncated: String = m.chars().take(256).collect();
+            models.observe(Some(&truncated));
         }
         out.records += 1;
     }
+    let (primary, aux) = models.finish();
+    out.model = primary;
+    out.aux_models = aux;
     ((out.records > 0).then_some(out), consumed)
 }
 
@@ -249,5 +256,26 @@ not json usage.record
         assert!(kimi_session_dir(home.path(), "session_abc-1").is_some());
         assert!(kimi_turn_usage(home.path(), "../etc", 0).is_none());
         assert!(kimi_turn_usage(home.path(), "missing", 0).is_none());
+    }
+
+    #[test]
+    fn mixed_models_keep_primary_and_collect_aux_models_and_missing_stays_none() {
+        let mixed = concat!(
+            r#"{"type":"usage.record","model":"kimi-code/k3.1-pro","usage":{"inputOther":10,"output":5},"usageScope":"turn","time":1000}"#,
+            "\n",
+            r#"{"type":"usage.record","model":"kimi-code/k3-helper","usage":{"inputOther":9000,"output":2000},"usageScope":"turn","time":2000}"#,
+            "\n"
+        );
+        let got = parse_kimi_wire(mixed.as_bytes(), 0).unwrap();
+        assert_eq!(got.model.as_deref(), Some("kimi-code/k3.1-pro"));
+        assert_eq!(got.aux_models, vec!["kimi-code/k3-helper".to_owned()]);
+
+        let missing = concat!(
+            r#"{"type":"usage.record","usage":{"inputOther":10,"output":5},"usageScope":"turn","time":1000}"#,
+            "\n"
+        );
+        let got = parse_kimi_wire(missing.as_bytes(), 0).unwrap();
+        assert_eq!(got.model, None);
+        assert!(got.aux_models.is_empty());
     }
 }

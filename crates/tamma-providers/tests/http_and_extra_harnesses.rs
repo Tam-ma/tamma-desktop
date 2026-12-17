@@ -2263,6 +2263,173 @@ fn http_turns_reach_an_added_server_through_tamma_and_the_turns_approvals() {
     }
 }
 
+/// Across multi-round HTTP tool loops (Anthropic, OpenAI Responses, Chat Completions), a model
+/// reported in round 0 is preserved when round 1 omits it, a distinct round-1 model is recorded
+/// in `aux_models` rather than overwriting primary, and missing models stay `None`.
+#[test]
+fn http_tool_loops_preserve_primary_model_and_collect_aux_models() {
+    let args = json!({"server": "notes", "tool": "echo", "arguments": {"text": "hi"}}).to_string();
+    let round_pair = |kind: &str, m1: Option<&str>, m2: Option<&str>| -> (Canned, Canned) {
+        match kind {
+            "anthropic" => {
+                let mut msg1 =
+                    json!({"id": "m1", "usage": {"input_tokens": 5, "output_tokens": 1}});
+                if let Some(m) = m1 {
+                    msg1["model"] = json!(m);
+                }
+                let mut msg2 =
+                    json!({"id": "m2", "usage": {"input_tokens": 9, "output_tokens": 1}});
+                if let Some(m) = m2 {
+                    msg2["model"] = json!(m);
+                }
+                (
+                    Canned::sse(vec![
+                        sse_event(
+                            "message_start",
+                            &json!({"type": "message_start", "message": msg1}),
+                        ),
+                        sse_event(
+                            "content_block_start",
+                            &json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "tamma_mcp_call", "input": {}}}),
+                        ),
+                        sse_event(
+                            "content_block_delta",
+                            &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": args}}),
+                        ),
+                        sse_event(
+                            "content_block_stop",
+                            &json!({"type": "content_block_stop", "index": 0}),
+                        ),
+                        sse_event(
+                            "message_delta",
+                            &json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 3}}),
+                        ),
+                        sse_event("message_stop", &json!({"type": "message_stop"})),
+                    ]),
+                    Canned::sse(vec![
+                        sse_event(
+                            "message_start",
+                            &json!({"type": "message_start", "message": msg2}),
+                        ),
+                        sse_event(
+                            "content_block_delta",
+                            &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}}),
+                        ),
+                        sse_event(
+                            "message_delta",
+                            &json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}),
+                        ),
+                        sse_event("message_stop", &json!({"type": "message_stop"})),
+                    ]),
+                )
+            }
+            "responses" => {
+                let mut r1 = json!({"id": "r1"});
+                if let Some(m) = m1 {
+                    r1["model"] = json!(m);
+                }
+                let mut r2 = json!({"id": "r2", "usage": {"input_tokens": 9, "output_tokens": 2}});
+                if let Some(m) = m2 {
+                    r2["model"] = json!(m);
+                }
+                (
+                    Canned::sse(vec![
+                        sse_event(
+                            "response.created",
+                            &json!({"type": "response.created", "response": r1}),
+                        ),
+                        sse_event(
+                            "response.completed",
+                            &json!({"type": "response.completed", "response": {"id": "r1", "output": [{"type": "function_call", "call_id": "call_1", "name": "tamma_mcp_call", "arguments": args}], "usage": {"input_tokens": 5, "output_tokens": 3}}}),
+                        ),
+                    ]),
+                    Canned::sse(vec![
+                        sse_event(
+                            "response.output_text.delta",
+                            &json!({"type": "response.output_text.delta", "delta": "done"}),
+                        ),
+                        sse_event(
+                            "response.completed",
+                            &json!({"type": "response.completed", "response": r2}),
+                        ),
+                    ]),
+                )
+            }
+            _ => {
+                let mut c1 = json!({"id": "c1", "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "tamma_mcp_call", "arguments": args}}]}}]});
+                if let Some(m) = m1 {
+                    c1["model"] = json!(m);
+                }
+                let mut c2 =
+                    json!({"id": "c2", "choices": [{"index": 0, "delta": {"content": "done"}}]});
+                if let Some(m) = m2 {
+                    c2["model"] = json!(m);
+                }
+                (
+                    Canned::sse(vec![
+                        sse_data(&c1),
+                        sse_data(
+                            &json!({"id": "c1", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+                        ),
+                        "data: [DONE]\n\n".to_owned(),
+                    ]),
+                    Canned::sse(vec![
+                        sse_data(&c2),
+                        sse_data(
+                            &json!({"id": "c2", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+                        ),
+                        "data: [DONE]\n\n".to_owned(),
+                    ]),
+                )
+            }
+        }
+    };
+
+    for (kind, driver, api, base_cfg) in [
+        ("anthropic", "anthropicApi", HttpApi::Anthropic, json!({})),
+        ("responses", "openaiApi", HttpApi::OpenAi, json!({})),
+        (
+            "chat",
+            "openaiApi",
+            HttpApi::OpenAi,
+            json!({"api_mode": "chat_completions"}),
+        ),
+    ] {
+        // 1. Round 0 reports primary, round 1 omits model -> primary preserved.
+        // 2. Round 0 reports primary, round 1 reports helper -> primary kept, helper in aux_models.
+        // 3. Neither round reports model -> model is None, launched_model stays separate.
+        for (m1, m2, want_model, want_aux) in [
+            (Some("primary-m"), None, Some("primary-m"), vec![]),
+            (
+                Some("primary-m"),
+                Some("helper-m"),
+                Some("primary-m"),
+                vec!["helper-m".to_owned()],
+            ),
+            (None, None, None, vec![]),
+        ] {
+            let (first, second) = round_pair(kind, m1, m2);
+            let (base, _rx) = serve(vec![first, second]);
+            let mut cfg = base_cfg.clone();
+            cfg["base_url"] = json!(base);
+            let (_t, mut ctx) = mk_ctx(driver, cfg, Some(CANARY));
+            ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+            let factory = Arc::new(InProcessTammaFactory::default());
+            let (_sink, exec) = collecting();
+            let exec = exec.with_approvals(Arc::new(FnApprovals(|_: &ApprovalRequest| {
+                ApprovalDecision::AllowOnce
+            })));
+            let out = http_driver(api)
+                .with_tool_host(factory)
+                .run_turn_streaming(&ctx, &req("launched-m", "hi"), &exec)
+                .unwrap();
+            assert_eq!(out.model.as_deref(), want_model, "{kind} ({m1:?}, {m2:?})");
+            assert_eq!(out.aux_models, want_aux, "{kind} ({m1:?}, {m2:?})");
+            assert_eq!(out.launched_model.as_deref(), Some("launched-m"), "{kind}");
+        }
+    }
+}
+
 /// A call the turn's approvals refuse never reaches `tamma`, and the model is told so.
 #[test]
 fn an_http_tool_call_the_approvals_refuse_never_runs() {

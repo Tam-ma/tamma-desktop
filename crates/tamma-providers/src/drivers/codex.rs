@@ -458,6 +458,9 @@ pub(crate) struct RpcConn {
     pub agent: Value,
     /// Native sessions this live process already holds (ACP).
     pub sessions: HashSet<String>,
+    /// Last confirmed active model per live ACP session (so reused sessions keep their reported
+    /// `currentModelId` without re-opening).
+    pub session_models: HashMap<String, String>,
     /// A separate Antigravity account's folder, while this process has not yet shown (in its
     /// own log) that it signed in from that account's file. No prompt is sent until then.
     pub sign_in_proof: Option<crate::drivers::antigravity_layout::LogBaseline>,
@@ -490,6 +493,7 @@ impl RpcConn {
             envelope,
             agent: Value::Null,
             sessions: HashSet::new(),
+            session_models: HashMap::new(),
             sign_in_proof: None,
             dead: false,
         }
@@ -1417,6 +1421,7 @@ impl Default for CodexDriver {
 }
 
 /// Outcome of acquiring an app-server connection.
+#[allow(clippy::large_enum_variant)]
 enum Acquire {
     Ready(RpcConn),
     /// The installed CLI has no usable app-server; no side effect happened.
@@ -1814,6 +1819,7 @@ impl CodexDriver {
             headers: Vec::new(),
             usage_id: (!st.turn_id.is_empty()).then(|| st.turn_id.clone()),
             model: thread_model,
+            launched_model: model.map(str::to_owned),
             aux_models: Vec::new(),
             usage_reported: Some(st.usage_reported),
             usage_from_session_log: false,

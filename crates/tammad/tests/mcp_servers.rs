@@ -143,6 +143,7 @@ fn outcome(req: &TurnRequest, output: String) -> TurnOutcome {
         headers: Vec::new(),
         usage_id: Some(format!("usage-{}", req.attempt_id)),
         model: None,
+        launched_model: None,
         aux_models: Vec::new(),
         usage_reported: None,
         usage_from_session_log: false,

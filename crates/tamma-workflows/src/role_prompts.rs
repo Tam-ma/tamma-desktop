@@ -331,6 +331,7 @@ mod tests {
     fn implement_step(phase: ImplementPhase, role_prompt: &str) -> String {
         ImplementRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             project_id: "p".into(),
             workflow_id: "wf".into(),

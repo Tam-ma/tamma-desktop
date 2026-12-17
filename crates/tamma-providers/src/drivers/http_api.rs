@@ -1154,7 +1154,7 @@ struct Acc {
     cost: Option<i64>,
     done: bool,
     reported: crate::driver::UsageReported,
-    model: Option<String>,
+    models: crate::driver::TurnModelTracker,
     /// Tool calls the model asked for, by their place in the reply.
     calls: std::collections::BTreeMap<u64, ToolCall>,
 }
@@ -1507,14 +1507,15 @@ fn feed(
     let Ok(v) = serde_json::from_str::<Value>(payload) else {
         return Ok(());
     };
-    if acc.model.is_none() {
-        // The model that answered: chat chunks and Ollama carry `model`, Anthropic carries it
-        // in `message_start`, the Responses API in `response`.
-        acc.model = ["/model", "/message/model", "/response/model"]
-            .iter()
-            .find_map(|p| str_at(&v, p))
-            .and_then(|m| crate::drivers::harness::safe_token("model", m).ok())
-            .map(str::to_owned);
+    // The model that answered: chat chunks and Ollama carry `model`, Anthropic carries it
+    // in `message_start`, the Responses API in `response`. Keep the first reported primary
+    // model and collect any distinct secondary models in `aux_models`.
+    if let Some(m) = ["/model", "/message/model", "/response/model"]
+        .iter()
+        .find_map(|p| str_at(&v, p))
+        .and_then(|m| crate::drivers::harness::safe_token("model", m).ok())
+    {
+        acc.models.observe(Some(m));
     }
     match dialect {
         Dialect::Anthropic => decode_anthropic(acc, &v, sink),
@@ -1657,6 +1658,7 @@ async fn stream_turn(
         .uncertain());
     }
     let calls = acc.tool_calls();
+    let (reported_model, aux_models) = acc.models.finish();
     let outcome = TurnOutcome {
         output: acc.text,
         native_thread_id: None,
@@ -1664,8 +1666,9 @@ async fn stream_turn(
         reported_cost_micros: acc.cost,
         headers,
         usage_id: acc.usage_id,
-        model: acc.model,
-        aux_models: Vec::new(),
+        model: reported_model,
+        launched_model: model,
+        aux_models,
         usage_reported: Some(acc.reported),
         usage_from_session_log: false,
         // One HTTP completion; the tool loop counts its own.
@@ -1962,6 +1965,8 @@ impl HttpApiDriver {
         let mut usage = TokenUsage::default();
         let mut cost: Option<i64> = None;
         let mut reported = crate::driver::UsageReported::default();
+        let mut models = crate::driver::TurnModelTracker::default();
+        let launched_model = requested_model(&first);
         let mut tool_activity = false;
         let mut plan = Some(first);
         for round in 0..budget {
@@ -1990,11 +1995,16 @@ impl HttpApiDriver {
             if let Some(r) = outcome.usage_reported {
                 reported = reported.union(r);
             }
+            models.merge(outcome.model.as_deref(), &outcome.aux_models);
             exec.sink.on_event(TurnEvent::UsageUpdated(usage));
             let Some(tools) = host.as_mut().filter(|_| !calls.is_empty() && !last) else {
+                let (primary_model, aux_models) = models.finish();
                 outcome.usage = usage;
                 outcome.reported_cost_micros = cost;
                 outcome.usage_reported = Some(reported);
+                outcome.model = primary_model;
+                outcome.launched_model = launched_model.or(outcome.launched_model);
+                outcome.aux_models = aux_models;
                 outcome.single_request = round == 0;
                 outcome.tool_activity = tool_activity;
                 return Ok(outcome);
