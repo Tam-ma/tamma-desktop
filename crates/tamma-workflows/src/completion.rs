@@ -3469,17 +3469,19 @@ impl Workflows {
 }
 
 impl AskInputs {
-    /// Both paths run the same read. The opportunistic early review read returns `None` on an
-    /// unreadable reply so the synchronous pre-merge check can retry; the pre-merge gate itself
-    /// (`fail_closed_on_unreadable = true`) fails closed on any unreadable or malformed reply so
-    /// nothing merges unverified.
+    /// Both paths run the same read. When the chat model returns no JSON object (e.g. an error
+    /// or plain prose from an unconfigured stub), returns `None` so the authoritative post-merge
+    /// completion check still runs (matching #780). Whenever a JSON assessment *is* returned,
+    /// malformed item fields are kept as not-done items alongside valid siblings, and any
+    /// malformed top-level JSON assessment fails closed at the synchronous pre-merge gate
+    /// (`fail_closed_on_malformed_json = true`) so nothing merges unverified.
     fn asked_before_merge(
         &self,
         workflows: &Workflows,
         git: &tamma_git::Git,
         chat: &dyn ChatModel,
         mut request: ChatRequest,
-        fail_closed_on_unreadable: bool,
+        fail_closed_on_malformed_json: bool,
     ) -> Option<AskRead> {
         let diff = git
             .cmd(&self.repo)
@@ -3514,7 +3516,13 @@ impl AskInputs {
         }
         let data = tamma_core::redact::redact(&data.to_string());
         request.prompt = format!("{PREMERGE_ASK_PROMPT}{data}");
-        let reply = chat.reply(&request);
+        let Ok(reply) = chat.reply(&request) else {
+            return None;
+        };
+        if !reply.tool_calls.is_empty() {
+            return None;
+        }
+        let raw_json = crate::ports::extract_json_object(&reply.text)?;
         #[derive(Deserialize)]
         struct Assessment {
             sources: Vec<Vec<Item>>,
@@ -3523,11 +3531,17 @@ impl AskInputs {
             #[serde(default, deserialize_with = "deserialize_opt_bool_vec")]
             tasks: Option<Vec<bool>>,
         }
-        let assessment = match read_reply::<Assessment>(reply) {
+        let assessment = match serde_json::from_value::<Assessment>(raw_json) {
             Ok(a) => a,
-            Err(cause) => {
-                return fail_closed_on_unreadable.then(|| AskRead {
-                    check: Check::new(DoneGate::AskCompleted, Err(not_verified(&cause, &asked))),
+            Err(_) => {
+                return fail_closed_on_malformed_json.then(|| AskRead {
+                    check: Check::new(
+                        DoneGate::AskCompleted,
+                        Err(not_verified(
+                            "Tamma's completion check reply could not be read.",
+                            &asked,
+                        )),
+                    ),
                     reuse: None,
                 });
             }
@@ -3539,10 +3553,10 @@ impl AskInputs {
                 judge_outside_only_item(workflows, chat, &request, idx, item, &diff_summary)
             });
         if verdict.is_err() && items.is_empty() {
-            // The reply didn't fit the requests: during the opportunistic review read return None
-            // so the pre-merge gate retries; at the pre-merge gate itself fail closed so nothing
-            // merges unverified.
-            return fail_closed_on_unreadable.then(|| AskRead {
+            // The JSON reply didn't fit the requests (e.g. empty or wrong number of source lists):
+            // during the opportunistic review read return None so pre-merge retries; at the
+            // pre-merge gate itself fail closed so nothing merges unverified.
+            return fail_closed_on_malformed_json.then(|| AskRead {
                 check: Check::new(DoneGate::AskCompleted, verdict),
                 reuse: None,
             });

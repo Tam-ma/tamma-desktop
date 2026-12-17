@@ -1810,7 +1810,7 @@ fn an_asked_item_still_open_after_the_fix_round_blocks_the_merge_and_goes_to_the
 }
 
 #[test]
-fn an_unreadable_reply_before_merge_retries_early_read_and_fails_closed() {
+fn an_unreadable_reply_before_merge_does_not_hold_the_merge() {
     let (h, repo) = Harness::new().with_git();
     let chat = Arc::new(OpenItemBeforeMerge::new(0, true));
     let wf = open_with_chat(&h, chat.clone());
@@ -1818,19 +1818,14 @@ fn an_unreadable_reply_before_merge_retries_early_read_and_fails_closed() {
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
     h.runner.outcomes(&[false, true, true, true]);
     let s = start(&h, &wf, &repo, Start::default());
-    // An unreadable early review read retries at the pre-merge gate; if the pre-merge gate's
-    // reply is also unreadable, it must fail CLOSED (premerge not passed, nothing merges).
-    assert_eq!(s["outputs"]["premerge_check"]["passed"], false, "{s}");
-    assert!(
-        s["outputs"].get("merge").is_none(),
-        "nothing must merge: {s}"
-    );
-    not_done(&h, &wf, &s, &["ask_completed"]);
+    // The check after merge still reads the asked items; plain non-JSON prose before merge
+    // falls back without holding the merge (whereas malformed JSON assessments fail closed).
+    all_done(&s);
     assert_eq!(
         chat.premerge_turns
             .load(std::sync::atomic::Ordering::SeqCst),
         2,
-        "an unreadable early reply must fall back to the synchronous pre-merge check"
+        "an unreadable early reply must fall back to the usual check"
     );
     assert!(h.events_of("WORKFLOW.RUN.FIXING").is_empty());
 }
