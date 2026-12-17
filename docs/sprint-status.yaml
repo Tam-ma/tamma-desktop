@@ -139,9 +139,10 @@ development_status:
 
   # ── Epic D13: Model-First Routing & Reliable Model Discovery ──
   epic-D13: in-planning
-  D13-1-canonical-model-identity: drafted                    # CanonicalModelId (vendor/family/version) + variant separation & mapping table [P0]
-  D13-2-per-driver-model-discovery: drafted                  # Reliable discovery per driver (claude/codex/agy/opencode/acp/openrouter) + fixtures [P0]
-  D13-3-scheduled-refresh-and-failure-visibility: drafted    # Background TTL+backoff refresh scheduler, failure events & loud UI badges [P0]
-  D13-4-model-routing-resolver-and-prefill: drafted          # 3-list ModelRoutingConfig, pure ProviderChain resolver, pre-fill & auto-update [P0]
-  D13-5-chain-migration-and-hub-ipc: drafted                 # One-time legacy chain migration, Hub wiring, RPCs & DCB events [P0]
-  D13-6-desktop-settings-ui: drafted                         # Svelte Settings UI for role model order, company account order & third-party order [P0]
+  D13-1-canonical-model-identity: drafted                      # CanonicalModelId (exact-ID first, vendor/family/version, local/unknown namespacing) [P0]
+  D13-2-per-driver-model-discovery: drafted                    # Reliable verified discovery per driver (all drivers incl. Cursor/Gemini) + fixtures [P0]
+  D13-3-scheduled-refresh-and-failure-visibility: drafted      # 5m scheduler, unified 6h TTL + 5m/15m/60m backoff, failure events & loud UI badges [P0]
+  D13-4-model-routing-resolver-and-prefill: drafted            # 3-list ModelRoutingConfig, pure bounded resolver (1-64), verified pre-fill [P0]
+  D13-5-runtime-failover-and-reviewer-independence: drafted    # Model-first hub failover (per-model quotas), context checks & canonical reviewer independence [P0]
+  D13-6-chain-migration-and-hub-ipc: drafted                   # Legacy chain migration (primary+secondary+restrictions), flat-writer updates & Desktop-only IPC [P0]
+  D13-7-desktop-settings-ui: drafted                           # Svelte Settings UI for role model order, company account order & third-party provider order [P0]

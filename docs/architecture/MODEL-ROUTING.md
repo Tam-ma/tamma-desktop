@@ -2,34 +2,40 @@
 
 **Status:** Proposed design (pending owner review)  
 **Owner:** Epic D13  
-**Related:** [Model routing spec](../spec/MODEL-ROUTING.md) · [Multi-account providers & failover](./MULTI-ACCOUNT-PROVIDERS-AND-FAILOVER.md) · [Epic D13 plan](../stories/epic-D13/README.md)
+**Related:** [Product spec](../spec/MODEL-ROUTING.md) · [Multi-account providers & failover](./MULTI-ACCOUNT-PROVIDERS-AND-FAILOVER.md) · [Epic D13 plan](../stories/epic-D13/README.md)
 
 ## 1. Overview
 
-TammaDesktop's turn runtime, admission checks, quota failover, and context handoff already operate on a flat `ProviderChain` (`Vec<ChainEntry>` of `(instance_id, model)` pairs) in [`crates/tamma-providers/src/chains.rs`](../../crates/tamma-providers/src/chains.rs).
+TammaDesktop's turn admission and failover use a flat `ProviderChain` (`Vec<ChainEntry>` of `(instance_id, model)` pairs) in [`crates/tamma-providers/src/chains.rs`](../../crates/tamma-providers/src/chains.rs).
 
-Instead of storing and editing flat `(instance_id, model)` lists per role, we introduce a higher-level configuration (`ModelRoutingConfig`) with three small lists:
+We replace hand-edited flat role chains with `ModelRoutingConfig`, which stores three small lists:
 
-1. **Role model order:** `role -> [CanonicalModel]`
-2. **Native company account order:** `company (vendor) -> [ProviderInstanceId]`
-3. **Third-party provider order:** `[ProviderInstanceId]`
+1. **Role model order:** `role -> [canonical_model_slug]`
+2. **Native company & provider account orders:** `provider_group -> [ProviderInstanceId]` (one ordered list per native company, plus an ordered account list inside each multi-account third-party provider)
+3. **Third-party provider order:** `[ThirdPartyProviderKey]` (ordered by **provider**, not individual account)
 
-A pure resolver combines these three lists with each account's discovered model catalog to derive the flat `ProviderChain` that `chains::evaluate`, `ProviderHub::select`, and turn execution already consume. The runtime execution loop barely changes.
+A pure resolver derives the flat `ProviderChain` (plus warnings and per-model breakdowns) from these three lists and each account's **verified** model catalog.
+
+**Runtime changes required:** Deriving a flat `ProviderChain` alone is **not** sufficient. Four targeted runtime updates are required in `tamma-providers` and `tammad`:
+- **`hub.rs` (`preferred()` at lines 3019–3064):** Group same-company subscriptions **within each canonical model slice**, never across models, so a later model on a hybrid provider (e.g., Antigravity Neon) never jumps ahead of a remaining account for an earlier model (e.g., OpenCode Opus).
+- **`hub.rs` (`StateOracle::context_needed` at lines 1439, 3310):** Do not treat auto-derived `(account, model)` pairs as explicitly hand-picked pairs that bypass context-window checks.
+- **`roles.rs` (`class_of` at lines 606–619 and `reviewer_order` at lines 801–841):** Judge reviewer independence by canonical model and model vendor (not `driver.vendor()`), and do not inject unranked models when routing via `ModelRoutingConfig`.
+- **`tammad/src/ipc/governance.rs` (lines 324–328):** Gate new mutating routing RPCs as Desktop-session-only, matching `provider.roles.set`.
 
 ```text
-  Discovered catalogs (per account, refreshed on add/login/startup/schedule)
+  Verified per-account catalogs (refreshed on add / login / startup / 5m schedule)
           │
           ▼
-  Canonical Model Index   (raw provider model id ──▶ vendor + family + version + variant)
+  Canonical Model Index   (exact-ID first; vendor + family + version; variant separated)
           │
-          ├── Role model order         (role ──▶ [canonical model])
-          ├── Company account order    (vendor ──▶ [instance_id])
-          └── Third-party order        ([instance_id])
+          ├── Role model order             (role ──▶ [canonical_slug])
+          ├── Company/provider accounts    (company/provider ──▶ [instance_id])
+          └── Third-party provider order   ([provider_key])
           │
-          ▼  (pure function: resolve_role_chain)
-  Derived ProviderChain (flat Vec<ChainEntry>) + Vec<RoutingWarning>
+          ▼  (pure function: resolve_role_chain; 1..=64 bounded)
+  Derived ProviderChain + Vec<RoutingWarning> + Vec<ModelAccountBreakdown>
           │
-          ▼  (unchanged runtime)
+          ▼  (updated hub.rs model-first preferred(), context checks & canonical reviewer independence)
   chains::evaluate ──▶ ProviderHub::select ──▶ failover / handoff / turn dispatch
 ```
 
@@ -37,34 +43,31 @@ A pure resolver combines these three lists with each account's discovered model 
 
 ## 2. Canonical Model Identity and Mapping Table
 
-### 2.1 Why a Canonical Identity Is Needed
-
-Each driver formats model IDs differently. Today, `pricing::normalize_model` (`crates/tamma-providers/src/pricing.rs`) only strips provider prefixes, `[1m]`, dates, and `-latest`, while `roles::same_model` (`crates/tamma-providers/src/roles.rs`) uses substring matching. Neither preserves structured `(vendor, family, version)` identity or separates effort/variant suffixes cleanly for reverse lookup back to a provider's wire ID.
-
-### 2.2 Data Model (`crates/tamma-providers/src/canonical_model.rs`)
+### 2.1 Data Model (`crates/tamma-providers/src/canonical_model.rs`)
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CanonicalModelId {
-    /// Owning model vendor / native company (e.g. "anthropic", "openai", "google", "moonshot", "zhipu", "local").
+    /// Owning model vendor / native company ("anthropic", "openai", "google", "moonshot", "zhipu", "local", ...).
     pub vendor: String,
-    /// Model family within the vendor (e.g. "claude-opus", "claude-sonnet", "gpt-sol", "gemini-neon", "kimi-k").
+    /// Model family within the vendor (e.g. "claude-opus", "gpt-sol", "gemini-neon", "kimi-k").
     pub family: String,
-    /// Normalized version string when present (e.g. "5.5", "6.2", "4", "3.1-pro", "5.3").
+    /// Normalized version string when present (e.g. "5.5", "6.2", "4", "3.1-pro").
     pub version: Option<String>,
-    /// Stable canonical slug used in storage, UI keys, and pricing lookups (e.g. "claude-opus-5-5", "gemini-4-neon").
+    /// Stable canonical key used in storage, UI, and lookup.
+    /// - Shipped table model: exact table `model` (e.g. "claude-opus-5-5", "gpt-5.1-codex-max").
+    /// - Local model: always namespaced "local:<normalized_base>" (e.g. "local:qwen2.5:7b").
+    /// - Unknown hosted model: namespaced "<vendor>:<normalized_base>" (e.g. "deepseek:deepseek-r2").
     pub slug: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelVariant {
-    /// Reasoning effort suffix when encoded in the provider model ID.
-    pub effort: Option<ReasoningEffort>, // minimal | low | medium | high | xhigh | max
-    /// Optional context tag (e.g. "1m" from "[1m]").
+    /// Effort suffix when encoded in the provider wire ID ("minimal" | "low" | "medium" | "high" | "xhigh" | "max").
+    pub effort: Option<String>,
+    /// Context window tag stripped from brackets (e.g. "1m" from "[1m]").
     pub context_tag: Option<String>,
-    /// Optional speed/mode tag (e.g. "highspeed", "fast").
-    pub mode_tag: Option<String>,
-    /// Optional release date suffix stripped during normalization (e.g. "20250929").
+    /// Release date suffix stripped during normalization (e.g. "20250929", "2026-09-01").
     pub release_date: Option<String>,
 }
 
@@ -72,339 +75,355 @@ pub struct ModelVariant {
 pub struct ParsedModel {
     pub canonical: CanonicalModelId,
     pub variant: ModelVariant,
-    /// Exact provider-native ID to send on turn dispatch (e.g. "opencode/claude-opus-5-5").
+    /// Exact provider-native ID sent to the driver on turn dispatch.
     pub provider_id: String,
 }
 ```
 
-### 2.3 Normalization Pipeline
+### 2.2 Normalization Pipeline (Exact-ID First; Never Merge Distinct Priced Models)
 
-Given `(raw_model_id, account_driver)` and the shipped `Pricing` + `aliases.json` table:
+Signature: `parse_model(raw_id: &str, account: &ProviderInstance, pricing: &Pricing) -> ParsedModel` (takes `&ProviderInstance` so `suggestions::local_endpoint(account)` — `suggestions.rs:452` — checks both `DriverFamily::LocalInference` and loopback/private `config.base_url` hosts!).
 
-1. **Trim & lowercase** a working copy; keep original `raw_model_id` as `provider_id`.
-2. **Extract context tag:** strip `[1m]` (or `[<tag>]`) into `variant.context_tag`.
-3. **Strip routing prefix:** split on the last `/` (e.g. `opencode/claude-opus-5-5` → prefix `opencode`, base `claude-opus-5-5`; `openrouter/anthropic/claude-opus-5-5` → prefix `anthropic`, base `claude-opus-5-5`). Remember the prefix as a vendor hint for unknown models.
-4. **Extract trailing variant/effort suffixes** (in order, repeating if stacked):
-   - Effort: `-xhigh`, `-max`, `-high`, `-medium`, `-low`, `-minimal` → `variant.effort`
-   - Mode: `-highspeed` (only when not a distinct priced model, or preserved as variant)
-   - Release date / tag: `-YYYYMMDD`, `-YYYY-MM-DD`, `-latest` → `variant.release_date`
-5. **Resolve aliases via shipped table** (`pricing/prices.json` + `pricing/aliases.json`):
-   - `opus` → `claude-opus-5-5`
-   - `sonnet` → `claude-sonnet-5-5`
-   - `haiku` → `claude-haiku-5-5`
-   - `fable` → `claude-fable-5-2`
-   - `k3` → `kimi-k3`, `k3.1-pro` → `kimi-k3.1-pro`
-6. **Parse `(vendor, family, version)`:**
-   - Known models match the table's `provider` as `vendor` (e.g. `anthropic`, `openai`, `google`, `moonshot`, `zhipu`) and structured `(family, version)` parser rules (`claude-<tier>-<ver>`, `gpt-<ver>-<line>`, `gemini-<ver>-<line>`, `kimi-k<ver>`, `glm-<ver>`).
-   - Unknown hosted models derive `vendor` from known prefixes (`anthropic/`, `openai/`, `google/`, `moonshotai/`, `zhipu/`, `deepseek/`) or the owning driver's `DriverKind::vendor()`, with `family = base_slug`, `version = None`.
-   - Local models (`Ollama`, `LmStudio`, `local_endpoint`) always use `vendor = "local"` and `slug = base_slug` so a local `claude-opus-5-5` never impersonates Anthropic's hosted Claude Opus (consistent with `suggestions.rs:386`).
+1. **Preserve `provider_id`** = `raw_id.trim()`. Lowercase a working copy.
+2. **Local endpoint short-circuit (`suggestions::local_endpoint(account)`):**
+   If the account talks to Ollama, LM Studio, or a loopback/private `config.base_url`, or if the raw ID has a `LOCAL_PREFIXES` prefix (`ollama/`, `lmstudio/`, `vllm/`, `mlx/`, …):
+   - Strip only the local runtime prefix (`ollama/`).
+   - Return `vendor = "local"`, `family = base`, `version = None`, `slug = format!("local:{base}")`.
+   - A local `claude-opus-5-5` becomes `local:claude-opus-5-5` and **never** collides with Anthropic's `claude-opus-5-5`.
+3. **Strip context bracket tag (`[1m]`):** capture into `variant.context_tag`.
+4. **Strip provider routing prefix:** split on last `/` (e.g. `opencode/claude-opus-5-5` → prefix `opencode`, `base = "claude-opus-5-5"`; `openrouter/anthropic/claude-opus-5-5` → vendor hint `anthropic`, `base = "claude-opus-5-5"`).
+5. **Exact-ID / alias match FIRST (before stripping ANY suffix):**
+   Look up `base` directly in `pricing.table().models` (exact `model` or `aliases`, matching `pricing.rs:281` `lookup_base`).
+   - If matched, STOP stripping! This guarantees distinct priced models like `gpt-5.1-codex` vs `gpt-5.1-codex-max` (`prices.json:71–72`), `codex-mini-latest`, and `kimi-k3.1-pro-highspeed` are **never** merged.
+6. **Date / `-latest` stripping + re-lookup:**
+   If step 5 did not match, strip trailing `-YYYYMMDD`, `-YYYY-MM-DD`, or `-latest` into `variant.release_date` and re-check the table.
+7. **Effort suffix stripping + re-lookup:**
+   If step 6 did not match, check trailing effort suffixes (`-xhigh`, `-high`, `-medium`, `-low`, `-minimal`; and `-max` **only** when the remaining stem matches a known table model so an unknown `foo-max` model is not mangled). Store into `variant.effort` and re-check the table.
+8. **Build `CanonicalModelId`:**
+   - **Matched in table:** `vendor = row.provider`, `slug = row.model`, `(family, version)` from structured parser rules (`claude-<tier>-<ver>`, `gpt-<ver>-<line>`, `gemini-<ver>-<line>`, `kimi-k<ver>`, `glm-<ver>`, fallback `family = row.model, version = None`).
+   - **Not in table (unknown hosted model):** infer `vendor` from known hosted prefix (`anthropic/`, `openai/`, `google/`, `moonshotai/`, `zhipu/`, `deepseek/`, …) else `account.driver.vendor()`. Use namespaced `slug = format!("{vendor}:{base}")` so unknown models from different vendors never collide.
 
-### 2.4 Mapping Table (Provider Wire ID → Canonical Identity)
+### 2.3 Mapping Table
 
-| Provider / Driver | Raw Wire ID | Canonical `slug` | `vendor` (Native Co.) | `family` | `version` | Extracted `variant` |
+| Driver | Raw Wire ID | Canonical `slug` | `vendor` | `family` | `version` | Extracted `variant` |
 |---|---|---|---|---|---|---|
 | `ClaudeAgent` | `claude-opus-5-5` | `claude-opus-5-5` | `anthropic` | `claude-opus` | `5.5` | none |
 | `ClaudeAgent` | `opus` | `claude-opus-5-5` | `anthropic` | `claude-opus` | `5.5` | none (alias) |
 | `ClaudeAgent` | `claude-opus-5-5[1m]` | `claude-opus-5-5` | `anthropic` | `claude-opus` | `5.5` | `context_tag: 1m` |
-| `ClaudeAgent` | `claude-sonnet-5-5` / `sonnet` | `claude-sonnet-5-5` | `anthropic` | `claude-sonnet` | `5.5` | none |
-| `ClaudeAgent` | `claude-fable-5-2` / `fable` | `claude-fable-5-2` | `anthropic` | `claude-fable` | `5.2` | none |
 | `AnthropicApi` | `claude-opus-5-5-20260801` | `claude-opus-5-5` | `anthropic` | `claude-opus` | `5.5` | `release_date: 20260801` |
 | `Antigravity` | `claude-opus-5-5-high` | `claude-opus-5-5` | `anthropic` | `claude-opus` | `5.5` | `effort: high` |
 | `Antigravity` | `claude-opus-5-5-medium` | `claude-opus-5-5` | `anthropic` | `claude-opus` | `5.5` | `effort: medium` |
 | `Antigravity` | `gemini-4-neon-high` | `gemini-4-neon` | `google` | `gemini-neon` | `4` | `effort: high` |
-| `Antigravity` | `gemini-4-carbon-medium` | `gemini-4-carbon` | `google` | `gemini-carbon` | `4` | `effort: medium` |
 | `Codex` | `gpt-6.2-astra` | `gpt-6.2-astra` | `openai` | `gpt-astra` | `6.2` | none |
-| `Codex` | `gpt-6.2-sol` | `gpt-6.2-sol` | `openai` | `gpt-sol` | `6.2` | none |
-| `OpenAiApi` | `gpt-6.2-sol-2026-09-01` | `gpt-6.2-sol` | `openai` | `gpt-sol` | `6.2` | `release_date: 2026-09-01` |
+| `Codex` | `gpt-5.1-codex` | `gpt-5.1-codex` | `openai` | `gpt-codex` | `5.1` | none (exact) |
+| `Codex` | `gpt-5.1-codex-max` | `gpt-5.1-codex-max` | `openai` | `gpt-codex-max` | `5.1` | none (exact; **not** merged!) |
 | `OpenCode` | `opencode/claude-opus-5-5` | `claude-opus-5-5` | `anthropic` | `claude-opus` | `5.5` | none |
-| `OpenCode` | `anthropic/claude-opus-5-5` | `claude-opus-5-5` | `anthropic` | `claude-opus` | `5.5` | none |
-| `OpenCode` | `google/gemini-4-neon` | `gemini-4-neon` | `google` | `gemini-neon` | `4` | none |
 | `OpenRouter` | `anthropic/claude-opus-5-5` | `claude-opus-5-5` | `anthropic` | `claude-opus` | `5.5` | none |
-| `OpenRouter` | `google/gemini-4-neon` | `gemini-4-neon` | `google` | `gemini-neon` | `4` | none |
 | `AcpRegistry(kimi-code)` | `kimi-code/k3.1-pro` | `kimi-k3.1-pro` | `moonshot` | `kimi-k` | `3.1-pro` | none |
 | `AcpRegistry(glm-acp-agent)` | `glm-4.7` / `zhipu/glm-4.7` | `glm-4.7` | `zhipu` | `glm` | `4.7` | none |
 | `Ollama` | `qwen2.5:7b` | `local:qwen2.5:7b` | `local` | `qwen2.5:7b` | none | none |
+| `OpenAiApi` (`base_url: http://127.0.0.1:8000`) | `claude-opus-5-5` | `local:claude-opus-5-5` | `local` | `claude-opus-5-5` | none | none |
+| `OpenRouter` (unlisted) | `deepseek/deepseek-r2` | `deepseek:deepseek-r2` | `deepseek` | `deepseek-r2` | none | none |
 
-### 2.5 Selecting a Provider Wire ID When Multiple Variants Match
+### 2.4 Selecting a Provider Wire ID When Multiple Variants Match
 
-When one account advertises multiple wire IDs for the same canonical model (for example, Antigravity lists `claude-opus-5-5-medium` and `claude-opus-5-5-high`, or Claude Code lists both `opus` and `claude-opus-5-5`), the resolver selects deterministically:
+When one account offers multiple wire IDs for the same canonical model (e.g., Antigravity offers `claude-opus-5-5-medium` and `claude-opus-5-5-high`, or Claude Code lists `opus` and `claude-opus-5-5`):
 
-1. If the role's model entry specifies a preferred `effort`, pick the matching effort variant if present.
-2. Otherwise prefer a full exact ID without an effort suffix (`claude-opus-5-5`) over a bare alias (`opus`).
-3. If the provider only exposes effort-suffixed IDs (such as Antigravity), pick in preference order: `medium` → `high` → `low` → `xhigh` → `minimal` → first listed (subject to Lawh decision on default effort preference).
-4. Prefer the non-dated ID over a dated snapshot; if only dated snapshots exist, pick the newest date.
+1. Prefer an exact non-dated, non-effort full ID (`claude-opus-5-5`) over a short alias (`opus`).
+2. If the provider only exposes effort-suffixed IDs, pick deterministically: `medium` → `high` → `low` → `xhigh` → `minimal` → first listed.
+3. If only dated snapshots exist, pick the newest date.
 
 ---
 
 ## 3. Model Discovery Audit & Target Design (P0)
 
-### 3.1 Current State Audit (Verified in Source Code)
+### 3.1 Verified Availability vs Suggested / Custom Models
 
-| Driver | Source Location | Current Mechanism | Gaps Found in Audit |
+Today `hub.rs:10752–10813` mixes three unrelated sources into `ProviderInstance.models`:
+- Live discovered models,
+- `known_models(&inst.driver)` fallback suggestions written on discovery failure, and
+- User `custom_models` and `default_model`.
+
+Meanwhile `chains.rs:665` states: *"A built-in catalog is a suggestion, not an account entitlement list."*
+
+We separate them cleanly on `ProviderInstance`:
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogSource {
+    /// Models returned by a live authenticated discovery call for the current credential generation.
+    Live,
+    /// Shipped list for a driver that provides no quiet discovery command (currently Claude Code).
+    Builtin,
+    /// Last live-verified catalog for the same credential generation, retained after a transient refresh failure.
+    CachedStale,
+    /// Discovery failed (or account is not authenticated) and no live catalog exists for this credential generation.
+    Failed,
+    /// Driver explicitly does not support model discovery and has no guaranteed built-in list (Cursor, Gemini CLI).
+    Unsupported,
+}
+```
+
+Fields on `ProviderInstance`:
+- `verified_models: Vec<String>` — populated **only** from a live authenticated discovery call for the current `credential_generation`. Cleared immediately on sign-out or credential replacement.
+- `catalog_source: CatalogSource` — authoritative status (keep `catalog_builtin: bool` synchronized for backward compatibility).
+- `custom_models: Vec<String>` and `default_model: Option<String>` — kept separate from `verified_models`; never mixed into live discovery results.
+- `discovered_at_ms: Option<i64>` (last successful discovery), `last_discovery_attempt_ms: Option<i64>`, `discovery_error: Option<String>`, `discovery_failure_kind: Option<String>`, `consecutive_discovery_failures: u32`.
+- Legacy `models: Vec<String>` stays populated as a read-only projection (`verified_models`, or built-in list when `Builtin`, plus `custom_models`/`default_model`) for existing UI/IPC readers, while routing and pre-fill inspect `catalog_source` and `verified_models` directly.
+
+### 3.2 Per-Driver Audit & Testable Outcomes
+
+| Driver | Source Location | Discovery Mechanism | Expected Testable Outcomes |
 |---|---|---|---|
-| **Claude (`claudeAgent`)** | `drivers/claude.rs:1651` | Returns hardcoded `MODEL_ALIASES` (`catalog_is_builtin() == true`). No quiet CLI model-list subcommand exists. | Does not learn newly released models reported by live completed turns (`actualModel`). |
-| **Codex (`codex`)** | `drivers/codex.rs:2297` | Paged `model/list` RPC on `codex app-server` (up to 8 pages). | Returns `Ok(vec![])` if response has no recognized model keys instead of an explicit parse/empty error. Needs fixture tests covering multi-page responses, empty responses, and auth failure. |
-| **Antigravity (`antigravity`)** | `drivers/acp.rs:1796` | Runs `agy models` (tab-separated) for default account; falls back to ACP `initialize` (`_meta.models`) then `session/new` (`configOptions` / `availableModels` + grace window). | If `agy models` fails or outputs an unexpected format, it silently falls through without preserving the failure reason. Separate accounts (`needs_file_sign_in`) skip `agy models`. Needs fixtures for both `agy models` (with Opus + Neon effort variants) and ACP `session/new`. |
-| **OpenCode (`opencode`)** | `drivers/extra_harnesses.rs:1619` | Runs `opencode models`, keeps lines containing `/`. | Exits 0 with header/unrecognized lines or empty stdout → returns `Ok(vec![])` silently. Non-zero exit maps everything to `Unavailable` instead of distinguishing auth failure vs missing binary vs parse error. Needs fixtures. |
-| **ACP Registry (`acpRegistry:kimi-code`, `acpRegistry:glm-acp-agent`, etc.)** | `drivers/acp.rs:1796`, `probers.rs:450` | ACP `initialize` (`_meta.models`) → `session/new` (`configOptions` category `model`, or `models.availableModels`) + `settled_models` grace wait. | Good foundation; needs fixture coverage per real registry agent (`kimi-code`, `glm-acp-agent`), explicit parse error distinction vs `Unsupported`, and verification that `kimi-code/kimi-for-coding` routing aliases don't hide real model IDs. |
-| **HTTP APIs (`openrouter`, `anthropicApi`, `openaiApi`, `ollama`, `lmstudio`)** | `drivers/http_api.rs:2207` | `GET /v1/models` (`data[].id`) or Ollama `GET /api/tags` (`models[].name`). | If HTTP 200 returns JSON missing the expected array key (`data`/`models`), `catalog_ids` silently returns `vec![]` instead of a parse error. `MAX_CATALOG_MODELS = 500` in `hub.rs:10178` truncates OpenRouter's large catalog in arbitrary order, risking dropping frontier models. |
-| **Pi (`pi`)** | `drivers/extra_harnesses.rs:1619` | Runs `pi --list-models`, parses via `detect::pi_models`. | Already distinguishes empty (`AuthExpired`) and unparseable (`Unknown`); add fixture tests. |
-| **Cursor / Gemini CLI (`cursor`, `gemini`)** | `drivers/extra_harnesses.rs:1623` | Returns `Unsupported("no model catalog command")`, falls back to `known_models`. | Document clearly as `catalog_source: "builtin"` or `unsupported` with no silent empty list; audit if `gemini` or `cursor-agent` exposes a quiet list flag. |
+| **Claude (`claudeAgent`)** | `drivers/claude.rs:1651` | Shipped `MODEL_ALIASES` (CLI has no quiet list command). | Returns `catalog_source = Builtin` with full model IDs (`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-2`) and aliases. Never reports a fake live failure; requires `known_signed_in` before pre-fill/routing uses it. |
+| **Codex (`codex`)** | `drivers/codex.rs:2297` | Paged `model/list` RPC on `codex app-server` (up to 8 pages). | Valid multi-page JSON → `Live`; empty/no valid IDs → `Err(Empty)`; malformed JSON → `Err(ParseFailed)`; unauthenticated → `Err(AuthExpired)`; missing binary → `Err(Unavailable)`. |
+| **Antigravity (`antigravity`)** | `drivers/acp.rs:1796` | Default account: `agy models` (tab-separated) → fallback ACP `initialize`/`session/new`. Separate account (`needs_file_sign_in`): ACP `initialize`/`session/new` (`configOptions`/`availableModels` + grace window). | Valid `agy models` (with Opus + Neon variants) or ACP session → `Live`; both fail or parse zero IDs → `Err` preserving specific failure kind (never silent empty). |
+| **OpenCode (`opencode`)** | `drivers/extra_harnesses.rs:1619` | `opencode models` stdout (`provider/model` lines). | Valid lines → `Live`; empty or header-only stdout → `Err(Empty/ParseFailed)`; auth stderr → `Err(AuthExpired)`; non-zero exit / missing binary → `Err(Unavailable)`. |
+| **ACP Registry (`kimi-code`, `glm-acp-agent`, …)** | `drivers/acp.rs:1796`, `probers.rs:450` | ACP `initialize` `_meta.models` → `session/new` (`configOptions` category `model` or `models.availableModels`) + `settled_models` grace wait. | Valid session models → `Live`; empty session → `Err(Unsupported/Empty)`; auth error → `Err(AuthExpired)`; malformed frame → `Err(ParseFailed)`. |
+| **OpenRouter, Anthropic API, OpenAI API, Ollama, LM Studio** | `drivers/http_api.rs:2207` | `GET /v1/models` (`data[].id`) or Ollama `GET /api/tags` (`models[].name`). | Valid array → `Live`; HTTP 200 missing expected array key → `Err(ParseFailed)`; empty array → `Err(Empty)`; HTTP 401/403 → `Err(AuthExpired)`; HTTP 429 → `Err(RateLimited)`. |
+| **Pi (`pi`)** | `drivers/extra_harnesses.rs:1619` | `pi --list-models` parsed via `detect::pi_models`. | Valid → `Live`; empty → `Err(AuthExpired)`; unparseable → `Err(ParseFailed)`. |
+| **Cursor (`cursor`) & Gemini CLI (`gemini`)** | `drivers/extra_harnesses.rs:1623` | Currently no quiet CLI list command. | Returns `Err(Unsupported)` loudly → `catalog_source = Unsupported`, `discovery_error = "the tool does not provide a model list"`. Never stored as a silent empty `Live` catalog; user-entered `custom_models` / `default_model` still work explicitly. |
 
-### 3.2 Target Discovery Rules (No Silent Empty Lists)
+### 3.3 Large Catalog Cap (`MAX_CATALOG_MODELS = 500`)
 
-1. **Strict driver contract:** `discover_models` must return `Err(ProviderError)` whenever:
-   - the command/endpoint fails (classified as `AuthExpired`, `Unavailable`, `RateLimited`, `CannotRun`, `Unsupported`),
-   - the response body or stdout cannot be parsed (`ErrorKind::Unknown` with a sanitized parse failure code),
-   - the parsed list contains zero valid model IDs (`DiscoveryFailure::Empty`).
-2. **Catalog source tracking on `ProviderInstance`:**
-   Replace ambiguous `catalog_builtin: bool` semantics (while keeping `catalog_builtin` serialized for backwards compatibility) with explicit metadata:
-   - `catalog_source`: `"live" | "builtin" | "cached_stale" | "failed"`
-   - `last_discovery_attempt_ms: Option<i64>`
-   - `discovered_at_ms: Option<i64>` (last **successful** discovery)
-   - `discovery_error: Option<String>` (plain-English Tamma message, never raw stderr/paths/tokens)
-   - `discovery_failure_kind: Option<String>` (`empty`, `parse_failed`, `auth_expired`, `unavailable`, `rate_limited`, `cannot_run`, `unsupported`, `not_prepared`)
-   - `consecutive_discovery_failures: u32` (drives retry backoff)
-3. **Retention on transient failure:**
-   When a live refresh fails for an account that already has a prior live catalog (`discovered_at_ms.is_some() && !models.is_empty()`), Tamma keeps the prior `models`, sets `catalog_source = "cached_stale"`, records `discovery_error`, and emits `PROVIDER.ACCOUNT.MODELS_DISCOVERY_FAILED`. An account never silently drops to an empty catalog on a transient network or CLI hiccup.
-4. **OpenRouter & large catalogs (`MAX_CATALOG_MODELS`):**
-   Before applying the 500-model cap in `sanitize_catalog`, prioritize: (a) models currently referenced by any role or `custom_models`/`default_model`, (b) models recognized in the shipped price/suggestion tables, then (c) remaining discovered models in provider order.
-5. **Passive model learning for built-in catalogs (Claude Code):**
-   When a completed turn reports an `actualModel` (`PROVIDER_RUN.FINISH.SUCCEEDED`) on a `builtin`-catalog account (such as Claude Code), and it passes `safe_model_metadata`, append it to the account's learned catalog so newly released Claude models appear automatically without a paid probe.
+Before truncating `sanitize_catalog` at `MAX_CATALOG_MODELS = 500` (`hub.rs:10178`), prioritize entries in this order:
+1. Models referenced in any role in `ModelRoutingConfig.role_models`, `default_model`, or `custom_models`.
+2. Models matched by `pricing/prices.json` or `roles/suggestions.json`.
+3. Remaining discovered models in provider order.
 
-### 3.3 When Discovery Runs
+This guarantees OpenRouter's 500+ model list never drops Anthropic/OpenAI/Google frontier models.
 
-| Trigger | Where | Behavior |
-|---|---|---|
-| **Account added** | `ProviderHub::register` | Spawns background discovery immediately (non-blocking registration, already tested in `account_models.rs`). Triggers routing auto-update on completion. |
-| **Sign-in completed / auth transition** | `ProviderHub::login` / `detect` | Triggers immediate refresh when auth transitions to authenticated. |
-| **Daemon startup** | `tammad/src/daemon.rs:1345` (`refresh_stale_catalogs`) | Refreshes enabled accounts with empty catalog, prior discovery error, or `age >= 6h`. |
-| **Scheduled background loop (NEW)** | `tammad/src/daemon.rs` | Periodic Tokio interval (every 15 minutes) calling `hub.refresh_due_catalogs()`. Refreshes healthy accounts past 6h TTL and failed accounts using exponential backoff (`5m → 15m → 60m`, capped at `60m`). Respects daemon shutdown cancellation token and per-account `catalog_locks`. |
-| **Manual user action** | `provider.account.models.refresh` (single) and `provider.accounts.models.refresh_all` (all) | Forces immediate refresh regardless of TTL, serialized via `catalog_locks`. |
+### 3.4 Schedule, TTL, and Backoff (Consistent Cadence)
+
+- **Unified healthy TTL:** `CATALOG_TTL_MS = 6 * 60 * 60 * 1000` (6 hours), used identically by startup `refresh_stale_catalogs()` (`hub.rs:10674`, updated from 24h; `account_models.rs:56` test updated accordingly) and the background scheduler.
+- **Scheduler wake interval:** **5 minutes** in `tammad/src/daemon.rs` (cancellable on daemon shutdown), calling `hub.refresh_due_catalogs()` on a blocking thread.
+- **Failure retry backoff:** `consecutive_discovery_failures`: 1 → **5m**, 2 → **15m**, ≥3 → **60m** (matches the 5-minute scheduler tick with zero conflict; resets to `0` on next success).
+- **Triggers:**
+  1. Account added (`register`) — non-blocking background refresh.
+  2. Sign-in completed / auth transition (`login`, `detect`) — immediate refresh.
+  3. Daemon startup — `refresh_stale_catalogs()`.
+  4. Background 5-minute tick — `refresh_due_catalogs()`.
+  5. Manual user refresh — single (`provider.account.models.refresh`) or bulk (`provider.accounts.models.refresh_all`).
 
 ---
 
 ## 4. Data Shape and Storage
 
-All provider state continues to live in `TAMMA_HOME/providers/state.json` (atomically persisted via `persist::write_atomic` under `ProviderHub`'s lock, matching `hub.rs:5`).
-
-### 4.1 `ModelRoutingConfig` (Stored inside `HubState` alongside `chains: ChainConfig`)
+Stored inside `HubState` in `TAMMA_HOME/providers/state.json` (atomic writes under `ProviderHub`'s mutex; `#[serde(default)]` for seamless loading of existing state files).
 
 ```rust
+/// Identifies a native company ("anthropic", "openai", "google", "moonshot", "zhipu", "local")
+/// or a third-party provider ("opencode", "antigravity", "openrouter", "orca-router", "pi", "cursor", ...).
+pub type ProviderGroupKey = String;
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelRoutingConfig {
-    /// Schema version (1 for initial 3-list model routing).
+    /// Schema version (1 for 3-list model routing).
     #[serde(default)]
     pub version: u32,
-    /// True once one-time migration from legacy flat chains has completed.
+    /// True once one-time migration from legacy flat chains has run.
     #[serde(default)]
     pub migrated: bool,
     /// List 1: per work role (`chat`, `developer`, `tester`, `architect`, `reviewer`, `writer`, `ux_designer`, `lead`)
-    /// ordered list of canonical models (no accounts).
+    /// ordered list of canonical model slugs (no accounts).
     #[serde(default)]
-    pub role_models: BTreeMap<String, Vec<RoleModelEntry>>,
-    /// List 2: per native company/vendor (`anthropic`, `openai`, `google`, `moonshot`, `zhipu`, `local`, ...)
-    /// ordered list of account instance IDs.
+    pub role_models: BTreeMap<String, Vec<String>>,
+    /// Roles the user has explicitly edited (never auto-modified on later refreshes).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub customized_roles: BTreeSet<String>,
+    /// List 2: account order inside each native company AND inside each multi-account third-party provider
+    /// (keyed by company vendor for native groups, or provider key for third-party providers).
     #[serde(default)]
-    pub company_accounts: BTreeMap<String, Vec<ProviderInstanceId>>,
-    /// List 3: ordered list of accounts that may serve other companies' models
-    /// (dedicated third-party providers + hybrid native providers advertising other vendors' models).
+    pub provider_accounts: BTreeMap<ProviderGroupKey, Vec<ProviderInstanceId>>,
+    /// List 3: ordered list of third-party PROVIDERS (not individual accounts), e.g. ["antigravity", "opencode", "openrouter"].
     #[serde(default)]
-    pub third_party_order: Vec<ProviderInstanceId>,
-    /// Models already offered to each role (canonical slugs), so models explicitly removed by
-    /// the user are never re-added by auto-update on later refreshes.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub role_model_offers: BTreeMap<String, BTreeSet<String>>,
-    /// One-time migration summary notice (cleared once the user dismisses or saves routing).
+    pub third_party_providers: Vec<ProviderGroupKey>,
+    /// One-time migration notice (cleared when dismissed or after saving).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migration_notice: Option<RoutingMigrationNotice>,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RoleModelEntry {
-    /// Canonical model slug (e.g. "claude-opus-5-5", "gemini-4-neon").
-    pub canonical_model: String,
-    /// Optional effort preference (e.g. "high", "medium"); None uses provider default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<ReasoningEffort>,
-}
 ```
 
-### 4.2 Concurrency & Synchronization with `ChainConfig`
+### 4.1 Provider Group Keys & Multi-Account Third-Party Providers
 
-- `ChainConfig.revision` remains the single optimistic-concurrency (CAS) revision for all routing mutations.
-- Whenever `ModelRoutingConfig` or any account's enabled state, registration, removal, or discovered catalog changes, the hub recomputes the derived `ProviderChain` for every work role and stores/caches it in `ChainConfig.chains` (`desktop-<routing_role>`).
-- Existing `SwitchPolicy` (`mode`, `preemptive_threshold_pct`, `auto_return_on_recovery`, per-role `role_models` allow/deny rules) continues to live on `ChainConfig` and is preserved across every recomputation.
-- **Why keep `ChainConfig.chains` materialized?** Every existing consumer — `ProviderHub::select`, `ProviderHub::simulate`, `ProviderHub::run_turn`, `chains::evaluate`, mobile read views, CLI `tamma accounts` — keeps reading `ChainConfig` with zero breaking changes!
+- **Native company key** for an account with a native driver: `account.driver.vendor()` (`anthropic`, `openai`, `google`, `moonshot`, `zhipu`, `local`).
+- **Third-party provider key** for a multi-vendor driver (`opencode`, `openrouter`, `pi`, `cursor`, future `orca-router`) or a hybrid native driver advertising non-native models (`antigravity`): `account.driver.display_provider()`.
+- Multiple accounts of one third-party provider (for example `opencode-work` and `opencode-personal`) share **one** entry (`"opencode"`) in `third_party_providers`, and their relative order lives in `provider_accounts["opencode"]` = `[opencode-work, opencode-personal]`.
 
 ---
 
-## 5. Pure Resolver: Deriving the Flat `ProviderChain`
+## 5. Pure Resolver & Runtime Failover Design
 
-The resolver lives in a pure module (`crates/tamma-providers/src/model_routing.rs`) with zero I/O, no locks, and deterministic output.
-
-### 5.1 Inputs and Outputs
+### 5.1 Pure Resolver (`crates/tamma-providers/src/model_routing.rs`)
 
 ```rust
 pub struct ResolvedRoleChain {
-    /// Flat (account, model) chain consumed by chains::evaluate and runtime failover.
-    pub chain: ProviderChain,
-    /// Per-model breakdown shown read-only in Settings → Roles.
+    /// None when zero entries are served (never writes an invalid 0-entry ProviderChain).
+    pub chain: Option<ProviderChain>,
+    /// Parallel canonical slug per entry in `chain`, used by runtime model-first failover.
+    pub entry_canonical_models: Vec<String>,
+    /// Read-only per-model account breakdown for Settings → Roles.
     pub model_accounts: Vec<ModelAccountBreakdown>,
-    /// Visible warnings (e.g. model in role served by zero enabled accounts).
+    /// Visible warnings (unserved models, chain truncated at 64, role has zero accounts).
     pub warnings: Vec<RoutingWarning>,
 }
 ```
 
-### 5.2 Resolution Algorithm
+Resolution steps for one `WorkRole`:
 
-For a given `WorkRole`, `ModelRoutingConfig`, `Registry`, `Pricing`, and `SwitchPolicy`:
+1. Build `CatalogIndex` over all live (`state != Removed`), enabled, active accounts:
+   - Only include models from `verified_models` (when `CatalogSource::Live` or `CachedStale`), or `Builtin` catalog (for Claude Code when signed in), or explicit `custom_models`/`default_model` if explicitly added by the user. Never include `Failed`/`Unsupported` fallback guesses or unauthenticated accounts (`InstanceState::AuthRequired`).
+2. For each `canonical_slug` in `routing.role_models[role]`:
+   - Determine `native_vendor` of `canonical_slug`.
+   - **Step A (Native company accounts):** Walk `provider_accounts[native_vendor]` (plus any enabled native accounts of `native_vendor` not yet listed, sorted by `created_at_ms`, `instance_id`). For each account serving `canonical_slug` (variant selected by §2.4), emit `ChainEntry { instance_id, model: provider_id, .. }`. Record `instance_id` in `seen_for_model`.
+   - **Step B (Third-party providers, by provider then account):** Walk `third_party_providers` (plus any other third-party-eligible provider key not yet listed, sorted deterministically). For each provider key `P`, walk `provider_accounts[P]` (plus any unlisted enabled accounts of `P`). Skip accounts already in `seen_for_model`. For each account serving `canonical_slug`, emit `ChainEntry`.
+   - **Step C (Unserved model):** If neither Step A nor Step B emitted an entry, omit from `entries` and push `RoutingWarning::ModelUnserved { role, canonical_model, reason }` (`NoProviderOffers` | `AllServingAccountsDisabled` | `AuthRequired` | `DiscoveryFailed`).
+3. **Respect `chains.rs:335` bounds (1–64 entries):**
+   - If `entries.is_empty()`: return `chain: None` + `RoutingWarning::RoleUnserved { role }`. Never call `ChainConfig::upsert` with 0 entries; remove/mark the role's derived chain unserved so turn admission suspends with an actionable message naming the unserved models.
+   - If `entries.len() > 64`: truncate to the first 64 entries (preserving model and account priority) and emit `RoutingWarning::ChainTruncated { role, total_entries, kept: 64 }`.
+4. Attach the role's preserved `SwitchPolicy` (`mode`, `preemptive_threshold_pct`, `auto_return_on_recovery`, `role_models` allow/deny rules).
 
-1. Build a `CatalogIndex` across all live (`state != Removed`) accounts:
-   - For each account, parse every model in `account.models` (plus `custom_models` and `default_model`) into `ParsedModel` entries indexed by `canonical.slug`.
-   - Classify each account as:
-     - **Native** for `account.driver.vendor()` (except dedicated multi-vendor drivers `OpenCode`, `OpenRouter`, `Pi`, `Cursor`, which are never native to Anthropic/OpenAI/Google/Moonshot/Zhipu).
-     - **Third-party eligible** if the driver is a multi-vendor provider OR if its discovered catalog contains at least one model whose `canonical.vendor != account.driver.vendor()` (for example, Antigravity advertising `claude-opus-5-5-high`).
-2. Iterate through `routing.role_models[work_role.id]` in order. For each `RoleModelEntry { canonical_model, effort }`:
-   - Determine the model's owning `native_vendor` (from `CanonicalModelId::vendor`).
-   - **Step A — Native accounts first:**
-     Walk `routing.company_accounts[native_vendor]`, followed by any enabled native accounts of `native_vendor` not yet listed (sorted deterministically by `created_at_ms`, then `instance_id`).
-     For each enabled, non-removed account that serves `canonical_model` (using §2.5 variant selection):
-     - Emit `ChainEntry { instance_id, model: selected_provider_id, tier: None, allow_roles: vec![], deny_roles: vec![] }`.
-     - Record in `emitted_accounts_for_model`.
-   - **Step B — Third-party providers next:**
-     Walk `routing.third_party_order`, followed by any other enabled third-party-eligible accounts not yet listed (sorted deterministically).
-     For each enabled, non-removed account not already in `emitted_accounts_for_model` that serves `canonical_model`:
-     - Emit `ChainEntry { instance_id, model: selected_provider_id, .. }`.
-   - **Step C — Unserved model handling:**
-     If neither Step A nor Step B emitted any entry for `canonical_model`:
-     - Omit the model from `ProviderChain.entries`.
-     - Push `RoutingWarning::ModelUnserved { role, canonical_model, reason }` where `reason` distinguishes:
-       - `NoProviderOffers` (no configured account lists it),
-       - `AllServingAccountsDisabled` (an account lists it, but is disabled),
-       - `DiscoveryFailed` (a likely provider failed discovery and has no catalog).
-3. Deduplicate `(instance_id, model)` pairs preserving first occurrence (guarding against accidental duplicate model entries in a role).
-4. Attach the role's existing `SwitchPolicy` and return `ResolvedRoleChain`.
+### 5.2 Runtime Failover Update (`crates/tamma-providers/src/hub.rs:3019–3064`)
 
-### 5.3 Concrete Walkthrough
+**Why `hub.rs` must change:** Today `HubState::preferred()` (`hub.rs:3032–3055`) groups all runnable subscription candidates by `inst.driver.vendor()` across the **entire** chain and lifts the entire company group to that company's earliest position.
 
-Suppose the user has:
-- **Claude accounts (native order):** `claude` → `claude-msd` → `claude-Hamza` (all offer `claude-opus-5-5`)
-- **Antigravity (native Google, also offers Opus):** `antigravity` (offers `gemini-4-neon-high`, `claude-opus-5-5-high`)
-- **OpenCode (third-party):** `opencode` (offers `opencode/claude-opus-5-5`, `opencode/gemini-4-neon`)
-- **Third-party order:** `antigravity` → `opencode`
-- **Orchestrator role models:** `claude-opus-5-5` → `gemini-4-neon`
+In a derived model-routing chain:
+1. `(claude, claude-opus-5-5)` — Anthropic
+2. `(claude-msd, claude-opus-5-5)` — Anthropic
+3. `(antigravity, claude-opus-5-5-high)` — Google (hybrid serving Opus)
+4. `(opencode, opencode/claude-opus-5-5)` — OpenCode (serving Opus)
+5. `(antigravity, gemini-4-neon-high)` — Google (native Neon)
+6. `(opencode, opencode/gemini-4-neon)` — OpenCode (serving Neon)
 
-The pure resolver outputs `ProviderChain.entries`:
-1. `(claude, claude-opus-5-5)` — native Anthropic #1
-2. `(claude-msd, claude-opus-5-5)` — native Anthropic #2
-3. `(claude-Hamza, claude-opus-5-5)` — native Anthropic #3
-4. `(antigravity, claude-opus-5-5-high)` — third-party #1 for Opus
-5. `(opencode, opencode/claude-opus-5-5)` — third-party #2 for Opus
-6. `(antigravity, gemini-4-neon-high)` — native Google #1
-7. `(opencode, opencode/gemini-4-neon)` — third-party #2 for Neon (`antigravity` already emitted as native!)
+If `claude` & `claude-msd` are exhausted and `antigravity` hits a model-scoped Opus quota (or threshold on Opus while Neon still has room), today's `preferred()` groups `(antigravity, gemini-4-neon-high)` at position 3 (Google's earliest position) — skipping `(opencode, opencode/opus)` at position 4!
 
-Now trace runtime failover via unchanged `chains::evaluate`:
-- `claude` hits weekly quota → `chains::evaluate` marks entry 1 `QuotaExhausted` → selects entry 2 `claude-msd` (same company, native).
-- `claude-msd` and `claude-Hamza` both hit quota → selects entry 4 `antigravity` (`claude-opus-5-5-high`, third-party for Opus).
-- `antigravity` hits quota on Opus → selects entry 5 `opencode` (`opencode/claude-opus-5-5`).
-- All Opus accounts unavailable → selects entry 6 `antigravity` (`gemini-4-neon-high`).
+**Fix in `HubState::preferred()`:**
+- When evaluating a chain derived from `ModelRoutingConfig`, partition candidates into ordered **canonical-model groups** (all entries for `claude-opus-5-5`, then all entries for `gemini-4-neon`, …).
+- Evaluate each canonical-model group completely in order:
+  - Within a single canonical-model group, keep the existing same-company subscription grouping (so `claude` over threshold defers to sibling `claude-msd` under threshold before falling to third-party `antigravity`/`opencode`, and subscription switching still respects `ActiveSubscriptionHasQuota`).
+  - Only move to the next canonical-model group (`gemini-4-neon`) when **no** runnable/eligible account remains in the current canonical-model group (`claude-opus-5-5`).
+- Per-model quota windows (`u.blocks(Some(&e.model))`, `u.group_out(Some(&e.model), now)` in `chains.rs:708–737`) then exclude `(antigravity, claude-opus-5-5-high)` cleanly, allowing `(opencode, opencode/claude-opus-5-5)` to run next — and `(antigravity, gemini-4-neon-high)` only runs if `opencode` is also unavailable for Opus.
 
-### 5.4 Compatibility with Existing Guards
+### 5.3 Context Window Checks & Standing (`hub.rs:1439, 3310`, `roles.rs:656`)
 
-- **Same-company subscription guard (`chains.rs:586`):** Native subscription accounts of the same company are contiguous at the start of each model's slice. Moving from `claude` to `claude-msd` requires real exhaustion or crossing threshold, exactly as specified in `MULTI-ACCOUNT-PROVIDERS-AND-FAILOVER.md` §0.2.
-- **Weak-model guard (`suggestions.rs:492`):** Weak/local models are never pre-filled or auto-appended into roles; if a user explicitly adds one to a role, `chains::evaluate` and turn routing honor their explicit ranking.
-- **Reviewer independence (`roles.rs:514`):** `same_model` upgrades to compare `CanonicalModelId::slug`, eliminating false positives/negatives across `claude-opus-5-5`, `claude-opus-5-5-high`, and `opencode/claude-opus-5-5`.
+Today `hub.rs:3310` puts every `(instance_id, model)` from `saved_turn_chain` into `StateOracle.chosen`, and `hub.rs:1439` (`context_needed`) skips context-window checks for any entry in `chosen`.
+
+**Fix:**
+- For derived model-routing chains, `StateOracle.chosen` contains **only** explicit per-turn user picks/pins (`manual` at `hub.rs:3317`) — **not** auto-derived `(account, model)` pairs! Context-window checks therefore always run on derived entries, protecting against third-party or misconfigured endpoints with smaller windows.
+- For `roles::standing` (`roles.rs:656`), a derived entry's `named` flag is `true` only if the user explicitly added that canonical model to `role_models` (for a customized role) — never for auto-prefilled models, so weak-model guards stay intact.
+
+### 5.4 Reviewer Independence (`roles.rs:606–619, 801–841`)
+
+Today `roles::class_of` (`roles.rs:606–619`) compares `account.driver.vendor()` before comparing models, so Claude Opus (`driver.vendor() == "anthropic"`) reviewed by Antigravity Opus (`driver.vendor() == "google"`) falsely reports `CrossProvider`! Additionally, `roles::reviewer_order` (`roles.rs:801–841`) can synthesize unranked models from `account.models`.
+
+**Fix:**
+- Upgrade `roles::class_of` and `classify` to parse both author and reviewer models through `canonical_model::parse_model`:
+  - Same `canonical.slug` (e.g., `claude-opus-5-5` via Claude vs `claude-opus-5-5-high` via Antigravity or `opencode/claude-opus-5-5` via OpenCode) → **`FreshSession`**.
+  - Same `canonical.vendor` (e.g., `anthropic`), different `canonical.slug` (e.g., `claude-opus-5-5` vs `claude-fable-5-2`) → **`CrossModel`**.
+  - Different `canonical.vendor` (e.g., `anthropic` vs `openai` or `google`) → **`CrossProvider`**.
+  - Unknown/empty author model → at most **`FreshSession`** (unchanged safety floor).
+- When routing via `ModelRoutingConfig`, `reviewer_order` orders only the entries present in the derived Reviewer chain and **does not** synthesize unranked models from `account.models`. (Exact precedence between Reviewer role model order and independence sorting is an open Lawh choice in §9.)
 
 ---
 
 ## 6. Pre-Fill and Automatic Updates
 
-### 6.1 Pre-Fill Algorithm
+### 6.1 Pre-Fill (Verified, Active, Signed-In Only)
 
-When `routing.role_models` has no saved order for a role (fresh install or reset):
-1. Compute the set of all canonical models offered by at least one enabled, active account (excluding weak models).
-2. Read the role's preferred families from `roles/suggestions.json` (`SuggestionTable::shipped()`).
-3. Keep only models matching a preferred family that are actually offered by an account, in the table's listed/cheapest order.
-4. For `reviewer`, keep the reviewer-independence preference: if multiple models are available, rank a model from a different vendor than `developer`'s #1 model first.
-5. Append remaining offered non-weak canonical models (cheapest or vendor-grouped fallback) only if the role's primary list would otherwise be empty.
-6. Populate `company_accounts` with each company's accounts in registration order, and `third_party_order` with hybrid + multi-vendor accounts in registration order.
+When a role has no saved model order:
+1. Collect eligible accounts: enabled, `InstanceState::Active`, and **authenticated** (`known_signed_in` for subscriptions; valid credential for API accounts if included by Lawh choice; reachable for local).
+2. Collect each eligible account's verified canonical models (`CatalogSource::Live` or `CachedStale`, plus `Builtin` for signed-in Claude Code). Exclude weak models (`suggestions::weak_model`) and `Failed`/`Unsupported` accounts.
+3. Filter `roles/suggestions.json` (`SuggestionTable::shipped()`) for each role to models present in that verified set, preserving table order.
+4. For `reviewer`, if multiple verified models match, place a model whose `canonical.vendor` differs from `developer`'s #1 model first.
+5. Seed `provider_accounts` and `third_party_providers` from configured accounts in registration order.
 
 ### 6.2 Auto-Update Triggers
 
 | Event | Action on `ModelRoutingConfig` |
 |---|---|
-| **Account registered** | Append `instance_id` to `company_accounts[vendor]` (for native drivers) and to `third_party_order` (for multi-vendor drivers). Wait for background discovery to finish before updating role models. |
-| **Account catalog refreshed** | If a native account newly advertises another vendor's model (e.g. Antigravity advertising Opus), append it to `third_party_order` if not already present. For each newly discovered non-weak canonical model `M` matching a role's suitability table and not in `role_model_offers[role]`, append `M` to `role_models[role]` and record `M` in `role_model_offers[role]`. Recompute derived `ProviderChain`s. |
-| **Account removed** | Remove `instance_id` from `company_accounts` and `third_party_order`. Keep `role_models` intact; recompute derived `ProviderChain`s so any newly unserved model emits a `RoutingWarning::ModelUnserved`. |
-| **Account disabled / enabled** | Keep account order in `company_accounts` / `third_party_order` (so re-enabling restores its slot). Recompute derived `ProviderChain`s immediately. |
-| **User edits role models** | Record every currently offered canonical model in `role_model_offers[role]` so models the user removed are never re-added automatically. |
+| **Account registered** | Append to `provider_accounts[group]` and (if multi-vendor) `third_party_providers`. Background discovery runs immediately. |
+| **Catalog refreshed** | If a native account newly verifies a non-native model (e.g., Antigravity verifying Opus), append its provider key to `third_party_providers` if absent. Re-run pre-fill for **uncustomized** roles only (never modify roles in `customized_roles`). Recompute derived chains. |
+| **Account removed** | Remove `instance_id` from `provider_accounts` (and prune empty third-party provider key if no accounts remain). Keep `role_models` intact; recompute derived chains and emit unserved warnings. |
+| **Account enabled / disabled** | Keep order in `provider_accounts`; recompute derived chains immediately. |
+| **User edits a role** | Add role to `customized_roles`. |
 
 ---
 
-## 7. Migration of Existing Saved Chains
+## 7. Migration of Saved Chains & Flat-Ranking Writers
 
-On `ProviderHub::open`, if `!state.routing.migrated` and `!state.chains.chains.is_empty()`:
+### 7.1 One-Time Startup Migration (`ProviderHub::open`)
 
-1. **Derive `company_accounts`:** Walk existing global role chains in canonical role priority (`chat` → `developer` → `architect` → `reviewer` → `tester` → `lead` → `writer` → `ux_designer`). For each entry whose account is native to its model's vendor, record `instance_id` in `company_accounts[vendor]` in first-seen order. Append any remaining live native accounts in registration order.
-2. **Derive `third_party_order`:** Walk the same chains; for each entry whose account serves a model from another vendor (or is a multi-vendor driver), record `instance_id` in `third_party_order` in first-seen order. Append remaining third-party/hybrid accounts.
-3. **Derive `role_models`:** For each `WorkRole`, read its saved primary chain (`desktop-<routing_roles[0]>`). Map each `(instance_id, model)` to its `CanonicalModelId::slug` (if `model` is empty `""`, resolve via `account.default_model`, else the account's first offered model). Deduplicate while keeping first-seen order.
-4. **Seed `role_model_offers`:** Mark all currently offered models as offered for every migrated role so migration never unexpectedly appends new models.
-5. **Preserve policies & project chains:** Keep `SwitchPolicy` (`mode`, `preemptive_threshold_pct`, `auto_return_on_recovery`, `role_models` allow/deny) untouched. Any project-scoped custom chains (`scope.project.is_some()`) remain readable in `ChainConfig.chains` and continue taking precedence when `ChainScope::specificity` selects them.
-6. **Record notice & audit event:** Set `routing.migrated = true`, store a `RoutingMigrationNotice` if any role had empty/unmapped entries or per-role account order differences that were unified into company order, recompute derived global chains, save atomically, and emit `PROVIDER_FAILOVER.MODEL_ROUTING.MIGRATED`.
+When `!state.routing.migrated` and `!state.chains.chains.is_empty()`:
+
+1. **Inspect primary AND secondary chains:** Walk all global saved chains across every `WorkRole` and all of its `routing_roles` (e.g., `developer` covers `implementer`, `debugger`, `repairer`, `devops`; `architect` covers `architect`, `planner`; `reviewer` covers `reviewer`, `security`; `lead` covers `researcher`, `analyst`, `triager`).
+2. **Derive `provider_accounts` and `third_party_providers`:** Record first-seen native accounts per company and first-seen third-party providers (plus per-provider accounts) across chains in priority order (`chat → developer → architect → reviewer → tester → lead → writer → ux_designer`), appending any remaining live accounts.
+3. **Derive `role_models`:** For each `WorkRole`, start from its primary chain (`routing_roles[0]`), mapping each `(instance_id, model)` to its `CanonicalModelId::slug` (resolving empty `""` via `account.default_model` or first verified/built-in model), deduplicating while preserving order. If any secondary routing role had different models or order, record those differences in `migration_notice.adjusted_roles` (and preserve secondary-only models only if noted or unified cleanly).
+4. **Preserve entry restrictions (`allow_roles` / `deny_roles`) & `SwitchPolicy`:**
+   - Translate any entry-level `allow_roles` / `deny_roles` on migrated `ChainEntry`s into the affected role's `SwitchPolicy.role_models` (`allow` / `deny`) so no role restriction is silently dropped.
+   - Keep `SwitchPolicy` (`mode`, `preemptive_threshold_pct`, `auto_return_on_recovery`) verbatim.
+5. **Preserve project/task/phase chains:** Any chain with `scope.project.is_some()`, `scope.task_type.is_some()`, or `scope.phase.is_some()` remains untouched in `ChainConfig.chains` and continues winning via `ChainScope::specificity()` at runtime.
+6. **Mark customized & save atomically:** Add every migrated role to `customized_roles`, set `migrated = true`, persist atomically, and emit `PROVIDER_FAILOVER.MODEL_ROUTING.MIGRATED`.
+
+### 7.2 Updating All Flat-Ranking Writers
+
+All existing code paths that write flat chains must be updated so nothing mutates `ChainConfig.chains` out from under `ModelRoutingConfig`:
+
+- **`crates/tamma-providers/src/hub.rs:7208` (`offer_accounts_locked`):** Replace direct flat `roles::offer_accounts` mutations with `ModelRoutingConfig` auto-updates (recomputing derived chains from `ModelRoutingConfig`).
+- **`apps/desktop/src/lib/settings/rolesPrompt.svelte.ts:166` (`useSuggested`):** Switch from `roles_set` with flat entries to `provider.routing.set` saving the pre-filled model order.
+- **`crates/tamma-cli/src/unattended.rs:406`:** Update unattended setup to accept/save `ModelRoutingConfig` via `provider.routing.set` (and keep `provider.roles.set` either translating cleanly or rejecting stale flat writes once migrated, documented clearly for CLI compatibility).
 
 ---
 
-## 8. IPC & Events
+## 8. IPC, Authorization & DCB Events
 
-### 8.1 JSON-RPC Methods (`crates/tammad/src/ipc/providers.rs`)
+### 8.1 JSON-RPC Methods & Governance (`crates/tammad/src/ipc/`)
 
-- **`provider.routing.get`** (new): Returns `revision`, `role_models`, `company_accounts`, `third_party_order`, per-role `resolved` preview (`model_accounts`, `warnings`), `available_models` (canonical models with serving account lists and cost info), and `migration_notice`.
-- **`provider.routing.set`** (new, CAS on `expected_revision`): Updates any subset of `role_models`, `company_accounts`, `third_party_order`, and per-role `rules` (`allow`/`deny`), recomputes derived chains atomically, persists, and emits events.
-- **`provider.routing.migration.dismiss`** (new): Clears `migration_notice`.
-- **`provider.accounts.models.refresh_all`** (new): Triggers immediate catalog discovery across all enabled accounts.
-- **Backward compatibility:** Existing `provider.roles.get` continues returning the derived flat chains + role metadata for any older CLI/mobile reader. Existing `provider.account.models.refresh` stays unchanged and enriches its response with `catalog_source`, `discovery_error`, and `canonical_models`.
+- **`provider.routing.get`:** Returns `revision`, `role_models`, `customized_roles`, `provider_accounts`, `third_party_providers`, per-role `resolved` (`model_accounts`, `warnings`), `available_models` (verified canonical models + cost info), and `migration_notice`.
+- **`provider.routing.set`** (CAS on `expected_revision`): Updates `role_models`, `provider_accounts`, `third_party_providers`, and/or per-role `rules`; recomputes derived chains atomically.
+- **`provider.routing.migration.dismiss`:** Clears `migration_notice`.
+- **`provider.accounts.models.refresh_all`:** Triggers immediate discovery for all enabled accounts.
+- **Desktop-session-only authorization (`crates/tammad/src/ipc/governance.rs:324–328`):** Add `"provider.routing.set"` and `"provider.routing.migration.dismiss"` to the Desktop-only gate alongside `"provider.roles.set" | "provider.routing.chain.set" | "provider.routing.chain.remove"`, ensuring agents and unauthorized clients can never modify routing.
 
 ### 8.2 DCB Events (`crates/tamma-providers/src/events.rs`)
 
-All event payloads contain only IDs, canonical slugs, counts, and Tamma error codes — never secrets, emails, or machine paths.
+No secrets, emails, or machine paths ever appear in payloads.
 
 | Event Type | Trigger | Key Payload Fields |
 |---|---|---|
-| `PROVIDER.ACCOUNT.MODELS_REFRESHED` (enriched) | Any discovery attempt finishes | `provider_instance_id`, `accountId`, `status`, `modelCount`, `canonicalModelCount`, `catalogSource`, `discoveryError`, `discoveryFailureKind`, `changed`, `configGeneration` |
+| `PROVIDER.ACCOUNT.MODELS_REFRESHED` (enriched) | Discovery finishes | `provider_instance_id`, `accountId`, `status`, `modelCount`, `verifiedModelCount`, `canonicalModelCount`, `catalogSource`, `discoveryError`, `discoveryFailureKind`, `changed`, `configGeneration` |
 | `PROVIDER.ACCOUNT.MODELS_DISCOVERY_FAILED` (new) | Discovery fails or returns empty | `provider_instance_id`, `accountId`, `failureKind`, `reason`, `retainedCachedCount`, `consecutiveFailures`, `attemptAtMs` |
-| `PROVIDER_FAILOVER.MODEL_ROUTING.UPDATED` (new) | User or auto-update changes any of the 3 lists | `revision`, `source` (`user` \| `auto_add` \| `catalog_refresh` \| `account_removed`), `changedSections`, `warningCount` |
-| `PROVIDER_FAILOVER.MODEL_ROUTING.MIGRATED` (new) | One-time migration from legacy chains | `revision`, `migratedRoles`, `companyGroups`, `thirdPartyCount`, `adjustedRoles` |
-| `PROVIDER_FAILOVER.CHAIN.UPDATED` (existing) | Derived `ProviderChain`s updated | Existing payload shape unchanged |
+| `PROVIDER_FAILOVER.MODEL_ROUTING.UPDATED` (new) | Any of the 3 lists changes | `revision`, `source` (`user` \| `auto_add` \| `catalog_refresh` \| `account_removed`), `changedSections`, `warningCount` |
+| `PROVIDER_FAILOVER.MODEL_ROUTING.MIGRATED` (new) | One-time startup migration | `revision`, `migratedRoles`, `companyGroups`, `thirdPartyProviders`, `adjustedRoles` |
+| `PROVIDER_FAILOVER.CHAIN.UPDATED` (existing) | Derived chains change | Existing payload shape unchanged |
 
 ---
 
-## 9. Desktop UI Architecture (`apps/desktop`)
+## 9. Desktop UI & Proposals (Not in Scope)
 
-Follow existing Svelte 5 runes (`$state`, `$derived`, `$effect`), `daemon.call`, and `SettingsView.svelte` page patterns:
+### 9.1 Desktop Settings UI (`apps/desktop`)
 
-- **`RolesPanel.svelte`** (`Settings → AI accounts → Roles`):
-  - Reads `provider.routing.get` instead of flat `roles_get` pairs.
-  - Each role card edits an ordered list of **models only** (drag-and-drop + keyboard `ArrowUp`/`ArrowDown`/`Home`/`End`, add-model picker filtered to discovered models + custom entry, remove button, cost mark).
-  - Under each model row, renders a compact read-only **account trail** (`claude → claude-msd → claude-Hamza → antigravity → opencode`) from `resolved.model_accounts`.
-  - Renders an inline warning pill when a model has zero serving accounts, and a top banner if any account has a discovery failure or a pending migration notice.
-- **`ProvidersSettingsPanel.svelte`** (`Settings → AI accounts → Accounts`):
-  - Groups native accounts by company (`Anthropic / Claude`, `OpenAI / Codex`, `Google / Antigravity`, `Moonshot / Kimi`, `Zhipu / GLM`, `Local`) with drag-and-drop / arrow-button reordering inside each company group.
-  - Adds a **Third-party providers** section listing multi-vendor and hybrid-serving providers in their user-set order with drag-and-drop / arrow-button reordering.
-  - Shows per-account catalog status badge (`Live · N models`, `Built-in`, `Stale`, `Discovery failed: <reason>`) with one-click **Refresh models** and a panel-level **Refresh all models** button.
-- **Reactive updates:** When `PROVIDER.ACCOUNT.MODELS_REFRESHED`, `PROVIDER.ACCOUNT.MODELS_DISCOVERY_FAILED`, or `PROVIDER_FAILOVER.MODEL_ROUTING.UPDATED` arrives over the daemon stream, `ui.rolesRevision` / provider store refreshes automatically unless the user has unsaved edits (matching existing `RolesPanel.svelte:123` behavior).
+- **`RolesPanel.svelte`:** Reads `provider.routing.get`. Edits model-only lists per role (drag + keyboard arrows), displays read-only computed account trails per model, shows inline unserved-model warnings, discovery-failure summary banner, and dismissible migration notice.
+- **`ProvidersSettingsPanel.svelte`:** Groups native accounts by company with per-company reordering; shows a **Third-party providers** section ordered by provider (with per-provider account ordering when a provider has >1 account); shows per-account catalog status badge (`Live`, `Built-in`, `Stale`, `Unsupported`, `Discovery failed`) + Refresh / Refresh all.
+- **Live updates:** Refreshes automatically on `MODELS_REFRESHED`, `MODELS_DISCOVERY_FAILED`, and `MODEL_ROUTING.UPDATED` unless the user has unsaved edits.
+
+### 9.2 Proposals (Not in Scope — Deferred)
+
+- Per-role reasoning effort selectors (`RoleModelEntry.effort`).
+- Passive Claude model learning from completed turns' `actualModel`.
+- Clickable account chips in Roles jumping to Accounts.
+- Auto-appending newly discovered models into already-customized roles.
 
 ---
 
 ## 10. Open Design Choices for Owner Decision (Lawh)
 
-The following choices have a recommended default documented above and should be confirmed before coding begins:
-
-1. **Effort variants in role lists:** Optional effort preference per role model entry (recommended) vs. always provider default vs. separate rows per effort level.
-2. **Hybrid providers (e.g., Antigravity serving Opus):** Show in both Google native group and Third-party order (recommended) vs. implicit hybrid priority ahead of third-party vs. explicit opt-in toggle.
-3. **Auto-update behavior on newly discovered models:** Append new non-weak matching models to roles with offer tracking (recommended) vs. auto-update only uncustomized roles vs. never auto-append after initial pre-fill.
-4. **Claude Code discovery:** Built-in list + passive learning from reported turn models (recommended) vs. local config/help inspection vs. manual model entry only.
-5. **Scheduled refresh cadence & failure retention:** 6h TTL + 5m/15m/60m failure backoff + retain stale catalog (recommended) vs. 24h TTL without short backoff vs. clear catalog on failure.
-6. **Settings UI layout:** Keep existing Roles + Accounts pages (recommended) vs. three separate tabs vs. one unified Model Routing page.
-7. **Legacy chain migration:** Automatic one-time migration on startup with dismissible notice (recommended) vs. silent migration vs. opt-in upgrade button.
-8. **Built-in / failed catalogs in routing:** Allow explicit built-in (Claude) and stale-cached live catalogs in routing with badges (recommended) vs. strict fail-closed on failed discovery vs. silent `known_models` fallback.
+1. **Hybrid providers (e.g., Antigravity serving Google Neon and Anthropic Opus):** Show Antigravity in Google's native group AND in the Third-party providers list (recommended) vs. implicit hybrid priority ahead of third-party vs. explicit opt-in toggle.
+2. **Multiple accounts of one third-party provider (e.g., two OpenCode accounts):** One provider slot in the third-party order with its own account order inside OpenCode (recommended) vs. individual accounts in the third-party list vs. round-robin/least-used inside the provider.
+3. **Paid API accounts & project-restricted accounts in auto-routing / pre-fill:** Subscriptions only in pre-fill; paid API keys and project-restricted accounts opt-in when added to company/third-party order (recommended) vs. include paid API keys after all subscriptions automatically vs. include all active accounts unconditionally.
+4. **Removing a role's last model:** Allow saving with a prominent warning banner and suspend runs for that role until a model is added (recommended) vs. block saving an empty role list vs. fall back to pre-fill automatically.
+5. **Role model order vs reviewer independence precedence:** Keep Reviewer's ranked models only — within them, prefer `CrossProvider` → `CrossModel` → `FreshSession` over the author's canonical model/vendor without injecting unranked models (recommended) vs. strictly follow Reviewer's model order with a warning when #1 matches the author vs. allow synthesizing another ranked model from the same account.
+6. **Scheduled discovery cadence & failure retention:** 6h TTL (startup + 5m scheduler tick), 5m → 15m → 60m failure backoff, retain `cached_stale` live catalog on transient error (recommended) vs. 24h TTL without short retry backoff vs. clear catalog on failure (fail-closed).
+7. **Built-in vs failed catalogs in routing:** Allow verified `Live`, `CachedStale`, and signed-in Claude `Builtin` catalogs in routing; exclude `Failed` and `Unsupported` accounts unless user sets an explicit custom/default model (recommended) vs. strict fail-closed on `CachedStale` too vs. include `known_models` silently.
+8. **Settings UI layout:** Keep existing **Roles** + **Accounts** pages under **Settings → AI accounts** (recommended) vs. split into three tabs (**Roles**, **Companies**, **Third-party**) vs. one unified **Model routing** page.
+9. **Legacy chain migration:** Automatic one-time migration on startup with dismissible notice for any adjusted secondary chains/restrictions (recommended) vs. silent migration unless unmappable vs. manual opt-in "Upgrade" button.

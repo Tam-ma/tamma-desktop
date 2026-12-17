@@ -3,43 +3,42 @@
 **Status:** drafted  
 **Priority:** P0  
 **PR:** PR A — Discovery  
-**Architecture:** [MODEL-ROUTING.md §3.1–3.2](../../../architecture/MODEL-ROUTING.md#3-model-discovery-audit--target-design-p0)
+**Architecture:** [MODEL-ROUTING.md §3.1–3.3](../../../architecture/MODEL-ROUTING.md#3-model-discovery-audit--target-design-p0)
 
 ## User Story
 
 As a **user configuring AI providers**,  
-I want every driver to discover its available models reliably and report any failure loudly,  
-So that Tamma never shows a silent empty list or drops models I actually have access to.
+I want every driver to discover its verified models reliably and report any failure loudly — without mixing built-in guesses, custom entries, or unauthenticated accounts into verified catalogs,  
+So that routing reflects what each account truly offers.
 
 ## Scope
 
-Audit and harden `discover_models` across every driver and `ProviderHub`:
-
-- **Claude (`drivers/claude.rs`):** Keep built-in `MODEL_ALIASES` explicitly tagged `catalog_source = "builtin"`. Learn newly reported `actualModel` IDs from completed turns (`PROVIDER_RUN.FINISH.SUCCEEDED`) after `safe_model_metadata` validation.
-- **Codex (`drivers/codex.rs`):** Return an explicit error if paged `model/list` returns malformed JSON or zero valid models; verify auth/transport error classification.
-- **Antigravity (`drivers/acp.rs`):** Harden `agy models` tab-separated parsing and fallback to ACP `initialize` / `session/new` (`configOptions` + `availableModels`). Record a clear failure if both fail instead of returning empty.
-- **OpenCode (`drivers/extra_harnesses.rs`):** Parse `opencode models` strictly; return a parse/empty error on unexpected stdout or zero `provider/model` entries; distinguish auth errors vs unavailable binary.
-- **ACP Registry (`drivers/acp.rs` — Kimi Code, GLM Agent):** Verify `initialize` `_meta.models` and `session/new` `configOptions`/`availableModels` + `settled_models` grace wait; return explicit errors on empty or malformed payloads.
-- **HTTP APIs (`drivers/http_api.rs` — OpenRouter, Anthropic API, OpenAI API, Ollama, LM Studio):** Return a parse error when HTTP 200 omits the expected `data`/`models` array instead of silently returning `vec![]`.
-- **Large catalog cap (`hub.rs` `sanitize_catalog`):** Prioritize role-referenced, custom/default, and shipped-table models before applying the `MAX_CATALOG_MODELS = 500` cap so OpenRouter never silently drops frontier models.
-- **Catalog metadata (`registry.rs`, `hub.rs`):** Add `catalog_source` (`live | builtin | cached_stale | failed`), `last_discovery_attempt_ms`, `discovery_failure_kind`, and `consecutive_discovery_failures`. Retain `last_good_models` marked `cached_stale` on transient refresh failure.
+- **Separate verified vs suggested/custom catalogs (`registry.rs`, `hub.rs:10752–10813`):**
+  - Add `CatalogSource` (`Live`, `Builtin`, `CachedStale`, `Failed`, `Unsupported`), `verified_models: Vec<String>`, `last_discovery_attempt_ms`, `discovery_failure_kind`, and `consecutive_discovery_failures` to `ProviderInstance`.
+  - Keep `custom_models` and `default_model` strictly separate from `verified_models`.
+  - Clear `verified_models` on sign-out or credential replacement.
+  - Retain same-credential-generation `verified_models` as `CachedStale` on transient refresh failure alongside `discovery_error`.
+- **Harden `discover_models` per driver:**
+  - `ClaudeAgent` (`drivers/claude.rs:1651`): explicit `CatalogSource::Builtin` with shipped Claude list (never reported as a fake live failure).
+  - `Codex` (`drivers/codex.rs:2297`): return explicit error on empty list, malformed JSON, auth expired, or unavailable binary.
+  - `Antigravity` (`drivers/acp.rs:1796`): harden `agy models` parsing and ACP `initialize`/`session/new` fallback; preserve specific error if both fail.
+  - `OpenCode` (`drivers/extra_harnesses.rs:1619`): strict `opencode models` parser; error on empty/header-only stdout, auth errors, or non-zero exit.
+  - `AcpRegistry` (`kimi-code`, `glm-acp-agent`, etc. — `drivers/acp.rs:1796`, `probers.rs:450`): explicit errors on empty or malformed session catalogs.
+  - `HttpApi` (`openrouter`, `anthropicApi`, `openaiApi`, `ollama`, `lmstudio` — `drivers/http_api.rs:2207`): return parse error when HTTP 200 omits `data`/`models` array; return empty error when array is empty.
+  - `Pi` (`drivers/extra_harnesses.rs:1619`): add fixture tests for `pi --list-models`.
+  - `Cursor` & `Gemini` (`drivers/extra_harnesses.rs:1623`): record explicit `CatalogSource::Unsupported` with clear reason (never a silent empty `Live` catalog).
+- **Prioritize large catalogs before capping (`hub.rs:10178` `MAX_CATALOG_MODELS = 500`):** keep role-referenced, custom/default, and shipped-table models before applying the 500-entry cap.
 
 ## Acceptance Criteria
 
-1. **D13-2.AC1 · No silent empty lists.** Every driver returns `Err(ProviderError)` on zero valid models, malformed output, auth failure, or missing binary. `ProviderHub` always sets `discovery_error` and `discovery_failure_kind` when discovery fails.
-2. **D13-2.AC2 · Stale retention on transient failure.** If an account had a live catalog and a later refresh fails, `models` is retained, `catalog_source` becomes `"cached_stale"`, and `discovery_error` records the plain-English reason.
-3. **D13-2.AC3 · OpenRouter frontier models survive the cap.** Given a 700-model OpenRouter `/v1/models` response where `anthropic/claude-opus-5-5` and `google/gemini-4-neon` appear after index 500, both are preserved in the sanitized catalog.
-4. **D13-2.AC4 · Claude passive model learning.** When a Claude Code turn reports a new valid model ID in `actualModel`, it is added to the account's catalog without running any probe turn.
+1. **D13-2.AC1 · Verified vs suggested separation.** Failed discovery never populates `verified_models` with `known_models` guesses. `custom_models` and `default_model` never mutate `verified_models`. Sign-out or credential rotation clears prior-generation `verified_models`.
+2. **D13-2.AC2 · No silent empty lists across all drivers.** Every driver (including Cursor and Gemini) has explicit, tested outcomes: `Live`, `Builtin` (Claude), `Unsupported` (Cursor, Gemini), or `Failed`/`CachedStale` with `discovery_error` and `discovery_failure_kind`.
+3. **D13-2.AC3 · Stale retention on transient failure.** If an account had `Live` `verified_models` and a later refresh fails transiently, `verified_models` is kept, `catalog_source` becomes `CachedStale`, and `discovery_error` is recorded.
+4. **D13-2.AC4 · OpenRouter frontier models survive the 500-model cap.** Given a 700-model OpenRouter response where `anthropic/claude-opus-5-5` and `google/gemini-4-neon` appear after index 500, both are preserved.
 5. **D13-2.AC5 · Secret & path safety.** Raw stderr, tokens, emails, and machine paths never appear in `discovery_error` or logs.
 
 ## Tests
 
-- Fixture-driven tests per driver (under `crates/tamma-providers/tests/discovery_fixtures.rs` and driver unit modules):
-  - **Claude:** built-in list tagged `builtin`; passive learning from completed turn; unsafe/path-like `actualModel` rejected.
-  - **Codex:** multi-page `model/list` fixture, empty list error, malformed JSON error, auth expired error.
-  - **Antigravity:** `agy models` fixture (including `claude-opus-5-5-high`, `gemini-4-neon-high`), ACP `initialize`/`session/new` fixture, both-fail error.
-  - **OpenCode:** `opencode models` fixture (`opencode/claude-opus-5-5`, `anthropic/claude-sonnet-5-5`), header-only/empty stdout error, non-zero exit error.
-  - **ACP Kimi & GLM:** `kimi-code` and `glm-acp-agent` `session/new` `configOptions` + `config_option_update` fixtures, empty session error.
-  - **OpenRouter / HTTP APIs / Ollama:** `/v1/models` and `/api/tags` fixtures, missing `data` key parse error, 700-model OpenRouter prioritization test.
-  - **Pi / Cursor / Gemini:** `pi --list-models` fixture; `cursor`/`gemini` explicit `unsupported` status.
-- Hub test verifying `cached_stale` retention when a second refresh fails after an initial live refresh.
+- Fixture-driven tests in `crates/tamma-providers/tests/discovery_fixtures.rs` covering every driver:
+  - Claude (`Builtin`), Codex (multi-page / empty / malformed / auth), Antigravity (`agy models` Opus+Neon + ACP `session/new` + failure), OpenCode (valid / header-only / empty / exit-1), ACP Kimi & GLM (`session/new` + `config_option_update` + empty), OpenRouter / Anthropic API / OpenAI API / Ollama / LM Studio (valid / missing key / empty / 401 / 700-model cap), Pi (valid / empty / malformed), Cursor & Gemini (`Unsupported` recorded loudly).
+- Hub tests verifying `verified_models` separation, credential rotation invalidation, and `CachedStale` retention.
