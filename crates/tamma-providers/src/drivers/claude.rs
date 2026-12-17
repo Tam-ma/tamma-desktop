@@ -1027,6 +1027,7 @@ pub(crate) fn drive_session(
 struct DriveObserved {
     saw_model_work: bool,
     saw_tools: bool,
+    inferred_tool_activity: bool,
     mismatched_session_id: Option<String>,
     stderr: String,
 }
@@ -1152,11 +1153,12 @@ pub(crate) fn drive_session_with_strict_resume(
         expected_strict_resume,
     );
     let saw_tools = exec.saw_tool_activity() || obs.saw_tools;
+    let strict_saw_tools = saw_tools || obs.inferred_tool_activity;
     if let Some(expected) = expected_strict_resume {
         result = validate_claude_strict_resume(
             expected,
             result,
-            saw_tools,
+            strict_saw_tools,
             obs.saw_model_work,
             obs.mismatched_session_id.as_deref(),
             &obs.stderr,
@@ -1164,6 +1166,9 @@ pub(crate) fn drive_session_with_strict_resume(
     }
     match &mut result {
         Ok(o) => {
+            // Keep inferred strict-resume signals (dropped/malformed frames, partial tool_use,
+            // num_turns > 1) out of `TurnOutcome::tool_activity` on ordinary turns so empty
+            // completions still trigger empty-reply failover in `hub.rs`.
             o.tool_activity |= saw_tools;
             // The returned outcome carries the session total for the hub to settle.
             exec.sink.on_event(TurnEvent::TurnCompleted(TurnOutcome {
@@ -1176,7 +1181,7 @@ pub(crate) fn drive_session_with_strict_resume(
             // non-strict turns preserve their error certainty (e.g. a completed `Read` followed by
             // a weekly quota rejection stays `QuotaExhausted` with `outcome_uncertain = false` so
             // mid-work account handoff works as before).
-            if expected_strict_resume.is_some() && saw_tools {
+            if expected_strict_resume.is_some() && strict_saw_tools {
                 e.outcome_uncertain = true;
             }
             exec.sink.on_event(TurnEvent::TurnFailed(e.clone()));
@@ -1212,6 +1217,7 @@ fn drive_inner(
                 DriveObserved {
                     saw_model_work: false,
                     saw_tools: false,
+                    inferred_tool_activity: false,
                     mismatched_session_id: None,
                     stderr,
                 },
@@ -1255,8 +1261,8 @@ fn drive_inner(
                             || usage_nonzero(&spent),
                         saw_tools: !st.started_tools.is_empty()
                             || !st.completed_tools.is_empty()
-                            || st.saw_partial_tool_use
-                            || saw_approval_allowed
+                            || saw_approval_allowed,
+                        inferred_tool_activity: st.saw_partial_tool_use
                             || saw_dropped_frame
                             || peer.dropped_frame()
                             || saw_multi_turn_result,
@@ -1280,8 +1286,8 @@ fn drive_inner(
                         || usage_nonzero(&spent),
                     saw_tools: !st.started_tools.is_empty()
                         || !st.completed_tools.is_empty()
-                        || st.saw_partial_tool_use
-                        || saw_approval_allowed
+                        || saw_approval_allowed,
+                    inferred_tool_activity: st.saw_partial_tool_use
                         || saw_dropped_frame
                         || peer.dropped_frame()
                         || saw_multi_turn_result,
@@ -1436,8 +1442,8 @@ fn drive_inner(
             || usage_nonzero(&spent),
         saw_tools: !st.started_tools.is_empty()
             || !st.completed_tools.is_empty()
-            || st.saw_partial_tool_use
-            || saw_approval_allowed
+            || saw_approval_allowed,
+        inferred_tool_activity: st.saw_partial_tool_use
             || saw_dropped_frame
             || peer.dropped_frame()
             || saw_multi_turn_result,

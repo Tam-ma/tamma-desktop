@@ -2507,3 +2507,140 @@ fn claude_strict_resume_counts_partial_tool_use_dropped_frame_and_multi_turn_as_
         }
     }
 }
+
+/// Round-11 Finding (Medium): inferred strict-resume tool-activity signals (`num_turns > 1`,
+/// dropped/oversized/malformed frames, partial `tool_use` start) MUST NOT leak into
+/// `TurnOutcome::tool_activity` on ordinary turns (`expected_strict_resume = None`), so an empty
+/// thinking-only reply or empty completion after a dropped frame still hands off cleanly in
+/// `hub.rs` on both `stream-json` and `agent_sdk`.
+#[test]
+fn ordinary_claude_turn_keeps_inferred_strict_resume_signals_out_of_tool_activity() {
+    let cases: [(&str, Value, &dyn Wire); 2] = [
+        (
+            "stream-json",
+            StreamJsonWire.user_frame("answer without tools"),
+            &StreamJsonWire,
+        ),
+        (
+            "agent-sdk",
+            json!({"type": "start", "protocol": BRIDGE_PROTOCOL_VERSION, "prompt": "answer without tools"}),
+            &BridgeWire,
+        ),
+    ];
+    for (label, opening, wire) in cases {
+        let wrap = move |msg: Value| {
+            if label == "stream-json" {
+                msg
+            } else {
+                json!({"type": "sdk_message", "message": msg})
+            }
+        };
+
+        // 1. Thinking-only reply with internal retry (`num_turns: 2`) and empty output ->
+        //    `tool_activity` stays false so hub treats it as an empty reply for failover.
+        let (_sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "stream_event", "session_id": "s-ord",
+                "event": {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "hmm"}}
+            })));
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "success", "is_error": false, "result": "",
+                "session_id": "s-ord", "num_turns": 2,
+                "usage": {"input_tokens": 20, "output_tokens": 15},
+            })));
+            m.wait_eof();
+        });
+        let out = drive_session_with_strict_resume(
+            peer,
+            wire,
+            std::slice::from_ref(&opening),
+            &exec,
+            limits(),
+            Some(&[]),
+            None,
+        )
+        .expect("ordinary thinking-only turn returns Ok with empty output");
+        assert!(out.output.is_empty(), "{label}: {out:?}");
+        assert!(
+            !out.tool_activity,
+            "{label}: num_turns > 1 on ordinary turn must not set tool_activity: {out:?}"
+        );
+        assert!(!exec.saw_tool_activity(), "{label}");
+
+        // 2. Oversized dropped frame + malformed JSON frame followed by empty result ->
+        //    `tool_activity` stays false on ordinary turn.
+        let oversized = wrap(json!({
+            "type": "system", "subtype": "status", "session_id": "s-ord",
+            "note": "x".repeat(2048),
+        }));
+        let empty_result = wrap(json!({
+            "type": "result", "subtype": "success", "is_error": false, "result": "",
+            "session_id": "s-ord", "num_turns": 1,
+            "usage": {"input_tokens": 5, "output_tokens": 0},
+        }));
+        let wire_stream = format!("{oversized}\n{{not-valid-json\n{empty_result}\n");
+        let (lines, dropped_frame) =
+            spawn_line_reader_with_limit(std::io::Cursor::new(wire_stream.into_bytes()), 1024);
+        let peer = Peer::from_parts(
+            Box::new(std::io::sink()),
+            lines,
+            Box::new(MockProcess {
+                handle: None,
+                killed: Arc::new(AtomicBool::new(false)),
+            }),
+            None,
+        )
+        .with_dropped_frame(dropped_frame);
+        let (_sink, exec) = collecting();
+        let out = drive_session_with_strict_resume(
+            peer,
+            wire,
+            std::slice::from_ref(&opening),
+            &exec,
+            limits(),
+            Some(&[]),
+            None,
+        )
+        .expect("ordinary turn after dropped/malformed frames returns Ok with empty output");
+        assert!(out.output.is_empty(), "{label}: {out:?}");
+        assert!(
+            !out.tool_activity,
+            "{label}: dropped/malformed frame on ordinary turn must not set tool_activity: {out:?}"
+        );
+        assert!(!exec.saw_tool_activity(), "{label}");
+
+        // 3. Partial `tool_use` start without real tool execution on ordinary turn ->
+        //    `tool_activity` stays false.
+        let (_sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "stream_event", "session_id": "s-ord",
+                "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu-p", "name": "Read", "input": {}}}
+            })));
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "success", "is_error": false, "result": "",
+                "session_id": "s-ord", "num_turns": 1,
+                "usage": {"input_tokens": 5, "output_tokens": 0},
+            })));
+            m.wait_eof();
+        });
+        let out = drive_session_with_strict_resume(
+            peer,
+            wire,
+            std::slice::from_ref(&opening),
+            &exec,
+            limits(),
+            Some(&[]),
+            None,
+        )
+        .expect("ordinary turn with partial tool_use only returns Ok");
+        assert!(
+            !out.tool_activity,
+            "{label}: partial tool_use without real tool execution must not set tool_activity on ordinary turn: {out:?}"
+        );
+        assert!(!exec.saw_tool_activity(), "{label}");
+    }
+}
