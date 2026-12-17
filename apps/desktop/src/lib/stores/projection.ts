@@ -2705,6 +2705,17 @@ export function applyStoredEvents(
       // An account's harness started or stopped hiding Tamma's tools (#677).
       ev.type === "PROVIDER.ACCOUNT.TOOLS_HIDDEN" ||
       (ev.type === "ORC.MESSAGE.APPENDED" && (ev.payload as Payload | undefined)?.["kind"] === "provider.health");
+    if (
+      !suppressTransients &&
+      ev.type === "ORC.MESSAGE.APPENDED" &&
+      ev.payload &&
+      typeof ev.payload === "object" &&
+      (ev.payload as Payload)["kind"] === "tamma_ai.waiting" &&
+      str(ev.payload as Payload, "runId") &&
+      !effects.some((e) => e.type === "brain.waits.refresh")
+    ) {
+      effects.push({ type: "brain.waits.refresh" });
+    }
     if (!suppressTransients && limitsChanged && !effects.some((e) => e.type === "limits.read")) effects.push({type: "limits.read"});
   }
   if (suppressTransients) {

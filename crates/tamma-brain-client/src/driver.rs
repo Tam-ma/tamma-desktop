@@ -368,6 +368,10 @@ const MAX_LOCAL_NOTE_CHARS: usize = 4_000;
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct PendingHuman {
     pub run_id: String,
+    /// Root run id when this wait belongs to a child sub-workflow, so the thread note posted
+    /// for the root run can surface and answer the child's wait inline too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_run_id: Option<String>,
     pub wait_id: String,
     pub step_seq: u32,
     pub stage_id: String,
@@ -399,6 +403,7 @@ impl PendingHuman {
     pub fn from_directive(run_id: &str, d: AwaitHumanDirective) -> Self {
         PendingHuman {
             run_id: run_id.to_owned(),
+            root_run_id: None,
             wait_id: d.wait_id,
             step_seq: d.step_seq,
             stage_id: clip(&d.stage_id, limits::MAX_ID_CHARS),
@@ -418,6 +423,12 @@ impl PendingHuman {
             action_key: d.action_key.filter(|k| is_delivery_action(k)),
             expires_at_ms: d.expires_at_ms,
         }
+    }
+
+    /// Sets the root run id when this wait belongs to a child sub-workflow.
+    pub fn with_root_run_id(mut self, root_run_id: Option<String>) -> Self {
+        self.root_run_id = root_run_id.filter(|r| r != &self.run_id);
+        self
     }
 
     /// The question with this computer's note under it (bounded, no control characters).
@@ -550,7 +561,10 @@ impl HumanWaits {
             .unwrap_or_else(|_| Err(BrainClientError::Local("the run stopped waiting".into())))
     }
 
-    fn register(&self, pending: PendingHuman) -> oneshot::Receiver<(HumanAnswer, Delivered)> {
+    pub(crate) fn register(
+        &self,
+        pending: PendingHuman,
+    ) -> oneshot::Receiver<(HumanAnswer, Delivered)> {
         let (tx, rx) = oneshot::channel();
         if let Ok(mut g) = self.0.lock() {
             g.insert(pending.run_id.clone(), WaitSlot { pending, tx });

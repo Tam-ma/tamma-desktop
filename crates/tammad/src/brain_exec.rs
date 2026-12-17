@@ -2187,6 +2187,10 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             })
             .map_err(workflow_error)?;
         let status = run["status"].as_str().unwrap_or("failed");
+        if status == "awaiting_children" && run["has_waiting_descendant"].as_bool().unwrap_or(false)
+        {
+            return Ok("awaiting_human".to_owned());
+        }
         if !matches!(
             status,
             "running" | "awaiting_children" | "awaiting_human" | "completed"
@@ -4222,6 +4226,249 @@ mod tests {
         let note = tamma_workflows::evidence::note(&access_with_ev).expect("evidence note");
         assert!(note.contains(&real_ev.display().to_string()));
         assert!(!note.contains(&spoofed_checkout.display().to_string()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn child_awaiting_human_posts_root_waiting_note_in_chat() {
+        use std::sync::{Arc, Mutex, Weak};
+        use std::time::Duration;
+        use tamma_brain_client::mock::MockBrain;
+        use tamma_brain_client::protocol::ExactCall;
+        use tamma_brain_client::{
+            BrainConfig, BrainService, CallOutcome, CallStatus, ConfigureParams, ExactCallExecutor,
+            RegisterParams, RetryPolicy, RunIdParams, RunPendingParams, RunStartParams,
+        };
+        use tamma_workflows::service::CloudPlanner;
+        use tamma_workflows::{Workflows, WorkflowsConfig};
+
+        struct OkExec;
+        impl ExactCallExecutor for OkExec {
+            fn execute(
+                &self,
+                _ctx: &tamma_brain_client::StepContext<'_>,
+                call: &ExactCall,
+            ) -> CallOutcome {
+                match call {
+                    ExactCall::ProviderTurn { .. } => CallOutcome {
+                        status: CallStatus::Succeeded,
+                        ..Default::default()
+                    },
+                    ExactCall::VerifyGate { .. } => CallOutcome {
+                        tests_passed: Some(true),
+                        lint_passed: Some(true),
+                        ..Default::default()
+                    },
+                    _ => CallOutcome::default(),
+                }
+            }
+        }
+
+        let fixture = "h.e30.s";
+        let mock = MockBrain::start(fixture, "MARKER-CHILD-WAIT")
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = BrainConfig::new(dir.path().join("brain"));
+        cfg.retry = RetryPolicy {
+            attempts: 3,
+            base: Duration::from_millis(5),
+            max: Duration::from_millis(20),
+        };
+        cfg.event_poll = Duration::from_millis(20);
+        let service = Arc::new(BrainService::open(cfg, Arc::new(OkExec)).unwrap());
+        service
+            .configure(ConfigureParams {
+                tamma_ai_enabled: Some(true),
+                brain_url: Some(mock.url()),
+                engine: None,
+            })
+            .unwrap();
+        service.accept_workflow_consent().unwrap();
+        service
+            .set_session(serde_json::from_value(json!({"seat_jwt": fixture})).unwrap())
+            .await
+            .unwrap();
+        service
+            .register_device(RegisterParams {
+                label: Some("test-host".into()),
+            })
+            .await
+            .unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let events_sink = events.clone();
+        let wf_cfg = WorkflowsConfig::new(
+            dir.path().join("wf"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let wf = Arc::new(
+            Workflows::open(
+                wf_cfg,
+                Arc::new(move |ev| {
+                    events_sink
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::to_value(ev).unwrap());
+                    Ok(())
+                }),
+            )
+            .unwrap(),
+        );
+        tamma_workflows::tutorial::testing::seed_finished(&dir.path().join("wf")).unwrap();
+        wf.governance_dial_set(json!({"value": 100}), "local:test")
+            .unwrap();
+
+        let chat_planner = Arc::new(super::ChatPlanner {
+            workflows: Weak::new(),
+            service: service.clone(),
+            hub: None,
+            runtime: tokio::runtime::Handle::current(),
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
+        });
+
+        struct ChildWaitFixturePlanner {
+            inner: Arc<super::ChatPlanner>,
+            started_root: Mutex<Option<String>>,
+        }
+        impl CloudPlanner for ChildWaitFixturePlanner {
+            fn enabled(&self) -> tamma_workflows::Result<bool> {
+                self.inner.enabled()
+            }
+            fn validate_request(&self, request: &str) -> tamma_workflows::Result<()> {
+                self.inner.validate_request(request)
+            }
+            fn start(
+                &self,
+                _workflow: &tamma_workflows::engine::WorkflowRow,
+                _playbook: &str,
+            ) -> tamma_workflows::Result<String> {
+                let params: RunStartParams = serde_json::from_value(json!({
+                    "workflow_id": "await-human-child.v1",
+                    "issue": {"title": "Child wait", "summary": "Test child wait card", "labels": [], "language": "rust"},
+                    "wait": false,
+                }))
+                .unwrap();
+                let run = self
+                    .inner
+                    .runtime
+                    .block_on(self.inner.service.run_start(params))
+                    .map_err(super::workflow_error)?;
+                let id = run["run_id"].as_str().unwrap().to_owned();
+                *self.started_root.lock().unwrap() = Some(id.clone());
+                Ok(id)
+            }
+            fn status(&self, run_id: &str) -> tamma_workflows::Result<String> {
+                self.inner.status(run_id)
+            }
+            fn cancel(&self, run_id: &str) -> tamma_workflows::Result<()> {
+                self.inner.cancel(run_id)
+            }
+        }
+
+        let planner = Arc::new(ChildWaitFixturePlanner {
+            inner: chat_planner,
+            started_root: Mutex::new(None),
+        });
+        wf.set_cloud_planner(planner.clone());
+
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = tamma_git::Git::system().unwrap();
+        git.cmd(&repo).args(["init", "-q"]).run().unwrap();
+        git.cmd(&repo)
+            .args(["config", "user.email", "test@example.com"])
+            .run()
+            .unwrap();
+        git.cmd(&repo)
+            .args(["config", "user.name", "Test"])
+            .run()
+            .unwrap();
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        git.cmd(&repo).args(["add", "README.md"]).run().unwrap();
+        git.cmd(&repo)
+            .args(["commit", "-q", "-m", "init"])
+            .run()
+            .unwrap();
+        let wf_bg = wf.clone();
+        let repo_bg = repo.clone();
+        let drive = tokio::task::spawn_blocking(move || {
+            let res = wf_bg.workflow_start(
+                json!({
+                    "definition_id": "tamma-ai.issue-to-pr",
+                    "repo_path": repo_bg,
+                    "project_id": "shop",
+                    "brief": "Move booking with child wait.",
+                    "test_command": ["true"],
+                }),
+                "local:test",
+            );
+            if let Err(e) = &res {
+                panic!("workflow_start failed: {e:?}");
+            }
+            res
+        });
+
+        // Wait for the root's `tamma_ai.waiting` chat note to be posted while the root run itself
+        // stays in `awaiting_children` and its child is `awaiting_human`.
+        let (root_id, child_id, wait_id) = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let root = planner.started_root.lock().unwrap().clone();
+                if let Some(root_id) = root {
+                    let pending = service
+                        .run_pending(RunPendingParams {
+                            run_id: Some(root_id.clone()),
+                        })
+                        .unwrap();
+                    let note = events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|e| {
+                            e["event_type"] == "ORC.MESSAGE.APPENDED"
+                                && e["payload"]["kind"] == "tamma_ai.waiting"
+                        })
+                        .cloned();
+                    if let (Some(w), Some(ev)) =
+                        (pending["pending"].as_array().and_then(|a| a.first()), note)
+                    {
+                        assert_eq!(ev["payload"]["runId"], json!(root_id.as_str()));
+                        assert_eq!(w["root_run_id"], json!(root_id.as_str()));
+                        let status = service
+                            .run_status(RunIdParams {
+                                run_id: root_id.clone(),
+                            })
+                            .unwrap();
+                        assert_eq!(status["status"], "awaiting_children");
+                        assert_eq!(status["has_waiting_descendant"], true);
+                        break (
+                            root_id,
+                            w["run_id"].as_str().unwrap().to_owned(),
+                            w["wait_id"].as_str().unwrap().to_owned(),
+                        );
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("root tamma_ai.waiting chat note must be posted when child awaits human");
+
+        assert_ne!(child_id, root_id);
+        service
+            .run_respond(
+                serde_json::from_value(json!({
+                    "run_id": child_id,
+                    "wait_id": wait_id,
+                    "choice": "approve",
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(15), drive)
+            .await
+            .expect("workflow drive completes after child wait is answered");
     }
     mod check_results;
     mod full_cycle_tools;
