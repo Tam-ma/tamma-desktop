@@ -1827,7 +1827,7 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                 event,
                 project,
                 run,
-                Some(record.role),
+                Some(record.effective_role()),
                 ActivityCategory::Usage,
                 "Turn usage",
                 Some(detail),
@@ -5234,6 +5234,19 @@ mod tests {
                 && legacy_detail.contains("No PayPal credentials here"),
             "legacy detail must list outside checks: {legacy_detail}"
         );
+    }
+
+    #[test]
+    fn legacy_cost_record_projects_routed_owner_role_in_activity() {
+        let mut context = ProjectionContext::default();
+        let mut payload = usage();
+        payload["role"] = json!("developer");
+        payload["work_role"] = json!("architect");
+        payload["routing_role"] = json!("planner");
+        let projected =
+            project_event(&mut context, &case("COST.TURN.RECORDED", payload)).expect("projected");
+        assert_eq!(projected.agent_id.as_deref(), Some("architect"));
+        assert_eq!(projected.agent_label.as_deref(), Some("Architect"));
     }
 
     mod decision_records;

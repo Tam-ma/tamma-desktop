@@ -46,6 +46,9 @@ pub struct DevTurn {
     /// The Brain step's original raw role (for debugging), when a Brain step drove this turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brain_role: Option<String>,
+    /// Live turn id shared between `WORKFLOW.INPUTS.RECORDED` and `COST.TURN.RECORDED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_turn_id: Option<String>,
     pub prompt: String,
     #[serde(default)]
     pub approval_policy: tamma_providers::approvals::ReadPolicy,

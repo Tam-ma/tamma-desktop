@@ -1062,24 +1062,33 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
                     && r.s("accountId") == f.s("accountId")
             })
         });
-        // The step's inputs: the latest unused ones recorded before this turn finished (`seq <
-        // e.seq`) and within the start clock-skew window. Preferring `inp.seq < e.seq` keeps a
-        // fast turn from stealing a later turn's `WORKFLOW.INPUTS.RECORDED`.
+        // The step's inputs: join by exact `live_turn_id` first (so retries of the same live turn
+        // share its inputs cleanly without stealing anything). For legacy events recorded without
+        // `live_turn_id`, match only unused legacy inputs recorded BEFORE this turn's cost event
+        // (`inp.seq < e.seq`) within the start clock-skew window — never consume a later step's
+        // input event.
         let input = if chat {
             None
         } else {
-            let pick = inputs
-                .iter()
-                .enumerate()
-                .rfind(|(i, inp)| {
-                    !inputs_used[*i] && inp.seq < e.seq && inp.ms <= t_start + INPUTS_AFTER_START_MS
-                })
-                .or_else(|| {
-                    inputs.iter().enumerate().rfind(|(i, inp)| {
-                        !inputs_used[*i] && inp.ms <= t_start + INPUTS_AFTER_START_MS
+            let by_live = e.s("live_turn_id").and_then(|ltid| {
+                inputs
+                    .iter()
+                    .enumerate()
+                    .rfind(|(_, inp)| inp.s("live_turn_id") == Some(ltid))
+                    .map(|(i, _)| i)
+            });
+            let pick = by_live.or_else(|| {
+                inputs
+                    .iter()
+                    .enumerate()
+                    .rfind(|(i, inp)| {
+                        !inputs_used[*i]
+                            && inp.s("live_turn_id").is_none()
+                            && inp.seq < e.seq
+                            && inp.ms <= t_start + INPUTS_AFTER_START_MS
                     })
-                })
-                .map(|(i, _)| i);
+                    .map(|(i, _)| i)
+            });
             if let Some(i) = pick {
                 inputs_used[i] = true;
             }

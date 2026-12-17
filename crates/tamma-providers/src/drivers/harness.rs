@@ -763,29 +763,95 @@ pub fn claude_usage_reported(usage: &Value) -> crate::driver::UsageReported {
     )
 }
 
-/// The model a Claude `result` says did the work: the `modelUsage` entry with the most output
-/// tokens (Claude Code may also bill a small helper model), or a top-level `model`.
-pub fn claude_result_model(v: &Value) -> Option<String> {
-    let by_usage = v
+/// Strips Claude Code's context-window bracket suffix (`claude-opus-4-6[1m]` →
+/// `claude-opus-4-6`) and validates the token.
+pub fn normalize_claude_model(raw: &str) -> Option<String> {
+    let base = raw.trim().split('[').next().unwrap_or_default().trim();
+    safe_token("model", base).ok().map(str::to_owned)
+}
+
+fn claude_model_matches_launched(candidate: &str, launched: &str) -> bool {
+    let c = candidate.to_ascii_lowercase();
+    let l = launched.to_ascii_lowercase();
+    if c == l || c.starts_with(&format!("{l}-")) {
+        return true;
+    }
+    matches!(l.as_str(), "opus" | "sonnet" | "haiku") && c.contains(&format!("-{l}-"))
+}
+
+/// Resolves the authoritative primary model and any helper models (`auxModels`) from a Claude
+/// `result` frame.
+///
+/// Precedence for the primary model:
+/// 1. Explicit top-level `result.model`
+/// 2. Primary assistant / session-init model observed on the stream (`streamed_primary`)
+/// 3. The model we launched Claude with (`launched_model`), matched to its resolved `modelUsage`
+///    entry when present (or kept as-is) so a higher-token helper model never overwrites it
+/// 4. Fallback only when none of the above is known: the sole `modelUsage` entry, or the
+///    `modelUsage` entry with the most input+output tokens.
+///
+/// Every other normalized model in `modelUsage` is returned in `aux_models` (sorted, deduped).
+pub fn claude_result_models(
+    v: &Value,
+    streamed_primary: Option<&str>,
+    launched_model: Option<&str>,
+) -> (Option<String>, Vec<String>) {
+    let usage_models: Vec<(String, u64)> = v
         .get("modelUsage")
         .and_then(Value::as_object)
-        .and_then(|m| {
+        .map(|m| {
             m.iter()
-                .max_by_key(|(_, u)| {
-                    u.get("outputTokens")
+                .filter_map(|(name, u)| {
+                    let norm = normalize_claude_model(name)?;
+                    let tokens = u
+                        .get("outputTokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(0)
-                        .saturating_add(u.get("inputTokens").and_then(Value::as_u64).unwrap_or(0))
+                        .saturating_add(u.get("inputTokens").and_then(Value::as_u64).unwrap_or(0));
+                    Some((norm, tokens))
                 })
-                .map(|(name, _)| name.clone())
-        });
-    by_usage
-        .or_else(|| v.get("model").and_then(Value::as_str).map(str::to_owned))
-        .and_then(|m| {
-            // `claude-opus-4-5[1m]` → `claude-opus-4-5`.
-            let base = m.split('[').next().unwrap_or_default();
-            safe_token("model", base).ok().map(str::to_owned)
+                .collect()
         })
+        .unwrap_or_default();
+
+    let result_model = v
+        .get("model")
+        .and_then(Value::as_str)
+        .and_then(normalize_claude_model);
+    let streamed = streamed_primary.and_then(normalize_claude_model);
+    let launched = launched_model.and_then(normalize_claude_model);
+
+    let primary = result_model
+        .or(streamed)
+        .or_else(|| {
+            let l = launched.as_deref()?;
+            usage_models
+                .iter()
+                .find(|(m, _)| claude_model_matches_launched(m, l))
+                .map(|(m, _)| m.clone())
+                .or_else(|| Some(l.to_owned()))
+        })
+        .or_else(|| {
+            usage_models
+                .iter()
+                .max_by_key(|(_, tokens)| *tokens)
+                .map(|(m, _)| m.clone())
+        });
+
+    let mut aux: Vec<String> = usage_models
+        .into_iter()
+        .map(|(m, _)| m)
+        .filter(|m| primary.as_deref() != Some(m.as_str()))
+        .collect();
+    aux.sort();
+    aux.dedup();
+    (primary, aux)
+}
+
+/// The authoritative primary model a Claude `result` says did the work: top-level `model` first,
+/// falling back to `modelUsage` only when no top-level `model` was reported.
+pub fn claude_result_model(v: &Value) -> Option<String> {
+    claude_result_models(v, None, None).0
 }
 
 /// Maps one Claude `result` object (single-shot JSON or the final `stream-json` frame).
@@ -796,6 +862,17 @@ pub fn claude_result_from_value(v: &Value) -> Result<TurnOutcome, ProviderError>
 /// [`claude_result_from_value`] for a turn that may already have seen a rejected
 /// `rate_limit_event`; then the event, not the reply text, decides (see the Claude driver).
 pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, ProviderError> {
+    claude_result_after_with_models(v, rejected, None, None)
+}
+
+/// [`claude_result_after`] with the streamed primary assistant/init model and the model we
+/// launched with, so helper models in `modelUsage` never overwrite the primary model.
+pub fn claude_result_after_with_models(
+    v: &Value,
+    rejected: bool,
+    streamed_primary: Option<&str>,
+    launched_model: Option<&str>,
+) -> Result<TurnOutcome, ProviderError> {
     let text = v.get("result").and_then(Value::as_str).unwrap_or_default();
     if v.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
         let detail = if text.is_empty() {
@@ -832,6 +909,7 @@ pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, Pro
         .and_then(Value::as_f64)
         .filter(|c| c.is_finite() && *c >= 0.0)
         .map(|c| (c * 1_000_000.0).round() as i64);
+    let (model, aux_models) = claude_result_models(v, streamed_primary, launched_model);
     Ok(TurnOutcome {
         output: text.to_owned(),
         native_thread_id: v
@@ -843,7 +921,8 @@ pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, Pro
         reported_cost_micros: cost,
         headers: Vec::new(),
         usage_id: v.get("uuid").and_then(Value::as_str).map(str::to_owned),
-        model: claude_result_model(v),
+        model,
+        aux_models,
         usage_reported: Some(claude_usage_reported(&usage)),
         usage_from_session_log: false,
         single_request: false,
@@ -1006,6 +1085,7 @@ pub fn parse_codex_events(stdout: &str) -> Result<TurnOutcome, ProviderError> {
         headers: Vec::new(),
         usage_id: None,
         model: None,
+        aux_models: Vec::new(),
         usage_reported: Some(reported),
         usage_from_session_log: false,
         single_request: false,
@@ -1300,6 +1380,63 @@ mod tests {
                 .unwrap_err()
                 .outcome_uncertain
         );
+    }
+
+    #[test]
+    fn claude_result_prefers_authoritative_model_over_higher_token_helper_and_records_aux_models() {
+        // Result names Opus, while a Sonnet helper consumed far more tokens in `modelUsage`.
+        let v = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "plan ready",
+            "model": "claude-opus-4-6[1m]",
+            "usage": {"input_tokens": 200, "output_tokens": 100},
+            "modelUsage": {
+                "claude-opus-4-6[1m]": {"inputTokens": 200, "outputTokens": 100},
+                "claude-sonnet-4-6": {"inputTokens": 40_000, "outputTokens": 8_000},
+                "claude-haiku-4-5": {"inputTokens": 1_500, "outputTokens": 400}
+            }
+        });
+        let out = claude_result_from_value(&v).unwrap();
+        assert_eq!(out.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(
+            out.aux_models,
+            vec![
+                "claude-haiku-4-5".to_owned(),
+                "claude-sonnet-4-6".to_owned()
+            ]
+        );
+
+        // Without top-level `result.model`, the streamed primary assistant model wins over
+        // higher-token helpers in `modelUsage`.
+        let no_top_model = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "plan ready",
+            "usage": {"input_tokens": 200, "output_tokens": 100},
+            "modelUsage": {
+                "claude-opus-4-6": {"inputTokens": 200, "outputTokens": 100},
+                "claude-sonnet-4-6": {"inputTokens": 50_000, "outputTokens": 12_000}
+            }
+        });
+        let out = claude_result_after_with_models(
+            &no_top_model,
+            false,
+            Some("claude-opus-4-6"),
+            Some("claude-opus-4-6"),
+        )
+        .unwrap();
+        assert_eq!(out.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(out.aux_models, vec!["claude-sonnet-4-6".to_owned()]);
+
+        // Without top-level `model` or streamed assistant model, the launched model alias
+        // (`opus`) matches its `modelUsage` entry instead of letting Sonnet win by token count.
+        let out =
+            claude_result_after_with_models(&no_top_model, false, None, Some("opus")).unwrap();
+        assert_eq!(out.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(out.aux_models, vec!["claude-sonnet-4-6".to_owned()]);
     }
 
     #[test]

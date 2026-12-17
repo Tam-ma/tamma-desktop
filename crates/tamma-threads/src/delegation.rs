@@ -133,7 +133,10 @@ impl SwitchParams {
 /// A child to create (shared by delegate and panel).
 struct ChildSpec {
     id: String,
+    /// Configured persona / catalog role id (`planner`, `implementer`, custom persona, ...).
     role: String,
+    /// Effective canonical owner work role whose model list will run this child.
+    effective_role: String,
     title: String,
     task: String,
     workspace_mode: String,
@@ -156,6 +159,7 @@ fn options_of(spec: &ChildSpec) -> Value {
     if let Some(b) = &spec.base_ref {
         o.insert("base_ref".into(), json!(b));
     }
+    o.insert("effective_role".into(), json!(spec.effective_role));
     o.insert("launch".into(), json!("local"));
     Value::Object(o)
 }
@@ -219,7 +223,8 @@ fn insert_child(
         json!({
             "threadId": child.thread_id,
             "parentThreadId": parent.thread_id,
-            "role": child.role_id,
+            "role": spec.effective_role,
+            "persona": child.role_id,
             "launch": "local",
             "ciDispatch": false,
             "admission": admission,
@@ -237,7 +242,8 @@ fn insert_child(
             "rootThreadId": child.root_thread_id,
             "projectId": child.project_id,
             "kind": child.kind,
-            "role": child.role_id,
+            "role": spec.effective_role,
+            "persona": child.role_id,
             "title": child.title,
             "workspaceMode": child.workspace_mode,
             "autonomy": child.autonomy_level,
@@ -258,7 +264,8 @@ fn insert_child(
         json!({
             "subThreadId": child.thread_id,
             "projectId": child.project_id,
-            "agent": tamma_providers::roles::recorded_role(Some(&child.role_id)),
+            "agent": spec.effective_role,
+            "persona": child.role_id,
             "title": child.title,
             "status": desktop_status(&child.work_state),
             "parentThreadId": parent.thread_id,
@@ -502,9 +509,11 @@ impl Threads {
             self.admit_governance(&resolved, &keys, p.confirmed.unwrap_or(false))?;
         // A child whose kind of work nobody ranked never starts: the caller hears it now, after
         // governance has had its say.
+        let routing_role = routing_role_of(&resolved, &role);
+        let effective_role = tamma_providers::roles::recorded_role(Some(&routing_role));
         self.cfg
             .providers
-            .ready(&routing_role_of(&resolved, &role), &parent.project_id)?;
+            .ready(&routing_role, &parent.project_id)?;
         let id = Uuid::now_v7().to_string();
         // An account or model named by an older caller no longer pins the child: the role's
         // ranking decides (and falls back down it).
@@ -524,6 +533,7 @@ impl Threads {
         let spec = ChildSpec {
             id: id.clone(),
             role: role.clone(),
+            effective_role,
             title,
             task: task.clone(),
             workspace_mode: isolation.clone(),
@@ -917,11 +927,13 @@ impl Threads {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7)",
                 params![panel_id, parent.thread_id, clip(&subject, 4096), subject_digest, rubric_digest, policy.to_string(), now()],
             )?;
+            let effective_role = effective_role_of(&resolved, &role);
             let mut views = Vec::new();
             for (thread, fam, instance, model) in &members {
                 let spec = ChildSpec {
                     id: thread.clone(),
                     role: role.clone(),
+                    effective_role: effective_role.clone(),
                     title: clip(&format!("review ({fam}): {subject}"), 120),
                     task: clip(&subject, 4096),
                     workspace_mode: member_mode.into(),
@@ -1390,6 +1402,11 @@ pub(crate) fn routing_role_of(resolved: &Resolved, role: &str) -> String {
         .role(role)
         .and_then(|r| r["routing_role"].as_str().map(str::to_owned))
         .unwrap_or_else(|| role.to_owned())
+}
+
+/// Resolves the canonical owner work role whose model list will run `role` under `resolved`.
+pub(crate) fn effective_role_of(resolved: &Resolved, role: &str) -> String {
+    tamma_providers::roles::recorded_role(Some(&routing_role_of(resolved, role)))
 }
 
 /// No ranking is saved for this kind of work: ask, never pick accounts for the person.

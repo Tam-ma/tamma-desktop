@@ -1814,6 +1814,7 @@ impl CodexDriver {
             headers: Vec::new(),
             usage_id: (!st.turn_id.is_empty()).then(|| st.turn_id.clone()),
             model: thread_model,
+            aux_models: Vec::new(),
             usage_reported: Some(st.usage_reported),
             usage_from_session_log: false,
             single_request: false,

@@ -171,6 +171,7 @@ fn turn_outcome(model: &str, output: Value) -> TurnOutcome {
         headers: Vec::new(),
         usage_id: None,
         model: Some(model.into()),
+        aux_models: Vec::new(),
         usage_reported: Some(UsageReported::all()),
         usage_from_session_log: false,
         single_request: false,
@@ -631,6 +632,10 @@ async fn every_role_bearing_event_for_brain_coding_and_review_records_the_real_r
             inp["brainRole"], expected_brain_role,
             "WORKFLOW.INPUTS.RECORDED brainRole {stage}: {inp}"
         );
+        assert_eq!(
+            inp["live_turn_id"], cost["live_turn_id"],
+            "WORKFLOW.INPUTS.RECORDED and COST.TURN.RECORDED must share live_turn_id on {stage}"
+        );
 
         // `design` is the initial spawned step (`DEVRUN.RUN.STARTED`), while every subsequent
         // step emits `DEVRUN.RUN.STEPPED`.
@@ -709,17 +714,17 @@ async fn every_role_bearing_event_for_brain_coding_and_review_records_the_real_r
 
         let inp = inputs
             .iter()
-            .find(|e| {
-                e["turn_id"]
-                    .as_str()
-                    .is_some_and(|t| t.contains(&format!(":{stage}:")))
-            })
+            .find(|e| e["stage_id"] == stage)
             .unwrap_or_else(|| panic!("missing {stage} WORKFLOW.INPUTS.RECORDED: {inputs:#?}"));
         assert_eq!(
             inp["role"], expected_role,
             "WORKFLOW.INPUTS.RECORDED {stage}: {inp}"
         );
         assert_eq!(inp["brainRole"], expected_brain_role, "{inp}");
+        assert_eq!(
+            inp["live_turn_id"], cost["live_turn_id"],
+            "WORKFLOW.INPUTS.RECORDED and COST.TURN.RECORDED must share live_turn_id on {stage}"
+        );
     }
 
     // 4. Verify `workflow.timing` surfaces the exact same role & brain_role for every turn with

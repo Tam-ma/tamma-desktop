@@ -332,12 +332,20 @@ pub(crate) fn set_state(tx: &Transaction<'_>, row: &mut ThreadRow, to: &str) -> 
     .tag_opt("workflowId", row.root_workflow_id.as_deref())
     .emit(tx)?;
     if row.is_child() {
+        let agent = row
+            .options
+            .get("effective_role")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| tamma_providers::roles::recorded_role(Some(&row.role_id)));
         ev(
             "SUBTHREAD.STATUS.CHANGED",
             json!({
                 "subThreadId": row.thread_id,
                 "projectId": row.project_id,
-                "agent": tamma_providers::roles::recorded_role(Some(&row.role_id)),
+                "agent": agent,
+                "persona": row.role_id,
                 "title": row.title,
                 "status": desktop_status(to),
                 "workState": to,
@@ -795,6 +803,8 @@ impl Threads {
             Some(b) if ws_mode == "worktree" => Some(b.to_owned()),
             _ => None,
         };
+        let effective_role = crate::delegation::effective_role_of(&resolved, &role);
+        let init_options = json!({"effective_role": effective_role}).to_string();
         let out = self.tx(|tx| {
             let receipt = match &p.command_id {
                 Some(cid) => Some((cid.clone(), receipt_lookup(tx, "thread.create", cid, &normalized)?)),
@@ -805,8 +815,8 @@ impl Threads {
             }
             let ts = now();
             tx.execute(
-                &format!("INSERT INTO threads ({THREAD_COLS}) VALUES (?1, NULL, ?1, NULL, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, '{{}}', ?7, ?11, ?8, ?12, NULL, NULL, NULL, 'idle', ?9, 0, 1, 0, 0, 0, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, ?10, ?10, NULL)"),
-                params![id, project, kind, role, title, task, ws_mode, repo, i64::from(autonomy), ts, ws_state, base_ref],
+                &format!("INSERT INTO threads ({THREAD_COLS}) VALUES (?1, NULL, ?1, NULL, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, ?13, ?7, ?11, ?8, ?12, NULL, NULL, NULL, 'idle', ?9, 0, 1, 0, 0, 0, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, ?10, ?10, NULL)"),
+                params![id, project, kind, role, title, task, ws_mode, repo, i64::from(autonomy), ts, ws_state, base_ref, init_options],
             )?;
             ev(
                 "THREAD.CREATE.COMMITTED",
@@ -815,7 +825,8 @@ impl Threads {
                     "rootThreadId": id,
                     "projectId": project,
                     "kind": kind,
-                    "role": role,
+                    "role": effective_role,
+                    "persona": role,
                     "title": title,
                     "workspaceMode": ws_mode,
                     "autonomy": autonomy,
@@ -1956,10 +1967,7 @@ impl Threads {
             .tag("threadId", &row.thread_id)
             .tag("projectId", &row.project_id)
             .emit(tx)?;
-            let routing_role = resolved
-                .role(&row.role_id)
-                .and_then(|r| r["routing_role"].as_str().map(str::to_owned))
-                .unwrap_or_else(|| row.role_id.clone());
+            let routing_role = crate::delegation::routing_role_of(&resolved, &row.role_id);
             let agent_token = if resolved.value["agents"]["messaging"]["enabled"] == true { Some(crate::messaging::AgentToken::mint(tx,&row,&attempt_id)?) } else { None };
             let execution=self.steer_execution(&row.thread_id,&attempt_id);
             // Where this one turn starts in the role's ranking: a person's live switch (used

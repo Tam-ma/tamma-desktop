@@ -1368,6 +1368,7 @@ fn session_gate_denies_tools_outside_the_allowlist_without_asking() {
         &exec,
         limits(),
         Some(&allow),
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -1743,4 +1744,59 @@ fn every_claude_tool_decoded_from_its_frame_has_an_action() {
             );
         }
     }
+}
+
+#[test]
+fn streaming_session_keeps_opus_primary_model_when_sonnet_helper_uses_more_tokens() {
+    let (peer, _seen) = mock(|m| {
+        m.recv();
+        m.emit(json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": "s-opus",
+            "model": "claude-opus-4-6[1m]"
+        }));
+        // Subagent helper message using Sonnet (has `parent_tool_use_id`) must not overwrite
+        // the primary turn model.
+        m.emit(json!({
+            "type": "assistant",
+            "session_id": "s-opus",
+            "parent_tool_use_id": "toolu_helper_1",
+            "message": {"model": "claude-sonnet-4-6", "content": [{"type": "text", "text": "helper"}]}
+        }));
+        // Primary assistant response on Opus.
+        m.emit(json!({
+            "type": "assistant",
+            "session_id": "s-opus",
+            "message": {"model": "claude-opus-4-6", "content": [{"type": "text", "text": "done"}]}
+        }));
+        // Final result omits top-level `model`, and Sonnet helper has far more tokens in `modelUsage`.
+        m.emit(json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "session_id": "s-opus",
+            "result": "done",
+            "usage": {"input_tokens": 500, "output_tokens": 120},
+            "modelUsage": {
+                "claude-opus-4-6": {"inputTokens": 500, "outputTokens": 120},
+                "claude-sonnet-4-6": {"inputTokens": 80_000, "outputTokens": 15_000}
+            }
+        }));
+        m.wait_eof();
+    });
+    let (_sink, exec) = collecting();
+    let wire = StreamJsonWire;
+    let out = drive_session_restricted(
+        peer,
+        &wire,
+        &[wire.user_frame("design it")],
+        &exec,
+        limits(),
+        None,
+        Some("claude-opus-4-6"),
+    )
+    .unwrap();
+    assert_eq!(out.model.as_deref(), Some("claude-opus-4-6"));
+    assert_eq!(out.aux_models, vec!["claude-sonnet-4-6".to_owned()]);
 }

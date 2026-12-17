@@ -1187,6 +1187,7 @@ fn drive(
                 headers: Vec::new(),
                 usage_id: None,
                 model: None,
+                aux_models: Vec::new(),
                 usage_reported: None,
                 usage_from_session_log: false,
                 single_request: false,

@@ -2802,6 +2802,7 @@ impl Workflows {
         }
         set.enforce(&available)?;
         let op_id = format!("{}-{}-{}", row.run_id, stage, row.step_seq);
+        let live_turn_id = uuid::Uuid::now_v7().to_string();
         let work_id = row
             .work_workflow_id
             .clone()
@@ -2814,6 +2815,7 @@ impl Workflows {
                     project_id: &row.project_id,
                     run_id: Some(&row.run_id),
                     turn_id: &op_id,
+                    live_turn_id: Some(&live_turn_id),
                 },
                 &set,
             )
@@ -2866,6 +2868,7 @@ impl Workflows {
             action,
             routing_role: stages::routing_role(kind, &stage).into(),
             brain_role,
+            live_turn_id: Some(live_turn_id),
             prompt,
             approval_policy,
         };
@@ -4569,31 +4572,39 @@ impl Workflows {
                         // code), which step's result sent it back, and the attempt. When the run
                         // skipped `design` and `red` on a send-back, the initial step records
                         // those skipped stages and the send-back reason.
-                        if let Some(state) = (row.engine == "local" && kind == Kind::Coding)
+                        let local_state = (row.engine == "local" && kind == Kind::Coding)
                             .then(|| {
                                 serde_json::from_str::<super::coding::State>(&advance.token).ok()
                             })
-                            .flatten()
-                        {
-                            if let Some(rerun) = state.rerun {
+                            .flatten();
+                        if let Some(state) = &local_state {
+                            if let Some(rerun) = &state.rerun {
                                 payload["rerunReason"] = json!(rerun.reason);
                                 payload["attempt"] = json!(rerun.attempt);
-                                if let Some(of) = rerun.of {
+                                if let Some(of) = &rerun.of {
                                     payload["rerunOf"] = json!(of);
                                 }
                             }
                             if from_start && !state.skipped_stages.is_empty() {
                                 payload["skippedStages"] = json!(state.skipped_stages);
-                                if let Some(reason) = state.direct_fix_reason {
+                                if let Some(reason) = &state.direct_fix_reason {
                                     payload["sendbackReason"] = json!(reason);
                                 }
                             }
                         }
-                        payload["role"] = json!(tamma_providers::roles::recorded_role(Some(
-                            stages::routing_role(kind, &row.stage)
-                        )));
-                        if let Some(br) = brain_role.as_deref().filter(|r| !r.is_empty()) {
-                            payload["brainRole"] = json!(br);
+                        let tamma_executed = row.stage == super::file_issue::STAGE
+                            || (kind == Kind::Coding
+                                && row.stage == coding::VERIFY
+                                && local_state.as_ref().is_some_and(|s| s.single_session));
+                        if tamma_executed {
+                            payload["executor"] = json!("tamma");
+                        } else {
+                            payload["role"] = json!(tamma_providers::roles::recorded_role(Some(
+                                stages::routing_role(kind, &row.stage)
+                            )));
+                            if let Some(br) = brain_role.as_deref().filter(|r| !r.is_empty()) {
+                                payload["brainRole"] = json!(br);
+                            }
                         }
                         devrun_event(tx, "DEVRUN.RUN.STEPPED", &row, payload)?;
                     }

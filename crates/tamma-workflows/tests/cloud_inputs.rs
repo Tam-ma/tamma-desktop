@@ -77,6 +77,7 @@ fn step<'a>(role: &'a str, stage: &'a str, seq: u32) -> CloudStep<'a> {
         stage_id: stage,
         step_seq: seq,
         run_id: "cell-run-1",
+        live_turn_id: None,
         diff: None,
         checks: None,
     }
@@ -259,7 +260,33 @@ fn cloud_steps_get_local_supplied_context_and_read_updates_after_cloud_start() {
         .cloud_turn_inputs(&row, &step("planner", "plan", 2))
         .unwrap();
     assert!(updated.contains("Updated context on this computer."));
-    for kinds in kinds_of(&h, "planner") {
+    for kinds in kinds_of(&h, "architect") {
         has(&kinds, &["request", "supplied_context"]);
     }
+}
+
+#[test]
+fn cloud_input_events_record_actual_stage_id_separately_from_policy_key_and_role() {
+    let (h, wf, row) = cycle();
+    wf.cloud_turn_inputs(&row, &step("planner", "plan", 1))
+        .unwrap();
+    wf.cloud_turn_inputs(&row, &step("reviewer", "review", 2))
+        .unwrap();
+
+    let events = h.events_of(tamma_workflows::inputs::EVENT);
+    let plan = events
+        .iter()
+        .find(|e| e["stage_id"] == "plan")
+        .unwrap_or_else(|| panic!("expected stage_id == \"plan\": {events:#?}"));
+    assert_eq!(plan["stage_key"], "planner", "{plan}");
+    assert_eq!(plan["role"], "architect", "{plan}");
+    assert_eq!(plan["brainRole"], "planner", "{plan}");
+
+    let review = events
+        .iter()
+        .find(|e| e["stage_id"] == "review")
+        .unwrap_or_else(|| panic!("expected stage_id == \"review\": {events:#?}"));
+    assert_eq!(review["stage_key"], "reviewer", "{review}");
+    assert_eq!(review["role"], "reviewer", "{review}");
+    assert_eq!(review["brainRole"], "reviewer", "{review}");
 }

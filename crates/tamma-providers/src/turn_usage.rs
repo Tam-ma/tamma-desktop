@@ -235,9 +235,30 @@ pub struct TurnTrace {
         alias = "brain_role"
     )]
     pub brain_role: Option<String>,
+    /// Legacy `work_role` / `workRole` read from older stored records so totals, filters, and
+    /// activity projection recover the real owner role; never serialized on new turns.
+    #[serde(default, skip_serializing, rename = "work_role", alias = "workRole")]
+    pub legacy_work_role: Option<String>,
+    /// Legacy `routing_role` / `routingRole` read from older stored records; never serialized on
+    /// new turns.
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "routing_role",
+        alias = "routingRole"
+    )]
+    pub legacy_routing_role: Option<String>,
     /// The model routing asked for, when the turn ran another (`model`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_model: Option<String>,
+    /// Helper or subagent models billed alongside the primary `model` during this turn.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        rename = "auxModels",
+        alias = "aux_models"
+    )]
+    pub aux_models: Vec<String>,
     /// The turn resumed the provider's earlier session instead of starting a new one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resumed: bool,
@@ -275,6 +296,35 @@ pub struct TurnFacts {
     /// The turn was one model request, so its prompt size is that request's prompt size (and a
     /// context tier can be applied exactly).
     pub single_request: bool,
+}
+
+impl TurnUsageRecord {
+    /// The canonical owner role whose model list actually ran this turn.
+    ///
+    /// For legacy records where a prompt cell overrode `role` (e.g. `role = "developer"`,
+    /// `work_role = "architect"`, `routing_role = "planner"`) or where `role` used a legacy
+    /// alias (`planner`, `implementer`, `orchestrator`), prefers `legacy_work_role`, then
+    /// `legacy_routing_role`, then `role`, normalized through [`crate::roles::recorded_role`].
+    pub fn effective_role(&self) -> String {
+        let source = self
+            .trace
+            .legacy_work_role
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.trace
+                    .legacy_routing_role
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or(self.role.as_str());
+        crate::roles::recorded_role(Some(source))
+    }
+
+    /// Rewrites `self.role` in-place to [`Self::effective_role`] when reading stored records.
+    pub fn normalize_role(&mut self) {
+        self.role = self.effective_role();
+    }
 }
 
 /// Canonical role id for records: legacy `orc` is `orchestrator`; empty is `agent`.
@@ -527,7 +577,7 @@ impl GroupBy {
         let or_none = |v: &Option<String>| v.clone().unwrap_or_else(|| "none".into());
         match self {
             GroupBy::Run => or_none(&r.run_id),
-            GroupBy::Role => r.role.clone(),
+            GroupBy::Role => r.effective_role(),
             GroupBy::Agent => r.agent_id.clone(),
             GroupBy::Account => r.account_id.clone(),
             GroupBy::Project => or_none(&r.project_id),
@@ -659,10 +709,14 @@ impl TotalsFilter {
         let eq = |want: &Option<String>, have: Option<&str>| {
             want.as_deref().is_none_or(|w| Some(w) == have)
         };
+        let role_matches = self
+            .role
+            .as_deref()
+            .is_none_or(|w| crate::roles::recorded_role(Some(w)) == r.effective_role());
         eq(&self.project_id, r.project_id.as_deref())
             && eq(&self.run_id, r.run_id.as_deref())
             && eq(&self.account_id, Some(&r.account_id))
-            && eq(&self.role, Some(&r.role))
+            && role_matches
             && self.since_ms.is_none_or(|s| r.at_ms >= s)
             && self.until_ms.is_none_or(|u| r.at_ms < u)
     }
@@ -1023,7 +1077,7 @@ mod tests {
         };
         let s = summarize(&recs, &filter, &[GroupBy::Role, GroupBy::Run]);
         let roles = &s.groups[&GroupBy::Role];
-        let orc = roles.iter().find(|r| r.key == "orchestrator").unwrap();
+        let orc = roles.iter().find(|r| r.key == "chat").unwrap();
         assert_eq!(orc.turns, 2, "Tamma's own turns are counted");
         let cost: Micros = roles.iter().map(|r| r.equivalent_cost_micros).sum();
         let turns: u64 = roles.iter().map(|r| r.turns).sum();
@@ -1102,6 +1156,88 @@ mod tests {
         );
         assert_eq!(canonical_role(Some("orc")), "orchestrator");
         assert_eq!(canonical_role(None), "agent");
+    }
+
+    #[test]
+    fn legacy_design_record_merges_with_new_architect_record_in_totals_and_filter() {
+        let legacy_json = serde_json::json!({
+            "record_version": 1,
+            "turn_id": "t-old-design",
+            "at_ms": 1_700_000_000_000i64,
+            "project_id": "roombook",
+            "run_id": "wf-1",
+            "role": "developer",
+            "work_role": "architect",
+            "routing_role": "planner",
+            "agent_id": "wf-1",
+            "account_id": "acct-architect",
+            "provider": "claude",
+            "billing": "subscription",
+            "model": "claude-opus-4-6",
+            "model_source": "reported",
+            "tokens": {"input": 1000, "output": 200, "cache_read": 0, "cache_write": 0, "reasoning": "not_reported"},
+            "usage_source": "turn",
+            "cost_basis": "list_price",
+            "price_table_version": "test",
+            "unit_prices_per_mtok": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+        });
+        let new_json = serde_json::json!({
+            "record_version": 1,
+            "turn_id": "t-new-design",
+            "at_ms": 1_700_000_010_000i64,
+            "project_id": "roombook",
+            "run_id": "wf-2",
+            "role": "architect",
+            "brainRole": "planner",
+            "stage": "design",
+            "agent_id": "wf-2",
+            "account_id": "acct-architect",
+            "provider": "claude",
+            "billing": "subscription",
+            "model": "claude-opus-4-6",
+            "model_source": "reported",
+            "tokens": {"input": 500, "output": 100, "cache_read": 0, "cache_write": 0, "reasoning": "not_reported"},
+            "usage_source": "turn",
+            "cost_basis": "list_price",
+            "price_table_version": "test",
+            "unit_prices_per_mtok": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+        });
+        let legacy: TurnUsageRecord = serde_json::from_value(legacy_json).unwrap();
+        let fresh: TurnUsageRecord = serde_json::from_value(new_json).unwrap();
+        assert_eq!(legacy.effective_role(), "architect");
+        assert_eq!(fresh.effective_role(), "architect");
+
+        // Never re-serialize legacy fields.
+        let serialized = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized.get("work_role").is_none(), "{serialized}");
+        assert!(serialized.get("routing_role").is_none(), "{serialized}");
+
+        let s = summarize(
+            [&legacy, &fresh],
+            &TotalsFilter::default(),
+            &[GroupBy::Role],
+        );
+        let roles = &s.groups[&GroupBy::Role];
+        assert_eq!(
+            roles.len(),
+            1,
+            "merged into single architect row: {roles:?}"
+        );
+        assert_eq!(roles[0].key, "architect");
+        assert_eq!(roles[0].turns, 2);
+        assert_eq!(roles[0].tokens.input, 1_500);
+
+        let by_arch = TotalsFilter {
+            role: Some("architect".into()),
+            ..Default::default()
+        };
+        assert!(by_arch.matches(&legacy));
+        assert!(by_arch.matches(&fresh));
+        let by_dev = TotalsFilter {
+            role: Some("developer".into()),
+            ..Default::default()
+        };
+        assert!(!by_dev.matches(&legacy));
     }
 
     #[test]

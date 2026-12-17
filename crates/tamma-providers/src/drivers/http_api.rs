@@ -1665,6 +1665,7 @@ async fn stream_turn(
         headers,
         usage_id: acc.usage_id,
         model: acc.model,
+        aux_models: Vec::new(),
         usage_reported: Some(acc.reported),
         usage_from_session_log: false,
         // One HTTP completion; the tool loop counts its own.

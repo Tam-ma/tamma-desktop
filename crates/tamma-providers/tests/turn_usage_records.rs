@@ -35,6 +35,7 @@ fn outcome(model: Option<&str>, usage: TokenUsage, reported: Option<UsageReporte
         headers: Vec::new(),
         usage_id: None,
         model: model.map(str::to_owned),
+        aux_models: Vec::new(),
         usage_reported: reported,
         usage_from_session_log: false,
         single_request: false,

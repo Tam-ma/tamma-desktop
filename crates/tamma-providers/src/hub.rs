@@ -2436,8 +2436,16 @@ fn turn_trace(
     spec: &TurnSpec,
     d: &Dispatch,
     record: &crate::turn_usage::TurnUsageRecord,
+    aux_models: &[String],
 ) -> crate::turn_usage::TurnTrace {
     let nonempty = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
+    let mut aux: Vec<String> = aux_models
+        .iter()
+        .filter(|m| !m.is_empty() && m.as_str() != record.model.as_str())
+        .cloned()
+        .collect();
+    aux.sort();
+    aux.dedup();
     crate::turn_usage::TurnTrace {
         live_turn_id: nonempty(&spec.place.live_turn_id),
         sub_thread_id: nonempty(&spec.place.sub_thread_id),
@@ -2445,8 +2453,11 @@ fn turn_trace(
         step_id: nonempty(&spec.place.step_id),
         stage: nonempty(&spec.place.stage),
         brain_role: nonempty(&spec.place.brain_role),
+        legacy_work_role: None,
+        legacy_routing_role: None,
         requested_model: (!d.selection.model.is_empty() && d.selection.model != record.model)
             .then(|| d.selection.model.clone()),
+        aux_models: aux,
         resumed: d
             .request
             .native_thread_id
@@ -2483,6 +2494,7 @@ fn role_resolved_event(
     d: &Dispatch,
     inst: &ProviderInstance,
     models: &crate::model_kinds::TurnModels,
+    aux_models: &[String],
     review: Option<crate::roles::IndependenceCheck>,
     reviewer_model_listed: Option<bool>,
 ) -> ProviderEvent {
@@ -2506,6 +2518,9 @@ fn role_resolved_event(
             "reviewer_model_listed": reviewer_model_listed,
         }),
     );
+    if !aux_models.is_empty() {
+        e.payload["auxModels"] = json!(aux_models);
+    }
     if let Some(brain_role) = spec.place.brain_role.as_deref().filter(|s| !s.is_empty()) {
         e.payload["brainRole"] = json!(brain_role);
     }
@@ -9799,6 +9814,9 @@ impl ProviderHub {
         if let Some(m) = &models.reported {
             completed.payload["actualModel"] = json!(m);
         }
+        if !record.trace.aux_models.is_empty() {
+            completed.payload["auxModels"] = json!(&record.trace.aux_models);
+        }
         completed.payload["modelSource"] = json!(record.model_source);
         let review = inner.state.review_check(
             &inst,
@@ -9830,6 +9848,7 @@ impl ProviderHub {
             d,
             &inst,
             &models,
+            &record.trace.aux_models,
             review,
             reviewer_model_listed,
         ));
@@ -9935,7 +9954,7 @@ impl ProviderHub {
                 single_request: outcome.single_request,
             },
         );
-        record.trace = turn_trace(spec, d, &record);
+        record.trace = turn_trace(spec, d, &record, &outcome.aux_models);
         record
     }
 
@@ -10133,6 +10152,7 @@ impl ProviderHub {
                 headers: Vec::new(),
                 usage_id: None,
                 model: None,
+                aux_models: Vec::new(),
                 usage_reported: None,
                 usage_from_session_log: false,
                 single_request: false,

@@ -1329,6 +1329,7 @@ fn reports(factory: &ScriptedFactory, id: &str, model: &str) {
             headers: Vec::new(),
             usage_id: None,
             model: Some(model.to_owned()),
+            aux_models: Vec::new(),
             usage_reported: None,
             usage_from_session_log: false,
             single_request: false,

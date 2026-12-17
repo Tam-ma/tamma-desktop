@@ -577,6 +577,7 @@ fn scripted_turn(output: String) -> TurnOutcome {
         headers: Vec::new(),
         usage_id: None,
         model: Some("fixture-model".into()),
+        aux_models: Vec::new(),
         usage_reported: None,
         usage_from_session_log: false,
         single_request: true,
@@ -628,6 +629,7 @@ fn hub_agent_runs_design_role_on_a_non_claude_account() {
     let agent = HubAgent::new(hub, turns);
     let request = AgentRequest {
         stage_id: None,
+        live_turn_id: None,
         approval_policy: Default::default(),
         cwd: None,
         review_authors: Vec::new(),

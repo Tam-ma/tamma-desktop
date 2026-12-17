@@ -197,6 +197,9 @@ pub struct AgentRequest {
     /// non-JSON reply for this step.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_accounts: Vec<String>,
+    /// Live turn id shared between `WORKFLOW.INPUTS.RECORDED` and `COST.TURN.RECORDED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_turn_id: Option<String>,
 }
 
 /// The heading of the closing section that lists a rejected reply's violations (the role
@@ -829,6 +832,7 @@ impl HubAgent {
                 .map(|tag| tag.split(":review:").next().unwrap_or(tag).to_owned())
         });
         spec.place.step_id = lifecycle_step(&req.op_id, &req.workflow_id);
+        spec.place.live_turn_id = req.live_turn_id.clone();
         // Keep usage on the work run even though its concurrent investigation needs a
         // separate provider route.
         spec.run_id = req
@@ -1078,6 +1082,7 @@ impl crate::requirements::stages::RequirementsModel for HubRequirements {
         spec.place.step_id = step_of(&turn.op_id, &turn.stage);
         spec.place.stage = Some(turn.stage.clone());
         spec.place.brain_role = turn.brain_role.clone();
+        spec.place.live_turn_id = turn.live_turn_id.clone();
         spec.cwd = turn.cwd.clone();
         spec.approval_policy = turn.approval_policy.clone();
         let v = run_provider_turn(&self.hub, &self.turns, spec, None, &|| false)?;
@@ -1139,6 +1144,7 @@ impl crate::devruns::stages::DevAgent for HubAgent {
         spec.place.step_id = step_of(&turn.op_id, &turn.stage);
         spec.place.stage = Some(turn.stage.clone());
         spec.place.brain_role = turn.brain_role.clone();
+        spec.place.live_turn_id = turn.live_turn_id.clone();
         spec.cwd = turn.cwd.clone();
         spec.approval_policy = turn.approval_policy.clone();
         let sub = format!("{}:{}", turn.workflow_id, turn.kind.as_str());
@@ -3406,6 +3412,7 @@ mod tests {
         let role_prompt = "Review the change as the senior reviewer.\n\nReply with one JSON object of this shape:\n```json\n{\"issues\": [{\"file\": \"path\", \"line\": \"12\", \"severity\": \"critical|major|minor|style\", \"category\": \"bug|security|performance|convention|test-coverage\", \"issue\": \"what\", \"fix\": \"how\"}], \"summary\": {\"decision\": \"APPROVE|REQUEST_CHANGES\", \"text\": \"…\"}}\n```\nWhen you find nothing, return `\"issues\": []` and say in `summary.text` what you checked.";
         let mut request = AgentRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             cwd: None,
             review_authors: Vec::new(),
@@ -3494,6 +3501,7 @@ mod tests {
         };
         let request = AgentRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             cwd: None,
             review_authors: Vec::new(),
@@ -3549,6 +3557,7 @@ mod tests {
         };
         let request = AgentRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             cwd: None,
             review_authors: Vec::new(),
@@ -3592,6 +3601,7 @@ mod tests {
         let text = format!("{}\n{tail}", "x".repeat(70 * 1024));
         let request = AgentRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             cwd: None,
             review_authors: Vec::new(),
@@ -3972,6 +3982,7 @@ mod tests {
     fn r3_request(previous: Option<Value>, violations: Vec<Violation>) -> AgentRequest {
         AgentRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             cwd: None,
             review_authors: Vec::new(),
@@ -4635,6 +4646,7 @@ mod tests {
                 let problem = json_reply_problem(&raw);
                 let prompt = AgentRequest {
                     stage_id: None,
+                    live_turn_id: None,
                     approval_policy: Default::default(),
                     cwd: None,
                     review_authors: Vec::new(),

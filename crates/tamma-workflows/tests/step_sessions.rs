@@ -66,6 +66,7 @@ fn every_workflow_step_starts_a_fresh_session_and_the_report_resumes_the_edits()
     requirements
         .turn(&RequirementsTurn {
             op_id: "req-op".into(),
+            live_turn_id: None,
             workflow_id: WF.into(),
             project_id: "proj".into(),
             cwd: None,
@@ -79,6 +80,7 @@ fn every_workflow_step_starts_a_fresh_session_and_the_report_resumes_the_edits()
     agent
         .run(&AgentRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             cwd: None,
             review_authors: Vec::new(),
@@ -133,6 +135,7 @@ fn every_workflow_step_starts_a_fresh_session_and_the_report_resumes_the_edits()
     agent
         .turn(&DevTurn {
             work_stage: None,
+            live_turn_id: None,
             op_id: "op-1".into(),
             workflow_id: WF.into(),
             project_id: "proj".into(),

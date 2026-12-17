@@ -1416,6 +1416,7 @@ impl AcpDriver {
                 headers: Vec::new(),
                 usage_id: None,
                 model: effective_model,
+                aux_models: Vec::new(),
                 usage_reported: Some(st.reported()),
                 usage_from_session_log: false,
                 single_request: false,

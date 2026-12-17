@@ -418,6 +418,9 @@ pub struct InputRef {
 pub struct InputSet {
     pub workflow: String,
     pub stage: String,
+    /// Optional separate policy lookup key when the recorded `stage_id` (e.g. `"plan"`,
+    /// `"review"`) differs from the row key in [`needs`] (e.g. `"planner"`, `"reviewer"`).
+    pub policy_stage: Option<String>,
     pub role: String,
     /// The Brain step's raw original role (for debugging), when a Brain step drove the turn.
     pub brain_role: Option<String>,
@@ -447,10 +450,25 @@ impl InputSet {
         InputSet {
             workflow: workflow.to_owned(),
             stage: stage.to_owned(),
+            policy_stage: None,
             role: tamma_providers::roles::recorded_role(Some(role)),
             brain_role: None,
             items: Vec::new(),
         }
+    }
+
+    /// Sets a separate policy lookup key for [`needs`] while preserving `stage` as the recorded
+    /// `stage_id` on `WORKFLOW.INPUTS.RECORDED`.
+    pub fn with_policy_stage(mut self, policy_stage: &str) -> Self {
+        let trimmed = policy_stage.trim();
+        if !trimmed.is_empty() {
+            self.policy_stage = Some(trimmed.to_owned());
+        }
+        self
+    }
+
+    fn policy_stage_name(&self) -> &str {
+        self.policy_stage.as_deref().unwrap_or(&self.stage)
     }
 
     /// Preserves the Brain step's raw original role for debugging (`brainRole`).
@@ -491,7 +509,7 @@ impl InputSet {
 
     /// The needed inputs the run has (`available`) that this turn was not given.
     pub fn missing(&self, available: &BTreeSet<InputKind>) -> Vec<InputKind> {
-        needs(&self.workflow, &self.stage)
+        needs(&self.workflow, self.policy_stage_name())
             .iter()
             .copied()
             .filter(|k| available.contains(k) && !self.has(*k))
@@ -525,7 +543,7 @@ impl InputSet {
         }
         let mut payload = json!({
             "stage_id": safe_id(&self.stage),
-            "stage_key": safe_id(&stage_key(&self.stage)),
+            "stage_key": safe_id(&stage_key(self.policy_stage_name())),
             "role": safe_id(&self.role),
             "inputs": self.items.iter().map(|i| json!({"id": i.id, "kind": i.kind.as_str()})).collect::<Vec<_>>(),
             "counts": counts,
@@ -548,6 +566,9 @@ pub struct TurnOf<'a> {
     pub run_id: Option<&'a str>,
     /// Stable per logical turn (a retry reuses it).
     pub turn_id: &'a str,
+    /// Live turn id shared with `COST.TURN.RECORDED` (`live_turn_id`) and `ACT.SESSION.STARTED`
+    /// (`turnId`) so `run_timing` joins inputs to their exact turn even across retries.
+    pub live_turn_id: Option<&'a str>,
 }
 
 /// Emits `WORKFLOW.INPUTS.RECORDED` for one turn inside the caller's transaction.
@@ -557,6 +578,9 @@ pub fn record(conn: &Connection, turn: TurnOf<'_>, set: &InputSet) -> Result<()>
     payload["status"] = json!("recorded");
     payload["definition_id"] = json!(set.workflow);
     payload["turn_id"] = json!(safe_id(turn.turn_id));
+    if let Some(ltid) = turn.live_turn_id.filter(|s| !s.is_empty()) {
+        payload["live_turn_id"] = json!(safe_id(ltid));
+    }
     if let Some(run) = turn.run_id {
         payload["run_id"] = json!(run);
     }

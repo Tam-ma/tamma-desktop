@@ -3239,7 +3239,14 @@ impl ActiveTurnRegistry {
                     .cloned()
             })
             .unwrap_or_default();
-        let turn_id = uuid::Uuid::now_v7().to_string();
+        let turn_id = spec
+            .place
+            .live_turn_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         let turn_token = (interactive || ask_eligible).then(mint_turn_token);
         let agent_token_hash = spec
             .mcp_servers

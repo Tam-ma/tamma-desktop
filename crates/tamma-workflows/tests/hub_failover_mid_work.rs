@@ -115,6 +115,7 @@ fn checkout() -> (tempfile::TempDir, PathBuf) {
 fn coding_step(root: &Path) -> DevTurn {
     DevTurn {
         work_stage: Some("implement/coding-1".into()),
+        live_turn_id: None,
         op_id: "op-1".into(),
         workflow_id: "wf-1".into(),
         project_id: "proj".into(),
@@ -266,6 +267,7 @@ fn a_read_only_review_that_read_files_moves_to_another_provider() {
     });
     let request = AgentRequest {
         stage_id: Some("plan_review".into()),
+        live_turn_id: None,
         approval_policy: Default::default(),
         cwd: None,
         review_authors: vec!["someone-else".into()],

@@ -1767,5 +1767,106 @@ fn delegation_messages_and_governed_thread_switch_carry_framed_context() {
     assert!(handoff.contains("<tamma-context-handoff untrusted=\"true\">"));
 }
 
+#[test]
+fn delegated_thread_events_agree_on_effective_routing_role_and_keep_persona() {
+    let fx = Fx::new();
+    let agents = fx.home.join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("auditor.toml"),
+        r#"
+display_name = "Auditor"
+description = "Audits plans."
+prompt_template = "roles/reviewer"
+routing_role = "reviewer"
+default_workspace_mode = "shared"
+max_turns = 4
+max_concurrent_instances = 3
+"#,
+    )
+    .unwrap();
+    let t = fx.threads();
+    let parent = ok(
+        &t,
+        "thread.create",
+        json!({"title": "root", "project_id": "payments", "repo_path": fx.repo_str(), "workspace_mode": "shared"}),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Default persona alias (`planner` -> owner role `architect`).
+    let child_default = ok(
+        &t,
+        "thread.delegate",
+        json!({
+            "parent_thread_id": parent,
+            "role": "planner",
+            "task": "Draft design",
+            "isolation": "shared",
+        }),
+    )["thread"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(&t, "thread.drive", json!({"thread_id": child_default}));
+
+    // 2. Custom persona (`auditor`) with configured `routing_role = "reviewer"`.
+    let child_custom = ok(
+        &t,
+        "thread.delegate",
+        json!({
+            "parent_thread_id": parent,
+            "role": "auditor",
+            "task": "Review architecture",
+            "isolation": "shared",
+        }),
+    )["thread"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(&t, "thread.drive", json!({"thread_id": child_custom}));
+
+    let admitted_all = fx.events_of("THREAD.DELEGATION.ADMITTED");
+    let committed_all = fx.events_of("THREAD.CREATE.COMMITTED");
+    let spawned_all = fx.events_of("SUBTHREAD.SPAWN.RECORDED");
+    let status_all = fx.events_of("SUBTHREAD.STATUS.CHANGED");
+    for (tid, expected_role, expected_persona) in [
+        (&child_default, "architect", "planner"),
+        (&child_custom, "reviewer", "auditor"),
+    ] {
+        let admitted = admitted_all
+            .iter()
+            .find(|e| e["threadId"] == *tid)
+            .expect("THREAD.DELEGATION.ADMITTED");
+        assert_eq!(admitted["role"], expected_role, "{admitted}");
+        assert_eq!(admitted["persona"], expected_persona, "{admitted}");
+
+        let committed = committed_all
+            .iter()
+            .find(|e| e["threadId"] == *tid)
+            .expect("THREAD.CREATE.COMMITTED");
+        assert_eq!(committed["role"], expected_role, "{committed}");
+        assert_eq!(committed["persona"], expected_persona, "{committed}");
+
+        let spawned = spawned_all
+            .iter()
+            .find(|e| e["subThreadId"] == *tid)
+            .expect("SUBTHREAD.SPAWN.RECORDED");
+        assert_eq!(spawned["agent"], expected_role, "{spawned}");
+        assert_eq!(spawned["persona"], expected_persona, "{spawned}");
+
+        let statuses: Vec<_> = status_all
+            .iter()
+            .filter(|e| e["subThreadId"] == *tid)
+            .collect();
+        assert!(!statuses.is_empty(), "expected SUBTHREAD.STATUS.CHANGED");
+        for st in statuses {
+            assert_eq!(st["agent"], expected_role, "{st}");
+            assert_eq!(st["persona"], expected_persona, "{st}");
+        }
+    }
+}
+
 #[path = "unit/panel_receipts.rs"]
 mod panel_receipts;

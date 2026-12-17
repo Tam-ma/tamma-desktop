@@ -791,7 +791,7 @@ impl TokenUsage {
 }
 
 /// A completed turn.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TurnOutcome {
     pub output: String,
     #[serde(default)]
@@ -807,10 +807,14 @@ pub struct TurnOutcome {
     /// Stable provider usage id for idempotent ledger entries.
     #[serde(default)]
     pub usage_id: Option<String>,
-    /// The model the tool says it ran (may differ from the one requested, e.g. an account
-    /// default or a CLI alias).
+    /// The primary model the tool says it ran (may differ from the one requested, e.g. an
+    /// account default or a CLI alias). Never replaced by a higher-token helper model.
     #[serde(default)]
     pub model: Option<String>,
+    /// Helper or subagent models billed alongside the primary `model` in the same turn
+    /// (e.g. Claude Code `modelUsage` entries other than the primary model).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aux_models: Vec<String>,
     /// Which usage fields the tool reported. `None`: inferred (zeros are unknown).
     #[serde(default)]
     pub usage_reported: Option<UsageReported>,
@@ -2304,6 +2308,7 @@ mod streaming_tests {
                 headers: Vec::new(),
                 usage_id: None,
                 model: None,
+                aux_models: Vec::new(),
                 usage_reported: None,
                 usage_from_session_log: false,
                 single_request: false,

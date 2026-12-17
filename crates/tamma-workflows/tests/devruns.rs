@@ -8968,6 +8968,15 @@ fn a_file_issue_step_files_once_and_reports_the_issue_without_touching_the_workt
     assert_eq!(issues.creates().len(), 1);
     // The reviewed change is what is delivered: filing wrote nothing into the worktree.
     assert_eq!(head(&f.repo), before);
+    // `file_issue` executes locally in Tamma with no model turn, so it must not claim a role.
+    let fi_step =
+        f.h.events_of("DEVRUN.RUN.STEPPED")
+            .into_iter()
+            .find(|e| e["stage"] == "file_issue")
+            .expect("DEVRUN.RUN.STEPPED for file_issue");
+    assert_eq!(fi_step["executor"], "tamma", "{fi_step}");
+    assert!(fi_step.get("role").is_none(), "{fi_step}");
+    assert!(fi_step.get("brainRole").is_none(), "{fi_step}");
 }
 
 /// The server's approval wait for a filing (Tam-ma/tamma #745's `ApprovalWait`).

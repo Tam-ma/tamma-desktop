@@ -8485,6 +8485,7 @@ impl Workflows {
                         project_id: &wf.project_id,
                         run_id: None,
                         turn_id: &turn_id,
+                        live_turn_id: None,
                     },
                     &set,
                 )

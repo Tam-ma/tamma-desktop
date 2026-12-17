@@ -32,8 +32,8 @@ use crate::driver::{
     ProviderError, TurnEvent, TurnExecutionContext, TurnOutcome, TurnRequest, UserQuestionRequest,
 };
 use crate::drivers::harness::{
-    classify_text, claude_limit_notice_error, claude_result_after, claude_usage,
-    is_claude_limit_notice, safe_token, HarnessDriver, HarnessSpec,
+    classify_text, claude_limit_notice_error, claude_result_after_with_models, claude_usage,
+    is_claude_limit_notice, normalize_claude_model, safe_token, HarnessDriver, HarnessSpec,
 };
 use crate::ids::DriverKind;
 use crate::mcp_config::{mcp_servers_json, merge_servers, validate_servers, McpConfigFile};
@@ -325,6 +325,10 @@ pub(crate) enum Inbound {
 #[derive(Debug, Default)]
 pub(crate) struct StreamState {
     session_id: Option<String>,
+    /// Model reported by the session `system/init` frame.
+    init_model: Option<String>,
+    /// Model reported by the primary (non-subagent) `assistant` message frame.
+    primary_model: Option<String>,
     saw_partial: bool,
     started_tools: HashSet<String>,
     completed_tools: HashSet<String>,
@@ -600,6 +604,9 @@ impl Wire for StreamJsonWire {
             "system" => {
                 st.note_session(&v, &mut out);
                 if str_at(&v, "subtype") == Some("init") {
+                    if let Some(m) = str_at(&v, "model").and_then(normalize_claude_model) {
+                        st.init_model = Some(m);
+                    }
                     out.push(Inbound::Event(TurnEvent::SessionInventory(
                         claude_inventory(&v),
                     )));
@@ -631,6 +638,18 @@ impl Wire for StreamJsonWire {
             }
             "assistant" => {
                 st.note_session(&v, &mut out);
+                // Top-level assistant messages (not belonging to a subagent tool call) carry the
+                // authoritative primary model for this turn.
+                let is_primary = v.get("parent_tool_use_id").is_none_or(Value::is_null);
+                if is_primary {
+                    if let Some(m) = v
+                        .pointer("/message/model")
+                        .and_then(Value::as_str)
+                        .and_then(normalize_claude_model)
+                    {
+                        st.primary_model = Some(m);
+                    }
+                }
                 let blocks = v
                     .pointer("/message/content")
                     .and_then(Value::as_array)
@@ -907,6 +926,12 @@ fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
         (false, false) => format!("{}\n\n{}", prev.output, next.output),
     };
     let u = |a: u64, b: u64| a.saturating_add(b);
+    let primary_model = next.model.or(prev.model);
+    let mut aux_models = prev.aux_models;
+    aux_models.extend(next.aux_models);
+    aux_models.retain(|m| primary_model.as_deref() != Some(m.as_str()));
+    aux_models.sort();
+    aux_models.dedup();
     TurnOutcome {
         output,
         native_thread_id: next.native_thread_id.or(prev.native_thread_id),
@@ -928,7 +953,8 @@ fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
         reported_cost_micros: next.reported_cost_micros,
         headers: next.headers,
         usage_id: next.usage_id.or(prev.usage_id),
-        model: next.model.or(prev.model),
+        model: primary_model,
+        aux_models,
         usage_reported: match (prev.usage_reported, next.usage_reported) {
             (Some(a), Some(b)) => Some(a.union(b)),
             (a, b) => a.or(b),
@@ -948,7 +974,7 @@ pub(crate) fn drive_session(
     exec: &TurnExecutionContext,
     limits: SessionLimits,
 ) -> Result<TurnOutcome, ProviderError> {
-    drive_session_restricted(peer, wire, opening, exec, limits, None)
+    drive_session_restricted(peer, wire, opening, exec, limits, None, None)
 }
 
 /// [`drive_session`] with a tool allowlist: approval requests for any tool outside
@@ -960,8 +986,17 @@ pub(crate) fn drive_session_restricted(
     exec: &TurnExecutionContext,
     limits: SessionLimits,
     allowed_tools: Option<&[String]>,
+    launched_model: Option<&str>,
 ) -> Result<TurnOutcome, ProviderError> {
-    let mut result = drive_inner(&mut peer, wire, opening, exec, limits, allowed_tools);
+    let mut result = drive_inner(
+        &mut peer,
+        wire,
+        opening,
+        exec,
+        limits,
+        allowed_tools,
+        launched_model,
+    );
     let saw_tools = exec.saw_tool_activity();
     match &mut result {
         Ok(o) => {
@@ -984,6 +1019,7 @@ fn drive_inner(
     exec: &TurnExecutionContext,
     limits: SessionLimits,
     allowed_tools: Option<&[String]>,
+    launched_model: Option<&str>,
 ) -> Result<TurnOutcome, ProviderError> {
     let started = Instant::now();
     for frame in opening {
@@ -1072,8 +1108,14 @@ fn drive_inner(
                     }
                 }
                 Inbound::Result(v) => {
+                    let streamed_primary = st.primary_model.as_deref().or(st.init_model.as_deref());
                     let parsed = with_rejection(
-                        claude_result_after(&v, rejection.is_some()),
+                        claude_result_after_with_models(
+                            &v,
+                            rejection.is_some(),
+                            streamed_primary,
+                            launched_model,
+                        ),
                         rejection.as_ref(),
                     );
                     let used = match &parsed {
@@ -1116,8 +1158,14 @@ fn drive_inner(
     match (outcome, legacy) {
         (Some(r), _) => r,
         (None, Some(v)) => {
+            let streamed_primary = st.primary_model.as_deref().or(st.init_model.as_deref());
             let r = with_rejection(
-                claude_result_after(&v, rejection.is_some()),
+                claude_result_after_with_models(
+                    &v,
+                    rejection.is_some(),
+                    streamed_primary,
+                    launched_model,
+                ),
                 rejection.as_ref(),
             );
             if let Ok(o) = &r {
@@ -1907,6 +1955,7 @@ impl ProviderDriver for ClaudeDriver {
             )),
             _ => None,
         };
+        let launched_model = (!req.model.is_empty()).then_some(req.model.as_str());
         let result = drive_session_restricted(
             peer,
             Self::wire(launch.transport),
@@ -1914,6 +1963,7 @@ impl ProviderDriver for ClaudeDriver {
             exec,
             self.limits,
             req.allowed_tools.as_deref(),
+            launched_model,
         );
         if let Some(guard) = &launcher_guard {
             guard.terminate_active_pgids();

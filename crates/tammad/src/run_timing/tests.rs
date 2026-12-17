@@ -2347,3 +2347,119 @@ fn a_requirements_write_sent_back_is_a_repair_with_its_code() {
     let delay = t.delays.iter().find(|d| d.kind == "repair").unwrap();
     assert_eq!(delay.cause, "requirements sent back: asked_items");
 }
+
+#[test]
+fn retries_join_by_live_turn_id_and_never_steal_the_next_steps_inputs() {
+    let ts = |ms_offset: i64| -> (i64, String) {
+        let base_ms = parse_ms("2026-12-06T10:00:00.000Z").unwrap();
+        let secs = ms_offset / 1000;
+        let rem = ms_offset % 1000;
+        (
+            base_ms + ms_offset,
+            format!("2026-12-06T10:00:{secs:02}.{rem:03}Z"),
+        )
+    };
+    let cost_ev = |seq,
+                   offset_ms: i64,
+                   dur_ms: i64,
+                   tid: &str,
+                   role: &str,
+                   stage: &str,
+                   ltid: Option<&str>| {
+        let (at_ms, recorded_at) = ts(offset_ms);
+        let mut p = json!({
+            "turn_id": tid,
+            "agent_id": "wf-x",
+            "run_id": "wf-x",
+            "role": role,
+            "stage": stage,
+            "step_id": format!("{stage}-{seq}"),
+            "at_ms": at_ms,
+            "duration_ms": dur_ms,
+            "account_id": "acct",
+            "provider": "claude",
+            "model": "claude-opus-4-6",
+            "model_source": "reported",
+            "tokens": {"input": 100, "output": 50},
+        });
+        if let Some(id) = ltid {
+            p["live_turn_id"] = json!(id);
+        }
+        let mut e = ev(seq, "COST.TURN.RECORDED", 0, p);
+        e.recorded_at = recorded_at;
+        e
+    };
+    let inp_ev = |seq, offset_ms: i64, role: &str, stage: &str, ltid: Option<&str>| {
+        let (_, recorded_at) = ts(offset_ms);
+        let mut p = json!({
+            "workflow_id": "wf-x",
+            "run_id": "cod-1",
+            "definition_id": "desktop-coding",
+            "stage_id": stage,
+            "role": role,
+            "turn_id": format!("cod-1-{stage}-{seq}"),
+            "status": "recorded",
+        });
+        if let Some(id) = ltid {
+            p["live_turn_id"] = json!(id);
+        }
+        let mut e = ev(seq, "WORKFLOW.INPUTS.RECORDED", 0, p);
+        e.recorded_at = recorded_at;
+        e
+    };
+
+    // 1. With `live_turn_id`: two design attempts share `"L-design"`, followed quickly by `red`
+    //    with `"L-red"` (within the 2000ms skew window). Both design attempts join `"L-design"`,
+    //    `red` joins `"L-red"`, and no false `contradicts_inputs` flag is raised.
+    let events_with_live = vec![
+        ev(1, "WORKFLOW.RUN.STARTED", 0, json!({"workflow_id": "wf-x"})),
+        inp_ev(2, 100, "architect", "design", Some("L-design")),
+        cost_ev(3, 200, 50, "d-1", "architect", "design", Some("L-design")),
+        cost_ev(4, 300, 50, "d-2", "architect", "design", Some("L-design")),
+        inp_ev(5, 400, "developer", "red", Some("L-red")),
+        cost_ev(6, 500, 50, "r-1", "developer", "red", Some("L-red")),
+        ev(
+            7,
+            "WORKFLOW.RUN.COMPLETED",
+            2,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+        ),
+    ];
+    let t = build("wf-x", &events_with_live).unwrap();
+    assert_eq!(t.turns.len(), 3, "{:#?}", t.turns);
+    assert_eq!(t.turns[0].inputs_role.as_deref(), Some("architect"));
+    assert_eq!(t.turns[0].role_flag, None);
+    assert_eq!(t.turns[1].inputs_role.as_deref(), Some("architect"));
+    assert_eq!(t.turns[1].role_flag, None);
+    assert_eq!(t.turns[2].inputs_role.as_deref(), Some("developer"));
+    assert_eq!(t.turns[2].role_flag, None);
+
+    // 2. Without `live_turn_id` (legacy records): two design attempts then red within 2000ms.
+    //    Design attempt 2 must NEVER steal red's later input event (`seq=5`), so red keeps its
+    //    own `developer` inputs and neither turn gets a false `contradicts_inputs`.
+    let events_legacy = vec![
+        ev(1, "WORKFLOW.RUN.STARTED", 0, json!({"workflow_id": "wf-x"})),
+        inp_ev(2, 100, "architect", "design", None),
+        cost_ev(3, 200, 50, "d-1", "architect", "design", None),
+        cost_ev(4, 300, 50, "d-2", "architect", "design", None),
+        inp_ev(5, 400, "developer", "red", None),
+        cost_ev(6, 500, 50, "r-1", "developer", "red", None),
+        ev(
+            7,
+            "WORKFLOW.RUN.COMPLETED",
+            2,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+        ),
+    ];
+    let t = build("wf-x", &events_legacy).unwrap();
+    assert_eq!(t.turns.len(), 3, "{:#?}", t.turns);
+    assert_eq!(t.turns[0].inputs_role.as_deref(), Some("architect"));
+    assert_eq!(t.turns[0].role_flag, None);
+    assert_eq!(
+        t.turns[1].inputs_role, None,
+        "must not steal red's later inputs"
+    );
+    assert_eq!(t.turns[1].role_flag, None);
+    assert_eq!(t.turns[2].inputs_role.as_deref(), Some("developer"));
+    assert_eq!(t.turns[2].role_flag, None);
+}
