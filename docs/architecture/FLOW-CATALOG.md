@@ -54,6 +54,7 @@ flowchart LR
 2. **Full mode: Brain alone owns flow, forks, retries, gates, and verdicts:** Desktop never overrides Brain's decisions (removes local Desktop Jev forks, `brain_exec/triage.rs:524-527` rewriting `draft.split`, and `triage.rs:380-385` dropping the local draft on any single negative review vote). Brain supplies final labels on `labels.write`; Desktop executes directives, enforces local safety invariants (sandbox confinement, pin integrity, secret-push block), and reports facts + computed proofs.
 3. **Zero source code on the wire:** Every receipt struct uses `deny_unknown_fields` and carries only closed enums, booleans, counts, numeric metrics, or SHA-256 digests—never source code, paths, diffs, or secrets.
 4. **Flow choice never picks a model (Owner Rule 3):** Jev `P3` model sizing (`hub/model_size.rs`) is removed unconditionally. Every AI turn resolves its model strictly through its canonical `role` in D13 `ModelRoutingConfig`.
+5. **Orchestrator role (Owner Rule 10, verbatim):** *"to understand the orch role, its to stand in for the user, so its not to do the agents work"*.
 
 ---
 
@@ -186,7 +187,7 @@ Fixing `brain_exec.rs:613` and `tamma-brain-client/src/triage.rs:34,42`:
 
 ### 6.1 Wave 0 Triage Delta Across All 3 Repos
 
-- **Local (`tamma-desktop`):** `adl.triage` runs as `orchestrator`; remove `"triager"` everywhere; delete `brain_exec/triage.rs:524-527` split override and `triage.rs:380-385` `drop_draft()` override (write Brain's supplied labels verbatim on `labels.write`); separate review vote extraction from `Role::Reviewer`; allow `executed_role` + `decision.review.pentester` in `tamma-brain-client/src/triage.rs`.
+- **Local (`tamma-desktop`):** `adl.triage` runs as `orchestrator` ("Local, triage should be to orch"); remove `"triager"` everywhere; delete `brain_exec/triage.rs:524-527` split override and `triage.rs:380-385` `drop_draft()` override (write Brain's supplied labels verbatim on `labels.write`); separate review vote extraction from `Role::Reviewer`; allow `executed_role` + `decision.review.pentester` in `tamma-brain-client/src/triage.rs`.
 - **Lite (`tamma-brain`):** Expand `Role` to 12 roles; allow `executed_role` + `decision.review.pentester` in `tamma-brain-protocol/src/triage.rs`; add `lite-triage` (`product_owner` + `orchestrator` bookkeeping) to `pack-1.2.0.json`; Lite `split-work` uses a **Lite-only team** (`developer`, `product_owner`, `tester` — never `pentester`/`devops`).
 - **Full (`tamma`):** Expand `BrainRole` to 12 roles; fix `DesktopTriagePolicy.cs` to match `TriageItemCycleWorkflow.cs` + `RolePhaseMap.cs` (`orchestrator`, `developer`, `product_owner`, 4 specialist seats `developer`/`tester`/`pentester`/`devops` each on its own model list, and team `split.decompose` per **D-1**).
 

@@ -5,8 +5,8 @@
 ## Behaviour
 
 1. **Tracker data layer (`Tam-ma/tamma`):** Add `goal` to `SprintPlan`/iterations, DoR & DoD checklists, daily remaining-work snapshots (burndown), and velocity computed from closed iterations (`EstimateScale.cs`).
-2. **8 Scrum flows (Full, `scrum` skill per **D-2**):** `backlog-prioritization`, `backlog-refinement`, `sprint-planning`, `daily-scrum` (grows Story 41-7 `standup-synthesis`), `sprint-review`, `retrospective`, `sprint-close`, `sprint-change`.
-3. **8 PM flows (Full, `project-management` skill per **D-3**):** `roadmap-planning`, `status-report`, `project-charter`, `project-plan`, `risk-review`, `scope-change`, `release-train` (runs `release(prepare)` per repo in dependency order with auto-deploy suppressed on PR merge → **joint human go/no-go gate** → runs `release(publish)` only if approved, 1 deploy/repo), `project-close`.
+2. **8 Scrum flows (Full, `scrum` skill on agent roles `product_owner` + `researcher` + `tech_writer` per **D-2**):** `backlog-prioritization`, `backlog-refinement`, `sprint-planning`, `daily-scrum` (grows Story 41-7 `standup-synthesis`), `sprint-review`, `retrospective`, `sprint-close`, `sprint-change`.
+3. **8 PM flows (Full, `project-management` skill on agent roles `product_owner` + `researcher` + `tech_writer` + `architect` per **D-3**):** `roadmap-planning`, `status-report`, `project-charter`, `project-plan`, `risk-review`, `scope-change`, `release-train` (runs `release(prepare)` per repo in dependency order with auto-deploy suppressed on PR merge → **joint human go/no-go gate** → runs `release(publish)` only if approved, 1 deploy/repo), `project-close`.
 
 ## Evidence & Contract Test (Final Gates: `CT-1b`, `CT-2`, `CT-6`)
 

@@ -1,6 +1,6 @@
 # Epic D15: Engineer Flow Catalog, Tiered Roles & Owner Sign-Off
 
-**Status:** drafted (8 open decisions D-1..D-8 in Lawh; Wave 0 triage roles, `Local < Lite < Full` purpose nesting, Jev flow-only rule, and Lawh review gate decided)  
+**Status:** drafted (8 open decisions D-1..D-8 in Lawh; orchestrator role rule, Wave 0 triage roles, `Local < Lite < Full` purpose nesting, Jev flow-only rule, and Lawh review gate decided)  
 **Owner:** workflows & orchestration (`Tamma.ElsaServer`, `tamma-brain`, `tamma-desktop`)  
 **Companion docs:** [Product Spec](../../spec/FLOW-CATALOG.md) · [Architecture](../../architecture/FLOW-CATALOG.md) · [Full Mode Spec (PR #856)](https://github.com/Tam-ma/tamma-desktop/pull/856) · [Model Routing Spec (PR #855)](https://github.com/Tam-ma/tamma-desktop/pull/855)
 
@@ -29,7 +29,7 @@ flowchart LR
 | Wave | Story | Title | Scope | Repos | Priority |
 |---|---|---|---|---|---|
 | **0** | [D15-1](story-D15-1/D15-1-canonical-roles-tiered-settings.md) | 12 Canonical Roles, Incremental Tiered Settings & Legacy Mapping | 12 wire roles, `CT-2` exact match over implemented flows (`8/9/12` at final gate), remove `triager`, `executed_role` from `run_turn_streaming`→`run_turn_inner` | All 3 | P0 |
-| **0** | [D15-2](story-D15-2/D15-2-full-and-local-triage-roles.md) | Full & Local Triage Role Fix & Specialist Vote Extraction | Fix `DesktopTriagePolicy` to `triage-item-cycle` + team split (D-1), separate review op from `Role::Reviewer`, triage sanitizer (`pentester`, `executed_role`), Local `adl.triage` on `orchestrator` | All 3 | P0 |
+| **0** | [D15-2](story-D15-2/D15-2-full-and-local-triage-roles.md) | Full & Local Triage Role Fix & Specialist Vote Extraction | Fix `DesktopTriagePolicy` to `triage-item-cycle` + team split (D-1), separate review op from `Role::Reviewer`, end-to-end `executed_role` serialization (`ReceiptJsonFor`), Local `adl.triage` on `orchestrator` | All 3 | P0 |
 | **0** | [D15-2b](story-D15-2b/D15-2b-remove-desktop-full-mode-overrides.md) | Remove Desktop Full-Mode Fork, Split & Label Overrides | Delete `triage.rs:524-527` split rewrite, `triage.rs:380-385` `drop_draft()`, and Full-mode Desktop Jev forks; Brain supplies final labels | `tamma-desktop`, `tamma` | P0 |
 | **0** | [D15-3](story-D15-3/D15-3-lite-triage-and-role-contract-test.md) | Lite Triage Playbook & Wave 0 Role Contract Test | Add `lite-triage` (`product_owner`) in Lite pack; cross-engine `executed_role` contract test | All 3 | P0 |
 | **1** | [D15-4](story-D15-4/D15-4-contract-catalog-nesting-and-events.md) | Contract Catalog, Planned/Executable Nesting, Events & Studio Seeding | `flow-catalog.v1.json`, CT-1a/1b split, CT-2 implemented-set equality, terminal ends + `REOPENED` (D-7), migrate CLR workflows to pool-scoped `WorkflowSeeder` (CT-6 implemented-so-far) | All 3 | P0 |
@@ -52,7 +52,7 @@ flowchart LR
 | **5** | [D15-21](story-D15-21/D15-21-sre-reliability-slos-resilience-freeze.md) | SRE Reliability, SLOs, Capacity, Resilience & Freezes | `prod-logging-setup`, `slo-setup`, `reliability-review`, `capacity-review`, `resilience-test`, `toil-automation`, `oncall-setup`, `compliance-evidence`, `change-freeze` (Full) | All 3 | P1 |
 | **6** | [D15-22](story-D15-22/D15-22-domain-network-cloud-enterprise-arch.md) | Domain, Network, Cloud & Enterprise (TOGAF) Architecture | `domain-model`, `network-design`, `cloud-architecture`, `enterprise-architecture` (Full) | All 3 | P2 |
 | **6** | [D15-23](story-D15-23/D15-23-docs-diagrams-onboarding-meetings.md) | Docs Maintenance, Diagrams, Onboarding & Meetings | `docs-task`, `diagram-update`, `meeting-actions` (Lite/Full); `docs-drift-scan`, `onboarding`, `mentorship` (Full) | All 3 | P2 |
-| **6** | [D15-24](story-D15-24/D15-24-scrum-and-project-management.md) | Scrum Ceremonies & Project Management Suite | 8 Scrum + 8 PM jobs (Full; `release-train` prepares all → joint go/no-go → publishes); **final gates: CT-1b `16<39<119`, CT-2 `8/9/12`, CT-6 all 119** | All 3 | P2 |
+| **6** | [D15-24](story-D15-24/D15-24-scrum-and-project-management.md) | Scrum Ceremonies & Project Management Suite | 8 Scrum + 8 PM jobs (Full; agent roles only; `release-train` prepares all → joint go/no-go → publishes); **final gates: CT-1b `16<39<119`, CT-2 `8/9/12`, CT-6 all 119** | All 3 | P2 |
 | **7** | [D15-25](story-D15-25/D15-25-owner-lawh-review-and-signoff.md) | Owner One-by-One Flow Review & Lawh Sign-Off | All 119 jobs (1 Lawh section per job; each job done on its own approval; all 119 = epic exit) | All 3 | P0 |
 
 > **PR sizing note:** Multi-flow area stories in Waves 3–6 split into PR-sized slices (1–3 flows per PR), each landing with its `flow-catalog.v1.json` entry, Studio seed test, and contract test.
