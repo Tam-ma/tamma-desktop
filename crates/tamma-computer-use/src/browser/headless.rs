@@ -373,9 +373,10 @@ struct RequestMethodTracker {
     top_frame_id: Option<String>,
     current_loader_id: Option<String>,
     declared_icons_by_loader: HashMap<String, HashSet<String>>,
-    /// Loaders for which an earlier declared-icon snapshot failed, timed out, or had a missing
-    /// observer — treated as "unknown" so collection fails closed (404 blocks) rather than
-    /// assuming no icon was declared.
+    declared_icons_bytes_by_loader: HashMap<String, usize>,
+    /// Loaders for which an earlier declared-icon snapshot failed, timed out, overflowed its
+    /// count/byte cap, or had a missing observer — treated as "unknown" so collection fails
+    /// closed (404 blocks) rather than assuming no icon was declared.
     uncertain_icon_loaders: HashSet<String>,
     uncertain_without_loader: bool,
     snapshotted_icon_loaders: HashSet<String>,
@@ -510,6 +511,7 @@ impl RequestMethodTracker {
                     break;
                 };
                 self.declared_icons_by_loader.remove(&oldest);
+                self.declared_icons_bytes_by_loader.remove(&oldest);
                 self.uncertain_icon_loaders.remove(&oldest);
                 self.snapshotted_icon_loaders.remove(&oldest);
             }
@@ -522,15 +524,30 @@ impl RequestMethodTracker {
         }
         self.ensure_icon_loader_tracked(loader_id);
         self.snapshotted_icon_loaders.insert(loader_id.to_owned());
+        if self.uncertain_icon_loaders.contains(loader_id) {
+            return;
+        }
         let set = self
             .declared_icons_by_loader
             .entry(loader_id.to_owned())
             .or_default();
+        let bytes = self
+            .declared_icons_bytes_by_loader
+            .entry(loader_id.to_owned())
+            .or_insert(0);
         for url in urls {
             let trimmed = url.trim();
-            if !trimmed.is_empty() {
-                set.insert(trimmed.to_owned());
+            if trimmed.is_empty() || set.contains(trimmed) {
+                continue;
             }
+            if set.len() >= MAX_DECLARED_ICONS_PER_LOADER
+                || bytes.saturating_add(trimmed.len()) > MAX_DECLARED_ICONS_BYTES_PER_LOADER
+            {
+                self.uncertain_icon_loaders.insert(loader_id.to_owned());
+                break;
+            }
+            *bytes += trimmed.len();
+            set.insert(trimmed.to_owned());
         }
     }
 
@@ -1947,6 +1964,15 @@ impl BrowserBackend for HeadlessChromiumBackend {
             }
             let urls = if let Some(ref lid) = loader_after {
                 t.process.request_methods.record_declared_icons(lid, live);
+                if t.observer_installed
+                    && t.process
+                        .request_methods
+                        .is_declared_icons_unknown(Some(lid.as_str()))
+                {
+                    return Err(CuError::internal(
+                        "declared icon history exceeded per-document limit",
+                    ));
+                }
                 t.process.request_methods.declared_icons_for(lid)
             } else {
                 live

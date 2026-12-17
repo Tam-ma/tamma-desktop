@@ -3069,6 +3069,170 @@ fn headless_sync_head_base_mutation_blocks_and_prior_base_does_not_false_positiv
 }
 
 #[test]
+fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_passes() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    let tiny_png: &'static [u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    let run_custom = |html: String, issue_id: &str, ok_paths: &'static [&'static str]| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let seen_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_paths_srv = seen_paths.clone();
+        let handle = std::thread::spawn(move || {
+            let html_bytes = html.into_bytes();
+            while !stop_flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/");
+                        seen_paths_srv.lock().unwrap().push(path.to_owned());
+                        let (status, ct, body): (&str, &str, &[u8]) = if path == "/" {
+                            ("200 OK", "text/html; charset=utf-8", &html_bytes)
+                        } else if ok_paths.contains(&path) {
+                            ("200 OK", "image/png", tiny_png)
+                        } else {
+                            ("404 Not Found", "text/plain; charset=utf-8", b"not found")
+                        };
+                        let hdr = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let (h, repo) = Harness::new().with_git();
+        let wf = h.open();
+        wf.governance_dial_set(json!({"value": 90}), "local:test")
+            .unwrap();
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/r8case.txt", "ok\n")]);
+        h.runner.outcomes(&[false, true]);
+        let s = wf
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.issue-to-pr",
+                    "issue_id": issue_id,
+                    "project_id": "web-app",
+                    "repo_path": repo.to_string_lossy(),
+                    "test_command": ["cargo", "test"],
+                    "preview_url": format!("http://127.0.0.1:{}/", addr.port()),
+                    "visual_verify": "enabled",
+                }),
+                "local:test",
+            )
+            .unwrap();
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        let vv = s["outputs"]["visual_verify"].clone();
+        assert_chrome_ran(&vv);
+        let paths = seen_paths.lock().unwrap().clone();
+        (vv, paths)
+    };
+
+    // Case 1: Start with valid `/ok.ico`. After load, append `<link rel="icon" href="/favicon.ico">`,
+    // then synchronously mutate BOTH `rel="alternate"` AND `href="/other.ico"` in the same turn.
+    // Reverse playback must reconstruct `(rel="icon", href="/favicon.ico")` and block.
+    let same_turn_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Same Turn Rel+Href</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Same Turn Rel+Href</h1><p>Appends icon then mutates rel and href synchronously.</p><script>window.addEventListener('load', () => { setTimeout(() => { const el = document.createElement('link'); el.rel = 'icon'; el.href = '/favicon.ico'; document.head.append(el); el.rel = 'alternate'; el.href = '/other.ico'; }, 50); });</script></body></html>".to_owned();
+    let (vv_same, paths_same) = run_custom(
+        same_turn_html,
+        "UI-SAME-TURN-REL-HREF",
+        &["/ok.ico", "/other.ico"],
+    );
+    assert!(
+        paths_same.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should request /favicon.ico; seen={paths_same:?}, vv={vv_same}"
+    );
+    assert_eq!(
+        vv_same["passed"], false,
+        "same-turn rel+href mutation after appending declared /favicon.ico must block: {vv_same}"
+    );
+    assert_eq!(vv_same["blocks_completion"], true, "{vv_same}");
+
+    // Case 2: Start with `<base href="/">` and no icon so Chrome auto-probes `/favicon.ico` (404).
+    // Then synchronously change `<base href="/app/">` and append `<link rel="icon" href="favicon.ico">`
+    // (`/app/favicon.ico` returns 200 OK). Reverse playback must NOT attribute `/favicon.ico` to
+    // the later link, so the automatic `/favicon.ico` 404 is suppressed and visual_verify passes.
+    let base_before_link_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Base Then Icon</title><base id=\"b\" href=\"/\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Base Then Icon</h1><p>Changes base to /app/ before appending icon.</p><script>window.addEventListener('load', () => { setTimeout(() => { document.getElementById('b').setAttribute('href', '/app/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); }, 150); });</script></body></html>".to_owned();
+    let (vv_base, paths_base) = run_custom(
+        base_before_link_html,
+        "UI-BASE-BEFORE-LINK",
+        &["/app/favicon.ico"],
+    );
+    assert!(
+        paths_base.iter().any(|p| p == "/favicon.ico")
+            && paths_base.iter().any(|p| p == "/app/favicon.ico"),
+        "Chrome should auto-probe /favicon.ico and fetch /app/favicon.ico; seen={paths_base:?}, vv={vv_base}"
+    );
+    assert_eq!(
+        vv_base["passed"], true,
+        "changing <base href=\"/app/\"> before appending icon must not false-positive on automatic /favicon.ico 404: {vv_base}"
+    );
+    assert_eq!(vv_base["blocks_completion"], false, "{vv_base}");
+    assert!(
+        vv_base["findings"].as_array().unwrap().is_empty(),
+        "expected zero findings: {vv_base}"
+    );
+
+    // Case 3: Large (>20 KiB) inline `data:` icon must not overflow the http(s) cap or cause a
+    // false positive on an automatic `/favicon.ico` 404; meanwhile >128 distinct `http://` icon
+    // URLs must overflow the observer cap and fail closed on a `/favicon.ico` 404.
+    let large_data = format!(
+        "data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\"><!--{}--></svg>",
+        "x".repeat(20_000)
+    );
+    let large_data_html = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Large Data Icon</title><link rel=\"icon\" href=\"{large_data}\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Large Data Icon</h1><p>Inline SVG data icon.</p></body></html>"
+    );
+    let (vv_data, _) = run_custom(large_data_html, "UI-LARGE-DATA-ICON", &[]);
+    assert_eq!(
+        vv_data["passed"], true,
+        "large inline data: icon must not overflow observer cap: {vv_data}"
+    );
+
+    let overflow_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Overflow Icons</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Overflow Icons</h1><p>Declares >128 distinct http icons.</p><script>window.addEventListener('load', () => { for (let i = 0; i < 140; i++) { const el = document.createElement('link'); el.rel = 'icon'; el.href = '/ok.ico?n=' + i; document.head.append(el); el.remove(); } });</script></body></html>".to_owned();
+    let (vv_overflow, paths_overflow) =
+        run_custom(overflow_html, "UI-OVERFLOW-ICONS", &["/ok.ico"]);
+    assert!(
+        paths_overflow.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should probe /favicon.ico; seen={paths_overflow:?}, vv={vv_overflow}"
+    );
+    assert_eq!(
+        vv_overflow["passed"], false,
+        "exceeding per-document icon cap must fail closed on /favicon.ico 404: {vv_overflow}"
+    );
+    assert_eq!(vv_overflow["blocks_completion"], true, "{vv_overflow}");
+}
+
+#[test]
 fn headless_dom_clobbering_form_and_tampered_prototypes_do_not_break_or_bypass_icon_check() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;

@@ -740,3 +740,58 @@ fn load_event_eval_error_or_missing_observer_marks_loader_unknown_and_fails_clos
         worker.join().unwrap();
     }
 }
+
+#[test]
+fn declared_icon_history_cap_overflow_marks_loader_unknown_and_fails_closed() {
+    // 1. JS observer reporting overflow fails closed on declared_icon_urls.
+    {
+        let (backend, worker) = observer_tab_fixture(vec![
+            json!({"result": {"value": {"ok": false, "overflowed": true, "urls": []}}}),
+            json!({"result": {"value": {"ok": true, "urls": []}}}),
+        ]);
+        backend.navigate("tab", "http://127.0.0.1:8080/").unwrap();
+        let err = backend
+            .declared_icon_urls("tab")
+            .expect_err("observer overflow must fail closed");
+        assert!(err.message.contains("unknown"), "{err}");
+        drop(backend);
+        worker.join().unwrap();
+    }
+
+    // 2. Rust-side per-loader count cap (> MAX_DECLARED_ICONS_PER_LOADER) fails closed.
+    {
+        let many_urls: Vec<String> = (0..=MAX_DECLARED_ICONS_PER_LOADER)
+            .map(|i| format!("http://127.0.0.1:8080/i{i}.ico"))
+            .collect();
+        let (backend, worker) = observer_tab_fixture(vec![
+            json!({"result": {"value": {"ok": true, "urls": many_urls}}}),
+            json!({"result": {"value": {"ok": true, "urls": []}}}),
+        ]);
+        backend.navigate("tab", "http://127.0.0.1:8080/").unwrap();
+        let err = backend
+            .declared_icon_urls("tab")
+            .expect_err("count cap overflow must fail closed");
+        assert!(err.message.contains("unknown"), "{err}");
+        drop(backend);
+        worker.join().unwrap();
+    }
+
+    // 3. Rust-side per-loader byte cap (> MAX_DECLARED_ICONS_BYTES_PER_LOADER) fails closed.
+    {
+        let huge = format!(
+            "http://127.0.0.1:8080/{}.ico",
+            "a".repeat(MAX_DECLARED_ICONS_BYTES_PER_LOADER + 1)
+        );
+        let (backend, worker) = observer_tab_fixture(vec![
+            json!({"result": {"value": {"ok": true, "urls": [huge]}}}),
+            json!({"result": {"value": {"ok": true, "urls": []}}}),
+        ]);
+        backend.navigate("tab", "http://127.0.0.1:8080/").unwrap();
+        let err = backend
+            .declared_icon_urls("tab")
+            .expect_err("byte cap overflow must fail closed");
+        assert!(err.message.contains("unknown"), "{err}");
+        drop(backend);
+        worker.join().unwrap();
+    }
+}
