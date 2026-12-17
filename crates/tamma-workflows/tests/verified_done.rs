@@ -1810,7 +1810,7 @@ fn an_asked_item_still_open_after_the_fix_round_blocks_the_merge_and_goes_to_the
 }
 
 #[test]
-fn an_unreadable_reply_before_merge_does_not_hold_the_merge() {
+fn an_unreadable_reply_before_merge_retries_early_read_and_fails_closed() {
     let (h, repo) = Harness::new().with_git();
     let chat = Arc::new(OpenItemBeforeMerge::new(0, true));
     let wf = open_with_chat(&h, chat.clone());
@@ -1818,13 +1818,19 @@ fn an_unreadable_reply_before_merge_does_not_hold_the_merge() {
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
     h.runner.outcomes(&[false, true, true, true]);
     let s = start(&h, &wf, &repo, Start::default());
-    // The check after merge still reads the asked items; this one only adds an early look.
-    all_done(&s);
+    // An unreadable early review read retries at the pre-merge gate; if the pre-merge gate's
+    // reply is also unreadable, it must fail CLOSED (premerge not passed, nothing merges).
+    assert_eq!(s["outputs"]["premerge_check"]["passed"], false, "{s}");
+    assert!(
+        s["outputs"].get("merge").is_none(),
+        "nothing must merge: {s}"
+    );
+    not_done(&h, &wf, &s, &["ask_completed"]);
     assert_eq!(
         chat.premerge_turns
             .load(std::sync::atomic::Ordering::SeqCst),
         2,
-        "an unreadable early reply must fall back to the usual check"
+        "an unreadable early reply must fall back to the synchronous pre-merge check"
     );
     assert!(h.events_of("WORKFLOW.RUN.FIXING").is_empty());
 }
@@ -2832,7 +2838,7 @@ fn outside_client_item_cannot_check_here_does_not_block_and_uses_distinct_outcom
     assert!(
         s["outputs"]["premerge_check"]["guard_version"]
             .as_u64()
-            .is_some_and(|v| v >= 9),
+            .is_some_and(|v| v >= 10),
         "passing premerge_check must persist bumped guard_version: {s}"
     );
     assert_eq!(
@@ -3573,13 +3579,13 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         .expect("implement base_oid")
         .to_owned();
 
-    // Inject a cached passing premerge_check & ask_read from old guard_version 8,
-    // mimicking a persisted workflow record created before the v9 guard tightened.
+    // Inject a cached passing premerge_check & ask_read from old guard_version 9,
+    // mimicking a persisted workflow record created before the v10 guard tightened.
     let stale_premerge = json!({
         "revision": head,
         "base": base_oid,
         "passed": true,
-        "guard_version": 8,
+        "guard_version": 9,
         "failed_checks": [],
         "verification": {},
     });
@@ -3587,7 +3593,7 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         "stage": "before_merge",
         "ask_read": {
             "head": head,
-            "guard_version": 8,
+            "guard_version": 9,
             "asked": ["Fix the bug"],
             "landing_goal": "local_merge",
             "sources": [[{
@@ -4091,4 +4097,149 @@ fn round10_reviewer_payload_never_expands_past_budget_on_escaped_tab() {
         !sent_item.contains("[REDACTED]"),
         "escaped tab must not trigger second-pass redaction expansion: {sent_item}"
     );
+}
+
+#[test]
+fn round11_malformed_done_text_null_or_unreadable_assessment_fails_closed_before_merge() {
+    // Astra round 11 finding 1: malformed `done` (`"false"`, `null`), malformed/blank `text`
+    // (`null`, object, whitespace), and null items must NEVER discard the assessment or let
+    // premerge pass — each malformed item stays not-done while sibling items are kept.
+    for (bad_item, expected_second) in [
+        (
+            json!({"text": "Verify Slack sync", "done": "false"}),
+            "Verify Slack sync",
+        ),
+        (
+            json!({"text": "Verify Slack sync", "done": null}),
+            "Verify Slack sync",
+        ),
+        (
+            json!({"text": null, "done": true}),
+            "Malformed completion item",
+        ),
+        (
+            json!({"text": {"nested": "value"}, "done": true}),
+            "Malformed completion item",
+        ),
+        (
+            json!({"text": "   ", "done": true}),
+            "Malformed completion item",
+        ),
+        (json!(null), "Malformed completion item"),
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(
+            vec![
+                json!({"text": "Fix the typo in preferences", "done": false}),
+                bad_item,
+            ],
+            JudgeBehavior::Approve,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        assert_ne!(
+            s["outputs"]["premerge_check"]["passed"], true,
+            "malformed item must fail premerge closed: {s}"
+        );
+        assert!(
+            s["outputs"].get("merge").is_none(),
+            "malformed item must block before merge: {s}"
+        );
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert_eq!(
+            s["completion_check"]["missing_items"],
+            json!(["Fix the typo in preferences", expected_second]),
+            "{s}"
+        );
+    }
+
+    // Completely malformed top-level assessment (`sources: null` or empty `sources: [[]]`)
+    // must also fail closed before merge (never return None and pass premerge).
+    #[derive(Debug)]
+    struct RawPremergeChat(&'static str);
+    impl ChatModel for RawPremergeChat {
+        fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+            if req.prompt.starts_with("Check before merge.") {
+                return Ok(ChatReply {
+                    models: Default::default(),
+                    text: self.0.to_owned(),
+                    tool_calls: vec![],
+                    provider_instance_id: Some("tamma-chat".into()),
+                    output_tokens: 8,
+                });
+            }
+            ClaimsDone.reply(req)
+        }
+    }
+    for raw in [
+        r#"{"landing_goal":"local_merge","sources":null,"tasks":[]}"#,
+        r#"{"landing_goal":"local_merge","sources":[[]],"tasks":[]}"#,
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_chat(&h, Arc::new(RawPremergeChat(raw)));
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        assert_eq!(
+            s["outputs"]["premerge_check"]["passed"], false,
+            "unreadable/malformed assessment `{raw}` must fail premerge closed: {s}"
+        );
+        assert!(
+            s["outputs"].get("merge").is_none(),
+            "unreadable/malformed assessment `{raw}` must not merge: {s}"
+        );
+        not_done(&h, &wf, &s, &["ask_completed"]);
+    }
+}
+
+#[test]
+fn round11_malformed_cannot_check_here_flag_never_produces_all_done() {
+    // Astra round 11 finding 2: `done: true` + non-boolean `cannot_check_here` (`"true"`, `null`,
+    // `1`) must NOT coerce to `false` and pass as `all_done`; it must mark the item not-done,
+    // fail pre-merge closed with zero reviewer calls, and block merge.
+    for bad_flag in [json!("true"), json!("false"), json!(null), json!(1)] {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(
+            vec![json!({
+                "text": "Verify Slack sync",
+                "done": true,
+                "cannot_check_here": bad_flag,
+                "dependency": "Slack",
+                "limitation": "no_account_or_credentials",
+                "reason": "No Slack account"
+            })],
+            JudgeBehavior::Approve,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        assert_ne!(
+            s["outputs"]["premerge_check"]["passed"], true,
+            "malformed cannot_check_here must fail premerge closed: {s}"
+        );
+        assert!(
+            s["outputs"].get("merge").is_none(),
+            "malformed cannot_check_here must block before merge: {s}"
+        );
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert!(
+            chat.judge_calls().is_empty(),
+            "malformed cannot_check_here must fail closed without calling reviewer"
+        );
+        assert_eq!(
+            s["completion_check"]["missing_items"],
+            json!(["Verify Slack sync"]),
+            "{s}"
+        );
+        assert_ne!(s["completion_check"]["verdict"], "all_done", "{s}");
+    }
 }

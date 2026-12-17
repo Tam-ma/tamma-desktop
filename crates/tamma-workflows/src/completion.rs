@@ -132,7 +132,7 @@ pub(crate) fn is_completed_verdict(verdict: Option<&str>) -> bool {
 /// Version of the `cannot_check_here` guard rules. Bump whenever the guard tightens so
 /// cached passing `premerge_check` and `ask_read` records created under older rules are
 /// discarded and rechecked instead of bypassing push, PR creation, merge, or completion.
-pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 9;
+pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 10;
 
 /// True only when a recorded `outputs.premerge_check` passed for `head` (and `checked_base`,
 /// when provided) under the current [`CANNOT_CHECK_HERE_GUARD_VERSION`].
@@ -178,24 +178,18 @@ impl CannotCheckLimitation {
     }
 }
 
-fn deserialize_limitation<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<CannotCheckLimitation>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let raw = Option::<Value>::deserialize(deserializer)?;
+fn parse_limitation(raw: Option<&Value>) -> Option<CannotCheckLimitation> {
     let Some(Value::String(s)) = raw else {
-        return Ok(None);
+        return None;
     };
-    Ok(match s.trim().to_ascii_lowercase().as_str() {
+    match s.trim().to_ascii_lowercase().as_str() {
         "not_installed" => Some(CannotCheckLimitation::NotInstalled),
         "no_account_or_credentials" => Some(CannotCheckLimitation::NoAccountOrCredentials),
         "no_physical_device" => Some(CannotCheckLimitation::NoPhysicalDevice),
         "no_network_access" => Some(CannotCheckLimitation::NoNetworkAccess),
         "production_only" => Some(CannotCheckLimitation::ProductionOnly),
         _ => None,
-    })
+    }
 }
 
 fn deserialize_opt_string<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
@@ -209,15 +203,45 @@ where
     })
 }
 
-fn deserialize_cannot_check_here<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+fn deserialize_opt_bool_vec<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<bool>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let raw = Option::<Value>::deserialize(deserializer)?;
-    Ok(matches!(raw, Some(Value::Bool(true))))
+    Ok(match raw {
+        Some(Value::Array(items)) => items.iter().map(Value::as_bool).collect(),
+        _ => None,
+    })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Fallback label when a completion item omits `text` or supplies a non-string / blank `text`.
+const MALFORMED_ITEM_TEXT: &str = "Malformed completion item";
+
+/// Four-state parse of the model's `cannot_check_here` field so a malformed non-boolean flag
+/// (e.g. `"true"`, `null`, `1`) is kept distinct from an absent or `false` flag and can never
+/// slip past the `done: true` contradiction check to produce `all_done`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CannotCheckFlag {
+    Absent,
+    False,
+    True,
+    Malformed,
+}
+
+impl CannotCheckFlag {
+    fn from_value(raw: Option<&Value>) -> Self {
+        match raw {
+            None => Self::Absent,
+            Some(Value::Bool(false)) => Self::False,
+            Some(Value::Bool(true)) => Self::True,
+            Some(_) => Self::Malformed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct Item {
     pub text: String,
     #[serde(default)]
@@ -225,33 +249,83 @@ pub(crate) struct Item {
     /// True when verifying this item requires an outside client, external service, or physical
     /// device that cannot be reached locally. Only valid after passing both deterministic
     /// pre-filters and independent outside-only judgement.
-    #[serde(
-        default,
-        skip_serializing_if = "is_false",
-        deserialize_with = "deserialize_cannot_check_here"
-    )]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub cannot_check_here: bool,
     /// Name of the concrete outside dependency verified by `text`.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_opt_string"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dependency: Option<String>,
     /// Closed-set machine limitation explaining why `dependency` cannot be verified here.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_limitation"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limitation: Option<CannotCheckLimitation>,
     /// Plain-English reason why the item cannot be verified locally.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_opt_string"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// True when the raw JSON item was malformed (non-object, bad/blank `text`, non-boolean
+    /// `done`, or malformed `cannot_check_here` flag). Never serialized; forces the item to be
+    /// treated as not done while keeping all sibling items intact.
+    #[serde(skip)]
+    pub malformed: bool,
+}
+
+impl<'de> Deserialize<'de> for Item {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        let Some(mut map) = raw.as_object().cloned() else {
+            return Ok(Self {
+                text: MALFORMED_ITEM_TEXT.to_owned(),
+                done: false,
+                cannot_check_here: false,
+                dependency: None,
+                limitation: None,
+                reason: None,
+                malformed: true,
+            });
+        };
+        let (text, text_malformed) = match map.remove("text") {
+            Some(Value::String(s)) if !s.trim().is_empty() => (s, false),
+            _ => (MALFORMED_ITEM_TEXT.to_owned(), true),
+        };
+        let (done, done_malformed) = match map.remove("done") {
+            None => (false, false),
+            Some(Value::Bool(b)) => (b, false),
+            Some(_) => (false, true),
+        };
+        let flag = CannotCheckFlag::from_value(map.get("cannot_check_here"));
+        let flag_malformed = flag == CannotCheckFlag::Malformed;
+        let malformed = text_malformed || done_malformed || flag_malformed;
+        if malformed {
+            return Ok(Self {
+                text,
+                done: false,
+                cannot_check_here: false,
+                dependency: None,
+                limitation: None,
+                reason: None,
+                malformed: true,
+            });
+        }
+        let dependency = match map.remove("dependency") {
+            Some(Value::String(s)) => Some(s),
+            _ => None,
+        };
+        let limitation = parse_limitation(map.get("limitation"));
+        let reason = match map.remove("reason") {
+            Some(Value::String(s)) => Some(s),
+            _ => None,
+        };
+        Ok(Self {
+            text,
+            done,
+            cannot_check_here: flag == CannotCheckFlag::True,
+            dependency,
+            limitation,
+            reason,
+            malformed: false,
+        })
+    }
 }
 
 /// Obvious omission/time excuses in a `reason` that can never justify `cannot_check_here`.
@@ -972,29 +1046,26 @@ fn judge_outside_only_item(
     let Some(reason) = item.reason.as_deref() else {
         return false;
     };
-    // Redact each field BEFORE JSON serialization and enforce byte budgets on the exact
-    // values placed into the payload. Never redact the serialized JSON a second time:
-    // JSON escaping (e.g. `\t`) can trigger a second redaction pass that expands fields
-    // past their budget after sanitization.
-    let item_text = tamma_core::redact::redact(&item.text);
-    let dep_text = tamma_core::redact::redact(dependency);
-    let reason_text = tamma_core::redact::redact(reason);
-    let summary_text = tamma_core::redact::sanitize(diff_summary, 4 * 1024);
-    if item_text.trim().is_empty()
-        || dep_text.trim().is_empty()
-        || reason_text.trim().is_empty()
-        || item_text.len() > MAX_CANNOT_CHECK_ITEM_BYTES
-        || dep_text.len() > MAX_CANNOT_CHECK_DEPENDENCY_BYTES
-        || reason_text.len() > MAX_CANNOT_CHECK_REASON_BYTES
+    // Every field (`item.text`, `dependency`, `reason` via `sanitize_candidate_item`, and
+    // `diff_summary` via `summarize_diff_for_judge` / `deliverable_summary`) is already redacted
+    // once before reaching the judge. Enforce the exact byte budgets on the values placed into
+    // `payload` and serialize directly without a second JSON-level redaction pass.
+    if item.text.trim().is_empty()
+        || dependency.trim().is_empty()
+        || reason.trim().is_empty()
+        || item.text.len() > MAX_CANNOT_CHECK_ITEM_BYTES
+        || dependency.len() > MAX_CANNOT_CHECK_DEPENDENCY_BYTES
+        || reason.len() > MAX_CANNOT_CHECK_REASON_BYTES
+        || diff_summary.len() > 4 * 1024
     {
         return false;
     }
     let payload = json!({
-        "item": item_text,
-        "dependency": dep_text,
+        "item": item.text,
+        "dependency": dependency,
         "limitation": limitation.as_str(),
-        "reason": reason_text,
-        "change_diff_summary": summary_text,
+        "reason": reason,
+        "change_diff_summary": diff_summary,
     });
     let data = payload.to_string();
     let run_key = base_req
@@ -1046,9 +1117,10 @@ fn judge_outside_only_item(
 }
 
 fn sanitize_candidate_item(i: Item, local_scope: &LocalScope) -> (Item, bool) {
-    // Reject contradictory `done: true` + `cannot_check_here: true` items as not done (malformed)
-    // instead of letting them skip review and pass as `all_done`.
-    if i.done && i.cannot_check_here {
+    // Reject malformed items (bad/blank text, bad `done`, malformed `cannot_check_here`) and
+    // contradictory `done: true` + `cannot_check_here: true` items as not done instead of
+    // letting them skip review and pass as `all_done`.
+    if i.malformed || (i.done && i.cannot_check_here) {
         return (
             Item {
                 text: tamma_core::redact::sanitize(&i.text, MAX_CANNOT_CHECK_ITEM_BYTES),
@@ -1057,6 +1129,7 @@ fn sanitize_candidate_item(i: Item, local_scope: &LocalScope) -> (Item, bool) {
                 dependency: None,
                 limitation: None,
                 reason: None,
+                malformed: i.malformed,
             },
             false,
         );
@@ -1114,6 +1187,7 @@ fn sanitize_candidate_item(i: Item, local_scope: &LocalScope) -> (Item, bool) {
                 dependency,
                 limitation: i.limitation,
                 reason,
+                malformed: false,
             },
             true,
         )
@@ -1129,6 +1203,7 @@ fn sanitize_candidate_item(i: Item, local_scope: &LocalScope) -> (Item, bool) {
                 dependency: None,
                 limitation: None,
                 reason: None,
+                malformed: false,
             },
             false,
         )
@@ -1138,7 +1213,8 @@ fn sanitize_candidate_item(i: Item, local_scope: &LocalScope) -> (Item, bool) {
 impl Item {
     /// True when this item is recorded as "can't be checked here" with valid structured fields.
     pub(crate) fn is_cannot_check_here(&self) -> bool {
-        !self.done
+        !self.malformed
+            && !self.done
             && self.cannot_check_here
             && pre_filter_cannot_check_here(
                 &self.text,
@@ -1149,10 +1225,11 @@ impl Item {
             )
     }
 
-    /// True when this item is unfinished (or malformed via contradictory `done` + `cannot_check_here`)
-    /// and must fail `ask_completed`.
+    /// True when this item is unfinished (or malformed) and must fail `ask_completed`.
     pub(crate) fn is_missing(&self) -> bool {
-        (self.done && self.cannot_check_here) || (!self.done && !self.is_cannot_check_here())
+        self.malformed
+            || (self.done && self.cannot_check_here)
+            || (!self.done && !self.is_cannot_check_here())
     }
 }
 
@@ -1409,6 +1486,7 @@ fn left_out_verdict(
         dependency: None,
         limitation: None,
         reason: None,
+        malformed: false,
     }));
     let said = format!("Left out of the delivered work: {}.", lines.join("; "));
     Err(match ask {
@@ -3265,7 +3343,7 @@ impl Workflows {
                 let _claim = claim;
                 if let Some(check) =
                     ask.inputs
-                        .asked_before_merge(&workflows, &git, chat.as_ref(), request)
+                        .asked_before_merge(&workflows, &git, chat.as_ref(), request, false)
                 {
                     let _ = ask.result.set(check);
                 }
@@ -3347,6 +3425,7 @@ impl Workflows {
             ws.git(),
             self.cfg.ports.chat.as_ref(),
             self.ask_request(wf, inputs, key)?,
+            true,
         ))
     }
 
@@ -3385,18 +3464,22 @@ impl Workflows {
             &crate::done_gates::active_overrides_for(wf, Some(&inputs.head), None),
             std::slice::from_mut(&mut check),
         );
-        (!check.ok).then_some(check)
+        (!check.ok && !check.open.is_empty()).then_some(check)
     }
 }
 
 impl AskInputs {
-    /// Both paths run the same read. No usable reply means no verdict.
+    /// Both paths run the same read. The opportunistic early review read returns `None` on an
+    /// unreadable reply so the synchronous pre-merge check can retry; the pre-merge gate itself
+    /// (`fail_closed_on_unreadable = true`) fails closed on any unreadable or malformed reply so
+    /// nothing merges unverified.
     fn asked_before_merge(
         &self,
         workflows: &Workflows,
         git: &tamma_git::Git,
         chat: &dyn ChatModel,
         mut request: ChatRequest,
+        fail_closed_on_unreadable: bool,
     ) -> Option<AskRead> {
         let diff = git
             .cmd(&self.repo)
@@ -3435,10 +3518,20 @@ impl AskInputs {
         #[derive(Deserialize)]
         struct Assessment {
             sources: Vec<Vec<Item>>,
+            #[serde(default, deserialize_with = "deserialize_opt_string")]
             landing_goal: Option<String>,
+            #[serde(default, deserialize_with = "deserialize_opt_bool_vec")]
             tasks: Option<Vec<bool>>,
         }
-        let assessment = read_reply::<Assessment>(reply).ok()?;
+        let assessment = match read_reply::<Assessment>(reply) {
+            Ok(a) => a,
+            Err(cause) => {
+                return fail_closed_on_unreadable.then(|| AskRead {
+                    check: Check::new(DoneGate::AskCompleted, Err(not_verified(&cause, &asked))),
+                    reuse: None,
+                });
+            }
+        };
         let local_scope = LocalScope::collect(Some(git), Some(&self.repo), &diff);
         let diff_summary = summarize_diff_for_judge(&diff);
         let (groups, mut items, verdict) =
@@ -3446,8 +3539,13 @@ impl AskInputs {
                 judge_outside_only_item(workflows, chat, &request, idx, item, &diff_summary)
             });
         if verdict.is_err() && items.is_empty() {
-            // The reply didn't fit the requests: no item was judged, so nothing is known open.
-            return None;
+            // The reply didn't fit the requests: during the opportunistic review read return None
+            // so the pre-merge gate retries; at the pre-merge gate itself fail closed so nothing
+            // merges unverified.
+            return fail_closed_on_unreadable.then(|| AskRead {
+                check: Check::new(DoneGate::AskCompleted, verdict),
+                reuse: None,
+            });
         }
         let verdict = match &self.ledger {
             Some(l) => left_out_verdict(l, &diff, &mut items, verdict),
@@ -5380,10 +5478,10 @@ mod tests {
         let git = r.wf.cfg.ports.workspace.as_ref().unwrap().git();
         let chat = PromptKeeper::default();
         let read = inputs(json!(replies))
-            .asked_before_merge(&r.wf, git, &chat, request())
+            .asked_before_merge(&r.wf, git, &chat, request(), true)
             .expect("a read");
         assert!(read.check.ok);
-        inputs(Value::Null).asked_before_merge(&r.wf, git, &chat, request());
+        inputs(Value::Null).asked_before_merge(&r.wf, git, &chat, request(), true);
         let prompts = chat.0.lock().unwrap();
         let data = |p: &str| -> Value {
             serde_json::from_str(p.split_once("Evidence:\n").unwrap().1).unwrap()
@@ -5591,6 +5689,7 @@ mod tests {
             dependency: None,
             limitation: None,
             reason: None,
+            malformed: false,
         };
         let asked = ["\"A\"".to_owned(), "\"B\"".to_owned()];
         let scope = LocalScope::default();
@@ -5663,6 +5762,7 @@ mod tests {
                     dependency: None,
                     limitation: None,
                     reason: None,
+                    malformed: false,
                 }],
                 open_comments,
                 "Merged into main · 2 of 2 checks passing",
@@ -5714,6 +5814,7 @@ mod tests {
                 dependency: None,
                 limitation: None,
                 reason: None,
+                malformed: false,
             },
             Item {
                 text: "validate perPage".into(),
@@ -5722,6 +5823,7 @@ mod tests {
                 dependency: None,
                 limitation: None,
                 reason: None,
+                malformed: false,
             },
         ];
         let result = report(
@@ -6458,6 +6560,7 @@ mod tests {
                     dependency: None,
                     limitation: None,
                     reason: None,
+                    malformed: false,
                 },
                 Item {
                     text:
@@ -6468,6 +6571,7 @@ mod tests {
                     dependency: Some("subscribed calendars".into()),
                     limitation: Some(CannotCheckLimitation::NotInstalled),
                     reason: Some("Requires a real third-party calendar app".into()),
+                    malformed: false,
                 },
             ]],
             &asked,
@@ -6744,6 +6848,7 @@ mod tests {
                 dependency: None,
                 limitation: None,
                 reason: None,
+                malformed: false,
             }]],
             &asked,
             &empty_scope,
@@ -6765,6 +6870,7 @@ mod tests {
             dependency: Some("Google Calendar".into()),
             limitation: Some(Lim::NotInstalled),
             reason: Some("Google Calendar is not installed here".into()),
+            malformed: false,
         };
         let mut judged = 0usize;
         let (_, items, verdict) = ask_verdict_with_judge(
@@ -6831,6 +6937,7 @@ mod tests {
                     dependency: Some("calendar app".into()),
                     limitation: Some(CannotCheckLimitation::NotInstalled),
                     reason: Some("   ".into()),
+                    malformed: false,
                 }],
                 vec![Item {
                     text: "Preserve elapsed duration".into(),
@@ -6839,6 +6946,7 @@ mod tests {
                     dependency: None,
                     limitation: None,
                     reason: None,
+                    malformed: false,
                 }],
             ],
             &asked,
@@ -6862,6 +6970,7 @@ mod tests {
                     dependency: Some("subscribed calendar".into()),
                     limitation: Some(CannotCheckLimitation::NotInstalled),
                     reason: Some("Needs an external calendar client".into()),
+                    malformed: false,
                 }],
                 vec![Item {
                     text: "Validate overlapping booking rejection".into(),
@@ -6870,6 +6979,7 @@ mod tests {
                     dependency: None,
                     limitation: None,
                     reason: None,
+                    malformed: false,
                 }],
             ],
             &asked,
@@ -7073,6 +7183,7 @@ mod tests {
                 dependency: Some("Google Calendar".into()),
                 limitation: Some(Lim::NotInstalled),
                 reason: Some("Google Calendar is not installed here".into()),
+                malformed: false,
             },
             &scope,
         );
@@ -7090,6 +7201,7 @@ mod tests {
                 dependency: Some("Google Calendar".into()),
                 limitation: Some(Lim::NotInstalled),
                 reason: Some("Google Calendar is not installed here".into()),
+                malformed: false,
             },
             &scope,
         );
@@ -7113,6 +7225,7 @@ mod tests {
                 dependency: Some("Slack".into()),
                 limitation: Some(Lim::NoAccountOrCredentials),
                 reason: Some("No Slack workspace credentials".into()),
+                malformed: false,
             },
             &scope,
         );
@@ -7132,6 +7245,7 @@ mod tests {
                 dependency: Some(padded_dep),
                 limitation: Some(Lim::NoAccountOrCredentials),
                 reason: Some("No Slack credentials".into()),
+                malformed: false,
             },
             &scope,
         );
@@ -7147,10 +7261,84 @@ mod tests {
                 dependency: Some("Slack".into()),
                 limitation: Some(Lim::NoAccountOrCredentials),
                 reason: Some(padded_reason),
+                malformed: false,
             },
             &scope,
         );
         assert!(!needs_judge_reason);
+
+        // Round 11 finding 1: malformed `done` (string/null), malformed/blank `text`, and
+        // non-object items deserialize as not-done without discarding sibling items.
+        for (bad_item, expected_text) in [
+            (
+                json!({"text": "Verify Slack sync", "done": "false"}),
+                "Verify Slack sync",
+            ),
+            (
+                json!({"text": "Verify Slack sync", "done": null}),
+                "Verify Slack sync",
+            ),
+            (json!({"text": null, "done": true}), MALFORMED_ITEM_TEXT),
+            (
+                json!({"text": {"nested": "obj"}, "done": true}),
+                MALFORMED_ITEM_TEXT,
+            ),
+            (json!({"text": "   ", "done": true}), MALFORMED_ITEM_TEXT),
+            (json!(null), MALFORMED_ITEM_TEXT),
+        ] {
+            let group: Vec<Item> = serde_json::from_value(json!([
+                {"text": "Fix the typo in preferences", "done": false},
+                bad_item
+            ]))
+            .expect("malformed item fields must not discard the assessment");
+            assert_eq!(group.len(), 2);
+            let (_, items, verdict) = ask_verdict_with_judge(
+                vec![group],
+                &["\"Fix preferences and verify Slack\"".to_owned()],
+                &scope,
+                |_, _| true,
+            );
+            assert!(verdict.is_err());
+            assert_eq!(items.len(), 2);
+            assert!(items[0].is_missing());
+            assert_eq!(items[0].text, "Fix the typo in preferences");
+            assert!(items[1].is_missing());
+            assert!(!items[1].done);
+            assert!(!items[1].cannot_check_here);
+            assert_eq!(items[1].text, expected_text);
+        }
+
+        // Round 11 finding 2: malformed `cannot_check_here` (string `"true"`, `null`, `1`) paired
+        // with `done: true` must mark the item not-done and NEVER pass as `all_done`.
+        for bad_flag in [json!("true"), json!("false"), json!(null), json!(1)] {
+            let parsed: Item = serde_json::from_value(json!({
+                "text": "Verify Slack sync",
+                "done": true,
+                "cannot_check_here": bad_flag,
+                "dependency": "Slack",
+                "limitation": "no_account_or_credentials",
+                "reason": "No Slack account"
+            }))
+            .expect("malformed cannot_check_here must deserialize as not-done");
+            assert!(parsed.malformed);
+            assert!(!parsed.done);
+            assert!(!parsed.cannot_check_here);
+            assert!(parsed.is_missing());
+            let mut calls = 0usize;
+            let (_, items, verdict) = ask_verdict_with_judge(
+                vec![vec![parsed]],
+                &["\"Verify Slack sync\"".to_owned()],
+                &scope,
+                |_, _| {
+                    calls += 1;
+                    true
+                },
+            );
+            assert_eq!(calls, 0);
+            assert!(verdict.is_err());
+            assert!(items[0].is_missing());
+            assert!(!items[0].done);
+        }
 
         // Round 10 finding 1: malformed optional metadata (`reason`, `dependency`, `limitation`,
         // `cannot_check_here`) must disqualify only that candidate while keeping all sibling items.
@@ -7272,22 +7460,23 @@ mod tests {
         // Astra round 10 finding 2 exact repro: 2,048-byte text with `token=\t[empty]`.
         let exact_2048 = format!("Verify{}Slack rejects token=\t[empty]", " ".repeat(2014));
         assert_eq!(exact_2048.len(), MAX_CANNOT_CHECK_ITEM_BYTES);
-        let item = Item {
-            text: exact_2048.clone(),
-            done: false,
-            cannot_check_here: true,
-            dependency: Some("Slack".into()),
-            limitation: Some(CannotCheckLimitation::NoAccountOrCredentials),
-            reason: Some("No Slack account".into()),
-        };
-        let approved = judge_outside_only_item(
-            &r.wf,
-            &chat,
-            &req,
-            0,
-            &item,
-            "Changed files:\n- src/slack.rs\ntoken=supersecretvalue\n",
+        let (item, needs_judge) = sanitize_candidate_item(
+            Item {
+                text: exact_2048.clone(),
+                done: false,
+                cannot_check_here: true,
+                dependency: Some("Slack".into()),
+                limitation: Some(CannotCheckLimitation::NoAccountOrCredentials),
+                reason: Some("No Slack account".into()),
+                malformed: false,
+            },
+            &LocalScope::default(),
         );
+        assert!(needs_judge);
+        let summary = summarize_diff_for_judge(
+            "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@ token=supersecretvalue\n",
+        );
+        let approved = judge_outside_only_item(&r.wf, &chat, &req, 0, &item, &summary);
         assert!(approved);
         let captured = chat.captured.lock().unwrap();
         assert_eq!(captured.len(), 1);
@@ -7299,32 +7488,29 @@ mod tests {
             .expect("summary string");
         assert!(
             !sent_summary.contains("supersecretvalue"),
-            "per-field redaction must scrub diff_summary secrets before serialization: {sent_summary}"
+            "summarize_diff_for_judge must scrub secrets before serialization: {sent_summary}"
         );
         drop(captured);
 
-        // Defense in depth: a direct call whose per-field redaction expands past 2,048 bytes
+        // Defense in depth: an over-budget item passed directly to `judge_outside_only_item`
         // must fail closed before calling the reviewer.
-        let expands_past_budget = format!(
-            "Verify Slack rejects token=x{}in live Slack",
-            " ".repeat(2007)
-        );
-        assert_eq!(expands_past_budget.len(), MAX_CANNOT_CHECK_ITEM_BYTES);
         let over_budget_item = Item {
-            text: expands_past_budget,
+            text: format!("Verify Slack rejects {}", "a".repeat(2040)),
             done: false,
             cannot_check_here: true,
             dependency: Some("Slack".into()),
             limitation: Some(CannotCheckLimitation::NoAccountOrCredentials),
             reason: Some("No Slack account".into()),
+            malformed: false,
         };
+        assert!(over_budget_item.text.len() > MAX_CANNOT_CHECK_ITEM_BYTES);
         assert!(!judge_outside_only_item(
             &r.wf,
             &chat,
             &req,
             1,
             &over_budget_item,
-            "Changed files:\n- src/slack.rs\n",
+            &summary,
         ));
         assert_eq!(chat.captured.lock().unwrap().len(), 1);
     }

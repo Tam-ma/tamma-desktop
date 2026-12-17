@@ -373,6 +373,63 @@ describe("Tam golden completion stamp", () => {
       "Can't be checked here: Verify in Apple Calendar (Apple Calendar is not installed here)",
     );
     legacyDone.unmount();
+
+    // Round 11 finding 3: an unfinished local item accepted as is (`ask_completed` overridden)
+    // alongside an approved outside check follows Rust's `done_with_outside_checks` verdict
+    // instead of rendering as `not_finished` with the accepted typo as the failure reason.
+    daemon.state.projects = [makeProject("override-outside", "roombook")];
+    daemon.state.activeProjectId = "override-outside";
+    applyStoredEvents(
+      daemon.state,
+      [
+        storedEv(
+          "WORKFLOW.COMPLETION.CHECKED",
+          {
+            workflow_id: "wf-override-outside",
+            verdict: "done_with_outside_checks",
+            checks: [{ id: "ask_completed", ok: true }],
+            overridden_checks: ["ask_completed"],
+            asked_items: [
+              { text: "Fix the typo in preferences", done: false },
+              {
+                text: "Verify Slack sync",
+                done: false,
+                cannot_check_here: true,
+                dependency: "Slack",
+                limitation: "no_account_or_credentials",
+                reason: "No Slack account",
+              },
+            ],
+            cannot_check_here: [
+              {
+                text: "Verify Slack sync",
+                dependency: "Slack",
+                limitation: "no_account_or_credentials",
+                reason: "No Slack account",
+              },
+            ],
+            missing_items: ["Fix the typo in preferences"],
+            summary:
+              "Merged into main (accepted as is despite ask_completed) — Outside checks not run here: Verify Slack sync (Slack: No Slack account)",
+            next_step: null,
+          },
+          [{ key: "projectId", value: "override-outside" }],
+        ),
+      ],
+      false,
+      [],
+    );
+    const overrideDone = render(OrcThread);
+    const overrideCard = screen.getByTestId("run-completion-card");
+    expect(overrideCard).toHaveAttribute("data-verdict", "done_with_outside_checks");
+    expect(within(overrideCard).queryByTestId("completion-not-finished")).not.toBeInTheDocument();
+    expect(within(overrideCard).getByTestId("completion-done-outside-checks")).toHaveTextContent(
+      "Done — outside checks remain",
+    );
+    expect(within(overrideCard).getByTestId("completion-cannot-check-here")).toHaveTextContent(
+      "Can't be checked here: Verify Slack sync (Slack: No Slack account)",
+    );
+    overrideDone.unmount();
   });
 
   it("uses the exact same Arabic stamp art in English and Arabic with localized label and tooltip", async () => {

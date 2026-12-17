@@ -68,25 +68,31 @@ export function baseCompletionSummary(summary: string): string {
   return trimmed;
 }
 
+function isAskCompletedOverridden(completion: Pick<RunCompletionItem, "overriddenChecks">): boolean {
+  return completion.overriddenChecks?.includes("ask_completed") === true;
+}
+
 /**
  * True ONLY when a confirmed `WORKFLOW.COMPLETION.CHECKED` event reported
- * `verdict === "all_done"` with no failing checks, no missing items, and no unverified
- * outside checks remaining.
+ * `verdict === "all_done"` with no failing checks, no unverified outside checks remaining,
+ * and (unless the user explicitly overrode `ask_completed` via "Accept as is") no missing items.
  */
 export function isCompletionAllDone(completion: RunCompletionItem | null | undefined): boolean {
   if (!completion) return false;
   if (completion.verdict !== "all_done") return false;
   if (completion.checks.some((c) => !c.ok)) return false;
-  if (completion.askedItems.some((item) => !item.done)) return false;
   if (completionCannotCheckHereItems(completion).length > 0) return false;
-  if ((completion.missingItems?.length ?? 0) > 0) return false;
+  if (!isAskCompletedOverridden(completion)) {
+    if (completion.askedItems.some((item) => !item.done)) return false;
+    if ((completion.missingItems?.length ?? 0) > 0) return false;
+  }
   return true;
 }
 
 /**
- * True when all local checks passed and no local items are missing, but one or more asked
- * items were recorded as outside-only checks — either under the distinct
- * `done_with_outside_checks` verdict or in legacy `all_done` records carrying outside checks.
+ * True when all local checks passed and (unless `ask_completed` was explicitly overridden via
+ * "Accept as is") no local items are missing, while one or more asked items were recorded as
+ * outside-only checks — either under `done_with_outside_checks` or in legacy `all_done` records.
  */
 export function isCompletionDoneWithOutsideChecks(
   completion: RunCompletionItem | null | undefined,
@@ -94,8 +100,10 @@ export function isCompletionDoneWithOutsideChecks(
   if (!completion) return false;
   if (completion.verdict !== "done_with_outside_checks" && completion.verdict !== "all_done") return false;
   if (completion.checks.some((c) => !c.ok)) return false;
-  if (completion.askedItems.some((item) => !item.done && !isAskedItemCannotCheckHere(item))) return false;
-  if ((completion.missingItems?.length ?? 0) > 0) return false;
+  if (!isAskCompletedOverridden(completion)) {
+    if (completion.askedItems.some((item) => !item.done && !isAskedItemCannotCheckHere(item))) return false;
+    if ((completion.missingItems?.length ?? 0) > 0) return false;
+  }
   return completionCannotCheckHereItems(completion).length > 0;
 }
 

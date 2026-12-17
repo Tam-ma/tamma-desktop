@@ -101,6 +101,39 @@ it("rejects whitespace-only cannot_check_here reasons in shared UI eligibility c
   };
   expect(isCompletionAllDone(legacyAllDoneWithOutside)).toBe(false);
   expect(isCompletionDoneWithOutsideChecks(legacyAllDoneWithOutside)).toBe(true);
+
+  // Round 11 finding 3: when the user explicitly overrode `ask_completed` ("Accept as is"),
+  // follow Rust's completed verdict even though the accepted missing item stays listed.
+  const overriddenOutside: RunCompletionItem = {
+    ...finished,
+    verdict: "done_with_outside_checks",
+    checks: [{ id: "ask_completed", ok: true, reason: "" }],
+    askedItems: [{ text: "Fix the typo in preferences", done: false }, validReasonItem],
+    missingItems: ["Fix the typo in preferences"],
+    cannotCheckHere: [
+      { text: "Verify in a real calendar app", reason: "Requires a real calendar app" },
+    ],
+    overriddenChecks: ["ask_completed"],
+  };
+  expect(isCompletionAllDone(overriddenOutside)).toBe(false);
+  expect(isCompletionDoneWithOutsideChecks(overriddenOutside)).toBe(true);
+  // Without an explicit `ask_completed` override, outstanding items still block completion.
+  expect(isCompletionDoneWithOutsideChecks({ ...overriddenOutside, overriddenChecks: [] })).toBe(false);
+  expect(
+    isCompletionDoneWithOutsideChecks({ ...overriddenOutside, overriddenChecks: ["exact_strings"] }),
+  ).toBe(false);
+
+  // Same for `all_done` with `ask_completed` overridden and no outside checks.
+  const overriddenAllDone: RunCompletionItem = {
+    ...finished,
+    verdict: "all_done",
+    checks: [{ id: "ask_completed", ok: true, reason: "" }],
+    askedItems: [{ text: "Fix the typo in preferences", done: false }],
+    missingItems: ["Fix the typo in preferences"],
+    overriddenChecks: ["ask_completed"],
+  };
+  expect(isCompletionAllDone(overriddenAllDone)).toBe(true);
+  expect(isCompletionAllDone({ ...overriddenAllDone, overriddenChecks: [] })).toBe(false);
 });
 
 it("says a step stopped for a weaker model in the person's language, not the hub's words", () => {

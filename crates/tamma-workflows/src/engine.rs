@@ -10263,6 +10263,9 @@ impl Workflows {
                 // another auto-fix round cannot satisfy mutation testing; escalate once to the
                 // person instead of looping.
                 "exact_strings" => exact_strings_is_fixable(&result.local),
+                // An unreadable pre-merge ask reply names no open items for the implementer to
+                // fix; fail closed to the person instead of spending a blind repair round.
+                "ask_completed" => !c.open.is_empty(),
                 _ => true,
             }
         };
