@@ -109,6 +109,7 @@ it("renders unknown instead of $0.00 for unpriced usage in UsageTab", async () =
       notReportedTurns: 0,
       priceUnknownTurns: 0,
       incompletePricingTurns: 0,
+      costKnownTurns: 0,
       unpricedModels: [],
       durationMs: 0,
       priceTableVersions: [],
@@ -168,6 +169,55 @@ it("renders unknown instead of $0.00 for unpriced usage in UsageTab", async () =
     ];
     render(UsageTab, { props: { now } });
     expect(screen.getByTestId("kpi-cost-total")).toHaveTextContent("≥ $0.25, some unknown");
+
+    // Reported turn total ($0.42) with disagreeing splits ($0.30 + $0.20) displays $0.42 and
+    // surfaces the "Split doesn't match reported total" notice.
+    cleanup();
+    daemon.state.usage = [
+      {
+        id: "mm:0",
+        turnId: "mm",
+        at: now - 10_000,
+        provider: "claude",
+        account: "claude:1",
+        environment: "local",
+        model: "claude-sonnet-4-5",
+        input: 0,
+        output: 100,
+        cacheRead: 0,
+        cacheWrite: 0,
+        speed: "standard",
+        session: "s1",
+        storedCostUsd: 0.3,
+        costSource: "provider_reported",
+        turnCostUsd: 0.42,
+        turnCostSource: "provider_reported",
+        turnSplitMismatch: true,
+      },
+      {
+        id: "mm:1",
+        turnId: "mm",
+        at: now - 10_000,
+        provider: "claude",
+        account: "claude:1",
+        environment: "local",
+        model: "claude-haiku-4-5",
+        input: 0,
+        output: 1000,
+        cacheRead: 0,
+        cacheWrite: 0,
+        speed: "standard",
+        session: "s1",
+        storedCostUsd: 0.2,
+        costSource: "provider_reported",
+        turnCostUsd: 0.42,
+        turnCostSource: "provider_reported",
+        turnSplitMismatch: true,
+      },
+    ];
+    render(UsageTab, { props: { now } });
+    expect(screen.getByTestId("kpi-cost-total")).toHaveTextContent("$0.42");
+    expect(screen.getByTestId("split-mismatch")).toHaveTextContent("Split doesn't match reported total");
   } finally {
     daemon.state.usage = prevUsage;
     ui.usageEnv = prevEnv;

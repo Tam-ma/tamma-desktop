@@ -32,6 +32,8 @@ export interface TurnTotals {
   priceUnknownTurns: number;
   /** Turns with incomplete pricing (some or all contributing models unpriced). */
   incompletePricingTurns: number;
+  /** Turns with an explicit known cost (reported or priced); 0 with turns > 0 renders "unknown". */
+  costKnownTurns: number;
   unpricedModels: string[];
   durationMs: number;
   priceTableVersions: string[];
@@ -58,9 +60,16 @@ function totals(raw: unknown): TurnTotals {
   const o = obj(raw);
   const t = obj(o["tokens"]);
   const micros = n(o["equivalent_cost_micros"]);
+  const turns = n(o["turns"]);
+  const notReportedTurns = n(o["not_reported_turns"]);
+  const priceUnknownTurns = n(o["price_unknown_turns"]);
+  const costKnownTurns =
+    typeof o["cost_known_turns"] === "number" && Number.isFinite(o["cost_known_turns"])
+      ? Math.max(0, o["cost_known_turns"])
+      : Math.max(0, turns - notReportedTurns - priceUnknownTurns);
   return {
     key: s(o["key"]),
-    turns: n(o["turns"]),
+    turns,
     input: n(t["input"]),
     output: n(t["output"]),
     cacheRead: n(t["cache_read"]),
@@ -73,9 +82,10 @@ function totals(raw: unknown): TurnTotals {
     costUsd: micros / 1e6,
     listPriceTurns: n(o["list_price_turns"]),
     estimatedTurns: n(o["estimated_turns"]),
-    notReportedTurns: n(o["not_reported_turns"]),
-    priceUnknownTurns: n(o["price_unknown_turns"]),
+    notReportedTurns,
+    priceUnknownTurns,
     incompletePricingTurns: n(o["incomplete_pricing_turns"]),
+    costKnownTurns,
     unpricedModels: arr(o["unpriced_models"]).filter((v): v is string => typeof v === "string"),
     durationMs: n(o["duration_ms"]),
     priceTableVersions: arr(o["price_table_versions"]).filter((v): v is string => typeof v === "string"),

@@ -395,7 +395,12 @@ struct OpenCodeCodec {
     cost_incomplete: bool,
     saw_step_finish: bool,
     models: crate::driver::TurnModelTracker,
-    current_model: Option<String>,
+    /// Models reported on execution frames keyed by OpenCode `messageID`, so a later
+    /// model-less message never inherits an earlier message's model.
+    message_models: HashMap<String, String>,
+    /// Model reported on an execution frame without a `messageID`; consumed and cleared at the
+    /// next `step_finish` / `step_start` so it never leaks into a following message.
+    unkeyed_step_model: Option<String>,
     model_usage: Vec<crate::driver::ModelTokenUsage>,
 }
 
@@ -460,7 +465,13 @@ impl OpenCodeCodec {
 
     /// Adds a step's tokens and reports the turn's running total, so a turn that fails after a
     /// step still has what it spent recorded.
-    fn step_finish(&mut self, part: &Value, frame_model: Option<&str>, out: &mut Vec<Inbound>) {
+    fn step_finish(
+        &mut self,
+        part: &Value,
+        frame_model: Option<&str>,
+        frame_msg_id: Option<&str>,
+        out: &mut Vec<Inbound>,
+    ) {
         self.saw_step_finish = true;
         let t = part.get("tokens").unwrap_or(&Value::Null);
         let step_usage = TokenUsage {
@@ -484,8 +495,15 @@ impl OpenCodeCodec {
         } else if step_usage.total() > 0 {
             self.cost_incomplete = true;
         }
+        // Scope model attribution strictly to this message/step: consume any unkeyed step model
+        // once and never let an earlier message's model bleed into a model-less later message.
+        let unkeyed = self.unkeyed_step_model.take();
+        let scoped_model = match frame_msg_id {
+            Some(mid) => self.message_models.get(mid).map(String::as_str),
+            None => unkeyed.as_deref(),
+        };
         let step_model = frame_model
-            .or(self.current_model.as_deref())
+            .or(scoped_model)
             .or_else(|| step_cost.is_some().then_some("unknown"));
         if let Some(m) = step_model {
             crate::driver::merge_model_usage_with_cost(
@@ -596,6 +614,20 @@ impl Codec for OpenCodeCodec {
                         | "message.part.delta"
                         | "message.part.updated"
                 ));
+        let is_message_envelope =
+            kind.starts_with("message.") && !kind.starts_with("message.part.");
+        let frame_msg_id = s_at(&part, "/messageID")
+            .or_else(|| s_at(&v, "/messageID"))
+            .or_else(|| s_at(&props, "/messageID"))
+            .or_else(|| s_at(&props, "/info/messageID"))
+            .or_else(|| {
+                is_message_envelope
+                    .then(|| s_at(&props, "/info/id"))
+                    .flatten()
+            })
+            .or_else(|| is_message_envelope.then(|| s_at(&v, "/info/id")).flatten())
+            .or_else(|| s_at(&props, "/message/id"))
+            .map(str::to_owned);
         let mut frame_model: Option<String> = None;
         if is_execution_frame {
             for candidate in [
@@ -610,12 +642,20 @@ impl Codec for OpenCodeCodec {
             ] {
                 if let Some(m) = candidate.and_then(|s| safe_token("model", s).ok()) {
                     self.models.observe(Some(m));
-                    self.current_model = Some(m.to_owned());
+                    if let Some(mid) = &frame_msg_id {
+                        self.message_models.insert(mid.clone(), m.to_owned());
+                        self.unkeyed_step_model = None;
+                    } else {
+                        self.unkeyed_step_model = Some(m.to_owned());
+                    }
                     frame_model = Some(m.to_owned());
                 }
             }
         }
         match kind.as_str() {
+            "step_start" => {
+                self.unkeyed_step_model = None;
+            }
             "text" | "reasoning" => {
                 let id = s_at(&part, "/id").unwrap_or("part").to_owned();
                 let text = s_at(&part, "/text").unwrap_or_default().to_owned();
@@ -628,6 +668,9 @@ impl Codec for OpenCodeCodec {
                 self.part_delta(&id, &delta, field == "reasoning", &mut out);
             }
             "message.part.updated" => match s_at(&part, "/type") {
+                Some("step-start") => {
+                    self.unkeyed_step_model = None;
+                }
                 Some("text") | Some("reasoning") => {
                     let id = s_at(&part, "/id").unwrap_or("part").to_owned();
                     let thinking = s_at(&part, "/type") == Some("reasoning");
@@ -640,11 +683,21 @@ impl Codec for OpenCodeCodec {
                     }
                 }
                 Some("tool") => self.tool_part(&part, &mut out),
-                Some("step-finish") => self.step_finish(&part, frame_model.as_deref(), &mut out),
+                Some("step-finish") => self.step_finish(
+                    &part,
+                    frame_model.as_deref(),
+                    frame_msg_id.as_deref(),
+                    &mut out,
+                ),
                 _ => {}
             },
             "tool_use" => self.tool_part(&part, &mut out),
-            "step_finish" => self.step_finish(&part, frame_model.as_deref(), &mut out),
+            "step_finish" => self.step_finish(
+                &part,
+                frame_model.as_deref(),
+                frame_msg_id.as_deref(),
+                &mut out,
+            ),
             "permission.asked" | "permission.updated" => {
                 let p = if props.is_null() { &v } else { &props };
                 let id = s_at(p, "/id").unwrap_or_default().to_owned();

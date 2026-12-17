@@ -74,6 +74,9 @@
       {:else if sum.incompletePricing}
         <p class="text-2xs text-warn" data-testid="unpriced">Incomplete pricing — some turns lacked a model rate</p>
       {/if}
+      {#if sum.splitMismatch}
+        <p class="text-2xs text-warn" data-testid="split-mismatch">Split doesn't match reported total</p>
+      {/if}
     </section>
   </div>
 

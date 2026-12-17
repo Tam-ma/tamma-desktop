@@ -93,10 +93,14 @@ export interface UsageRecord {
   costSource?: StoredCostSource;
   /** True when pricing for this record is incomplete (missing rate for part/all of it). */
   incompletePricing?: boolean;
-  /** True when this per-model entry's turn already carries a complete provider-reported total
-   *  on its own `"unknown"` entry, so aggregate totals stay complete while the model row shows
-   *  unknown. */
-  turnHasCompleteCost?: boolean;
+  /** Authoritative turn-level USD computed once by the daemon/harness (never re-summed from entries). */
+  turnCostUsd?: number | null;
+  /** How the turn-level authoritative cost was determined. */
+  turnCostSource?: StoredCostSource;
+  /** True when the turn as a whole has incomplete pricing. */
+  turnIncompletePricing?: boolean;
+  /** True when per-model reported entries disagree with the provider-reported turn total. */
+  turnSplitMismatch?: boolean;
 }
 
 /** USD per 1M tokens. Cache rates fall back to the input rate when null/undefined. */
@@ -204,6 +208,8 @@ export interface UsageSummary {
   incompletePricing: boolean;
   /** False when records exist but every single one is unpriced (render "unknown", never "$0.00"). */
   hasKnownCost: boolean;
+  /** True when at least one turn's per-model entries disagreed with its provider-reported turn total. */
+  splitMismatch?: boolean;
 }
 
 interface Priced {
@@ -216,14 +222,17 @@ interface Priced {
   unpriced: boolean;
   incomplete: boolean;
   hasKnownCost: boolean;
+  usedOverride: boolean;
 }
 
 function priceAll(records: readonly UsageRecord[], overrides: Readonly<Record<string, PriceOverride>>, book: Readonly<Record<string, ModelPrice>>): Priced[] {
   return records.map((record) => {
     const model = effectiveModel(record.model, overrides);
-    const hasOverride = hasCustomRate(overrides[model]);
-    // Provider-reported costs are authoritative and must NEVER be overwritten by viewer custom
-    // rate overrides. Nothing computed locally is ever labeled provider-reported.
+    // Provider-reported costs (entry-level or turn-level) are authoritative and must NEVER be
+    // overwritten or augmented by viewer custom rate overrides.
+    const coveredByReported =
+      record.costSource === "provider_reported" || record.turnCostSource === "provider_reported";
+    const hasOverride = !coveredByReported && hasCustomRate(overrides[model]);
     if (record.costSource === "provider_reported" && record.storedCostUsd != null) {
       const usd = Math.max(0, record.storedCostUsd);
       return {
@@ -236,11 +245,12 @@ function priceAll(records: readonly UsageRecord[], overrides: Readonly<Record<st
         unpriced: false,
         incomplete: record.incompletePricing === true,
         hasKnownCost: true,
+        usedOverride: false,
       };
     }
     // Stored per-message/per-model costs from the daemon are the single source of truth; never
-    // re-price tokens unless the viewer explicitly set a custom override for this model or the
-    // record predates stored daemon pricing.
+    // re-price tokens unless the viewer explicitly set a custom override for a non-reported model
+    // or the record predates stored daemon pricing.
     if (!hasOverride && (record.costSource !== undefined || record.storedCostUsd !== undefined)) {
       if (record.costSource === "unpriced" || record.storedCostUsd == null) {
         return {
@@ -253,6 +263,7 @@ function priceAll(records: readonly UsageRecord[], overrides: Readonly<Record<st
           unpriced: true,
           incomplete: true,
           hasKnownCost: false,
+          usedOverride: false,
         };
       }
       const usd = Math.max(0, record.storedCostUsd);
@@ -266,6 +277,7 @@ function priceAll(records: readonly UsageRecord[], overrides: Readonly<Record<st
         unpriced: false,
         incomplete: record.incompletePricing === true,
         hasKnownCost: true,
+        usedOverride: false,
       };
     }
     const { price, source } = resolvePrice(model, overrides, book);
@@ -283,8 +295,105 @@ function priceAll(records: readonly UsageRecord[], overrides: Readonly<Record<st
       unpriced,
       incomplete: !hasKnownCost || record.incompletePricing === true,
       hasKnownCost,
+      usedOverride: hasOverride && source === "custom",
     };
   });
+}
+
+interface TurnAggregate {
+  at: number;
+  tokens: number;
+  standard: number;
+  premium: number;
+  other: number;
+  hasKnownCost: boolean;
+  incomplete: boolean;
+  splitMismatch: boolean;
+  unpricedModels: string[];
+}
+
+/** Computes ONE authoritative cost per turn without re-summing per-model entries when the daemon
+ *  stored a turn-level cost (and never letting custom rates alter a provider-reported turn). */
+function aggregateByTurn(priced: readonly Priced[]): TurnAggregate[] {
+  const byTurn = new Map<string, Priced[]>();
+  for (const p of priced) {
+    const key = p.record.turnId ?? p.record.id;
+    let list = byTurn.get(key);
+    if (!list) {
+      list = [];
+      byTurn.set(key, list);
+    }
+    list.push(p);
+  }
+  const out: TurnAggregate[] = [];
+  for (const entries of byTurn.values()) {
+    const first = entries[0]!;
+    let tokens = 0;
+    let splitMismatch = false;
+    let anyOverride = false;
+    for (const p of entries) {
+      const r = p.record;
+      tokens += r.input + r.output + r.cacheRead + r.cacheWrite;
+      if (r.turnSplitMismatch) splitMismatch = true;
+      if (p.usedOverride) anyOverride = true;
+    }
+    const auth = entries.find((p) => p.record.turnCostSource !== undefined || p.record.turnCostUsd !== undefined)?.record;
+    if (auth && auth.turnCostSource === "provider_reported" && auth.turnCostUsd != null) {
+      out.push({
+        at: first.record.at,
+        tokens,
+        standard: 0,
+        premium: 0,
+        other: Math.max(0, auth.turnCostUsd),
+        hasKnownCost: true,
+        incomplete: auth.turnIncompletePricing === true,
+        splitMismatch,
+        unpricedModels: [],
+      });
+    } else if (auth && !anyOverride) {
+      const hasKnownCost = auth.turnCostSource !== "unpriced" && auth.turnCostUsd != null;
+      const unpricedModels = entries.filter((p) => p.unpriced).map((p) => p.model);
+      const incomplete = auth.turnIncompletePricing === true || !hasKnownCost || entries.some((p) => p.incomplete);
+      out.push({
+        at: first.record.at,
+        tokens,
+        standard: hasKnownCost ? Math.max(0, auth.turnCostUsd!) : 0,
+        premium: 0,
+        other: 0,
+        hasKnownCost,
+        incomplete,
+        splitMismatch,
+        unpricedModels,
+      });
+    } else {
+      let standard = 0;
+      let premium = 0;
+      let other = 0;
+      let hasKnownCost = false;
+      let incomplete = false;
+      const unpricedModels: string[] = [];
+      for (const p of entries) {
+        standard += p.split.standard;
+        premium += p.split.premium;
+        other += p.other;
+        if (p.hasKnownCost) hasKnownCost = true;
+        if (p.unpriced) unpricedModels.push(p.model);
+        if (p.incomplete) incomplete = true;
+      }
+      out.push({
+        at: first.record.at,
+        tokens,
+        standard,
+        premium,
+        other,
+        hasKnownCost,
+        incomplete,
+        splitMismatch,
+        unpricedModels,
+      });
+    }
+  }
+  return out;
 }
 
 export function summarize(
@@ -296,27 +405,31 @@ export function summarize(
   const cost = { standard: 0, premium: 0, other: 0, total: 0 };
   let savings = 0;
   const sessions = new Set<string>();
-  const turnIds = new Set<string>();
   const providers = new Set<string>();
   const unpriced = new Set<string>();
   let incompletePricing = false;
-  let knownCount = 0;
-  for (const p of priceAll(records, overrides, book)) {
+  let splitMismatch = false;
+  let knownTurns = 0;
+  const priced = priceAll(records, overrides, book);
+  for (const p of priced) {
     const r = p.record;
     t.input += r.input;
     t.output += r.output;
     t.cacheRead += r.cacheRead;
     t.cacheWrite += r.cacheWrite;
-    cost.standard += p.split.standard;
-    cost.premium += p.split.premium;
-    cost.other += p.other;
     if (p.price) savings += (r.cacheRead * Math.max(0, p.price.inputPerM - (p.price.cacheReadPerM ?? p.price.inputPerM))) / 1e6;
-    if (p.unpriced && !r.turnHasCompleteCost) unpriced.add(p.model);
-    if (p.incomplete && !r.turnHasCompleteCost) incompletePricing = true;
-    if (p.hasKnownCost) knownCount += 1;
     sessions.add(`${r.environment}:${r.session}`);
-    turnIds.add(r.turnId ?? r.id);
     providers.add(r.provider);
+  }
+  const turns = aggregateByTurn(priced);
+  for (const turn of turns) {
+    cost.standard += turn.standard;
+    cost.premium += turn.premium;
+    cost.other += turn.other;
+    if (turn.hasKnownCost) knownTurns += 1;
+    if (turn.incomplete) incompletePricing = true;
+    if (turn.splitMismatch) splitMismatch = true;
+    for (const m of turn.unpricedModels) unpriced.add(m);
   }
   t.total = t.input + t.output + t.cacheRead + t.cacheWrite;
   cost.total = cost.standard + cost.premium + cost.other;
@@ -327,11 +440,12 @@ export function summarize(
     cacheSavingsUsd: savings,
     cost,
     sessions: sessions.size,
-    turns: turnIds.size,
+    turns: turns.length,
     providers: [...providers].sort(),
     unpricedModels: [...unpriced].sort(),
     incompletePricing,
-    hasKnownCost: records.length === 0 || knownCount > 0,
+    hasKnownCost: records.length === 0 || knownTurns > 0,
+    ...(splitMismatch ? { splitMismatch: true } : {}),
   };
 }
 
@@ -364,7 +478,7 @@ export function trend(
     start: number;
     tokens: number;
     cost: number;
-    records: number;
+    turns: number;
     known: number;
     incomplete: boolean;
   }[] = [];
@@ -372,21 +486,20 @@ export function trend(
     const start = end - i * step;
     const d = new Date(start);
     const label = range === "24h" ? `${String(d.getUTCHours()).padStart(2, "0")}:00` : `${d.getUTCMonth() + 1}/${d.getUTCDate()}`;
-    buckets.push({ key: String(start), label, start, tokens: 0, cost: 0, records: 0, known: 0, incomplete: false });
+    buckets.push({ key: String(start), label, start, tokens: 0, cost: 0, turns: 0, known: 0, incomplete: false });
   }
   const first = buckets[0]?.start ?? end;
-  for (const p of priceAll(records, overrides, book)) {
-    const idx = Math.floor((p.record.at - first) / step);
+  for (const turn of aggregateByTurn(priceAll(records, overrides, book))) {
+    const idx = Math.floor((turn.at - first) / step);
     const pt = buckets[idx];
     if (!pt) continue;
-    const r = p.record;
-    pt.records += 1;
-    if (p.hasKnownCost) pt.known += 1;
-    if (p.incomplete && !r.turnHasCompleteCost) pt.incomplete = true;
-    pt.tokens += r.input + r.output + r.cacheRead + r.cacheWrite;
-    pt.cost += p.split.standard + p.split.premium + p.other;
+    pt.turns += 1;
+    if (turn.hasKnownCost) pt.known += 1;
+    if (turn.incomplete) pt.incomplete = true;
+    pt.tokens += turn.tokens;
+    pt.cost += turn.standard + turn.premium + turn.other;
   }
-  return buckets.map(({ records: n, known, incomplete, ...pt }) => ({
+  return buckets.map(({ turns: n, known, incomplete, ...pt }) => ({
     ...pt,
     hasKnownCost: n === 0 || known > 0,
     incompletePricing: incomplete,

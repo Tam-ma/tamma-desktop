@@ -61,10 +61,10 @@
     return key;
   }
   const unreported = (r: TurnTotals) => r.inputNotReported + r.outputNotReported;
-  const isAllUnpriced = (r: TurnTotals) =>
-    r.turns > 0 && r.costUsd === 0 && (r.priceUnknownTurns >= r.turns || r.incompletePricingTurns >= r.turns);
+  const isAllUnpriced = (r: TurnTotals) => r.turns > 0 && r.costKnownTurns === 0;
   const fmtTurnCost = (r: TurnTotals, withEstTilde: boolean) => {
-    const incomplete = r.incompletePricingTurns > 0 || r.priceUnknownTurns > 0;
+    const hasUnknownTurn = r.turns > 0 && r.costKnownTurns < r.turns;
+    const incomplete = r.incompletePricingTurns > 0 || r.priceUnknownTurns > 0 || hasUnknownTurn;
     const base = fmtCost(r.costUsd, {
       hasKnownCost: !isAllUnpriced(r),
       incompletePricing: incomplete,

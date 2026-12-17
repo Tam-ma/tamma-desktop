@@ -124,6 +124,12 @@ pub struct ProviderError {
     /// A stable reason code the app translates, when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<ReasonCode>,
+    /// Partial turn usage/model/cost accumulated before a later step/round failed
+    /// (for example round 1 of an HTTP tool loop succeeded and charged tokens, then
+    /// round 2 returned HTTP 500). Carried into failure settlement and stripped before
+    /// emitting failure event payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_outcome: Option<Box<TurnOutcome>>,
 }
 
 impl ProviderError {
@@ -154,7 +160,15 @@ impl ProviderError {
             reset_source: None,
             outcome_uncertain: false,
             code: None,
+            partial_outcome: None,
         }
+    }
+
+    /// Attaches partial usage/model/cost observed before this error occurred so failure
+    /// settlement records what was actually spent.
+    pub fn with_partial_outcome(mut self, outcome: TurnOutcome) -> Self {
+        self.partial_outcome = Some(Box::new(outcome));
+        self
     }
 
     /// Adds a stable reason code the app translates.
@@ -907,8 +921,10 @@ pub fn reconcile_model_usage(base: &mut Vec<ModelTokenUsage>, overlay: &[ModelTo
         };
         let mut ov_sum = TokenUsage::default();
         let mut ov_rep: Option<UsageReported> = None;
+        let mut charged_sum = TokenUsage::default();
+        let mut charged_rep: Option<UsageReported> = None;
+        let mut uncharged_rep: Option<UsageReported> = None;
         let mut any_ov_cost = false;
-        let mut all_ov_cost = true;
         let mut ov_cost_sum: i64 = 0;
         for ov in &ovs {
             ov_sum.input_tokens = ov_sum.input_tokens.saturating_add(ov.usage.input_tokens);
@@ -929,28 +945,93 @@ pub fn reconcile_model_usage(base: &mut Vec<ModelTokenUsage>, overlay: &[ModelTo
             if let Some(c) = ov.reported_cost_micros {
                 any_ov_cost = true;
                 ov_cost_sum = ov_cost_sum.saturating_add(c);
+                charged_sum.input_tokens = charged_sum
+                    .input_tokens
+                    .saturating_add(ov.usage.input_tokens);
+                charged_sum.output_tokens = charged_sum
+                    .output_tokens
+                    .saturating_add(ov.usage.output_tokens);
+                charged_sum.cached_input_tokens = charged_sum
+                    .cached_input_tokens
+                    .saturating_add(ov.usage.cached_input_tokens);
+                charged_sum.reasoning_tokens = charged_sum
+                    .reasoning_tokens
+                    .saturating_add(ov.usage.reasoning_tokens);
+                charged_sum.cache_write_input_tokens = charged_sum
+                    .cache_write_input_tokens
+                    .saturating_add(ov.usage.cache_write_input_tokens);
+                charged_rep = match (charged_rep, ov.reported) {
+                    (Some(a), Some(r)) => Some(a.union(r)),
+                    (a, r) => a.or(r),
+                };
             } else if ov.usage.total() > 0 {
-                all_ov_cost = false;
+                uncharged_rep = match (uncharged_rep, ov.reported) {
+                    (Some(a), Some(r)) => Some(a.union(r)),
+                    (a, r) => a.or(r),
+                };
             }
         }
         if b.reported_cost_micros.is_some() {
-            b.usage.input_tokens = b.usage.input_tokens.max(ov_sum.input_tokens);
-            b.usage.output_tokens = b.usage.output_tokens.max(ov_sum.output_tokens);
-            b.usage.cached_input_tokens =
-                b.usage.cached_input_tokens.max(ov_sum.cached_input_tokens);
-            b.usage.reasoning_tokens = b.usage.reasoning_tokens.max(ov_sum.reasoning_tokens);
-            b.usage.cache_write_input_tokens = b
-                .usage
-                .cache_write_input_tokens
-                .max(ov_sum.cache_write_input_tokens);
-            b.reported = match (b.reported, ov_rep) {
-                (Some(a), Some(r)) => Some(a.union(r)),
-                (a, r) => a.or(r),
-            };
-            if any_ov_cost && all_ov_cost {
-                b.reported_cost_micros = b.reported_cost_micros.map(|c| c.max(ov_cost_sum));
+            // Only tokens explicitly covered by `b` or charged overlay messages belong to `b`'s
+            // reported charge. Excess tokens from uncharged messages for the same model must stay
+            // in a separate unpriced entry so they are priced from their own tokens (or marked
+            // unknown) instead of being silently absorbed into `b`'s cost.
+            if b.usage.total() == 0 && !any_ov_cost && ovs.len() == 1 {
+                b.usage = ov_sum;
+                b.reported = match (b.reported, ov_rep) {
+                    (Some(a), Some(r)) => Some(a.union(r)),
+                    (a, r) => a.or(r),
+                };
+                out.push(b);
+            } else {
+                b.usage.input_tokens = b.usage.input_tokens.max(charged_sum.input_tokens);
+                b.usage.output_tokens = b.usage.output_tokens.max(charged_sum.output_tokens);
+                b.usage.cached_input_tokens = b
+                    .usage
+                    .cached_input_tokens
+                    .max(charged_sum.cached_input_tokens);
+                b.usage.reasoning_tokens =
+                    b.usage.reasoning_tokens.max(charged_sum.reasoning_tokens);
+                b.usage.cache_write_input_tokens = b
+                    .usage
+                    .cache_write_input_tokens
+                    .max(charged_sum.cache_write_input_tokens);
+                if any_ov_cost {
+                    b.reported_cost_micros = b.reported_cost_micros.map(|c| c.max(ov_cost_sum));
+                }
+                let uncovered = TokenUsage {
+                    input_tokens: ov_sum.input_tokens.saturating_sub(b.usage.input_tokens),
+                    output_tokens: ov_sum.output_tokens.saturating_sub(b.usage.output_tokens),
+                    cached_input_tokens: ov_sum
+                        .cached_input_tokens
+                        .saturating_sub(b.usage.cached_input_tokens),
+                    reasoning_tokens: ov_sum
+                        .reasoning_tokens
+                        .saturating_sub(b.usage.reasoning_tokens),
+                    cache_write_input_tokens: ov_sum
+                        .cache_write_input_tokens
+                        .saturating_sub(b.usage.cache_write_input_tokens),
+                };
+                let b_extra_rep = if uncovered.total() == 0 {
+                    ov_rep
+                } else {
+                    charged_rep
+                };
+                b.reported = match (b.reported, b_extra_rep) {
+                    (Some(a), Some(r)) => Some(a.union(r)),
+                    (a, r) => a.or(r),
+                };
+                out.push(b);
+                if uncovered.total() > 0 {
+                    merge_model_usage_with_cost(
+                        &mut out,
+                        &model,
+                        uncovered,
+                        uncharged_rep.or(ov_rep),
+                        None,
+                    );
+                }
             }
-            out.push(b);
         } else if !any_ov_cost {
             b.usage.input_tokens = b.usage.input_tokens.max(ov_sum.input_tokens);
             b.usage.output_tokens = b.usage.output_tokens.max(ov_sum.output_tokens);

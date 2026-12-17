@@ -450,6 +450,39 @@ impl TurnUsageRecord {
             .iter()
             .any(|n| n == cost_note::INCOMPLETE_PRICING || n == cost_note::PRICE_UNKNOWN)
     }
+
+    /// Populates the authoritative cost, breakdown, and reported-model fields on a
+    /// `PROVIDER_RUN.FINISH.SUCCEEDED` / `PROVIDER_RUN.FINISH.FAILED` payload from this
+    /// turn's single computed usage record.
+    pub fn apply_to_finish_payload(&self, payload: &mut serde_json::Value) {
+        payload["costMicros"] = serde_json::json!(self.equivalent_cost_micros);
+        if let Some(usd) = &self.equivalent_cost_usd {
+            payload["costUsd"] = serde_json::json!(usd);
+        }
+        if let Some(cs) = self.trace.cost_source {
+            payload["costSource"] = serde_json::json!(cs);
+        }
+        payload["costBasis"] = serde_json::json!(self.cost_basis);
+        if !self.cost_notes.is_empty() {
+            payload["costNotes"] = serde_json::json!(&self.cost_notes);
+        }
+        if let Some(tb) = self.trace.token_breakdown {
+            payload["tokenBreakdown"] = serde_json::json!(tb);
+        }
+        if !self.trace.model_usage.is_empty() {
+            payload["modelUsage"] = serde_json::json!(&self.trace.model_usage);
+        }
+        if let Some(m) = &self.trace.launched_model {
+            payload["launchedModel"] = serde_json::json!(m);
+        }
+        if self.model_source == ModelSource::Reported {
+            payload["actualModel"] = serde_json::json!(&self.model);
+        }
+        if !self.trace.aux_models.is_empty() {
+            payload["auxModels"] = serde_json::json!(&self.trace.aux_models);
+        }
+        payload["modelSource"] = serde_json::json!(self.model_source);
+    }
 }
 
 fn parse_usd_micros(s: &str) -> Option<Micros> {
@@ -559,6 +592,9 @@ pub mod cost_note {
     /// Some contributing model(s) in this turn were priced while another contributing model or
     /// unattributed token remainder lacked a rate, so the stored cost is only a partial total.
     pub const INCOMPLETE_PRICING: &str = "incomplete_pricing";
+    /// Per-model reported entries disagreed with the provider-reported turn total; the turn's
+    /// authoritative cost is the provider-reported total and entries are shown as reported.
+    pub const SPLIT_MISMATCH: &str = "split_mismatch";
 }
 
 fn push_unique(notes: &mut Vec<String>, note: &str) {
@@ -847,11 +883,15 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
 
     // Provider-reported cost is authoritative over table pricing (provider -> model price -> unknown).
     // Never rewrite any entry's reported cost and never allocate/distribute a turn-level cost
-    // across model entries: if a turn-level reported total cannot be tied to a single model entry,
-    // keep the untied reported amount as its own `"unknown"` entry and leave uncovered model
-    // entries unpriced so totals never double-count or invent per-model shares.
+    // across model entries:
+    // - If a single named model ran the whole turn, tie the reported total to that entry.
+    // - If entries have their own reported costs that disagree with the turn total (e.g. $0.30 +
+    //   $0.20 vs $0.42, or $0.30 + unpriced helper vs $0.42), show entries as reported and flag
+    //   `split_mismatch` — never add both, never compute a share.
+    // - If no entry has a reported cost (a completely untied turn-level total), keep that reported
+    //   total as its own `"unknown"` entry and leave uncovered model entries unpriced.
     if let Some(rep_cost) = f.provider_reported_cost_micros {
-        if !all_entries_provider_reported {
+        if !priced_entries.is_empty() {
             if priced_entries.len() == 1
                 && priced_entries[0].cost_source != CostSource::ProviderReported
                 && priced_entries[0].model != "unknown"
@@ -859,15 +899,15 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
                 priced_entries[0].cost_micros = Some(rep_cost);
                 priced_entries[0].cost_usd = Some(format_usd(rep_cost));
                 priced_entries[0].cost_source = CostSource::ProviderReported;
-            } else if !priced_entries.is_empty() {
+            } else {
+                let any_entry_reported = priced_entries
+                    .iter()
+                    .any(|e| e.cost_source == CostSource::ProviderReported);
                 let reported_sum: i64 = priced_entries
                     .iter()
                     .filter(|e| e.cost_source == CostSource::ProviderReported)
                     .filter_map(|e| e.cost_micros)
                     .fold(0i64, |acc, v| acc.saturating_add(v));
-                // Clear local table estimates on uncovered entries when an untied turn-level
-                // reported cost is present so GroupBy::Model and Desktop Usage never double-count
-                // list prices alongside the authoritative turn-level reported total.
                 for e in &mut priced_entries {
                     if e.cost_source != CostSource::ProviderReported {
                         e.cost_micros = None;
@@ -875,16 +915,17 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
                         e.cost_source = CostSource::Unpriced;
                     }
                 }
-                let untied = rep_cost.saturating_sub(reported_sum);
-                if untied > 0 || (rep_cost == 0 && reported_sum == 0) {
+                if !any_entry_reported {
                     priced_entries.push(PricedModelUsage {
                         model: "unknown".to_owned(),
                         usage: TokenUsage::default(),
                         reported: Some(crate::driver::UsageReported::all()),
-                        cost_micros: Some(untied),
-                        cost_usd: Some(format_usd(untied)),
+                        cost_micros: Some(rep_cost),
+                        cost_usd: Some(format_usd(rep_cost)),
                         cost_source: CostSource::ProviderReported,
                     });
+                } else if reported_sum != rep_cost {
+                    push_unique(&mut notes, cost_note::SPLIT_MISMATCH);
                 }
             }
         }
@@ -1033,6 +1074,10 @@ pub struct Totals {
     /// both a provider-reported cost and a rate).
     #[serde(default)]
     pub incomplete_pricing_turns: u64,
+    /// Turns that carried a known cost (reported or priced, even if $0.00). Distinguishes a true
+    /// $0.00 total from a bucket where no turn had a known cost (`0` -> render `"unknown"`).
+    #[serde(default)]
+    pub cost_known_turns: u64,
     /// Those models' ids (sorted, at most 32), so the table can be filled in.
     #[serde(default)]
     pub unpriced_models: Vec<String>,
@@ -1064,9 +1109,13 @@ impl Totals {
             t.reasoning = t.reasoning.saturating_add(n);
         }
         self.turns += 1;
+        let effective = r.effective_cost_micros();
+        if effective.is_some() {
+            self.cost_known_turns += 1;
+        }
         self.equivalent_cost_micros = self
             .equivalent_cost_micros
-            .saturating_add(r.effective_cost_micros().unwrap_or(0));
+            .saturating_add(effective.unwrap_or(0));
         match r.cost_basis {
             CostBasis::ListPrice => self.list_price_turns += 1,
             CostBasis::Estimated => self.estimated_turns += 1,
@@ -1117,6 +1166,7 @@ impl Totals {
         r: &TurnUsageRecord,
         entry: &PricedModelUsage,
         first_for_model_in_turn: bool,
+        first_known_cost_for_model_in_turn: bool,
     ) {
         let entry_tokens = TurnTokens::from_usage(&entry.usage, entry.reported);
         let t = &mut self.tokens;
@@ -1145,6 +1195,9 @@ impl Totals {
         }
         if first_for_model_in_turn {
             self.turns += 1;
+        }
+        if first_known_cost_for_model_in_turn {
+            self.cost_known_turns += 1;
         }
         self.equivalent_cost_micros = self
             .equivalent_cost_micros
@@ -1259,9 +1312,12 @@ pub fn summarize<'a>(
         for g in group_by {
             if *g == GroupBy::Model && !r.trace.model_usage.is_empty() {
                 let mut seen_models = std::collections::HashSet::new();
+                let mut seen_known_cost = std::collections::HashSet::new();
                 for entry in &r.trace.model_usage {
                     let key = entry.model.clone();
                     let first = seen_models.insert(entry.model.as_str());
+                    let first_known =
+                        entry.cost_micros.is_some() && seen_known_cost.insert(entry.model.as_str());
                     groups
                         .entry(*g)
                         .or_default()
@@ -1270,7 +1326,7 @@ pub fn summarize<'a>(
                             key,
                             ..Totals::default()
                         })
-                        .add_model_split(r, entry, first);
+                        .add_model_split(r, entry, first, first_known);
                 }
                 continue;
             }

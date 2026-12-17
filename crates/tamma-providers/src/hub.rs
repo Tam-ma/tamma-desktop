@@ -2494,23 +2494,7 @@ fn attach_finish_cost_and_models(
     d: &Dispatch,
     inst: &ProviderInstance,
 ) -> crate::model_kinds::TurnModels {
-    payload["costMicros"] = json!(record.equivalent_cost_micros);
-    if let Some(usd) = &record.equivalent_cost_usd {
-        payload["costUsd"] = json!(usd);
-    }
-    if let Some(cs) = record.trace.cost_source {
-        payload["costSource"] = json!(cs);
-    }
-    payload["costBasis"] = json!(record.cost_basis);
-    if !record.cost_notes.is_empty() {
-        payload["costNotes"] = json!(&record.cost_notes);
-    }
-    if let Some(tb) = record.trace.token_breakdown {
-        payload["tokenBreakdown"] = json!(tb);
-    }
-    if !record.trace.model_usage.is_empty() {
-        payload["modelUsage"] = json!(&record.trace.model_usage);
-    }
+    record.apply_to_finish_payload(payload);
     // The three kinds of model, never filled from one another (`crate::model_kinds`).
     let (resolved, resolved_source) = crate::turn_usage::resolve_model(
         None,
@@ -2535,16 +2519,6 @@ fn attach_finish_cost_and_models(
         payload["resolvedModel"] = json!(m);
     }
     payload["resolvedModelSource"] = json!(resolved_source);
-    if let Some(m) = &record.trace.launched_model {
-        payload["launchedModel"] = json!(m);
-    }
-    if let Some(m) = &models.reported {
-        payload["actualModel"] = json!(m);
-    }
-    if !record.trace.aux_models.is_empty() {
-        payload["auxModels"] = json!(&record.trace.aux_models);
-    }
-    payload["modelSource"] = json!(record.model_source);
     models
 }
 
@@ -2712,10 +2686,25 @@ impl HubState {
         };
         let account = inst.instance_id.fold_key();
         // Incremental turn costs (e.g. summed assistant `costUSD` without a session-wide
-        // `total_cost_usd`) are already per-turn: never subtract a prior session watermark and
-        // never write them as a cumulative session baseline.
+        // `total_cost_usd`) are already per-turn: never subtract a prior session watermark, and
+        // advance the cumulative session watermark by known incremental charges so a subsequent
+        // cumulative `total_cost_usd` still computes the exact delta.
         if outcome.reported_cost_is_incremental {
-            self.take_claude_watermark(&account, session);
+            let next_watermark = match (resumable, total, resumed_session) {
+                (true, Some(inc), None) => Some(inc),
+                (true, Some(inc), Some(resumed)) if resumed == session => dispatch
+                    .prior_watermark
+                    .map(|prev| prev.saturating_add(inc)),
+                _ => None,
+            };
+            if let Some(wm) = next_watermark {
+                self.claude_cost_totals
+                    .entry(account)
+                    .or_default()
+                    .insert(session.to_owned(), wm);
+            } else {
+                self.take_claude_watermark(&account, session);
+            }
             self.prune_claude_watermarks(inst, Some(session));
             return total;
         }
@@ -9511,6 +9500,8 @@ impl ProviderHub {
                             self.record_interruption(inner, &spec, &dispatch, run)?;
                         }
                     }
+                    let failed_outcome =
+                        failed_outcome.or_else(|| err.partial_outcome.take().map(|b| *b));
                     let rotate = self.settle_failure(
                         inner,
                         &spec,

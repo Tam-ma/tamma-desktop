@@ -2113,13 +2113,43 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const validSplits = rawSplits.filter(
         (entry): entry is Payload => typeof entry === "object" && entry !== null && typeof (entry as Payload)["model"] === "string",
       );
+      let turnSplitMismatch = costNotes.includes("split_mismatch");
+      if (validSplits.length > 0 && turnCostSource === "provider_reported" && parsedTurnCostUsd !== undefined && !turnSplitMismatch) {
+        let anyReported = false;
+        let reportedSum = 0;
+        for (const entry of validSplits) {
+          const rawEntrySource = str(entry, "cost_source");
+          const entryMicros = num(entry, "cost_micros");
+          const entryCostStr = str(entry, "cost_usd");
+          const entryUsd =
+            entryMicros !== null
+              ? entryMicros / 1e6
+              : entryCostStr !== null && Number.isFinite(Number(entryCostStr))
+                ? Number(entryCostStr)
+                : null;
+          if (rawEntrySource === "provider_reported" && entryUsd !== null) {
+            anyReported = true;
+            reportedSum += entryUsd;
+          }
+        }
+        if (anyReported && Math.abs(reportedSum - parsedTurnCostUsd) > 1e-6) {
+          turnSplitMismatch = true;
+        }
+      }
+      const turnMeta =
+        turnCostSource !== undefined || parsedTurnCostUsd !== undefined
+          ? {
+              turnCostUsd: parsedTurnCostUsd ?? null,
+              ...(turnCostSource !== undefined ? { turnCostSource } : {}),
+              ...(turnIncomplete ? { turnIncompletePricing: true } : {}),
+              ...(turnSplitMismatch ? { turnSplitMismatch: true } : {}),
+            }
+          : {};
       if (validSplits.length > 0) {
-        const turnCoveredByReported = turnCostSource === "provider_reported" && !turnIncomplete;
         let splitInput = 0;
         let splitOutput = 0;
         let splitCacheRead = 0;
         let splitCacheWrite = 0;
-        let splitCostUsd = 0;
         for (let idx = 0; idx < validSplits.length; idx++) {
           const entry = validSplits[idx]!;
           const entryModel = str(entry, "model") ?? "unknown";
@@ -2140,7 +2170,6 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
               : entryCostStr !== null && Number.isFinite(Number(entryCostStr))
                 ? Number(entryCostStr)
                 : null;
-          if (entryUsd !== null) splitCostUsd += entryUsd;
           const rawEntrySource = str(entry, "cost_source");
           const entrySource =
             rawEntrySource === "provider_reported" || rawEntrySource === "model_priced" || rawEntrySource === "unpriced"
@@ -2165,28 +2194,17 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             storedCostUsd: entryUsd,
             costSource: entrySource,
             ...(entrySource === "unpriced" ? { incompletePricing: true } : {}),
-            ...(turnCoveredByReported && entrySource === "unpriced" ? { turnHasCompleteCost: true } : {}),
+            ...turnMeta,
           });
         }
-        // Keep any unattributed tokens or untied turn-level reported cost as its own `"unknown"`
-        // entry so Desktop Usage always agrees with the authoritative turn totals without ever
-        // computing or allocating per-model shares.
+        // Keep any unattributed token residual as its own `"unknown"` entry (never synthesize
+        // per-model cost shares — Desktop totals use the single authoritative `turnCostUsd`).
         const remInput = Math.max(0, topInput - splitInput);
         const remOutput = Math.max(0, topOutput - splitOutput);
         const remCacheRead = Math.max(0, topCacheRead - splitCacheRead);
         const remCacheWrite = Math.max(0, topCacheWrite - splitCacheWrite);
         const hasTokenRem = remInput + remOutput + remCacheRead + remCacheWrite > 0;
-        const remCost =
-          parsedTurnCostUsd !== undefined && parsedTurnCostUsd - splitCostUsd > 1e-9
-            ? parsedTurnCostUsd - splitCostUsd
-            : null;
-        if (hasTokenRem || remCost !== null) {
-          const remSource =
-            remCost !== null
-              ? turnCostSource === "provider_reported"
-                ? "provider_reported"
-                : (turnCostSource ?? "model_priced")
-              : "unpriced";
+        if (hasTokenRem) {
           state.usage.push({
             id: `${baseId}:unattributed`,
             turnId: baseId,
@@ -2201,9 +2219,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             cacheWrite: remCacheWrite,
             speed: "standard",
             session,
-            storedCostUsd: remCost,
-            costSource: remSource,
-            ...(remSource === "unpriced" || turnIncomplete ? { incompletePricing: true } : {}),
+            storedCostUsd: null,
+            costSource: "unpriced",
+            incompletePricing: true,
+            ...turnMeta,
           });
         }
       } else {
@@ -2231,6 +2250,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
               }
             : {}),
           ...(turnIncomplete ? { incompletePricing: true } : {}),
+          ...turnMeta,
         });
       }
       if (state.usage.length > MAX_USAGE_RECORDS) state.usage.splice(0, state.usage.length - MAX_USAGE_RECORDS);

@@ -128,8 +128,11 @@ describe("aggregation", () => {
   });
 
   it("keeps stored provider-reported costs under custom overrides and formats unknown/incomplete costs", () => {
+    // P1-2: custom rates on BOTH the primary model AND an unpriced helper must NEVER alter
+    // a turn covered by a provider-reported cost ($0.42 stays $0.42, never $0.43).
     const customRates = sanitizeOverrides({
       "claude-sonnet-4-5": { inputPerM: 99, outputPerM: 999 },
+      "custom-helper": { inputPerM: 100, outputPerM: 10_000 },
     });
     const reported = rec({
       id: "rep-1",
@@ -140,16 +143,9 @@ describe("aggregation", () => {
       cacheRead: 0,
       storedCostUsd: 0.3,
       costSource: "provider_reported",
-    });
-    const untied = rec({
-      id: "unk-rep",
-      turnId: "t1",
-      model: "unknown",
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      storedCostUsd: 0.12,
-      costSource: "provider_reported",
+      turnCostUsd: 0.42,
+      turnCostSource: "provider_reported",
+      turnSplitMismatch: true,
     });
     const helperUnpriced = rec({
       id: "helper-u",
@@ -161,19 +157,26 @@ describe("aggregation", () => {
       storedCostUsd: null,
       costSource: "unpriced",
       incompletePricing: true,
-      turnHasCompleteCost: true,
+      turnCostUsd: 0.42,
+      turnCostSource: "provider_reported",
+      turnSplitMismatch: true,
     });
-    const sumReported = summarize([reported, untied, helperUnpriced], customRates, prices);
+    const sumReported = summarize([reported, helperUnpriced], customRates, prices);
     expect(sumReported.turns).toBe(1);
     expect(sumReported.cost.total).toBeCloseTo(0.42, 6);
     expect(sumReported.cost.other).toBeCloseTo(0.42, 6);
+    expect(sumReported.cost.standard).toBe(0);
     expect(sumReported.hasKnownCost).toBe(true);
     expect(sumReported.incompletePricing).toBe(false);
-    const rowsReported = modelBreakdown([reported, untied, helperUnpriced], customRates, prices);
+    expect(sumReported.splitMismatch).toBe(true);
+    const trendReported = trend([reported, helperUnpriced], "24h", NOW, customRates, prices);
+    expect(trendReported.find((p) => p.tokens > 0)!.cost).toBeCloseTo(0.42, 6);
+    expect(trendReported.reduce((acc, p) => acc + p.cost, 0)).toBeCloseTo(0.42, 6);
+    const rowsReported = modelBreakdown([reported, helperUnpriced], customRates, prices);
     expect(rowsReported.find((r) => r.model === "claude-sonnet-4-5")?.cost).toBeCloseTo(0.3, 6);
-    expect(rowsReported.find((r) => r.model === "unknown")?.cost).toBeCloseTo(0.12, 6);
     expect(rowsReported.find((r) => r.model === "custom-helper")?.hasKnownCost).toBe(false);
 
+    // Unpriced entries in a non-reported turn are never suppressed from incompletePricing.
     const unpricedOnly = rec({
       id: "unk-1",
       model: "mystery-new",
@@ -189,7 +192,17 @@ describe("aggregation", () => {
     expect(sumUnpriced.incompletePricing).toBe(true);
     expect(fmtCost(sumUnpriced.cost.total, { hasKnownCost: sumUnpriced.hasKnownCost, incompletePricing: sumUnpriced.incompletePricing })).toBe("unknown");
 
-    const sumMixed = summarize([reported, unpricedOnly], {}, prices);
+    const singleReported = rec({
+      id: "rep-only",
+      turnId: "t-rep-only",
+      model: "claude-sonnet-4-5",
+      input: 0,
+      output: 10,
+      cacheRead: 0,
+      storedCostUsd: 0.3,
+      costSource: "provider_reported",
+    });
+    const sumMixed = summarize([singleReported, unpricedOnly], {}, prices);
     expect(sumMixed.hasKnownCost).toBe(true);
     expect(sumMixed.incompletePricing).toBe(true);
     expect(fmtCost(sumMixed.cost.total, { hasKnownCost: sumMixed.hasKnownCost, incompletePricing: sumMixed.incompletePricing })).toBe("≥ $0.30, some unknown");

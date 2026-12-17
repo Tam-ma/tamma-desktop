@@ -3177,6 +3177,51 @@ fn http_tool_loop_preserves_round_charge_and_prices_uncovered_round() {
 }
 
 #[test]
+fn http_tool_loop_carries_round_one_partial_outcome_when_round_two_fails() {
+    let args = r#"{"server":"notes","tool":"read_note","arguments":{}}"#;
+    let first = Canned::sse(vec![
+        sse_data(&json!({
+            "id": "c1", "model": "claude-sonnet-4-5",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "tamma_mcp_call", "arguments": args}}]}}]
+        })),
+        sse_data(&json!({
+            "id": "c1", "model": "claude-sonnet-4-5",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 10, "cost": 0.10}
+        })),
+        "data: [DONE]\n\n".to_owned(),
+    ]);
+    let second = Canned::json(500, r#"{"error":{"message":"upstream failed on round 2"}}"#);
+    let (base, _rx) = serve(vec![first, second]);
+    let (_t, mut ctx) = mk_ctx(
+        "openaiApi",
+        json!({"api_mode": "chat_completions", "base_url": base}),
+        Some(CANARY),
+    );
+    ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+    let factory = Arc::new(InProcessTammaFactory::default());
+    let (_sink, exec) = collecting();
+    let exec = exec.with_approvals(Arc::new(FnApprovals(|_: &ApprovalRequest| {
+        ApprovalDecision::AllowOnce
+    })));
+    let err = http_driver(HttpApi::OpenAi)
+        .with_tool_host(factory)
+        .run_turn_streaming(&ctx, &req("claude-haiku-4-5", "hi"), &exec)
+        .unwrap_err();
+    let partial = err
+        .partial_outcome
+        .as_deref()
+        .expect("round 1 spend must be attached to the round 2 driver error");
+    assert_eq!(partial.model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(partial.usage.output_tokens, 10);
+    assert_eq!(partial.reported_cost_micros, Some(100_000));
+    assert!(partial.reported_cost_is_incremental);
+    assert_eq!(partial.model_usage.len(), 1);
+    assert_eq!(partial.model_usage[0].model, "claude-sonnet-4-5");
+    assert_eq!(partial.model_usage[0].reported_cost_micros, Some(100_000));
+}
+
+#[test]
 fn opencode_and_pi_preserve_modelless_reported_cost_under_unknown() {
     use tamma_providers::pricing::Pricing;
     use tamma_providers::turn_usage::{
@@ -3293,4 +3338,112 @@ fn opencode_and_pi_preserve_modelless_reported_cost_under_unknown() {
         .unwrap();
     assert_eq!(pi_unk.cost_micros, Some(100_000));
     assert_eq!(pi_unk.cost_source, CostSource::ProviderReported);
+}
+
+#[test]
+fn opencode_modelless_second_message_does_not_inherit_first_message_model() {
+    use tamma_providers::pricing::Pricing;
+    use tamma_providers::turn_usage::{
+        price_turn, CostSource, ModelSource, TurnFacts, TurnTokens, UsageSource,
+    };
+
+    // 1. Keyed by `messageID`: message m1 names Haiku, message m2 omits model.
+    let keyed = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({
+            "type": "message.updated",
+            "properties": {"sessionID": "oc-scoped", "info": {"id": "m1", "role": "assistant", "modelID": "claude-haiku-4-5"}}
+        }));
+        p.emit(json!({
+            "type": "message.part.updated",
+            "properties": {
+                "sessionID": "oc-scoped",
+                "part": {"type": "step-finish", "messageID": "m1", "tokens": {"input": 0, "output": 10}}
+            }
+        }));
+        p.emit(json!({
+            "type": "message.updated",
+            "properties": {"sessionID": "oc-scoped", "info": {"id": "m2", "role": "assistant"}}
+        }));
+        p.emit(json!({
+            "type": "message.part.updated",
+            "properties": {
+                "sessionID": "oc-scoped",
+                "part": {"type": "step-finish", "messageID": "m2", "tokens": {"input": 0, "output": 1000}}
+            }
+        }));
+    });
+    // 2. Unkeyed frames: step 1 names Haiku, step 2 omits model.
+    let unkeyed = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({
+            "type": "text", "role": "assistant", "modelID": "claude-haiku-4-5", "sessionID": "oc-unkeyed",
+            "part": {"id": "p1", "text": "one"}
+        }));
+        p.emit(json!({
+            "type": "step_finish", "sessionID": "oc-unkeyed",
+            "part": {"reason": "tool-calls", "tokens": {"input": 0, "output": 10}}
+        }));
+        p.emit(json!({
+            "type": "text", "role": "assistant", "sessionID": "oc-unkeyed",
+            "part": {"id": "p2", "text": "two"}
+        }));
+        p.emit(json!({
+            "type": "step_finish", "sessionID": "oc-unkeyed",
+            "part": {"reason": "stop", "tokens": {"input": 0, "output": 1000}}
+        }));
+    });
+
+    for (label, connector) in [("keyed", keyed), ("unkeyed", unkeyed)] {
+        let (_t, ctx) = mk_ctx("opencode", json!({}), None);
+        let (_s, exec) = collecting();
+        let out = harness(ExtraHarness::OpenCode, connector)
+            .run_turn_streaming(&ctx, &req("claude-haiku-4-5", "hi"), &exec)
+            .unwrap();
+        assert_eq!(out.usage.output_tokens, 1_010, "{label}");
+        // Only message 1's 10 tokens belong to Haiku; message 2's 1,000 tokens must NOT inherit Haiku.
+        let haiku = out
+            .model_usage
+            .iter()
+            .find(|e| e.model == "claude-haiku-4-5")
+            .unwrap();
+        assert_eq!(
+            haiku.usage.output_tokens, 10,
+            "{label}: {:?}",
+            out.model_usage
+        );
+        let rec = price_turn(
+            &Pricing::shipped(),
+            TurnFacts {
+                turn_id: format!("t-oc-{label}"),
+                at_ms: 1_700_000_000_000,
+                project_id: None,
+                run_id: None,
+                role: "developer".into(),
+                agent_id: "a".into(),
+                account_id: "oc".into(),
+                provider: "opencode".into(),
+                billing: "api".into(),
+                model: out.model.clone().unwrap(),
+                model_source: ModelSource::Reported,
+                pricing_model: None,
+                model_usage: out.model_usage,
+                multi_model_single_total: false,
+                tokens: TurnTokens::from_usage(&out.usage, out.usage_reported),
+                usage_source: UsageSource::Turn,
+                duration_ms: Some(1_000),
+                provider_reported_cost_micros: out.reported_cost_micros,
+                single_request: false,
+            },
+        );
+        let unk = rec
+            .trace
+            .model_usage
+            .iter()
+            .find(|e| e.model == "unknown")
+            .expect("model-less second message must remain unattributed under unknown");
+        assert_eq!(unk.usage.output_tokens, 1_000, "{label}");
+        assert_eq!(unk.cost_source, CostSource::Unpriced, "{label}");
+        assert!(rec.has_incomplete_pricing(), "{label}");
+    }
 }

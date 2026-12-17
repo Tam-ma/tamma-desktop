@@ -3,7 +3,7 @@ import { DEFAULT_CONFIG } from "../config/studio";
 import type { StoredEvent } from "../ipc/types";
 import { applyStoredEvents } from "./projection";
 import { initialDaemonState } from "./reducer";
-import { modelBreakdown, summarize, trend } from "../usage/model";
+import { modelBreakdown, sanitizeOverrides, summarize, trend } from "../usage/model";
 
 function timeline() {
   const state = initialDaemonState();
@@ -442,5 +442,70 @@ describe("replaying project history", () => {
     expect(s3.turns).toBe(1);
     expect(s3.tokens.total).toBe(14000);
     expect(s3.cost.total).toBeCloseTo(0.022, 6);
+  });
+
+  it("uses the single authoritative turn total on split mismatch, ignores custom rates on reported turns, and keeps Jev reported model", () => {
+    // P1-1: reported $0.42 turn with disagreeing entries ($0.30 + $0.20 = $0.50) uses $0.42 in
+    // Desktop totals and trend, keeps per-model entries as reported, and flags splitMismatch.
+    const t1 = timeline();
+    t1.append("PROVIDER_RUN.FINISH.SUCCEEDED", {
+      accountId: "claude:work",
+      actualModel: "claude-sonnet-4-5",
+      modelSource: "reported",
+      costMicros: 420_000,
+      costSource: "provider_reported",
+      costNotes: ["split_mismatch"],
+      usage: { input_tokens: 0, output_tokens: 1100 },
+      modelUsage: [
+        { model: "claude-sonnet-4-5", usage: { input_tokens: 0, output_tokens: 100 }, cost_micros: 300_000, cost_source: "provider_reported" },
+        { model: "claude-haiku-4-5", usage: { input_tokens: 0, output_tokens: 1000 }, cost_micros: 200_000, cost_source: "provider_reported" },
+      ],
+    });
+    const s1 = summarize(t1.state.usage);
+    expect(s1.turns).toBe(1);
+    expect(s1.cost.total).toBeCloseTo(0.42, 6);
+    expect(s1.cost.other).toBeCloseTo(0.42, 6);
+    expect(s1.splitMismatch).toBe(true);
+    const pts1 = trend(t1.state.usage, "24h", t1.state.usage[0]!.at);
+    expect(pts1.at(-1)!.cost).toBeCloseTo(0.42, 6);
+    const rows1 = modelBreakdown(t1.state.usage);
+    expect(rows1.find((r) => r.model === "claude-sonnet-4-5")?.cost).toBeCloseTo(0.3, 6);
+    expect(rows1.find((r) => r.model === "claude-haiku-4-5")?.cost).toBeCloseTo(0.2, 6);
+
+    // P1-2: custom rate on an unpriced helper inside a $0.42 provider-reported turn leaves total $0.42.
+    const t2 = timeline();
+    t2.append("PROVIDER_RUN.FINISH.SUCCEEDED", {
+      accountId: "claude:work",
+      actualModel: "claude-sonnet-4-5",
+      modelSource: "reported",
+      costMicros: 420_000,
+      costSource: "provider_reported",
+      costNotes: ["split_mismatch"],
+      usage: { input_tokens: 0, output_tokens: 1010 },
+      modelUsage: [
+        { model: "claude-sonnet-4-5", usage: { input_tokens: 0, output_tokens: 10 }, cost_micros: 300_000, cost_source: "provider_reported" },
+        { model: "custom-helper", usage: { input_tokens: 0, output_tokens: 1000 }, cost_micros: null, cost_source: "unpriced" },
+      ],
+    });
+    const overrides = sanitizeOverrides({ "custom-helper": { inputPerM: 10, outputPerM: 10_000 } });
+    const s2 = summarize(t2.state.usage, overrides);
+    expect(s2.cost.total).toBeCloseTo(0.42, 6);
+    expect(s2.splitMismatch).toBe(true);
+    const rows2 = modelBreakdown(t2.state.usage, overrides);
+    expect(rows2.find((r) => r.model === "custom-helper")?.hasKnownCost).toBe(false);
+
+    // P1-6: Jev finish event built from TurnUsageRecord projects jev-1.14.0 (not unknown).
+    const t3 = timeline();
+    t3.append("PROVIDER_RUN.FINISH.SUCCEEDED", {
+      accountId: "TypeSafe/Jev",
+      role: "decisions",
+      model: "jev-1.14.0",
+      actualModel: "jev-1.14.0",
+      modelSource: "reported",
+      costMicros: 11,
+      costSource: "model_priced",
+      usage: { input_tokens: 250, output_tokens: 0, cost_usd: 0.0000105 },
+    });
+    expect(t3.state.usage[0]?.model).toBe("jev-1.14.0");
   });
 });

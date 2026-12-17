@@ -2104,10 +2104,12 @@ fn claude_keeps_distinct_same_model_messages_and_prices_uncovered_tokens_separat
     let wire = StreamJsonWire;
     // Two distinct same-model messages: 10 output with $0.10 costUSD, then 1,000 output with no
     // costUSD. Must keep 1,010 total tokens (never collapse via max to 1,000), keep the two groups
-    // separate, and price the uncovered 1,000 tokens from their own Sonnet rate ($0.10 + $0.015).
+    // separate (including when `result.modelUsage` carries the charged 10/$0.10 entry), and price
+    // the uncovered 1,000 tokens from their own Sonnet rate ($0.10 + $0.015).
     for result_model_usage in [
         json!({}),
         json!({"claude-sonnet-4-5": {"outputTokens": 1010}}),
+        json!({"claude-sonnet-4-5": {"outputTokens": 10, "costUSD": 0.10}}),
     ] {
         let rm = result_model_usage.clone();
         let (peer, _seen) = mock(move |m| {

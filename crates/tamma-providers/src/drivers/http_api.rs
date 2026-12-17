@@ -1973,10 +1973,60 @@ impl HttpApiDriver {
         let launched_model = requested_model(&first);
         let mut tool_activity = false;
         let mut plan = Some(first);
+        let build_partial = |usage: TokenUsage,
+                             cost: Option<i64>,
+                             cost_incomplete: bool,
+                             reported: crate::driver::UsageReported,
+                             models: &crate::driver::TurnModelTracker,
+                             per_model_usage: &[crate::driver::ModelTokenUsage],
+                             launched_model: &Option<String>,
+                             tool_activity: bool|
+         -> Option<TurnOutcome> {
+            if usage.total() == 0 && cost.is_none() && per_model_usage.is_empty() {
+                return None;
+            }
+            let (primary_model, aux_models) = models.clone().finish();
+            let mut mu = per_model_usage.to_vec();
+            mu.sort_by(|a, b| a.model.cmp(&b.model));
+            Some(TurnOutcome {
+                output: String::new(),
+                native_thread_id: None,
+                usage,
+                reported_cost_micros: if cost_incomplete { None } else { cost },
+                reported_cost_is_incremental: !cost_incomplete && cost.is_some(),
+                headers: Vec::new(),
+                usage_id: None,
+                model: primary_model,
+                launched_model: launched_model.clone(),
+                aux_models,
+                model_usage: mu,
+                usage_reported: reported.any().then_some(reported),
+                usage_from_session_log: false,
+                single_request: false,
+                tool_activity,
+            })
+        };
         for round in 0..budget {
             let mut this = match plan.take() {
                 Some(p) => p,
-                None => self.plan(ctx, req)?,
+                None => match self.plan(ctx, req) {
+                    Ok(p) => p,
+                    Err(mut e) => {
+                        if let Some(partial) = build_partial(
+                            usage,
+                            cost,
+                            cost_incomplete,
+                            reported,
+                            &models,
+                            &per_model_usage,
+                            &launched_model,
+                            tool_activity,
+                        ) {
+                            e = e.with_partial_outcome(partial);
+                        }
+                        return Err(e);
+                    }
+                },
             };
             let last = round + 1 >= budget;
             convo.apply(
@@ -1988,10 +2038,28 @@ impl HttpApiDriver {
             let control = exec.cancel.clone();
             let limits = self.limits;
             let api = self.api;
-            let (mut outcome, calls) = run_isolated(move || async move {
+            let (mut outcome, calls) = match run_isolated(move || async move {
                 stream_turn(api, this, sink.as_ref(), &control, limits).await
             })
-            .map_err(|e| scrub_error(e, scrub.as_deref()))?;
+            .map_err(|e| scrub_error(e, scrub.as_deref()))
+            {
+                Ok(v) => v,
+                Err(mut e) => {
+                    if let Some(partial) = build_partial(
+                        usage,
+                        cost,
+                        cost_incomplete,
+                        reported,
+                        &models,
+                        &per_model_usage,
+                        &launched_model,
+                        tool_activity,
+                    ) {
+                        e = e.with_partial_outcome(partial);
+                    }
+                    return Err(e);
+                }
+            };
             add_usage(&mut usage, &outcome.usage);
             if let Some(c) = outcome.reported_cost_micros {
                 cost = Some(cost.unwrap_or(0).saturating_add(c));
@@ -2032,7 +2100,20 @@ impl HttpApiDriver {
                 return Ok(outcome);
             };
             if exec.cancel.is_cancelled() {
-                return Err(cancelled_error(tool_activity));
+                let mut e = cancelled_error(tool_activity);
+                if let Some(partial) = build_partial(
+                    usage,
+                    cost,
+                    cost_incomplete,
+                    reported,
+                    &models,
+                    &per_model_usage,
+                    &launched_model,
+                    tool_activity,
+                ) {
+                    e = e.with_partial_outcome(partial);
+                }
+                return Err(e);
             }
             let calls = calls
                 .into_iter()
@@ -2052,10 +2133,23 @@ impl HttpApiDriver {
             }
             convo.push_round(&outcome.output, &calls, &results);
         }
-        Err(ProviderError::new(
+        let mut e = ProviderError::new(
             ErrorKind::Unknown,
             "the turn ended its request budget without an answer",
-        ))
+        );
+        if let Some(partial) = build_partial(
+            usage,
+            cost,
+            cost_incomplete,
+            reported,
+            &models,
+            &per_model_usage,
+            &launched_model,
+            tool_activity,
+        ) {
+            e = e.with_partial_outcome(partial);
+        }
+        Err(e)
     }
 }
 
