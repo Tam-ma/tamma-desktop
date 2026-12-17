@@ -3984,6 +3984,20 @@ mod tests {
                 ),
             ),
             (
+                "unquoted longer name that only starts with the credential name",
+                req(
+                    "Bash",
+                    json!({ "command": "cat > x <<EOF\n$HEREDOC_P12_EXAMPLE_TOKEN_SUFFIX\nEOF" }),
+                ),
+            ),
+            (
+                "unquoted $$ (process id) followed by literal text",
+                req(
+                    "Bash",
+                    json!({ "command": "cat > x <<EOF\n$$HEREDOC_P12_EXAMPLE_TOKEN\nEOF" }),
+                ),
+            ),
+            (
                 "unquoted literal relative path without secret",
                 req(
                     "Bash",

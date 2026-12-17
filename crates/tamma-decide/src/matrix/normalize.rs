@@ -6221,11 +6221,21 @@ fn extract_parameter_expansions(body: &str, out: &mut Vec<String>) {
     let b = body.as_bytes();
     let mut i = 0;
     while i < b.len() {
+        // `\$` is a literal dollar in an unquoted heredoc body.
+        if b[i] == b'\\' {
+            i += 2;
+            continue;
+        }
         if b[i] != b'$' {
             i += 1;
             continue;
         }
         match b.get(i + 1) {
+            // `$$` is the shell's process id: one special parameter, not the start of `$NAME`.
+            Some(b'$') => {
+                i += 2;
+                continue;
+            }
             Some(b'{') => {
                 let start = i + 2;
                 let mut end = start;

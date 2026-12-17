@@ -6620,9 +6620,15 @@ pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
             .filter(|t| !t.is_empty())
             .any(concrete_secret)
             || tamma_secrets::guard::reads_secret_env(c)
-            || unquoted_expansions
-                .iter()
-                .any(|e| tamma_secrets::guard::reads_secret_env(e))
+            || unquoted_expansions.iter().any(|e| {
+                // Each expansion is one whole name: check it braced so a registered name only
+                // matches exactly (`$TOKEN_SUFFIX` is not `$TOKEN`).
+                let name = e
+                    .trim_start_matches('$')
+                    .trim_start_matches('{')
+                    .trim_end_matches('}');
+                tamma_secrets::guard::reads_secret_env(&format!("${{{name}}}"))
+            })
     })
 }
 
