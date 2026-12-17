@@ -45,6 +45,36 @@ fn headless_artifacts_and_failed_capture_follow_the_same_session() {
             .unwrap(),
         "Ready"
     );
+    fake.set_console(vec![
+        tamma_computer_use::browser::backend::ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                .into(),
+            url: Some(
+                "https://alice:pw@fixture.invalid/missing.js?token=sec-1&v=2#access_token=sec-2"
+                    .into(),
+            ),
+        },
+        tamma_computer_use::browser::backend::ConsoleEntry {
+            level: "warning".into(),
+            text: "plain warning".into(),
+            url: None,
+        },
+    ]);
+    assert_eq!(
+        call(&rt, "browser.console", params.clone()).unwrap()["entries"],
+        json!([
+            {
+                "level": "error",
+                "text": "Failed to load resource: the server responded with a status of 404 (Not Found)",
+                "url": "https://fixture.invalid/missing.js?token=[REDACTED]&v=2#access_token=[REDACTED]"
+            },
+            {
+                "level": "warning",
+                "text": "plain warning"
+            }
+        ])
+    );
     fake.set_console(vec![]);
     assert_eq!(
         call(&rt, "browser.console", params.clone()).unwrap()["entries"],

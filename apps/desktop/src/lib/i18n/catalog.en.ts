@@ -1422,6 +1422,7 @@ export const en = {
 
   "decision.feedbackLabel": "What should change?",
   "decision.feedbackPlaceholder": "Describe the revision you want before submitting…",
+  "decision.commandTruncated": "{count} trailing characters not shown.",
   "decision.planLoading": "Loading details…",
   "decision.showMore": "Show more",
   "decision.planSummary": "Summary",

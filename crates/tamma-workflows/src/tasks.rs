@@ -561,26 +561,40 @@ pub(crate) fn create_task(
             now
         ],
     )?;
-    ev(
-        "TASK.GATE.OPENED",
-        json!({
-            "task_id": task_id,
-            "status": "pending",
-            "kind": t.kind,
-            "workflow_id": t.workflow_id,
-            "issue_id": t.issue_id,
-            "project_id": t.project_id,
-            "bookmark_id": bookmark_id,
-            "action_key": t.action_key,
-            "severity": severity,
-            "revision": 1,
-            "title": t.title,
-        }),
-    )
-    .tag("workflowId", &t.workflow_id)
-    .tag("issueId", &t.issue_id)
-    .tag("projectId", &t.project_id)
-    .emit(conn)?;
+    let mut opened = json!({
+        "task_id": task_id,
+        "status": "pending",
+        "kind": t.kind,
+        "workflow_id": t.workflow_id,
+        "issue_id": t.issue_id,
+        "project_id": t.project_id,
+        "bookmark_id": bookmark_id,
+        "action_key": t.action_key,
+        "severity": severity,
+        "revision": 1,
+        "title": t.title,
+    });
+    if let Some(cmd) = t
+        .subject
+        .get("command")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        opened["command"] = json!(cmd);
+    }
+    if let Some(n) = t
+        .subject
+        .get("command_truncated")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+    {
+        opened["command_truncated"] = json!(n);
+    }
+    ev("TASK.GATE.OPENED", opened)
+        .tag("workflowId", &t.workflow_id)
+        .tag("issueId", &t.issue_id)
+        .tag("projectId", &t.project_id)
+        .emit(conn)?;
     // Desktop decision inbox (`LAWH.DECISION.PUBLISHED` in apps/desktop PROJECTED_TYPES).
     let document = if t.subject.get("kind").and_then(Value::as_str) == Some("document") {
         t.subject
@@ -636,11 +650,22 @@ pub(crate) fn create_task(
 /// dropped from every event and from every inbox read except Desktop's local one.
 pub const LOCAL_SUMMARY: &str = "local_summary";
 
-/// A task's subject without its [`LOCAL_SUMMARY`].
+/// The subject key holding a command card's command line for this computer only (secrets hidden,
+/// local paths shown). Dropped from every event and every non-local inbox read alongside
+/// [`LOCAL_SUMMARY`]; events and remote reads carry `subject.command` (fully redacted).
+pub const LOCAL_COMMAND: &str = "local_command";
+
+/// How many trailing characters were omitted from [`LOCAL_COMMAND`] (desktop-local only).
+pub const LOCAL_COMMAND_TRUNCATED: &str = "local_command_truncated";
+
+/// A task's subject without its local-only fields ([`LOCAL_SUMMARY`], [`LOCAL_COMMAND`],
+/// [`LOCAL_COMMAND_TRUNCATED`]).
 fn without_local_summary(subject: &Value) -> Value {
     let mut out = subject.clone();
     if let Some(o) = out.as_object_mut() {
         o.remove(LOCAL_SUMMARY);
+        o.remove(LOCAL_COMMAND);
+        o.remove(LOCAL_COMMAND_TRUNCATED);
     }
     out
 }
