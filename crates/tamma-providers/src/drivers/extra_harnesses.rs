@@ -484,7 +484,10 @@ impl OpenCodeCodec {
         } else if step_usage.total() > 0 {
             self.cost_incomplete = true;
         }
-        if let Some(m) = frame_model.or(self.current_model.as_deref()) {
+        let step_model = frame_model
+            .or(self.current_model.as_deref())
+            .or_else(|| step_cost.is_some().then_some("unknown"));
+        if let Some(m) = step_model {
             crate::driver::merge_model_usage_with_cost(
                 &mut self.model_usage,
                 m,
@@ -847,7 +850,10 @@ impl Codec for PiCodec {
                 } else if step.total() > 0 {
                     self.cost_incomplete = true;
                 }
-                if let Some(model) = msg_model.as_deref() {
+                let entry_model = msg_model
+                    .as_deref()
+                    .or_else(|| step_cost.is_some().then_some("unknown"));
+                if let Some(model) = entry_model {
                     crate::driver::merge_model_usage_with_cost(
                         &mut self.model_usage,
                         model,
@@ -1376,6 +1382,7 @@ fn drive(
                 native_thread_id: fin.native_thread_id.or(native),
                 usage,
                 reported_cost_micros: fin.cost_micros,
+                reported_cost_is_incremental: false,
                 headers: Vec::new(),
                 usage_id: None,
                 model: fin.model,

@@ -2093,4 +2093,80 @@ fn claude_sums_incremental_assistant_costs_across_results_and_replaces_cumulativ
     )
     .unwrap();
     assert_eq!(out_cum.reported_cost_micros, Some(250_000));
+    assert!(!out_cum.reported_cost_is_incremental);
+}
+
+#[test]
+fn claude_keeps_distinct_same_model_messages_and_prices_uncovered_tokens_separately() {
+    use crate::pricing::Pricing;
+    use crate::turn_usage::{price_turn, ModelSource, TurnFacts, TurnTokens, UsageSource};
+
+    let wire = StreamJsonWire;
+    // Two distinct same-model messages: 10 output with $0.10 costUSD, then 1,000 output with no
+    // costUSD. Must keep 1,010 total tokens (never collapse via max to 1,000), keep the two groups
+    // separate, and price the uncovered 1,000 tokens from their own Sonnet rate ($0.10 + $0.015).
+    for result_model_usage in [
+        json!({}),
+        json!({"claude-sonnet-4-5": {"outputTokens": 1010}}),
+    ] {
+        let rm = result_model_usage.clone();
+        let (peer, _seen) = mock(move |m| {
+            m.recv();
+            m.emit(json!({
+                "type": "assistant", "session_id": "s-same", "requestId": "r1", "costUSD": 0.10,
+                "message": {"id": "m1", "model": "claude-sonnet-4-5", "usage": {"output_tokens": 10}, "content": [{"type": "text", "text": "a"}]}
+            }));
+            m.emit(json!({
+                "type": "assistant", "session_id": "s-same", "requestId": "r2",
+                "message": {"id": "m2", "model": "claude-sonnet-4-5", "usage": {"output_tokens": 1000}, "content": [{"type": "text", "text": "b"}]}
+            }));
+            m.emit(json!({
+                "type": "result", "subtype": "success", "is_error": false, "session_id": "s-same",
+                "result": "done", "model": "claude-sonnet-4-5",
+                "usage": {"output_tokens": 1010},
+                "modelUsage": rm,
+            }));
+            m.wait_eof();
+        });
+        let (_s, exec) = collecting();
+        let out = drive_session_restricted(
+            peer,
+            &wire,
+            &[wire.user_frame("go")],
+            &exec,
+            limits(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.usage.output_tokens, 1_010, "{result_model_usage}");
+        assert_eq!(out.reported_cost_micros, None, "{result_model_usage}");
+        assert_eq!(out.model_usage.len(), 2, "{:?}", out.model_usage);
+        let rec = price_turn(
+            &Pricing::shipped(),
+            TurnFacts {
+                turn_id: "t-same".into(),
+                at_ms: 1_700_000_000_000,
+                project_id: None,
+                run_id: None,
+                role: "developer".into(),
+                agent_id: "a".into(),
+                account_id: "c".into(),
+                provider: "claude".into(),
+                billing: "api".into(),
+                model: "claude-sonnet-4-5".into(),
+                model_source: ModelSource::Reported,
+                pricing_model: None,
+                model_usage: out.model_usage,
+                multi_model_single_total: false,
+                tokens: TurnTokens::from_usage(&out.usage, out.usage_reported),
+                usage_source: UsageSource::Turn,
+                duration_ms: Some(1_000),
+                provider_reported_cost_micros: out.reported_cost_micros,
+                single_request: false,
+            },
+        );
+        // $0.10 (100_000) reported + $0.015 (15_000) priced from 1,000 Sonnet output tokens = $0.115.
+        assert_eq!(rec.equivalent_cost_micros, Some(115_000));
+    }
 }

@@ -1664,6 +1664,7 @@ async fn stream_turn(
         native_thread_id: None,
         usage: acc.usage,
         reported_cost_micros: acc.cost,
+        reported_cost_is_incremental: false,
         headers,
         usage_id: acc.usage_id,
         model: reported_model,
@@ -1965,6 +1966,7 @@ impl HttpApiDriver {
         let mut convo = Conversation::new(first.dialect, &Self::prompt(req));
         let mut usage = TokenUsage::default();
         let mut cost: Option<i64> = None;
+        let mut cost_incomplete = false;
         let mut reported = crate::driver::UsageReported::default();
         let mut models = crate::driver::TurnModelTracker::default();
         let mut per_model_usage: Vec<crate::driver::ModelTokenUsage> = Vec::new();
@@ -1992,17 +1994,24 @@ impl HttpApiDriver {
             .map_err(|e| scrub_error(e, scrub.as_deref()))?;
             add_usage(&mut usage, &outcome.usage);
             if let Some(c) = outcome.reported_cost_micros {
-                cost = Some(cost.unwrap_or(0) + c);
+                cost = Some(cost.unwrap_or(0).saturating_add(c));
+            } else if outcome.usage.total() > 0 {
+                cost_incomplete = true;
             }
             if let Some(r) = outcome.usage_reported {
                 reported = reported.union(r);
             }
-            if let Some(m) = outcome.model.as_deref() {
-                crate::driver::merge_model_usage(
+            let round_model = outcome
+                .model
+                .as_deref()
+                .or_else(|| outcome.reported_cost_micros.is_some().then_some("unknown"));
+            if let Some(m) = round_model {
+                crate::driver::merge_model_usage_with_cost(
                     &mut per_model_usage,
                     m,
                     outcome.usage,
                     outcome.usage_reported,
+                    outcome.reported_cost_micros,
                 );
             }
             models.merge(outcome.model.as_deref(), &outcome.aux_models);
@@ -2011,7 +2020,8 @@ impl HttpApiDriver {
                 let (primary_model, aux_models) = models.finish();
                 per_model_usage.sort_by(|a, b| a.model.cmp(&b.model));
                 outcome.usage = usage;
-                outcome.reported_cost_micros = cost;
+                outcome.reported_cost_micros = if cost_incomplete { None } else { cost };
+                outcome.reported_cost_is_incremental = false;
                 outcome.usage_reported = Some(reported);
                 outcome.model = primary_model;
                 outcome.launched_model = launched_model.or(outcome.launched_model);

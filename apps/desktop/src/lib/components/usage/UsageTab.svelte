@@ -9,7 +9,7 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { usage } from "../../stores/usage.svelte";
-  import { filterRecords, fmtPct, fmtTokens, fmtUsd, modelBreakdown, RANGE_MS, summarize, trend, type ModelRow } from "../../usage/model";
+  import { filterRecords, fmtCost, fmtPct, fmtTokens, fmtUsd, modelBreakdown, RANGE_MS, summarize, trend, type ModelRow } from "../../usage/model";
   import ModelDrawer from "./ModelDrawer.svelte";
   import TrendChart from "./TrendChart.svelte";
   import TurnCostsSection from "./TurnCostsSection.svelte";
@@ -57,7 +57,7 @@
     </section>
     <section class="rounded-xl border border-line bg-surface-2 p-3" aria-label="Estimated API-equivalent cost" data-testid="kpi-cost">
       <p class="text-xs text-faint">Estimated API-equivalent cost</p>
-      <p class="text-xl font-semibold tabular-nums" data-testid="kpi-cost-total">{!sum.hasKnownCost && records.length > 0 ? "unknown" : fmtUsd(sum.cost.total)}</p>
+      <p class="text-xl font-semibold tabular-nums" data-testid="kpi-cost-total">{fmtCost(sum.cost.total, { hasKnownCost: sum.hasKnownCost, incompletePricing: sum.incompletePricing, hasRecords: records.length > 0 })}</p>
       <dl class="mt-2 grid grid-cols-2 gap-x-3 gap-y-0.5 text-xs">
         <dt class="text-faint">Standard</dt><dd class="text-right tabular-nums">{fmtUsd(sum.cost.standard)}</dd>
         <dt class="text-faint">Fast / Premium</dt><dd class="text-right tabular-nums" data-testid="cost-premium">{fmtUsd(sum.cost.premium)}</dd>
@@ -125,7 +125,7 @@
               <td class="px-2 py-1.5 text-right tabular-nums">{fmtTokens(r.tokens)}</td>
               <td class="px-2 py-1.5 text-right tabular-nums">{fmtPct(r.cacheHitRate)}</td>
               <td class="px-2 py-1.5 text-right tabular-nums">{r.costPerM === null ? "—" : fmtUsd(r.costPerM)}</td>
-              <td class="px-2 py-1.5 text-right tabular-nums" data-testid="model-cost">{r.hasKnownCost === false ? "unknown" : fmtUsd(r.cost)}</td>
+              <td class="px-2 py-1.5 text-right tabular-nums" data-testid="model-cost">{fmtCost(r.cost, { hasKnownCost: r.hasKnownCost, incompletePricing: r.incompletePricing })}</td>
               <td class="px-3 py-1.5 text-right tabular-nums">{r.turns.toLocaleString()}</td>
             </tr>
           {:else}

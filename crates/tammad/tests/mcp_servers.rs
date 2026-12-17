@@ -140,6 +140,7 @@ fn outcome(req: &TurnRequest, output: String) -> TurnOutcome {
         native_thread_id: Some(format!("native-{}", req.workflow_id)),
         usage: TokenUsage::default(),
         reported_cost_micros: None,
+        reported_cost_is_incremental: false,
         headers: Vec::new(),
         usage_id: Some(format!("usage-{}", req.attempt_id)),
         model: None,

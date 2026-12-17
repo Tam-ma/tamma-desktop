@@ -67,7 +67,7 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 export const RANGE_MS: Record<UsageRange, number> = { "24h": DAY, "7d": 7 * DAY, "30d": 30 * DAY, "90d": 90 * DAY };
 
-export type StoredCostSource = "provider_reported" | "model_priced" | "allocated" | "unpriced";
+export type StoredCostSource = "provider_reported" | "model_priced" | "unpriced";
 
 export interface UsageRecord {
   id: string;
@@ -93,6 +93,10 @@ export interface UsageRecord {
   costSource?: StoredCostSource;
   /** True when pricing for this record is incomplete (missing rate for part/all of it). */
   incompletePricing?: boolean;
+  /** True when this per-model entry's turn already carries a complete provider-reported total
+   *  on its own `"unknown"` entry, so aggregate totals stay complete while the model row shows
+   *  unknown. */
+  turnHasCompleteCost?: boolean;
 }
 
 /** USD per 1M tokens. Cache rates fall back to the input rate when null/undefined. */
@@ -218,10 +222,9 @@ function priceAll(records: readonly UsageRecord[], overrides: Readonly<Record<st
   return records.map((record) => {
     const model = effectiveModel(record.model, overrides);
     const hasOverride = hasCustomRate(overrides[model]);
-    // Provider-reported costs (and allocations of a turn-level provider-reported cost) are
-    // authoritative and must NEVER be overwritten by viewer custom rate overrides.
-    const isProviderReported = record.costSource === "provider_reported" || record.costSource === "allocated";
-    if (isProviderReported && record.storedCostUsd != null) {
+    // Provider-reported costs are authoritative and must NEVER be overwritten by viewer custom
+    // rate overrides. Nothing computed locally is ever labeled provider-reported.
+    if (record.costSource === "provider_reported" && record.storedCostUsd != null) {
       const usd = Math.max(0, record.storedCostUsd);
       return {
         model,
@@ -308,8 +311,8 @@ export function summarize(
     cost.premium += p.split.premium;
     cost.other += p.other;
     if (p.price) savings += (r.cacheRead * Math.max(0, p.price.inputPerM - (p.price.cacheReadPerM ?? p.price.inputPerM))) / 1e6;
-    if (p.unpriced) unpriced.add(p.model);
-    if (p.incomplete) incompletePricing = true;
+    if (p.unpriced && !r.turnHasCompleteCost) unpriced.add(p.model);
+    if (p.incomplete && !r.turnHasCompleteCost) incompletePricing = true;
     if (p.hasKnownCost) knownCount += 1;
     sessions.add(`${r.environment}:${r.session}`);
     turnIds.add(r.turnId ?? r.id);
@@ -338,6 +341,10 @@ export interface TrendPoint {
   start: number;
   tokens: number;
   cost: number;
+  /** False when this bucket had records and every one was unpriced (render "unknown", never "$0.00"). */
+  hasKnownCost?: boolean;
+  /** True when this bucket includes at least one unpriced entry alongside priced entries. */
+  incompletePricing?: boolean;
 }
 
 /** Hourly buckets for 24h, daily buckets otherwise (UTC day boundaries). */
@@ -351,23 +358,39 @@ export function trend(
   const step = range === "24h" ? HOUR : DAY;
   const count = Math.round(RANGE_MS[range] / step);
   const end = Math.floor(now / step) * step;
-  const points: TrendPoint[] = [];
+  const buckets: {
+    key: string;
+    label: string;
+    start: number;
+    tokens: number;
+    cost: number;
+    records: number;
+    known: number;
+    incomplete: boolean;
+  }[] = [];
   for (let i = count - 1; i >= 0; i--) {
     const start = end - i * step;
     const d = new Date(start);
     const label = range === "24h" ? `${String(d.getUTCHours()).padStart(2, "0")}:00` : `${d.getUTCMonth() + 1}/${d.getUTCDate()}`;
-    points.push({ key: String(start), label, start, tokens: 0, cost: 0 });
+    buckets.push({ key: String(start), label, start, tokens: 0, cost: 0, records: 0, known: 0, incomplete: false });
   }
-  const first = points[0]?.start ?? end;
+  const first = buckets[0]?.start ?? end;
   for (const p of priceAll(records, overrides, book)) {
     const idx = Math.floor((p.record.at - first) / step);
-    const pt = points[idx];
+    const pt = buckets[idx];
     if (!pt) continue;
     const r = p.record;
+    pt.records += 1;
+    if (p.hasKnownCost) pt.known += 1;
+    if (p.incomplete && !r.turnHasCompleteCost) pt.incomplete = true;
     pt.tokens += r.input + r.output + r.cacheRead + r.cacheWrite;
     pt.cost += p.split.standard + p.split.premium + p.other;
   }
-  return points;
+  return buckets.map(({ records: n, known, incomplete, ...pt }) => ({
+    ...pt,
+    hasKnownCost: n === 0 || known > 0,
+    incompletePricing: incomplete,
+  }));
 }
 
 export interface ModelRow {
@@ -527,6 +550,18 @@ export function fmtTokens(v: number): string {
 export function fmtUsd(v: number): string {
   if (v > 0 && v < 0.01) return "<$0.01";
   return `$${v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+/** Formats a cost total honestly: `"unknown"` when all entries are unpriced, `"≥ $X, some unknown"`
+ *  when at least one entry is unpriced alongside priced entries, otherwise plain `fmtUsd(v)`. */
+export function fmtCost(
+  v: number,
+  opts: { hasKnownCost?: boolean | undefined; incompletePricing?: boolean | undefined; hasRecords?: boolean | undefined } = {},
+): string {
+  const hasRecords = opts.hasRecords ?? true;
+  if (hasRecords && opts.hasKnownCost === false) return "unknown";
+  if (opts.incompletePricing) return `≥ ${fmtUsd(v)}, some unknown`;
+  return fmtUsd(v);
 }
 
 export function fmtPct(v: number | null, digits = 0): string {

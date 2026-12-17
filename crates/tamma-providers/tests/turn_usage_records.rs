@@ -32,6 +32,7 @@ fn outcome(model: Option<&str>, usage: TokenUsage, reported: Option<UsageReporte
         native_thread_id: None,
         usage,
         reported_cost_micros: None,
+        reported_cost_is_incremental: false,
         headers: Vec::new(),
         usage_id: None,
         model: model.map(str::to_owned),
@@ -1052,6 +1053,7 @@ fn ambiguous_multi_model_turn_records_unknown_and_keeps_launched_model_separate(
             ..TokenUsage::default()
         },
         reported_cost_micros: None,
+        reported_cost_is_incremental: false,
         headers: Vec::new(),
         usage_id: Some("u-ambig".into()),
         model: None,
@@ -1107,6 +1109,7 @@ fn ambiguous_multi_model_turn_records_unknown_and_keeps_launched_model_separate(
             ..TokenUsage::default()
         },
         reported_cost_micros: None,
+        reported_cost_is_incremental: false,
         headers: Vec::new(),
         usage_id: Some("u-sep".into()),
         model: Some("claude-opus-4-6".into()),
@@ -1200,6 +1203,7 @@ fn unreported_model_and_launch_only_opus_stay_unknown_with_estimated_cost() {
             ..TokenUsage::default()
         },
         reported_cost_micros: None,
+        reported_cost_is_incremental: false,
         headers: Vec::new(),
         usage_id: Some("u-opus-only".into()),
         model: None,
@@ -1685,6 +1689,7 @@ fn unattributed_remainder_stays_its_own_entry_and_matches_ledger_and_finish_even
             ..TokenUsage::default()
         },
         reported_cost_micros: None,
+        reported_cost_is_incremental: false,
         headers: Vec::new(),
         usage_id: Some("u-rem".into()),
         model: Some("claude-sonnet-4-5".into()),
@@ -1768,15 +1773,17 @@ fn unattributed_remainder_stays_its_own_entry_and_matches_ledger_and_finish_even
 }
 
 #[test]
-fn provider_reported_entry_is_never_rewritten_and_allocations_are_never_labeled_provider_reported()
-{
+fn untied_turn_level_reported_cost_stays_under_unknown_without_allocating_to_models() {
     use tamma_providers::driver::ModelTokenUsage;
     use tamma_providers::pricing::Pricing;
     use tamma_providers::turn_usage::{
-        price_turn, CostSource, ModelSource, TokenCount, TurnFacts, TurnTokens, UsageSource,
+        price_turn, summarize, CostSource, GroupBy, ModelSource, TokenCount, TotalsFilter,
+        TurnFacts, TurnTokens, UsageSource,
     };
     let p = Pricing::shipped();
     // $0.42 turn: provider-reported $0.30 primary + unpriced helper (1,000 out).
+    // Primary stays $0.30 (`ProviderReported`), helper stays unpriced (never allocated a share),
+    // and the untied $0.12 sits under `"unknown"` (`ProviderReported`).
     let rec = price_turn(
         &p,
         TurnFacts {
@@ -1840,15 +1847,22 @@ fn provider_reported_entry_is_never_rewritten_and_allocations_are_never_labeled_
         .iter()
         .find(|e| e.model == "custom-unpriced-helper")
         .unwrap();
-    // Primary keeps its exact provider-reported $0.30 (never rewritten to $0.004158).
+    let untied = rec
+        .trace
+        .model_usage
+        .iter()
+        .find(|e| e.model == "unknown")
+        .unwrap();
     assert_eq!(primary.cost_micros, Some(300_000));
     assert_eq!(primary.cost_source, CostSource::ProviderReported);
-    // Helper's calculated share ($0.12) is labeled `Allocated`, NEVER `ProviderReported`.
-    assert_eq!(helper.cost_micros, Some(120_000));
-    assert_eq!(helper.cost_source, CostSource::Allocated);
+    assert_eq!(helper.cost_micros, None);
+    assert_eq!(helper.cost_source, CostSource::Unpriced);
+    assert_eq!(untied.cost_micros, Some(120_000));
+    assert_eq!(untied.cost_source, CostSource::ProviderReported);
 
-    // Turn-level $0.42 over two non-reported models also labels both shares `Allocated`.
-    let alloc_both = price_turn(
+    // Turn-level $0.42 over two models with no per-model cost keeps the untied $0.42 on
+    // `"unknown"` without inventing shares on Sonnet or Haiku.
+    let untied_both = price_turn(
         &p,
         TurnFacts {
             turn_id: "t-p1-2-both".into(),
@@ -1897,20 +1911,208 @@ fn provider_reported_entry_is_never_rewritten_and_allocations_are_never_labeled_
             single_request: false,
         },
     );
-    assert!(alloc_both
-        .trace
-        .model_usage
-        .iter()
-        .all(|e| e.cost_source == CostSource::Allocated));
     assert_eq!(
-        alloc_both
+        untied_both
             .trace
             .model_usage
             .iter()
-            .filter_map(|e| e.cost_micros)
+            .find(|e| e.model == "claude-sonnet-4-5")
+            .unwrap()
+            .cost_source,
+        CostSource::Unpriced
+    );
+    assert_eq!(
+        untied_both
+            .trace
+            .model_usage
+            .iter()
+            .find(|e| e.model == "claude-haiku-4-5")
+            .unwrap()
+            .cost_source,
+        CostSource::Unpriced
+    );
+    let unk = untied_both
+        .trace
+        .model_usage
+        .iter()
+        .find(|e| e.model == "unknown")
+        .unwrap();
+    assert_eq!(unk.cost_micros, Some(420_000));
+    assert_eq!(unk.cost_source, CostSource::ProviderReported);
+    let s = summarize([&untied_both], &TotalsFilter::default(), &[GroupBy::Model]);
+    assert_eq!(s.total.equivalent_cost_micros, 420_000);
+    assert_eq!(
+        s.groups[&GroupBy::Model]
+            .iter()
+            .map(|r| r.equivalent_cost_micros)
             .sum::<i64>(),
         420_000
     );
+}
+
+#[test]
+fn resumed_claude_incremental_costs_never_subtract_prior_watermarks() {
+    let fx = Fixture::with_billing(Billing::Api);
+    let acct = fx.factory.account("claude-work");
+    for (cost, label) in [(100_000, "first"), (200_000, "second")] {
+        let mut o = outcome(
+            Some("claude-sonnet-4-5"),
+            TokenUsage {
+                output_tokens: 10,
+                ..TokenUsage::default()
+            },
+            Some(UsageReported::all()),
+        );
+        o.native_thread_id = Some("s-inc-res".into());
+        o.reported_cost_micros = Some(cost);
+        o.reported_cost_is_incremental = true;
+        acct.next_turn(o);
+        let res = fx
+            .hub
+            .run_turn(Fixture::claude_turn_spec("wf-inc-res"))
+            .unwrap();
+        assert_eq!(res["status"], "completed", "{label}: {res}");
+        let rec = fx.records().pop().unwrap();
+        assert_eq!(rec.equivalent_cost_micros, Some(cost), "{label}");
+        assert_eq!(
+            rec.provider_reported_cost_usd,
+            Some(format_usd(cost)),
+            "{label}"
+        );
+    }
+    // Ledger must hold $0.10 + $0.20 = $0.30 (never $0.10 + $0.10 = $0.20 from watermark subtraction).
+    let budget = fx.hub.budget_status(None).unwrap();
+    assert_eq!(budget["totals"]["actual_usd"]["micros"], 300_000);
+}
+
+#[test]
+fn contentless_failed_attempt_preserves_reported_model_cost_and_finish_roles() {
+    use tamma_providers::turn_usage::CostSource;
+    let fx = Fixture::with_billing(Billing::Api);
+    let acct = fx.factory.account("claude-work");
+    // Attempt 1: requested `claude-haiku-4-5`, provider returns contentless Sonnet reply with
+    // $0.30 reported cost. Safe to replay (`allowed_tools: []`), so hub retries and Attempt 2 succeeds.
+    acct.next_turn(TurnOutcome {
+        output: String::new(),
+        native_thread_id: Some("s-empty-1".into()),
+        usage: TokenUsage {
+            output_tokens: 10,
+            ..TokenUsage::default()
+        },
+        reported_cost_micros: Some(300_000),
+        reported_cost_is_incremental: true,
+        headers: Vec::new(),
+        usage_id: Some("u-empty-1".into()),
+        model: Some("claude-sonnet-4-5".into()),
+        launched_model: Some("claude-haiku-4-5".into()),
+        aux_models: Vec::new(),
+        model_usage: Vec::new(),
+        usage_reported: Some(UsageReported::all()),
+        usage_from_session_log: false,
+        single_request: true,
+        tool_activity: false,
+    });
+    acct.next_turn(TurnOutcome {
+        output: "real answer".into(),
+        native_thread_id: Some("s-empty-2".into()),
+        usage: TokenUsage {
+            output_tokens: 20,
+            ..TokenUsage::default()
+        },
+        reported_cost_micros: Some(50_000),
+        reported_cost_is_incremental: true,
+        headers: Vec::new(),
+        usage_id: Some("u-empty-2".into()),
+        model: Some("claude-haiku-4-5".into()),
+        launched_model: Some("claude-haiku-4-5".into()),
+        aux_models: Vec::new(),
+        model_usage: Vec::new(),
+        usage_reported: Some(UsageReported::all()),
+        usage_from_session_log: false,
+        single_request: true,
+        tool_activity: false,
+    });
+    // Register a second API account so `empty_no_work` rotates to it cleanly on retry.
+    fx.hub
+        .register(spec(json!({
+            "instance_id": "claude-work-2",
+            "driver": "claude",
+            "account": "work-2",
+            "account_home": "isolated",
+            "billing": "api",
+            "models": ["claude-haiku-4-5", "claude-sonnet-4-5"],
+        })))
+        .unwrap();
+    fx.factory.account("claude-work-2").next_turn(TurnOutcome {
+        output: "real answer".into(),
+        native_thread_id: Some("s-empty-2".into()),
+        usage: TokenUsage {
+            output_tokens: 20,
+            ..TokenUsage::default()
+        },
+        reported_cost_micros: Some(50_000),
+        reported_cost_is_incremental: true,
+        headers: Vec::new(),
+        usage_id: Some("u-empty-2".into()),
+        model: Some("claude-haiku-4-5".into()),
+        launched_model: Some("claude-haiku-4-5".into()),
+        aux_models: Vec::new(),
+        model_usage: Vec::new(),
+        usage_reported: Some(UsageReported::all()),
+        usage_from_session_log: false,
+        single_request: true,
+        tool_activity: false,
+    });
+    fx.hub
+        .set_roles(spec(json!({
+            "roles": [{
+                "role": "architect",
+                "entries": [
+                    {"instance_id": "claude-work", "model": "claude-haiku-4-5"},
+                    {"instance_id": "claude-work-2", "model": "claude-haiku-4-5"},
+                ]
+            }]
+        })))
+        .unwrap();
+    let res = fx
+        .hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-empty-retry",
+            "role": "planner",
+            "input": "design",
+            "allowed_tools": [],
+        })))
+        .unwrap();
+    assert_eq!(res["status"], "completed", "{res}");
+
+    let recs = fx.records();
+    assert_eq!(recs.len(), 2, "{recs:?}");
+    // Failed contentless attempt recorded reported Sonnet + $0.30 (NOT Haiku $0.000050).
+    assert_eq!(recs[0].model, "claude-sonnet-4-5");
+    assert_eq!(recs[0].equivalent_cost_micros, Some(300_000));
+    assert_eq!(
+        recs[0].trace.cost_source,
+        Some(CostSource::ProviderReported)
+    );
+    // Ledger holds $0.30 (failed) + $0.05 (retry) = $0.35 actual spend.
+    let budget = fx.hub.budget_status(None).unwrap();
+    assert_eq!(budget["totals"]["actual_usd"]["micros"], 350_000);
+
+    // Both finish events (failed + successful retry) carry canonical owner role `"architect"`.
+    let evs = fx.events.lock().unwrap().clone();
+    let failed = evs
+        .iter()
+        .find(|e| e.event_type == tamma_providers::events::TURN_FAILED)
+        .unwrap();
+    assert_eq!(failed.payload["role"], "architect");
+    assert_eq!(failed.payload["actualModel"], "claude-sonnet-4-5");
+    assert_eq!(failed.payload["costMicros"], 300_000);
+    assert_eq!(failed.payload["costSource"], "provider_reported");
+    let succeeded = evs
+        .iter()
+        .find(|e| e.event_type == tamma_providers::events::TURN_COMPLETED)
+        .unwrap();
+    assert_eq!(succeeded.payload["role"], "architect");
 }
 
 #[test]

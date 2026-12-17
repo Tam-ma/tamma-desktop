@@ -167,9 +167,6 @@ pub enum CostSource {
     ProviderReported,
     /// Priced from the harness-reported token counts × that model's published/override rates.
     ModelPriced,
-    /// Calculated share of a turn-level provider-reported cost (never labeled as directly
-    /// provider-reported per model).
-    Allocated,
     /// Neither a provider-reported cost nor a model rate was available (shown as unknown, never $0).
     Unpriced,
 }
@@ -849,105 +846,45 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
     };
 
     // Provider-reported cost is authoritative over table pricing (provider -> model price -> unknown).
+    // Never rewrite any entry's reported cost and never allocate/distribute a turn-level cost
+    // across model entries: if a turn-level reported total cannot be tied to a single model entry,
+    // keep the untied reported amount as its own `"unknown"` entry and leave uncovered model
+    // entries unpriced so totals never double-count or invent per-model shares.
     if let Some(rep_cost) = f.provider_reported_cost_micros {
         if !all_entries_provider_reported {
-            if priced_entries.len() == 1 {
-                if priced_entries[0].cost_source != CostSource::ProviderReported {
-                    priced_entries[0].cost_micros = Some(rep_cost);
-                    priced_entries[0].cost_usd = Some(format_usd(rep_cost));
-                    priced_entries[0].cost_source = CostSource::ProviderReported;
-                }
-            } else if priced_entries.len() > 1 {
-                // Never rewrite entries that already carry an explicit provider-reported cost, and
-                // never label calculated shares as `ProviderReported`. Allocate only the remaining
-                // turn-level reported cost across entries that lacked a per-model reported cost,
-                // marking those calculated shares `CostSource::Allocated`.
+            if priced_entries.len() == 1
+                && priced_entries[0].cost_source != CostSource::ProviderReported
+                && priced_entries[0].model != "unknown"
+            {
+                priced_entries[0].cost_micros = Some(rep_cost);
+                priced_entries[0].cost_usd = Some(format_usd(rep_cost));
+                priced_entries[0].cost_source = CostSource::ProviderReported;
+            } else if !priced_entries.is_empty() {
                 let reported_sum: i64 = priced_entries
                     .iter()
                     .filter(|e| e.cost_source == CostSource::ProviderReported)
                     .filter_map(|e| e.cost_micros)
                     .fold(0i64, |acc, v| acc.saturating_add(v));
-                let unrep_indices: Vec<usize> = priced_entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| e.cost_source != CostSource::ProviderReported)
-                    .map(|(i, _)| i)
-                    .collect();
-                if !unrep_indices.is_empty() && rep_cost >= reported_sum {
-                    let remaining = rep_cost.saturating_sub(reported_sum);
-                    let list_sum: i128 = unrep_indices
-                        .iter()
-                        .filter_map(|&i| priced_entries[i].cost_micros.map(i128::from))
-                        .sum();
-                    let all_unrep_priced = unrep_indices
-                        .iter()
-                        .all(|&i| priced_entries[i].cost_micros.is_some());
-                    if list_sum > 0 && all_unrep_priced {
-                        let mut allocated: i64 = 0;
-                        let mut max_idx = unrep_indices[0];
-                        let mut max_val = -1i64;
-                        for &i in &unrep_indices {
-                            let c = priced_entries[i].cost_micros.unwrap_or(0);
-                            let share = (i128::from(c) * i128::from(remaining))
-                                .checked_div(list_sum)
-                                .unwrap_or(0) as i64;
-                            if share > max_val {
-                                max_val = share;
-                                max_idx = i;
-                            }
-                            priced_entries[i].cost_micros = Some(share);
-                            priced_entries[i].cost_usd = Some(format_usd(share));
-                            priced_entries[i].cost_source = CostSource::Allocated;
-                            allocated = allocated.saturating_add(share);
-                        }
-                        let diff = remaining.saturating_sub(allocated);
-                        if diff != 0 {
-                            let adjusted = priced_entries[max_idx]
-                                .cost_micros
-                                .unwrap_or(0)
-                                .saturating_add(diff);
-                            priced_entries[max_idx].cost_micros = Some(adjusted);
-                            priced_entries[max_idx].cost_usd = Some(format_usd(adjusted));
-                        }
-                    } else {
-                        let tok_sum: u128 = unrep_indices
-                            .iter()
-                            .map(|&i| u128::from(priced_entries[i].usage.total()))
-                            .sum();
-                        if tok_sum > 0 {
-                            let mut allocated: i64 = 0;
-                            let mut max_idx = unrep_indices[0];
-                            let mut max_val = -1i64;
-                            for &i in &unrep_indices {
-                                let share = (u128::from(priced_entries[i].usage.total())
-                                    * u128::try_from(remaining.max(0)).unwrap_or(0))
-                                .checked_div(tok_sum)
-                                .unwrap_or(0) as i64;
-                                if share > max_val {
-                                    max_val = share;
-                                    max_idx = i;
-                                }
-                                priced_entries[i].cost_micros = Some(share);
-                                priced_entries[i].cost_usd = Some(format_usd(share));
-                                priced_entries[i].cost_source = CostSource::Allocated;
-                                allocated = allocated.saturating_add(share);
-                            }
-                            let diff = remaining.saturating_sub(allocated);
-                            if diff != 0 {
-                                let adjusted = priced_entries[max_idx]
-                                    .cost_micros
-                                    .unwrap_or(0)
-                                    .saturating_add(diff);
-                                priced_entries[max_idx].cost_micros = Some(adjusted);
-                                priced_entries[max_idx].cost_usd = Some(format_usd(adjusted));
-                            }
-                        } else if unrep_indices.len() == 1 {
-                            let i = unrep_indices[0];
-                            priced_entries[i].cost_micros = Some(remaining);
-                            priced_entries[i].cost_usd = Some(format_usd(remaining));
-                            priced_entries[i].cost_source = CostSource::Allocated;
-                        }
+                // Clear local table estimates on uncovered entries when an untied turn-level
+                // reported cost is present so GroupBy::Model and Desktop Usage never double-count
+                // list prices alongside the authoritative turn-level reported total.
+                for e in &mut priced_entries {
+                    if e.cost_source != CostSource::ProviderReported {
+                        e.cost_micros = None;
+                        e.cost_usd = None;
+                        e.cost_source = CostSource::Unpriced;
                     }
+                }
+                let untied = rep_cost.saturating_sub(reported_sum);
+                if untied > 0 || (rep_cost == 0 && reported_sum == 0) {
+                    priced_entries.push(PricedModelUsage {
+                        model: "unknown".to_owned(),
+                        usage: TokenUsage::default(),
+                        reported: Some(crate::driver::UsageReported::all()),
+                        cost_micros: Some(untied),
+                        cost_usd: Some(format_usd(untied)),
+                        cost_source: CostSource::ProviderReported,
+                    });
                 }
             }
         }
@@ -1225,11 +1162,6 @@ impl Totals {
                         CostBasis::Estimated => self.estimated_turns += 1,
                         CostBasis::NotReported => self.not_reported_turns += 1,
                     }
-                }
-            }
-            CostSource::Allocated => {
-                if first_for_model_in_turn {
-                    self.estimated_turns += 1;
                 }
             }
             CostSource::Unpriced => {

@@ -2711,6 +2711,14 @@ impl HubState {
             return total;
         };
         let account = inst.instance_id.fold_key();
+        // Incremental turn costs (e.g. summed assistant `costUSD` without a session-wide
+        // `total_cost_usd`) are already per-turn: never subtract a prior session watermark and
+        // never write them as a cumulative session baseline.
+        if outcome.reported_cost_is_incremental {
+            self.take_claude_watermark(&account, session);
+            self.prune_claude_watermarks(inst, Some(session));
+            return total;
+        }
         if let Some(total) = total.filter(|_| resumable) {
             self.claude_cost_totals
                 .entry(account)
@@ -9345,15 +9353,15 @@ impl ProviderHub {
             let empty_reply = (!tool_events || is_read_only_review(&spec, exec))
                 && matches!(&result, Ok(outcome) if contentless(&outcome.output));
             let empty_no_work = empty_reply && safe_to_replay;
-            let result = if empty_reply {
+            let (result, failed_outcome) = if empty_reply {
                 let mut err = ProviderError::new(
                     ErrorKind::Unavailable,
                     "provider completed with an empty reply",
                 );
                 err.outcome_uncertain = !empty_no_work;
-                Err(err)
+                (Err(err), result.ok())
             } else {
-                result
+                (result, None)
             };
             // A tool-using attempt that stopped partway: what it did, read before the hub lock
             // (Git runs here), for whichever account takes the request next. Not when a person
@@ -9514,6 +9522,7 @@ impl ProviderHub {
                         tool_activity && !hands_over,
                         read_only_review,
                         spent,
+                        failed_outcome,
                     )?;
                     let mut attempt = json!({"instance_id": dispatch.selection.instance_id, "outcome": "failed", "error": err});
                     if empty_reply {
@@ -9801,6 +9810,7 @@ impl ProviderHub {
                 ev::TURN_COMPLETED,
                 json!({
                     "workflowId": spec.workflow_id, "accountId": inst.instance_id, "model": d.selection.model,
+                    "role": recorded_role(spec),
                     "attemptId": d.fence.attempt_id, "ordinal": ordinal, "usage": outcome.usage,
                     "handoffId": d.request.handoff.as_ref().map(|h| h.handoff_id.clone()),
                     "resumedNativeThread": d.request.native_thread_id.is_some(),
@@ -10172,6 +10182,7 @@ impl ProviderHub {
         tool_activity: bool,
         read_only_review: bool,
         spent: Option<TokenUsage>,
+        failed_outcome: Option<TurnOutcome>,
     ) -> Result<bool, HubError> {
         let inst = inner
             .state
@@ -10291,6 +10302,7 @@ impl ProviderHub {
             ev::TURN_FAILED,
             json!({
                 "workflowId": spec.workflow_id, "accountId": inst.instance_id, "model": d.selection.model,
+                "role": recorded_role(spec),
                 "attemptId": d.fence.attempt_id, "error": err, "failover": rotate,
                 // A full disk says what frees space: never a silent failure.
                 "diskFull": (err.kind == ErrorKind::DiskFull)
@@ -10302,14 +10314,33 @@ impl ProviderHub {
         let mut alert_events = Vec::new();
         let mut cost_events = Vec::new();
         let mut usage_event = None;
-        // Tokens a failed or cancelled turn already spent go through the exact same pricing,
+        // Tokens/costs a failed or cancelled turn already spent (including contentless provider
+        // replies that carried a reported model and cost) go through the exact same pricing,
         // ledger settlement, and finish-event reporting as successful turns.
-        if let Some(usage) = spent {
-            let outcome = TurnOutcome {
+        let settled_outcome = match (failed_outcome, spent) {
+            (Some(mut outcome), extra_usage) => {
+                if outcome.usage.total() == 0 {
+                    if let Some(u) = extra_usage {
+                        outcome.usage = u;
+                    }
+                }
+                if inst.driver == DriverKind::ClaudeAgent {
+                    outcome.native_thread_id =
+                        outcome.native_thread_id.take().filter(|s| !s.is_empty());
+                    outcome.reported_cost_micros = inner.state.claude_turn_cost(
+                        d,
+                        &outcome,
+                        !is_review(spec) && !spec.ephemeral,
+                    );
+                }
+                Some(outcome)
+            }
+            (None, Some(usage)) => Some(TurnOutcome {
                 output: String::new(),
                 native_thread_id: None,
                 usage,
                 reported_cost_micros: None,
+                reported_cost_is_incremental: false,
                 headers: Vec::new(),
                 usage_id: None,
                 model: None,
@@ -10320,7 +10351,10 @@ impl ProviderHub {
                 usage_from_session_log: false,
                 single_request: false,
                 tool_activity,
-            };
+            }),
+            (None, None) => None,
+        };
+        if let Some(outcome) = settled_outcome {
             let effective_pricing = self.pricing_with_price_book(&inner.state.cost.price_book);
             let record = self.turn_usage_record_with_pricing(
                 &effective_pricing,
@@ -10330,7 +10364,7 @@ impl ProviderHub {
                 &outcome,
                 now,
             );
-            if record.tokens.any_reported() {
+            if record.tokens.any_reported() || record.effective_cost_micros().is_some() {
                 let cash = match inst.billing {
                     Billing::Api => record.effective_cost_micros().unwrap_or(0),
                     _ => 0,

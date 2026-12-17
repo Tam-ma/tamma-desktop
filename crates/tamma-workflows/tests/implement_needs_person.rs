@@ -230,6 +230,7 @@ fn scripted_turn(output: &str) -> TurnOutcome {
         native_thread_id: Some("native-1".into()),
         usage: TokenUsage::default(),
         reported_cost_micros: None,
+        reported_cost_is_incremental: false,
         headers: Vec::new(),
         usage_id: None,
         model: Some("m".into()),

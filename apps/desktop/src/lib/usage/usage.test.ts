@@ -22,6 +22,7 @@ import {
   effectiveModel,
   environmentsOf,
   filterRecords,
+  fmtCost,
   fmtPct,
   fmtTokens,
   fmtUsd,
@@ -126,10 +127,9 @@ describe("aggregation", () => {
     expect(summarize([]).cacheHitRate).toBeNull();
   });
 
-  it("keeps stored provider-reported costs under custom overrides and marks all-unpriced usage as unknown", () => {
+  it("keeps stored provider-reported costs under custom overrides and formats unknown/incomplete costs", () => {
     const customRates = sanitizeOverrides({
       "claude-sonnet-4-5": { inputPerM: 99, outputPerM: 999 },
-      "custom-helper": { inputPerM: 50, outputPerM: 500 },
     });
     const reported = rec({
       id: "rep-1",
@@ -141,23 +141,38 @@ describe("aggregation", () => {
       storedCostUsd: 0.3,
       costSource: "provider_reported",
     });
-    const allocated = rec({
-      id: "alloc-1",
+    const untied = rec({
+      id: "unk-rep",
+      turnId: "t1",
+      model: "unknown",
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      storedCostUsd: 0.12,
+      costSource: "provider_reported",
+    });
+    const helperUnpriced = rec({
+      id: "helper-u",
       turnId: "t1",
       model: "custom-helper",
       input: 0,
       output: 1000,
       cacheRead: 0,
-      storedCostUsd: 0.12,
-      costSource: "allocated",
+      storedCostUsd: null,
+      costSource: "unpriced",
+      incompletePricing: true,
+      turnHasCompleteCost: true,
     });
-    const sumReported = summarize([reported, allocated], customRates, prices);
+    const sumReported = summarize([reported, untied, helperUnpriced], customRates, prices);
     expect(sumReported.turns).toBe(1);
     expect(sumReported.cost.total).toBeCloseTo(0.42, 6);
+    expect(sumReported.cost.other).toBeCloseTo(0.42, 6);
     expect(sumReported.hasKnownCost).toBe(true);
-    const rowsReported = modelBreakdown([reported, allocated], customRates, prices);
+    expect(sumReported.incompletePricing).toBe(false);
+    const rowsReported = modelBreakdown([reported, untied, helperUnpriced], customRates, prices);
     expect(rowsReported.find((r) => r.model === "claude-sonnet-4-5")?.cost).toBeCloseTo(0.3, 6);
-    expect(rowsReported.find((r) => r.model === "custom-helper")?.cost).toBeCloseTo(0.12, 6);
+    expect(rowsReported.find((r) => r.model === "unknown")?.cost).toBeCloseTo(0.12, 6);
+    expect(rowsReported.find((r) => r.model === "custom-helper")?.hasKnownCost).toBe(false);
 
     const unpricedOnly = rec({
       id: "unk-1",
@@ -172,8 +187,12 @@ describe("aggregation", () => {
     const sumUnpriced = summarize([unpricedOnly], {}, prices);
     expect(sumUnpriced.hasKnownCost).toBe(false);
     expect(sumUnpriced.incompletePricing).toBe(true);
-    const rowsUnpriced = modelBreakdown([unpricedOnly], {}, prices);
-    expect(rowsUnpriced[0]?.hasKnownCost).toBe(false);
+    expect(fmtCost(sumUnpriced.cost.total, { hasKnownCost: sumUnpriced.hasKnownCost, incompletePricing: sumUnpriced.incompletePricing })).toBe("unknown");
+
+    const sumMixed = summarize([reported, unpricedOnly], {}, prices);
+    expect(sumMixed.hasKnownCost).toBe(true);
+    expect(sumMixed.incompletePricing).toBe(true);
+    expect(fmtCost(sumMixed.cost.total, { hasKnownCost: sumMixed.hasKnownCost, incompletePricing: sumMixed.incompletePricing })).toBe("≥ $0.30, some unknown");
   });
 
   it("filters by range and environment", () => {

@@ -3095,3 +3095,202 @@ fn opencode_and_pi_do_not_promote_one_priced_step_when_another_step_lacks_cost()
         CostSource::Unpriced
     );
 }
+
+#[test]
+fn http_tool_loop_preserves_round_charge_and_prices_uncovered_round() {
+    use tamma_providers::pricing::Pricing;
+    use tamma_providers::turn_usage::{
+        price_turn, ModelSource, TurnFacts, TurnTokens, UsageSource,
+    };
+
+    let args = r#"{"server":"notes","tool":"read_note","arguments":{}}"#;
+    let first = Canned::sse(vec![
+        sse_data(&json!({
+            "id": "c1", "model": "claude-sonnet-4-5",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "tamma_mcp_call", "arguments": args}}]}}]
+        })),
+        sse_data(&json!({
+            "id": "c1", "model": "claude-sonnet-4-5",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 10, "cost": 0.10}
+        })),
+        "data: [DONE]\n\n".to_owned(),
+    ]);
+    let second = Canned::sse(vec![
+        sse_data(&json!({
+            "id": "c2", "model": "claude-sonnet-4-5",
+            "choices": [{"index": 0, "delta": {"content": "done"}}]
+        })),
+        sse_data(&json!({
+            "id": "c2", "model": "claude-sonnet-4-5",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 1000}
+        })),
+        "data: [DONE]\n\n".to_owned(),
+    ]);
+    let (base, _rx) = serve(vec![first, second]);
+    let (_t, mut ctx) = mk_ctx(
+        "openaiApi",
+        json!({"api_mode": "chat_completions", "base_url": base}),
+        Some(CANARY),
+    );
+    ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+    let factory = Arc::new(InProcessTammaFactory::default());
+    let (_sink, exec) = collecting();
+    let exec = exec.with_approvals(Arc::new(FnApprovals(|_: &ApprovalRequest| {
+        ApprovalDecision::AllowOnce
+    })));
+    let out = http_driver(HttpApi::OpenAi)
+        .with_tool_host(factory)
+        .run_turn_streaming(&ctx, &req("claude-sonnet-4-5", "hi"), &exec)
+        .unwrap();
+    assert_eq!(out.usage.output_tokens, 1_010);
+    assert_eq!(out.reported_cost_micros, None);
+    assert_eq!(out.model_usage.len(), 2, "{:?}", out.model_usage);
+
+    let rec = price_turn(
+        &Pricing::shipped(),
+        TurnFacts {
+            turn_id: "t-http-loop".into(),
+            at_ms: 1_700_000_000_000,
+            project_id: None,
+            run_id: None,
+            role: "developer".into(),
+            agent_id: "a".into(),
+            account_id: "oai".into(),
+            provider: "openai".into(),
+            billing: "api".into(),
+            model: out.model.clone().unwrap(),
+            model_source: ModelSource::Reported,
+            pricing_model: None,
+            model_usage: out.model_usage,
+            multi_model_single_total: false,
+            tokens: TurnTokens::from_usage(&out.usage, out.usage_reported),
+            usage_source: UsageSource::Turn,
+            duration_ms: Some(1_000),
+            provider_reported_cost_micros: out.reported_cost_micros,
+            single_request: false,
+        },
+    );
+    // Round 1 ($0.10 reported) + Round 2 ($0.015 from 1,000 Sonnet output tokens) = $0.115.
+    assert_eq!(rec.equivalent_cost_micros, Some(115_000));
+}
+
+#[test]
+fn opencode_and_pi_preserve_modelless_reported_cost_under_unknown() {
+    use tamma_providers::pricing::Pricing;
+    use tamma_providers::turn_usage::{
+        price_turn, CostSource, ModelSource, TurnFacts, TurnTokens, UsageSource,
+    };
+
+    // OpenCode: step 1 has NO model and reports $0.10; step 2 is named Haiku (1,000 out) with no cost.
+    let oc_connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({"type": "step_finish", "sessionID": "oc-ml", "part": {"reason": "tool-calls", "tokens": {"input": 0, "output": 10}, "cost": 0.10}}));
+        p.emit(json!({"type": "text", "sessionID": "oc-ml", "role": "assistant", "model": "claude-haiku-4-5", "part": {"id": "p2", "text": "b"}}));
+        p.emit(json!({"type": "step_finish", "sessionID": "oc-ml", "part": {"reason": "stop", "tokens": {"input": 0, "output": 1000}}}));
+    });
+    let (_t, oc_ctx) = mk_ctx("opencode", json!({}), None);
+    let (_s, exec) = collecting();
+    let oc_out = harness(ExtraHarness::OpenCode, oc_connector)
+        .run_turn_streaming(&oc_ctx, &req("claude-haiku-4-5", "hi"), &exec)
+        .unwrap();
+    assert_eq!(oc_out.reported_cost_micros, None);
+    let oc_rec = price_turn(
+        &Pricing::shipped(),
+        TurnFacts {
+            turn_id: "t-oc-ml".into(),
+            at_ms: 1_700_000_000_000,
+            project_id: None,
+            run_id: None,
+            role: "developer".into(),
+            agent_id: "a".into(),
+            account_id: "oc".into(),
+            provider: "opencode".into(),
+            billing: "api".into(),
+            model: oc_out.model.clone().unwrap(),
+            model_source: ModelSource::Reported,
+            pricing_model: None,
+            model_usage: oc_out.model_usage,
+            multi_model_single_total: false,
+            tokens: TurnTokens::from_usage(&oc_out.usage, oc_out.usage_reported),
+            usage_source: UsageSource::Turn,
+            duration_ms: Some(1_000),
+            provider_reported_cost_micros: oc_out.reported_cost_micros,
+            single_request: false,
+        },
+    );
+    // $0.10 under `"unknown"` (`ProviderReported`) + $0.005 Haiku (`ModelPriced`) = $0.105.
+    assert_eq!(oc_rec.equivalent_cost_micros, Some(105_000));
+    let oc_unk = oc_rec
+        .trace
+        .model_usage
+        .iter()
+        .find(|e| e.model == "unknown")
+        .unwrap();
+    assert_eq!(oc_unk.cost_micros, Some(100_000));
+    assert_eq!(oc_unk.cost_source, CostSource::ProviderReported);
+
+    // Pi: message 1 has NO model and reports $0.10; message 2 is named Haiku (1,000 out) with no cost.
+    let pi_connector = MockConnector::new(|p| {
+        let _prompt = p.recv();
+        p.emit(json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "usage": {"input": 0, "output": 10, "cost": {"total": 0.10}}
+            }
+        }));
+        p.emit(json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "model": "claude-haiku-4-5",
+                "usage": {"input": 0, "output": 1000}
+            }
+        }));
+        p.emit(json!({"type": "agent_end"}));
+        let state = p.recv();
+        p.emit(json!({"type": "response", "id": state["id"], "success": true, "data": {}}));
+        p.wait_eof();
+    });
+    let (_t2, pi_ctx) = mk_ctx("pi", json!({}), None);
+    let (_s2, exec2) = collecting();
+    let pi_out = harness(ExtraHarness::Pi, pi_connector)
+        .run_turn_streaming(&pi_ctx, &req("claude-haiku-4-5", "hi"), &exec2)
+        .unwrap();
+    assert_eq!(pi_out.reported_cost_micros, None);
+    let pi_rec = price_turn(
+        &Pricing::shipped(),
+        TurnFacts {
+            turn_id: "t-pi-ml".into(),
+            at_ms: 1_700_000_000_000,
+            project_id: None,
+            run_id: None,
+            role: "developer".into(),
+            agent_id: "a".into(),
+            account_id: "pi".into(),
+            provider: "pi".into(),
+            billing: "api".into(),
+            model: pi_out.model.clone().unwrap(),
+            model_source: ModelSource::Reported,
+            pricing_model: None,
+            model_usage: pi_out.model_usage,
+            multi_model_single_total: false,
+            tokens: TurnTokens::from_usage(&pi_out.usage, pi_out.usage_reported),
+            usage_source: UsageSource::Turn,
+            duration_ms: Some(1_000),
+            provider_reported_cost_micros: pi_out.reported_cost_micros,
+            single_request: false,
+        },
+    );
+    assert_eq!(pi_rec.equivalent_cost_micros, Some(105_000));
+    let pi_unk = pi_rec
+        .trace
+        .model_usage
+        .iter()
+        .find(|e| e.model == "unknown")
+        .unwrap();
+    assert_eq!(pi_unk.cost_micros, Some(100_000));
+    assert_eq!(pi_unk.cost_source, CostSource::ProviderReported);
+}

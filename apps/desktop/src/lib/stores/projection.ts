@@ -2094,10 +2094,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const turnIncomplete = costNotes.some((n) => n === "incomplete_pricing" || n === "price_unknown");
       const rawCostSource = str(p, "costSource");
       const turnCostSource =
-        rawCostSource === "provider_reported" ||
-        rawCostSource === "model_priced" ||
-        rawCostSource === "allocated" ||
-        rawCostSource === "unpriced"
+        rawCostSource === "provider_reported" || rawCostSource === "model_priced" || rawCostSource === "unpriced"
           ? rawCostSource
           : undefined;
       const turnCostMicros = num(p, "costMicros");
@@ -2117,6 +2114,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         (entry): entry is Payload => typeof entry === "object" && entry !== null && typeof (entry as Payload)["model"] === "string",
       );
       if (validSplits.length > 0) {
+        const turnCoveredByReported = turnCostSource === "provider_reported" && !turnIncomplete;
         let splitInput = 0;
         let splitOutput = 0;
         let splitCacheRead = 0;
@@ -2145,10 +2143,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           if (entryUsd !== null) splitCostUsd += entryUsd;
           const rawEntrySource = str(entry, "cost_source");
           const entrySource =
-            rawEntrySource === "provider_reported" ||
-            rawEntrySource === "model_priced" ||
-            rawEntrySource === "allocated" ||
-            rawEntrySource === "unpriced"
+            rawEntrySource === "provider_reported" || rawEntrySource === "model_priced" || rawEntrySource === "unpriced"
               ? rawEntrySource
               : entryUsd !== null
                 ? "model_priced"
@@ -2170,10 +2165,12 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             storedCostUsd: entryUsd,
             costSource: entrySource,
             ...(entrySource === "unpriced" ? { incompletePricing: true } : {}),
+            ...(turnCoveredByReported && entrySource === "unpriced" ? { turnHasCompleteCost: true } : {}),
           });
         }
-        // Keep any unattributed tokens or unallocated turn-level cost as an explicit `"unknown"`
-        // entry so Desktop Usage always agrees with the authoritative turn totals.
+        // Keep any unattributed tokens or untied turn-level reported cost as its own `"unknown"`
+        // entry so Desktop Usage always agrees with the authoritative turn totals without ever
+        // computing or allocating per-model shares.
         const remInput = Math.max(0, topInput - splitInput);
         const remOutput = Math.max(0, topOutput - splitOutput);
         const remCacheRead = Math.max(0, topCacheRead - splitCacheRead);
@@ -2187,7 +2184,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           const remSource =
             remCost !== null
               ? turnCostSource === "provider_reported"
-                ? "allocated"
+                ? "provider_reported"
                 : (turnCostSource ?? "model_priced")
               : "unpriced";
           state.usage.push({

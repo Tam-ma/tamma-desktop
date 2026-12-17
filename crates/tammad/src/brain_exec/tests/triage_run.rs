@@ -65,6 +65,7 @@ pub(super) fn reply(output: String) -> TurnOutcome {
         native_thread_id: None,
         usage: TokenUsage::default(),
         reported_cost_micros: None,
+        reported_cost_is_incremental: false,
         headers: Vec::new(),
         usage_id: None,
         model: None,

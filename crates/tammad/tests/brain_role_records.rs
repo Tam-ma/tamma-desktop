@@ -168,6 +168,7 @@ fn turn_outcome(model: &str, output: Value) -> TurnOutcome {
             ..Default::default()
         },
         reported_cost_micros: None,
+        reported_cost_is_incremental: false,
         headers: Vec::new(),
         usage_id: None,
         model: Some(model.into()),

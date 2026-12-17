@@ -1851,6 +1851,7 @@ impl CodexDriver {
             native_thread_id: Some(st.thread_id.clone()),
             usage: st.usage,
             reported_cost_micros: None,
+            reported_cost_is_incremental: false,
             headers: Vec::new(),
             usage_id: (!st.turn_id.is_empty()).then(|| st.turn_id.clone()),
             model: reported_model,

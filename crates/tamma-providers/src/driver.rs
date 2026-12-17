@@ -872,43 +872,128 @@ pub fn merge_model_usage_with_cost(
 }
 
 /// Reconciles overlapping per-model reports for the *same* turn boundary (e.g. Claude `result`
-/// `modelUsage` overlapping with streamed `assistant` message usage): takes the per-channel max
-/// when the same model appears in both and preserves models reported only in `overlay`.
+/// `modelUsage` overlapping with streamed `assistant` message usage):
+/// - Distinct streamed groups for the same model (e.g. one message carrying `costUSD` and another
+///   without `costUSD`) are never collapsed via `.max()`, and a partial `costUSD` is never
+///   promoted to cover tokens from messages that omitted `costUSD`.
+/// - When `base` (`result.modelUsage`) reports tokens exceeding the streamed sum for a model,
+///   any uncovered remainder stays its own unpriced entry for that model.
 pub fn reconcile_model_usage(base: &mut Vec<ModelTokenUsage>, overlay: &[ModelTokenUsage]) {
+    if overlay.is_empty() {
+        return;
+    }
+    let mut overlay_by_model: std::collections::BTreeMap<String, Vec<ModelTokenUsage>> =
+        std::collections::BTreeMap::new();
     for ov in overlay {
         let model = ov.model.trim();
         if model.is_empty() {
             continue;
         }
-        if let Some(existing) = base.iter_mut().find(|e| e.model == model) {
-            existing.usage.input_tokens = existing.usage.input_tokens.max(ov.usage.input_tokens);
-            existing.usage.output_tokens = existing.usage.output_tokens.max(ov.usage.output_tokens);
-            existing.usage.cached_input_tokens = existing
-                .usage
+        overlay_by_model
+            .entry(model.to_owned())
+            .or_default()
+            .push(ov.clone());
+    }
+
+    let mut out: Vec<ModelTokenUsage> = Vec::new();
+    for mut b in std::mem::take(base) {
+        let model = b.model.trim().to_owned();
+        if model.is_empty() {
+            continue;
+        }
+        let Some(ovs) = overlay_by_model.remove(&model) else {
+            out.push(b);
+            continue;
+        };
+        let mut ov_sum = TokenUsage::default();
+        let mut ov_rep: Option<UsageReported> = None;
+        let mut any_ov_cost = false;
+        let mut all_ov_cost = true;
+        let mut ov_cost_sum: i64 = 0;
+        for ov in &ovs {
+            ov_sum.input_tokens = ov_sum.input_tokens.saturating_add(ov.usage.input_tokens);
+            ov_sum.output_tokens = ov_sum.output_tokens.saturating_add(ov.usage.output_tokens);
+            ov_sum.cached_input_tokens = ov_sum
                 .cached_input_tokens
-                .max(ov.usage.cached_input_tokens);
-            existing.usage.reasoning_tokens = existing
-                .usage
+                .saturating_add(ov.usage.cached_input_tokens);
+            ov_sum.reasoning_tokens = ov_sum
                 .reasoning_tokens
-                .max(ov.usage.reasoning_tokens);
-            existing.usage.cache_write_input_tokens = existing
+                .saturating_add(ov.usage.reasoning_tokens);
+            ov_sum.cache_write_input_tokens = ov_sum
+                .cache_write_input_tokens
+                .saturating_add(ov.usage.cache_write_input_tokens);
+            ov_rep = match (ov_rep, ov.reported) {
+                (Some(a), Some(r)) => Some(a.union(r)),
+                (a, r) => a.or(r),
+            };
+            if let Some(c) = ov.reported_cost_micros {
+                any_ov_cost = true;
+                ov_cost_sum = ov_cost_sum.saturating_add(c);
+            } else if ov.usage.total() > 0 {
+                all_ov_cost = false;
+            }
+        }
+        if b.reported_cost_micros.is_some() {
+            b.usage.input_tokens = b.usage.input_tokens.max(ov_sum.input_tokens);
+            b.usage.output_tokens = b.usage.output_tokens.max(ov_sum.output_tokens);
+            b.usage.cached_input_tokens =
+                b.usage.cached_input_tokens.max(ov_sum.cached_input_tokens);
+            b.usage.reasoning_tokens = b.usage.reasoning_tokens.max(ov_sum.reasoning_tokens);
+            b.usage.cache_write_input_tokens = b
                 .usage
                 .cache_write_input_tokens
-                .max(ov.usage.cache_write_input_tokens);
-            existing.reported = match (existing.reported, ov.reported) {
-                (Some(a), Some(b)) => Some(a.union(b)),
-                (a, b) => a.or(b),
+                .max(ov_sum.cache_write_input_tokens);
+            b.reported = match (b.reported, ov_rep) {
+                (Some(a), Some(r)) => Some(a.union(r)),
+                (a, r) => a.or(r),
             };
-            existing.reported_cost_micros =
-                match (existing.reported_cost_micros, ov.reported_cost_micros) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (a, b) => a.or(b),
-                };
+            if any_ov_cost && all_ov_cost {
+                b.reported_cost_micros = b.reported_cost_micros.map(|c| c.max(ov_cost_sum));
+            }
+            out.push(b);
+        } else if !any_ov_cost {
+            b.usage.input_tokens = b.usage.input_tokens.max(ov_sum.input_tokens);
+            b.usage.output_tokens = b.usage.output_tokens.max(ov_sum.output_tokens);
+            b.usage.cached_input_tokens =
+                b.usage.cached_input_tokens.max(ov_sum.cached_input_tokens);
+            b.usage.reasoning_tokens = b.usage.reasoning_tokens.max(ov_sum.reasoning_tokens);
+            b.usage.cache_write_input_tokens = b
+                .usage
+                .cache_write_input_tokens
+                .max(ov_sum.cache_write_input_tokens);
+            b.reported = match (b.reported, ov_rep) {
+                (Some(a), Some(r)) => Some(a.union(r)),
+                (a, r) => a.or(r),
+            };
+            out.push(b);
         } else {
-            base.push(ov.clone());
+            let rem = TokenUsage {
+                input_tokens: b.usage.input_tokens.saturating_sub(ov_sum.input_tokens),
+                output_tokens: b.usage.output_tokens.saturating_sub(ov_sum.output_tokens),
+                cached_input_tokens: b
+                    .usage
+                    .cached_input_tokens
+                    .saturating_sub(ov_sum.cached_input_tokens),
+                reasoning_tokens: b
+                    .usage
+                    .reasoning_tokens
+                    .saturating_sub(ov_sum.reasoning_tokens),
+                cache_write_input_tokens: b
+                    .usage
+                    .cache_write_input_tokens
+                    .saturating_sub(ov_sum.cache_write_input_tokens),
+            };
+            out.extend(ovs);
+            if rem.total() > 0 {
+                merge_model_usage_with_cost(&mut out, &model, rem, b.reported, None);
+            }
         }
     }
-    base.sort_by(|a, b| a.model.cmp(&b.model));
+    for (_model, ovs) in overlay_by_model {
+        out.extend(ovs);
+    }
+    out.sort_by(|a, b| a.model.cmp(&b.model));
+    *base = out;
 }
 
 /// A completed turn.
@@ -922,6 +1007,11 @@ pub struct TurnOutcome {
     /// Provider-reported charge in micro-USD (authoritative over local estimates).
     #[serde(default)]
     pub reported_cost_micros: Option<i64>,
+    /// True when `reported_cost_micros` is already an incremental turn cost (e.g. summed from
+    /// per-message assistant `costUSD`) rather than a cumulative session total (`total_cost_usd`).
+    /// Prevents Claude session-watermark subtraction on resumed incremental turns.
+    #[serde(default)]
+    pub reported_cost_is_incremental: bool,
     /// Response headers for Tier-2 passive telemetry.
     #[serde(default)]
     pub headers: Vec<(String, String)>,
@@ -2495,6 +2585,7 @@ mod streaming_tests {
                 native_thread_id: Some("n-1".into()),
                 usage: TokenUsage::default(),
                 reported_cost_micros: None,
+                reported_cost_is_incremental: false,
                 headers: Vec::new(),
                 usage_id: None,
                 model: None,

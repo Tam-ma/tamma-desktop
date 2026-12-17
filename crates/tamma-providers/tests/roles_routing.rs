@@ -1326,6 +1326,7 @@ fn reports(factory: &ScriptedFactory, id: &str, model: &str) {
             native_thread_id: None,
             usage: Default::default(),
             reported_cost_micros: None,
+            reported_cost_is_incremental: false,
             headers: Vec::new(),
             usage_id: None,
             model: Some(model.to_owned()),

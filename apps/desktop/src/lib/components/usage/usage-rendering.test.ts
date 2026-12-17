@@ -143,10 +143,82 @@ it("renders unknown instead of $0.00 for unpriced usage in UsageTab", async () =
     expect(screen.getByTestId("kpi-cost-total")).not.toHaveTextContent("$0.00");
     expect(screen.getByTestId("model-cost")).toHaveTextContent("unknown");
     expect(screen.getByTestId("model-cost")).not.toHaveTextContent("$0.00");
+
+    // Mixed priced + unpriced usage renders "≥ $X, some unknown" in the KPI total.
+    cleanup();
+    daemon.state.usage = [
+      ...daemon.state.usage,
+      {
+        id: "priced-turn",
+        turnId: "priced-turn",
+        at: now - 30_000,
+        provider: "claude",
+        account: "claude:1",
+        environment: "local",
+        model: "claude-sonnet-4-5",
+        input: 0,
+        output: 10,
+        cacheRead: 0,
+        cacheWrite: 0,
+        speed: "standard",
+        session: "s1",
+        storedCostUsd: 0.25,
+        costSource: "model_priced",
+      },
+    ];
+    render(UsageTab, { props: { now } });
+    expect(screen.getByTestId("kpi-cost-total")).toHaveTextContent("≥ $0.25, some unknown");
   } finally {
     daemon.state.usage = prevUsage;
     ui.usageEnv = prevEnv;
     ui.usageRange = prevRange;
     turnTotalsSpy.mockRestore();
   }
+});
+
+it("renders unknown and incomplete cost on TrendChart hover for unpriced and mixed hours", async () => {
+  const now = Date.UTC(2026, 0, 2, 14);
+  const unpriced: UsageRecord = {
+    at: now,
+    id: "u1",
+    account: "work",
+    provider: "test",
+    model: "unknown-model",
+    environment: "local",
+    session: "one",
+    speed: "standard",
+    input: 100,
+    output: 50,
+    cacheRead: 0,
+    cacheWrite: 0,
+    storedCostUsd: null,
+    costSource: "unpriced",
+    incompletePricing: true,
+  };
+  const priced: UsageRecord = {
+    at: now - 3_600_000,
+    id: "p1",
+    account: "work",
+    provider: "test",
+    model: "claude-sonnet-4-5",
+    environment: "local",
+    session: "one",
+    speed: "standard",
+    input: 0,
+    output: 10,
+    cacheRead: 0,
+    cacheWrite: 0,
+    storedCostUsd: 0.25,
+    costSource: "model_priced",
+  };
+  const unpricedPrevHour: UsageRecord = { ...unpriced, id: "u2", at: now - 3_600_000 };
+  const points = trend([unpriced, priced, unpricedPrevHour], "24h", now);
+  const view = render(TrendChart, { props: { points } });
+  const chart = screen.getByRole("img", { name: "Usage trend: 24 buckets" });
+  const rects = chart.querySelectorAll("rect");
+  await fireEvent.mouseEnter(rects[23]!);
+  expect(view.container.querySelector("figcaption")).toHaveTextContent(/14:00 · 150 tokens · unknown/);
+  expect(view.container.querySelector("figcaption")).not.toHaveTextContent("$0.00");
+  await fireEvent.mouseEnter(rects[22]!);
+  expect(view.container.querySelector("figcaption")).toHaveTextContent(/13:00 · 160 tokens · ≥ \$0\.25, some unknown/);
 });

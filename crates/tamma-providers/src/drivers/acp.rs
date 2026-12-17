@@ -1486,6 +1486,7 @@ impl AcpDriver {
                 native_thread_id: Some(st.session_id.clone()),
                 usage: st.usage(),
                 reported_cost_micros: None,
+                reported_cost_is_incremental: false,
                 headers: Vec::new(),
                 usage_id: None,
                 model,
