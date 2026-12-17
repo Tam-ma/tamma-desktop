@@ -132,7 +132,7 @@ pub(crate) fn is_completed_verdict(verdict: Option<&str>) -> bool {
 /// Version of the `cannot_check_here` guard rules. Bump whenever the guard tightens so
 /// cached passing `premerge_check` and `ask_read` records created under older rules are
 /// discarded and rechecked instead of bypassing push, PR creation, merge, or completion.
-pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 3;
+pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 4;
 
 /// True only when a recorded `outputs.premerge_check` passed for `head` (and `checked_base`,
 /// when provided) under the current [`CANNOT_CHECK_HERE_GUARD_VERSION`].
@@ -397,57 +397,11 @@ impl LocalScope {
             add_path(file, false);
         }
 
-        // Extract code-shaped identifiers (snake_case, camelCase, multi-hump PascalCase)
-        // from diff hunk headers and declaration lines.
-        for line in diff.lines() {
-            if let Some(rest) = line.strip_prefix("@@") {
-                if let Some((_, header)) = rest.split_once("@@") {
-                    for ident in extract_code_idents(header) {
-                        push(ident, 4);
-                    }
-                }
-                continue;
-            }
-            let body = if let Some(rest) = line.strip_prefix('+') {
-                if rest.starts_with("++") {
-                    continue;
-                }
-                rest
-            } else if let Some(rest) = line.strip_prefix('-') {
-                if rest.starts_with("--") {
-                    continue;
-                }
-                rest
-            } else {
-                continue;
-            };
-            let trimmed = body.trim_start();
-            let looks_like_decl = [
-                "fn ",
-                "pub ",
-                "async ",
-                "struct ",
-                "enum ",
-                "trait ",
-                "type ",
-                "const ",
-                "static ",
-                "mod ",
-                "function ",
-                "class ",
-                "interface ",
-                "export ",
-                "def ",
-                "let ",
-                "var ",
-            ]
-            .iter()
-            .any(|kw| trimmed.starts_with(kw));
-            if looks_like_decl {
-                for ident in extract_code_idents(trimmed) {
-                    push(ident, 4);
-                }
-            }
+        // Extract declared identifiers (functions, types, consts, classes — including lowercase
+        // names like `charge` from `pub fn charge()`) and code-shaped symbols from added/changed
+        // lines and hunk headers of the diff.
+        for sym in extract_declared_symbols(diff) {
+            push(&sym, 4);
         }
 
         Self { tokens }
@@ -481,6 +435,15 @@ impl LocalScope {
     }
 }
 
+/// Boilerplate identifier names too generic to treat as discriminating local symbols when
+/// extracted as lowercase single-word names from a diff.
+const GENERIC_SYMBOL_NAMES: &[&str] = &[
+    "main", "new", "default", "from", "into", "clone", "drop", "test", "tests", "init", "setup",
+    "self", "super", "crate", "none", "some", "true", "false", "null", "void", "async", "await",
+    "return", "value", "result", "error", "data", "item", "items", "name", "text", "args", "opts",
+    "config", "state", "props", "body", "head", "index", "count", "size", "length", "status",
+];
+
 fn is_code_shaped_ident(token: &str) -> bool {
     if token.len() < 4
         || !token
@@ -502,6 +465,146 @@ fn is_code_shaped_ident(token: &str) -> bool {
 fn extract_code_idents(line: &str) -> impl Iterator<Item = &str> {
     line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .filter(|tok| is_code_shaped_ident(tok))
+}
+
+fn parse_leading_ident(s: &str) -> Option<&str> {
+    let trimmed = s.trim_start();
+    let end = trimmed
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(trimmed.len());
+    let ident = &trimmed[..end];
+    if ident.len() >= 4
+        && ident
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+    {
+        Some(ident)
+    } else {
+        None
+    }
+}
+
+/// Extracts the declared symbol name from a Rust/JS/TS/Python/Go declaration line (including
+/// lowercase single-word names such as `charge` from `pub fn charge()`).
+fn extract_decl_name(line: &str) -> Option<&str> {
+    let mut s = line.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix("pub(") {
+            if let Some((_, after)) = rest.split_once(')') {
+                s = after.trim_start();
+                continue;
+            }
+        }
+        let mut advanced = false;
+        for modifier in [
+            "pub ",
+            "export ",
+            "default ",
+            "async ",
+            "unsafe ",
+            "extern ",
+            "declare ",
+            "readonly ",
+            "abstract ",
+        ] {
+            if let Some(rest) = s.strip_prefix(modifier) {
+                s = rest.trim_start();
+                advanced = true;
+                break;
+            }
+        }
+        if !advanced {
+            break;
+        }
+    }
+    // Go method receiver: `func (r *Receiver) Name(...)`
+    if let Some(rest) = s.strip_prefix("func ") {
+        let rest = rest.trim_start();
+        let after_recv = if let Some(inner) = rest.strip_prefix('(') {
+            inner.split_once(')').map(|(_, tail)| tail).unwrap_or(rest)
+        } else {
+            rest
+        };
+        return parse_leading_ident(after_recv);
+    }
+    for kw in [
+        "fn ",
+        "struct ",
+        "enum ",
+        "trait ",
+        "type ",
+        "const ",
+        "static ",
+        "mod ",
+        "function* ",
+        "function ",
+        "class ",
+        "interface ",
+        "def ",
+        "let ",
+        "var ",
+    ] {
+        if let Some(rest) = s.strip_prefix(kw) {
+            return parse_leading_ident(rest);
+        }
+    }
+    None
+}
+
+/// Extracts added/changed function, type, const, class, and code-shaped symbol names from a
+/// unified diff (preserving original casing for display in judge summaries while deduplicating
+/// case-insensitively).
+fn extract_declared_symbols(diff: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut symbols = Vec::new();
+    let mut record = |ident: &str| {
+        let lower = ident.to_ascii_lowercase();
+        if lower.len() < 4 || GENERIC_SYMBOL_NAMES.contains(&lower.as_str()) {
+            return;
+        }
+        if seen.insert(lower) {
+            symbols.push(ident.to_owned());
+        }
+    };
+
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("@@") {
+            if let Some((_, header)) = rest.split_once("@@") {
+                if let Some(name) = extract_decl_name(header) {
+                    record(name);
+                }
+                for ident in extract_code_idents(header) {
+                    record(ident);
+                }
+            }
+            continue;
+        }
+        let body = if let Some(rest) = line.strip_prefix('+') {
+            if rest.starts_with("++") {
+                continue;
+            }
+            rest
+        } else if let Some(rest) = line.strip_prefix('-') {
+            if rest.starts_with("--") {
+                continue;
+            }
+            rest
+        } else {
+            continue;
+        };
+        if let Some(name) = extract_decl_name(body) {
+            record(name);
+            for ident in extract_code_idents(body) {
+                record(ident);
+            }
+        }
+    }
+    symbols
+}
+
+fn normalize_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn is_word_byte(b: u8) -> bool {
@@ -616,13 +719,30 @@ fn contains_multiple_sentences(item: &str) -> bool {
     false
 }
 
-/// True when `item_lower` contains a second action clause (`then ...`, `and fix ...`,
-/// `and correct ...`, `, update ...`, etc.).
-fn contains_second_action(item_lower: &str) -> bool {
-    if contains_term(item_lower, "then") {
-        return true;
-    }
-    const ACTION_VERBS: &[&str] = &[
+/// True when `clause` (already whitespace-normalized and lowercased) starts with a verb/second
+/// action rather than a coordinated noun phrase (such as `reminders after refresh`).
+fn starts_second_clause(clause: &str) -> bool {
+    let mut words = clause
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric()));
+    let Some(first) = words.next().filter(|w| !w.is_empty()) else {
+        return false;
+    };
+    let second = words.next().filter(|w| !w.is_empty());
+
+    // Direct imperative verbs (both action and secondary verification verbs) always indicate a
+    // second task/check even without an article (`and run tests`, `and check offline mode`).
+    const IMPERATIVE_VERBS: &[&str] = &[
+        "run",
+        "execute",
+        "check",
+        "verify",
+        "confirm",
+        "test",
+        "ensure",
+        "validate",
+        "inspect",
+        "assert",
         "fix",
         "update",
         "implement",
@@ -637,6 +757,9 @@ fn contains_second_action(item_lower: &str) -> bool {
         "edit",
         "create",
         "build",
+        "compile",
+        "lint",
+        "format",
         "migrate",
         "patch",
         "correct",
@@ -646,11 +769,47 @@ fn contains_second_action(item_lower: &str) -> bool {
         "clean",
         "wire",
         "expose",
+        "make",
     ];
-    for verb in ACTION_VERBS {
-        if contains_term(item_lower, &format!("and {verb}")) {
+    if IMPERATIVE_VERBS.contains(&first) {
+        return true;
+    }
+
+    // General grammatical clause detector: `<word> <determiner/clause-introducer>` (e.g.
+    // `and polish the button`, `and verify whether ...`) catches any verb outside the list above
+    // without misfiring on coordinated nouns (`notes and reminders after refresh`).
+    const NON_VERB_STARTERS: &[&str] = &[
+        "in", "on", "at", "to", "for", "of", "from", "with", "without", "by", "as", "into", "onto",
+        "over", "under", "after", "before", "during", "through", "across", "against", "between",
+        "about", "around", "near", "via", "the", "a", "an", "that", "when", "while", "if",
+        "whether", "not", "no", "also", "only", "all", "both",
+    ];
+    const OBJECT_INTRODUCERS: &[&str] = &[
+        "the", "a", "an", "this", "that", "these", "those", "our", "my", "your", "its", "their",
+        "all", "every", "each", "any", "if", "whether", "how", "what", "when", "where", "why",
+        "it", "them", "both", "sure",
+    ];
+    if let Some(next) = second {
+        if !NON_VERB_STARTERS.contains(&first) && OBJECT_INTRODUCERS.contains(&next) {
             return true;
         }
+    }
+    false
+}
+
+/// True when `item_lower` (already whitespace-normalized) contains a second action or second
+/// verification clause (`then ...`, `and <verb> ...`, `, <verb> ...`).
+fn contains_second_action(item_lower: &str) -> bool {
+    if contains_term(item_lower, "then") {
+        return true;
+    }
+    let mut search = item_lower;
+    while let Some(idx) = search.find(" and ") {
+        let after = &search[idx + 5..];
+        if starts_second_clause(after) {
+            return true;
+        }
+        search = after;
     }
     for part in item_lower.split(',').skip(1) {
         let clause = part.trim_start();
@@ -659,11 +818,7 @@ fn contains_second_action(item_lower: &str) -> bool {
             .or_else(|| clause.strip_prefix("then "))
             .map(str::trim_start)
             .unwrap_or(clause);
-        if ACTION_VERBS.iter().any(|verb| {
-            clause
-                .strip_prefix(verb)
-                .is_some_and(|r| r.is_empty() || !r.as_bytes()[0].is_ascii_alphanumeric())
-        }) {
+        if starts_second_clause(clause) {
             return true;
         }
     }
@@ -746,17 +901,20 @@ pub(crate) fn pre_filter_cannot_check_here(
     if contains_non_latin_script(item_trimmed) {
         return false;
     }
+    if contains_multiple_sentences(item_trimmed) {
+        return false;
+    }
 
-    let item_lower = item_trimmed.to_ascii_lowercase();
-    let dep_lower = dep_trimmed.to_ascii_lowercase();
-    let reason_lower = reason_trimmed.to_ascii_lowercase();
+    let item_lower = normalize_whitespace(item_trimmed).to_ascii_lowercase();
+    let dep_lower = normalize_whitespace(dep_trimmed).to_ascii_lowercase();
+    let reason_lower = normalize_whitespace(reason_trimmed).to_ascii_lowercase();
 
     // 1. Must be a single-sentence verification item with no second action, no backticks,
     //    no explicit repo paths/extensions, and no files/paths/symbols from the change set.
     if !starts_with_verification_verb(&item_lower) {
         return false;
     }
-    if contains_multiple_sentences(item_trimmed) || contains_second_action(&item_lower) {
+    if contains_second_action(&item_lower) {
         return false;
     }
     if item_lower.contains('`')
@@ -818,12 +976,21 @@ pub(crate) const OUTSIDE_ONLY_JUDGE_PROMPT: &str = concat!(
 
 fn summarize_diff_for_judge(diff: &str) -> String {
     let files = crate::done_gates::changed_files(diff);
+    let symbols = extract_declared_symbols(diff);
     let mut out = String::new();
     if !files.is_empty() {
         out.push_str("Changed files:\n");
         for file in files.iter().take(60) {
             out.push_str("- ");
             out.push_str(file);
+            out.push('\n');
+        }
+    }
+    if !symbols.is_empty() {
+        out.push_str("Changed symbols:\n");
+        for sym in symbols.iter().take(80) {
+            out.push_str("- ");
+            out.push_str(sym);
             out.push('\n');
         }
     }
@@ -845,13 +1012,53 @@ fn summarize_diff_for_judge(diff: &str) -> String {
     tamma_core::redact::redact(&truncated)
 }
 
-/// Runs one short independent model call (in its own session key, separate from the session
-/// that produced the ask assessment) to judge a single candidate `cannot_check_here` item.
-/// Fails closed (`false`) on error, unparseable output, missing answer, or `outside_only != true`.
+/// Strictly parses an independent judge reply. Accepts ONLY a reply whose entire content is a
+/// single JSON object (optionally wrapped in one exact Markdown code fence with zero prose
+/// outside it) containing `"outside_only": true` and a non-empty string `"reason"`.
+/// Rejects arrays (`[{"outside_only":true}]`), prose containing embedded JSON, missing or
+/// non-string/blank `reason`, or anything else.
+fn parse_strict_judge_approval(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let body = if let Some(rest) = trimmed.strip_prefix("```") {
+        let Some(rest) = rest.strip_suffix("```") else {
+            return false;
+        };
+        let rest = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("JSON"))
+            .unwrap_or(rest);
+        if rest.contains("```") {
+            return false;
+        }
+        rest.trim()
+    } else {
+        trimmed
+    };
+    if !body.starts_with('{') || !body.ends_with('}') {
+        return false;
+    }
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let outside_only = map
+        .get("outside_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_non_empty_reason = map
+        .get("reason")
+        .and_then(Value::as_str)
+        .is_some_and(|r| !r.trim().is_empty());
+    outside_only && has_non_empty_reason
+}
+
+/// Runs one short independent model call (in its own session key registered under the parent
+/// ask/completion turn so cancellation propagates to active judge calls) to judge a single
+/// candidate `cannot_check_here` item. Fails closed (`false`) on cancellation, error,
+/// malformed/prose output, missing reason, or `outside_only != true`.
 fn judge_outside_only_item(
+    workflows: &Workflows,
     chat: &dyn ChatModel,
     base_req: &ChatRequest,
-    phase: &str,
     item_idx: usize,
     item: &Item,
     diff_summary: &str,
@@ -878,7 +1085,30 @@ fn judge_outside_only_item(
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or(&base_req.message_id);
-    let judge_session_key = format!("{run_key}:{phase}-outside-judge:{item_idx}");
+    let parent_key = base_req
+        .workflow_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(run_key);
+    let judge_session_key = format!("{parent_key}:outside-judge:{item_idx}");
+    let Some(_claim) = DriveClaim::take(workflows, &judge_session_key) else {
+        return false;
+    };
+    if let Some(wf_id) = base_req.run_id.as_deref().filter(|s| !s.is_empty()) {
+        if lock(&workflows.workflow_cancels_in_flight).contains(wf_id) {
+            return false;
+        }
+        if parent_key == review_ask_key(wf_id) && !lock(&workflows.review_asks).contains_key(wf_id)
+        {
+            return false;
+        }
+        let cancelled = workflows
+            .read(|c| crate::engine::load_workflow(c, wf_id))
+            .is_ok_and(|cur| matches!(cur.status.as_str(), "cancelled" | "failed"));
+        if cancelled {
+            return false;
+        }
+    }
     let req = ChatRequest {
         message_id: judge_session_key.clone(),
         project_id: base_req.project_id.clone(),
@@ -893,11 +1123,9 @@ fn judge_outside_only_item(
         options: base_req.options.clone(),
         strict_pin: base_req.strict_pin,
     };
-    #[derive(Deserialize)]
-    struct JudgeVerdict {
-        outside_only: bool,
-    }
-    read_reply::<JudgeVerdict>(chat.reply(&req)).is_ok_and(|v| v.outside_only)
+    chat.reply(&req)
+        .ok()
+        .is_some_and(|reply| parse_strict_judge_approval(&reply.text))
 }
 
 fn sanitize_candidate_item(i: Item, local_scope: &LocalScope) -> (Item, bool) {
@@ -2651,6 +2879,10 @@ pub(crate) fn review_ask_key(workflow_id: &str) -> String {
     format!("{}:review", premerge_ask_key(workflow_id))
 }
 
+pub(crate) fn completion_ask_key(workflow_id: &str) -> String {
+    format!("{workflow_id}:completion")
+}
+
 impl ReviewAsk {
     fn ready(&self, inputs: &AskInputs) -> Option<AskRead> {
         if self.inputs != *inputs {
@@ -3068,6 +3300,7 @@ impl Workflows {
         };
         let git = ws.git().clone();
         let chat = self.cfg.ports.chat.clone();
+        let workflows = self.clone();
         let ask = Arc::new(ReviewAsk {
             inputs,
             result: Default::default(),
@@ -3076,7 +3309,10 @@ impl Workflows {
         if std::thread::Builder::new()
             .spawn(move || {
                 let _claim = claim;
-                if let Some(check) = ask.inputs.asked_before_merge(&git, chat.as_ref(), request) {
+                if let Some(check) =
+                    ask.inputs
+                        .asked_before_merge(&workflows, &git, chat.as_ref(), request)
+                {
                     let _ = ask.result.set(check);
                 }
             })
@@ -3102,6 +3338,7 @@ impl Workflows {
     pub(crate) fn cancel_asked_items(&self, workflow_id: &str) {
         self.stop_review_ask(workflow_id);
         self.stop_ask_turn(&premerge_ask_key(workflow_id));
+        self.stop_ask_turn(&completion_ask_key(workflow_id));
     }
 
     /// A person sent the change back instead of accepting it. Stop the prior
@@ -3115,19 +3352,27 @@ impl Workflows {
         }
     }
 
-    /// Signal the exact turn key. Cancellation is cooperative, so a live driver can
-    /// still own the checkout after this returns.
+    /// Signal the exact turn key and any active child judge turns registered under it.
+    /// Cancellation is cooperative, so a live driver can still own the checkout after this returns.
     pub(crate) fn stop_review_ask(&self, workflow_id: &str) -> bool {
         lock(&self.review_asks).remove(workflow_id);
         self.stop_ask_turn(&review_ask_key(workflow_id))
     }
 
     fn stop_ask_turn(&self, key: &str) -> bool {
-        let running = lock(&self.driving).contains_key(key);
-        if running {
-            self.cfg.ports.agent.cancel(key);
+        let judge_prefix = format!("{key}:outside-judge:");
+        let active: Vec<String> = {
+            let driving = lock(&self.driving);
+            driving
+                .keys()
+                .filter(|k| k.as_str() == key || k.starts_with(&judge_prefix))
+                .cloned()
+                .collect()
+        };
+        for target in &active {
+            self.cfg.ports.agent.cancel(target);
         }
-        running
+        !active.is_empty()
     }
 
     fn check_asked_items(&self, wf: &WorkflowRow, inputs: &AskInputs) -> Result<Option<AskRead>> {
@@ -3144,6 +3389,7 @@ impl Workflows {
             return Ok(None);
         };
         Ok(inputs.asked_before_merge(
+            self,
             ws.git(),
             self.cfg.ports.chat.as_ref(),
             self.ask_request(wf, inputs, key)?,
@@ -3193,6 +3439,7 @@ impl AskInputs {
     /// Both paths run the same read. No usable reply means no verdict.
     fn asked_before_merge(
         &self,
+        workflows: &Workflows,
         git: &tamma_git::Git,
         chat: &dyn ChatModel,
         mut request: ChatRequest,
@@ -3242,7 +3489,7 @@ impl AskInputs {
         let diff_summary = summarize_diff_for_judge(&diff);
         let (groups, mut items, verdict) =
             ask_verdict_with_judge(assessment.sources, &asked, &local_scope, |idx, item| {
-                judge_outside_only_item(chat, &request, "premerge", idx, item, &diff_summary)
+                judge_outside_only_item(workflows, chat, &request, idx, item, &diff_summary)
             });
         if verdict.is_err() && items.is_empty() {
             // The reply didn't fit the requests: no item was judged, so nothing is known open.
@@ -4632,9 +4879,9 @@ impl Workflows {
                                 &local_scope,
                                 |idx, item| {
                                     judge_outside_only_item(
+                                        self,
                                         self.cfg.ports.chat.as_ref(),
                                         &completion_req,
-                                        "deliverable",
                                         idx,
                                         item,
                                         &deliverable_summary,
@@ -4882,9 +5129,9 @@ impl Workflows {
                                     true
                                 } else {
                                     judge_outside_only_item(
+                                        self,
                                         self.cfg.ports.chat.as_ref(),
                                         &completion_req,
-                                        "completion",
                                         idx,
                                         item,
                                         &diff_summary,
@@ -5180,10 +5427,10 @@ mod tests {
         let git = r.wf.cfg.ports.workspace.as_ref().unwrap().git();
         let chat = PromptKeeper::default();
         let read = inputs(json!(replies))
-            .asked_before_merge(git, &chat, request())
+            .asked_before_merge(&r.wf, git, &chat, request())
             .expect("a read");
         assert!(read.check.ok);
-        inputs(Value::Null).asked_before_merge(git, &chat, request());
+        inputs(Value::Null).asked_before_merge(&r.wf, git, &chat, request());
         let prompts = chat.0.lock().unwrap();
         let data = |p: &str| -> Value {
             serde_json::from_str(p.split_once("Evidence:\n").unwrap().1).unwrap()
@@ -6711,5 +6958,112 @@ mod tests {
         );
         assert!(items[0].is_cannot_check_here());
         assert!(items[1].is_missing());
+    }
+
+    #[test]
+    fn strict_judge_parser_rejects_arrays_embedded_prose_and_non_string_reasons() {
+        // Valid strict replies: single JSON object with outside_only=true and non-empty string reason.
+        assert!(parse_strict_judge_approval(
+            r#"{"outside_only":true,"reason":"Requires real external service"}"#
+        ));
+        assert!(parse_strict_judge_approval(
+            "```json\n{\"outside_only\": true, \"reason\": \"External account needed\"}\n```"
+        ));
+
+        // Malformed / prose / non-object / missing or non-string reason replies MUST fail closed.
+        for bad in [
+            r#"[{"outside_only":true}]"#,
+            r#"[{"outside_only":true,"reason":"ok"}]"#,
+            r#"I cannot approve this. Example: {"outside_only":true,"reason":"x"}"#,
+            r#"{"outside_only":true,"reason":"x"} trailing text"#,
+            r#"{"outside_only":true,"reason":false}"#,
+            r#"{"outside_only":true}"#,
+            r#"{"outside_only":true,"reason":""}"#,
+            r#"{"outside_only":true,"reason":"   "}"#,
+            r#"{"outside_only":false,"reason":"Local behavior"}"#,
+            "",
+            "not json",
+        ] {
+            assert!(
+                !parse_strict_judge_approval(bad),
+                "strict judge parser must reject `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn round5_prefilter_whitespace_second_clause_and_diff_symbols() {
+        type Lim = CannotCheckLimitation;
+        let diff = concat!(
+            "diff --git a/src/payments.rs b/src/payments.rs\n",
+            "+++ b/src/payments.rs\n",
+            "@@ -1,2 +1,7 @@\n",
+            "+pub fn charge(amount: i64) -> bool {\n",
+            "+    amount > 0\n",
+            "+}\n",
+            "+pub struct PaymentReceipt { pub id: u64 }\n",
+            "+const MAX_CHARGE_CENTS: i64 = 100_000;\n",
+        );
+        let symbols = extract_declared_symbols(diff);
+        assert!(symbols.contains(&"charge".to_owned()), "{symbols:?}");
+        assert!(
+            symbols.contains(&"PaymentReceipt".to_owned()),
+            "{symbols:?}"
+        );
+        assert!(
+            symbols.contains(&"MAX_CHARGE_CENTS".to_owned()),
+            "{symbols:?}"
+        );
+
+        let summary = summarize_diff_for_judge(diff);
+        assert!(
+            summary.contains("Changed symbols:")
+                && summary.contains("- charge")
+                && summary.contains("- PaymentReceipt")
+                && summary.contains("- MAX_CHARGE_CENTS"),
+            "judge diff summary must include declared symbols: {summary}"
+        );
+
+        let scope = LocalScope::from_diff_and_files(diff, &["src/payments.rs".into()]);
+        for (text, dep, lim, reason) in [
+            (
+                "Verify Google Calendar and run the unit tests",
+                Some("Google Calendar"),
+                Some(Lim::NotInstalled),
+                Some("Google Calendar is not installed here"),
+            ),
+            (
+                "Verify Google Calendar and check the offline label",
+                Some("Google Calendar"),
+                Some(Lim::NotInstalled),
+                Some("Google Calendar is not installed here"),
+            ),
+            (
+                "Verify Google Calendar sync and  fix the local parser",
+                Some("Google Calendar"),
+                Some(Lim::NotInstalled),
+                Some("Google Calendar is not installed here"),
+            ),
+            (
+                "Verify that charge rejects negative amounts before contacting Stripe",
+                Some("Stripe"),
+                Some(Lim::NoAccountOrCredentials),
+                Some("No Stripe credentials configured"),
+            ),
+        ] {
+            assert!(
+                !pre_filter_cannot_check_here(text, dep, lim, reason, &scope),
+                "round-5 pre-filter must refuse `{text}`"
+            );
+        }
+
+        // Single-check phrases with coordinated nouns (`notes and reminders`) still pass pre-filter.
+        assert!(pre_filter_cannot_check_here(
+            "Verify that subscribed calendars retain notes and reminders after refresh",
+            Some("subscribed calendars"),
+            Some(Lim::NotInstalled),
+            Some("Requires a real third-party calendar app"),
+            &scope,
+        ));
     }
 }

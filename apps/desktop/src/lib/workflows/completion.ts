@@ -85,13 +85,14 @@ export function isCompletionAllDone(completion: RunCompletionItem | null | undef
 
 /**
  * True when all local checks passed and no local items are missing, but one or more asked
- * items were recorded as outside-only checks (`verdict === "done_with_outside_checks"`).
+ * items were recorded as outside-only checks — either under the distinct
+ * `done_with_outside_checks` verdict or in legacy `all_done` records carrying outside checks.
  */
 export function isCompletionDoneWithOutsideChecks(
   completion: RunCompletionItem | null | undefined,
 ): boolean {
   if (!completion) return false;
-  if (completion.verdict !== "done_with_outside_checks") return false;
+  if (completion.verdict !== "done_with_outside_checks" && completion.verdict !== "all_done") return false;
   if (completion.checks.some((c) => !c.ok)) return false;
   if (completion.askedItems.some((item) => !item.done && !isAskedItemCannotCheckHere(item))) return false;
   if ((completion.missingItems?.length ?? 0) > 0) return false;

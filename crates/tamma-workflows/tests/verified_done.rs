@@ -2634,6 +2634,7 @@ enum JudgeBehavior {
     Error,
     Malformed,
     Empty,
+    Raw(&'static str),
 }
 
 #[derive(Debug)]
@@ -2690,6 +2691,7 @@ impl ChatModel for CustomAskChat {
                 }
                 JudgeBehavior::Malformed => "not valid json".to_owned(),
                 JudgeBehavior::Empty => String::new(),
+                JudgeBehavior::Raw(raw) => (*raw).to_owned(),
             };
             return Ok(ChatReply {
                 models: Default::default(),
@@ -2774,8 +2776,10 @@ fn outside_client_item_cannot_check_here_does_not_block_and_uses_distinct_outcom
         JudgeBehavior::Approve,
     ));
     let wf = open_with_chat(&h, chat.clone());
-    h.implementer
-        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[("src/lib.rs", "pub fn publish_feed_entry() {}\n")],
+    );
     h.runner.outcomes(&[false, true, true, true, true]);
 
     let s = start(&h, &wf, &repo, Start::default());
@@ -2785,7 +2789,7 @@ fn outside_client_item_cannot_check_here_does_not_block_and_uses_distinct_outcom
     assert!(
         s["outputs"]["premerge_check"]["guard_version"]
             .as_u64()
-            .is_some_and(|v| v >= 3),
+            .is_some_and(|v| v >= 4),
         "passing premerge_check must persist bumped guard_version: {s}"
     );
     assert_eq!(
@@ -2838,7 +2842,14 @@ fn outside_client_item_cannot_check_here_does_not_block_and_uses_distinct_outcom
         assert!(data["dependency"].is_string(), "{data}");
         assert!(data["limitation"].is_string(), "{data}");
         assert!(data["reason"].is_string(), "{data}");
-        assert!(data["change_diff_summary"].is_string(), "{data}");
+        let diff_summary = data["change_diff_summary"]
+            .as_str()
+            .expect("change_diff_summary string");
+        assert!(
+            diff_summary.contains("Changed symbols:")
+                && diff_summary.contains("- publish_feed_entry"),
+            "judge diff summary must include declared symbols: {diff_summary}"
+        );
     }
 }
 
@@ -3051,6 +3062,63 @@ fn independent_judge_rejects_local_behavior_mismatches_and_fails_closed_on_error
             }),
             JudgeBehavior::Empty,
         ),
+        (
+            json!({
+                "text": "Verify PayPal checkout completes",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "PayPal",
+                "limitation": "no_account_or_credentials",
+                "reason": "PayPal credentials are missing"
+            }),
+            JudgeBehavior::Raw(r#"[{"outside_only":true}]"#),
+        ),
+        (
+            json!({
+                "text": "Verify PayPal checkout completes",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "PayPal",
+                "limitation": "no_account_or_credentials",
+                "reason": "PayPal credentials are missing"
+            }),
+            JudgeBehavior::Raw(
+                r#"I cannot approve this. Example: {"outside_only":true,"reason":"external"}"#,
+            ),
+        ),
+        (
+            json!({
+                "text": "Verify PayPal checkout completes",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "PayPal",
+                "limitation": "no_account_or_credentials",
+                "reason": "PayPal credentials are missing"
+            }),
+            JudgeBehavior::Raw(r#"{"outside_only":true,"reason":false}"#),
+        ),
+        (
+            json!({
+                "text": "Verify PayPal checkout completes",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "PayPal",
+                "limitation": "no_account_or_credentials",
+                "reason": "PayPal credentials are missing"
+            }),
+            JudgeBehavior::Raw(r#"{"outside_only":true}"#),
+        ),
+        (
+            json!({
+                "text": "Verify PayPal checkout completes",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "PayPal",
+                "limitation": "no_account_or_credentials",
+                "reason": "PayPal credentials are missing"
+            }),
+            JudgeBehavior::Raw(r#"{"outside_only":true,"reason":"   "}"#),
+        ),
     ];
 
     for (probe, behavior) in cases {
@@ -3175,7 +3243,47 @@ fn full_workflow_prefilter_refuses_changeset_service_stem_multi_sentence_and_sec
                 "limitation": "production_only",
                 "reason": "I didn't implement this."
             }),
+            json!({
+                "text": "Verify Google Calendar and run the unit tests",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            json!({
+                "text": "Verify Google Calendar and check the offline label",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            json!({
+                "text": "Verify Google Calendar sync and  fix the local parser",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
         ],
+    );
+    // Symbol added in an unrelated file (`src/payments.rs` defining `pub fn charge(...)`) must
+    // still trigger the change-set symbol pre-filter even when the file stem is not `stripe`.
+    assert_prefilter_refuses_probes_without_judge(
+        &[(
+            "src/payments.rs",
+            "pub fn charge(amount: i64) -> bool { amount > 0 }\n",
+        )],
+        &[json!({
+            "text": "Verify that charge rejects negative amounts before contacting Stripe",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Stripe",
+            "limitation": "no_account_or_credentials",
+            "reason": "No Stripe credentials configured"
+        })],
     );
 }
 
@@ -3274,13 +3382,13 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         .expect("implement base_oid")
         .to_owned();
 
-    // Inject a cached passing premerge_check & ask_read from old guard_version 2,
-    // mimicking a persisted workflow record created before the v3 guard tightened.
+    // Inject a cached passing premerge_check & ask_read from old guard_version 3,
+    // mimicking a persisted workflow record created before the v4 guard tightened.
     let stale_premerge = json!({
         "revision": head,
         "base": base_oid,
         "passed": true,
-        "guard_version": 2,
+        "guard_version": 3,
         "failed_checks": [],
         "verification": {},
     });
@@ -3288,7 +3396,7 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         "stage": "before_merge",
         "ask_read": {
             "head": head,
-            "guard_version": 2,
+            "guard_version": 3,
             "asked": ["Fix the bug"],
             "landing_goal": "local_merge",
             "sources": [[{
@@ -3368,4 +3476,118 @@ fn unchecked_local_item_still_blocks_even_when_outside_client_item_is_present() 
         json!(["Reject overlapping booking on DST rollback night"]),
         "{s}"
     );
+}
+
+#[derive(Debug)]
+struct JudgeHeldUntilCancel {
+    agent: Arc<ScriptedAgent>,
+    judge_started: std::sync::mpsc::Sender<String>,
+    release: std::sync::mpsc::Sender<()>,
+    wait: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    cancelled: std::sync::Mutex<Vec<String>>,
+}
+
+impl Agent for JudgeHeldUntilCancel {
+    fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
+        self.agent.run(req)
+    }
+
+    fn cancel(&self, key: &str) {
+        self.cancelled.lock().unwrap().push(key.to_owned());
+        if key.contains(":outside-judge:") {
+            let _ = self.release.send(());
+        }
+    }
+}
+
+impl ChatModel for JudgeHeldUntilCancel {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        if req
+            .prompt
+            .starts_with("Independent outside-verification check.")
+        {
+            let key = req.workflow_id.clone().expect("judge workflow_id key");
+            let _ = self.judge_started.send(key);
+            let _ = self.wait.lock().unwrap().recv_timeout(STEP_WAIT);
+            return Err(PortError::fatal("cancelled"));
+        }
+        if req.prompt.starts_with("Check before merge.") {
+            let (_, raw) = req.prompt.split_once("Evidence:\n").unwrap();
+            let ev: Value = serde_json::from_str(raw).unwrap();
+            let groups: Vec<Value> = ev["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(i, _)| {
+                    if i == 0 {
+                        json!([{
+                            "text": "Verify that subscribed calendars retain notes and reminders after refresh",
+                            "done": false,
+                            "cannot_check_here": true,
+                            "dependency": "subscribed calendars",
+                            "limitation": "not_installed",
+                            "reason": "Requires a real third-party calendar app"
+                        }])
+                    } else {
+                        json!([{"text": "Addressed", "done": true}])
+                    }
+                })
+                .collect();
+            let tasks: Vec<bool> = ev["plan_tasks"]
+                .as_array()
+                .map(|a| vec![true; a.len()])
+                .unwrap_or_default();
+            return Ok(ChatReply {
+                models: Default::default(),
+                text: json!({
+                    "landing_goal": "local_merge",
+                    "sources": groups,
+                    "tasks": tasks,
+                })
+                .to_string(),
+                tool_calls: vec![],
+                provider_instance_id: Some("tamma-chat".into()),
+                output_tokens: 16,
+            });
+        }
+        ClaimsDone.reply(req)
+    }
+}
+
+#[test]
+fn cancelling_run_cancels_active_outside_judge_call() {
+    let (h, repo) = sort_run();
+    let (judge_started_tx, judge_started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = Arc::new(JudgeHeldUntilCancel {
+        agent: h.agent.clone(),
+        judge_started: judge_started_tx,
+        release: release_tx,
+        wait: release_rx.into(),
+        cancelled: Default::default(),
+    });
+    let mut cfg = h.config();
+    cfg.ports.agent = holder.clone();
+    cfg.ports.chat = holder.clone();
+    let wf = open_with_config(&h, cfg);
+
+    // Pause on exact-string escalation while background review-ask enters the outside judge.
+    let id = wait_for_formula(&h, &wf, &repo);
+    let judge_key = judge_started_rx
+        .recv_timeout(STEP_WAIT)
+        .expect("background review ask must reach active outside judge");
+    assert!(
+        judge_key.contains(":premerge-ask:review:outside-judge:0"),
+        "unexpected judge key: {judge_key}"
+    );
+
+    wf.workflow_cancel(json!({"workflow_id": id}), "local:test")
+        .unwrap();
+    let cancelled = holder.cancelled.lock().unwrap().clone();
+    assert!(
+        cancelled.iter().any(|k| k == &judge_key),
+        "cancelling the run must signal the active judge key `{judge_key}`, got {cancelled:?}"
+    );
+    assert_eq!(status(&wf, &id)["status"], "cancelled");
 }

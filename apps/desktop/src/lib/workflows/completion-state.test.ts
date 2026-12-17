@@ -90,8 +90,17 @@ it("rejects whitespace-only cannot_check_here reasons in shared UI eligibility c
     askedItems: [validReasonItem],
   };
   expect(isCompletionAllDone(reportWithValid)).toBe(false);
-  expect(isCompletionAllDone({ ...finished, askedItems: [validReasonItem] })).toBe(false);
   expect(isCompletionDoneWithOutsideChecks(reportWithValid)).toBe(true);
+
+  // Legacy `all_done` events that contain outside checks are treated as finished with outside
+  // checks rather than falling back to unfinished.
+  const legacyAllDoneWithOutside: RunCompletionItem = {
+    ...finished,
+    verdict: "all_done",
+    askedItems: [validReasonItem],
+  };
+  expect(isCompletionAllDone(legacyAllDoneWithOutside)).toBe(false);
+  expect(isCompletionDoneWithOutsideChecks(legacyAllDoneWithOutside)).toBe(true);
 });
 
 it("says a step stopped for a weaker model in the person's language, not the hub's words", () => {

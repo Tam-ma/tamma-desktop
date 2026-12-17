@@ -323,6 +323,56 @@ describe("Tam golden completion stamp", () => {
     ).toBe(1);
     i18n.setLocale("en");
     calDone.unmount();
+
+    // Legacy `all_done` completion events containing outside checks also render as finished
+    // (`done_with_outside_checks`), never as `not_finished` next to a merged summary.
+    daemon.state.projects = [makeProject("legacy-cal", "roombook")];
+    daemon.state.activeProjectId = "legacy-cal";
+    applyStoredEvents(
+      daemon.state,
+      [
+        storedEv(
+          "WORKFLOW.COMPLETION.CHECKED",
+          {
+            workflow_id: "wf-legacy-outside",
+            verdict: "all_done",
+            checks: [{ id: "ask_completed", ok: true }],
+            asked_items: [
+              { text: "Keep calendar UID", done: true },
+              {
+                text: "Verify in Apple Calendar",
+                done: false,
+                cannot_check_here: true,
+                reason: "Apple Calendar is not installed here",
+              },
+            ],
+            cannot_check_here: [
+              {
+                text: "Verify in Apple Calendar",
+                reason: "Apple Calendar is not installed here",
+              },
+            ],
+            missing_items: [],
+            summary: "Merged into main · 2 of 2 checks passing",
+            next_step: null,
+          },
+          [{ key: "projectId", value: "legacy-cal" }],
+        ),
+      ],
+      false,
+      [],
+    );
+    const legacyDone = render(OrcThread);
+    const legacyCard = screen.getByTestId("run-completion-card");
+    expect(legacyCard).toHaveAttribute("data-verdict", "done_with_outside_checks");
+    expect(within(legacyCard).queryByTestId("completion-not-finished")).not.toBeInTheDocument();
+    expect(within(legacyCard).getByTestId("completion-done-outside-checks")).toHaveTextContent(
+      "Done — outside checks remain",
+    );
+    expect(within(legacyCard).getByTestId("completion-cannot-check-here")).toHaveTextContent(
+      "Can't be checked here: Verify in Apple Calendar (Apple Calendar is not installed here)",
+    );
+    legacyDone.unmount();
   });
 
   it("uses the exact same Arabic stamp art in English and Arabic with localized label and tooltip", async () => {
