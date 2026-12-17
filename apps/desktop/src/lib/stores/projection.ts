@@ -21,6 +21,7 @@ import {
   type AccountStatus,
   type ChatQuotaOffer,
   type CompletionAskedItem,
+  type CompletionCannotCheckHereItem,
   type CompletionCheck,
   type CompletionNextAction,
   type CompletionNextStep,
@@ -2364,6 +2365,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const workflowId = str(p, "workflow_id");
       const verdict = oneOf<CompletionVerdict>(p["verdict"], [
         "all_done",
+        "done_with_outside_checks",
         "not_finished",
         "ready_to_merge",
       ] as const);
@@ -2388,14 +2390,47 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             const text = str(a, "text");
             const done = bool(a, "done");
             if (!text || done === null) return [];
+            const cannotCheckHere = bool(a, "cannot_check_here") === true;
+            const reason = str(a, "reason")?.trim() ?? "";
+            const dependency = str(a, "dependency")?.trim() ?? "";
+            const limitation = str(a, "limitation")?.trim() ?? "";
+            if (!done && cannotCheckHere && reason.length > 0) {
+              return [{
+                text,
+                done,
+                cannotCheckHere: true,
+                ...(dependency ? { dependency } : {}),
+                ...(limitation ? { limitation } : {}),
+                reason,
+              }];
+            }
             return [{ text, done }];
+          })
+        : [];
+      const cannotCheckHere: CompletionCannotCheckHereItem[] = Array.isArray(p["cannot_check_here"])
+        ? (p["cannot_check_here"] as unknown[]).flatMap((raw): CompletionCannotCheckHereItem[] => {
+            if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+            const c = raw as Payload;
+            const text = str(c, "text")?.trim() ?? "";
+            const reason = str(c, "reason")?.trim() ?? "";
+            const dependency = str(c, "dependency")?.trim() ?? "";
+            const limitation = str(c, "limitation")?.trim() ?? "";
+            if (!text || !reason) return [];
+            return [{
+              text,
+              ...(dependency ? { dependency } : {}),
+              ...(limitation ? { limitation } : {}),
+              reason,
+            }];
           })
         : [];
       const missingItems: string[] = Array.isArray(p["missing_items"])
         ? (p["missing_items"] as unknown[])
             .filter((raw): raw is string => typeof raw === "string" && raw.trim().length > 0)
             .map((s) => s.trim())
-        : askedItems.filter((item) => !item.done).map((item) => item.text);
+        : askedItems
+            .filter((item) => !item.done && !(item.cannotCheckHere === true && Boolean(item.reason?.trim())))
+            .map((item) => item.text);
       const summary = typeof p["summary"] === "string" ? p["summary"].trim() : "";
       let nextStep: CompletionNextStep | null = null;
       if (p["next_step"] && typeof p["next_step"] === "object" && !Array.isArray(p["next_step"])) {
@@ -2448,6 +2483,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         checks,
         askedItems,
         missingItems,
+        ...(cannotCheckHere.length ? { cannotCheckHere } : {}),
         summary,
         nextStep,
         readyToMerge,

@@ -4886,7 +4886,7 @@ impl Workflows {
                     )?;
                     if changed == 1 {
                         wf_event(tx, "WORKFLOW.RUN.COMPLETED", wf, "completed", json!({"accepted": 0}))?;
-                        crate::orc::run_completed(tx, wf, &now)?;
+                        crate::orc::run_completed(tx, wf, None, &now)?;
                         self.finish_occurrence(tx, wf, "completed", &now)?;
                     }
                     Ok(load_workflow(tx, &wf.workflow_id)?.status)
@@ -4976,7 +4976,9 @@ impl Workflows {
                     return Ok(None);
                 }
                 let check = crate::completion::commit_decision(tx, wf, assessment, &now)?;
-                all_done.set(check["verdict"] == "all_done");
+                all_done.set(crate::completion::is_completed_verdict(
+                    check["verdict"].as_str(),
+                ));
                 if !all_done.get() {
                     // Not verified: the run is not done and waits for the person; it never
                     // reaches `completed`, whatever any agent said.
@@ -4988,7 +4990,10 @@ impl Workflows {
                      WHERE workflow_id = ?1 AND status = 'running' AND generation = ?3",
                     params![wf.workflow_id, now, wf.generation],
                 )?;
-                let mut completed_payload = json!({"accepted": wf.accepted.len()});
+                let mut completed_payload = json!({
+                    "accepted": wf.accepted.len(),
+                    "verdict": check["verdict"],
+                });
                 if check["overridden_checks"]
                     .as_array()
                     .is_some_and(|a| !a.is_empty())
@@ -5002,6 +5007,12 @@ impl Workflows {
                     completed_payload["skipped_due_to_override"] =
                         check["skipped_due_to_override"].clone();
                 }
+                if check["cannot_check_here"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    completed_payload["cannot_check_here"] = check["cannot_check_here"].clone();
+                }
                 wf_event(
                     tx,
                     "WORKFLOW.RUN.COMPLETED",
@@ -5009,7 +5020,12 @@ impl Workflows {
                     "completed",
                     completed_payload,
                 )?;
-                crate::orc::run_completed(tx, wf, &now)?;
+                crate::orc::run_completed(
+                    tx,
+                    wf,
+                    check["cannot_check_here"].as_array().map(Vec::as_slice),
+                    &now,
+                )?;
                 self.finish_occurrence(tx, wf, "completed", &now)?;
                 Ok(Some("completed".into()))
             })?;
@@ -7832,10 +7848,11 @@ impl Workflows {
         wf.status = fresh.status;
         wf.accepted = fresh.accepted;
         wf.stage_index = fresh.stage_index;
-        let checked = wf
-            .outputs
-            .get("premerge_check")
-            .is_some_and(|p| p["revision"] == head && p["passed"] == true);
+        let checked = crate::completion::premerge_check_is_current(
+            wf.outputs.get("premerge_check"),
+            head,
+            None,
+        );
         if !checked {
             if let Some(mut result) = self.premerge_check_for(&wf, change)? {
                 self.add_premerge_ask(&wf, change, &mut result, false)?;
@@ -10171,11 +10188,11 @@ impl Workflows {
             _ => None,
         };
         if !matches!(moved, Some(Err(_)))
-            && wf.outputs.get("premerge_check").is_some_and(|p| {
-                p["revision"] == head
-                    && p["passed"] == true
-                    && checked_base.as_ref().is_none_or(|b| p["base"] == *b)
-            })
+            && crate::completion::premerge_check_is_current(
+                wf.outputs.get("premerge_check"),
+                head,
+                checked_base.as_deref(),
+            )
         {
             return Ok(None);
         }
@@ -10261,6 +10278,7 @@ impl Workflows {
                 "revision": result.revision,
                 "base": checked_base,
                 "passed": true,
+                "guard_version": crate::completion::CANNOT_CHECK_HERE_GUARD_VERSION,
                 "verification": result.wire,
             });
             let mut event_payload = json!({
@@ -10347,6 +10365,9 @@ impl Workflows {
                 // another auto-fix round cannot satisfy mutation testing; escalate once to the
                 // person instead of looping.
                 "exact_strings" => exact_strings_is_fixable(&result.local),
+                // An unreadable pre-merge ask reply names no open items for the implementer to
+                // fix; fail closed to the person instead of spending a blind repair round.
+                "ask_completed" => !c.open.is_empty(),
                 _ => true,
             }
         };

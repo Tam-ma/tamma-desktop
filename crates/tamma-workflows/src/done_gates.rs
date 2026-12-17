@@ -2656,6 +2656,49 @@ pub(crate) fn not_done_message(failed: &[String]) -> String {
     }
 }
 
+/// "Not done: <item(s)>" when `ask_completed` is the sole failing check and missing/open
+/// requested items are named (including Arabic or mixed-language items), instead of showing
+/// the internal check id `ask_completed`. Falls back to [`not_done_message`] otherwise.
+pub(crate) fn not_done_message_for_check(failed: &[String], check: &Value) -> String {
+    if failed.len() == 1 && failed[0] == DoneGate::AskCompleted.id() {
+        let mut items: Vec<String> = check["missing_items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| tamma_core::redact::sanitize(s, 140))
+            .collect();
+        if items.is_empty() {
+            items = failing_checks(check)
+                .into_iter()
+                .filter(|c| c["id"] == DoneGate::AskCompleted.id())
+                .flat_map(|c| {
+                    c["open"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| tamma_core::redact::sanitize(s, 140))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+        }
+        if !items.is_empty() {
+            let shown = if items.len() <= 2 {
+                items.join("; ")
+            } else {
+                format!("{}; {} (+{} more)", items[0], items[1], items.len() - 2)
+            };
+            return format!("Not done: {shown}");
+        }
+    }
+    not_done_message(failed)
+}
+
 /// The open work a completion check failed on, as a repair round's trigger: each failing check
 /// ([`failing_checks`]) with the tasks, requested items or criteria it measured as still open.
 /// Null when any failing check did not measure the work: a failed test command or an
@@ -2792,7 +2835,7 @@ pub(crate) fn hold_advised(
             .is_some_and(|r| r["trigger"] == signature);
     // No plan is the only failure: no repair round can clear it.
     let no_plan = failures.len() == 1 && failures[0]["reason"] == NO_PLAN;
-    let mut message = not_done_message(&failed);
+    let mut message = not_done_message_for_check(&failed, check);
     if repair_stalled {
         message.push_str(" (the same work is still open after the last repair round)");
     }
