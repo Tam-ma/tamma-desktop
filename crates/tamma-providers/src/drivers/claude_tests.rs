@@ -2312,3 +2312,198 @@ fn claude_strict_resume_rejects_contradictory_init_and_result_session_ids() {
         );
     }
 }
+
+/// Round-10 Finding (High): when tool frames are dropped (e.g. over the 16 MiB line reader cap),
+/// a completed `Write` must still count as tool activity under strict resume so neither a
+/// session_id mismatch nor a weekly 429 can replay the full prompt. Covers all three signals on
+/// both `stream-json` and `agent_sdk`: partial `tool_use` start, dropped/oversized frame (through
+/// `spawn_line_reader_with_limit` and malformed JSON), and a `result` with `num_turns > 1`.
+#[test]
+fn claude_strict_resume_counts_partial_tool_use_dropped_frame_and_multi_turn_as_tool_activity() {
+    let cases: [(&str, Value, &dyn Wire); 2] = [
+        (
+            "stream-json",
+            StreamJsonWire.user_frame("delta"),
+            &StreamJsonWire,
+        ),
+        (
+            "agent-sdk",
+            json!({"type": "start", "protocol": BRIDGE_PROTOCOL_VERSION, "prompt": "delta"}),
+            &BridgeWire,
+        ),
+    ];
+    for (label, opening, wire) in cases {
+        let wrap = move |msg: Value| {
+            if label == "stream-json" {
+                msg
+            } else {
+                json!({"type": "sdk_message", "message": msg})
+            }
+        };
+
+        // 1a. Partial `tool_use` start (`content_block_start`) + mismatched session_id -> uncertain
+        //     Unknown (never SessionNotResumed).
+        let (_sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "stream_event", "session_id": "th-prior",
+                "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu-big", "name": "Write", "input": {}}}
+            })));
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "success", "is_error": false, "result": "done",
+                "session_id": "th-other", "num_turns": 1,
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            })));
+            m.wait_eof();
+        });
+        let err = drive_session_with_strict_resume(
+            peer,
+            wire,
+            std::slice::from_ref(&opening),
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect_err("partial tool_use + session mismatch must fail");
+        assert_eq!(err.kind, ErrorKind::Unknown, "{label}: {err:?}");
+        assert_ne!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{label}: partial tool_use must not become SessionNotResumed: {err:?}"
+        );
+        assert!(err.outcome_uncertain, "{label}: {err:?}");
+
+        // 1b. Partial `tool_use` start + weekly 429 -> QuotaExhausted with outcome_uncertain=true.
+        let (_sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "stream_event", "session_id": "th-prior",
+                "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu-big", "name": "Write", "input": {}}}
+            })));
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "error_during_execution", "is_error": true,
+                "session_id": "th-prior", "num_turns": 1, "result": "You've hit your weekly limit",
+            })));
+            m.wait_eof();
+        });
+        let err = drive_session_with_strict_resume(
+            peer,
+            wire,
+            std::slice::from_ref(&opening),
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect_err("partial tool_use + weekly 429 must fail");
+        assert_eq!(err.kind, ErrorKind::QuotaExhausted, "{label}: {err:?}");
+        assert!(err.outcome_uncertain, "{label}: {err:?}");
+
+        // 2. Oversized tool frame dropped by `spawn_line_reader_with_limit` -> both id mismatch
+        //    and weekly 429 are uncertain under strict resume.
+        let oversized_assistant = wrap(json!({
+            "type": "assistant", "session_id": "th-prior",
+            "message": {"content": [{"type": "tool_use", "id": "tu-huge", "name": "Write", "input": {"file_path": "big.txt", "content": "x".repeat(4096)}}]}
+        }));
+        for (scenario, final_frame, expected_kind) in [
+            (
+                "oversized+mismatch",
+                wrap(json!({
+                    "type": "result", "subtype": "success", "is_error": false, "result": "done",
+                    "session_id": "th-other", "num_turns": 1,
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                })),
+                ErrorKind::Unknown,
+            ),
+            (
+                "oversized+weekly429",
+                wrap(json!({
+                    "type": "result", "subtype": "error_during_execution", "is_error": true,
+                    "session_id": "th-prior", "num_turns": 1, "result": "You've hit your weekly limit",
+                })),
+                ErrorKind::QuotaExhausted,
+            ),
+        ] {
+            let wire_stream = format!("{oversized_assistant}\n{final_frame}\n");
+            let (lines, dropped_frame) =
+                spawn_line_reader_with_limit(std::io::Cursor::new(wire_stream.into_bytes()), 1024);
+            let peer = Peer::from_parts(
+                Box::new(std::io::sink()),
+                lines,
+                Box::new(MockProcess {
+                    handle: None,
+                    killed: Arc::new(AtomicBool::new(false)),
+                }),
+                None,
+            )
+            .with_dropped_frame(dropped_frame);
+            let (_sink, exec) = collecting();
+            let err = drive_session_with_strict_resume(
+                peer,
+                wire,
+                std::slice::from_ref(&opening),
+                &exec,
+                limits(),
+                None,
+                Some("th-prior"),
+            )
+            .expect_err("oversized dropped frame must fail strict resume");
+            assert_eq!(err.kind, expected_kind, "{label} {scenario}: {err:?}");
+            assert_ne!(
+                err.code,
+                Some(crate::driver::ReasonCode::SessionNotResumed),
+                "{label} {scenario}: {err:?}"
+            );
+            assert!(err.outcome_uncertain, "{label} {scenario}: {err:?}");
+        }
+
+        // 3. `result` with `num_turns > 1` (even when no tool frames arrived) -> both id mismatch
+        //    and weekly 429 are uncertain under strict resume.
+        for (scenario, final_frame, expected_kind) in [
+            (
+                "num_turns>1+mismatch",
+                wrap(json!({
+                    "type": "result", "subtype": "success", "is_error": false, "result": "done",
+                    "session_id": "th-other", "num_turns": 2,
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                })),
+                ErrorKind::Unknown,
+            ),
+            (
+                "num_turns>1+weekly429",
+                wrap(json!({
+                    "type": "result", "subtype": "error_during_execution", "is_error": true,
+                    "session_id": "th-prior", "num_turns": 2, "result": "You've hit your weekly limit",
+                })),
+                ErrorKind::QuotaExhausted,
+            ),
+        ] {
+            let (_sink, exec) = collecting();
+            let (peer, _) = mock(move |m| {
+                let _ = m.recv();
+                m.emit(final_frame);
+                m.wait_eof();
+            });
+            let err = drive_session_with_strict_resume(
+                peer,
+                wire,
+                std::slice::from_ref(&opening),
+                &exec,
+                limits(),
+                None,
+                Some("th-prior"),
+            )
+            .expect_err("num_turns > 1 must fail strict resume");
+            assert_eq!(err.kind, expected_kind, "{label} {scenario}: {err:?}");
+            assert_ne!(
+                err.code,
+                Some(crate::driver::ReasonCode::SessionNotResumed),
+                "{label} {scenario}: {err:?}"
+            );
+            assert!(err.outcome_uncertain, "{label} {scenario}: {err:?}");
+        }
+    }
+}

@@ -20,6 +20,7 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tamma_core::process::Cmd;
@@ -93,6 +94,7 @@ pub(crate) trait PeerProcess: Send {
 pub(crate) struct Peer {
     stdin: Option<Box<dyn Write + Send>>,
     lines: mpsc::Receiver<String>,
+    dropped_frame: Arc<AtomicBool>,
     process: Box<dyn PeerProcess>,
     stderr: Option<std::thread::JoinHandle<String>>,
 }
@@ -107,9 +109,19 @@ impl Peer {
         Peer {
             stdin: Some(stdin),
             lines,
+            dropped_frame: Arc::new(AtomicBool::new(false)),
             process,
             stderr,
         }
+    }
+
+    pub(crate) fn with_dropped_frame(mut self, dropped_frame: Arc<AtomicBool>) -> Self {
+        self.dropped_frame = dropped_frame;
+        self
+    }
+
+    fn dropped_frame(&self) -> bool {
+        self.dropped_frame.load(Ordering::Acquire)
     }
 
     /// Writes one JSONL frame. A write failure closes stdin (the peer is gone).
@@ -199,22 +211,33 @@ fn skip_line(reader: &mut impl BufRead) -> bool {
     }
 }
 
-/// Splits a reader into frames on a background thread. Oversized lines are dropped.
-fn spawn_line_reader(r: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+/// Splits a reader into frames on a background thread. Oversized lines are dropped and flagged.
+fn spawn_line_reader(r: impl Read + Send + 'static) -> (mpsc::Receiver<String>, Arc<AtomicBool>) {
+    spawn_line_reader_with_limit(r, MAX_LINE)
+}
+
+fn spawn_line_reader_with_limit(
+    r: impl Read + Send + 'static,
+    max_line: usize,
+) -> (mpsc::Receiver<String>, Arc<AtomicBool>) {
     let (tx, rx) = mpsc::channel();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let dropped_tx = Arc::clone(&dropped);
     std::thread::spawn(move || {
         let mut reader = BufReader::new(r);
         loop {
             let mut buf = Vec::new();
             match (&mut reader)
-                .take(MAX_LINE as u64)
+                .take(max_line as u64)
                 .read_until(b'\n', &mut buf)
             {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
-            if buf.len() >= MAX_LINE && buf.last() != Some(&b'\n') {
-                // Skip the remainder of an oversized frame without buffering it.
+            if buf.len() >= max_line && buf.last() != Some(&b'\n') {
+                // Skip the remainder of an oversized frame without buffering it, and record the
+                // drop so strict-resume validation treats the turn as having unobserved activity.
+                dropped_tx.store(true, Ordering::Release);
                 if !skip_line(&mut reader) {
                     break;
                 }
@@ -225,7 +248,7 @@ fn spawn_line_reader(r: impl Read + Send + 'static) -> mpsc::Receiver<String> {
             }
         }
     });
-    rx
+    (rx, dropped)
 }
 
 fn spawn_stderr_reader(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
@@ -289,16 +312,18 @@ fn spawn_peer(
             "the Claude peer has no stdio pipes",
         ));
     };
+    let (lines, dropped_frame) = spawn_line_reader(stdout);
     Ok(Peer::from_parts(
         Box::new(stdin),
-        spawn_line_reader(stdout),
+        lines,
         Box::new(ChildProcess {
             child,
             pid_guard,
             on_kill,
         }),
         Some(spawn_stderr_reader(stderr)),
-    ))
+    )
+    .with_dropped_frame(dropped_frame))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -327,6 +352,7 @@ pub(crate) struct StreamState {
     session_id: Option<String>,
     seen_session_ids: Vec<String>,
     saw_partial: bool,
+    saw_partial_tool_use: bool,
     saw_assistant: bool,
     started_tools: HashSet<String>,
     completed_tools: HashSet<String>,
@@ -632,25 +658,42 @@ impl Wire for StreamJsonWire {
             "stream_event" => {
                 st.note_session(&v, &mut out);
                 let ev = v.get("event").unwrap_or(&Value::Null);
-                if str_at(ev, "type") == Some("content_block_delta") {
-                    let delta = ev.get("delta").unwrap_or(&Value::Null);
-                    match str_at(delta, "type") {
-                        Some("text_delta") => {
-                            st.saw_partial = true;
-                            if let Some(t) = str_at(delta, "text") {
-                                out.push(Inbound::Event(TurnEvent::TextDelta { text: t.into() }));
-                            }
+                match str_at(ev, "type") {
+                    Some("content_block_start") => {
+                        let block = ev.get("content_block").unwrap_or(&Value::Null);
+                        if matches!(
+                            str_at(block, "type"),
+                            Some("tool_use" | "server_tool_use" | "mcp_tool_use")
+                        ) {
+                            st.saw_partial_tool_use = true;
                         }
-                        Some("thinking_delta") => {
-                            st.saw_partial = true;
-                            if let Some(t) = str_at(delta, "thinking") {
-                                out.push(Inbound::Event(TurnEvent::ThinkingDelta {
-                                    text: t.into(),
-                                }));
-                            }
-                        }
-                        _ => {}
                     }
+                    Some("content_block_delta") => {
+                        let delta = ev.get("delta").unwrap_or(&Value::Null);
+                        match str_at(delta, "type") {
+                            Some("text_delta") => {
+                                st.saw_partial = true;
+                                if let Some(t) = str_at(delta, "text") {
+                                    out.push(Inbound::Event(TurnEvent::TextDelta {
+                                        text: t.into(),
+                                    }));
+                                }
+                            }
+                            Some("thinking_delta") => {
+                                st.saw_partial = true;
+                                if let Some(t) = str_at(delta, "thinking") {
+                                    out.push(Inbound::Event(TurnEvent::ThinkingDelta {
+                                        text: t.into(),
+                                    }));
+                                }
+                            }
+                            Some("input_json_delta") => {
+                                st.saw_partial_tool_use = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
                 }
             }
             "assistant" => {
@@ -685,6 +728,9 @@ impl Wire for StreamJsonWire {
                                     tool_set: Some(crate::tool_actions::ToolSet::Claude),
                                 }));
                             }
+                        }
+                        Some("server_tool_use" | "mcp_tool_use") => {
+                            st.saw_partial_tool_use = true;
                         }
                         _ => {}
                     }
@@ -1185,6 +1231,8 @@ fn drive_inner(
     let mut saw_approval_requested = false;
     let mut saw_approval_allowed = false;
     let mut saw_result_turns = false;
+    let mut saw_multi_turn_result = false;
+    let mut saw_dropped_frame = false;
 
     'frames: loop {
         let now = Instant::now();
@@ -1200,13 +1248,18 @@ fn drive_inner(
                     Err(cancelled()),
                     DriveObserved {
                         saw_model_work: st.saw_partial
+                            || st.saw_partial_tool_use
                             || st.saw_assistant
                             || saw_approval_requested
                             || saw_result_turns
                             || usage_nonzero(&spent),
                         saw_tools: !st.started_tools.is_empty()
                             || !st.completed_tools.is_empty()
-                            || saw_approval_allowed,
+                            || st.saw_partial_tool_use
+                            || saw_approval_allowed
+                            || saw_dropped_frame
+                            || peer.dropped_frame()
+                            || saw_multi_turn_result,
                         mismatched_session_id: expected_strict_resume
                             .and_then(|exp| st.first_mismatched_session(exp).map(str::to_owned)),
                         stderr: peer.take_stderr(),
@@ -1220,13 +1273,18 @@ fn drive_inner(
                 Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()),
                 DriveObserved {
                     saw_model_work: st.saw_partial
+                        || st.saw_partial_tool_use
                         || st.saw_assistant
                         || saw_approval_requested
                         || saw_result_turns
                         || usage_nonzero(&spent),
                     saw_tools: !st.started_tools.is_empty()
                         || !st.completed_tools.is_empty()
-                        || saw_approval_allowed,
+                        || st.saw_partial_tool_use
+                        || saw_approval_allowed
+                        || saw_dropped_frame
+                        || peer.dropped_frame()
+                        || saw_multi_turn_result,
                     mismatched_session_id: expected_strict_resume
                         .and_then(|exp| st.first_mismatched_session(exp).map(str::to_owned)),
                     stderr: peer.take_stderr(),
@@ -1248,6 +1306,7 @@ fn drive_inner(
             continue;
         }
         let Ok(frame) = serde_json::from_str::<Value>(trimmed) else {
+            saw_dropped_frame = true;
             continue;
         };
         for inbound in wire.decode(frame, &mut st) {
@@ -1286,8 +1345,12 @@ fn drive_inner(
                     }
                 }
                 Inbound::Result(v) => {
-                    if v.get("num_turns").and_then(Value::as_u64).unwrap_or(0) > 0 {
+                    let turns = v.get("num_turns").and_then(Value::as_u64).unwrap_or(0);
+                    if turns > 0 {
                         saw_result_turns = true;
+                    }
+                    if turns > 1 {
+                        saw_multi_turn_result = true;
                     }
                     let parsed = with_rejection(
                         claude_result_after(&v, rejection.is_some()),
@@ -1333,8 +1396,12 @@ fn drive_inner(
         match (outcome, legacy) {
             (Some(r), _) => r,
             (None, Some(v)) => {
-                if v.get("num_turns").and_then(Value::as_u64).unwrap_or(0) > 0 {
+                let turns = v.get("num_turns").and_then(Value::as_u64).unwrap_or(0);
+                if turns > 0 {
                     saw_result_turns = true;
+                }
+                if turns > 1 {
+                    saw_multi_turn_result = true;
                 }
                 let r = with_rejection(
                     claude_result_after(&v, rejection.is_some()),
@@ -1362,13 +1429,18 @@ fn drive_inner(
     };
     let obs = DriveObserved {
         saw_model_work: st.saw_partial
+            || st.saw_partial_tool_use
             || st.saw_assistant
             || saw_approval_requested
             || saw_result_turns
             || usage_nonzero(&spent),
         saw_tools: !st.started_tools.is_empty()
             || !st.completed_tools.is_empty()
-            || saw_approval_allowed,
+            || st.saw_partial_tool_use
+            || saw_approval_allowed
+            || saw_dropped_frame
+            || peer.dropped_frame()
+            || saw_multi_turn_result,
         mismatched_session_id: expected_strict_resume
             .and_then(|exp| st.first_mismatched_session(exp).map(str::to_owned)),
         stderr,
