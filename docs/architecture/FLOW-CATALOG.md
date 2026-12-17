@@ -55,6 +55,7 @@ flowchart LR
 3. **Zero source code on the wire:** Every receipt struct uses `deny_unknown_fields` and carries only closed enums, booleans, counts, numeric metrics, or SHA-256 digests—never source code, paths, diffs, or secrets.
 4. **Flow choice never picks a model (Owner Rule 3):** Jev `P3` model sizing (`hub/model_size.rs`) is removed unconditionally. Every AI turn resolves its model strictly through its canonical `role` in D13 `ModelRoutingConfig`.
 5. **Orchestrator role (Owner Rule 10, verbatim):** *"to understand the orch role, its to stand in for the user, so its not to do the agents work"*.
+6. **Concurrent orchestrator flows via sub-threads (Owner Rule 11, verbatim):** *"now one thing, the orch should be able to handle multiple flows at the same time, so each flow triggered by orch is a sub thread, now this is not for nested flows"*.
 
 ---
 
@@ -82,6 +83,18 @@ Every other code-first `WorkflowBase` subclass—including `GitCommitPushWorkflo
 - **Dynamic registry:** Replace the 7-entry static `RootWorkflows` dictionary (`BrainCellBridgeService.cs:130-139`) with `BrainCellFlowRegistry` validated against `flow-catalog.v1.json`.
 - **Two-phase `release` (`prepare` vs. `publish`):** Split `ReleaseWorkflow.cs:48-50` into `prepare` (blockers → semver → notes/changelog → release PR merged with **auto-deploy suppressed**; zero tags, platform releases, or deploys) and `publish` (gate → tag + platform release → `artifact-publish` → single `deployment-pipeline` → announce). `release-train` runs `release(prepare)` for all repos → **joint human go/no-go gate** → runs `release(publish)` in dependency order **only if approved** (rejection produces zero tags, releases, or deploys; approval runs exactly one deploy per repo). `hotfix` similarly calls `release(prepare)` → gate → `release(publish)` with no duplicate downstream deploy.
 - **Env-scoped smoke failure recovery:** In `deployment-pipeline`, smoke failure in a non-prod environment (`dev`, `qa`, `uat`, `staging`) runs an **env-scoped revert** (`deploy.rollback.nonprod` (80), Helm/compose rollback in that env only—never invoking prod `emergency-rollback`). Smoke failure in **prod** opens `emergency-rollback`, which **always** requires mandatory human approval (`deploy.rollback.production` (101), `EmergencyRollbackWorkflow.cs:43-48`).
+
+### 2.3 Concurrent Orchestrator Flows & Sub-Threads (`D15-6b`)
+
+Per Owner Rule 11 (*"now one thing, the orch should be able to handle multiple flows at the same time, so each flow triggered by orch is a sub thread, now this is not for nested flows"*):
+
+- **Top-level flows started by the orchestrator:** Each flow the orchestrator starts gets its **own sub-thread** and can run concurrently beside other active flows in the same project. The main project thread (`orc:<project>`) remains the user's conversation with the orchestrator.
+- **Nested flows:** Any flow started **inside** another running flow (e.g., `work` calling `requirements`, `plan`, `coding`, `debug`, `ui-test`; or `release` calling `artifact-publish` and `deployment-pipeline`) runs inside its **parent flow's sub-thread** and does **not** spawn a new sub-thread.
+- **Current conflicts on `origin/main` (gaps fixed in Wave 1 `D15-6b`):**
+  1. `crates/tamma-workflows/src/orc.rs:2394-2408` refuses a second flow (`WORKFLOW.START.REQUIREMENTS_OPEN`) while the project's requirements run is open; only the person's explicit `new_request` starts separate work.
+  2. `crates/tamma-workflows/src/requirements/driver.rs:99-101` (used at `orc.rs:2399`) places the requirements run in the main project thread `orc:<project>` instead of a sub-thread.
+  3. `crates/tamma-workflows/src/orc/subthreads.rs:575` caps background side threads (`MAX_LIVE_SIDE_QUESTS`) at **4** per project.
+- **Parallel-flow cap (open in D-9):** Whether to enforce a cap on concurrent flow sub-threads (and what that cap should be) is left open in **D-9** for the owner to decide.
 
 ---
 

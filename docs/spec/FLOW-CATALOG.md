@@ -1,6 +1,6 @@
 # Engineer Flow Catalog — Product Specification
 
-**Status:** Draft (Tier nesting `Local < Lite < Full`, tiered roles, orchestrator role rule, Wave 0 triage roles, team split, Jev flow-only rule, and Lawh review gate decided; 8 decisions open in Lawh)  
+**Status:** Draft (Tier nesting `Local < Lite < Full`, tiered roles, orchestrator role rule, concurrent sub-thread rule, actions-per-role rule, Wave 0 triage roles, team split, Jev flow-only rule, and Lawh review gate decided; 9 decisions open in Lawh)  
 **Date:** 2026-12-17  
 **Epic:** D15  
 **Repos:** `Tam-ma/tamma-desktop` (Desktop), `Tam-ma/tamma` (`apps/tamma-elsa`, Brain/Elsa), `Tam-ma/tamma-brain` (Gateway & Lite packs)  
@@ -10,7 +10,7 @@
 
 ## 1. Purpose and Owner Rules
 
-This spec defines **119 engineering jobs** across 6 areas, fixes broken role assignments starting with `triage` (Wave 0), and follows ten approved owner rules:
+This spec defines **119 engineering jobs** across 6 areas, fixes broken role assignments starting with `triage` (Wave 0), and follows eleven approved owner rules:
 
 1. **Zero hardcoded flow logic in Desktop (Full mode).** Brain (Elsa) alone owns which flow runs, forks, triggers, steps, gates, retries, and verdicts. Desktop runs steps locally, enforces execution-safety limits, and reports facts only—never source code, file paths, or secrets ([PR #856](https://github.com/Tam-ma/tamma-desktop/pull/856)).
 2. **Narration, Stop, Intervene, Insist-never-force, and Interruption follow-up on every tier.** The orchestrator narrates flow start and every step across Local, Lite, and Full. The user can stop or intervene at any time. Important steps explain the risk and may insist, but never force. Any stop, cancel, or skip is saved as an event and followed up later—never auto-resumed (even if a related escalation resolves).
@@ -25,6 +25,7 @@ This spec defines **119 engineering jobs** across 6 areas, fixes broken role ass
 8. **Owner review gate in Lawh (Wave 7).** Every job is reviewed one at a time in Lawh with all its tier versions shown side by side alongside a real run for each version (*"part of reviewing flows and roles for all tiers, actions need to be considered for these flows and roles"*). **Each job counts as done once its own Lawh item is approved** (covering all its tier versions). All 119 approved is the Epic D15 exit condition.
 9. **Open choices go to Lawh as explained decisions.** Each states the problem, a concrete example, what each option does, and a recommended pick.
 10. **Orchestrator role (owner rule, verbatim):** *"to understand the orch role, its to stand in for the user, so its not to do the agents work"*. The orchestrator stands in for the person, and the automation level decides when it escalates to the person (owner: *"orch is you, what decides to escalate is automation level"*).
+11. **Concurrent orchestrator flows via sub-threads (owner rule, verbatim):** *"now one thing, the orch should be able to handle multiple flows at the same time, so each flow triggered by orch is a sub thread, now this is not for nested flows"*. (Any cap on parallel flow sub-threads is open in **D-9**.)
 
 ### Re-Verification Against Current `main` (2026-12-17)
 
@@ -64,6 +65,7 @@ Settings shows **exactly** the roles used by AI turns in the active tier's flows
 Owner rules (verbatim):
 - *"part of reviewing flows and roles for all tiers, actions need to be considered for these flows and roles"*
 - *"what i am saying, if a dev wants to debug he is allowed to read logs from qa env and maybe even prod if approved, but why would a PO do that?"*
+- *"and these actions can map to  tools   when its an agent orch or others, and if the tool or tool category match the action or not"*
 
 The orchestrator stands in for the person, and the automation level (`effective_level <= dial`) decides when an allowed action escalates to the person (owner: *"orch is you, what decides to escalate is automation level"*). A role's tools come from its allowed actions (§2.3). Every key and shipped level below is verbatim from [`crates/tamma-decide/src/matrix/action-matrix-v2.toml`](../../crates/tamma-decide/src/matrix/action-matrix-v2.toml).
 
@@ -216,44 +218,75 @@ The orchestrator stands in for the person, and the automation level (`effective_
 | `pentester` | `infra.destroy` (101) | `not allowed` | Never destroys cloud infrastructure |
 | `pentester` | `access.change` (101) | `not allowed` | `access-review` files issues for humans; `pentester` never mutates permissions directly |
 
-### 2.3 Action → Tools / Tool Categories Mapping
+### 2.3 Action → Actor, Real Tool / Category & Matrix Match
 
-A role's available tools come strictly from its allowed actions in §2.2. Tool/RPC/MCP matchers and trait groups below come directly from [`crates/tamma-decide/src/matrix/action-matrix-v2.toml`](../../crates/tamma-decide/src/matrix/action-matrix-v2.toml):
+Every action key used in §2.2 and §5 (111 distinct existing keys in [`crates/tamma-decide/src/matrix/action-matrix-v2.toml`](../../crates/tamma-decide/src/matrix/action-matrix-v2.toml)) mapped to its actor (`agent`, `orchestrator`, or `others`: app / scripts / person), real tool or tool category from Desktop code (`orc.rs`, `tools.rs`) and matrix `match` / `command_map` + `app / verb / where`, and whether that tool actually maps to this action key in the matrix (**`matches`**, **`does not match`**, or **`no tool`**):
 
-| Action key (level) | Trait group (`matrix v2`) | Tools / RPCs / MCPs (`match` / code) |
-|---|---|---|
-| `fs.read` (0) | `code-read` | `Read(**)`, `tool(file_read)`, `tool(search_code)`, `mcp(filesystem:read)` |
-| `git.read` (0) | `source-control-read` | `tool(git_operations.read)` (`git status`, `git diff`, `git log`) |
-| `forge.read` (3) | `source-control-read` | `rpc(forge.pr.read)`, `rpc(forge.ci.logs)`, `tool(git_read)`, `mcp(forge:read)` |
-| `tracker.read` (3) | `issue-tracking` | `rpc(tracker.*.list)`, `rpc(tracker.*.read)`, `mcp__tamma__tamma_issue_read`, `mcp(tracker:read)` |
-| `design.read` (3) | `authoring` | `mcp__tamma__tamma_juice_get_account`, `list_models`, `list_generations`, `get_generation`, `mcp(design:read)` |
-| `web.search` (15), `web.fetch` (30) | `code-read` | `WebSearch`, `mcp(search:query)`, `WebFetch(domain:*)`, `mcp(search:fetch)` |
-| `cloud.read.nonprod` (20), `cloud.read.production` (60) | `code-read` | `mcp(cloud:read)` (`list_*`, `get_*`, `describe_*`, `*_logs`) gated by `when: env` |
-| `env.observe.read` (70) | `deploy-control` | Environment log/metric/trace readers (no per-env split yet — see Action-Matrix Gaps) |
-| `fs.write` (25) | `code-write` | `Edit(**)`, `Edit(${run.scratch}/**)`, `tool(file_write)`, `mcp(filesystem:write)` |
-| `fs.write.infra` (40), `fs.write.ci` (70), `fs.write.agent_instructions` (70) | `code-write` | `Edit(**/*.tf)`, `Edit(k8s/**)`, `Edit(helm/**)`, `Edit(.github/workflows/**)`, `Edit(.gitlab-ci.yml)`, `Edit(**/AGENTS.md)`, `Edit(**/CLAUDE.md)` |
-| `git.commit` (30), `repo.commit` (40) | `source-control-write` | `tool(git_operations.write)`, `stage(commit)`, checked commit tool |
-| `git.push` (60), `repo.push` (60) | `source-control-write` | `rpc(git.push)`, `stage(push)`, `mcp(forge:push_files)` |
-| `forge.pr.create` (65), `forge.pr.merge.default` (95) | `source-control-write` | `rpc(forge.pr.create)`, `mcp(forge:create_pull_request)`, `rpc(forge.pr.merge)`, `Bash(gh pr merge:*)` |
-| `forge.pr.review.comment` (65), `forge.pr.review.request_changes` (75), `forge.pr.approve.others` (90) | `external-comms` | `rpc(forge.pr.review)`, `mcp(forge:review)`, `Bash(gh pr review * --approve*)` |
-| `git.tag.push` (85), `git.release.publish` (90) | `source-control-write` | `Bash(git push * --tags*)`, `Bash(gh release create:*)`, `mcp(forge:create_release)` |
-| `tracker.issue.label` (55), `tracker.issue.create` (65), `tracker.doc.publish` (65) | `issue-tracking` / `external-comms` | `api(POST /api/tracker/work-items)`, `mcp(tracker:create)`, `mcp(tracker:update)`, `mcp(tracker:save_document)`, `rpc(connector.publish.apply)` |
-| `test.run` (30), `checks.weaken` (95) | `ci-and-test` / `code-write` | `tool(run_tests)`, `rpc(test.run)`; test-file skip/delete guard |
-| `browser.open.local` (30), `device.simulator.input` (45), `verify.blocking.accept` (101) | `ci-and-test` / `review-and-acceptance` | `tool(browser.open)`, `mcp(browser:navigate)`, `rpc(device.session.*)`, `agent(visual-verify-accept-blocking)` |
-| `deps.add` (55), `deps.upgrade.major` (65) | `command-execution` | Package manager add/upgrade commands (`command_map` for `npm`, `pnpm`, `cargo`, `pip`) |
-| `design.generation.create` (101), `design.generation.share` (95) | `authoring` / `external-comms` | `mcp__tamma__tamma_juice_create_generation`, `share_generation`, `mcp(design:create)`, `mcp(design:share)` |
-| `db.read.local` (20), `db.read.shared` (60), `db.read.production` (90) | `code-read` | `mcp(database:read)` (`query`, `explain`, `list_tables`) gated by `when: db.env` |
-| `db.migrate.local` (50), `db.write.production` (101), `db.migrate.production` (101) | `command-execution` | `mcp(database:schema)`, `mcp(database:write)` (`apply_migration`, `execute_sql`) gated by `when: db.env` |
-| `env.shell` (85), `env.userdata.read` (90) | `command-execution` / `secrets` | Scoped server shell & break-glass aggregate query tools (`server-access`, `user-data-access`) |
-| `deploy.dev` (70), `deploy.qa` (75), `deploy.uat` (80), `deploy.staging` (85), `deploy.production` (101) | `deploy-control` | `stage(deploy.*)`, `mcp(cloud:deploy)`, `Bash(vercel --prod*)`, `Bash(fly deploy*)` |
-| `deploy.rollback.nonprod` (80), `deploy.rollback.production` (101) | `deploy-control` | `stage(rollback)`, `mcp(cloud:rollback)` |
-| `cloud.resource.restart.nonprod` (80), `cloud.resource.restart.production` (101) | `deploy-control` | `mcp(cloud:restart)`, `Bash(kubectl rollout restart:*)` |
-| `infra.apply` (95), `infra.destroy` (101) | `deploy-control` | `Bash(terraform apply:*)`, `Bash(terraform destroy:*)`, `Bash(kubectl apply:*)`, `Bash(kubectl delete:*)`, `Bash(helm upgrade:*)`, `Bash(helm uninstall:*)` |
-| `pkg.publish.private` (90), `pkg.publish.public` (101) | `source-control-write` | `Bash(npm publish*)`, `Bash(cargo publish*)`, `Bash(dotnet nuget push*)`, `Bash(twine upload*)` |
-| `secret.rotate` (101), `access.change` (101) | `secrets` / `platform-automation` | `workflow(rotate-secret)`, `api(* /api/access/*)` |
-| `message.send.team` (85), `message.send.outside` (95) | `external-comms` | `api(POST /api/v1/notifications/slack)`, `api(POST /api/v1/notifications/email)`, `mcp(messaging:send)` |
-| `workflow.start` (25), `workflow.cancel` (25), `schedule.create` (40) | `platform-automation` | `rpc(workflow.start)`, `rpc(workflow.resume)`, `mcp__tamma__tamma_issue_work`, `rpc(schedule.create)`, `mcp__tamma__tamma_wake_schedule` |
-| `doc.accept.findings` (35), `doc.accept.triage_decision` (40), `doc.accept.test_plan` (40), `doc.accept.backlog_ordering` (45), `doc.accept.plan` (45), `doc.accept.review` (45), `doc.accept.acceptance_criteria` (55), `doc.accept.design` (55), `doc.accept.ux_spec` (55), `doc.accept.threat_model` (60), `doc.accept.sprint_plan` (95), `orc.answer.preference` (70), `orc.answer.scope` (90), `agent.ask.person` (101) | `review-and-acceptance` / `planning-and-analysis` | `doc(triage-decision)`, `doc(acceptance-criteria)`, `doc(plan)`, `doc(design)`, `doc(ux-spec)`, `doc(test-plan)`, `doc(review)`, `doc(threat-model)`, `doc(sprint-plan)`, `doc(findings)`, `doc(backlog-ordering)` |
+| Action key (level) | Actor | Real tool / category (`code` & matrix `app / verb / where`) | Matrix match |
+|---|---|---|---|
+| `fs.read` (0) | `agent` | `Read(**)`, `tool(file_read)`, `tool(search_code)`, `mcp(filesystem:read)` · `fs / read / in` | `matches` |
+| `git.read` (0) | `agent`, `orchestrator` | `tool(git_operations.read)` · `git / read / in` | `matches` |
+| `forge.read` (3) | `agent`, `orchestrator` | `rpc(forge.pr.read)`, `rpc(forge.ci.logs)`, `tool(git_read)`, `mcp(forge:read)` · `forge / read / remote` | `matches` |
+| `tracker.read` (3) | `agent`, `orchestrator` | `issue.read` (`tool:issue.read`), `issue.find` (`tool:issue.find`), `rpc(tracker.*.list)`, `rpc(tracker.*.read)`, `mcp(tracker:read)` · `tracker / read / remote` | `matches` |
+| `design.read` (3) | `agent` (`ux_designer`) | `mcp__tamma__tamma_juice_get_account`, `list_models`, `list_generations`, `get_generation`, `mcp(design:read)` · `design / read / remote` | `matches` |
+| `web.search` (15) | `agent` | `WebSearch`, `mcp(search:query)` · `web / read / remote` | `matches` |
+| `web.fetch` (30) | `agent` | `WebFetch(domain:*)`, `mcp(search:fetch)` · `web / read / remote` | `matches` |
+| `cloud.read.nonprod` (20), `cloud.read.production` (60) | `agent` | `mcp(cloud:read)` (`list_*`, `get_*`, `describe_*`, `*_logs`) gated by `when: env` · `cloud / read / remote` | `matches` |
+| `fs.write` (25) | `agent` | `Edit(**)`, `Edit(${run.scratch}/**)`, `tool(file_write)`, `mcp(filesystem:write)` · `fs / write / in` | `matches` |
+| `fs.write.infra` (40), `fs.write.ci` (70), `fs.write.agent_instructions` (70) | `agent` | `Edit(**/*.tf)`, `Edit(k8s/**)`, `Edit(helm/**)`, `Edit(.github/workflows/**)`, `Edit(.gitlab-ci.yml)`, `Edit(**/AGENTS.md)`, `Edit(**/CLAUDE.md)` · `fs / write / in` | `matches` |
+| `git.switch.ref` (20), `git.branch.delete.local` (35) | `agent`, `others` (scripts) | `Bash` git commands via `command_map = true` · `git / write,delete / in` | `matches` |
+| `worktree.create` (20), `worktree.remove.clean` (35) | `orchestrator`, `others` (app) | `rpc(worktree.create)`, `rpc(worktree.remove)` · `git / write,delete / in` | `matches` |
+| `git.commit` (30) | `agent`, `others` (app) | `tool(git_operations.write)`, `stage(commit)` · `git / write / in` | `matches` |
+| `repo.commit` (40), `repo.push` (60), `repo.ignore.add` (80), `repo.untrack` (85), `secret.gitignore.add` (101) | `others` (app flow driver) | App-judged effects via aliases `effect:repo.commit`, `effect:repo.push`, `effect:repo.ignore.add`, `effect:repo.untrack`, `effect:secret.gitignore.add` · `git,fs / write / in,remote` | `matches` |
+| `git.push` (60), `git.branch.create.remote` (60), `git.branch.delete.remote.own_merged` (70) | `agent`, `orchestrator`, `others` (app) | `rpc(git.push)`, `stage(push)`, `mcp(forge:push_files)`, `api(POST/DELETE /api/v1/git/*/branches)`, `mcp(forge:create_branch)` · `git / write,delete / remote` | `matches` |
+| `git.tag.push` (85), `git.release.publish` (90), `git.push.force.shared` (101) | `orchestrator`, `others` (scripts/person) | `Bash(git push * --tags*)`, `Bash(gh release create:*)`, `api(POST /api/v1/git/*/releases)`, `mcp(forge:create_release)`, `Bash(git push * --force*)` · `git,forge / write,delete / remote` | `matches` |
+| `forge.pr.create` (65), `forge.pr.comment` (65), `forge.pr.reviewers.request` (65), `forge.pr.merge.non_default` (80), `forge.pr.merge.default` (95) | `orchestrator`, `agent`, `others` (app) | `rpc(forge.pr.create)`, `rpc(forge.pr.respond)`, `rpc(forge.pr.merge)`, `rpc(stack.merge)`, `stage(open_pull_request)`, `stage(merge)`, `api(POST /api/v1/git/*/pull-requests*)`, `mcp(forge:*)`, `Bash(gh pr merge:*)` · `forge / write / remote` | `matches` |
+| `forge.pr.review.comment` (65), `forge.pr.review.request_changes` (75), `forge.pr.approve.others` (90) | `agent` (`reviewer`), `orchestrator` | `rpc(forge.pr.review)`, `api(POST /api/v1/git/*/pull-requests/*/review-comments)`, `mcp(forge:review)`, `Bash(gh pr review * --approve*)` · `forge / write / remote` | `matches` |
+| `tracker.issue.create` (65), `tracker.doc.publish` (65), `tracker.backlog.apply` (60), `tracker.issue.status` (60), `tracker.iteration.create` (65), `tracker.iteration.update` (60), `tracker.iteration.scope` (70), `tracker.iteration.apply_plan` (70), `tracker.project.create` (65), `tracker.item.archive` (75) | `orchestrator`, `agent`, `others` (SaaS API) | `issue.create` (`tool:issue.create`), `rpc(connector.publish.apply)`, `mcp(tracker:create)`, `mcp(tracker:save_document)`, `mcp(tracker:archive)`, `api(POST/PATCH /api/tracker/*)` · `tracker / write / remote` | `matches` |
+| `test.run` (30), `browser.open.local` (30), `device.simulator.input` (45), `xcode.build` (45), `verify.blocking.accept` (101) | `agent` (`tester`/`developer`) | `tool(run_tests)`, `rpc(test.run)`, `tool(browser.open)`, `mcp(browser:navigate)`, `rpc(device.session.*)`, `command_map` (`xcodebuild`/`simctl`), `agent(visual-verify-accept-blocking)` · `test,browser,device,xcode,tamma / read,write,execute / in,out,tamma` | `matches` |
+| `deps.add` (55) | `agent` (`developer`/`devops`) | Package manager commands via `command_map = true` · `deps / read,write,execute / remote,in` | `matches` |
+| `design.generation.create` (101), `design.generation.share` (95) | `agent` (`ux_designer`) | `mcp__tamma__tamma_juice_create_generation`, `share_generation`, `mcp(design:create)`, `mcp(design:share)` · `design / write / remote` | `matches` |
+| `db.read.local` (20), `db.read.shared` (60), `db.read.production` (90), `db.migrate.local` (50), `db.migrate.shared` (95), `db.migrate.production` (101), `db.write.shared` (95), `db.write.production` (101), `db.drop.shared` (101) | `agent` (`developer`/`sre`/`tester`/`pentester`) | `mcp(database:read)`, `mcp(database:schema)`, `mcp(database:write)`, `mcp(database:drop)` gated by `when: db.env` · `db / read,write,delete / out,remote` | `matches` |
+| `deploy.dev` (70), `deploy.qa` (75), `deploy.uat` (80), `deploy.staging` (85), `deploy.production` (101), `deploy.rollback.nonprod` (80), `deploy.rollback.production` (101) | `agent` (`devops`/`sre`), `others` (flow stage) | `stage(deploy.*)`, `stage(rollback)`, `mcp(cloud:deploy)`, `mcp(cloud:rollback)`, `Bash(vercel --prod*)`, `Bash(fly deploy*)` · `deploy / write / remote` | `matches` |
+| `cloud.resource.restart.nonprod` (80), `cloud.resource.restart.production` (101) | `agent` (`sre`) | `mcp(cloud:restart)`, `Bash(kubectl rollout restart:*)` · `cloud / execute / remote` | `matches` |
+| `infra.apply` (95), `infra.destroy` (101) | `agent` (`devops`) | `Bash(terraform apply:*)`, `Bash(terraform destroy:*)`, `Bash(kubectl apply:*)`, `Bash(kubectl delete:*)`, `Bash(helm upgrade:*)`, `Bash(helm uninstall:*)` · `infra / write,delete / remote` | `matches` |
+| `pkg.publish.private` (90), `pkg.publish.public` (101) | `agent` (`devops`), `others` (CI scripts) | `Bash(npm publish*)`, `Bash(cargo publish*)`, `Bash(dotnet nuget push*)`, `Bash(twine upload*)` · `pkg / write / remote` | `matches` |
+| `secret.rotate` (101), `secret.write` (101), `access.change` (101) | `agent` (`sre`/`devops`), `others` (SaaS workflow/API) | `workflow(rotate-secret)`, `Bash(gh secret set:*)`, `Bash(vercel env add *)`, `mcp(cloud:set_env)`, `api(* /api/access/*)` · `account,forge / write / remote` | `matches` |
+| `message.send.team` (85), `message.send.outside` (95) | `agent` (`tech_writer`), `orchestrator` | `api(POST /api/v1/notifications/slack)`, `api(POST /api/v1/notifications/email)`, `mcp(messaging:send)` · `message / write / remote` | `matches` |
+| `workflow.start` (25), `schedule.create` (40) | `orchestrator`, `others` (app) | `workflow.start` (`platform-task:workflow.control`), `issue.work` (`tool:issue.work`), `wake.schedule` (`tool:wake.schedule`), `rpc(workflow.start)`, `rpc(schedule.create)` · `tamma / execute,write / tamma` | `matches` |
+| `doc.accept.diagnosis` (35), `doc.accept.findings` (35), `doc.accept.prose` (35), `doc.accept.test_plan` (40), `doc.accept.test_spec` (40), `doc.accept.triage_decision` (40), `doc.accept.backlog_ordering` (45), `doc.accept.decomposition` (45), `doc.accept.plan` (45), `doc.accept.review` (45), `doc.accept.acceptance_criteria` (55), `doc.accept.design` (55), `doc.accept.ux_spec` (55), `doc.accept.threat_model` (60), `doc.accept.sprint_plan` (95) | `agent`, `orchestrator`, `others` (person) | `doc(diagnosis)`, `doc(findings)`, `doc(prose)`, `doc(test-plan)`, `doc(test-spec)`, `doc(triage-decision)`, `doc(backlog-ordering)`, `doc(decomposition)`, `doc(plan)`, `doc(review)`, `doc(acceptance-criteria)`, `doc(design)`, `doc(ux-spec)`, `doc(threat-model)`, `doc(sprint-plan)` · `tamma / write / tamma` | `matches` |
+| `workflow.cancel` (25) | `orchestrator` | `orc.rs:905-908` `workflow.cancel` · `tamma / write / tamma` | `does not match` |
+| `orc.answer.preference` (70) | `orchestrator` | `orc.rs:911-915` `workflow.answer` · `orc / write / tamma` | `does not match` |
+| `orc.answer.scope` (90) | `orchestrator` | `orc.rs:911-915` `workflow.answer` · `orc / write / tamma` | `does not match` |
+| `agent.ask.person` (101) | `agent`, `orchestrator` | `orc.rs:917-921` `workflow.ask_person` · `agent / read / in` | `does not match` |
+| `tracker.issue.label` (55) | `orchestrator` | `tools.rs:108-113` / `orc.rs:983-987` `issue.update` (`labels_add`/`labels_remove`) · `tracker / write / remote` | `does not match` |
+| `tracker.issue.comment` (65) | `orchestrator` | `tools.rs:108-113` / `orc.rs:983-987` `issue.update` (`comment`) · `tracker / write / remote` | `does not match` |
+| `checks.weaken` (95) | `agent` (`tester`) | `Edit(**)`, `tool(file_write)` · `fs / write / in` | `does not match` |
+| `deps.upgrade.major` (65) | `agent` (`developer`/`devops`) | `Bash` package manager / `Edit` lockfile · `deps / read,write,execute / remote,in` | `does not match` |
+| `env.observe.read` (70) | `agent` (`sre`/`developer`) | *(no Desktop or agent tool wired; `match = []`, `judged = true`)* · `env / read / remote` | `no tool` |
+| `env.shell` (85) | `agent` (`sre`) | *(no Desktop or agent tool wired; `match = []`, `judged = true`)* · `env / execute / remote` | `no tool` |
+| `env.userdata.read` (90) | `agent` (`developer`) | *(no Desktop or agent tool wired; `match = []`, `judged = true`)* · `env / read / remote` | `no tool` |
+| `env.config.change` (85) | `agent` (`devops`) | *(no Desktop or agent tool wired; `match = []`, `judged = true`)* · `env / write / remote` | `no tool` |
+
+### 2.4 Tool-Action Mismatches & No-Tool Steps
+
+Consolidated list of every **`does not match`** (8 action keys) and **`no tool`** (4 existing action keys + 21 flow steps marked `no action yet` in §5 = 25 no-tool items):
+
+| # | Status | Action key or flow step | Actor & real tool (`code`) | Why it fails to match / has no tool |
+|---|---|---|---|---|
+| 1 | `does not match` | `workflow.cancel` (25) | `orchestrator` · `orc.rs:905-908` `workflow.cancel` | `orc.rs` routes it through `platform-task:workflow.control` → aliases to `workflow.start` (25), not `workflow.cancel` (25) |
+| 2 | `does not match` | `orc.answer.preference` (70) | `orchestrator` · `orc.rs:911-915` `workflow.answer` | `orc.rs` routes it through `platform-task:workflow.control` (`workflow.start` (25)); matrix has `match = []` (`judged = true`) |
+| 3 | `does not match` | `orc.answer.scope` (90) | `orchestrator` · `orc.rs:911-915` `workflow.answer` | `orc.rs` routes it through `platform-task:workflow.control` (`workflow.start` (25)); matrix has `match = []` (`judged = true`) |
+| 4 | `does not match` | `agent.ask.person` (101) | `agent` / `orchestrator` · `orc.rs:917-921` `workflow.ask_person` | `orc.rs` routes it through `platform-task:workflow.control` (`workflow.start` (25)); matrix has `match = []` (`judged = true`) |
+| 5 | `does not match` | `tracker.issue.label` (55) | `orchestrator` · `tools.rs:108-113` `issue.update` | Desktop `issue.update` always checks `tool:issue.update` (`tracker.issue.update` (60)), not `tracker.issue.label` (55) |
+| 6 | `does not match` | `tracker.issue.comment` (65) | `orchestrator` · `tools.rs:108-113` `issue.update` | Desktop `issue.update` checks `tool:issue.update` (`tracker.issue.update` (60)), not `tracker.issue.comment` (65) |
+| 7 | `does not match` | `checks.weaken` (95) | `agent` (`tester`) · `Edit` / `tool(file_write)` | Matrix has `match = []` (`judged = true`); raw `Edit` matches `fs.write` (25) instead of `checks.weaken` (95) |
+| 8 | `does not match` | `deps.upgrade.major` (65) | `agent` (`developer`/`devops`) · `Bash` / `Edit` lockfile | Matrix has `match = []` (`judged = true`); `command_map` matches `deps.add` (55) or `fs.write.lockfile` (45), not `deps.upgrade.major` (65) |
+| 9 | `no tool` | `env.observe.read` (70) | `agent` (`sre`/`developer`) | Matrix has `match = []` (`judged = true`); no Desktop/agent log-reader tool wired |
+| 10 | `no tool` | `env.shell` (85) | `agent` (`sre`) | Matrix has `match = []` (`judged = true`); no Desktop/agent scoped server-shell tool wired |
+| 11 | `no tool` | `env.userdata.read` (90) | `agent` (`developer`) | Matrix has `match = []` (`judged = true`); no Desktop/agent aggregate counts-only query tool wired |
+| 12 | `no tool` | `env.config.change` (85) | `agent` (`devops`) | Matrix has `match = []` (`judged = true`); no Desktop/agent hosting-config tool wired |
+| 13–33 | `no tool` | 21 flow steps marked `no action yet` in §5 (`design-principles` confirm, `golden-update` approve, `coverage-policy` threshold, `load-test` env-gate, `restore-drill` restore-scratch, `flag-rollout` ramp/gate, `runbook` follow gate, `shift-handover` ack, `artifact-publish` retention prune, `hosting` prod apply, `iac-state` locked-apply, `slo-setup` policy, `resilience-test` inject, `oncall-setup` rotation/paging, `host-maintenance` remote patch, `cert-watch` TLS renew, `dns-change` DNS apply, `change-freeze` open/close, `roadmap-planning` accept, `project-charter` accept, `release-train` go/no-go) | `agent` / `orchestrator` / `others` | Neither an action key in `action-matrix-v2.toml` nor a mapped Desktop/agent tool exists yet (detailed in **Action-Matrix Gaps** below) |
 
 ### Legacy Role Mapping (Backward Compatibility)
 
@@ -548,7 +581,7 @@ These **24** gaps (4 per-environment / role-scoping splits + 20 flow-specific de
 
 ---
 
-## 7. Open Decisions for Lawh (8 Decisions)
+## 7. Open Decisions for Lawh (9 Decisions)
 
 #### D-1 · Full `triage` & `split-work` team split mechanics (Full tier only; Lite uses Lite-only team)
 - **Problem:** The owner decided **the team** (replacing `senior_developer`) splits oversized issues in Full `triage` and Full `split-work`. We need to lock who sits on the Full split team and how they propose and agree. Per the owner's rule (*"because its local, and there arn't many roles and the flow is simpler, and because even in full, when agent cant decide or agents panel cant decide it will come to orch to decide, so orch is like jarvis in the movie, its your assistant and stands in your place"*), any tie or lack of agreement goes to `orchestrator` to decide in every option.
@@ -607,6 +640,14 @@ These **24** gaps (4 per-environment / role-scoping splits + 20 flow-specific de
   - **Option A (Recommended — `16 / 39 / 119` jobs; `8 / 9 / 12` roles):** Preserves every current Local flow with zero regression and gives Lite a strong single-repo suite.
   - **Option B (Leaner Local — `15 / 39 / 119`; `7 / 9 / 12` roles):** Move `ux-design` up to Lite so Local stays at 7 roles.
   - **Option C (Leaner Lite — `16 / 24 / 119`; `8 / 9 / 12` roles):** Keep `perf-investigation`, `concurrency`, `backend-test`, `api-migration`, `coverage-audit` in Full.
+
+#### D-9 · Cap on parallel orchestrator flow sub-threads? *(open — no cap decided here)*
+- **Problem:** Under Owner Rule 11 (*"now one thing, the orch should be able to handle multiple flows at the same time, so each flow triggered by orch is a sub thread, now this is not for nested flows"*), `D15-6b` removes the single-flow `requirements` block (`orc.rs:2394-2408`) and replaces the hardcoded `MAX_LIVE_SIDE_QUESTS = 4` (`orc/subthreads.rs:575`). We need the owner's decision on whether parallel flow sub-threads per project should have a cap.
+- **Concrete example:** A user asks the orchestrator to triage 3 issues, run `debug` on a failing test, and run `research` on a library at the same time (5 concurrent top-level flow sub-threads in one project). Today, the 5th is refused by `MAX_LIVE_SIDE_QUESTS = 4`.
+- **Options:**
+  - **Option A (Configurable per-project cap in Settings):** User sets max concurrent flow sub-threads per project (e.g., default 4 or 8; raising or lowering is a Settings choice), queueing additional starts cleanly when full.
+  - **Option B (No hard sub-thread count cap):** Any number of top-level flow sub-threads may run in parallel; concurrency is bounded only by provider account rate limits, worktree/disk space, and the project's monthly spend limit.
+  - **Option C (Fixed cap):** Keep a fixed per-project cap (exact number chosen by the owner) and refuse or queue starts past it.
 
 ---
 

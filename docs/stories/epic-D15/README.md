@@ -1,6 +1,6 @@
 # Epic D15: Engineer Flow Catalog, Tiered Roles & Owner Sign-Off
 
-**Status:** drafted (8 open decisions D-1..D-8 in Lawh; orchestrator role rule, Wave 0 triage roles, `Local < Lite < Full` purpose nesting, Jev flow-only rule, and Lawh review gate decided)  
+**Status:** drafted (9 open decisions D-1..D-9 in Lawh; orchestrator role rule, concurrent sub-thread rule, actions-per-role rule, Wave 0 triage roles, `Local < Lite < Full` purpose nesting, Jev flow-only rule, and Lawh review gate decided)  
 **Owner:** workflows & orchestration (`Tamma.ElsaServer`, `tamma-brain`, `tamma-desktop`)  
 **Companion docs:** [Product Spec](../../spec/FLOW-CATALOG.md) · [Architecture](../../architecture/FLOW-CATALOG.md) · [Full Mode Spec (PR #856)](https://github.com/Tam-ma/tamma-desktop/pull/856) · [Model Routing Spec (PR #855)](https://github.com/Tam-ma/tamma-desktop/pull/855)
 
@@ -10,7 +10,7 @@
 
 ```mermaid
 flowchart LR
-    W0["Wave 0: Triage Roles & No Overrides<br/>(D15-1, D15-2, D15-2b, D15-3)"] --> W1["Wave 1: Shared Base<br/>(D15-4..7)"]
+    W0["Wave 0: Triage Roles & No Overrides<br/>(D15-1, D15-2, D15-2b, D15-3)"] --> W1["Wave 1: Shared Base<br/>(D15-4..6b, D15-7)"]
     W1 --> W2["Wave 2: First Four<br/>(D15-8..12)"]
     W2 --> W3["Wave 3: Test, Perf & DB<br/>(D15-13..15)"]
     W2 --> W4["Wave 4: Review, Ship, Sec & Support<br/>(D15-16..18)"]
@@ -24,7 +24,7 @@ flowchart LR
 
 ---
 
-## 2. Story Index (26 Stories)
+## 2. Story Index (27 Stories)
 
 | Wave | Story | Title | Scope | Repos | Priority |
 |---|---|---|---|---|---|
@@ -35,6 +35,7 @@ flowchart LR
 | **1** | [D15-4](story-D15-4/D15-4-contract-catalog-nesting-and-events.md) | Contract Catalog, Planned/Executable Nesting, Events & Studio Seeding | `flow-catalog.v1.json`, CT-1a/1b split, CT-2 implemented-set equality, terminal ends + `REOPENED` (D-7), migrate CLR workflows to pool-scoped `WorkflowSeeder` (CT-6 implemented-so-far) | All 3 | P0 |
 | **1** | [D15-5](story-D15-5/D15-5-skills-and-flow-selection.md) | Skills Attachment & Unconditional Removal of Jev Model Sizing | `skill` on turns/stages, remove `hub/model_size.rs` unconditionally, `TaskSignals` feeding D14-2 (CT-5) | All 3 | P0 |
 | **1** | [D15-6](story-D15-6/D15-6-escalation-and-computed-proofs.md) | Escalation Backbone, Stop Guard, Control Plane Parity & Proofs | `escalation` flow (never auto-resumes Stopped runs), Local/Lite/Full control-plane parity (CT-7), computed proof receipts (CT-4) | All 3 | P0 |
+| **1** | [D15-6b](story-D15-6b/D15-6b-concurrent-orch-subthreads.md) | Concurrent Orchestrator Flows in Sub-Threads | One sub-thread per orchestrator-started flow (nested flows share parent's); move `requirements` off `orc:<project>`, remove `orc.rs:2394-2408` refusal, replace hardcoded `MAX_LIVE_SIDE_QUESTS = 4` per **D-9** | `tamma-desktop`, `tamma` | P0 |
 | **1** | [D15-7](story-D15-7/D15-7-core-orchestrator-tools.md) | Core Orchestrator Tools Parity | Git, PR, CI, search, owners, pinned docs, diagram render, logbook, escalation, cloud, one-shot text tools + SaaS parity | `tamma`, `tamma-desktop` | P1 |
 | **2** | [D15-8](story-D15-8/D15-8-aligned-coding-debug-bisect-flake.md) | Aligned Coding, Debug, Bisect & Flake-Hunt | `coding`, `debug`, `bisect`, `flake-hunt` (Local/Lite/Full); remove fake SaaS blame/snippets | All 3 | P0 |
 | **2** | [D15-9](story-D15-9/D15-9-test-authoring-coverage-golden.md) | Test Authoring, Measured Coverage & Golden Updates | `test-authoring` (Local/Lite/Full); `coverage-audit`, `golden-update` (Lite/Full); `coverage-policy` (Full) | All 3 | P0 |
