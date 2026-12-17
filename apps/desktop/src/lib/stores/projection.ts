@@ -424,23 +424,59 @@ export function plainStageTitle(title: string | null): string | null {
 }
 
 const WORKFLOW_STAGE_META: Record<string, { title: string; agent: string }> = {
-  brief: { title: "Work brief", agent: "planner" },
-  research: { title: "Research", agent: "researcher" },
-  ambiguity: { title: "Clarity check", agent: "analyst" },
-  plan: { title: "Plan", agent: "planner" },
-  epic: { title: "Write the epic", agent: "analyst" },
-  stories: { title: "Write the stories", agent: "analyst" },
+  brief: { title: "Work brief", agent: "architect" },
+  research: { title: "Research", agent: "lead" },
+  ambiguity: { title: "Clarity check", agent: "lead" },
+  plan: { title: "Plan", agent: "architect" },
+  epic: { title: "Write the epic", agent: "lead" },
+  stories: { title: "Write the stories", agent: "lead" },
   docs: { title: "Write the spec files", agent: "tamma" },
   ux_design: { title: "Design the interface", agent: "ux_designer" },
   test_spec: { title: "Plan tests", agent: "tester" },
-  implement: { title: "Implement", agent: "implementer" },
+  implement: { title: "Implement", agent: "developer" },
   visual_verify: { title: "Check app screens", agent: "tester" },
   diff_review: { title: "Review changes", agent: "reviewer" },
   push: { title: "Push changes", agent: "forge" },
   pr: { title: "Open pull request", agent: "forge" },
   merge: { title: "Merge", agent: "forge" },
-  triage: { title: "Triage", agent: "triager" },
+  triage: { title: "Triage", agent: "lead" },
 };
+
+/** Maps legacy raw routing role names on older sub-thread events to the owner's role name. */
+function canonicalSubAgentRole(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  if (lower.startsWith("reviewer-")) return "reviewer";
+  switch (lower) {
+    case "orc":
+    case "orchestrator":
+      return "chat";
+    case "implementer":
+    case "repairer":
+    case "debugger":
+    case "devops":
+    case "coder":
+    case "senior_developer":
+      return "developer";
+    case "planner":
+      return "architect";
+    case "researcher":
+    case "analyst":
+    case "triager":
+      return "lead";
+    case "tech-writer":
+    case "tech_writer":
+      return "writer";
+    case "ux-designer":
+      return "ux_designer";
+    case "security":
+      return "reviewer";
+    case "qa":
+    case "qa-lead":
+      return "tester";
+    default:
+      return raw;
+  }
+}
 
 function workflowStageMeta(stageId: string): { title: string; agent: string } {
   const base = stageId.replace(/-r\d+$/, "");
@@ -1542,7 +1578,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       state.subThreads.push({
         id,
         projectId,
-        agent: str(p, "agent") ?? "agent",
+        agent: canonicalSubAgentRole(str(p, "agent") ?? "agent"),
         ...(failure ? { failure } : {}),
         ...(str(p,"workflowId") ? {workflowId: String(p["workflowId"])} : {}),
         ...(parentThreadId ? { parentThreadId } : {}),

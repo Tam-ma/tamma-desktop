@@ -346,14 +346,20 @@ impl StageDef {
         }
     }
 
-    pub(crate) fn agent(&self) -> &str {
+    pub(crate) fn agent(&self) -> String {
         match self {
-            StageDef::Cloud { .. } => "Tamma AI",
-            StageDef::Lifecycle { spec, .. } => &spec.role,
-            StageDef::Implement { .. } => "implementer",
-            StageDef::VisualVerify { role, .. } => role,
-            StageDef::Effect { .. } => "forge",
-            StageDef::Local { .. } => "Tamma",
+            StageDef::Cloud { .. } => "Tamma AI".into(),
+            StageDef::Lifecycle { spec, .. } => {
+                tamma_providers::roles::recorded_role(Some(&spec.role))
+            }
+            StageDef::Implement { .. } => {
+                tamma_providers::roles::recorded_role(Some("implementer"))
+            }
+            StageDef::VisualVerify { role, .. } => {
+                tamma_providers::roles::recorded_role(Some(role))
+            }
+            StageDef::Effect { .. } => "forge".into(),
+            StageDef::Local { .. } => "Tamma".into(),
         }
     }
 }
@@ -2147,7 +2153,7 @@ fn stage_started(conn: &Connection, wf: &WorkflowRow, stage: &StageDef) -> Resul
     let mut payload =
         json!({"stage_id": stage.id(), "stage_index": wf.stage_index, "actor": actor});
     if let Some(role) = role {
-        payload["role"] = json!(role);
+        payload["role"] = json!(tamma_providers::roles::recorded_role(Some(role)));
     }
     if attempt > 1 {
         payload["attempt"] = json!(attempt);

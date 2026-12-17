@@ -419,6 +419,8 @@ pub struct InputSet {
     pub workflow: String,
     pub stage: String,
     pub role: String,
+    /// The Brain step's raw original role (for debugging), when a Brain step drove the turn.
+    pub brain_role: Option<String>,
     items: Vec<InputRef>,
 }
 
@@ -445,9 +447,19 @@ impl InputSet {
         InputSet {
             workflow: workflow.to_owned(),
             stage: stage.to_owned(),
-            role: role.to_owned(),
+            role: tamma_providers::roles::recorded_role(Some(role)),
+            brain_role: None,
             items: Vec::new(),
         }
+    }
+
+    /// Preserves the Brain step's raw original role for debugging (`brainRole`).
+    pub fn with_brain_role(mut self, brain_role: Option<&str>) -> Self {
+        self.brain_role = brain_role
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned);
+        self
     }
 
     /// Records one input (an id already used for the same kind is kept once).
@@ -511,14 +523,18 @@ impl InputSet {
         for i in &self.items {
             *counts.entry(i.kind.as_str()).or_default() += 1;
         }
-        json!({
+        let mut payload = json!({
             "stage_id": safe_id(&self.stage),
             "stage_key": safe_id(&stage_key(&self.stage)),
             "role": safe_id(&self.role),
             "inputs": self.items.iter().map(|i| json!({"id": i.id, "kind": i.kind.as_str()})).collect::<Vec<_>>(),
             "counts": counts,
             "total": self.items.len(),
-        })
+        });
+        if let Some(brain_role) = self.brain_role.as_deref() {
+            payload["brainRole"] = json!(safe_id(brain_role));
+        }
+        payload
     }
 }
 

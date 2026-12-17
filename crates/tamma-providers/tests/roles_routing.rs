@@ -134,8 +134,9 @@ fn a_role_resolves_its_first_entry_then_falls_back_down_the_list() {
         .collect();
     assert_eq!(history.len(), 1, "{history:?}");
     let h = &history[0];
-    assert_eq!(h["role"], "implementer");
-    assert_eq!(h["workRole"], "developer");
+    assert_eq!(h["role"], "developer");
+    assert!(h.get("workRole").is_none(), "{h}");
+    assert!(h.get("routingRole").is_none(), "{h}");
     assert_eq!(h["accountId"], "claude-1");
     assert_eq!(h["provider"], "claude");
     assert_eq!(h["requestedModel"], "opus");
@@ -283,7 +284,8 @@ fn several_providers_review_across_providers() {
     let recorded = of_type(&events, "PROVIDER_RUN.ROLE.RESOLVED");
     let last = recorded.last().unwrap();
     assert_eq!(last["reviewer_independence"], "cross_provider");
-    assert_eq!(last["workRole"], "reviewer");
+    assert_eq!(last["role"], "reviewer");
+    assert!(last.get("workRole").is_none(), "{last}");
     let done = of_type(&events, "PROVIDER_RUN.FINISH.SUCCEEDED");
     assert_eq!(
         done.last().unwrap()["reviewer_independence"],

@@ -72,6 +72,7 @@ fn every_workflow_step_starts_a_fresh_session_and_the_report_resumes_the_edits()
             approval_policy: Default::default(),
             stage: "write".into(),
             action: "write".into(),
+            brain_role: None,
             prompt: "Write the requirements.".into(),
         })
         .unwrap();
@@ -141,6 +142,7 @@ fn every_workflow_step_starts_a_fresh_session_and_the_report_resumes_the_edits()
             role: "developer".into(),
             action: "green".into(),
             routing_role: "implementer".into(),
+            brain_role: None,
             prompt: "Make the tests pass.".into(),
             approval_policy: Default::default(),
         })

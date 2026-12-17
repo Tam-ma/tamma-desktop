@@ -110,7 +110,8 @@ impl Workflows {
     pub fn cloud_turn_inputs(&self, wf: &WorkflowRow, step: &CloudStep<'_>) -> Result<String> {
         let asked = self.request_inputs(wf)?;
         let kept = self.cloud_outputs(&wf.workflow_id)?;
-        let mut set = InputSet::new(DEFINITION, step.role, step.role);
+        let mut set =
+            InputSet::new(DEFINITION, step.role, step.role).with_brain_role(Some(step.role));
         let mut available = std::collections::BTreeSet::new();
         let mut out = String::new();
         let section = |out: &mut String, title: &str, body: &str| {

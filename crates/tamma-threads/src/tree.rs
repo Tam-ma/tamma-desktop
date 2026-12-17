@@ -337,7 +337,7 @@ pub(crate) fn set_state(tx: &Transaction<'_>, row: &mut ThreadRow, to: &str) -> 
             json!({
                 "subThreadId": row.thread_id,
                 "projectId": row.project_id,
-                "agent": row.role_id,
+                "agent": tamma_providers::roles::recorded_role(Some(&row.role_id)),
                 "title": row.title,
                 "status": desktop_status(to),
                 "workState": to,

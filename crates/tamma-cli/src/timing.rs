@@ -292,8 +292,16 @@ pub fn human(v: &Value) -> String {
                 Some(s) => format!("{} ({})", text(t, "agent"), format::clean(s)),
                 None => text(t, "agent"),
             };
-            let mut role = format!("{}/{}", text(t, "role"), text(t, "work_role"));
-            if let Some(routing) = t["routing_role"].as_str() {
+            let mut role = text(t, "role");
+            if let Some(work) = t["work_role"]
+                .as_str()
+                .filter(|w| Some(*w) != t["role"].as_str())
+            {
+                let _ = write!(role, "/{}", format::clean(work));
+            }
+            if let Some(brain) = t["brain_role"].as_str() {
+                let _ = write!(role, " (brain: {})", format::clean(brain));
+            } else if let Some(routing) = t["routing_role"].as_str() {
                 let _ = write!(role, " via {}", format::clean(routing));
             }
             if let Some(flag) = t["role_flag"].as_str() {

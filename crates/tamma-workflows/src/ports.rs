@@ -1076,7 +1076,8 @@ impl crate::requirements::stages::RequirementsModel for HubRequirements {
             "max_output_tokens": 4096,
         }));
         spec.place.step_id = step_of(&turn.op_id, &turn.stage);
-        spec.place.step_role = Some(crate::requirements::stages::PROMPT_ROLE.into());
+        spec.place.stage = Some(turn.stage.clone());
+        spec.place.brain_role = turn.brain_role.clone();
         spec.cwd = turn.cwd.clone();
         spec.approval_policy = turn.approval_policy.clone();
         let v = run_provider_turn(&self.hub, &self.turns, spec, None, &|| false)?;
@@ -1136,7 +1137,8 @@ impl crate::devruns::stages::DevAgent for HubAgent {
         }));
         spec.stage_id.clone_from(&turn.work_stage);
         spec.place.step_id = step_of(&turn.op_id, &turn.stage);
-        spec.place.step_role = Some(turn.role.clone()).filter(|r| !r.is_empty());
+        spec.place.stage = Some(turn.stage.clone());
+        spec.place.brain_role = turn.brain_role.clone();
         spec.cwd = turn.cwd.clone();
         spec.approval_policy = turn.approval_policy.clone();
         let sub = format!("{}:{}", turn.workflow_id, turn.kind.as_str());

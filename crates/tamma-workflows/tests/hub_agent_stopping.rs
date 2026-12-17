@@ -103,6 +103,7 @@ fn dev_turn() -> DevTurn {
         role: "developer".into(),
         action: "red".into(),
         routing_role: "implementer".into(),
+        brain_role: None,
         prompt: "Write the failing tests.".into(),
         approval_policy: Default::default(),
     }
@@ -289,6 +290,7 @@ fn a_requirements_turn_after_shutdown_uses_the_parked_step_code() {
             approval_policy: Default::default(),
             stage: "assess".into(),
             action: "assess".into(),
+            brain_role: None,
             prompt: "Assess the requirements.".into(),
         })
         .unwrap_err();

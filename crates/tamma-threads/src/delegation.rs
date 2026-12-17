@@ -258,7 +258,7 @@ fn insert_child(
         json!({
             "subThreadId": child.thread_id,
             "projectId": child.project_id,
-            "agent": child.role_id,
+            "agent": tamma_providers::roles::recorded_role(Some(&child.role_id)),
             "title": child.title,
             "status": desktop_status(&child.work_state),
             "parentThreadId": parent.thread_id,

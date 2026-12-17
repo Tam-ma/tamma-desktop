@@ -626,41 +626,34 @@ fn stage_label(stage: &str) -> String {
 
 fn agent_id_for_stage(stage: &str) -> &'static str {
     match stage {
-        "brief" => "planner",
-        "research" => "researcher",
-        "ambiguity" => "analyst",
-        "plan" => "planner",
+        "brief" | "plan" => "architect",
+        "research" | "ambiguity" | "triage" => "lead",
         "test_spec" | "test_plan" => "tester",
-        "implement" => "implementer",
+        "implement" => "developer",
         "diff_review" | "review" => "reviewer",
         "push" | "pr" | "merge" => "forge",
-        "triage" => "triager",
         _ => "agent",
     }
 }
 
 fn canonical_agent(raw: &str) -> String {
-    match raw {
-        "orc" => "orchestrator".into(),
-        "developer" => "implementer".into(),
-        "qa" => "tester".into(),
-        other => other.into(),
+    match tamma_providers::roles::work_role_of(raw) {
+        Some(work) => work.id.to_owned(),
+        None => raw.to_owned(),
     }
 }
 
 fn agent_label(id: &str) -> String {
     match id {
-        "orchestrator" | "orc" | "jev" | "decisions" => "Tamma".into(),
-        "implementer" | "developer" => "Developer".into(),
-        "reviewer" => "Reviewer".into(),
+        "chat" | "orchestrator" | "orc" | "jev" | "decisions" => "Tamma".into(),
+        "developer" | "implementer" | "repairer" | "debugger" | "devops" => "Developer".into(),
+        "reviewer" | "security" => "Reviewer".into(),
         "tester" | "qa" => "Tester".into(),
-        "planner" => "Planner".into(),
-        "architect" => "Architect".into(),
-        "repairer" => "Fixer".into(),
-        "researcher" => "Researcher".into(),
-        "analyst" => "Analyst".into(),
+        "architect" | "planner" => "Architect".into(),
+        "lead" | "researcher" | "analyst" | "triager" => "Lead".into(),
+        "writer" | "tech-writer" | "tech_writer" => "Writer".into(),
+        "ux_designer" | "ux-designer" => "UX designer".into(),
         "forge" => "Release agent".into(),
-        "triager" => "Triage agent".into(),
         _ => "Agent".into(),
     }
 }
@@ -2342,7 +2335,7 @@ fn matches(item: &ActivityItem, filters: &Filters) -> bool {
         || filters
             .agent
             .as_ref()
-            .is_some_and(|id| item.agent_id.as_ref() != Some(id))
+            .is_some_and(|id| item.agent_id.as_deref() != Some(canonical_agent(id).as_str()))
         || filters.only_tamma && !item.tamma_decided
     {
         return false;
@@ -3607,7 +3600,7 @@ mod tests {
             (
                 title.to_owned(),
                 category.to_owned(),
-                "implementer".to_owned(),
+                "developer".to_owned(),
             )
         };
         let list = call(
@@ -3781,11 +3774,12 @@ mod tests {
             Some(base(json!({"agent": "implementer", "limit": 20}))),
         )
         .unwrap();
+        assert!(!agent["items"].as_array().unwrap().is_empty());
         assert!(agent["items"]
             .as_array()
             .unwrap()
             .iter()
-            .all(|item| item["agent_id"] == "implementer"));
+            .all(|item| item["agent_id"] == "developer"));
         let other = call(
             &store,
             "activity.list",

@@ -515,10 +515,10 @@ impl RouteSpec {
 pub struct TurnPlace {
     /// The step inside the stage (`assess-1`, `design-1`, `produce:r0:a1`).
     pub step_id: Option<String>,
-    /// The role that does the step, when it is not the routing role (`role`): a requirements
-    /// step is the `product_owner`'s, a coding step the `developer`'s, `tester`'s or
-    /// `senior_developer`'s, while their turns route by the `planner` or `implementer` ranking.
-    pub step_role: Option<String>,
+    /// The stage label when it differs from `stage_id` (e.g. coding stage `design`, `red`, `green`).
+    pub stage: Option<String>,
+    /// The Brain step's original raw role (e.g. `planner`, `implementer`), for debugging only.
+    pub brain_role: Option<String>,
     /// The agent's sub-thread.
     pub sub_thread_id: Option<String>,
     /// The turn registry's id for the live turn (its streamed and act events' `turnId`).
@@ -2130,7 +2130,7 @@ fn restrictions_skipped_event(
         ev::RESTRICTIONS_SKIPPED,
         json!({
             "workflowId": e.workflow_id,
-            "role": e.role,
+            "role": crate::roles::recorded_role(e.role.as_deref()),
             "chainId": e.chain_id,
             "chainRevision": e.chain_revision,
             "fromAccountId": from.instance_id,
@@ -2165,7 +2165,7 @@ fn fell_back_event(
     ProviderEvent::new(
         ev::QUOTA_FELL_BACK,
         json!({
-            "workflowId": e.workflow_id, "role": e.role, "mode": mode,
+            "workflowId": e.workflow_id, "role": crate::roles::recorded_role(e.role.as_deref()), "mode": mode,
             "fromAccountId": from.instance_id, "fromModel": from.model, "fromReason": reason,
             "toAccountId": to.instance_id, "toModel": to.model, "toPosition": to.position,
             "window": window, "resetsAt": resets_at,
@@ -2425,9 +2425,9 @@ fn suspension(
     }
 }
 
-/// The role a turn is recorded under: the role that does its step, else its routing role.
+/// The owner's role whose model list ran the turn (from [`crate::roles::WORK_ROLES`]).
 fn recorded_role(spec: &TurnSpec) -> String {
-    crate::turn_usage::canonical_role(spec.place.step_role.as_deref().or(spec.role.as_deref()))
+    crate::roles::recorded_role(spec.role.as_deref())
 }
 
 /// The usage record's [`crate::turn_usage::TurnTrace`]: where the turn sat in its run and how
@@ -2437,15 +2437,14 @@ fn turn_trace(
     d: &Dispatch,
     record: &crate::turn_usage::TurnUsageRecord,
 ) -> crate::turn_usage::TurnTrace {
-    let routing = crate::turn_usage::canonical_role(spec.role.as_deref());
     let nonempty = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
     crate::turn_usage::TurnTrace {
         live_turn_id: nonempty(&spec.place.live_turn_id),
         sub_thread_id: nonempty(&spec.place.sub_thread_id),
         stage_id: nonempty(&spec.stage_id),
         step_id: nonempty(&spec.place.step_id),
-        routing_role: (recorded_role(spec) != routing).then(|| routing.clone()),
-        work_role: crate::roles::work_role_of(&routing).map(|w| w.id.to_owned()),
+        stage: nonempty(&spec.place.stage),
+        brain_role: nonempty(&spec.place.brain_role),
         requested_model: (!d.selection.model.is_empty() && d.selection.model != record.model)
             .then(|| d.selection.model.clone()),
         resumed: d
@@ -2477,7 +2476,7 @@ fn usage_recorded(
 }
 
 /// The structured fail-closed error for a restricted turn no account can enforce.
-/// Run history for one completed turn: the role, the work role it belongs to, the account
+/// Run history for one completed turn: the owner's role whose model list ran it, the account
 /// that did it (and its place in the ranking) and its models by kind. Metadata only.
 fn role_resolved_event(
     spec: &TurnSpec,
@@ -2487,7 +2486,6 @@ fn role_resolved_event(
     review: Option<crate::roles::IndependenceCheck>,
     reviewer_model_listed: Option<bool>,
 ) -> ProviderEvent {
-    let routing = crate::turn_usage::canonical_role(spec.role.as_deref());
     let role = recorded_role(spec);
     let mut e = ProviderEvent::new(
         ev::ROLE_RESOLVED,
@@ -2495,7 +2493,6 @@ fn role_resolved_event(
             "workflowId": spec.workflow_id,
             "runId": spec.run_id,
             "role": role,
-            "workRole": crate::roles::work_role_of(&routing).map(|w| w.id),
             "accountId": inst.instance_id,
             "provider": inst.driver.display_provider(),
             "requestedModel": models.requested,
@@ -2509,8 +2506,17 @@ fn role_resolved_event(
             "reviewer_model_listed": reviewer_model_listed,
         }),
     );
-    if role != routing {
-        e.payload["routingRole"] = json!(routing);
+    if let Some(brain_role) = spec.place.brain_role.as_deref().filter(|s| !s.is_empty()) {
+        e.payload["brainRole"] = json!(brain_role);
+    }
+    if let Some(stage) = spec
+        .place
+        .stage
+        .as_deref()
+        .or(spec.stage_id.as_deref())
+        .filter(|s| !s.is_empty())
+    {
+        e.payload["stage"] = json!(stage);
     }
     e = e
         .tag(
@@ -4125,7 +4131,7 @@ impl HubState {
                             ProviderEvent::new(
                                 ev::QUOTA_SWITCH_OFFERED,
                                 json!({
-                                    "workflowId": wf, "role": e.role,
+                                    "workflowId": wf, "role": crate::roles::recorded_role(e.role.as_deref()),
                                     "fromAccountId": b.instance_id, "fromModel": b.model,
                                     "toAccountId": to.instance_id, "toModel": to.model,
                                     "toPosition": to.position,
@@ -8196,7 +8202,7 @@ impl ProviderHub {
             ev::ROUTE_SWITCHED,
             json!({
                 "workflowId": spec.workflow_id, "projectId": switch.project_id,
-                "stageId": switch.stage_id, "role": switch.role,
+                "stageId": switch.stage_id, "role": crate::roles::recorded_role(Some(&switch.role)),
                 "instanceId": switch.selection.instance_id, "switchKind": switch.kind,
                 "scheduledForNextTurn": in_flight,
             }),
@@ -9883,9 +9889,7 @@ impl ProviderHub {
         outcome: &TurnOutcome,
         now: i64,
     ) -> crate::turn_usage::TurnUsageRecord {
-        use crate::turn_usage::{
-            canonical_role, price_turn, resolve_model, TurnFacts, TurnTokens, UsageSource,
-        };
+        use crate::turn_usage::{price_turn, resolve_model, TurnFacts, TurnTokens, UsageSource};
         let (model, model_source) = resolve_model(
             outcome.model.as_deref(),
             &d.selection.model,
@@ -9913,7 +9917,7 @@ impl ProviderHub {
                 at_ms: now,
                 project_id: spec.project_id.clone(),
                 run_id: spec.run_id.clone().filter(|r| !r.is_empty()),
-                role: canonical_role(spec.role.as_deref()),
+                role: recorded_role(spec),
                 agent_id: spec
                     .agent_id
                     .clone()
@@ -9932,7 +9936,6 @@ impl ProviderHub {
             },
         );
         record.trace = turn_trace(spec, d, &record);
-        record.role = recorded_role(spec);
         record
     }
 

@@ -457,8 +457,13 @@ Return a JSON object with:
             Default::default()
         };
         let spec = TurnSpec {
-            stage_id: None,
-            place: Default::default(),
+            stage_id: Some(d.stage_id.clone()),
+            place: tamma_providers::hub::TurnPlace {
+                step_id: Some(format!("{}-{}", d.stage_id, d.step_seq)),
+                stage: Some(d.stage_id.clone()),
+                brain_role: Some(role.as_str().to_owned()),
+                ..Default::default()
+            },
             required_session: None,
             // A step's agent never puts itself to sleep, as the approvals below hold too.
             approval_policy: tamma_providers::approvals::ReadPolicy {
@@ -1350,6 +1355,7 @@ impl DaemonExecutor {
                 stage_id: directive.stage_id.clone(),
                 step_seq: directive.step_seq,
                 brief: directive.compiled_brief.clone(),
+                brain_role: Some(directive.role.as_str().to_owned()),
             },
             &stopped,
         );

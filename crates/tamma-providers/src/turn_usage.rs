@@ -160,8 +160,9 @@ pub struct TurnUsageRecord {
     /// The run (workflow) this turn belongs to, when any.
     #[serde(default)]
     pub run_id: Option<String>,
-    /// The role that did the turn: a step's own role (`product_owner`, `developer`, `tester`,
-    /// `senior_developer`, ...), or the caller's (`orchestrator`, `reviewer`, `decisions`, ...).
+    /// The owner's role whose model list ran the turn (from [`crate::roles::WORK_ROLES`]: `chat`,
+    /// `developer`, `tester`, `architect`, `reviewer`, `writer`, `ux_designer`, `lead`, or
+    /// `decisions`).
     pub role: String,
     /// The agent (thread, Tamma AI role or service) that took the turn.
     pub agent_id: String,
@@ -222,13 +223,18 @@ pub struct TurnTrace {
     /// (`produce:r0:a1`, `review:r0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_id: Option<String>,
-    /// The ranking role that chose the account, when it is not `role` (a requirements step
-    /// is done by the `product_owner` but routed by the `planner` ranking).
+    /// The coding or requirements stage label when it differs from `stage_id` (e.g. `design`,
+    /// `red`, `green`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub routing_role: Option<String>,
-    /// The kind of work whose ranking chose the account (`architect`, `developer`, ...).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub work_role: Option<String>,
+    pub stage: Option<String>,
+    /// The Brain step's original raw role (e.g. `planner`, `implementer`), for debugging only.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "brainRole",
+        alias = "brain_role"
+    )]
+    pub brain_role: Option<String>,
     /// The model routing asked for, when the turn ran another (`model`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_model: Option<String>,

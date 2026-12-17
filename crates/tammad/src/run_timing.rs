@@ -291,8 +291,11 @@ pub struct Turn {
     pub sub_thread: Option<String>,
     pub agent: Option<String>,
     pub role: Option<String>,
+    /// The Brain step's original raw role (for debugging), when a Brain step drove the turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brain_role: Option<String>,
     pub work_role: Option<String>,
-    /// The ranking role that chose the account, when the record names one apart from `role`.
+    /// The ranking role that chose the account, when a legacy record names one apart from `role`.
     pub routing_role: Option<String>,
     /// The role the step's inputs name (`WORKFLOW.INPUTS.RECORDED`).
     pub inputs_role: Option<String>,
@@ -1059,14 +1062,23 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
                     && r.s("accountId") == f.s("accountId")
             })
         });
-        // The step's inputs: the latest unused ones recorded before the turn started.
+        // The step's inputs: the latest unused ones recorded before this turn finished (`seq <
+        // e.seq`) and within the start clock-skew window. Preferring `inp.seq < e.seq` keeps a
+        // fast turn from stealing a later turn's `WORKFLOW.INPUTS.RECORDED`.
         let input = if chat {
             None
         } else {
             let pick = inputs
                 .iter()
                 .enumerate()
-                .rfind(|(i, inp)| !inputs_used[*i] && inp.ms <= t_start + INPUTS_AFTER_START_MS)
+                .rfind(|(i, inp)| {
+                    !inputs_used[*i] && inp.seq < e.seq && inp.ms <= t_start + INPUTS_AFTER_START_MS
+                })
+                .or_else(|| {
+                    inputs.iter().enumerate().rfind(|(i, inp)| {
+                        !inputs_used[*i] && inp.ms <= t_start + INPUTS_AFTER_START_MS
+                    })
+                })
                 .map(|(i, _)| i);
             if let Some(i) = pick {
                 inputs_used[i] = true;
@@ -1100,12 +1112,15 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             stage.as_deref().and_then(sub_thread_of)
         };
         let role = e.s("role").map(str::to_owned);
+        let brain_role = str_at(e.p, "brainRole")
+            .or_else(|| str_at(e.p, "brain_role"))
+            .or_else(|| role_ev.and_then(|r| str_at(r.p, "brainRole")));
         let inputs_role = input.and_then(|i| i.s("role")).map(str::to_owned);
         let work_role =
             str_at(e.p, "work_role").or_else(|| role_ev.and_then(|r| str_at(r.p, "workRole")));
         let routing_role = str_at(e.p, "routing_role")
             .or_else(|| role_ev.and_then(|r| str_at(r.p, "routingRole")));
-        // The inputs name either the role or the work role (`chat`).
+        // The inputs name either the role or (in legacy records) the work role (`chat`).
         let role_flag = match (&role, &inputs_role) {
             (Some(r), Some(i)) if r != i && work_role.as_ref() != Some(i) => {
                 Some("contradicts_inputs")
@@ -1141,6 +1156,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             .find(|s| t_start >= s.started_at_ms && t_start < s.ended_at_ms)
             .map(|s| s.id.clone());
         let step = str_at(e.p, "step_id")
+            .or_else(|| str_at(e.p, "stage"))
             .or(step)
             .or_else(|| (in_req || in_dev).then(|| stage.clone()).flatten());
         let cli = clis.get(turn_id.as_str()).cloned();
@@ -1157,6 +1173,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
                 sub.map(|(_, a)| a)
             },
             role,
+            brain_role,
             work_role,
             routing_role,
             inputs_role,

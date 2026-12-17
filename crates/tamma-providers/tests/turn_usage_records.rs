@@ -453,7 +453,7 @@ fn tamma_turns_are_recorded_with_the_model_that_actually_ran() {
     let recs = fx.records();
     assert_eq!(recs.len(), 1, "one record per completed turn");
     let rec = &recs[0];
-    assert_eq!(rec.role, "orchestrator", "Tamma's own turns are recorded");
+    assert_eq!(rec.role, "chat", "Tamma's own turns are recorded");
     assert_eq!(rec.run_id.as_deref(), Some("run-1"));
     assert_eq!(rec.project_id.as_deref(), Some("p1"));
     assert_eq!(rec.agent_id, "agent-orc");
@@ -816,14 +816,7 @@ fn per_role_totals_sum_to_the_run_total() {
     };
     let s = summarize(&recs, &filter, &[GroupBy::Role]);
     let roles = &s.groups[&GroupBy::Role];
-    assert_eq!(
-        roles
-            .iter()
-            .find(|r| r.key == "orchestrator")
-            .unwrap()
-            .turns,
-        2
-    );
+    assert_eq!(roles.iter().find(|r| r.key == "chat").unwrap().turns, 2);
     assert_eq!(roles.iter().map(|r| r.turns).sum::<u64>(), s.total.turns);
     assert_eq!(
         roles.iter().map(|r| r.equivalent_cost_micros).sum::<i64>(),
@@ -960,10 +953,8 @@ fn rev586_agent_sdk_turn_without_binary_does_not_record_the_path_claude() {
     );
 }
 
-/// A step's turn is recorded under the role that does the step, with its stage, step, sub-thread
-/// and live turn, and the ranking that chose its account; a plain turn adds none of those.
-/// (In the v0.1.44 benchmark every requirements and coding-design turn was recorded as
-/// `planner` / `architect`.)
+/// A step's turn is recorded under the owner's role whose model list ran it, with its stage, step,
+/// sub-thread, live turn and (when from Brain) raw `brainRole`; a plain turn adds none of those.
 #[test]
 fn a_step_turn_records_its_place_and_real_role_and_a_plain_turn_adds_nothing() {
     let fx = Fixture::new();
@@ -973,15 +964,16 @@ fn a_step_turn_records_its_place_and_real_role_and_a_plain_turn_adds_nothing() {
     }));
     step.stage_id = Some("requirements".into());
     step.place.step_id = Some("assess-1".into());
-    step.place.step_role = Some("product_owner".into());
+    step.place.stage = Some("assess".into());
+    step.place.brain_role = Some("planner".into());
     step.place.sub_thread_id = Some("wf-steps:requirements".into());
     step.place.live_turn_id = Some("live-1".into());
     assert_eq!(fx.hub.run_turn(step).unwrap()["status"], "completed");
     let rec = fx.records().pop().unwrap();
-    assert_eq!(rec.role, "product_owner");
+    assert_eq!(rec.role, "architect");
     let t = &rec.trace;
-    assert_eq!(t.routing_role.as_deref(), Some("planner"));
-    assert_eq!(t.work_role.as_deref(), Some("architect"));
+    assert_eq!(t.stage.as_deref(), Some("assess"));
+    assert_eq!(t.brain_role.as_deref(), Some("planner"));
     assert_eq!(t.stage_id.as_deref(), Some("requirements"));
     assert_eq!(t.step_id.as_deref(), Some("assess-1"));
     assert_eq!(t.sub_thread_id.as_deref(), Some("wf-steps:requirements"));
@@ -996,20 +988,25 @@ fn a_step_turn_records_its_place_and_real_role_and_a_plain_turn_adds_nothing() {
         .find(|e| e.event_type == tamma_providers::events::ROLE_RESOLVED)
         .map(|e| e.payload.clone())
         .unwrap();
-    assert_eq!(resolved["role"], "product_owner");
-    assert_eq!(resolved["routingRole"], "planner");
-    assert_eq!(resolved["workRole"], "architect");
+    assert_eq!(resolved["role"], "architect");
+    assert_eq!(resolved["brainRole"], "planner");
+    assert_eq!(resolved["stage"], "assess");
+    assert!(resolved.get("routingRole").is_none(), "{resolved}");
+    assert!(resolved.get("workRole").is_none(), "{resolved}");
 
-    // A plain turn: the record's JSON gains only its work role.
+    // A plain turn: the record carries the owner's role (`chat`) and leaves trace fields out.
     fx.run("orc", Some("run-1"));
     let plain = serde_json::to_value(fx.records().pop().unwrap()).unwrap();
-    assert_eq!(plain["work_role"], "chat");
+    assert_eq!(plain["role"], "chat");
     for key in [
         "live_turn_id",
         "sub_thread_id",
         "stage_id",
         "step_id",
+        "stage",
+        "brainRole",
         "routing_role",
+        "work_role",
         "requested_model",
         "resumed",
         "rank_position",
@@ -1019,9 +1016,7 @@ fn a_step_turn_records_its_place_and_real_role_and_a_plain_turn_adds_nothing() {
         assert!(plain.get(key).is_none(), "{key} left out: {plain}");
     }
     // An earlier record, stored before these fields existed, still reads.
-    let mut old = plain.clone();
-    old.as_object_mut().unwrap().remove("work_role");
-    let read: TurnUsageRecord = serde_json::from_value(old).unwrap();
+    let read: TurnUsageRecord = serde_json::from_value(plain).unwrap();
     assert_eq!(read.trace, Default::default());
 }
 

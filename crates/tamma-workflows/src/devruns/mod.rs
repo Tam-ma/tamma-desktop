@@ -180,6 +180,9 @@ pub enum DevDecision {
         brief: String,
         #[serde(default)]
         round: u32,
+        /// The Brain step's original raw role (for debugging), when a Brain step drove this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brain_role: Option<String>,
         /// `file_issue` steps: what to file (the cell's exact call, or the local deferral).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file_issue: Option<crate::deferred_issue::DeferredIssue>,

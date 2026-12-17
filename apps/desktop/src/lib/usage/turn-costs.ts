@@ -102,6 +102,7 @@ export function hasUnreported(t: TurnTotals): boolean {
 }
 
 const ROLE_KEYS: Record<string, MessageKey> = {
+  chat: "role.orchestrator",
   orchestrator: "role.orchestrator",
   orc: "role.orchestrator",
   implementer: "role.implementer",
@@ -113,6 +114,8 @@ const ROLE_KEYS: Record<string, MessageKey> = {
   planner: "role.planner",
   architect: "role.architect",
   repairer: "role.repairer",
+  writer: "roles.writer",
+  lead: "roles.lead",
   decisions: "role.decisions",
   agent: "role.agent",
 };

@@ -42,6 +42,22 @@ pub fn needs_ranking(project_id: Option<&str>, roles: &[&str]) -> crate::HubErro
     )
 }
 
+/// The owner's role id whose model list routes `routing_role` (one of [`WORK_ROLES`]'s `id`s:
+/// `chat`, `developer`, `tester`, `architect`, `reviewer`, `writer`, `ux_designer`, `lead`).
+///
+/// Every role-bearing turn and step event records this value in `role` so all records of one
+/// turn agree on what actually happened. Empty / `None` routes as `chat` (the hub's default
+/// routing role); a role outside [`WORK_ROLES`] (such as `decisions`) keeps its trimmed
+/// lowercase name.
+pub fn recorded_role(routing_role: Option<&str>) -> String {
+    match routing_role.map(str::trim).filter(|r| !r.is_empty()) {
+        None => "chat".into(),
+        Some(r) => work_role_of(r)
+            .map(|w| w.id.to_owned())
+            .unwrap_or_else(|| r.to_ascii_lowercase()),
+    }
+}
+
 /// The work role id a routing role belongs to, or the routing role itself when unknown.
 pub fn work_role_id(routing_role: Option<&str>) -> &str {
     match routing_role {
@@ -105,7 +121,7 @@ pub fn work_role_of(routing_role: &str) -> Option<&'static WorkRole> {
     let role = canonical_role(routing_role);
     WORK_ROLES
         .iter()
-        .find(|w| w.routing_roles.contains(&role.as_str()))
+        .find(|w| w.id == role.as_str() || w.routing_roles.contains(&role.as_str()))
 }
 
 /// The routing role a role name stands for (`orc` is `orchestrator`, `coder` is
@@ -113,11 +129,12 @@ pub fn work_role_of(routing_role: &str) -> Option<&'static WorkRole> {
 pub fn canonical_role(role: &str) -> String {
     let role = role.trim().to_ascii_lowercase();
     match role.as_str() {
-        "orc" => "orchestrator".into(),
+        "orc" | "chat" => "orchestrator".into(),
         "coder" | "developer" | "senior_developer" => "implementer".into(),
         "writer" | "tech_writer" => "tech-writer".into(),
         "ux_designer" => "ux-designer".into(),
         "qa" | "qa-lead" => "tester".into(),
+        "lead" => "researcher".into(),
         r if r.starts_with("reviewer-") => "reviewer".into(),
         _ => role,
     }

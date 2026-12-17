@@ -110,7 +110,11 @@ fn the_planner_gets_the_request() {
         .cloud_turn_inputs(&row, &step("planner", "plan", 1))
         .unwrap();
     assert!(text.contains("Add a greeting."));
-    has(&kinds_of(&h, "planner")[0], &["request"]);
+    has(&kinds_of(&h, "architect")[0], &["request"]);
+    assert_eq!(
+        h.events_of(tamma_workflows::inputs::EVENT)[0]["brainRole"],
+        "planner"
+    );
 }
 
 #[test]
@@ -156,8 +160,12 @@ fn the_implementer_gets_the_plan_the_test_spec_and_the_review_it_answers() {
         text.contains("the plan") && text.contains("the spec") && text.contains("request_changes")
     );
     has(
-        &kinds_of(&h, "implementer")[0],
+        &kinds_of(&h, "developer")[0],
         &["request", "plan", "test_spec", "review_history"],
+    );
+    assert_eq!(
+        h.events_of(tamma_workflows::inputs::EVENT)[0]["brainRole"],
+        "implementer"
     );
 }
 
@@ -170,7 +178,7 @@ fn an_implementer_after_its_own_change_does_not_answer_an_older_review() {
         .unwrap();
     wf.cloud_turn_inputs(&row, &step("implementer", "build", 3))
         .unwrap();
-    assert!(!kinds_of(&h, "implementer")[0]
+    assert!(!kinds_of(&h, "developer")[0]
         .iter()
         .any(|k| k == "review_history"));
 }
@@ -186,8 +194,12 @@ fn the_repairer_gets_the_change_and_the_check_output() {
     let text = wf.cloud_turn_inputs(&row, &s).unwrap();
     assert!(text.contains("+fn x() {}") && text.contains("test x ... FAILED"));
     has(
-        &kinds_of(&h, "repairer")[0],
+        &kinds_of(&h, "developer")[0],
         &["request", "plan", "diff", "checks"],
+    );
+    assert_eq!(
+        h.events_of(tamma_workflows::inputs::EVENT)[0]["brainRole"],
+        "repairer"
     );
 }
 

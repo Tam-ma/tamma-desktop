@@ -60,6 +60,9 @@ pub struct RequirementsTurn {
     pub approval_policy: tamma_providers::approvals::ReadPolicy,
     pub stage: String,
     pub action: String,
+    /// The Brain step's original raw role (for debugging), when a Brain step drove this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brain_role: Option<String>,
     pub prompt: String,
 }
 
@@ -557,7 +560,7 @@ pub fn inputs(
     std::collections::BTreeSet<crate::inputs::InputKind>,
 ) {
     use crate::inputs::InputKind;
-    let mut set = crate::inputs::InputSet::new(workflow, stage, PROMPT_ROLE);
+    let mut set = crate::inputs::InputSet::new(workflow, stage, ROUTING_ROLE);
     let mut available = std::collections::BTreeSet::from([InputKind::Request]);
     let answered = inp
         .answers

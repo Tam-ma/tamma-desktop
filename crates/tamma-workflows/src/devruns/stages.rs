@@ -43,6 +43,9 @@ pub struct DevTurn {
     pub action: String,
     /// The provider routing role (`implementer` for stages that edit files).
     pub routing_role: String,
+    /// The Brain step's original raw role (for debugging), when a Brain step drove this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brain_role: Option<String>,
     pub prompt: String,
     #[serde(default)]
     pub approval_policy: tamma_providers::approvals::ReadPolicy,

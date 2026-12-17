@@ -919,6 +919,9 @@ impl Workflows {
                 continue;
             }
             driving.remove(run_id);
+            if !matches!(result.as_deref(), Ok(status::ACTIVE)) {
+                lock(&self.req_brain_roles).remove(run_id);
+            }
             self.drive_done.notify_all();
             return result;
         }
@@ -1131,7 +1134,9 @@ impl Workflows {
                 } else {
                     super::BRAIN_WORKFLOW_ID
                 };
+                let brain_role = lock(&self.req_brain_roles).get(&row.run_id).cloned();
                 let (set, available) = stages::inputs(definition, &row.run_id, &row.stage, &inp);
+                let set = set.with_brain_role(brain_role.as_deref());
                 set.enforce(&available)?;
                 self.tx(|tx| {
                     crate::inputs::record(
@@ -1181,6 +1186,7 @@ impl Workflows {
                     approval_policy,
                     stage: row.stage.clone(),
                     action: action.into(),
+                    brain_role,
                     prompt: stages::prompt(&row.stage, role_prompt.as_deref(), &inp),
                 };
                 let reply = self.cfg.ports.requirements.turn(&turn);
@@ -1374,7 +1380,19 @@ impl Workflows {
             row.updated_at_ms = now_ms;
             let mut after = WorkAfter::Nothing;
             match advance.decision {
-                ReqDecision::Execute { stage_id, step_seq } => {
+                ReqDecision::Execute {
+                    stage_id,
+                    step_seq,
+                    brain_role,
+                } => {
+                    match brain_role.as_deref().filter(|r| !r.is_empty()) {
+                        Some(br) => {
+                            lock(&self.req_brain_roles).insert(row.run_id.clone(), br.to_owned());
+                        }
+                        None => {
+                            lock(&self.req_brain_roles).remove(&row.run_id);
+                        }
+                    }
                     if stage_id == WRITE && !row.assumed {
                         let clarify = sent.as_ref().and_then(|s| s.verdict) == Some(Verdict::Clarify);
                         let reason = match (prev_phase.as_str(), prev_stage.as_str()) {
@@ -1403,7 +1421,13 @@ impl Workflows {
                         } else {
                             None
                         };
-                        let mut extra = json!({"stepSeq": step_seq});
+                        let mut extra = json!({
+                            "stepSeq": step_seq,
+                            "role": tamma_providers::roles::recorded_role(Some(stages::ROUTING_ROLE)),
+                        });
+                        if let Some(br) = brain_role.as_deref().filter(|r| !r.is_empty()) {
+                            extra["brainRole"] = json!(br);
+                        }
                         if let Some(code) = sent_back {
                             extra["sentBack"] = json!(code);
                         }
