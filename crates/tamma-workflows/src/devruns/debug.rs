@@ -465,6 +465,7 @@ impl State {
                 step_seq: self.steps + 1,
                 brief: self.brief(),
                 round: self.rounds,
+                file_issue: None,
             },
         }
     }
@@ -1543,6 +1544,7 @@ mod tests {
         let backend = LocalBackend {
             kind: Kind::Debug,
             wait_secs: 0,
+            review_round_cap: crate::devruns::coding::DEFAULT_REVIEW_ROUND_CAP,
         };
         let blocked = StepReceipt::missing("wrangler", "offline");
         let s = State::initial(0).advance(Some(&blocked), 0);

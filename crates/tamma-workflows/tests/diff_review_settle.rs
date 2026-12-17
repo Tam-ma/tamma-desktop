@@ -892,7 +892,7 @@ fn dial_gates_each_diff_accept_level_and_rechecks_fresh_at_acceptance() {
         let wf = h.open();
         distinct_accounts(&h);
         set_dial(&wf, 90);
-        push_diff_reviews(&h, protected_rounds("security"));
+        push_diff_reviews(&h, protected_rounds("correctness"));
         team_votes(&h, ["accept", "accept", "accept"]);
         settle_reply(&h, "accept", "Compensating control exists.");
         let run = adl(&wf, &repo);
@@ -912,7 +912,7 @@ fn dial_gates_each_diff_accept_level_and_rechecks_fresh_at_acceptance() {
         let wf = h.open();
         distinct_accounts(&h);
         set_dial(&wf, 95);
-        push_diff_reviews(&h, protected_rounds("security"));
+        push_diff_reviews(&h, protected_rounds("correctness"));
         team_votes(&h, ["accept", "accept", "accept"]);
         settle_reply(&h, "accept", "Compensating control exists.");
         let run = adl(&wf, &repo);
@@ -926,6 +926,29 @@ fn dial_gates_each_diff_accept_level_and_rechecks_fresh_at_acceptance() {
                 &json!(95),
                 &json!("self_accept"),
             )
+        );
+    }
+
+    // A security finding counts as critical: only a person accepts it, even at dial 95.
+    {
+        let (h, repo) = Harness::new().with_git();
+        let wf = h.open();
+        distinct_accounts(&h);
+        set_dial(&wf, 95);
+        push_diff_reviews(&h, protected_rounds("security"));
+        team_votes(&h, ["accept", "accept", "accept"]);
+        settle_reply(&h, "accept", "Compensating control exists.");
+        let run = adl(&wf, &repo);
+        let id = run["workflow_id"].as_str().unwrap();
+        let task = pending_task(&wf, id);
+        assert_eq!(task["kind"], "escalation", "{task}");
+        assert_eq!(
+            (
+                &task["subject"]["settle"]["decided_by"],
+                &task["subject"]["settle"]["decision"]
+            ),
+            (&json!("risk_guard"), &json!("person")),
+            "{task}"
         );
     }
 

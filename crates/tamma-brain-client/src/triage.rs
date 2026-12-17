@@ -373,6 +373,7 @@ pub fn sanitize_desktop_triage_receipt(stage_id: &str, receipt: &StepReceipt) ->
         .as_ref()
         .and_then(|t| t.filter_for_stage(stage_id));
     StepReceipt {
+        filed_issue: None,
         status: receipt.status,
         documents: Vec::new(),
         tests_passed: None,
@@ -409,6 +410,7 @@ pub fn sanitize_desktop_triage_receipt_json(stage_id: &str, raw: &Value) -> Step
     sanitize_desktop_triage_receipt(
         stage_id,
         &StepReceipt {
+            filed_issue: None,
             status,
             documents: Vec::new(),
             tests_passed: None,
@@ -463,6 +465,7 @@ pub fn build_desktop_triage_receipt(stage_id: &str, outcomes: Vec<CallOutcome>) 
         }
     }
     let candidate = StepReceipt {
+        filed_issue: None,
         status,
         documents: Vec::new(),
         tests_passed: None,
@@ -509,6 +512,7 @@ mod tests {
         let receipt = build_desktop_triage_receipt(
             "decision.draft",
             vec![CallOutcome {
+                filed_issue: None,
                 status: CallStatus::Succeeded,
                 artifacts: vec![Artifact {
                     kind: DocumentKind::Plan,
@@ -629,6 +633,7 @@ mod tests {
         };
         assert!(dirty.sanitize().is_none());
         let receipt = StepReceipt {
+            filed_issue: None,
             status: ReceiptStatus::Succeeded,
             documents: Vec::new(),
             tests_passed: None,

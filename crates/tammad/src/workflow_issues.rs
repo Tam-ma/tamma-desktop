@@ -21,8 +21,8 @@ use tamma_git::Workspace;
 use tamma_workflows::issue_sources::IssueSources;
 use tamma_workflows::issues::{
     cannot_yet, AlertItem, AlertKind, AlertQuery, AlertRef, AlertSource, AlertSummary, FindKind,
-    FindQuery, Issue, IssueChange, IssueContext, IssueRef, IssueState, IssueSummary, IssueTracker,
-    NoIssueTracker, Tracker, AUTO_LABEL, TRIAGING_LABEL,
+    FindQuery, FoundIssue, Issue, IssueChange, IssueContext, IssueRef, IssueState, IssueSummary,
+    IssueTracker, NewIssue, NoIssueTracker, Tracker, AUTO_LABEL, TRIAGING_LABEL,
 };
 use tamma_workflows::ports::PortError;
 
@@ -304,6 +304,94 @@ impl IssueTracker for ConnectorIssues {
             .map_err(port_error)
     }
 
+    /// GitHub only: a new issue in the project's own repository (the connector scrubs its title
+    /// and body). A sub-issue (with a parent) and Linear are not offered yet.
+    fn create(
+        &self,
+        ctx: &IssueContext,
+        tracker: Tracker,
+        new: &NewIssue,
+        command_id: &str,
+        confirmed: bool,
+    ) -> Result<Issue, PortError> {
+        if tracker != Tracker::Github {
+            return Err(cannot_yet("file issues in this tracker"));
+        }
+        if new.parent.is_some() {
+            return Err(cannot_yet("file sub-issues"));
+        }
+        let repo = self.scoped_repo(ctx, None)?;
+        let params = json!({
+            "project_id": ctx.project_id, "repo": repo, "title": new.title, "body": new.body,
+            "labels": new.labels, "command_id": command_id, "confirmed": confirmed,
+        });
+        let v = self
+            .svc()?
+            .call("tracker.issue.create", PRINCIPAL, params)
+            .map_err(port_error)?;
+        let number = v["number"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| invalid("The issue tracker did not say which issue it filed."))?;
+        Ok(Issue {
+            tracker,
+            reference: format!("{repo}#{number}"),
+            title: new.title.clone(),
+            body: new.body.clone(),
+            state: "open".into(),
+            labels: new.labels.clone(),
+            comments: Vec::new(),
+            linked_prs: Vec::new(),
+            url: v["url"].as_str().unwrap_or_default().to_owned(),
+            updated_at: String::new(),
+            parent: None,
+            children: Vec::new(),
+            triaging: false,
+            blocked: false,
+            source_alert: None,
+        })
+    }
+
+    /// GitHub only: this project's own filing, found by its hidden marker among the open
+    /// issues with `label` that the project's GitHub account opened, every page read
+    /// (`tracker.issue.find_marked`).
+    fn find_own_marked(
+        &self,
+        ctx: &IssueContext,
+        tracker: Tracker,
+        label: &str,
+        marker: &str,
+    ) -> Result<Option<FoundIssue>, PortError> {
+        if tracker != Tracker::Github {
+            return Err(cannot_yet("look up filed issues in this tracker"));
+        }
+        let repo = self.scoped_repo(ctx, None)?;
+        let v = self
+            .svc()?
+            .call(
+                "tracker.issue.find_marked",
+                PRINCIPAL,
+                json!({"project_id": ctx.project_id, "repo": repo, "label": label, "marker": marker}),
+            )
+            .map_err(port_error)?;
+        let found = &v["found"];
+        if found.is_null() {
+            return Ok(None);
+        }
+        let number = found["number"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| invalid("The issue tracker did not say which issue it found."))?;
+        Ok(Some(FoundIssue {
+            reference: format!("{repo}#{number}"),
+            number,
+            url: found["url"]
+                .as_str()
+                .filter(|u| !u.is_empty())
+                .map(str::to_owned),
+        }))
+    }
+
     fn search(&self, ctx: &IssueContext, query: &AlertQuery) -> Result<Vec<AlertItem>, PortError> {
         let mut params = json!({
             "project_id": ctx.project_id,
@@ -423,7 +511,7 @@ impl IssueTracker for ConnectorIssues {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     mod account_selection;
     use super::*;
     use std::sync::Mutex;
@@ -441,16 +529,22 @@ mod tests {
         }
     }
 
-    struct Fx {
+    /// A project's GitHub repository (`acme/app`, token login `alice`) behind the test forge.
+    pub(crate) struct Fx {
         _dir: tempfile::TempDir,
-        fake: Arc<FakeProviders>,
+        pub(crate) fake: Arc<FakeProviders>,
         svc: Arc<Connectors>,
         rule: Arc<Rule>,
-        issues: ConnectorIssues,
-        ctx: IssueContext,
+        pub(crate) issues: ConnectorIssues,
+        pub(crate) ctx: IssueContext,
     }
 
     fn fx() -> Fx {
+        fx_for("p1")
+    }
+
+    /// [`fx`] with the GitHub account bound to `project`.
+    pub(crate) fn fx_for(project: &str) -> Fx {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
@@ -477,7 +571,7 @@ mod tests {
             "connector.account.bind",
             "test",
             json!({"account_id": "gh-1", "kind": "github", "credential": {"secret": "tok-gh-1"},
-                   "scopes": ["repo"], "bindings": [{"project_id": "p1", "purpose": "forge"}]}),
+                   "scopes": ["repo"], "bindings": [{"project_id": project, "purpose": "forge"}]}),
         )
         .unwrap();
         let cell = Arc::new(OnceLock::new());
@@ -492,11 +586,83 @@ mod tests {
                 connectors: cell,
             },
             ctx: IssueContext {
-                project_id: "p1".into(),
+                project_id: project.into(),
                 repo_path: Some(repo),
                 tracked_repos: Vec::new(),
             },
         }
+    }
+
+    /// A filing lands only in the project's own repository, and a later lookup finds it only
+    /// by this account's marker and the kind label: not by a different title, a different
+    /// label, someone else's copy, or another repository's issue.
+    #[test]
+    fn a_filing_lands_in_the_projects_repository_and_only_its_own_marker_finds_it() {
+        use tamma_workflows::deferred_issue::marker;
+        let f = fx();
+        let title = "Tech debt: self-review findings sum_order";
+        let mark = marker("p1", title);
+        let new = NewIssue {
+            title: title.into(),
+            body: format!("## Findings\n\n{mark}"),
+            labels: vec!["tech-debt".into(), "tamma:p2".into()],
+            parent: None,
+            source_alert: None,
+        };
+        let filed = f
+            .issues
+            .create(&f.ctx, Tracker::Github, &new, "file-issue:run-1:x", true)
+            .unwrap();
+        let n: u64 = filed
+            .reference
+            .strip_prefix("acme/app#")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let on_forge = f.fake.gh_issue("acme/app", n).unwrap();
+        assert_eq!(on_forge.author, "alice");
+        assert_eq!(on_forge.labels, ["tech-debt", "tamma:p2"]);
+        assert!(f.fake.gh_issue("other/secret", 2).is_none());
+        let find = |label: &str, marker: &str| {
+            f.issues
+                .find_own_marked(&f.ctx, Tracker::Github, label, marker)
+                .unwrap()
+        };
+        let found = find("tech-debt", &mark).unwrap();
+        assert_eq!(
+            (found.number, found.reference.as_str()),
+            (n, filed.reference.as_str())
+        );
+        assert_eq!(found.url.as_deref(), Some(filed.url.as_str()));
+        // A different title is a different marker; a different label is not this filing.
+        assert!(find("tech-debt", &marker("p1", "Tech debt: other")).is_none());
+        assert!(find("known-issue", &mark).is_none());
+        // Someone else's copy of a marker, and this account's issue in another repository.
+        let copied = marker("p1", "Known issue: copied");
+        f.fake.gh_add_issue_by(
+            "acme/app",
+            90,
+            "mallory",
+            "Known issue: copied",
+            &copied,
+            &["known-issue"],
+        );
+        assert!(find("known-issue", &copied).is_none());
+        let elsewhere = marker("p1", "Known issue: elsewhere");
+        f.fake.gh_add_issue_by(
+            "other/secret",
+            91,
+            "alice",
+            "Known issue: elsewhere",
+            &elsewhere,
+            &["known-issue"],
+        );
+        assert!(find("known-issue", &elsewhere).is_none());
+        // Linear is not offered here yet.
+        assert!(f
+            .issues
+            .find_own_marked(&f.ctx, Tracker::Linear, "tech-debt", &mark)
+            .is_err());
     }
 
     fn comment(text: &str) -> IssueChange {
@@ -744,7 +910,7 @@ mod tests {
             .labels
             .contains(&TRIAGING_LABEL.to_owned()));
         assert!(f.issues.read(&f.ctx, &seven).unwrap().triaging);
-        // Parents and creation come later: each says so plainly.
+        // Parents and sub-issues come later: each says so plainly.
         let parent = IssueChange {
             set_parent: Some(IssueRef::parse("#8").unwrap()),
             ..IssueChange::default()
@@ -758,16 +924,15 @@ mod tests {
             "{}",
             e.message
         );
-        let e = sources
-            .create(
-                &f.ctx,
-                &tamma_workflows::issues::NewIssue::default(),
-                "cmd-n",
-                true,
-            )
-            .unwrap_err();
+        // GitHub files new issues now (the `file_issue` step); sub-issues come later.
+        let sub = tamma_workflows::issues::NewIssue {
+            title: "Child".into(),
+            parent: Some(IssueRef::parse("#8").unwrap()),
+            ..Default::default()
+        };
+        let e = sources.create(&f.ctx, &sub, "cmd-n", true).unwrap_err();
         assert!(
-            e.message.contains("can't create issues yet"),
+            e.message.contains("can't file sub-issues yet"),
             "{}",
             e.message
         );

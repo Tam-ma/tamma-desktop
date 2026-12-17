@@ -3344,6 +3344,13 @@ impl Workflows {
         &self,
         input: &settle::RunInput<'_>,
     ) -> Result<settle::RunOutcome> {
+        // The risk guard holds in every settle, at any dial and whatever the votes: only a
+        // person accepts work with a critical finding open (the cell's `IsCriticalByReviewer`).
+        let outcome = self.execute_settle_unguarded(input)?;
+        Ok(settle::risk_guard(outcome, input.review))
+    }
+
+    fn execute_settle_unguarded(&self, input: &settle::RunInput<'_>) -> Result<settle::RunOutcome> {
         match input.mode {
             Some(Settle::Orchestrator) => {
                 let answer = self.settle_orchestrator_turn(input, None)?;
@@ -4758,6 +4765,8 @@ fn plain_document_subject(key: DocumentTypeKey) -> &'static str {
         DocumentTypeKey::Diagnosis => "diagnosis",
         DocumentTypeKey::Prose => "document",
         DocumentTypeKey::WorkBrief => "work brief",
+        DocumentTypeKey::Epic => "epic",
+        DocumentTypeKey::Stories => "stories",
     }
 }
 

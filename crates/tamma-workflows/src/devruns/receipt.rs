@@ -70,6 +70,17 @@ pub enum ActionOutcome {
     Denied,
 }
 
+/// The issue a `file_issue` step filed or reused (the cell's `filed_issue`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FiledIssue {
+    pub number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub reused: bool,
+    /// `dev_bugs` | `wiki` | `code_comment` | `changelog` | `pr_body` | `none`.
+    pub doc_location: String,
+}
+
 /// One question of a debug intake (same limits as requirements).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireQuestion {
@@ -170,6 +181,14 @@ pub struct CodingReceipt {
     /// as the test files name them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub already_passing: Option<Vec<String>>,
+    /// How many tests Tamma's own run of the test command counted after the step. The cell's
+    /// progress check (and the local one) reads a fix round that lost tests as no progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests_total: Option<u32>,
+    /// The SHA-256 of Tamma's own diff against the run's base after the step. The same hash
+    /// as the round before means the fix changed nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_sha256: Option<String>,
 }
 
 /// One self-review finding as the cell reads it (`StepReceipt.review_issues`, Tamma PR #739):
@@ -182,6 +201,11 @@ pub struct ReviewIssue {
     pub id: String,
     pub severity: String,
     pub category: String,
+    /// The reviewer's rating of the finding (impact, probability, severity, a reason each),
+    /// for a stuck review's settle. Local only: the Brain client's `ReviewIssueRef` has no such
+    /// field, so it never reaches the wire (the cell's Orchestrator rates findings itself).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assessment: Option<super::review_loop::Assessment>,
 }
 
 /// The most findings a receipt carries (the cell refuses a longer list).
@@ -194,8 +218,6 @@ pub const CLOSED_SEVERITIES: &[&str] = &["minor", "nit", "suggestion", "style", 
 pub const TIED_CATEGORIES: &[&str] = &["acceptance", "plan", "regression"];
 /// A security finding blocks at any severity.
 pub const SECURITY_CATEGORY: &str = "security";
-/// Categories the last attempt's settle never waives, however often they repeat.
-pub const NEVER_SETTLED_CATEGORIES: &[&str] = &["acceptance", "regression", SECURITY_CATEGORY];
 
 impl ReviewIssue {
     /// Major: any severity but the closed ones (an unknown severity counts as major).
@@ -206,14 +228,8 @@ impl ReviewIssue {
     /// Blocks the self-review: a security finding, or a major finding tied to an acceptance
     /// criterion, the plan or a regression (the cell's `IsBlockingSelfReviewFinding`).
     pub fn is_blocking(&self) -> bool {
-        self.category == SECURITY_CATEGORY
+        super::review_loop::is_security(&self.category)
             || (self.is_major() && TIED_CATEGORIES.contains(&self.category.as_str()))
-    }
-
-    /// May settle on the last attempt when it repeats: only a tied `plan` finding (never
-    /// acceptance, regression or security), as the cell's `SelfReviewNeverSettled`.
-    pub fn may_settle(&self) -> bool {
-        !NEVER_SETTLED_CATEGORIES.contains(&self.category.as_str())
     }
 }
 
@@ -261,6 +277,7 @@ pub fn read_review_issues(v: &serde_json::Value) -> Option<Vec<ReviewIssue>> {
             id: field("id").and_then(review_id)?,
             severity: field("severity").and_then(review_token)?,
             category: field("category").and_then(review_token)?,
+            assessment: super::review_loop::Assessment::read(&item["assessment"]),
         };
         match out.iter_mut().find(|i| i.id == issue.id) {
             Some(seen) => {
@@ -309,6 +326,12 @@ pub struct StepReceipt {
     /// `None` when the review gave no readable list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_issues: Option<Vec<ReviewIssue>>,
+    /// A short closed reason for the server (`unsupported` on a `file_issue` step).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    /// `file_issue`: the issue filed or reused (with `action_outcome: done`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filed_issue: Option<FiledIssue>,
     /// The turn was stopped before it finished (past the driver's free re-runs): the failed
     /// status is not the agent's answer. Set by the driver only; never sent to the server.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -330,6 +353,8 @@ impl StepReceipt {
             debug: None,
             coding: None,
             review_issues: None,
+            notes: None,
+            filed_issue: None,
             turn_stopped: false,
             missing_tool: None,
         }
@@ -450,12 +475,14 @@ mod tests {
                     id: "AC-2-empty".into(),
                     severity: "major".into(),
                     category: "edge_case".into(),
+                    assessment: None,
                 },
                 // A repeated id keeps one entry: the blocking one.
                 ReviewIssue {
                     id: "sec_1".into(),
                     severity: "minor".into(),
                     category: "security".into(),
+                    assessment: None,
                 },
             ]
         );
@@ -498,6 +525,7 @@ mod tests {
             id: "p1".into(),
             severity: "major".into(),
             category: "plan".into(),
+            assessment: None,
         }]);
         let v = serde_json::to_value(&r).unwrap_or_default();
         assert_eq!(
@@ -523,6 +551,7 @@ mod tests {
                 id: "d1".into(),
                 severity: "major".into(),
                 category: "plan".into(),
+                assessment: None,
             }]
         );
         assert!(list[0].is_blocking());
