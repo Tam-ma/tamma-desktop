@@ -8,7 +8,7 @@
 2. **`plan` (Local/Lite/Full):** Add `design-principles` check (`architect`) and `test-spec` binding (`tester`); add `lite-plan` and Full Desktop cell root.
 3. **`spec` (Local/Lite/Full):** Bring Desktop `adl.spec` (PR #825) to Lite (`lite-spec` with `tech_writer` polish) and Full (`spec`).
 4. **`split-work` (Lite/Full):**
-   - **Lite:** Runs with a **Lite-only team** drawn strictly from the 9 Lite roles (`developer` drafts 2–8 ordered children; `product_owner` and `tester` review & vote; majority accepts, `product_owner` breaks ties; `orchestrator` creates children). Zero Full-only roles (`pentester`, `devops`, `sre`).
+   - **Lite:** Runs with a **Lite-only team** drawn strictly from the 9 Lite roles (`developer` drafts 2–8 ordered children; `product_owner` and `tester` review & vote; majority accepts, `orchestrator` decides on a tie or no agreement; `orchestrator` creates children). Zero Full-only roles (`pentester`, `devops`, `sre`).
    - **Full:** Uses the Full team mechanics decided in **D-1**.
 5. **`work` (Local/Lite/Full):** Align Local `adl.issue-to-pr`, Lite `issue-to-pr`, and Full `desktop-work` (D14) to the updated sub-flows.
 
