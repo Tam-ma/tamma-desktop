@@ -879,13 +879,22 @@ fn run_provider_turn(
     };
     let v = turns
         .run_owned_unless(hub, spec, sub_thread_id, None, cancelled)
-        .map_err(|e| PortError {
-            reason: e
+        .map_err(|e| {
+            let reason = e
                 .data
                 .as_ref()
                 .and_then(|data| data["reason"].as_str())
-                .map(str::to_owned),
-            ..PortError::retryable(e.message)
+                .map(str::to_owned);
+            let uncertain = e
+                .data
+                .as_ref()
+                .and_then(|data| data["outcome_uncertain"].as_bool())
+                .unwrap_or(false);
+            PortError {
+                reason,
+                retryable: !uncertain,
+                ..PortError::retryable(e.message)
+            }
         })
         .map_err(stopping)?;
     if v["status"] != "completed" {

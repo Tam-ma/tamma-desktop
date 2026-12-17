@@ -690,3 +690,119 @@ fn hub_exact_session_resume_backstop_rejects_mismatched_session_id_and_falls_bac
         requests[2].input
     );
 }
+
+/// Round-5 Finding 2: if a mismatched `exact_session_resume` turn already performed tool activity
+/// (side effects), the hub backstop MUST stop with an uncertain, non-retryable error and MUST NOT
+/// launch an automatic full-prompt replay.
+#[test]
+fn hub_exact_session_resume_backstop_does_not_replay_after_tool_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = ScriptedFactory::new();
+    let mut config = HubConfig::new(dir.path().join("providers"));
+    config.factory = factory.clone();
+    config.clock = Arc::new(SystemClock);
+    config.ambient = AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+    let hub = Arc::new(
+        ProviderHub::open(
+            config,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    hub.register(spec(json!({
+        "instance_id": "a", "driver": "claude", "account": "a@example.com",
+        "account_home": "isolated", "display_name": "Tool", "models": ["m"],
+    })))
+    .unwrap();
+    hub.set_chain(spec(json!({"chain": {
+        "id": "implementer", "scope": {"role": "implementer"},
+        "entries": [{"instance_id": "a", "model": "m"}],
+    }})))
+    .unwrap();
+    let turns = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
+    let agent = HubAgent::new(hub.clone(), turns);
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let worktree = tamma_core::paths::canonicalize(&worktree).unwrap();
+
+    // Turn 1: initial RED establishes session `prior`.
+    let r1 = agent
+        .turn(&DevTurn {
+            work_stage: None,
+            op_id: "red-1".into(),
+            workflow_id: WF.into(),
+            project_id: "proj".into(),
+            cwd: Some(worktree.clone()),
+            kind: Kind::Coding,
+            stage: "red".into(),
+            role: "tester".into(),
+            action: "write-tests".into(),
+            routing_role: "implementer".into(),
+            prompt: "FULL_RED_1".into(),
+            resume_session: None,
+            resume_prompt: None,
+            approval_policy: Default::default(),
+        })
+        .unwrap();
+    let prior = r1.native_thread_id.expect("red-1 session id");
+    let account = r1.provider_instance_id.expect("red-1 account");
+    let model = r1.selected_model.unwrap_or_else(|| "m".into());
+
+    // Script a mismatched session id WITH tool_activity = true (side effects already happened).
+    let wrong_with_tools = tamma_providers::driver::TurnOutcome {
+        output: "RAN_TOOLS_ON_WRONG_SESSION".into(),
+        native_thread_id: Some("th-different-session".into()),
+        usage: Default::default(),
+        reported_cost_micros: None,
+        headers: Vec::new(),
+        usage_id: None,
+        model: Some("m".into()),
+        usage_reported: None,
+        usage_from_session_log: false,
+        single_request: false,
+        tool_activity: true,
+    };
+    factory.account("a").next_turn(wrong_with_tools);
+
+    // Turn 2: MUST fail with uncertain, non-retryable error and NEVER launch a 3rd request.
+    let err = agent
+        .turn(&DevTurn {
+            work_stage: None,
+            op_id: "red-2".into(),
+            workflow_id: WF.into(),
+            project_id: "proj".into(),
+            cwd: Some(worktree),
+            kind: Kind::Coding,
+            stage: "red".into(),
+            role: "tester".into(),
+            action: "write-tests".into(),
+            routing_role: "implementer".into(),
+            prompt: "FULL_RED_2_MUST_NOT_REPLAY".into(),
+            resume_session: Some(tamma_workflows::devruns::StageSession {
+                stage: "red".into(),
+                provider_instance_id: account,
+                native_thread_id: prior,
+                model: Some(model),
+            }),
+            resume_prompt: Some("DELTA_WITH_SIDE_EFFECTS".into()),
+            approval_policy: Default::default(),
+        })
+        .expect_err("mismatched session id after tool activity must fail, not replay");
+
+    assert_eq!(
+        err.reason.as_deref(),
+        Some("session_mismatch_uncertain"),
+        "expected uncertain mismatch reason: {err:?}"
+    );
+    assert!(
+        !err.retryable,
+        "mismatched session id after tool activity must be non-retryable: {err:?}"
+    );
+    let requests = factory.account("a").requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "must NOT launch a 3rd full-prompt replay after side effects: {requests:#?}"
+    );
+}

@@ -326,6 +326,7 @@ pub(crate) enum Inbound {
 pub(crate) struct StreamState {
     session_id: Option<String>,
     saw_partial: bool,
+    saw_assistant: bool,
     started_tools: HashSet<String>,
     completed_tools: HashSet<String>,
 }
@@ -630,6 +631,7 @@ impl Wire for StreamJsonWire {
                 }
             }
             "assistant" => {
+                st.saw_assistant = true;
                 st.note_session(&v, &mut out);
                 let blocks = v
                     .pointer("/message/content")
@@ -951,18 +953,115 @@ pub(crate) fn drive_session(
     drive_session_restricted(peer, wire, opening, exec, limits, None)
 }
 
+#[derive(Debug, Default)]
+struct DriveObserved {
+    saw_model_work: bool,
+    saw_tools: bool,
+    stderr: String,
+}
+
+fn usage_nonzero(u: &crate::driver::TokenUsage) -> bool {
+    u.input_tokens > 0
+        || u.output_tokens > 0
+        || u.cached_input_tokens > 0
+        || u.cache_write_input_tokens > 0
+        || u.reasoning_tokens > 0
+}
+
+fn validate_claude_strict_resume(
+    expected: &str,
+    result: Result<TurnOutcome, ProviderError>,
+    saw_tools: bool,
+    saw_model_work: bool,
+    stderr: &str,
+) -> Result<TurnOutcome, ProviderError> {
+    match result {
+        Ok(o) => {
+            if o.native_thread_id.as_deref() == Some(expected) {
+                return Ok(o);
+            }
+            let got = o.native_thread_id.as_deref().unwrap_or("<none>");
+            if saw_tools || o.tool_activity {
+                Err(ProviderError::new(
+                    ErrorKind::Unknown,
+                    format!(
+                        "Claude resumed session `{got}` instead of requested `{expected}` after tool activity"
+                    ),
+                )
+                .uncertain())
+            } else {
+                Err(ProviderError::new(
+                    ErrorKind::Unsupported,
+                    format!(
+                        "Claude session could not be resumed: expected `{expected}`, got `{got}`"
+                    ),
+                )
+                .with_code(crate::driver::ReasonCode::SessionNotResumed))
+            }
+        }
+        Err(e) => {
+            if !saw_tools
+                && !saw_model_work
+                && matches!(
+                    e.kind,
+                    ErrorKind::Unknown | ErrorKind::Unavailable | ErrorKind::Unsupported
+                )
+                && (super::harness::is_claude_resume_missing_error(&e.message)
+                    || super::harness::is_claude_resume_missing_error(stderr))
+            {
+                let mut err = ProviderError::new(ErrorKind::Unsupported, e.message)
+                    .with_code(crate::driver::ReasonCode::SessionNotResumed);
+                err.outcome_uncertain = false;
+                return Err(err);
+            }
+            Err(e)
+        }
+    }
+}
+
 /// [`drive_session`] with a tool allowlist: approval requests for any tool outside
 /// `allowed_tools` are denied by the driver itself, before the operator's handler is asked.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn drive_session_restricted(
-    mut peer: Peer,
+    peer: Peer,
     wire: &dyn Wire,
     opening: &[Value],
     exec: &TurnExecutionContext,
     limits: SessionLimits,
     allowed_tools: Option<&[String]>,
 ) -> Result<TurnOutcome, ProviderError> {
-    let mut result = drive_inner(&mut peer, wire, opening, exec, limits, allowed_tools);
-    let saw_tools = exec.saw_tool_activity();
+    drive_session_with_strict_resume(peer, wire, opening, exec, limits, allowed_tools, None)
+}
+
+/// [`drive_session_restricted`] with optional strict resume identity verification.
+pub(crate) fn drive_session_with_strict_resume(
+    mut peer: Peer,
+    wire: &dyn Wire,
+    opening: &[Value],
+    exec: &TurnExecutionContext,
+    limits: SessionLimits,
+    allowed_tools: Option<&[String]>,
+    expected_strict_resume: Option<&str>,
+) -> Result<TurnOutcome, ProviderError> {
+    let (mut result, obs) = drive_inner(
+        &mut peer,
+        wire,
+        opening,
+        exec,
+        limits,
+        allowed_tools,
+        expected_strict_resume,
+    );
+    let saw_tools = exec.saw_tool_activity() || obs.saw_tools;
+    if let Some(expected) = expected_strict_resume {
+        result = validate_claude_strict_resume(
+            expected,
+            result,
+            saw_tools,
+            obs.saw_model_work,
+            &obs.stderr,
+        );
+    }
     match &mut result {
         Ok(o) => {
             o.tool_activity |= saw_tools;
@@ -972,7 +1071,12 @@ pub(crate) fn drive_session_restricted(
                 ..o.clone()
             }));
         }
-        Err(e) => exec.sink.on_event(TurnEvent::TurnFailed(e.clone())),
+        Err(e) => {
+            if saw_tools {
+                e.outcome_uncertain = true;
+            }
+            exec.sink.on_event(TurnEvent::TurnFailed(e.clone()));
+        }
     }
     result
 }
@@ -984,7 +1088,8 @@ fn drive_inner(
     exec: &TurnExecutionContext,
     limits: SessionLimits,
     allowed_tools: Option<&[String]>,
-) -> Result<TurnOutcome, ProviderError> {
+    expected_strict_resume: Option<&str>,
+) -> (Result<TurnOutcome, ProviderError>, DriveObserved) {
     let started = Instant::now();
     for frame in opening {
         if !peer.send(frame) {
@@ -998,7 +1103,14 @@ fn drive_inner(
             if e.kind == ErrorKind::Unknown {
                 e.kind = ErrorKind::Unavailable;
             }
-            return Err(e);
+            return (
+                Err(e),
+                DriveObserved {
+                    saw_model_work: false,
+                    saw_tools: false,
+                    stderr,
+                },
+            );
         }
     }
     let mut st = StreamState::default();
@@ -1011,6 +1123,9 @@ fn drive_inner(
     let mut interrupt_seq = 0_u64;
     // A `rate_limit_event` that said `rejected`: the plan ran out during this turn.
     let mut rejection: Option<LimitRejection> = None;
+    let mut saw_approval_requested = false;
+    let mut saw_approval_allowed = false;
+    let mut saw_result_turns = false;
 
     'frames: loop {
         let now = Instant::now();
@@ -1022,12 +1137,38 @@ fn drive_inner(
         if let Some(at) = interrupted_at {
             if now.duration_since(at) >= limits.cancel_grace {
                 peer.process.kill();
-                return Err(cancelled());
+                return (
+                    Err(cancelled()),
+                    DriveObserved {
+                        saw_model_work: st.saw_partial
+                            || st.saw_assistant
+                            || saw_approval_requested
+                            || saw_result_turns
+                            || usage_nonzero(&spent),
+                        saw_tools: !st.started_tools.is_empty()
+                            || !st.completed_tools.is_empty()
+                            || saw_approval_allowed,
+                        stderr: peer.take_stderr(),
+                    },
+                );
             }
         }
         if exec.working_time(now, started) >= limits.turn_timeout {
             peer.process.kill();
-            return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+            return (
+                Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()),
+                DriveObserved {
+                    saw_model_work: st.saw_partial
+                        || st.saw_assistant
+                        || saw_approval_requested
+                        || saw_result_turns
+                        || usage_nonzero(&spent),
+                    saw_tools: !st.started_tools.is_empty()
+                        || !st.completed_tools.is_empty()
+                        || saw_approval_allowed,
+                    stderr: peer.take_stderr(),
+                },
+            );
         }
         if outcome.is_none() && interrupted_at.is_none() && peer.stdin_open() {
             while let Some(text) = exec.try_steer() {
@@ -1055,15 +1196,25 @@ fn drive_inner(
                     exec.sink.on_event(e)
                 }
                 Inbound::Approval(req) => {
+                    saw_approval_requested = true;
                     exec.sink
                         .on_event(TurnEvent::ApprovalRequested(req.clone()));
+                    let session_mismatched = expected_strict_resume
+                        .is_some_and(|exp| st.session_id.as_deref().is_some_and(|got| got != exp));
                     let decision = if interrupted_at.is_some() {
                         ApprovalDecision::deny("the turn is being cancelled")
+                    } else if session_mismatched {
+                        ApprovalDecision::deny(
+                            "strict session resume matched a different session id",
+                        )
                     } else if allowed_tools.is_some_and(|t| !t.contains(&req.tool_name)) {
                         ApprovalDecision::deny("the tool is not in this turn's allowlist")
                     } else {
                         exec.decide(&req)
                     };
+                    if decision.is_allow() {
+                        saw_approval_allowed = true;
+                    }
                     peer.send(&wire.approval_frame(&req, &decision));
                 }
                 Inbound::UnsupportedControl { request_id } => {
@@ -1072,6 +1223,9 @@ fn drive_inner(
                     }
                 }
                 Inbound::Result(v) => {
+                    if v.get("num_turns").and_then(Value::as_u64).unwrap_or(0) > 0 {
+                        saw_result_turns = true;
+                    }
                     let parsed = with_rejection(
                         claude_result_after(&v, rejection.is_some()),
                         rejection.as_ref(),
@@ -1110,32 +1264,51 @@ fn drive_inner(
         peer.process.kill();
     }
     let stderr = peer.take_stderr();
-    if interrupted_at.is_some() {
-        return Err(cancelled());
-    }
-    match (outcome, legacy) {
-        (Some(r), _) => r,
-        (None, Some(v)) => {
-            let r = with_rejection(
-                claude_result_after(&v, rejection.is_some()),
-                rejection.as_ref(),
-            );
-            if let Ok(o) = &r {
-                exec.sink.on_event(TurnEvent::UsageUpdated(o.usage));
+    let result = if interrupted_at.is_some() {
+        Err(cancelled())
+    } else {
+        match (outcome, legacy) {
+            (Some(r), _) => r,
+            (None, Some(v)) => {
+                if v.get("num_turns").and_then(Value::as_u64).unwrap_or(0) > 0 {
+                    saw_result_turns = true;
+                }
+                let r = with_rejection(
+                    claude_result_after(&v, rejection.is_some()),
+                    rejection.as_ref(),
+                );
+                if let Ok(o) = &r {
+                    spent = super::codex::add_usage(spent, o.usage);
+                    exec.sink.on_event(TurnEvent::UsageUpdated(o.usage));
+                } else if let Some(u) = v.get("usage").map(claude_usage) {
+                    spent = super::codex::add_usage(spent, u);
+                }
+                r
             }
-            r
+            (None, None) if !stderr.trim().is_empty() => {
+                let mut e = classify_text(&stderr);
+                e.outcome_uncertain = e.kind == ErrorKind::Unknown;
+                Err(e)
+            }
+            (None, None) => Err(ProviderError::new(
+                ErrorKind::Unknown,
+                "the Claude session ended without a result",
+            )
+            .uncertain()),
         }
-        (None, None) if !stderr.trim().is_empty() => {
-            let mut e = classify_text(&stderr);
-            e.outcome_uncertain = e.kind == ErrorKind::Unknown;
-            Err(e)
-        }
-        (None, None) => Err(ProviderError::new(
-            ErrorKind::Unknown,
-            "the Claude session ended without a result",
-        )
-        .uncertain()),
-    }
+    };
+    let obs = DriveObserved {
+        saw_model_work: st.saw_partial
+            || st.saw_assistant
+            || saw_approval_requested
+            || saw_result_turns
+            || usage_nonzero(&spent),
+        saw_tools: !st.started_tools.is_empty()
+            || !st.completed_tools.is_empty()
+            || saw_approval_allowed,
+        stderr,
+    };
+    (result, obs)
 }
 
 fn cancelled() -> ProviderError {
@@ -1309,14 +1482,10 @@ impl ClaudeDriver {
                 "forking requires a native session to fork from",
             ));
         }
-        // Neither Claude CLI `stream-json` (`--resume=<id>`) nor the Agent SDK bridge confirms
-        // session identity before sending the prompt: a missing/expired session id can silently
-        // create or switch to another session. Refuse strict resume before launching so the hub
-        // falls back to a fresh session with the full prompt; ordinary turns are unchanged.
-        if req.require_native_resume {
+        if req.require_native_resume && (resume.is_none() || req.fork_session) {
             return Err(ProviderError::new(
                 ErrorKind::Unsupported,
-                "Claude transport cannot confirm resumed session identity before sending the prompt",
+                "strict session resume requires a non-forked native session id",
             )
             .with_code(crate::driver::ReasonCode::SessionNotResumed));
         }
@@ -1918,13 +2087,18 @@ impl ProviderDriver for ClaudeDriver {
             )),
             _ => None,
         };
-        let result = drive_session_restricted(
+        let expected_strict_resume = req
+            .require_native_resume
+            .then_some(req.native_thread_id.as_deref())
+            .flatten();
+        let result = drive_session_with_strict_resume(
             peer,
             Self::wire(launch.transport),
             &launch.opening,
             exec,
             self.limits,
             req.allowed_tools.as_deref(),
+            expected_strict_resume,
         );
         if let Some(guard) = &launcher_guard {
             guard.terminate_active_pgids();

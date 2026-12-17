@@ -9349,11 +9349,19 @@ impl ProviderHub {
                     if spec.exact_session_resume {
                         let expected = spec.required_session.as_ref().map(|(_, s)| s.as_str());
                         if expected.is_none() || outcome.native_thread_id.as_deref() != expected {
-                            if tool_activity {
+                            let had_side_effects = tool_activity || outcome.tool_activity;
+                            if had_side_effects {
                                 inner.state.cost.mark_uncertain(&dispatch.fence.attempt_id);
-                            } else {
-                                inner.state.cost.release(&dispatch.fence.attempt_id);
+                                self.save(inner)?;
+                                return Err(HubError::conflict(
+                                    "The coding session returned a different session id after tool activity; refusing automatic replay",
+                                )
+                                .with_data(json!({
+                                    "reason": "session_mismatch_uncertain",
+                                    "outcome_uncertain": true
+                                })));
                             }
+                            inner.state.cost.release(&dispatch.fence.attempt_id);
                             self.save(inner)?;
                             return Err(HubError::conflict(
                                 "The coding session could not be resumed: returned session id did not match the requested session",
@@ -9403,6 +9411,7 @@ impl ProviderHub {
                 Err(mut err) => {
                     if spec.exact_session_resume
                         && !tool_activity
+                        && !err.outcome_uncertain
                         && err.code == Some(crate::driver::ReasonCode::SessionNotResumed)
                     {
                         inner.state.cost.release(&dispatch.fence.attempt_id);

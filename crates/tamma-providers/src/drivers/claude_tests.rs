@@ -1745,15 +1745,24 @@ fn every_claude_tool_decoded_from_its_frame_has_an_action() {
     }
 }
 
-/// Round-4 Finding 1: neither Claude CLI `stream-json` nor the Agent SDK bridge can confirm
-/// session identity before sending the prompt, so BOTH must refuse `require_native_resume = true`
-/// with `SessionNotResumed` before launching anything, while ordinary turns (`require_native_resume
-/// = false`) keep passing `--resume` / `resume`.
+/// Round-5 Finding 1: Claude CLI `stream-json` and the Agent SDK bridge re-enable strict native
+/// resume when a `native_thread_id` is supplied, and validate the turn outcome:
+/// - missing `native_thread_id` fails closed before launching (`SessionNotResumed`);
+/// - matching `session_id` on a successful result succeeds;
+/// - explicit missing-session errors before any model or tool work (even when the error text or
+///   error frame mentions the requested id) are classified as `SessionNotResumed`;
+/// - errors after model/tool work or auth errors are NOT reclassified as `SessionNotResumed`;
+/// - a mismatched `session_id` on an otherwise successful result fails as `SessionNotResumed` when
+///   no tools ran, and as uncertain `Unknown` (never `SessionNotResumed`) after tool activity.
 #[test]
-fn claude_stream_json_and_agent_sdk_refuse_strict_resume_before_launching() {
+fn claude_stream_json_and_agent_sdk_strict_resume_validation() {
     let bridge = std::env::temp_dir().join("tamma-claude-sdk-bridge-test.mjs");
-    let cases = [
-        ("stream-json", json!({"binary": absolute_missing_binary()})),
+    let cases: [(&str, Value, &dyn Wire); 2] = [
+        (
+            "stream-json",
+            json!({"binary": absolute_missing_binary()}),
+            &StreamJsonWire,
+        ),
         (
             "agent-sdk",
             json!({
@@ -1761,47 +1770,261 @@ fn claude_stream_json_and_agent_sdk_refuse_strict_resume_before_launching() {
                 "binary": absolute_missing_binary(),
                 "bridge_command": bridge.to_string_lossy()
             }),
+            &BridgeWire,
         ),
     ];
-    for (label, cfg) in cases {
+    for (label, cfg, wire) in cases {
         let (_dir, ctx) = context(cfg);
         let driver = ClaudeDriver::new();
-        let (_sink, exec) = collecting();
 
+        // 1. Strict resume WITH native_thread_id prepares `--resume=th-prior` / `"resume":"th-prior"`.
         let mut strict = TurnRequest::new("wf-1", "att-1", "claude-sonnet-4-6", "DELTA_ONLY");
         strict.native_thread_id = Some("th-prior".into());
         strict.require_native_resume = true;
-        // Because `binary` is missing, any attempt to spawn would return `NotInstalled`; getting
-        // `Unsupported` + `SessionNotResumed` proves it failed closed before launching.
+        let launch = driver
+            .prepare(&ctx, &strict)
+            .expect("strict Claude resume with native_thread_id must prepare");
+        if label == "stream-json" {
+            assert!(
+                launch.args.iter().any(|a| a == "--resume=th-prior"),
+                "{label}: {:?}",
+                launch.args
+            );
+        } else {
+            assert_eq!(launch.opening[0]["resume"], "th-prior", "{label}");
+        }
+
+        // 2. Strict resume WITHOUT native_thread_id fails closed before launching.
+        let (_sink, exec) = collecting();
+        let mut missing_id = TurnRequest::new("wf-1", "att-2", "claude-sonnet-4-6", "DELTA_ONLY");
+        missing_id.native_thread_id = None;
+        missing_id.require_native_resume = true;
         let err = driver
-            .run_turn_streaming(&ctx, &strict, &exec)
-            .expect_err("Claude transport must refuse strict resume");
+            .run_turn_streaming(&ctx, &missing_id, &exec)
+            .expect_err("strict resume without native_thread_id must fail closed before launch");
         assert_eq!(err.kind, ErrorKind::Unsupported, "{label}: {err:?}");
         assert_eq!(
             err.code,
             Some(crate::driver::ReasonCode::SessionNotResumed),
             "{label}: {err:?}"
         );
+        assert!(!err.outcome_uncertain, "{label}: {err:?}");
+
+        let wrap = move |msg: Value| {
+            if label == "stream-json" {
+                msg
+            } else {
+                json!({"type": "sdk_message", "message": msg})
+            }
+        };
+
+        // 3. Valid strict resume with matching session_id succeeds.
+        let (sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "success", "is_error": false, "result": "resumed ok",
+                "session_id": "th-prior", "uuid": "u-1", "total_cost_usd": 0.01,
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            })));
+            m.wait_eof();
+        });
+        let out = drive_session_with_strict_resume(
+            peer,
+            wire,
+            &launch.opening,
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect("matching session_id must succeed");
+        assert_eq!(out.native_thread_id.as_deref(), Some("th-prior"), "{label}");
         assert!(
-            !err.outcome_uncertain,
-            "{label}: strict resume refusal before launch must not be uncertain"
+            sink.events()
+                .iter()
+                .any(|e| matches!(e, TurnEvent::TurnCompleted(_))),
+            "{label}: expected TurnCompleted"
         );
 
-        // Ordinary non-strict turn with native_thread_id still prepares `--resume` / `resume`.
-        let mut ordinary = TurnRequest::new("wf-1", "att-2", "claude-sonnet-4-6", "FOLLOW_UP");
-        ordinary.native_thread_id = Some("th-prior".into());
-        ordinary.require_native_resume = false;
-        let launch = driver
-            .prepare(&ctx, &ordinary)
-            .expect("ordinary Claude resume turn must stay supported");
-        if label == "stream-json" {
-            assert!(
-                launch.args.iter().any(|a| a == "--resume=th-prior"),
-                "{:?}",
-                launch.args
-            );
-        } else {
-            assert_eq!(launch.opening[0]["resume"], "th-prior");
-        }
+        // 4. Missing-session error before any model/tool work (even though the error text AND
+        //    `session_id` mention `th-prior`) is classified as `SessionNotResumed`, NOT a match.
+        let (sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            if label == "stream-json" {
+                m.emit(json!({
+                    "type": "result", "subtype": "error_during_execution", "is_error": true,
+                    "session_id": "th-prior",
+                    "errors": ["No conversation found with session ID: th-prior"],
+                }));
+            } else {
+                m.emit(json!({
+                    "type": "error",
+                    "message": "No conversation found with session ID: th-prior",
+                }));
+            }
+            m.wait_eof();
+        });
+        let err = drive_session_with_strict_resume(
+            peer,
+            wire,
+            &launch.opening,
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect_err("missing session error must never be treated as a match");
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{label}: {err:?}");
+        assert_eq!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{label}: {err:?}"
+        );
+        assert!(!err.outcome_uncertain, "{label}: {err:?}");
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, TurnEvent::TurnCompleted(_))),
+            "{label}: failed resume must not emit TurnCompleted"
+        );
+
+        // 5. Missing-session-like text AFTER model work happened must NOT become SessionNotResumed.
+        let (_sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "stream_event", "session_id": "th-prior",
+                "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "working..."}}
+            })));
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "error_during_execution", "is_error": true,
+                "session_id": "th-prior", "num_turns": 1,
+                "usage": {"input_tokens": 40, "output_tokens": 12},
+                "errors": ["No conversation found with session ID: th-prior"],
+            })));
+            m.wait_eof();
+        });
+        let err = drive_session_with_strict_resume(
+            peer,
+            wire,
+            &launch.opening,
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect_err("error after model work must still fail");
+        assert_ne!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{label}: error after model work must not be reclassified as SessionNotResumed: {err:?}"
+        );
+
+        // 6. Auth failure before model work must stay AuthExpired, NOT SessionNotResumed.
+        let (_sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "error_during_execution", "is_error": true,
+                "errors": ["Your session has expired. Please log in again."],
+            })));
+            m.wait_eof();
+        });
+        let err = drive_session_with_strict_resume(
+            peer,
+            wire,
+            &launch.opening,
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect_err("auth error must fail");
+        assert_eq!(err.kind, ErrorKind::AuthExpired, "{label}: {err:?}");
+        assert_ne!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{label}: auth error must not become SessionNotResumed"
+        );
+
+        // 7. Successful result with DIFFERENT session_id and NO tool activity -> SessionNotResumed.
+        let (sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "success", "is_error": false, "result": "wrong session",
+                "session_id": "th-different", "uuid": "u-2", "total_cost_usd": 0.01,
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            })));
+            m.wait_eof();
+        });
+        let err = drive_session_with_strict_resume(
+            peer,
+            wire,
+            &launch.opening,
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect_err("mismatched session_id must fail strict resume");
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{label}: {err:?}");
+        assert_eq!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{label}: {err:?}"
+        );
+        assert!(!err.outcome_uncertain, "{label}: {err:?}");
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, TurnEvent::TurnCompleted(_))),
+            "{label}: mismatched resume must not emit TurnCompleted"
+        );
+
+        // 8. Successful result with DIFFERENT session_id AFTER tool activity -> uncertain Unknown
+        //    (NEVER SessionNotResumed so neither driver nor hub auto-replays).
+        let (sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "assistant", "session_id": "th-prior",
+                "message": {"content": [{"type": "tool_use", "id": "tu-1", "name": "Bash", "input": {"command": "echo hi"}}]}
+            })));
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "success", "is_error": false, "result": "edited files",
+                "session_id": "th-different", "uuid": "u-3", "total_cost_usd": 0.02,
+                "usage": {"input_tokens": 20, "output_tokens": 10},
+            })));
+            m.wait_eof();
+        });
+        let err = drive_session_with_strict_resume(
+            peer,
+            wire,
+            &launch.opening,
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect_err("mismatched session_id after tool activity must fail");
+        assert_eq!(err.kind, ErrorKind::Unknown, "{label}: {err:?}");
+        assert_ne!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{label}: mismatched session_id after tool activity must not return SessionNotResumed"
+        );
+        assert!(err.outcome_uncertain, "{label}: {err:?}");
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, TurnEvent::TurnCompleted(_))),
+            "{label}: mismatched resume after tool activity must not emit TurnCompleted"
+        );
     }
 }
