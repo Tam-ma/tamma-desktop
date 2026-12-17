@@ -132,7 +132,7 @@ pub(crate) fn is_completed_verdict(verdict: Option<&str>) -> bool {
 /// Version of the `cannot_check_here` guard rules. Bump whenever the guard tightens so
 /// cached passing `premerge_check` and `ask_read` records created under older rules are
 /// discarded and rechecked instead of bypassing push, PR creation, merge, or completion.
-pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 8;
+pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 9;
 
 /// True only when a recorded `outputs.premerge_check` passed for `head` (and `checked_base`,
 /// when provided) under the current [`CANNOT_CHECK_HERE_GUARD_VERSION`].
@@ -198,6 +198,25 @@ where
     })
 }
 
+fn deserialize_opt_string<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    Ok(match raw {
+        Some(Value::String(s)) => Some(s),
+        _ => None,
+    })
+}
+
+fn deserialize_cannot_check_here<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    Ok(matches!(raw, Some(Value::Bool(true))))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Item {
     pub text: String,
@@ -206,10 +225,18 @@ pub(crate) struct Item {
     /// True when verifying this item requires an outside client, external service, or physical
     /// device that cannot be reached locally. Only valid after passing both deterministic
     /// pre-filters and independent outside-only judgement.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_cannot_check_here"
+    )]
     pub cannot_check_here: bool,
     /// Name of the concrete outside dependency verified by `text`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
     pub dependency: Option<String>,
     /// Closed-set machine limitation explaining why `dependency` cannot be verified here.
     #[serde(
@@ -219,7 +246,11 @@ pub(crate) struct Item {
     )]
     pub limitation: Option<CannotCheckLimitation>,
     /// Plain-English reason why the item cannot be verified locally.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
     pub reason: Option<String>,
 }
 
@@ -878,8 +909,7 @@ fn summarize_diff_for_judge(diff: &str) -> String {
             }
         }
     }
-    let truncated = tamma_core::redact::truncate_to_budget(&out, 4 * 1024);
-    tamma_core::redact::redact(&truncated)
+    tamma_core::redact::sanitize(&out, 4 * 1024)
 }
 
 /// Strictly parses an independent judge reply. Accepts ONLY a reply whose entire content is a
@@ -942,14 +972,31 @@ fn judge_outside_only_item(
     let Some(reason) = item.reason.as_deref() else {
         return false;
     };
+    // Redact each field BEFORE JSON serialization and enforce byte budgets on the exact
+    // values placed into the payload. Never redact the serialized JSON a second time:
+    // JSON escaping (e.g. `\t`) can trigger a second redaction pass that expands fields
+    // past their budget after sanitization.
+    let item_text = tamma_core::redact::redact(&item.text);
+    let dep_text = tamma_core::redact::redact(dependency);
+    let reason_text = tamma_core::redact::redact(reason);
+    let summary_text = tamma_core::redact::sanitize(diff_summary, 4 * 1024);
+    if item_text.trim().is_empty()
+        || dep_text.trim().is_empty()
+        || reason_text.trim().is_empty()
+        || item_text.len() > MAX_CANNOT_CHECK_ITEM_BYTES
+        || dep_text.len() > MAX_CANNOT_CHECK_DEPENDENCY_BYTES
+        || reason_text.len() > MAX_CANNOT_CHECK_REASON_BYTES
+    {
+        return false;
+    }
     let payload = json!({
-        "item": item.text,
-        "dependency": dependency,
+        "item": item_text,
+        "dependency": dep_text,
         "limitation": limitation.as_str(),
-        "reason": reason,
-        "change_diff_summary": diff_summary,
+        "reason": reason_text,
+        "change_diff_summary": summary_text,
     });
-    let data = tamma_core::redact::redact(&payload.to_string());
+    let data = payload.to_string();
     let run_key = base_req
         .run_id
         .as_deref()
@@ -4776,8 +4823,7 @@ impl Workflows {
                         wf.params["repo_path"].as_str().map(Path::new),
                         "",
                     );
-                    let deliverable_summary =
-                        tamma_core::redact::truncate_to_budget(&body, 4 * 1024);
+                    let deliverable_summary = tamma_core::redact::sanitize(&body, 4 * 1024);
                     match read_reply::<ReadOnlyAssessment>(reply) {
                         Ok(a) => {
                             let (_, judged_items, judged_ask) = ask_verdict_with_judge(
@@ -7105,5 +7151,181 @@ mod tests {
             &scope,
         );
         assert!(!needs_judge_reason);
+
+        // Round 10 finding 1: malformed optional metadata (`reason`, `dependency`, `limitation`,
+        // `cannot_check_here`) must disqualify only that candidate while keeping all sibling items.
+        for bad_item in [
+            json!({
+                "text": "Verify Slack sync",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Slack",
+                "limitation": "no_account_or_credentials",
+                "reason": ["No Slack account"]
+            }),
+            json!({
+                "text": "Verify Slack sync",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": 123,
+                "limitation": "no_account_or_credentials",
+                "reason": "No Slack account"
+            }),
+            json!({
+                "text": "Verify Slack sync",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Slack",
+                "limitation": ["no_account_or_credentials"],
+                "reason": "No Slack account"
+            }),
+            json!({
+                "text": "Verify Slack sync",
+                "done": false,
+                "cannot_check_here": "yes",
+                "dependency": "Slack",
+                "limitation": "no_account_or_credentials",
+                "reason": "No Slack account"
+            }),
+        ] {
+            let group: Vec<Item> = serde_json::from_value(json!([
+                {"text": "Fix the typo in preferences", "done": false},
+                bad_item
+            ]))
+            .expect("malformed optional metadata must not fail deserialization");
+            assert_eq!(group.len(), 2);
+            let mut judge_calls = 0usize;
+            let (_, items, verdict) = ask_verdict_with_judge(
+                vec![group],
+                &["\"Fix preferences and verify Slack\"".to_owned()],
+                &scope,
+                |_, _| {
+                    judge_calls += 1;
+                    true
+                },
+            );
+            assert_eq!(judge_calls, 0);
+            assert!(verdict.is_err());
+            assert_eq!(items.len(), 2);
+            assert!(items[0].is_missing());
+            assert_eq!(items[0].text, "Fix the typo in preferences");
+            assert!(items[1].is_missing());
+            assert!(!items[1].cannot_check_here);
+            assert_eq!(items[1].text, "Verify Slack sync");
+        }
+    }
+
+    #[test]
+    fn judge_outside_only_item_redacts_per_field_without_second_pass_json_expansion() {
+        use std::sync::Mutex;
+
+        #[derive(Debug)]
+        struct CaptureJudgeChat {
+            captured: Mutex<Vec<Value>>,
+        }
+
+        impl ChatModel for CaptureJudgeChat {
+            fn reply(
+                &self,
+                req: &ChatRequest,
+            ) -> std::result::Result<crate::ports::ChatReply, crate::ports::PortError> {
+                let (_, raw) = req
+                    .prompt
+                    .split_once("Data:\n")
+                    .expect("judge prompt must contain Data payload");
+                let parsed: Value = serde_json::from_str(raw).expect("judge payload must be JSON");
+                self.captured.lock().unwrap().push(parsed);
+                Ok(crate::ports::ChatReply {
+                    models: Default::default(),
+                    text: json!({
+                        "outside_only": true,
+                        "local_actions": [],
+                        "reason": "Requires live Slack workspace credentials."
+                    })
+                    .to_string(),
+                    tool_calls: vec![],
+                    provider_instance_id: Some("judge-test".into()),
+                    output_tokens: 12,
+                })
+            }
+        }
+
+        let r = reuse_repo();
+        let chat = CaptureJudgeChat {
+            captured: Mutex::new(Vec::new()),
+        };
+        let req = ChatRequest {
+            message_id: "m-r10".into(),
+            project_id: "p1".into(),
+            cwd: None,
+            approval_policy: Default::default(),
+            text: "Check before merge".into(),
+            prompt: String::new(),
+            allowed_tools: None,
+            workflow_id: Some("wf-r10:premerge-ask".into()),
+            run_id: Some("wf-r10".into()),
+            model: None,
+            options: None,
+            strict_pin: false,
+        };
+
+        // Astra round 10 finding 2 exact repro: 2,048-byte text with `token=\t[empty]`.
+        let exact_2048 = format!("Verify{}Slack rejects token=\t[empty]", " ".repeat(2014));
+        assert_eq!(exact_2048.len(), MAX_CANNOT_CHECK_ITEM_BYTES);
+        let item = Item {
+            text: exact_2048.clone(),
+            done: false,
+            cannot_check_here: true,
+            dependency: Some("Slack".into()),
+            limitation: Some(CannotCheckLimitation::NoAccountOrCredentials),
+            reason: Some("No Slack account".into()),
+        };
+        let approved = judge_outside_only_item(
+            &r.wf,
+            &chat,
+            &req,
+            0,
+            &item,
+            "Changed files:\n- src/slack.rs\ntoken=supersecretvalue\n",
+        );
+        assert!(approved);
+        let captured = chat.captured.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let sent_item = captured[0]["item"].as_str().expect("item string");
+        assert_eq!(sent_item.len(), MAX_CANNOT_CHECK_ITEM_BYTES);
+        assert_eq!(sent_item, exact_2048);
+        let sent_summary = captured[0]["change_diff_summary"]
+            .as_str()
+            .expect("summary string");
+        assert!(
+            !sent_summary.contains("supersecretvalue"),
+            "per-field redaction must scrub diff_summary secrets before serialization: {sent_summary}"
+        );
+        drop(captured);
+
+        // Defense in depth: a direct call whose per-field redaction expands past 2,048 bytes
+        // must fail closed before calling the reviewer.
+        let expands_past_budget = format!(
+            "Verify Slack rejects token=x{}in live Slack",
+            " ".repeat(2007)
+        );
+        assert_eq!(expands_past_budget.len(), MAX_CANNOT_CHECK_ITEM_BYTES);
+        let over_budget_item = Item {
+            text: expands_past_budget,
+            done: false,
+            cannot_check_here: true,
+            dependency: Some("Slack".into()),
+            limitation: Some(CannotCheckLimitation::NoAccountOrCredentials),
+            reason: Some("No Slack account".into()),
+        };
+        assert!(!judge_outside_only_item(
+            &r.wf,
+            &chat,
+            &req,
+            1,
+            &over_budget_item,
+            "Changed files:\n- src/slack.rs\n",
+        ));
+        assert_eq!(chat.captured.lock().unwrap().len(), 1);
     }
 }

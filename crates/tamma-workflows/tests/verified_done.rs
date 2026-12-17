@@ -2832,7 +2832,7 @@ fn outside_client_item_cannot_check_here_does_not_block_and_uses_distinct_outcom
     assert!(
         s["outputs"]["premerge_check"]["guard_version"]
             .as_u64()
-            .is_some_and(|v| v >= 8),
+            .is_some_and(|v| v >= 9),
         "passing premerge_check must persist bumped guard_version: {s}"
     );
     assert_eq!(
@@ -3573,13 +3573,13 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         .expect("implement base_oid")
         .to_owned();
 
-    // Inject a cached passing premerge_check & ask_read from old guard_version 7,
-    // mimicking a persisted workflow record created before the v8 guard tightened.
+    // Inject a cached passing premerge_check & ask_read from old guard_version 8,
+    // mimicking a persisted workflow record created before the v9 guard tightened.
     let stale_premerge = json!({
         "revision": head,
         "base": base_oid,
         "passed": true,
-        "guard_version": 7,
+        "guard_version": 8,
         "failed_checks": [],
         "verification": {},
     });
@@ -3587,7 +3587,7 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         "stage": "before_merge",
         "ask_read": {
             "head": head,
-            "guard_version": 7,
+            "guard_version": 8,
             "asked": ["Fix the bug"],
             "landing_goal": "local_merge",
             "sources": [[{
@@ -3978,4 +3978,117 @@ fn round8_oversized_padding_contradictory_done_and_scripted_reviewer_boundary() 
             "Verify Google Calendar and also rerun the unit tests"
         );
     }
+}
+
+#[test]
+fn round10_malformed_optional_metadata_never_bypasses_premerge_gate() {
+    // Astra round 10 finding 1: bad optional metadata on a `cannot_check_here` candidate
+    // (`reason` as array, `dependency` as number, `limitation` as array, `cannot_check_here` as
+    // string) must disqualify ONLY that candidate as a normal not-done item, keep all sibling
+    // items, and block before merge (never throw away the whole Assessment and pass premerge).
+    for bad_candidate in [
+        json!({
+            "text": "Verify Slack sync",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Slack",
+            "limitation": "no_account_or_credentials",
+            "reason": ["No Slack account"]
+        }),
+        json!({
+            "text": "Verify Slack sync",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": 123,
+            "limitation": "no_account_or_credentials",
+            "reason": "No Slack account"
+        }),
+        json!({
+            "text": "Verify Slack sync",
+            "done": false,
+            "cannot_check_here": "yes",
+            "dependency": "Slack",
+            "limitation": "no_account_or_credentials",
+            "reason": "No Slack account"
+        }),
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(
+            vec![
+                json!({
+                    "text": "Fix the typo in preferences",
+                    "done": false
+                }),
+                bad_candidate,
+            ],
+            JudgeBehavior::Approve,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        assert_ne!(
+            s["outputs"]["premerge_check"]["passed"], true,
+            "malformed optional metadata must not bypass premerge_check: {s}"
+        );
+        assert!(
+            s["outputs"].get("merge").is_none(),
+            "malformed optional metadata must block before merge: {s}"
+        );
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert!(
+            chat.judge_calls().is_empty(),
+            "disqualified malformed candidate must not be sent to reviewer"
+        );
+        assert_eq!(
+            s["completion_check"]["missing_items"],
+            json!(["Fix the typo in preferences", "Verify Slack sync"]),
+            "{s}"
+        );
+    }
+}
+
+#[test]
+fn round10_reviewer_payload_never_expands_past_budget_on_escaped_tab() {
+    // Astra round 10 finding 2: `text = "Verify" + 2014 spaces + "Slack rejects token=\t[empty]"`
+    // is 2,048 bytes after per-field redaction. `judge_outside_only_item` must redact each field
+    // before serialization and never run a second redaction pass over serialized JSON (which
+    // previously expanded escaped `\t` to `[REDACTED]`, sending 2,057 bytes to the reviewer).
+    let exact_2048 = format!("Verify{}Slack rejects token=\t[empty]", " ".repeat(2014));
+    assert_eq!(exact_2048.len(), 2048);
+
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(CustomAskChat::new(
+        vec![json!({
+            "text": exact_2048,
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Slack",
+            "limitation": "no_account_or_credentials",
+            "reason": "No Slack account"
+        })],
+        JudgeBehavior::Approve,
+    ));
+    let wf = open_with_chat(&h, chat.clone());
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true, true, true]);
+
+    let s = start(&h, &wf, &repo, Start::default());
+    done_with_outside_checks(&s);
+    let calls = chat.judge_calls();
+    assert_eq!(calls.len(), 1);
+    let sent_item = calls[0].1["item"].as_str().expect("reviewer item string");
+    assert_eq!(
+        sent_item.len(),
+        2048,
+        "reviewer must receive the exact 2,048-byte field value, never expanded by second-pass JSON redaction"
+    );
+    assert_eq!(sent_item, exact_2048);
+    assert!(
+        !sent_item.contains("[REDACTED]"),
+        "escaped tab must not trigger second-pass redaction expansion: {sent_item}"
+    );
 }
