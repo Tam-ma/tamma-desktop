@@ -21,6 +21,17 @@ macro_rules! fixture {
     };
 }
 
+/// A Desktop-only kind's fixture (`crates/tamma-workflows/fixtures/documents`).
+macro_rules! desktop_fixture {
+    ($path:literal) => {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/fixtures/documents/",
+            $path
+        ))
+    };
+}
+
 fn raw_valid(key: DocumentTypeKey) -> &'static str {
     use DocumentTypeKey as K;
     match key {
@@ -42,6 +53,8 @@ fn raw_valid(key: DocumentTypeKey) -> &'static str {
         K::UxSpec => fixture!("ux-spec/valid/inbox-flow.json"),
         K::Prose => fixture!("prose/valid/postmortem.json"),
         K::WorkBrief => "",
+        K::Epic => desktop_fixture!("epic/valid/invoice-export.json"),
+        K::Stories => desktop_fixture!("stories/valid/two-stories.json"),
     }
 }
 
@@ -109,6 +122,8 @@ fn raw_invalid(key: DocumentTypeKey) -> &'static str {
         K::UxSpec => fixture!("ux-spec/invalid/missing-error-state.json"),
         K::Prose => fixture!("prose/invalid/blank-body.json"),
         K::WorkBrief => "",
+        K::Epic => desktop_fixture!("epic/invalid/scope-overlap.json"),
+        K::Stories => desktop_fixture!("stories/invalid/unresolved-dependency.json"),
     }
 }
 

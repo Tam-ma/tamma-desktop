@@ -1144,3 +1144,76 @@ fn a_command_card_never_hides_the_end_of_a_command() {
         assert!(summary.contains(escaped), "{escaped}: {summary}");
     }
 }
+
+/// In a verified sandbox, `shell.run.local` is level 40 (no `no_sandbox` raise), so project
+/// commands inside the run folder run at dial 75 without opening a gate. Without confinement
+/// (or after sandbox failure), `shell_gate` fails closed to 85 and asks even if the caller set
+/// `sandbox_verified: true`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sandboxed_step_command_lands_at_40_and_runs_at_dial_75() {
+    let w = world().await;
+    w.wf.governance_dial_set(json!({"value": 75}), "desktop")
+        .unwrap();
+    let exec = w.executor("acme/gridcalc#9");
+    let row = exec.workflow.clone().unwrap();
+    let (_tmp, wt) = node_worktree();
+    let mut policy = step_policy(true, Some(&wt));
+    policy.sandbox_verified = true;
+    let workflows = Arc::downgrade(&w.wf);
+
+    for cmd in ["cargo test", "node t.js", "npm run build"] {
+        let req = bash(cmd);
+        assert_eq!(
+            shell_gate(&policy, Some(&wt), &req, CheckConfinement::Sandboxed),
+            Some(("shell.run.local".to_owned(), 40)),
+            "verified sandbox must classify {cmd} at level 40"
+        );
+        let cancel = CancellationToken::new();
+        let (decision, gated) = tokio::task::block_in_place(|| {
+            watching_gates(&w.wf, &row.workflow_id, &cancel, || {
+                decide_tool_call(
+                    &workflows,
+                    Some(&row),
+                    &policy,
+                    Some(&wt),
+                    &cancel,
+                    &req,
+                    CheckConfinement::Sandboxed,
+                )
+            })
+        });
+        assert!(!gated, "{cmd} opened a gate despite verified sandbox");
+        assert!(decision.is_allow(), "{cmd} was not allowed at dial 75");
+
+        // Fail closed: an unconfined or failed confinement never keeps sandbox_verified.
+        for unconfined in [
+            CheckConfinement::Unsandboxed,
+            CheckConfinement::SandboxFailed,
+        ] {
+            assert_eq!(
+                shell_gate(&policy, Some(&wt), &req, unconfined),
+                Some(("shell.run.local".to_owned(), 85)),
+                "{unconfined:?} must fail closed to 85 for {cmd}"
+            );
+            let cancel = CancellationToken::new();
+            let (decision, gated) = tokio::task::block_in_place(|| {
+                watching_gates(&w.wf, &row.workflow_id, &cancel, || {
+                    decide_tool_call(
+                        &workflows,
+                        Some(&row),
+                        &policy,
+                        Some(&wt),
+                        &cancel,
+                        &req,
+                        unconfined,
+                    )
+                })
+            });
+            assert!(gated, "{unconfined:?} must still ask for {cmd} at dial 75");
+            assert!(
+                !decision.is_allow(),
+                "{unconfined:?} must not auto-allow {cmd}"
+            );
+        }
+    }
+}
