@@ -3132,4 +3132,93 @@ fn opencode_serve_bridge_reused_server_requires_confirmed_ask_policy_and_fails_c
             "permission.reply must NEVER be sent when permission.asked has conflicting session IDs"
         );
     }
+
+    // 9) R6-P0-1: Confirmation or permission request with NO protocol-level `sessionID`, only a
+    //    matching id nested inside unrelated `metadata` -> MUST fail closed (never infer session
+    //    identity from arbitrary metadata fields!).
+    {
+        // 9a) Confirmation frame carries session id ONLY in `metadata.sessionID`.
+        let saw_prompt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_prompt_c = saw_prompt.clone();
+        let connector = Arc::new(OpenCodeConnector {
+            launches: Arc::new(Mutex::new(Vec::new())),
+            script: Mutex::new(Some(script(move |a| {
+                let _start = a.recv();
+                a.emit(json!({"type": "session.created", "sessionID": "old-A"}));
+                a.emit(json!({
+                    "type": "permission.policy",
+                    "effective": { "*": "ask" },
+                    "metadata": { "sessionID": "old-A" }
+                }));
+                if a.try_recv(Duration::from_millis(120))
+                    .is_some_and(|f| f["type"] == "prompt" || f.get("text").is_some())
+                {
+                    saw_prompt_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }))),
+        });
+        let driver = ExtraHarnessDriver::new(ExtraHarness::OpenCode)
+            .with_connector(connector)
+            .with_limits(SessionLimits {
+                turn_timeout: WAIT,
+                cancel_grace: Duration::from_millis(500),
+                exit_grace: Duration::from_millis(500),
+            });
+        let err = driver
+            .run_turn_streaming(&f.ctx, &req, &exec)
+            .expect_err("policy confirmation with sessionID only in metadata must fail closed");
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+        assert!(
+            !saw_prompt.load(std::sync::atomic::Ordering::SeqCst),
+            "prompt must NEVER be sent when policy confirmation lacks protocol-level sessionID"
+        );
+
+        // 9b) Valid confirmation for `old-A`, then `permission.asked` carries session id ONLY in
+        //     `properties.metadata.sessionID`.
+        let saw_reply = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_reply_c = saw_reply.clone();
+        let connector2 = Arc::new(OpenCodeConnector {
+            launches: Arc::new(Mutex::new(Vec::new())),
+            script: Mutex::new(Some(script(move |a| {
+                let _start = a.recv();
+                a.emit(json!({"type": "session.created", "sessionID": "old-A"}));
+                a.emit(json!({
+                    "type": "permission.policy",
+                    "sessionID": "old-A",
+                    "effective": { "*": "ask" }
+                }));
+                let prompt = a.recv();
+                assert_eq!(prompt["type"], "prompt");
+                a.emit(json!({
+                    "type": "permission.asked",
+                    "properties": {
+                        "id": "request-C",
+                        "permission": "read",
+                        "patterns": ["src/lib.rs"],
+                        "metadata": { "sessionID": "old-A" }
+                    }
+                }));
+                if a.try_recv(Duration::from_millis(120))
+                    .is_some_and(|f| f["type"] == "permission.reply")
+                {
+                    saw_reply_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }))),
+        });
+        let driver2 = ExtraHarnessDriver::new(ExtraHarness::OpenCode)
+            .with_connector(connector2)
+            .with_limits(SessionLimits {
+                turn_timeout: WAIT,
+                cancel_grace: Duration::from_millis(500),
+                exit_grace: Duration::from_millis(500),
+            });
+        let err2 = driver2
+            .run_turn_streaming(&f.ctx, &req, &exec)
+            .expect_err("permission.asked with sessionID only in metadata must fail closed");
+        assert_eq!(err2.kind, ErrorKind::Unsupported);
+        assert!(
+            !saw_reply.load(std::sync::atomic::Ordering::SeqCst),
+            "permission.reply must NEVER be sent when permission.asked lacks protocol-level sessionID"
+        );
+    }
 }

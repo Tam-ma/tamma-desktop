@@ -486,8 +486,11 @@ fn explain(r: &ResolvedThreshold) -> String {
 
 impl Workflows {
     /// Effective automation dial (respects the tutorial gate; fails closed to 0 on read error).
+    /// Reads on the dedicated WAL read-only connection so live dial lookups never block on an
+    /// unrelated writer holding the write mutex.
     pub fn effective_dial(&self) -> u8 {
-        self.read(load_policy).map_or(DIAL_MIN, |p| p.global_dial)
+        self.read_readonly(load_policy)
+            .map_or(DIAL_MIN, |p| p.global_dial)
     }
 
     /// Resolves `action_key` through the full autonomy policy resolver (respecting the tutorial

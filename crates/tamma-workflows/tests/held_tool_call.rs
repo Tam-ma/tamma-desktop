@@ -1748,3 +1748,171 @@ fn held_tool_call_rollback_escalation_does_not_publish_task_after_timeout() {
         "rollback escalation after timeout must NOT open any action bookmark: {action_bms:?}"
     );
 }
+
+/// R6-P1-5: Even if a durable recovery read itself blocks synchronously for 1,200 ms, the caller
+/// MUST return at its single absolute recovery deadline (e.g. 75 ms + 50 ms + 250 ms = 375 ms)
+/// and discard the late result rather than waiting 1.2 s.
+#[test]
+fn held_tool_call_bounded_recovery_discards_slow_reader_query_at_deadline() {
+    struct SlowReaderRecoveryHandler;
+    impl tamma_providers::driver::ApprovalHandler for SlowReaderRecoveryHandler {
+        fn decide(
+            &self,
+            _req: &tamma_providers::driver::ApprovalRequest,
+        ) -> tamma_providers::driver::ApprovalDecision {
+            tamma_providers::driver::ApprovalDecision::deny("unused")
+        }
+
+        fn decide_outside_allowlist(
+            &self,
+            _req: &tamma_providers::driver::ApprovalRequest,
+            _violation: &tamma_providers::tool_allowlist::AllowlistViolation,
+            gate: &tamma_providers::driver::ApprovalGate,
+        ) -> (tamma_providers::driver::ApprovalDecision, bool) {
+            // Claim WORKER_WON and stall past approval_timeout + worker_commit_grace so the
+            // caller enters durable recovery.
+            assert!(gate.try_claim_worker());
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            (tamma_providers::driver::ApprovalDecision::AllowOnce, false)
+        }
+
+        fn recover_committed_decision(
+            &self,
+            _req: &tamma_providers::driver::ApprovalRequest,
+            _gate: &tamma_providers::driver::ApprovalGate,
+            _deadline: Instant,
+        ) -> Option<(tamma_providers::driver::ApprovalDecision, bool)> {
+            // Simulate a slow synchronous SQLite read taking 1,150 ms.
+            std::thread::sleep(std::time::Duration::from_millis(1150));
+            Some((tamma_providers::driver::ApprovalDecision::AllowOnce, false))
+        }
+    }
+
+    let exec = tamma_providers::driver::TurnExecutionContext::default()
+        .with_approval_timeout(std::time::Duration::from_millis(75))
+        .with_worker_commit_grace(std::time::Duration::from_millis(50))
+        .with_approvals(Arc::new(SlowReaderRecoveryHandler));
+    let req = tamma_providers::driver::ApprovalRequest {
+        request_id: "r-slow-reader".into(),
+        tool_name: "Read".into(),
+        input: json!({"file_path": "notes.txt"}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
+    };
+    let violation = tamma_providers::tool_allowlist::AllowlistViolation {
+        tool_name: "Read".into(),
+        category: tamma_providers::tool_allowlist::ToolCategory::Read,
+        allowed_tools: vec![],
+    };
+
+    let t0 = Instant::now();
+    let decision = exec.decide_outside_allowlist(&req, &violation);
+    let wall = t0.elapsed();
+    assert!(
+        !decision.is_allow(),
+        "late slow-reader result must be discarded as Deny: {decision:?}"
+    );
+    assert!(
+        wall < std::time::Duration::from_millis(550),
+        "375 ms budget incl. recovery must NOT wait 1.15 s for slow reader (took {wall:?})"
+    );
+}
+
+/// R6-P2-6: If a caller times out DURING `create_task` inside the escalation transaction, the
+/// post-task cancellation check MUST roll back the transaction so ZERO late tasks or bookmarks
+/// commit after the caller already returned Deny.
+#[test]
+fn held_tool_call_slow_task_insert_rolls_back_when_caller_times_out_during_create_task() {
+    let h = Harness::new();
+    let wf = Arc::new(h.open());
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let row = start_running_workflow(&h, &wf);
+
+    // Calibrate a deterministic SQLite recursive CTE trigger on `INSERT INTO tasks` taking ~320 ms.
+    let db_path = h.config().dir.join("workflows.sqlite");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let t_probe = Instant::now();
+    let _: i64 = conn
+        .query_row(
+            "WITH RECURSIVE c(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM c WHERE n < 200000) \
+             SELECT count(*) FROM c",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let probe_us = t_probe.elapsed().as_micros().max(1);
+    let iters_320ms = ((200_000u128 * 320_000) / probe_us).clamp(200_000, 30_000_000) as i64;
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER slow_task_insert_test
+         AFTER INSERT ON tasks
+         BEGIN
+             SELECT count(*) FROM (
+                 WITH RECURSIVE c(n) AS (
+                     SELECT 0 UNION ALL SELECT n + 1 FROM c WHERE n < {iters_320ms}
+                 ) SELECT n FROM c
+             );
+         END;"
+    ))
+    .unwrap();
+
+    let exec = tamma_providers::driver::TurnExecutionContext::default()
+        .with_approval_timeout(std::time::Duration::from_millis(80))
+        .with_approvals(Arc::new(EscalatingHeldHandler {
+            wf: Arc::clone(&wf),
+            row: row.clone(),
+        }));
+    let req = tamma_providers::driver::ApprovalRequest {
+        request_id: "r-slow-task-insert".into(),
+        tool_name: "Bash".into(),
+        input: json!({"command": "echo slow-task"}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
+    };
+    let violation = tamma_providers::tool_allowlist::AllowlistViolation {
+        tool_name: "Bash".into(),
+        category: tamma_providers::tool_allowlist::ToolCategory::Shell,
+        allowed_tools: vec!["Read".into()],
+    };
+
+    let decision = exec.decide_outside_allowlist(&req, &violation);
+    assert!(
+        !decision.is_allow(),
+        "timed-out escalation during slow task insert must return Deny: {decision:?}"
+    );
+    // Wait until after the 320 ms trigger completes, drop trigger, and verify ZERO tasks or
+    // open action bookmarks were committed behind the timed-out caller.
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    conn.execute_batch("DROP TRIGGER slow_task_insert_test;")
+        .unwrap();
+    wf.flush();
+
+    let inbox = wf
+        .task_inbox(json!({"workflow_id": row.workflow_id}))
+        .unwrap();
+    let tasks: Vec<_> = inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["action_key"] == "shell.run.local")
+        .collect();
+    assert!(
+        tasks.is_empty(),
+        "slow create_task after timeout must roll back and leave ZERO tasks: {tasks:?}"
+    );
+    let bms = wf
+        .workflow_bookmarks(json!({"workflow_id": row.workflow_id}))
+        .unwrap();
+    let action_bms: Vec<_> = bms["bookmarks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|bm| bm["gate"] == "action")
+        .collect();
+    assert!(
+        action_bms.is_empty(),
+        "slow create_task after timeout must roll back and leave ZERO action bookmarks: {action_bms:?}"
+    );
+}

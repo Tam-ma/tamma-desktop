@@ -286,9 +286,12 @@ pub(crate) type WakeTargets = (Option<String>, Option<String>);
 /// The database and its ordered outbox share a lifetime, including for background writes.
 pub(crate) struct WorkflowStore {
     conn: Mutex<Connection>,
-    /// Dedicated read-only WAL connection so bounded durable recovery lookups never block on
-    /// `conn` while a committing worker holds the write mutex.
+    /// Dedicated read-only WAL connection so bounded durable recovery and read-only policy checks
+    /// never block on `conn` while a committing worker holds the write mutex.
     read_conn: Mutex<Connection>,
+    /// Interrupt handle for `read_conn` so a timed-out bounded read cancels any in-flight SQLite
+    /// query promptly after the caller's deadline expires.
+    read_interrupt: rusqlite::InterruptHandle,
     sink: EventSink,
     flush_lock: Mutex<()>,
     /// Coalescing flags for off-path background outbox flushing (used on the approval commit path
@@ -439,12 +442,14 @@ impl Workflows {
         let db_path = cfg.dir.join("workflows.sqlite");
         let conn = crate::db::open(&db_path, &now)?;
         let read_conn = crate::db::open_readonly(&db_path)?;
+        let read_interrupt = read_conn.get_interrupt_handle();
         crate::orc::begin_boot(&conn)?;
         crate::policy::drop_custom_levels(&conn, &now)?;
         let svc = Workflows(Arc::new(WorkflowState {
             store: Arc::new(WorkflowStore {
                 conn: Mutex::new(conn),
                 read_conn: Mutex::new(read_conn),
+                read_interrupt,
                 sink,
                 flush_lock: Mutex::new(()),
                 flush_requested: std::sync::atomic::AtomicBool::new(false),
@@ -919,14 +924,22 @@ impl Workflows {
         Ok(outcome)
     }
 
-    /// Runs a read-only query on the dedicated WAL `read_conn`, bounding lock acquisition by
-    /// `deadline` so recovery NEVER waits on a stalled writer holding `self.store.conn`.
-    pub(crate) fn read_bounded<T>(
+    /// Runs a read-only query on the dedicated WAL `read_conn` (never contending with the writer
+    /// mutex `self.store.conn`).
+    pub(crate) fn read_readonly<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let conn = lock(&self.store.read_conn);
+        f(&conn)
+    }
+
+    /// Runs a read-only query on the dedicated WAL `read_conn` behind a bounded worker hand-off
+    /// so BOTH lock acquisition AND SQLite query execution are strictly bounded by `deadline`.
+    /// On expiry, interrupts `read_conn`, discards any late result, and returns `Ok(None)`.
+    pub(crate) fn read_bounded<T: Send + 'static>(
         &self,
         deadline: std::time::Instant,
-        f: impl FnOnce(&Connection) -> Result<T>,
+        f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
     ) -> Result<Option<T>> {
-        self.store.read_bounded(deadline, f)
+        WorkflowStore::read_bounded(&self.store, deadline, f)
     }
 
     /// Test-only: queues a synthetic delay applied during the next `tx_commit_or_rollback_no_flush`
@@ -980,21 +993,50 @@ impl WorkflowStore {
         }
     }
 
-    pub(crate) fn read_bounded<T>(
-        &self,
+    pub(crate) fn read_bounded<T: Send + 'static>(
+        store: &Arc<WorkflowStore>,
         deadline: std::time::Instant,
-        f: impl FnOnce(&Connection) -> Result<T>,
+        f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
     ) -> Result<Option<T>> {
-        loop {
-            match self.read_conn.try_lock() {
-                Ok(conn) => return f(&conn).map(Some),
-                Err(std::sync::TryLockError::Poisoned(p)) => return f(&p.into_inner()).map(Some),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    if std::time::Instant::now() >= deadline {
-                        return Ok(None);
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_store = Arc::clone(store);
+        let spawned = std::thread::Builder::new()
+            .name("tamma-wf-read-bounded".into())
+            .spawn(move || {
+                let conn = loop {
+                    match worker_store.read_conn.try_lock() {
+                        Ok(c) => break c,
+                        Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            if std::time::Instant::now() >= deadline {
+                                let _ = tx.send(Ok(None));
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
                     }
-                    std::thread::sleep(Duration::from_millis(2));
+                };
+                if std::time::Instant::now() >= deadline {
+                    let _ = tx.send(Ok(None));
+                    return;
                 }
+                let _ = tx.send(f(&conn).map(Some));
+            });
+        if spawned.is_err() {
+            return Ok(None);
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(res) => res,
+            Err(_) => {
+                // Deadline expired while acquiring lock or running SQLite query: interrupt the
+                // read connection and discard any late result immediately.
+                store.read_interrupt.interrupt();
+                Ok(None)
             }
         }
     }
@@ -1050,26 +1092,39 @@ impl WorkflowStore {
         let _guard = lock(&self.flush_lock);
         let mut delivered = 0;
         loop {
-            let batch = match self.read(|c| events::pending(c, 64)) {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::warn!(error = %e, "reading the workflow outbox failed");
-                    return delivered;
+            let batch = {
+                let conn = lock(&self.read_conn);
+                match events::pending(&conn, 64) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "reading the workflow outbox failed");
+                        return delivered;
+                    }
                 }
             };
             if batch.is_empty() {
                 return delivered;
             }
+            let mut delivered_ids = Vec::with_capacity(batch.len());
+            let mut sink_failed = false;
             for (id, event) in batch {
                 if let Err(e) = (self.sink)(&event) {
                     tracing::warn!(error = %e, event_type = %event.event_type, "event sink rejected an outbox event; will retry");
+                    sink_failed = true;
+                    break;
+                }
+                delivered_ids.push(id);
+            }
+            if !delivered_ids.is_empty() {
+                let mut conn = lock(&self.conn);
+                if let Err(e) = events::mark_delivered_batch(&mut conn, &delivered_ids) {
+                    tracing::warn!(error = %e, "marking outbox events delivered failed");
                     return delivered;
                 }
-                if let Err(e) = self.read(|c| events::mark_delivered(c, id)) {
-                    tracing::warn!(error = %e, "marking an outbox event delivered failed");
-                    return delivered;
-                }
-                delivered += 1;
+                delivered += delivered_ids.len();
+            }
+            if sink_failed {
+                return delivered;
             }
         }
     }

@@ -598,7 +598,18 @@ impl Codec for OpenCodeCodec {
         let mut out = Vec::new();
         let kind = s_at(&v, "/type").unwrap_or_default().to_owned();
         let props = v.get("properties").cloned().unwrap_or(Value::Null);
-        let frame_session = if self.require_permission_policy {
+        // Extract session identity ONLY from real protocol-level session fields — NEVER from
+        // arbitrary nested `metadata` objects.
+        let protocol_session = s_at(&v, "/sessionID")
+            .or_else(|| s_at(&props, "/sessionID"))
+            .or_else(|| s_at(&v, "/part/sessionID"))
+            .or_else(|| s_at(&props, "/part/sessionID"))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if self.require_permission_policy {
+            // Recursive scan is strictly a conflict/spoof detector: reject any frame carrying
+            // malformed session fields, more than one distinct session id anywhere in the JSON
+            // tree, or any session id disagreeing with the bound/requested session.
             let sids = match collect_frame_session_ids(&v) {
                 Ok(sids) => sids,
                 Err(msg) => {
@@ -614,31 +625,27 @@ impl Codec for OpenCodeCodec {
                 )))));
                 return out;
             }
-            sids.into_iter().next()
-        } else {
-            s_at(&v, "/sessionID")
-                .or_else(|| s_at(&props, "/sessionID"))
-                .or_else(|| s_at(&v, "/part/sessionID"))
-                .or_else(|| s_at(&props, "/part/sessionID"))
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        };
-        if self.require_permission_policy {
             let bound = self
                 .session
                 .0
                 .as_deref()
                 .or(self.expected_session.as_deref());
-            if let (Some(expected), Some(actual)) = (bound, frame_session.as_deref()) {
-                if actual != expected {
-                    out.push(Inbound::Done(Err(ProviderError::unsupported(format!(
-                        "OpenCode serve_bridge sent `{kind}` for mismatched session `{actual}` \
-                         (expected `{expected}`); failing closed"
-                    )))));
-                    return out;
+            if let Some(expected) = bound {
+                if let Some(actual) = protocol_session
+                    .as_deref()
+                    .or_else(|| sids.first().map(String::as_str))
+                {
+                    if actual != expected {
+                        out.push(Inbound::Done(Err(ProviderError::unsupported(format!(
+                            "OpenCode serve_bridge sent `{kind}` for mismatched session `{actual}` \
+                             (expected `{expected}`); failing closed"
+                        )))));
+                        return out;
+                    }
                 }
             }
         }
+        let frame_session = protocol_session;
         self.session.note(frame_session.as_deref(), &mut out);
         let part = v
             .get("part")
@@ -657,9 +664,12 @@ impl Codec for OpenCodeCodec {
                 if let Some(p) = policy {
                     if opencode_policy_enforces_ask(p) {
                         if self.require_permission_policy {
-                            let Some(confirmed_sid) = frame_session.as_deref() else {
+                            let policy_sid = s_at(&props, "/sessionID")
+                                .or_else(|| s_at(&v, "/sessionID"))
+                                .filter(|s| !s.is_empty());
+                            let Some(confirmed_sid) = policy_sid else {
                                 out.push(Inbound::Done(Err(ProviderError::unsupported(
-                                    "OpenCode serve_bridge confirmed permission policy without carrying its sessionID; failing closed before sending prompt",
+                                    "OpenCode serve_bridge confirmed permission policy without carrying its protocol-level sessionID; failing closed before sending prompt",
                                 ))));
                                 return out;
                             };
@@ -772,17 +782,19 @@ impl Codec for OpenCodeCodec {
                     ))));
                     return out;
                 }
-                if self.require_permission_policy
-                    && (frame_session.is_none()
-                        || frame_session.as_deref() != self.session.0.as_deref())
-                {
-                    out.push(Inbound::Done(Err(ProviderError::unsupported(format!(
-                        "OpenCode serve_bridge sent `{kind}` without matching bound session `{:?}` (got `{frame_session:?}`); failing closed before answering approval",
-                        self.session.0
-                    )))));
-                    return out;
-                }
                 let p = if props.is_null() { &v } else { &props };
+                if self.require_permission_policy {
+                    let req_sid = s_at(p, "/sessionID")
+                        .or_else(|| s_at(&v, "/sessionID"))
+                        .filter(|s| !s.is_empty());
+                    if req_sid.is_none() || req_sid != self.session.0.as_deref() {
+                        out.push(Inbound::Done(Err(ProviderError::unsupported(format!(
+                            "OpenCode serve_bridge sent `{kind}` without matching protocol-level bound session `{:?}` (got `{req_sid:?}`); failing closed before answering approval",
+                            self.session.0
+                        )))));
+                        return out;
+                    }
+                }
                 let id = s_at(p, "/id").unwrap_or_default().to_owned();
                 let req = ApprovalRequest {
                     request_id: id,

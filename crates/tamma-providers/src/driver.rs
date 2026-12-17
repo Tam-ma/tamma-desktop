@@ -2074,19 +2074,96 @@ impl TurnExecutionContext {
         let Some(handler) = self.approvals.clone() else {
             return DenyAllApprovals.decide(req);
         };
+        let call_deadline = gate_ctx.started_at + self.approval_timeout;
         let (tx, rx) = mpsc::channel();
         let owned = req.clone();
         let owned_ctx = gate_ctx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(handler.decide_judged_with_gate_ctx(&owned, &owned_ctx));
         });
+        let remaining = call_deadline.saturating_duration_since(Instant::now());
         let (decision, may_change) = rx
-            .recv_timeout(self.approval_timeout)
+            .recv_timeout(remaining)
             .unwrap_or_else(|_| (ApprovalDecision::deny("approval timed out"), false));
         if decision.is_allow() && may_change {
             self.side_effects_allowed.store(true, Ordering::Relaxed);
         }
         decision
+    }
+
+    /// Runs Codex shell pure-read pre-classification (including live policy lookup) AND the
+    /// resulting in-allowlist or out-of-allowlist decision inside ONE bounded worker hand-off
+    /// under one absolute deadline from `gate_ctx.started_at`.
+    pub(crate) fn decide_codex_shell_allowlist(
+        &self,
+        req: &ApprovalRequest,
+        allowed: &[String],
+        cwd: Option<&std::path::Path>,
+        gate_ctx: &crate::tool_allowlist::AllowlistGateContext,
+    ) -> ApprovalDecision {
+        let violation = crate::tool_allowlist::AllowlistViolation {
+            tool_name: crate::tool_allowlist::safe_tool_label(req),
+            category: crate::tool_allowlist::ToolCategory::Shell,
+            allowed_tools: allowed.to_vec(),
+        };
+        let Some(handler) = self.approvals.clone() else {
+            return ApprovalDecision::deny(violation.denial_message());
+        };
+        let call_deadline = gate_ctx.started_at + self.approval_timeout;
+        let (tx, rx) = mpsc::channel();
+        let worker_handler = Arc::clone(&handler);
+        let worker_req = req.clone();
+        let worker_cwd = cwd.map(std::path::Path::to_path_buf);
+        let mut worker_ctx = gate_ctx.clone();
+        let gate = Arc::new(ApprovalGate::new());
+        let worker_gate = Arc::clone(&gate);
+        let handle = std::thread::spawn(move || {
+            if worker_gate.is_timed_out() {
+                let _ = tx.send((ApprovalDecision::deny("approval timed out"), false));
+                return;
+            }
+            let walk_cap = worker_ctx.remaining_walk_cap();
+            let walk_deadline = worker_ctx.walk_deadline();
+            let classified_opt = match worker_handler.allowlist_read_policy(&worker_req) {
+                Some((mut live_policy, live_scope)) => {
+                    live_policy.checkout_memo.asking(&worker_req.request_id);
+                    live_policy.walk_cap = Some(walk_cap);
+                    live_policy.walk_deadline = Some(walk_deadline);
+                    let scope = live_scope.as_deref().or(worker_cwd.as_deref());
+                    let c = live_policy.classify("", "", scope, &worker_req);
+                    worker_ctx.preclassified = Some(c.clone());
+                    Some(c)
+                }
+                None => worker_cwd.as_deref().map(|root| {
+                    let policy = crate::approvals::ReadPolicy {
+                        worktree_edits: false,
+                        walk_cap: Some(walk_cap),
+                        walk_deadline: Some(walk_deadline),
+                        ..Default::default()
+                    };
+                    policy.classify("", "", Some(root), &worker_req)
+                }),
+            };
+            if worker_gate.is_timed_out() {
+                let _ = tx.send((ApprovalDecision::deny("approval timed out"), false));
+                return;
+            }
+            let res = if classified_opt
+                .as_ref()
+                .is_some_and(crate::tool_allowlist::is_pure_read_from_classified)
+            {
+                worker_handler.decide_judged_with_gate_ctx(&worker_req, &worker_ctx)
+            } else {
+                worker_handler.decide_outside_allowlist_with_gate_ctx(
+                    &worker_req,
+                    &violation,
+                    &worker_gate,
+                    &worker_ctx,
+                )
+            };
+            let _ = tx.send(res);
+        });
+        self.finish_gated_approval(handler, req, gate, rx, handle, call_deadline)
     }
 
     /// Decides an approval request that fell outside the turn's `allowed_tools` allowlist,
@@ -2112,6 +2189,7 @@ impl TurnExecutionContext {
         let Some(handler) = self.approvals.clone() else {
             return ApprovalDecision::deny(violation.denial_message());
         };
+        let call_deadline = gate_ctx.started_at + self.approval_timeout;
         let (tx, rx) = mpsc::channel();
         let worker_handler = Arc::clone(&handler);
         let worker_req = req.clone();
@@ -2127,7 +2205,20 @@ impl TurnExecutionContext {
                 &worker_ctx,
             ));
         });
-        let (decision, may_change) = match rx.recv_timeout(self.approval_timeout) {
+        self.finish_gated_approval(handler, req, gate, rx, handle, call_deadline)
+    }
+
+    fn finish_gated_approval(
+        &self,
+        handler: Arc<dyn ApprovalHandler>,
+        req: &ApprovalRequest,
+        gate: Arc<ApprovalGate>,
+        rx: mpsc::Receiver<(ApprovalDecision, bool)>,
+        handle: std::thread::JoinHandle<()>,
+        call_deadline: Instant,
+    ) -> ApprovalDecision {
+        let initial_wait = call_deadline.saturating_duration_since(Instant::now());
+        let (decision, may_change) = match rx.recv_timeout(initial_wait) {
             Ok(res) => res,
             Err(recv_err) => {
                 if gate.try_claim_timeout() {
@@ -2143,31 +2234,42 @@ impl TurnExecutionContext {
                     (ApprovalDecision::deny("approval timed out"), false)
                 } else {
                     // Worker already claimed `WORKER_WON`. Coordinate the remaining wait and
-                    // durable SQLite recovery under ONE absolute deadline so recovery (including
-                    // lock acquisition and query) is strictly bounded and never blocks on a
-                    // stalled writer connection.
+                    // durable SQLite recovery under ONE absolute deadline, running blocking
+                    // recovery reads behind a bounded worker hand-off so late results are
+                    // immediately discarded at `recover_deadline`.
                     let grace_deadline = Instant::now() + self.worker_commit_grace;
                     let recover_deadline = grace_deadline + Duration::from_millis(250);
                     let res = match rx.recv_timeout(self.worker_commit_grace) {
                         Ok(res) => res,
                         Err(_) => {
-                            let mut recovered = None;
-                            loop {
-                                if let Some(found) =
-                                    handler.recover_committed_decision(req, &gate, recover_deadline)
-                                {
-                                    recovered = Some(found);
-                                    break;
-                                }
-                                let now = Instant::now();
-                                if now >= recover_deadline {
-                                    break;
-                                }
-                                let sleep_for = recover_deadline
-                                    .saturating_duration_since(now)
-                                    .min(Duration::from_millis(15));
-                                std::thread::sleep(sleep_for);
-                            }
+                            let (rec_tx, rec_rx) = mpsc::channel();
+                            let rec_handler = Arc::clone(&handler);
+                            let rec_req = req.clone();
+                            let rec_gate = Arc::clone(&gate);
+                            let _ = std::thread::Builder::new()
+                                .name("tamma-approval-recover".into())
+                                .spawn(move || loop {
+                                    if let Some(found) = rec_handler.recover_committed_decision(
+                                        &rec_req,
+                                        &rec_gate,
+                                        recover_deadline,
+                                    ) {
+                                        let _ = rec_tx.send(Some(found));
+                                        return;
+                                    }
+                                    let now = Instant::now();
+                                    if now >= recover_deadline {
+                                        let _ = rec_tx.send(None);
+                                        return;
+                                    }
+                                    let sleep_for = recover_deadline
+                                        .saturating_duration_since(now)
+                                        .min(Duration::from_millis(15));
+                                    std::thread::sleep(sleep_for);
+                                });
+                            let rec_wait =
+                                recover_deadline.saturating_duration_since(Instant::now());
+                            let recovered = rec_rx.recv_timeout(rec_wait).ok().flatten();
                             recovered.unwrap_or_else(|| {
                                 (
                                     ApprovalDecision::deny(

@@ -2169,6 +2169,9 @@ impl ReadPolicy {
         if let Some(raw) = run {
             ctx = ctx.with_scratch_root(raw);
         }
+        if let Some(cap) = self.effective_walk_cap() {
+            ctx = ctx.with_walk_cap(cap);
+        }
         let cls = self.classify_shell(&ctx, command);
         let writes = |id: &str| {
             shipped_matrix().action_by_id(id).is_none_or(|a| {
@@ -2229,6 +2232,9 @@ impl ReadPolicy {
             .with_net(self.net.policy());
         if let Some(raw) = run {
             ctx = ctx.with_scratch_root(raw);
+        }
+        if let Some(cap) = self.effective_walk_cap() {
+            ctx = ctx.with_walk_cap(cap);
         }
         let cls = self.classify_shell(&ctx, command);
         // A network request's level, which the rules already held within the dial, is not a

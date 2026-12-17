@@ -7361,7 +7361,8 @@ impl Workflows {
         if decision_key.is_empty() {
             return Ok(None);
         }
-        let found = self.read_bounded(deadline, |c| {
+        let key_owned = decision_key.to_owned();
+        let found = self.read_bounded(deadline, move |c| {
             use rusqlite::OptionalExtension;
             let row: Option<(String, String, Option<String>, i64)> = c
                 .prepare_cached(
@@ -7369,7 +7370,7 @@ impl Workflows {
                      FROM held_tool_decisions
                      WHERE decision_key = ?1",
                 )?
-                .query_row([decision_key], |r| {
+                .query_row([&key_owned], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })
                 .optional()?;
@@ -7927,6 +7928,17 @@ impl Workflows {
                                     deadline_exceeded,
                                     &now,
                                 )?;
+                                // Re-check cancellation AFTER task insertion and right before
+                                // commit so a timeout that fired during `create_task` rolls back
+                                // cleanly instead of committing a late task behind the caller.
+                                if cancelled() {
+                                    return Ok(TxOutcome::Rollback(
+                                        RulesRollback::CancelledOrTimedOut(
+                                            u64::try_from(started.elapsed().as_millis())
+                                                .unwrap_or(u64::MAX),
+                                        ),
+                                    ));
+                                }
                                 Ok(TxOutcome::Commit(RulesStep::Wait {
                                     bookmark_id: bm.bookmark_id,
                                     decision_ms: final_decision_ms,

@@ -352,7 +352,7 @@ impl AllowlistGateContext {
 
 /// True only when an already-classified request consists strictly of bounded in-workspace
 /// read-only inspection actions (`fs.read` / `git.read`).
-fn is_pure_read_from_classified(classified: &crate::approvals::Classified) -> bool {
+pub(crate) fn is_pure_read_from_classified(classified: &crate::approvals::Classified) -> bool {
     let mut saw_any = false;
     for entry in classified.request.action.all_entries() {
         saw_any = true;
@@ -448,7 +448,7 @@ pub fn permits(allowed_tools: &[String], raw_tool_name: &str, category: &ToolCat
 }
 
 /// Safe tool display name for violation notices and audit records (strips ACP free-text titles).
-fn safe_tool_label(req: &ApprovalRequest) -> String {
+pub(crate) fn safe_tool_label(req: &ApprovalRequest) -> String {
     if req.tool_set == Some(ToolSet::Acp) {
         req.tool_name
             .split_once(": ")
@@ -479,7 +479,7 @@ pub fn decide(
     let Some(allowed) = allowed_tools else {
         return exec.decide(req);
     };
-    let mut gate_ctx = AllowlistGateContext::start();
+    let gate_ctx = AllowlistGateContext::start();
     let base = classify_by_tool(req.tool_set, &req.tool_name, &req.input);
     if permits(allowed, &req.tool_name, &base) {
         return exec.decide_with_gate_ctx(req, &gate_ctx);
@@ -489,33 +489,9 @@ pub fn decide(
         && req.tool_name == "shell"
         && permits(allowed, &req.tool_name, &ToolCategory::Read)
     {
-        let walk_cap = gate_ctx.remaining_walk_cap();
-        let walk_deadline = gate_ctx.walk_deadline();
-        let classified_opt = match exec.allowlist_read_policy(req) {
-            Some((mut live_policy, live_scope)) => {
-                live_policy.checkout_memo.asking(&req.request_id);
-                live_policy.walk_cap = Some(walk_cap);
-                live_policy.walk_deadline = Some(walk_deadline);
-                let scope = live_scope.as_deref().or(cwd);
-                let c = live_policy.classify("", "", scope, req);
-                gate_ctx.preclassified = Some(c.clone());
-                Some(c)
-            }
-            None => cwd.map(|root| {
-                let policy = crate::approvals::ReadPolicy {
-                    worktree_edits: false,
-                    walk_cap: Some(walk_cap),
-                    walk_deadline: Some(walk_deadline),
-                    ..Default::default()
-                };
-                policy.classify("", "", Some(root), req)
-            }),
-        };
-        if let Some(classified) = classified_opt {
-            if is_pure_read_from_classified(&classified) {
-                return exec.decide_with_gate_ctx(req, &gate_ctx);
-            }
-        }
+        // Run live policy read + single-pass classification + decision ALL inside ONE bounded
+        // worker hand-off so synchronous policy reads can NEVER escape `exec.approval_timeout`.
+        return exec.decide_codex_shell_allowlist(req, allowed, cwd, &gate_ctx);
     }
     let violation = AllowlistViolation {
         tool_name: safe_tool_label(req),

@@ -1379,3 +1379,126 @@ async fn driver_to_decision_on_tracked_15k_repo_with_pinned_cargo_check_stays_un
         }
     }
 }
+
+/// R6-P1-5: `tool_allowlist::decide` for a Codex `shell` call MUST NOT block synchronously on
+/// `allowlist_read_policy` before the timed worker starts: both an unrelated 1,250 ms writer
+/// commit AND a slow `allowlist_read_policy` implementation stay bounded by `approval_timeout`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_shell_allowlist_bounds_live_policy_read_under_one_deadline() {
+    use std::sync::Barrier;
+    use std::time::{Duration, Instant};
+    use tamma_providers::driver::{
+        ApprovalDecision, ApprovalHandler, ApprovalRequest, TurnExecutionContext,
+    };
+    use tamma_providers::tool_actions::ToolSet;
+    use tamma_providers::tool_allowlist;
+
+    // 1) Real `BrainStepApprovals` with an unrelated writer holding `workflows.sqlite` for 1,250 ms
+    //    and a 75 ms `approval_timeout`: must NOT wait 1.30 s behind the writer.
+    {
+        let w = world().await;
+        w.wf.governance_dial_set(json!({"value": 75}), "local:test")
+            .unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let repo_root = tamma_core::paths::canonicalize(repo.path()).unwrap();
+
+        let db_path = w.workflows_db.clone();
+        let acquired = Arc::new(Barrier::new(2));
+        let acq_c = Arc::clone(&acquired);
+        let ext_writer = std::thread::spawn(move || {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            acq_c.wait();
+            std::thread::sleep(Duration::from_millis(1250));
+            conn.execute_batch("ROLLBACK;").unwrap();
+        });
+        acquired.wait();
+
+        // Also hold the in-process writer mutex (`self.store.conn`) via an unrelated write
+        // blocked on the external SQLite transaction (exact `sync.log` scenario).
+        let wf_writer = Arc::clone(&w.wf);
+        let inproc_writer = std::thread::spawn(move || {
+            let _ = wf_writer.governance_dial_set(json!({"value": 75}), "local:test");
+        });
+        std::thread::sleep(Duration::from_millis(30));
+
+        let handler = Arc::new(BrainStepApprovals {
+            step: "plan".into(),
+            role: Role::Planner,
+            in_worktree: true,
+            workflows: Arc::downgrade(&w.wf),
+            workflow: None,
+            policy: tamma_providers::approvals::ReadPolicy {
+                dial: 75,
+                worktree_edits: false,
+                ..Default::default()
+            },
+            scope: Some(repo_root.clone()),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        });
+        let exec = TurnExecutionContext::default()
+            .with_approval_timeout(Duration::from_millis(75))
+            .with_approvals(handler);
+        let req = ApprovalRequest {
+            request_id: "r-codex-sync-writer".into(),
+            tool_name: "shell".into(),
+            input: json!({"command": "sh -c 'echo hi'"}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(ToolSet::Codex),
+        };
+        let read_only = tools(&["Read", "Grep", "Glob"]);
+        let t0 = Instant::now();
+        let dec = tool_allowlist::decide(&exec, Some(&read_only), Some(&repo_root), &req);
+        let wall = t0.elapsed();
+        assert!(!dec.is_allow(), "expected Deny, got {dec:?}");
+        assert!(
+            wall < Duration::from_millis(300),
+            "Codex shell allowlist must NOT wait 1.25 s behind an unrelated writer (took {wall:?})"
+        );
+        ext_writer.join().unwrap();
+        inproc_writer.join().unwrap();
+    }
+
+    // 2) Handler whose `allowlist_read_policy` itself stalls 1,250 ms: bounded by `approval_timeout`
+    //    from gate entry, discarding the late result!
+    {
+        struct SlowPolicyHandler;
+        impl ApprovalHandler for SlowPolicyHandler {
+            fn decide(&self, _req: &ApprovalRequest) -> ApprovalDecision {
+                ApprovalDecision::AllowOnce
+            }
+            fn allowlist_read_policy(
+                &self,
+                _req: &ApprovalRequest,
+            ) -> Option<(tamma_providers::approvals::ReadPolicy, Option<PathBuf>)> {
+                std::thread::sleep(Duration::from_millis(1250));
+                Some((tamma_providers::approvals::ReadPolicy::default(), None))
+            }
+        }
+        let exec = TurnExecutionContext::default()
+            .with_approval_timeout(Duration::from_millis(75))
+            .with_approvals(Arc::new(SlowPolicyHandler));
+        let req = ApprovalRequest {
+            request_id: "r-codex-slow-policy".into(),
+            tool_name: "shell".into(),
+            input: json!({"command": "echo hi"}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(ToolSet::Codex),
+        };
+        let read_only = tools(&["Read", "Grep", "Glob"]);
+        let t0 = Instant::now();
+        let dec = tool_allowlist::decide(&exec, Some(&read_only), None, &req);
+        let wall = t0.elapsed();
+        assert!(
+            !dec.is_allow(),
+            "timed-out slow allowlist_read_policy must deny: {dec:?}"
+        );
+        assert!(
+            wall < Duration::from_millis(300),
+            "slow allowlist_read_policy must be bounded by 75 ms timeout (took {wall:?})"
+        );
+    }
+}

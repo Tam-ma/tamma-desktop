@@ -13016,7 +13016,6 @@ fn walk_recursive_search_targets(
                             || short_flag_contains(a, 'g')))
             });
     let skip_dotfiles = cmd0 == "rg" && !rg_inspects_hidden;
-    let mut saw_over_budget = false;
     let mut saw_search_sensitive = false;
     let mut seen_roots: BTreeSet<PathBuf> = BTreeSet::new();
 
@@ -13102,17 +13101,17 @@ fn walk_recursive_search_targets(
                     }
                 }
                 TreeWalkOutcome::OverBudget => {
-                    if in_rr {
-                        return Some(unknown_classification(1));
-                    }
-                    saw_over_budget = true;
+                    // An incomplete sensitive-file walk could have missed a secret file (e.g.
+                    // `.env` in an archive or recursive search target); fail closed at
+                    // ALWAYS_HUMAN (101), never downgrade to a lower fallback level (85/90).
+                    return Some(unknown_classification(1));
                 }
                 TreeWalkOutcome::Clean => {}
             }
         }
     }
 
-    if saw_search_sensitive || saw_over_budget {
+    if saw_search_sensitive {
         return Some(bash_fallback(matrix, ctx, resolver, elevated, true, 0, 1));
     }
     None

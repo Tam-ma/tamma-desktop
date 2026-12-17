@@ -778,7 +778,7 @@ pub fn open(path: &Path, now: &str) -> Result<Connection> {
     )?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     let version = stored_version(&conn)?;
     refuse_newer(version)?;
@@ -1129,5 +1129,23 @@ mod tests {
                 "expected outbox_side_quests partial index with no table scan for {event_type}:\n{lookup_plan}"
             );
         }
+    }
+
+    #[test]
+    fn workflows_database_opens_with_synchronous_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        let conn = open(&path, "2026-12-17T00:00:00Z").unwrap();
+        let sync_mode: i64 = conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            sync_mode, 2,
+            "workflows.sqlite must stay PRAGMA synchronous = FULL (2)"
+        );
+        let journal: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
     }
 }
