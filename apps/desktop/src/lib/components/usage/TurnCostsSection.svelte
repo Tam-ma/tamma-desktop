@@ -61,6 +61,8 @@
     return key;
   }
   const unreported = (r: TurnTotals) => r.inputNotReported + r.outputNotReported;
+  const isAllUnpriced = (r: TurnTotals) =>
+    r.turns > 0 && r.costUsd === 0 && (r.priceUnknownTurns >= r.turns || r.incompletePricingTurns >= r.turns);
 </script>
 
 <section class="rounded-xl border border-line bg-surface-2" aria-label={i18n.t("turnCosts.title")} data-testid="turn-costs">
@@ -68,7 +70,7 @@
     <h3 class="text-[13px] font-semibold">{i18n.t("turnCosts.title")}</h3>
     {#if result}
       <span class="text-2xs text-faint tabular-nums" data-testid="turn-costs-total">
-        {fmtTokens(reportedTokens(result.total))} · {fmtUsd(result.total.costUsd)}
+        {fmtTokens(reportedTokens(result.total))} · {isAllUnpriced(result.total) ? "unknown" : fmtUsd(result.total.costUsd)}
       </span>
     {/if}
   </div>
@@ -109,7 +111,7 @@
               <td class="px-2 py-1.5 text-right tabular-nums">{r.turns.toLocaleString()}</td>
               <td class="px-2 py-1.5 text-right tabular-nums">{fmtTokens(reportedTokens(r))}</td>
               <td class="px-2 py-1.5 text-right tabular-nums">{unreported(r) ? unreported(r).toLocaleString() : "—"}</td>
-              <td class="px-3 py-1.5 text-right tabular-nums">{fmtUsd(r.costUsd)}{r.estimatedTurns > 0 ? " ~" : ""}</td>
+              <td class="px-3 py-1.5 text-right tabular-nums">{isAllUnpriced(r) ? "unknown" : `${fmtUsd(r.costUsd)}${r.estimatedTurns > 0 ? " ~" : ""}`}</td>
             </tr>
           {/each}
         </tbody>

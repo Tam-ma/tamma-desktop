@@ -3556,3 +3556,53 @@ fn acp_current_turn_prompt_model_beats_cached_session_config() {
     drop(driver);
     launcher.join();
 }
+
+#[test]
+fn acp_session_cache_prefers_newer_prompt_model_over_earlier_config_update() {
+    let f = fixture("acpRegistry:kimi-code", json!({}));
+    let bin = f.root.join("kimi-bin");
+    std::fs::write(&bin, "").unwrap();
+    let mut ctx = f.ctx.clone();
+    ctx.instance.config = json!({"binary": bin.to_string_lossy()});
+    let launcher = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-cache-prec"}));
+        // Turn 1: earlier config_option_update names stale-config, then session/prompt replies
+        // with newer-prompt.
+        let p1 = a.expect("session/prompt");
+        a.notify(
+            "session/update",
+            json!({
+                "sessionId": "s-cache-prec",
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [{"id": "model", "category": "model", "currentValue": "stale-config"}]
+                }
+            }),
+        );
+        a.reply(
+            &p1,
+            json!({"stopReason": "end_turn", "model": "newer-prompt", "text": "one"}),
+        );
+        // Turn 2: silent prompt reply (no model field, no config update) on the same session
+        // must inherit `newer-prompt`, NOT `stale-config`.
+        let p2 = a.expect("session/prompt");
+        a.reply(&p2, json!({"stopReason": "end_turn", "text": "two"}));
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::AcpRegistry("kimi-code".into()), &launcher);
+    let out1 = driver.run_turn(&ctx, &turn("", "first")).unwrap();
+    assert_eq!(out1.model.as_deref(), Some("newer-prompt"));
+
+    let mut req2 = turn("", "second");
+    req2.native_thread_id = out1.native_thread_id.clone();
+    let out2 = driver.run_turn(&ctx, &req2).unwrap();
+    assert_eq!(
+        out2.model.as_deref(),
+        Some("newer-prompt"),
+        "session cache must use the same precedence as the turn outcome"
+    );
+    drop(driver);
+    launcher.join();
+}

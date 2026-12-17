@@ -2969,3 +2969,129 @@ fn opencode_and_pi_carry_per_model_tokens_and_reported_costs() {
         Some(5_000)
     );
 }
+
+#[test]
+fn opencode_and_pi_do_not_promote_one_priced_step_when_another_step_lacks_cost() {
+    use tamma_providers::pricing::Pricing;
+    use tamma_providers::turn_usage::{
+        cost_note, price_turn, CostSource, ModelSource, TurnFacts, TurnTokens, UsageSource,
+    };
+
+    // OpenCode: step 1 reports $0.10 (Sonnet 10 out), step 2 has NO cost (Haiku 1,000 out),
+    // step 3 has NO cost on the SAME model (Sonnet 100 out). Must NOT promote $0.10 to whole turn.
+    let oc_connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({"type": "text", "sessionID": "oc-inc", "role": "assistant", "model": "claude-sonnet-4-5", "part": {"id": "p1", "text": "a"}}));
+        p.emit(json!({"type": "step_finish", "sessionID": "oc-inc", "part": {"reason": "tool-calls", "tokens": {"input": 0, "output": 10}, "cost": 0.10}}));
+        p.emit(json!({"type": "text", "sessionID": "oc-inc", "role": "assistant", "model": "claude-haiku-4-5", "part": {"id": "p2", "text": "b"}}));
+        p.emit(json!({"type": "step_finish", "sessionID": "oc-inc", "part": {"reason": "tool-calls", "tokens": {"input": 0, "output": 1000}}}));
+        p.emit(json!({"type": "text", "sessionID": "oc-inc", "role": "assistant", "model": "claude-sonnet-4-5", "part": {"id": "p3", "text": "c"}}));
+        p.emit(json!({"type": "step_finish", "sessionID": "oc-inc", "part": {"reason": "stop", "tokens": {"input": 0, "output": 100}}}));
+    });
+    let (_t, oc_ctx) = mk_ctx("opencode", json!({}), None);
+    let (_s, exec) = collecting();
+    let oc_out = harness(ExtraHarness::OpenCode, oc_connector)
+        .run_turn_streaming(&oc_ctx, &req("claude-sonnet-4-5", "hi"), &exec)
+        .unwrap();
+    assert_eq!(
+        oc_out.reported_cost_micros, None,
+        "incomplete step costs must not promote $0.10 to whole turn"
+    );
+    let p = Pricing::shipped();
+    let oc_rec = price_turn(
+        &p,
+        TurnFacts {
+            turn_id: "t-oc-inc".into(),
+            at_ms: 1_700_000_000_000,
+            project_id: None,
+            run_id: None,
+            role: "developer".into(),
+            agent_id: "a".into(),
+            account_id: "oc".into(),
+            provider: "opencode".into(),
+            billing: "api".into(),
+            model: oc_out.model.clone().unwrap(),
+            model_source: ModelSource::Reported,
+            pricing_model: None,
+            model_usage: oc_out.model_usage.clone(),
+            multi_model_single_total: false,
+            tokens: TurnTokens::from_usage(&oc_out.usage, oc_out.usage_reported),
+            usage_source: UsageSource::Turn,
+            duration_ms: Some(1_000),
+            provider_reported_cost_micros: oc_out.reported_cost_micros,
+            single_request: false,
+        },
+    );
+    // $0.10 (100_000) reported Sonnet + $0.005 (5_000) Haiku + $0.0015 (1_500) unpriced Sonnet step = 106_500.
+    assert_eq!(oc_rec.equivalent_cost_micros, Some(106_500));
+
+    // Pi: message 1 reports $0.10 (Sonnet 10 out), message 2 has NO cost on unknown model (1,000 out).
+    let pi_connector = MockConnector::new(|p| {
+        let _prompt = p.recv();
+        p.emit(json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "usage": {"input": 0, "output": 10, "cost": {"total": 0.10}}
+            }
+        }));
+        p.emit(json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "model": "custom-unpriced-pi",
+                "usage": {"input": 0, "output": 1000}
+            }
+        }));
+        p.emit(json!({"type": "agent_end"}));
+        let state = p.recv();
+        p.emit(json!({"type": "response", "id": state["id"], "success": true, "data": {}}));
+        p.wait_eof();
+    });
+    let (_t2, pi_ctx) = mk_ctx("pi", json!({}), None);
+    let (_s2, exec2) = collecting();
+    let pi_out = harness(ExtraHarness::Pi, pi_connector)
+        .run_turn_streaming(&pi_ctx, &req("claude-sonnet-4-5", "hi"), &exec2)
+        .unwrap();
+    assert_eq!(pi_out.reported_cost_micros, None);
+    let pi_rec = price_turn(
+        &p,
+        TurnFacts {
+            turn_id: "t-pi-inc".into(),
+            at_ms: 1_700_000_000_000,
+            project_id: None,
+            run_id: None,
+            role: "developer".into(),
+            agent_id: "a".into(),
+            account_id: "pi".into(),
+            provider: "pi".into(),
+            billing: "api".into(),
+            model: pi_out.model.clone().unwrap(),
+            model_source: ModelSource::Reported,
+            pricing_model: None,
+            model_usage: pi_out.model_usage.clone(),
+            multi_model_single_total: false,
+            tokens: TurnTokens::from_usage(&pi_out.usage, pi_out.usage_reported),
+            usage_source: UsageSource::Turn,
+            duration_ms: Some(1_000),
+            provider_reported_cost_micros: pi_out.reported_cost_micros,
+            single_request: false,
+        },
+    );
+    // Keeps $0.10 reported primary and marks turn incomplete for the unpriced helper.
+    assert_eq!(pi_rec.equivalent_cost_micros, Some(100_000));
+    assert!(pi_rec
+        .cost_notes
+        .contains(&cost_note::INCOMPLETE_PRICING.to_owned()));
+    assert_eq!(
+        pi_rec
+            .trace
+            .model_usage
+            .iter()
+            .find(|e| e.model == "custom-unpriced-pi")
+            .unwrap()
+            .cost_source,
+        CostSource::Unpriced
+    );
+}

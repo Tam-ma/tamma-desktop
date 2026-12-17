@@ -126,6 +126,56 @@ describe("aggregation", () => {
     expect(summarize([]).cacheHitRate).toBeNull();
   });
 
+  it("keeps stored provider-reported costs under custom overrides and marks all-unpriced usage as unknown", () => {
+    const customRates = sanitizeOverrides({
+      "claude-sonnet-4-5": { inputPerM: 99, outputPerM: 999 },
+      "custom-helper": { inputPerM: 50, outputPerM: 500 },
+    });
+    const reported = rec({
+      id: "rep-1",
+      turnId: "t1",
+      model: "claude-sonnet-4-5",
+      input: 0,
+      output: 10,
+      cacheRead: 0,
+      storedCostUsd: 0.3,
+      costSource: "provider_reported",
+    });
+    const allocated = rec({
+      id: "alloc-1",
+      turnId: "t1",
+      model: "custom-helper",
+      input: 0,
+      output: 1000,
+      cacheRead: 0,
+      storedCostUsd: 0.12,
+      costSource: "allocated",
+    });
+    const sumReported = summarize([reported, allocated], customRates, prices);
+    expect(sumReported.turns).toBe(1);
+    expect(sumReported.cost.total).toBeCloseTo(0.42, 6);
+    expect(sumReported.hasKnownCost).toBe(true);
+    const rowsReported = modelBreakdown([reported, allocated], customRates, prices);
+    expect(rowsReported.find((r) => r.model === "claude-sonnet-4-5")?.cost).toBeCloseTo(0.3, 6);
+    expect(rowsReported.find((r) => r.model === "custom-helper")?.cost).toBeCloseTo(0.12, 6);
+
+    const unpricedOnly = rec({
+      id: "unk-1",
+      model: "mystery-new",
+      input: 100,
+      output: 50,
+      cacheRead: 0,
+      storedCostUsd: null,
+      costSource: "unpriced",
+      incompletePricing: true,
+    });
+    const sumUnpriced = summarize([unpricedOnly], {}, prices);
+    expect(sumUnpriced.hasKnownCost).toBe(false);
+    expect(sumUnpriced.incompletePricing).toBe(true);
+    const rowsUnpriced = modelBreakdown([unpricedOnly], {}, prices);
+    expect(rowsUnpriced[0]?.hasKnownCost).toBe(false);
+  });
+
   it("filters by range and environment", () => {
     const records = [rec(), rec({ id: "old", at: NOW - 3 * 86_400_000 }), rec({ id: "vps", environment: "Build VPS" })];
     expect(filterRecords(records, { range: "24h", environment: "all", now: NOW }).map((r) => r.id)).toEqual(["r1", "vps"]);

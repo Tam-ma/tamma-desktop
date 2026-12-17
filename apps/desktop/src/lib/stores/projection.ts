@@ -145,6 +145,7 @@ export const PROJECTED_TYPES = [
   "PREVIEW.SERVER.STARTED",
   "SIMULATOR.DEVICE.BOOTED",
   "PROVIDER_RUN.FINISH.SUCCEEDED",
+  "PROVIDER_RUN.FINISH.FAILED",
   "REQUIREMENTS.RUN.STARTED",
   "REQUIREMENTS.RUN.STEPPED",
   "REQUIREMENTS.RUN.WAITING",
@@ -2072,8 +2073,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       effects.push({ type: "attention", tab: "simulator" });
       return;
     }
-    case "PROVIDER_RUN.FINISH.SUCCEEDED": {
-      // Live Usage history: per-model harness records when split, else one turn row.
+    case "PROVIDER_RUN.FINISH.SUCCEEDED":
+    case "PROVIDER_RUN.FINISH.FAILED": {
+      // Live Usage history: per-model harness records when split (plus any unattributed residual
+      // so Desktop always matches the authoritative turn tokens & cost), else one turn row.
+      const isSuccess = ev.type === "PROVIDER_RUN.FINISH.SUCCEEDED";
       const usage = p["usage"] && typeof p["usage"] === "object" ? (p["usage"] as Payload) : null;
       const account = str(p, "accountId");
       if (!usage || !account) return;
@@ -2090,7 +2094,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const turnIncomplete = costNotes.some((n) => n === "incomplete_pricing" || n === "price_unknown");
       const rawCostSource = str(p, "costSource");
       const turnCostSource =
-        rawCostSource === "provider_reported" || rawCostSource === "model_priced" || rawCostSource === "unpriced"
+        rawCostSource === "provider_reported" ||
+        rawCostSource === "model_priced" ||
+        rawCostSource === "allocated" ||
+        rawCostSource === "unpriced"
           ? rawCostSource
           : undefined;
       const turnCostMicros = num(p, "costMicros");
@@ -2101,15 +2108,32 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           : turnCostUsdStr !== null && Number.isFinite(Number(turnCostUsdStr))
             ? Number(turnCostUsdStr)
             : undefined;
+      const topInput = num(usage, "input_tokens") ?? 0;
+      const topOutput = (num(usage, "output_tokens") ?? 0) + (num(usage, "reasoning_tokens") ?? 0);
+      const topCacheRead = num(usage, "cached_input_tokens") ?? 0;
+      const topCacheWrite = num(usage, "cache_write_input_tokens") ?? 0;
       const rawSplits = Array.isArray(p["modelUsage"]) ? (p["modelUsage"] as unknown[]) : [];
       const validSplits = rawSplits.filter(
         (entry): entry is Payload => typeof entry === "object" && entry !== null && typeof (entry as Payload)["model"] === "string",
       );
       if (validSplits.length > 0) {
+        let splitInput = 0;
+        let splitOutput = 0;
+        let splitCacheRead = 0;
+        let splitCacheWrite = 0;
+        let splitCostUsd = 0;
         for (let idx = 0; idx < validSplits.length; idx++) {
           const entry = validSplits[idx]!;
           const entryModel = str(entry, "model") ?? "unknown";
           const entryUsage = entry["usage"] && typeof entry["usage"] === "object" ? (entry["usage"] as Payload) : {};
+          const eIn = num(entryUsage, "input_tokens") ?? 0;
+          const eOut = (num(entryUsage, "output_tokens") ?? 0) + (num(entryUsage, "reasoning_tokens") ?? 0);
+          const eCr = num(entryUsage, "cached_input_tokens") ?? 0;
+          const eCw = num(entryUsage, "cache_write_input_tokens") ?? 0;
+          splitInput += eIn;
+          splitOutput += eOut;
+          splitCacheRead += eCr;
+          splitCacheWrite += eCw;
           const entryMicros = num(entry, "cost_micros");
           const entryCostStr = str(entry, "cost_usd");
           const entryUsd =
@@ -2118,9 +2142,13 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
               : entryCostStr !== null && Number.isFinite(Number(entryCostStr))
                 ? Number(entryCostStr)
                 : null;
+          if (entryUsd !== null) splitCostUsd += entryUsd;
           const rawEntrySource = str(entry, "cost_source");
           const entrySource =
-            rawEntrySource === "provider_reported" || rawEntrySource === "model_priced" || rawEntrySource === "unpriced"
+            rawEntrySource === "provider_reported" ||
+            rawEntrySource === "model_priced" ||
+            rawEntrySource === "allocated" ||
+            rawEntrySource === "unpriced"
               ? rawEntrySource
               : entryUsd !== null
                 ? "model_priced"
@@ -2133,10 +2161,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             account,
             environment: "local",
             model: entryModel,
-            input: num(entryUsage, "input_tokens") ?? 0,
-            output: (num(entryUsage, "output_tokens") ?? 0) + (num(entryUsage, "reasoning_tokens") ?? 0),
-            cacheRead: num(entryUsage, "cached_input_tokens") ?? 0,
-            cacheWrite: num(entryUsage, "cache_write_input_tokens") ?? 0,
+            input: eIn,
+            output: eOut,
+            cacheRead: eCr,
+            cacheWrite: eCw,
             speed: "standard",
             session,
             storedCostUsd: entryUsd,
@@ -2144,9 +2172,44 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             ...(entrySource === "unpriced" ? { incompletePricing: true } : {}),
           });
         }
+        // Keep any unattributed tokens or unallocated turn-level cost as an explicit `"unknown"`
+        // entry so Desktop Usage always agrees with the authoritative turn totals.
+        const remInput = Math.max(0, topInput - splitInput);
+        const remOutput = Math.max(0, topOutput - splitOutput);
+        const remCacheRead = Math.max(0, topCacheRead - splitCacheRead);
+        const remCacheWrite = Math.max(0, topCacheWrite - splitCacheWrite);
+        const hasTokenRem = remInput + remOutput + remCacheRead + remCacheWrite > 0;
+        const remCost =
+          parsedTurnCostUsd !== undefined && parsedTurnCostUsd - splitCostUsd > 1e-9
+            ? parsedTurnCostUsd - splitCostUsd
+            : null;
+        if (hasTokenRem || remCost !== null) {
+          const remSource =
+            remCost !== null
+              ? turnCostSource === "provider_reported"
+                ? "allocated"
+                : (turnCostSource ?? "model_priced")
+              : "unpriced";
+          state.usage.push({
+            id: `${baseId}:unattributed`,
+            turnId: baseId,
+            at: at(ev),
+            provider,
+            account,
+            environment: "local",
+            model: "unknown",
+            input: remInput,
+            output: remOutput,
+            cacheRead: remCacheRead,
+            cacheWrite: remCacheWrite,
+            speed: "standard",
+            session,
+            storedCostUsd: remCost,
+            costSource: remSource,
+            ...(remSource === "unpriced" || turnIncomplete ? { incompletePricing: true } : {}),
+          });
+        }
       } else {
-        const cached = num(usage, "cached_input_tokens") ?? 0;
-        const cacheWrite = num(usage, "cache_write_input_tokens") ?? 0;
         const reportedUsd = num(usage, "cost_usd");
         state.usage.push({
           id: baseId,
@@ -2157,10 +2220,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           environment: "local",
           model,
           // TokenUsage counts cached input separately from input_tokens; reasoning is output.
-          input: num(usage, "input_tokens") ?? 0,
-          output: (num(usage, "output_tokens") ?? 0) + (num(usage, "reasoning_tokens") ?? 0),
-          cacheRead: cached,
-          cacheWrite,
+          input: topInput,
+          output: topOutput,
+          cacheRead: topCacheRead,
+          cacheWrite: topCacheWrite,
           speed: "standard",
           session,
           reportedUsd,
@@ -2174,7 +2237,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         });
       }
       if (state.usage.length > MAX_USAGE_RECORDS) state.usage.splice(0, state.usage.length - MAX_USAGE_RECORDS);
-      if (account !== "TypeSafe/Jev" && ev.correlation_id) {
+      if (isSuccess && account !== "TypeSafe/Jev" && ev.correlation_id) {
         const match = [...state.decisionEvaluations]
           .reverse()
           .find((d) => d.correlationId === ev.correlation_id && d.pointId === "P3");

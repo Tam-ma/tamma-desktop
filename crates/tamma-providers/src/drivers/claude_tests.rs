@@ -2025,3 +2025,72 @@ fn claude_reconciles_partial_model_usage_consumes_streamed_once_across_results_a
     assert_eq!(out3.reported_cost_micros, Some(420_000));
     assert_eq!(out3.model_usage[0].reported_cost_micros, Some(420_000));
 }
+
+#[test]
+fn claude_sums_incremental_assistant_costs_across_results_and_replaces_cumulative_session_costs() {
+    let wire = StreamJsonWire;
+    // 1. Two results with incremental assistant `costUSD` ($0.10 + $0.20, no `total_cost_usd`):
+    //    both `reported_cost_micros` and `model_usage` sum to $0.30 (300_000 micros), never $0.20.
+    let (peer_inc, _seen) = mock(|m| {
+        m.recv();
+        m.emit(json!({
+            "type": "assistant", "session_id": "s-inc", "requestId": "r1", "costUSD": 0.10,
+            "message": {"id": "m1", "model": "claude-sonnet-4-5", "usage": {"output_tokens": 10}, "content": [{"type": "text", "text": "one"}]}
+        }));
+        m.emit(json!({
+            "type": "result", "subtype": "success", "is_error": false, "session_id": "s-inc",
+            "result": "one", "model": "claude-sonnet-4-5", "usage": {"output_tokens": 10}
+        }));
+        m.emit(json!({
+            "type": "assistant", "session_id": "s-inc", "requestId": "r2", "costUSD": 0.20,
+            "message": {"id": "m2", "model": "claude-sonnet-4-5", "usage": {"output_tokens": 20}, "content": [{"type": "text", "text": "two"}]}
+        }));
+        m.emit(json!({
+            "type": "result", "subtype": "success", "is_error": false, "session_id": "s-inc",
+            "result": "two", "model": "claude-sonnet-4-5", "usage": {"output_tokens": 20}
+        }));
+        m.wait_eof();
+    });
+    let (_s, exec) = collecting();
+    let out_inc = drive_session_restricted(
+        peer_inc,
+        &wire,
+        &[wire.user_frame("go")],
+        &exec,
+        limits(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(out_inc.reported_cost_micros, Some(300_000));
+    assert_eq!(out_inc.model_usage.len(), 1);
+    assert_eq!(out_inc.model_usage[0].reported_cost_micros, Some(300_000));
+
+    // 2. Two results with cumulative session `total_cost_usd` ($0.10 then $0.25): latest wins.
+    let (peer_cum, _seen2) = mock(|m| {
+        m.recv();
+        m.emit(json!({
+            "type": "result", "subtype": "success", "is_error": false, "session_id": "s-cum",
+            "result": "one", "model": "claude-sonnet-4-5", "total_cost_usd": 0.10,
+            "usage": {"output_tokens": 10}
+        }));
+        m.emit(json!({
+            "type": "result", "subtype": "success", "is_error": false, "session_id": "s-cum",
+            "result": "two", "model": "claude-sonnet-4-5", "total_cost_usd": 0.25,
+            "usage": {"output_tokens": 20}
+        }));
+        m.wait_eof();
+    });
+    let (_s2, exec2) = collecting();
+    let out_cum = drive_session_restricted(
+        peer_cum,
+        &wire,
+        &[wire.user_frame("go")],
+        &exec2,
+        limits(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(out_cum.reported_cost_micros, Some(250_000));
+}

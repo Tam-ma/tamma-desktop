@@ -1473,9 +1473,9 @@ impl AcpDriver {
             tracker.merge(st.models.primary.as_deref(), &st.models.aux);
             let (model, aux_models) = tracker.finish();
             if let Some(latest) = st
-                .last_config_model
+                .prompt_model
                 .as_ref()
-                .or(st.prompt_model.as_ref())
+                .or(st.last_config_model.as_ref())
                 .or(model.as_ref())
             {
                 conn.session_models

@@ -826,7 +826,12 @@ pub fn merge_model_usage_with_cost(
     if model.is_empty() {
         return;
     }
-    if let Some(existing) = into.iter_mut().find(|e| e.model == model) {
+    if let Some(existing) = into.iter_mut().find(|e| {
+        e.model == model
+            && (e.reported_cost_micros.is_some() == reported_cost_micros.is_some()
+                || (e.reported_cost_micros.is_none() && e.usage.total() == 0)
+                || (reported_cost_micros.is_none() && usage.total() == 0))
+    }) {
         existing.usage.input_tokens = existing
             .usage
             .input_tokens

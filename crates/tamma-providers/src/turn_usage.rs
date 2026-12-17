@@ -167,6 +167,9 @@ pub enum CostSource {
     ProviderReported,
     /// Priced from the harness-reported token counts × that model's published/override rates.
     ModelPriced,
+    /// Calculated share of a turn-level provider-reported cost (never labeled as directly
+    /// provider-reported per model).
+    Allocated,
     /// Neither a provider-reported cost nor a model rate was available (shown as unknown, never $0).
     Unpriced,
 }
@@ -177,6 +180,9 @@ pub struct PricedModelUsage {
     pub model: String,
     #[serde(default)]
     pub usage: TokenUsage,
+    /// Which token channels the harness actually reported on this model entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<crate::driver::UsageReported>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_micros: Option<Micros>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -730,6 +736,7 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
             priced_entries.push(PricedModelUsage {
                 model: entry.model.clone(),
                 usage: entry.usage,
+                reported: entry.reported,
                 cost_micros: entry_cost,
                 cost_usd: entry_cost.map(format_usd),
                 cost_source: entry_source,
@@ -738,8 +745,9 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
         all_entries_provider_reported =
             any_provider_reported_entry && all_nonzero_provider_reported;
 
-        // Residual top-level tokens that exceed the per-model sum mean the harness omitted part
-        // of the split: estimate them honestly and never claim ListPrice.
+        // Residual top-level tokens that exceed the per-model sum mean the harness omitted model
+        // attribution for those tokens: keep them as their own `"unknown"` unpriced entry instead
+        // of inventing a model rate or silently dropping them from per-model consumers.
         let has_remainder = [
             (f.tokens.input.0, sum_input),
             (f.tokens.output.0, sum_output),
@@ -751,43 +759,31 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
         .any(|(top, sum)| top.is_some_and(|t| t > sum));
         if has_remainder {
             all_entries_provider_reported = false;
-            let rem_bucket = |top: TokenCount, sum: u64| match top.0 {
-                Some(t) => TokenCount::reported(t.saturating_sub(sum)),
-                None => TokenCount::NOT_REPORTED,
+            let rem_val = |top: TokenCount, sum: u64| top.0.map_or(0, |t| t.saturating_sub(sum));
+            let rem_usage = TokenUsage {
+                input_tokens: rem_val(f.tokens.input, sum_input),
+                output_tokens: rem_val(f.tokens.output, sum_output),
+                cached_input_tokens: rem_val(f.tokens.cache_read, sum_cache_read),
+                cache_write_input_tokens: rem_val(f.tokens.cache_write, sum_cache_write),
+                reasoning_tokens: rem_val(f.tokens.reasoning, sum_reasoning),
             };
-            let remainder = TurnTokens {
-                input: rem_bucket(f.tokens.input, sum_input),
-                output: rem_bucket(f.tokens.output, sum_output),
-                cache_read: rem_bucket(f.tokens.cache_read, sum_cache_read),
-                cache_write: rem_bucket(f.tokens.cache_write, sum_cache_write),
-                reasoning: rem_bucket(f.tokens.reasoning, sum_reasoning),
+            let rem_reported = crate::driver::UsageReported {
+                input: f.tokens.input.0.is_some(),
+                output: f.tokens.output.0.is_some(),
+                cache_read: f.tokens.cache_read.0.is_some(),
+                cache_write: f.tokens.cache_write.0.is_some(),
             };
-            let rem_key = f.pricing_model.as_deref().unwrap_or(&f.model);
-            match pricing.resolve(rem_key) {
-                None => {
-                    if f.provider_reported_cost_micros.is_none() {
-                        push_unique(&mut notes, cost_note::PRICE_UNKNOWN);
-                        any_unpriced = true;
-                    }
-                }
-                Some(res) => {
-                    push_unique(&mut notes, cost_note::ESTIMATED_MODEL);
-                    let (sub_total, sub_counted, sub_overflow, sub_prices) =
-                        price_tokens_for_model(&res, remainder, false, &mut notes, &mut tier);
-                    if sub_overflow {
-                        overflow = true;
-                    } else if sub_counted {
-                        counted = true;
-                        match total.checked_add(sub_total) {
-                            Some(t) => total = t,
-                            None => overflow = true,
-                        }
-                    }
-                    if chosen_resolved.is_none() {
-                        chosen_resolved = Some(res);
-                        chosen_prices = sub_prices;
-                    }
-                }
+            priced_entries.push(PricedModelUsage {
+                model: "unknown".to_owned(),
+                usage: rem_usage,
+                reported: rem_reported.any().then_some(rem_reported),
+                cost_micros: None,
+                cost_usd: None,
+                cost_source: CostSource::Unpriced,
+            });
+            if f.provider_reported_cost_micros.is_none() {
+                push_unique(&mut notes, cost_note::PRICE_UNKNOWN);
+                any_unpriced = true;
             }
         }
 
@@ -856,65 +852,55 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
     if let Some(rep_cost) = f.provider_reported_cost_micros {
         if !all_entries_provider_reported {
             if priced_entries.len() == 1 {
-                priced_entries[0].cost_micros = Some(rep_cost);
-                priced_entries[0].cost_usd = Some(format_usd(rep_cost));
-                priced_entries[0].cost_source = CostSource::ProviderReported;
+                if priced_entries[0].cost_source != CostSource::ProviderReported {
+                    priced_entries[0].cost_micros = Some(rep_cost);
+                    priced_entries[0].cost_usd = Some(format_usd(rep_cost));
+                    priced_entries[0].cost_source = CostSource::ProviderReported;
+                }
             } else if priced_entries.len() > 1 {
-                let list_sum: i128 = priced_entries
+                // Never rewrite entries that already carry an explicit provider-reported cost, and
+                // never label calculated shares as `ProviderReported`. Allocate only the remaining
+                // turn-level reported cost across entries that lacked a per-model reported cost,
+                // marking those calculated shares `CostSource::Allocated`.
+                let reported_sum: i64 = priced_entries
                     .iter()
-                    .filter_map(|e| e.cost_micros.map(i128::from))
-                    .sum();
-                if list_sum > 0 && priced_entries.iter().all(|e| e.cost_micros.is_some()) {
-                    let mut allocated: i64 = 0;
-                    let mut max_idx = 0usize;
-                    let mut max_val = -1i64;
-                    for (i, e) in priced_entries.iter_mut().enumerate() {
-                        let c = e.cost_micros.unwrap_or(0);
-                        let share = ((i128::from(c) * i128::from(rep_cost)) / list_sum) as i64;
-                        if share > max_val {
-                            max_val = share;
-                            max_idx = i;
-                        }
-                        e.cost_micros = Some(share);
-                        e.cost_usd = Some(format_usd(share));
-                        e.cost_source = CostSource::ProviderReported;
-                        allocated = allocated.saturating_add(share);
-                    }
-                    let diff = rep_cost.saturating_sub(allocated);
-                    if diff != 0 {
-                        let adjusted = priced_entries[max_idx]
-                            .cost_micros
-                            .unwrap_or(0)
-                            .saturating_add(diff);
-                        priced_entries[max_idx].cost_micros = Some(adjusted);
-                        priced_entries[max_idx].cost_usd = Some(format_usd(adjusted));
-                    }
-                } else {
-                    // When individual entries lacked list prices, split proportionally by tokens so
-                    // per-model group totals still sum to the provider-reported turn cost.
-                    let tok_sum: u128 = priced_entries
+                    .filter(|e| e.cost_source == CostSource::ProviderReported)
+                    .filter_map(|e| e.cost_micros)
+                    .fold(0i64, |acc, v| acc.saturating_add(v));
+                let unrep_indices: Vec<usize> = priced_entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.cost_source != CostSource::ProviderReported)
+                    .map(|(i, _)| i)
+                    .collect();
+                if !unrep_indices.is_empty() && rep_cost >= reported_sum {
+                    let remaining = rep_cost.saturating_sub(reported_sum);
+                    let list_sum: i128 = unrep_indices
                         .iter()
-                        .map(|e| u128::from(e.usage.total()))
+                        .filter_map(|&i| priced_entries[i].cost_micros.map(i128::from))
                         .sum();
-                    if tok_sum > 0 {
+                    let all_unrep_priced = unrep_indices
+                        .iter()
+                        .all(|&i| priced_entries[i].cost_micros.is_some());
+                    if list_sum > 0 && all_unrep_priced {
                         let mut allocated: i64 = 0;
-                        let mut max_idx = 0usize;
+                        let mut max_idx = unrep_indices[0];
                         let mut max_val = -1i64;
-                        for (i, e) in priced_entries.iter_mut().enumerate() {
-                            let share = (u128::from(e.usage.total())
-                                * u128::try_from(rep_cost.max(0)).unwrap_or(0))
-                            .checked_div(tok_sum)
-                            .unwrap_or(0) as i64;
+                        for &i in &unrep_indices {
+                            let c = priced_entries[i].cost_micros.unwrap_or(0);
+                            let share = (i128::from(c) * i128::from(remaining))
+                                .checked_div(list_sum)
+                                .unwrap_or(0) as i64;
                             if share > max_val {
                                 max_val = share;
                                 max_idx = i;
                             }
-                            e.cost_micros = Some(share);
-                            e.cost_usd = Some(format_usd(share));
-                            e.cost_source = CostSource::ProviderReported;
+                            priced_entries[i].cost_micros = Some(share);
+                            priced_entries[i].cost_usd = Some(format_usd(share));
+                            priced_entries[i].cost_source = CostSource::Allocated;
                             allocated = allocated.saturating_add(share);
                         }
-                        let diff = rep_cost.saturating_sub(allocated);
+                        let diff = remaining.saturating_sub(allocated);
                         if diff != 0 {
                             let adjusted = priced_entries[max_idx]
                                 .cost_micros
@@ -922,6 +908,44 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
                                 .saturating_add(diff);
                             priced_entries[max_idx].cost_micros = Some(adjusted);
                             priced_entries[max_idx].cost_usd = Some(format_usd(adjusted));
+                        }
+                    } else {
+                        let tok_sum: u128 = unrep_indices
+                            .iter()
+                            .map(|&i| u128::from(priced_entries[i].usage.total()))
+                            .sum();
+                        if tok_sum > 0 {
+                            let mut allocated: i64 = 0;
+                            let mut max_idx = unrep_indices[0];
+                            let mut max_val = -1i64;
+                            for &i in &unrep_indices {
+                                let share = (u128::from(priced_entries[i].usage.total())
+                                    * u128::try_from(remaining.max(0)).unwrap_or(0))
+                                .checked_div(tok_sum)
+                                .unwrap_or(0) as i64;
+                                if share > max_val {
+                                    max_val = share;
+                                    max_idx = i;
+                                }
+                                priced_entries[i].cost_micros = Some(share);
+                                priced_entries[i].cost_usd = Some(format_usd(share));
+                                priced_entries[i].cost_source = CostSource::Allocated;
+                                allocated = allocated.saturating_add(share);
+                            }
+                            let diff = remaining.saturating_sub(allocated);
+                            if diff != 0 {
+                                let adjusted = priced_entries[max_idx]
+                                    .cost_micros
+                                    .unwrap_or(0)
+                                    .saturating_add(diff);
+                                priced_entries[max_idx].cost_micros = Some(adjusted);
+                                priced_entries[max_idx].cost_usd = Some(format_usd(adjusted));
+                            }
+                        } else if unrep_indices.len() == 1 {
+                            let i = unrep_indices[0];
+                            priced_entries[i].cost_micros = Some(remaining);
+                            priced_entries[i].cost_usd = Some(format_usd(remaining));
+                            priced_entries[i].cost_source = CostSource::Allocated;
                         }
                     }
                 }
@@ -1151,29 +1175,68 @@ impl Totals {
         }
     }
 
-    fn add_model_split(&mut self, r: &TurnUsageRecord, entry: &PricedModelUsage) {
+    fn add_model_split(
+        &mut self,
+        r: &TurnUsageRecord,
+        entry: &PricedModelUsage,
+        first_for_model_in_turn: bool,
+    ) {
+        let entry_tokens = TurnTokens::from_usage(&entry.usage, entry.reported);
         let t = &mut self.tokens;
-        t.input = t.input.saturating_add(entry.usage.input_tokens);
-        t.output = t.output.saturating_add(entry.usage.output_tokens);
-        t.cache_read = t.cache_read.saturating_add(entry.usage.cached_input_tokens);
-        t.cache_write = t
-            .cache_write
-            .saturating_add(entry.usage.cache_write_input_tokens);
-        t.reasoning = t.reasoning.saturating_add(entry.usage.reasoning_tokens);
-        self.turns += 1;
+        let sum = |count: TokenCount, total: &mut u64, missing: &mut u64| match count.0 {
+            Some(n) => *total = total.saturating_add(n),
+            None => *missing += 1,
+        };
+        sum(entry_tokens.input, &mut t.input, &mut t.input_not_reported);
+        sum(
+            entry_tokens.output,
+            &mut t.output,
+            &mut t.output_not_reported,
+        );
+        sum(
+            entry_tokens.cache_read,
+            &mut t.cache_read,
+            &mut t.cache_read_not_reported,
+        );
+        sum(
+            entry_tokens.cache_write,
+            &mut t.cache_write,
+            &mut t.cache_write_not_reported,
+        );
+        if let Some(n) = entry_tokens.reasoning.0 {
+            t.reasoning = t.reasoning.saturating_add(n);
+        }
+        if first_for_model_in_turn {
+            self.turns += 1;
+        }
         self.equivalent_cost_micros = self
             .equivalent_cost_micros
             .saturating_add(entry.cost_micros.unwrap_or(0));
         match entry.cost_source {
-            CostSource::ProviderReported => self.list_price_turns += 1,
-            CostSource::ModelPriced => match r.cost_basis {
-                CostBasis::ListPrice => self.list_price_turns += 1,
-                CostBasis::Estimated => self.estimated_turns += 1,
-                CostBasis::NotReported => self.not_reported_turns += 1,
-            },
+            CostSource::ProviderReported => {
+                if first_for_model_in_turn {
+                    self.list_price_turns += 1;
+                }
+            }
+            CostSource::ModelPriced => {
+                if first_for_model_in_turn {
+                    match r.cost_basis {
+                        CostBasis::ListPrice => self.list_price_turns += 1,
+                        CostBasis::Estimated => self.estimated_turns += 1,
+                        CostBasis::NotReported => self.not_reported_turns += 1,
+                    }
+                }
+            }
+            CostSource::Allocated => {
+                if first_for_model_in_turn {
+                    self.estimated_turns += 1;
+                }
+            }
             CostSource::Unpriced => {
                 if entry.usage.total() > 0 {
-                    self.estimated_turns += 1;
+                    if first_for_model_in_turn {
+                        self.estimated_turns += 1;
+                    }
                     self.price_unknown_turns += 1;
                     self.incomplete_pricing_turns += 1;
                     if self.unpriced_models.len() < 32
@@ -1182,7 +1245,7 @@ impl Totals {
                         self.unpriced_models.push(entry.model.clone());
                         self.unpriced_models.sort();
                     }
-                } else {
+                } else if first_for_model_in_turn {
                     self.not_reported_turns += 1;
                 }
             }
@@ -1263,8 +1326,10 @@ pub fn summarize<'a>(
         total.add(r);
         for g in group_by {
             if *g == GroupBy::Model && !r.trace.model_usage.is_empty() {
+                let mut seen_models = std::collections::HashSet::new();
                 for entry in &r.trace.model_usage {
                     let key = entry.model.clone();
+                    let first = seen_models.insert(entry.model.as_str());
                     groups
                         .entry(*g)
                         .or_default()
@@ -1273,7 +1338,7 @@ pub fn summarize<'a>(
                             key,
                             ..Totals::default()
                         })
-                        .add_model_split(r, entry);
+                        .add_model_split(r, entry, first);
                 }
                 continue;
             }

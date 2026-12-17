@@ -381,4 +381,66 @@ describe("replaying project history", () => {
     expect(s.incompletePricing).toBe(true);
     expect(s.unpricedModels).toEqual(["custom-helper"]);
   });
+
+  it("keeps unattributed residual usage as its own unknown entry matching authoritative turn totals", () => {
+    // 1. Daemon-emitted explicit unknown entry for 1,000 unattributed output tokens + 10 Sonnet.
+    const t1 = timeline();
+    t1.append("PROVIDER_RUN.FINISH.SUCCEEDED", {
+      accountId: "claude:work",
+      actualModel: "claude-sonnet-4-5",
+      modelSource: "reported",
+      costMicros: 150,
+      costSource: "model_priced",
+      costNotes: ["price_unknown", "incomplete_pricing"],
+      usage: { input_tokens: 0, output_tokens: 1010 },
+      modelUsage: [
+        { model: "claude-sonnet-4-5", usage: { input_tokens: 0, output_tokens: 10 }, cost_micros: 150, cost_source: "model_priced" },
+        { model: "unknown", usage: { input_tokens: 0, output_tokens: 1000 }, cost_micros: null, cost_source: "unpriced" },
+      ],
+    });
+    const s1 = summarize(t1.state.usage);
+    expect(s1.turns).toBe(1);
+    expect(s1.tokens.output).toBe(1010);
+    expect(s1.cost.total).toBeCloseTo(0.00015, 6);
+    expect(s1.incompletePricing).toBe(true);
+    expect(s1.unpricedModels).toEqual(["unknown"]);
+    const rows1 = modelBreakdown(t1.state.usage);
+    expect(rows1.find((r) => r.model === "unknown")?.hasKnownCost).toBe(false);
+
+    // 2. Partial event where `modelUsage` omitted the 1,000 unattributed tokens and turn cost
+    //    is authoritative ($0.01515): Desktop synthesizes the `"unknown"` residual row so tokens
+    //    and cost match the authoritative turn total.
+    const t2 = timeline();
+    t2.append("PROVIDER_RUN.FINISH.SUCCEEDED", {
+      accountId: "claude:work",
+      actualModel: "claude-sonnet-4-5",
+      modelSource: "reported",
+      costMicros: 15150,
+      costSource: "model_priced",
+      usage: { input_tokens: 0, output_tokens: 1010 },
+      modelUsage: [
+        { model: "claude-sonnet-4-5", usage: { input_tokens: 0, output_tokens: 10 }, cost_micros: 150, cost_source: "model_priced" },
+      ],
+    });
+    const s2 = summarize(t2.state.usage);
+    expect(s2.turns).toBe(1);
+    expect(s2.tokens.output).toBe(1010);
+    expect(s2.cost.total).toBeCloseTo(0.01515, 6);
+    expect(t2.state.usage.find((r) => r.model === "unknown")?.output).toBe(1000);
+
+    // 3. Failed API attempt carrying spent usage & cost also records in live Desktop usage.
+    const t3 = timeline();
+    t3.append("PROVIDER_RUN.FINISH.FAILED", {
+      accountId: "claude:api",
+      model: "claude-haiku-4-5",
+      modelSource: "unresolved",
+      costMicros: 22000,
+      costSource: "model_priced",
+      usage: { input_tokens: 12000, output_tokens: 2000 },
+    });
+    const s3 = summarize(t3.state.usage);
+    expect(s3.turns).toBe(1);
+    expect(s3.tokens.total).toBe(14000);
+    expect(s3.cost.total).toBeCloseTo(0.022, 6);
+  });
 });

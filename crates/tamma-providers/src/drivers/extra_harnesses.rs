@@ -392,6 +392,7 @@ struct OpenCodeCodec {
     usage: TokenUsage,
     usage_reported: crate::driver::UsageReported,
     cost: Option<i64>,
+    cost_incomplete: bool,
     saw_step_finish: bool,
     models: crate::driver::TurnModelTracker,
     current_model: Option<String>,
@@ -480,6 +481,8 @@ impl OpenCodeCodec {
         self.usage_reported = self.usage_reported.union(step_reported);
         if let Some(c) = step_cost {
             self.cost = Some(self.cost.unwrap_or(0).saturating_add(c));
+        } else if step_usage.total() > 0 {
+            self.cost_incomplete = true;
         }
         if let Some(m) = frame_model.or(self.current_model.as_deref()) {
             crate::driver::merge_model_usage_with_cost(
@@ -499,7 +502,11 @@ impl OpenCodeCodec {
         model_usage.sort_by(|a, b| a.model.cmp(&b.model));
         Final {
             usage: Some(self.usage),
-            cost_micros: self.cost,
+            cost_micros: if self.cost_incomplete {
+                None
+            } else {
+                self.cost
+            },
             output: None,
             native_thread_id: self.session.0.clone(),
             model,
@@ -733,6 +740,7 @@ struct PiCodec {
     usage: TokenUsage,
     usage_reported: crate::driver::UsageReported,
     cost: Option<i64>,
+    cost_incomplete: bool,
     failure: Option<ProviderError>,
     awaiting_state: bool,
     seq: u64,
@@ -761,7 +769,11 @@ impl PiCodec {
                 model_usage.sort_by(|a, b| a.model.cmp(&b.model));
                 Ok(Final {
                     usage: Some(self.usage),
-                    cost_micros: self.cost,
+                    cost_micros: if self.cost_incomplete {
+                        None
+                    } else {
+                        self.cost
+                    },
                     output: None,
                     native_thread_id: session_file,
                     model,
@@ -832,6 +844,8 @@ impl Codec for PiCodec {
                 out.push(Inbound::Event(TurnEvent::UsageUpdated(self.usage)));
                 if let Some(c) = step_cost {
                     self.cost = Some(self.cost.unwrap_or(0).saturating_add(c));
+                } else if step.total() > 0 {
+                    self.cost_incomplete = true;
                 }
                 if let Some(model) = msg_model.as_deref() {
                     crate::driver::merge_model_usage_with_cost(

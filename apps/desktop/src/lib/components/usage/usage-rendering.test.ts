@@ -7,6 +7,9 @@ import { trend, type UsageRecord } from "../../usage/model";
 import FailoverChain from "./FailoverChain.svelte";
 import ContextBar from "./ContextBar.svelte";
 import TrendChart from "./TrendChart.svelte";
+import UsageTab from "./UsageTab.svelte";
+import { ui } from "../../stores/ui.svelte";
+import { usage } from "../../stores/usage.svelte";
 
 afterEach(cleanup);
 
@@ -79,4 +82,71 @@ it("keeps reviewer results when the initial coder simulation arrives last", asyn
   await tick();
   expect(screen.getByRole("radio", { name: "reviewer" })).toHaveAttribute("aria-checked", "true");
   expect(screen.getByTestId("chain-step")).toHaveTextContent("reviewer-account");
+});
+
+it("renders unknown instead of $0.00 for unpriced usage in UsageTab", async () => {
+  const now = Date.UTC(2026, 0, 2, 14);
+  const prevUsage = daemon.state.usage;
+  const prevEnv = ui.usageEnv;
+  const prevRange = ui.usageRange;
+  const turnTotalsSpy = vi.spyOn(usage, "turnTotals").mockResolvedValue({
+    priceTableVersion: "test",
+    total: {
+      key: "total",
+      turns: 0,
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      reasoning: 0,
+      inputNotReported: 0,
+      outputNotReported: 0,
+      cacheReadNotReported: 0,
+      cacheWriteNotReported: 0,
+      costUsd: 0,
+      listPriceTurns: 0,
+      estimatedTurns: 0,
+      notReportedTurns: 0,
+      priceUnknownTurns: 0,
+      incompletePricingTurns: 0,
+      unpricedModels: [],
+      durationMs: 0,
+      priceTableVersions: [],
+    },
+    groups: {},
+  });
+  try {
+    ui.usageEnv = "all";
+    ui.usageRange = "24h";
+    daemon.state.usage = [
+      {
+        id: "unpriced-turn",
+        turnId: "unpriced-turn",
+        at: now - 60_000,
+        provider: "custom",
+        account: "custom:1",
+        environment: "local",
+        model: "unpriced-model-xyz",
+        input: 500,
+        output: 200,
+        cacheRead: 0,
+        cacheWrite: 0,
+        speed: "standard",
+        session: "s1",
+        storedCostUsd: null,
+        costSource: "unpriced",
+        incompletePricing: true,
+      },
+    ];
+    render(UsageTab, { props: { now } });
+    expect(screen.getByTestId("kpi-cost-total")).toHaveTextContent("unknown");
+    expect(screen.getByTestId("kpi-cost-total")).not.toHaveTextContent("$0.00");
+    expect(screen.getByTestId("model-cost")).toHaveTextContent("unknown");
+    expect(screen.getByTestId("model-cost")).not.toHaveTextContent("$0.00");
+  } finally {
+    daemon.state.usage = prevUsage;
+    ui.usageEnv = prevEnv;
+    ui.usageRange = prevRange;
+    turnTotalsSpy.mockRestore();
+  }
 });

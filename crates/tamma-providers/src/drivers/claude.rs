@@ -1089,7 +1089,14 @@ impl Default for SessionLimits {
 }
 
 /// Folds a follow-up result (from a steer queued before the first result) into the outcome.
-fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
+/// `prev_cost_is_cumulative` / `next_cost_is_cumulative` distinguish Claude's running session
+/// `total_cost_usd` (replace with latest) from incremental assistant/per-model `costUSD` (sum).
+fn merge_outcome(
+    prev: TurnOutcome,
+    prev_cost_is_cumulative: bool,
+    next: TurnOutcome,
+    next_cost_is_cumulative: bool,
+) -> (TurnOutcome, bool) {
     let output = match (prev.output.is_empty(), next.output.is_empty()) {
         (_, true) => prev.output,
         (true, false) => next.output,
@@ -1111,44 +1118,67 @@ fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
         );
     }
     model_usage.sort_by(|a, b| a.model.cmp(&b.model));
-    let merged_cost = match (prev.reported_cost_micros, next.reported_cost_micros) {
-        (_, Some(n)) => Some(n),
-        (Some(p), None) => Some(p),
-        (None, None) => None,
+    let (merged_cost, merged_cumulative) = match (prev_cost_is_cumulative, next_cost_is_cumulative)
+    {
+        (true, true) => (
+            next.reported_cost_micros.or(prev.reported_cost_micros),
+            true,
+        ),
+        (false, true) => (next.reported_cost_micros, true),
+        (true, false) => (
+            match (prev.reported_cost_micros, next.reported_cost_micros) {
+                (Some(p), Some(n)) => Some(p.saturating_add(n)),
+                (Some(p), None) if next.usage.total() == 0 => Some(p),
+                _ => None,
+            },
+            true,
+        ),
+        (false, false) => (
+            match (prev.reported_cost_micros, next.reported_cost_micros) {
+                (Some(p), Some(n)) => Some(p.saturating_add(n)),
+                (Some(p), None) if next.usage.total() == 0 => Some(p),
+                (None, Some(n)) if prev.usage.total() == 0 => Some(n),
+                _ => None,
+            },
+            false,
+        ),
     };
-    TurnOutcome {
-        output,
-        native_thread_id: next.native_thread_id.or(prev.native_thread_id),
-        usage: crate::driver::TokenUsage {
-            input_tokens: u(prev.usage.input_tokens, next.usage.input_tokens),
-            output_tokens: u(prev.usage.output_tokens, next.usage.output_tokens),
-            cached_input_tokens: u(
-                prev.usage.cached_input_tokens,
-                next.usage.cached_input_tokens,
-            ),
-            reasoning_tokens: u(prev.usage.reasoning_tokens, next.usage.reasoning_tokens),
-            cache_write_input_tokens: u(
-                prev.usage.cache_write_input_tokens,
-                next.usage.cache_write_input_tokens,
-            ),
+    (
+        TurnOutcome {
+            output,
+            native_thread_id: next.native_thread_id.or(prev.native_thread_id),
+            usage: crate::driver::TokenUsage {
+                input_tokens: u(prev.usage.input_tokens, next.usage.input_tokens),
+                output_tokens: u(prev.usage.output_tokens, next.usage.output_tokens),
+                cached_input_tokens: u(
+                    prev.usage.cached_input_tokens,
+                    next.usage.cached_input_tokens,
+                ),
+                reasoning_tokens: u(prev.usage.reasoning_tokens, next.usage.reasoning_tokens),
+                cache_write_input_tokens: u(
+                    prev.usage.cache_write_input_tokens,
+                    next.usage.cache_write_input_tokens,
+                ),
+            },
+            // Cumulative `total_cost_usd` keeps the latest session total; incremental assistant
+            // costs sum across results so multi-result turns never drop earlier spend.
+            reported_cost_micros: merged_cost,
+            headers: next.headers,
+            usage_id: next.usage_id.or(prev.usage_id),
+            model: primary_model,
+            launched_model: prev.launched_model.or(next.launched_model),
+            aux_models,
+            model_usage,
+            usage_reported: match (prev.usage_reported, next.usage_reported) {
+                (Some(a), Some(b)) => Some(a.union(b)),
+                (a, b) => a.or(b),
+            },
+            usage_from_session_log: false,
+            single_request: false,
+            tool_activity: prev.tool_activity || next.tool_activity,
         },
-        // Each result carries its own usage, but the cost is the running session total.
-        // https://code.claude.com/docs/en/agent-sdk/cost-tracking#track-costs-in-streaming-input-mode
-        reported_cost_micros: merged_cost,
-        headers: next.headers,
-        usage_id: next.usage_id.or(prev.usage_id),
-        model: primary_model,
-        launched_model: prev.launched_model.or(next.launched_model),
-        aux_models,
-        model_usage,
-        usage_reported: match (prev.usage_reported, next.usage_reported) {
-            (Some(a), Some(b)) => Some(a.union(b)),
-            (a, b) => a.or(b),
-        },
-        usage_from_session_log: false,
-        single_request: false,
-        tool_activity: prev.tool_activity || next.tool_activity,
-    }
+        merged_cumulative,
+    )
 }
 
 /// Drives one turn over `peer`. `opening` frames are written first (the prompt or `start`).
@@ -1224,7 +1254,7 @@ fn drive_inner(
         }
     }
     let mut st = StreamState::default();
-    let mut outcome: Option<Result<TurnOutcome, ProviderError>> = None;
+    let mut outcome: Option<Result<(TurnOutcome, bool), ProviderError>> = None;
     let mut legacy: Option<Value> = None;
     // Every result's tokens so far, failed ones included: reported as a running total, as
     // every driver reports usage, so a turn that fails after a result still has them all.
@@ -1299,6 +1329,10 @@ fn drive_inner(
                     // double-count earlier messages.
                     let streamed_usage = st.take_per_model_usage();
                     let streamed_primary = st.primary_model.as_deref().or(st.init_model.as_deref());
+                    let has_session_total_cost = v
+                        .get("total_cost_usd")
+                        .and_then(Value::as_f64)
+                        .is_some_and(|c| c.is_finite() && c >= 0.0);
                     let parsed = with_rejection(
                         claude_result_after_with_models(
                             &v,
@@ -1372,9 +1406,11 @@ fn drive_inner(
                         exec.sink.on_event(TurnEvent::UsageUpdated(spent));
                     }
                     outcome = Some(match (outcome.take(), parsed) {
-                        (Some(Ok(prev)), Ok(next)) => Ok(merge_outcome(prev, next)),
+                        (Some(Ok((prev, prev_cum))), Ok(next)) => {
+                            Ok(merge_outcome(prev, prev_cum, next, has_session_total_cost))
+                        }
                         (Some(Err(e)), _) | (_, Err(e)) => Err(e),
-                        (None, Ok(next)) => Ok(next),
+                        (None, Ok(next)) => Ok((next, has_session_total_cost)),
                     });
                     // Ending input lets the harness finish any queued input and exit.
                     peer.close_stdin();
@@ -1401,7 +1437,7 @@ fn drive_inner(
         return Err(cancelled());
     }
     match (outcome, legacy) {
-        (Some(r), _) => r,
+        (Some(r), _) => r.map(|(o, _)| o),
         (None, Some(v)) => {
             let streamed_primary = st.primary_model.as_deref().or(st.init_model.as_deref());
             let r = with_rejection(

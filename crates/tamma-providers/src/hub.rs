@@ -2486,6 +2486,68 @@ fn turn_trace(
     }
 }
 
+/// Populates cost, breakdown, and three-kind model fields on `PROVIDER_RUN.FINISH.SUCCEEDED` /
+/// `PROVIDER_RUN.FINISH.FAILED` from the turn's single computed [`TurnUsageRecord`].
+fn attach_finish_cost_and_models(
+    payload: &mut Value,
+    record: &crate::turn_usage::TurnUsageRecord,
+    d: &Dispatch,
+    inst: &ProviderInstance,
+) -> crate::model_kinds::TurnModels {
+    payload["costMicros"] = json!(record.equivalent_cost_micros);
+    if let Some(usd) = &record.equivalent_cost_usd {
+        payload["costUsd"] = json!(usd);
+    }
+    if let Some(cs) = record.trace.cost_source {
+        payload["costSource"] = json!(cs);
+    }
+    payload["costBasis"] = json!(record.cost_basis);
+    if !record.cost_notes.is_empty() {
+        payload["costNotes"] = json!(&record.cost_notes);
+    }
+    if let Some(tb) = record.trace.token_breakdown {
+        payload["tokenBreakdown"] = json!(tb);
+    }
+    if !record.trace.model_usage.is_empty() {
+        payload["modelUsage"] = json!(&record.trace.model_usage);
+    }
+    // The three kinds of model, never filled from one another (`crate::model_kinds`).
+    let (resolved, resolved_source) = crate::turn_usage::resolve_model(
+        None,
+        &d.selection.model,
+        inst.default_model.as_deref(),
+        &inst.models,
+        &inst.driver.display_provider(),
+    );
+    let resolved =
+        (resolved_source != crate::turn_usage::ModelSource::Unresolved).then_some(resolved);
+    let reported = (record.model_source == crate::turn_usage::ModelSource::Reported)
+        .then(|| record.model.clone());
+    let models = crate::model_kinds::TurnModels::new(
+        Some(&d.selection.model),
+        resolved.as_deref(),
+        reported.as_deref(),
+    );
+    if let Some(m) = &models.requested {
+        payload["requestedModel"] = json!(m);
+    }
+    if let Some(m) = &models.resolved {
+        payload["resolvedModel"] = json!(m);
+    }
+    payload["resolvedModelSource"] = json!(resolved_source);
+    if let Some(m) = &record.trace.launched_model {
+        payload["launchedModel"] = json!(m);
+    }
+    if let Some(m) = &models.reported {
+        payload["actualModel"] = json!(m);
+    }
+    if !record.trace.aux_models.is_empty() {
+        payload["auxModels"] = json!(&record.trace.aux_models);
+    }
+    payload["modelSource"] = json!(record.model_source);
+    models
+}
+
 /// `COST.TURN.RECORDED` for one turn's usage record, tagged with its account, run and project.
 fn usage_recorded(
     record: &crate::turn_usage::TurnUsageRecord,
@@ -9690,8 +9752,6 @@ impl ProviderHub {
         let record =
             self.turn_usage_record_with_pricing(&effective_pricing, spec, d, &inst, &outcome, now);
         let stored_cost = record.effective_cost_micros();
-        let cost_is_provider_reported =
-            record.trace.cost_source == Some(crate::turn_usage::CostSource::ProviderReported);
         let cash = match inst.billing {
             Billing::Api => stored_cost.unwrap_or(0),
             _ => 0,
@@ -9724,68 +9784,19 @@ impl ProviderHub {
                 .state
                 .limit_notices(&inst, recovered.clone(), recovered.is_some(), now);
         let recovered = recovered.is_some();
-        // Cost ledger: strictly consumes `record`'s stored cost, never re-pricing aggregate tokens.
-        let usage_id = outcome
-            .usage_id
-            .clone()
-            .unwrap_or_else(|| format!("attempt:{}", d.fence.attempt_id));
-        let attr = Attribution {
-            attempt_id: &d.fence.attempt_id,
-            instance_id: inst.instance_id.as_str(),
-            workflow_id: &spec.workflow_id,
-            project_id: spec.project_id.as_deref(),
-        };
-        let price_version = Some(inner.state.cost.price_book.version.clone())
-            .filter(|v| !v.is_empty())
-            .or_else(|| Some(record.price_table_version.clone()));
-        let mut ledger = None;
-        match inst.billing {
-            Billing::Api => {
-                let (bucket, amount) = match stored_cost {
-                    Some(a) if cost_is_provider_reported => (Some(Bucket::ActualUsd), a),
-                    Some(e) => (Some(Bucket::EstimatedUsd), e),
-                    None => (None, 0),
-                };
-                if let Some(b) = bucket {
-                    inner.state.cost.record(
-                        &attr,
-                        &usage_id,
-                        b,
-                        amount,
-                        price_version.clone(),
-                        now,
-                    );
-                    ledger = Some((b, amount));
-                }
-                for alert in inner.state.cost.settle(&attr, now) {
-                    events.push(
-                        ProviderEvent::new(
-                            ev::BUDGET_ALERTED,
-                            json!({"alert": alert, "workflowId": spec.workflow_id}),
-                        )
-                        .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone()),
-                    );
-                }
-            }
-            Billing::Subscription => {
-                if let Some(v) = stored_cost {
-                    inner.state.cost.record(
-                        &attr,
-                        &usage_id,
-                        Bucket::ImputedSubscriptionValueUsd,
-                        v,
-                        if !cost_is_provider_reported {
-                            price_version.clone()
-                        } else {
-                            None
-                        },
-                        now,
-                    );
-                    ledger = Some((Bucket::ImputedSubscriptionValueUsd, v));
-                }
-            }
-            Billing::Local => {}
-        }
+        let mut ledger_events = Vec::new();
+        self.settle_turn_ledger(
+            inner,
+            spec,
+            d,
+            &inst,
+            &outcome,
+            &record,
+            now,
+            false,
+            &mut events,
+            &mut ledger_events,
+        );
         let mut completed = ProviderEvent::new(
                 ev::TURN_COMPLETED,
                 json!({
@@ -9801,63 +9812,7 @@ impl ProviderHub {
             completed.payload["why_this_model"] = payload["why_this_model"].clone();
             completed.payload["operation_id"] = payload["operation_id"].clone();
         }
-        completed.payload["costMicros"] = json!(record.equivalent_cost_micros);
-        if let Some(usd) = &record.equivalent_cost_usd {
-            completed.payload["costUsd"] = json!(usd);
-        }
-        if let Some(cs) = record.trace.cost_source {
-            completed.payload["costSource"] = json!(cs);
-        }
-        completed.payload["costBasis"] = json!(record.cost_basis);
-        if !record.cost_notes.is_empty() {
-            completed.payload["costNotes"] = json!(&record.cost_notes);
-        }
-        if let Some(tb) = record.trace.token_breakdown {
-            completed.payload["tokenBreakdown"] = json!(tb);
-        }
-        if !record.trace.model_usage.is_empty() {
-            completed.payload["modelUsage"] = json!(&record.trace.model_usage);
-        }
-        // The three kinds of model, never filled from one another (`crate::model_kinds`).
-        // `model` (kept for older readers) and `requestedModel` are what routing chose;
-        // `resolvedModel` is what Tamma asked the tool for, with `resolvedModelSource` saying
-        // how it was known (absent when nothing was: a placeholder is not a model);
-        // `actualModel` is present only when the tool reported the model it ran. `modelSource`
-        // is the source of the usage record's model (the reported model, else the resolved
-        // one or a placeholder).
-        let (resolved, resolved_source) = crate::turn_usage::resolve_model(
-            None,
-            &d.selection.model,
-            inst.default_model.as_deref(),
-            &inst.models,
-            &inst.driver.display_provider(),
-        );
-        let resolved =
-            (resolved_source != crate::turn_usage::ModelSource::Unresolved).then_some(resolved);
-        let reported = (record.model_source == crate::turn_usage::ModelSource::Reported)
-            .then(|| record.model.clone());
-        let models = crate::model_kinds::TurnModels::new(
-            Some(&d.selection.model),
-            resolved.as_deref(),
-            reported.as_deref(),
-        );
-        if let Some(m) = &models.requested {
-            completed.payload["requestedModel"] = json!(m);
-        }
-        if let Some(m) = &models.resolved {
-            completed.payload["resolvedModel"] = json!(m);
-        }
-        completed.payload["resolvedModelSource"] = json!(resolved_source);
-        if let Some(m) = &record.trace.launched_model {
-            completed.payload["launchedModel"] = json!(m);
-        }
-        if let Some(m) = &models.reported {
-            completed.payload["actualModel"] = json!(m);
-        }
-        if !record.trace.aux_models.is_empty() {
-            completed.payload["auxModels"] = json!(&record.trace.aux_models);
-        }
-        completed.payload["modelSource"] = json!(record.model_source);
+        let models = attach_finish_cost_and_models(&mut completed.payload, &record, d, &inst);
         let review = inner.state.review_check(
             &inst,
             models.resolved.as_deref().unwrap_or_default(),
@@ -9893,18 +9848,7 @@ impl ProviderHub {
             reviewer_model_listed,
         ));
         events.push(usage_recorded(&record, spec, &inst));
-        if let Some((bucket, amount)) = ledger {
-            let mut e = ProviderEvent::new(
-                ev::COST_RECORDED,
-                json!({"workflowId": spec.workflow_id, "accountId": inst.instance_id, "usageId": usage_id, "bucket": bucket, "amountMicros": amount, "amountUsd": format_usd(amount), "priceVersion": price_version}),
-            )
-            .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
-            .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
-            if let Some(p) = &spec.project_id {
-                e = e.tag(ev::TAG_PROJECT, p.clone());
-            }
-            events.push(e);
-        }
+        events.extend(ledger_events);
         if recovered {
             events.push(inner.state.account_event(
                 ev::QUOTA_RECOVERED,
@@ -9940,6 +9884,124 @@ impl ProviderHub {
         }))
     }
 
+    /// Records one turn's single computed cost into `CostLedger`, settles (or marks uncertain)
+    /// its reservation, and produces any `BUDGET_ALERTED` / `COST.RECORDED` events. Shared by
+    /// both successful turns and failed attempts that spent tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_turn_ledger(
+        &self,
+        inner: &mut Inner,
+        spec: &TurnSpec,
+        d: &Dispatch,
+        inst: &ProviderInstance,
+        outcome: &TurnOutcome,
+        record: &crate::turn_usage::TurnUsageRecord,
+        now: i64,
+        keep_uncertain_hold: bool,
+        alert_events: &mut Vec<ProviderEvent>,
+        cost_events: &mut Vec<ProviderEvent>,
+    ) {
+        let stored_cost = record.effective_cost_micros();
+        let cost_is_provider_reported =
+            record.trace.cost_source == Some(crate::turn_usage::CostSource::ProviderReported);
+        let usage_id = outcome
+            .usage_id
+            .clone()
+            .unwrap_or_else(|| format!("attempt:{}", d.fence.attempt_id));
+        let attr = Attribution {
+            attempt_id: &d.fence.attempt_id,
+            instance_id: inst.instance_id.as_str(),
+            workflow_id: &spec.workflow_id,
+            project_id: spec.project_id.as_deref(),
+        };
+        let price_version = Some(inner.state.cost.price_book.version.clone())
+            .filter(|v| !v.is_empty())
+            .or_else(|| Some(record.price_table_version.clone()));
+        let mut ledger = None;
+        match inst.billing {
+            Billing::Api => {
+                let (bucket, amount) = match stored_cost {
+                    Some(a) if cost_is_provider_reported => (Some(Bucket::ActualUsd), a),
+                    Some(e) => (Some(Bucket::EstimatedUsd), e),
+                    None => (None, 0),
+                };
+                if let Some(b) = bucket {
+                    inner.state.cost.record(
+                        &attr,
+                        &usage_id,
+                        b,
+                        amount,
+                        price_version.clone(),
+                        now,
+                    );
+                    ledger = Some((b, amount));
+                }
+                if keep_uncertain_hold {
+                    inner.state.cost.mark_uncertain(&d.fence.attempt_id);
+                } else {
+                    for alert in inner.state.cost.settle(&attr, now) {
+                        alert_events.push(
+                            ProviderEvent::new(
+                                ev::BUDGET_ALERTED,
+                                json!({"alert": alert, "workflowId": spec.workflow_id}),
+                            )
+                            .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone()),
+                        );
+                    }
+                }
+            }
+            Billing::Subscription => {
+                if keep_uncertain_hold {
+                    inner.state.cost.mark_uncertain(&d.fence.attempt_id);
+                } else {
+                    inner.state.cost.release(&d.fence.attempt_id);
+                }
+                if let Some(v) = stored_cost {
+                    inner.state.cost.record(
+                        &attr,
+                        &usage_id,
+                        Bucket::ImputedSubscriptionValueUsd,
+                        v,
+                        if !cost_is_provider_reported {
+                            price_version.clone()
+                        } else {
+                            None
+                        },
+                        now,
+                    );
+                    ledger = Some((Bucket::ImputedSubscriptionValueUsd, v));
+                }
+            }
+            Billing::Local => {
+                if keep_uncertain_hold {
+                    inner.state.cost.mark_uncertain(&d.fence.attempt_id);
+                } else {
+                    inner.state.cost.release(&d.fence.attempt_id);
+                }
+            }
+        }
+        if let Some((bucket, amount)) = ledger {
+            let mut e = ProviderEvent::new(
+                ev::COST_RECORDED,
+                json!({
+                    "workflowId": spec.workflow_id,
+                    "accountId": inst.instance_id,
+                    "usageId": usage_id,
+                    "bucket": bucket,
+                    "amountMicros": amount,
+                    "amountUsd": format_usd(amount),
+                    "priceVersion": price_version,
+                }),
+            )
+            .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
+            .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
+            if let Some(p) = &spec.project_id {
+                e = e.tag(ev::TAG_PROJECT, p.clone());
+            }
+            cost_events.push(e);
+        }
+    }
+
     fn pricing_with_price_book(&self, book: &crate::cost::PriceBook) -> crate::pricing::Pricing {
         if book.models.is_empty() {
             return self.pricing.clone();
@@ -9969,17 +10031,6 @@ impl ProviderHub {
 
     /// The usage and equivalent-cost record for one turn: completed, or failed after it spent
     /// tokens.
-    fn turn_usage_record(
-        &self,
-        spec: &TurnSpec,
-        d: &Dispatch,
-        inst: &ProviderInstance,
-        outcome: &TurnOutcome,
-        now: i64,
-    ) -> crate::turn_usage::TurnUsageRecord {
-        self.turn_usage_record_with_pricing(&self.pricing, spec, d, inst, outcome, now)
-    }
-
     fn turn_usage_record_with_pricing(
         &self,
         pricing: &crate::pricing::Pricing,
@@ -10128,11 +10179,6 @@ impl ProviderHub {
             .get(&d.selection.instance_id)
             .cloned()
             .ok_or_else(|| HubError::internal("instance vanished"))?;
-        if err.outcome_uncertain {
-            inner.state.cost.mark_uncertain(&d.fence.attempt_id);
-        } else {
-            inner.state.cost.release(&d.fence.attempt_id);
-        }
         if let Some(h) = &d.request.handoff {
             let status = if err.outcome_uncertain {
                 HandoffStatus::Pending
@@ -10241,7 +10287,7 @@ impl ProviderHub {
         };
         // Never replay a turn on another account after tool activity it cannot hand over.
         let rotate = rotate && !tool_activity;
-        let mut events = vec![ProviderEvent::new(
+        let mut failed_ev = ProviderEvent::new(
             ev::TURN_FAILED,
             json!({
                 "workflowId": spec.workflow_id, "accountId": inst.instance_id, "model": d.selection.model,
@@ -10252,9 +10298,12 @@ impl ProviderHub {
             }),
         )
         .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
-        .tag(ev::TAG_INSTANCE, inst.instance_id.as_str())];
-        // Tokens a failed or cancelled turn already spent are recorded like a finished turn's,
-        // so every cost reader counts them with no second path.
+        .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
+        let mut alert_events = Vec::new();
+        let mut cost_events = Vec::new();
+        let mut usage_event = None;
+        // Tokens a failed or cancelled turn already spent go through the exact same pricing,
+        // ledger settlement, and finish-event reporting as successful turns.
         if let Some(usage) = spent {
             let outcome = TurnOutcome {
                 output: String::new(),
@@ -10272,11 +10321,57 @@ impl ProviderHub {
                 single_request: false,
                 tool_activity,
             };
-            let record = self.turn_usage_record(spec, d, &inst, &outcome, now);
+            let effective_pricing = self.pricing_with_price_book(&inner.state.cost.price_book);
+            let record = self.turn_usage_record_with_pricing(
+                &effective_pricing,
+                spec,
+                d,
+                &inst,
+                &outcome,
+                now,
+            );
             if record.tokens.any_reported() {
-                events.push(usage_recorded(&record, spec, &inst));
+                let cash = match inst.billing {
+                    Billing::Api => record.effective_cost_micros().unwrap_or(0),
+                    _ => 0,
+                };
+                inner.state.usage_mut(&inst).record_sample(UsageSample {
+                    at_ms: now,
+                    tokens: outcome.usage.total(),
+                    requests: 1,
+                    cost_micros: cash,
+                });
+                self.settle_turn_ledger(
+                    inner,
+                    spec,
+                    d,
+                    &inst,
+                    &outcome,
+                    &record,
+                    now,
+                    err.outcome_uncertain,
+                    &mut alert_events,
+                    &mut cost_events,
+                );
+                failed_ev.payload["usage"] = json!(outcome.usage);
+                let _ = attach_finish_cost_and_models(&mut failed_ev.payload, &record, d, &inst);
+                usage_event = Some(usage_recorded(&record, spec, &inst));
+            } else if err.outcome_uncertain {
+                inner.state.cost.mark_uncertain(&d.fence.attempt_id);
+            } else {
+                inner.state.cost.release(&d.fence.attempt_id);
             }
+        } else if err.outcome_uncertain {
+            inner.state.cost.mark_uncertain(&d.fence.attempt_id);
+        } else {
+            inner.state.cost.release(&d.fence.attempt_id);
         }
+        let mut events = alert_events;
+        events.push(failed_ev);
+        if let Some(ev) = usage_event {
+            events.push(ev);
+        }
+        events.extend(cost_events);
         events.extend(inner.state.account_update(inst.instance_id.as_str(), now));
         if err.kind == ErrorKind::QuotaExhausted && !err.outcome_uncertain {
             events.extend(inner.state.limit_notices(&inst, None, false, now));
