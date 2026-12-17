@@ -513,3 +513,36 @@ fn a_cloud_command_is_gated_and_recorded_at_its_classified_level() {
         "the catalog level was recorded: {levels:?}"
     );
 }
+
+#[test]
+fn stale_cached_premerge_check_is_rechecked_before_cloud_delivery() {
+    let run = Run::new(true);
+    let conn =
+        rusqlite::Connection::open(run.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    // Inject a cached passing premerge_check created under an older guard (no guard_version).
+    let stale = json!({
+        "revision": run.change["head"],
+        "passed": true,
+        "failed_checks": [],
+        "verification": {},
+    });
+    conn.execute(
+        "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2)) WHERE workflow_id = ?1",
+        rusqlite::params![run.row.workflow_id, stale.to_string()],
+    )
+    .unwrap();
+    // If cloud_deliver trusts the stale record without rechecking, this failing outcome is never
+    // consulted and delivery succeeds. With guard_version enforcement, it must recheck and fail.
+    run.h.runner.outcomes(&[false]);
+    assert!(
+        !run.wf
+            .cloud_deliver(&run.row, &run.change, || false)
+            .unwrap(),
+        "stale premerge_check without current guard_version must be rechecked before cloud delivery"
+    );
+    let saved = run.saved();
+    assert_eq!(saved["premerge_check"]["passed"], false, "{saved}");
+    assert!(saved.get("push").is_none(), "{saved}");
+    assert!(saved.get("pr").is_none(), "{saved}");
+    assert!(saved.get("merge").is_none(), "{saved}");
+}

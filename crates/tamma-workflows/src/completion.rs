@@ -114,8 +114,61 @@ impl Check {
     }
 }
 
+/// Version of the `cannot_check_here` guard rules. Bump whenever the guard tightens so
+/// cached passing `premerge_check` and `ask_read` records created under older rules are
+/// discarded and rechecked instead of bypassing push, PR creation, merge, or completion.
+pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 2;
+
+/// True only when a recorded `outputs.premerge_check` passed for `head` (and `checked_base`,
+/// when provided) under the current [`CANNOT_CHECK_HERE_GUARD_VERSION`].
+pub(crate) fn premerge_check_is_current(
+    premerge: Option<&Value>,
+    head: &str,
+    checked_base: Option<&str>,
+) -> bool {
+    premerge.is_some_and(|p| {
+        p["revision"] == head
+            && p["passed"] == true
+            && p["guard_version"].as_u64() == Some(u64::from(CANNOT_CHECK_HERE_GUARD_VERSION))
+            && checked_base.is_none_or(|b| p["base"] == b)
+    })
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+/// Closed set of machine/environment limitations that can justify `cannot_check_here`.
+/// Any unrecognized string deserializes to `None` via [`deserialize_limitation`] so invalid
+/// model values fail the guard rather than failing JSON deserialization of the full assessment.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CannotCheckLimitation {
+    NotInstalled,
+    NoAccountOrCredentials,
+    NoPhysicalDevice,
+    NoNetworkAccess,
+    ProductionOnly,
+}
+
+fn deserialize_limitation<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<CannotCheckLimitation>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    let Some(Value::String(s)) = raw else {
+        return Ok(None);
+    };
+    Ok(match s.trim().to_ascii_lowercase().as_str() {
+        "not_installed" => Some(CannotCheckLimitation::NotInstalled),
+        "no_account_or_credentials" => Some(CannotCheckLimitation::NoAccountOrCredentials),
+        "no_physical_device" => Some(CannotCheckLimitation::NoPhysicalDevice),
+        "no_network_access" => Some(CannotCheckLimitation::NoNetworkAccess),
+        "production_only" => Some(CannotCheckLimitation::ProductionOnly),
+        _ => None,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -123,10 +176,21 @@ pub(crate) struct Item {
     pub text: String,
     #[serde(default)]
     pub done: bool,
-    /// True when verifying this item requires an outside client, external service, or human check
-    /// that cannot be run locally. Only valid when `reason` is non-empty.
+    /// True when verifying this item requires an outside client, external service, or physical
+    /// device that cannot be reached locally. Only valid with structured `dependency`,
+    /// closed-set `limitation`, and non-empty `reason` that pass [`allows_cannot_check_here_in_scope`].
     #[serde(default, skip_serializing_if = "is_false")]
     pub cannot_check_here: bool,
+    /// Name of the concrete outside dependency verified by `text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency: Option<String>,
+    /// Closed-set machine limitation explaining why `dependency` cannot be verified here.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_limitation"
+    )]
+    pub limitation: Option<CannotCheckLimitation>,
     /// Plain-English reason why the item cannot be verified locally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -173,6 +237,7 @@ const EXCUSE_REASON_TERMS: &[&str] = &[
     "todo",
     "missing implementation",
     // Time / effort excuses
+    "more time",
     "not enough time",
     "no time",
     "ran out of time",
@@ -191,10 +256,34 @@ const EXCUSE_REASON_TERMS: &[&str] = &[
     "later",
 ];
 
-/// Local work artifacts or compound action clauses that disqualify an item even if it starts
-/// with a verification verb (e.g. `Verify regression tests for Google Calendar` or `Check README`).
-const LOCAL_ARTIFACT_TERMS: &[&str] = &[
-    // Compound action clauses attached to a verification verb
+/// Local substitutes in a reason disqualify `cannot_check_here` because the item can be
+/// exercised locally (e.g. "unavailable but a local mock exists").
+const LOCAL_SUBSTITUTE_REASON_TERMS: &[&str] = &[
+    "mock",
+    "mocks",
+    "mocked",
+    "mocking",
+    "stub",
+    "stubs",
+    "stubbed",
+    "fake",
+    "fakes",
+    "faked",
+    "emulator",
+    "emulators",
+    "simulator",
+    "simulators",
+    "local",
+    "in-memory",
+    "test double",
+];
+
+/// Local work artifacts, code/build concepts, second actions, or omission clauses that
+/// disqualify an item even when it starts with a verification verb and mentions an outside
+/// dependency (matched case-insensitively on word boundaries).
+const LOCAL_ITEM_TERMS: &[&str] = &[
+    // Second actions / compound clauses
+    "then",
     "and fix",
     "and update",
     "and implement",
@@ -207,6 +296,72 @@ const LOCAL_ARTIFACT_TERMS: &[&str] = &[
     "and delete",
     "and rename",
     "and edit",
+    "and create",
+    "and build",
+    "and migrate",
+    "and patch",
+    // Omission or code-change state checks
+    "didn't write",
+    "did not write",
+    "didn't implement",
+    "did not implement",
+    "not implemented",
+    "not written",
+    "unimplemented",
+    "is updated",
+    "was updated",
+    "are updated",
+    "is fixed",
+    "was fixed",
+    "are fixed",
+    "is implemented",
+    "was implemented",
+    "is added",
+    "was added",
+    "is refactored",
+    "is migrated",
+    "is documented",
+    "is created",
+    "is removed",
+    "is renamed",
+    // Local execution / code / parser / migration / build / test terms
+    "local",
+    "locally",
+    "code",
+    "codebase",
+    "source",
+    "parser",
+    "parsers",
+    "exporter",
+    "exporters",
+    "importer",
+    "importers",
+    "serializer",
+    "deserializer",
+    "migration",
+    "migrations",
+    "schema",
+    "schemas",
+    "build",
+    "builds",
+    "compile",
+    "compilation",
+    "bundler",
+    "bundle",
+    "crate",
+    "module",
+    "function",
+    "method",
+    "struct",
+    "endpoint",
+    "route",
+    "handler",
+    "repo",
+    "repository",
+    "file",
+    "files",
+    "directory",
+    "folder",
     // Automated/local test artifacts (NOT bare `test` so `test on a real iPhone` is allowed)
     "unit test",
     "unit tests",
@@ -215,26 +370,38 @@ const LOCAL_ARTIFACT_TERMS: &[&str] = &[
     "regression test",
     "regression tests",
     "e2e test",
+    "e2e tests",
     "test suite",
+    "test suites",
     "test case",
+    "test cases",
     "vitest",
     "jest",
     "pytest",
     "cargo test",
     "node:test",
     "playwright",
+    "cypress",
     "mock",
+    "mocks",
+    "stub",
+    "stubs",
+    "fake",
+    "fakes",
+    "emulator",
+    "emulators",
+    "simulator",
+    "simulators",
     "fixture",
-    // Local code, build, UI, docs, and repo files (NOT `render` so `Verify that notes render in Apple Calendar` is allowed)
-    "export code",
-    "source code",
-    "code change",
-    "code changes",
+    "fixtures",
+    // Local docs, app UI controls, lint/typecheck, and repo paths/extensions
     "readme",
     "changelog",
+    "docs",
     "documentation",
     "markdown",
     "our settings",
+    "settings screen",
     "in our app",
     "in the ui",
     "app ui",
@@ -246,7 +413,6 @@ const LOCAL_ARTIFACT_TERMS: &[&str] = &[
     "lint",
     "clippy",
     "cargo fmt",
-    "compile",
     "package.json",
     "cargo.toml",
     "tsconfig",
@@ -268,16 +434,40 @@ const LOCAL_ARTIFACT_TERMS: &[&str] = &[
     ".toml",
     ".yaml",
     ".yml",
+    ".sql",
+    ".sh",
     ".html",
     ".css",
 ];
 
 const EXTERNAL_DEPENDENCY_TERMS: &[&str] = &[
     // Third-party apps & clients
-    "third-party",
-    "third party",
-    "3rd-party",
-    "3rd party",
+    "third-party app",
+    "third party app",
+    "third-party apps",
+    "third party apps",
+    "third-party client",
+    "third party client",
+    "third-party clients",
+    "third party clients",
+    "third-party service",
+    "third party service",
+    "third-party provider",
+    "third party provider",
+    "third-party oauth",
+    "third party oauth",
+    "third-party calendar",
+    "third party calendar",
+    "third-party mail",
+    "third party mail",
+    "third-party email",
+    "third party email",
+    "3rd-party app",
+    "3rd party app",
+    "3rd-party client",
+    "3rd party client",
+    "3rd-party oauth",
+    "3rd party oauth",
     "outside client",
     "outside clients",
     "outside app",
@@ -311,6 +501,7 @@ const EXTERNAL_DEPENDENCY_TERMS: &[&str] = &[
     "gmail",
     "thunderbird",
     "slack client",
+    "slack",
     "mobile app",
     "native app",
     "desktop client",
@@ -324,12 +515,14 @@ const EXTERNAL_DEPENDENCY_TERMS: &[&str] = &[
     "real phone",
     "real iphone",
     "physical iphone",
+    "iphone",
     "real ipad",
     "physical ipad",
+    "ipad",
     "real android",
     "physical android",
-    "ios device",
     "android device",
+    "ios device",
     "mobile device",
     "physical hardware",
     "real hardware",
@@ -369,6 +562,7 @@ const EXTERNAL_DEPENDENCY_TERMS: &[&str] = &[
     "gcp account",
     "azure account",
     "oauth provider",
+    "oauth",
     "smtp server",
     "imap server",
     "caldav",
@@ -403,49 +597,213 @@ const EXTERNAL_DEPENDENCY_TERMS: &[&str] = &[
     "security sign-off",
 ];
 
-const UNAVAILABILITY_REASON_TERMS: &[&str] = &[
-    "requires",
-    "require",
-    "needs",
-    "need",
-    "not installed",
-    "not available",
-    "unavailable",
-    "no access",
-    "without access",
-    "cannot access",
-    "can't access",
-    "cannot reach",
-    "can't reach",
-    "unreachable",
-    "outside this machine",
-    "outside the sandbox",
-    "not on this machine",
-    "not present here",
-    "not present on this machine",
-    "no network",
-    "cannot be verified locally",
-    "can't be verified locally",
-    "cannot be checked locally",
-    "can't be checked locally",
-    "cannot be tested locally",
-    "can't be tested locally",
-    "only in production",
-    "only on a real",
-    "only on a physical",
-    "manual verification",
-    "human verification",
+/// Concrete named products/services/devices/environments. If a reason names one of these,
+/// it must match the item or its named dependency (prevents "Stripe is unavailable" on a
+/// Google Calendar item).
+const NAMED_EXTERNAL_PRODUCTS: &[&str] = &[
+    "google calendar",
+    "apple calendar",
+    "icloud calendar",
+    "outlook",
+    "gmail",
+    "apple mail",
+    "thunderbird",
+    "slack",
+    "stripe",
+    "twilio",
+    "sendgrid",
+    "oauth",
+    "iphone",
+    "ipad",
+    "android",
+    "aws",
+    "gcp",
+    "azure",
+    "app store",
+    "play store",
+    "testflight",
+    "production",
+    "staging",
+    "caldav",
+    "carddav",
+    "apns",
+    "fcm",
 ];
 
-const REASON_LOCAL_UNREACHABILITY_TERMS: &[&str] = &[
-    "locally",
-    "this machine",
-    "installed here",
-    "the sandbox",
-    "outside",
-    "human",
-    "manual",
+/// Known mixed-case external brand names that must not be treated as local code symbols.
+const KNOWN_EXTERNAL_BRANDS: &[&str] = &[
+    "iphone",
+    "ipad",
+    "icloud",
+    "ios",
+    "macos",
+    "oauth",
+    "caldav",
+    "carddav",
+    "testflight",
+    "sendgrid",
+    "apns",
 ];
+
+/// Local files, paths, and code-shaped symbols extracted from the change diff and repository.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct LocalScope {
+    tokens: Vec<String>,
+}
+
+impl LocalScope {
+    pub(crate) fn from_diff_and_files(diff: &str, repo_files: &[String]) -> Self {
+        let mut seen = HashSet::new();
+        let mut tokens = Vec::new();
+        let mut push = |raw: &str| {
+            let lower = raw.trim().to_ascii_lowercase();
+            if lower.len() < 4 || KNOWN_EXTERNAL_BRANDS.contains(&lower.as_str()) {
+                return;
+            }
+            if EXTERNAL_DEPENDENCY_TERMS.contains(&lower.as_str()) {
+                return;
+            }
+            if seen.insert(lower.clone()) {
+                tokens.push(lower);
+            }
+        };
+
+        let mut add_path = |path: &str| {
+            let clean = path.trim().trim_start_matches("./");
+            if clean.is_empty() {
+                return;
+            }
+            if clean.contains('/') {
+                push(clean);
+            }
+            if let Some(base) = Path::new(clean).file_name().and_then(|s| s.to_str()) {
+                if base.contains('.') && !base.to_ascii_lowercase().ends_with(".ics") {
+                    push(base);
+                }
+                if let Some(stem) = Path::new(base).file_stem().and_then(|s| s.to_str()) {
+                    if stem.contains('_') || stem.contains('-') || is_code_shaped_ident(stem) {
+                        push(stem);
+                    }
+                }
+            }
+        };
+
+        for file in crate::done_gates::changed_files(diff) {
+            add_path(&file);
+        }
+        for file in repo_files.iter().take(2000) {
+            add_path(file);
+        }
+
+        // Extract code-shaped identifiers (snake_case, camelCase, multi-hump PascalCase)
+        // from diff hunk headers and declaration lines.
+        for line in diff.lines() {
+            if let Some(rest) = line.strip_prefix("@@") {
+                if let Some((_, header)) = rest.split_once("@@") {
+                    for ident in extract_code_idents(header) {
+                        push(ident);
+                    }
+                }
+                continue;
+            }
+            let body = if let Some(rest) = line.strip_prefix('+') {
+                if rest.starts_with("++") {
+                    continue;
+                }
+                rest
+            } else if let Some(rest) = line.strip_prefix('-') {
+                if rest.starts_with("--") {
+                    continue;
+                }
+                rest
+            } else {
+                continue;
+            };
+            let trimmed = body.trim_start();
+            let looks_like_decl = [
+                "fn ",
+                "pub ",
+                "async ",
+                "struct ",
+                "enum ",
+                "trait ",
+                "type ",
+                "const ",
+                "static ",
+                "mod ",
+                "function ",
+                "class ",
+                "interface ",
+                "export ",
+                "def ",
+                "let ",
+                "var ",
+            ]
+            .iter()
+            .any(|kw| trimmed.starts_with(kw));
+            if looks_like_decl {
+                for ident in extract_code_idents(trimmed) {
+                    push(ident);
+                }
+            }
+        }
+
+        Self { tokens }
+    }
+
+    pub(crate) fn collect(git: Option<&tamma_git::Git>, repo: Option<&Path>, diff: &str) -> Self {
+        let repo_files: Vec<String> = match (git, repo) {
+            (Some(git), Some(repo)) => git
+                .cmd(repo)
+                .args(["ls-files"])
+                .run_allow_fail()
+                .ok()
+                .filter(|o| o.success())
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .take(2000)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        Self::from_diff_and_files(diff, &repo_files)
+    }
+
+    fn matches(&self, item_lower: &str) -> bool {
+        self.tokens
+            .iter()
+            .any(|token| contains_term(item_lower, token))
+    }
+}
+
+fn is_code_shaped_ident(token: &str) -> bool {
+    if token.len() < 4
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return false;
+    }
+    if KNOWN_EXTERNAL_BRANDS.contains(&token.to_ascii_lowercase().as_str()) {
+        return false;
+    }
+    if token.contains('_') && token.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return true;
+    }
+    let bytes = token.as_bytes();
+    // camelCase transition (`pageCount`, `syncCalendar`) or multi-hump PascalCase (`CalendarExporter`).
+    bytes
+        .windows(2)
+        .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+}
+
+fn extract_code_idents(line: &str) -> impl Iterator<Item = &str> {
+    line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|tok| is_code_shaped_ident(tok))
+}
 
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric()
@@ -476,7 +834,7 @@ fn contains_term(lower: &str, term: &str) -> bool {
 /// True ONLY when `item_lower` leads with a verification verb (`verify`, `check`, `confirm`,
 /// `test`, `try`, `see`, `ensure`, `make sure`, `observe`). Items leading with an action verb
 /// (`update`, `add`, `fix`, `change`, `implement`, `write`, `document`, `refactor`, `remove`,
-/// `rename`, `create`, `build`, `move`, ...) never qualify.
+/// `rename`, `create`, `build`, `move`, ...) or non-English sentences never qualify.
 fn starts_with_verification_verb(item_lower: &str) -> bool {
     let trimmed = item_lower.trim_start_matches(|c: char| {
         c.is_whitespace() || matches!(c, '-' | '*' | '•' | '"' | '\'' | '(' | '[')
@@ -523,97 +881,263 @@ fn starts_with_verification_verb(item_lower: &str) -> bool {
     })
 }
 
-/// Deterministic, no-model guard deciding whether an unfinished asked item may be recorded as
-/// `cannot_check_here` instead of counting as missing.
-///
-/// Accepted ONLY when ALL four rules hold:
-/// a. The item is a verification item judged by its leading verb (`verify`, `check`, `confirm`,
-///    `test`, `try`, `see`, `ensure`, `make sure`, `observe`) and does not target local work
-///    artifacts (regression tests, README/docs, repo files, app settings/UI buttons);
-/// b. The item names a concrete outside dependency this machine can't reach (third-party
-///    app/client, physical device, external account/service, production/remote environment);
-/// c. The reason states that dependency is unavailable here and is not an excuse (time, effort,
-///    "couldn't run", "didn't get to", "not implemented", "skipped", ...);
-/// d. In doubt, refuse it so the item counts as missing.
-pub(crate) fn allows_cannot_check_here(item_text: &str, reason: &str) -> bool {
-    let item_trimmed = item_text.trim();
-    let reason_trimmed = reason.trim();
-    if item_trimmed.is_empty() || reason_trimmed.is_empty() {
+fn contains_second_action_clause(item_lower: &str) -> bool {
+    const ACTION_VERBS: &[&str] = &[
+        "fix",
+        "update",
+        "implement",
+        "add",
+        "change",
+        "write",
+        "refactor",
+        "document",
+        "remove",
+        "delete",
+        "rename",
+        "edit",
+        "create",
+        "build",
+        "migrate",
+        "patch",
+    ];
+    for sep in [',', ';'] {
+        for part in item_lower.split(sep).skip(1) {
+            let clause = part.trim_start();
+            let clause = clause
+                .strip_prefix("and ")
+                .or_else(|| clause.strip_prefix("then "))
+                .map(str::trim_start)
+                .unwrap_or(clause);
+            if ACTION_VERBS.iter().any(|verb| {
+                clause
+                    .strip_prefix(verb)
+                    .is_some_and(|r| r.is_empty() || !r.as_bytes()[0].is_ascii_alphanumeric())
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contains_dependency_phrase(item_lower: &str, dep_lower: &str) -> bool {
+    if contains_term(item_lower, dep_lower) {
+        return true;
+    }
+    if dep_lower.len() > 3 {
+        if let Some(singular) = dep_lower.strip_suffix('s') {
+            if contains_term(item_lower, singular) {
+                return true;
+            }
+        } else {
+            let plural = format!("{dep_lower}s");
+            if contains_term(item_lower, &plural) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when the named dependency is a concrete outside dependency AND appears in `item_lower`.
+fn dependency_matches_item(dep_lower: &str, item_lower: &str) -> bool {
+    let dep_is_outside = EXTERNAL_DEPENDENCY_TERMS
+        .iter()
+        .any(|term| contains_term(dep_lower, term));
+    if !dep_is_outside {
         return false;
     }
+    if contains_dependency_phrase(item_lower, dep_lower) {
+        return true;
+    }
+    // Allow natural suffix nouns (e.g. `third-party OAuth provider` for `Verify third-party OAuth login`)
+    // ONLY when the remaining base is still a recognized outside dependency AND appears in the item.
+    for suffix in [" provider", " environment", " app", " client", " service"] {
+        if let Some(base) = dep_lower.strip_suffix(suffix).map(str::trim) {
+            let base_is_outside = EXTERNAL_DEPENDENCY_TERMS
+                .iter()
+                .any(|term| contains_term(base, term));
+            if base_is_outside && contains_dependency_phrase(item_lower, base) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Deterministic, structured, no-model guard deciding whether an unfinished asked item may be
+/// recorded as `cannot_check_here` instead of counting as missing.
+///
+/// Decides from structured fields (`dependency` + closed-set `limitation`) rather than free-text
+/// phrasing:
+/// 1. `dependency`, `limitation`, and `reason` must all be present and valid.
+/// 2. `item_text` must lead with a verification verb, contain no second action, no local
+///    artifact/code/build/test words, no backticks, and no files/paths/symbols from `local_scope`.
+/// 3. `dependency` must name a concrete unreachable outside dependency (no local terms) that
+///    actually appears in `item_text`.
+/// 4. `reason` must not mention a local substitute (`mock`, `stub`, `fake`, `emulator`, `local`),
+///    must not be an excuse (time, effort, omission), and must not name a different external
+///    product/service than the item verifies.
+/// 5. In doubt, refuse it so the item counts as missing.
+pub(crate) fn allows_cannot_check_here_in_scope(
+    item_text: &str,
+    dependency: Option<&str>,
+    limitation: Option<CannotCheckLimitation>,
+    reason: Option<&str>,
+    local_scope: &LocalScope,
+) -> bool {
+    let item_trimmed = item_text.trim();
+    let Some(dep_trimmed) = dependency.map(str::trim).filter(|d| !d.is_empty()) else {
+        return false;
+    };
+    let Some(_limitation) = limitation else {
+        return false;
+    };
+    let Some(reason_trimmed) = reason.map(str::trim).filter(|r| !r.is_empty()) else {
+        return false;
+    };
+    if item_trimmed.is_empty() || dep_trimmed.len() > 128 {
+        return false;
+    }
+
     let item_lower = item_trimmed.to_ascii_lowercase();
+    let dep_lower = dep_trimmed.to_ascii_lowercase();
     let reason_lower = reason_trimmed.to_ascii_lowercase();
 
-    // (a) Must lead with a verification verb and not name local work artifacts.
+    // 1. Item must lead with a verification verb, have no backticked code or second action,
+    //    no local work words, and no files/paths/symbols from the change set or repo.
     if !starts_with_verification_verb(&item_lower) {
         return false;
     }
-    if LOCAL_ARTIFACT_TERMS
+    if item_lower.contains('`') || contains_second_action_clause(&item_lower) {
+        return false;
+    }
+    if LOCAL_ITEM_TERMS
         .iter()
         .any(|term| contains_term(&item_lower, term))
     {
         return false;
     }
-
-    // (b) Must name a concrete outside dependency this machine cannot reach.
-    let item_names_outside_dep = EXTERNAL_DEPENDENCY_TERMS
-        .iter()
-        .any(|term| contains_term(&item_lower, term));
-    if !item_names_outside_dep {
+    if local_scope.matches(&item_lower) {
         return false;
     }
 
-    // (c) Reason must state unavailability of the dependency and never be an excuse.
+    // 2. Named dependency must be a concrete outside dependency, contain no local words,
+    //    not match local_scope, and appear in the item text.
+    if LOCAL_ITEM_TERMS
+        .iter()
+        .any(|term| contains_term(&dep_lower, term))
+        || LOCAL_SUBSTITUTE_REASON_TERMS
+            .iter()
+            .any(|term| contains_term(&dep_lower, term))
+        || local_scope.matches(&dep_lower)
+    {
+        return false;
+    }
+    if !dependency_matches_item(&dep_lower, &item_lower) {
+        return false;
+    }
+
+    // 3. Reason must not mention a local substitute, excuse, or mismatched external product.
+    if LOCAL_SUBSTITUTE_REASON_TERMS
+        .iter()
+        .any(|term| contains_term(&reason_lower, term))
+    {
+        return false;
+    }
     if EXCUSE_REASON_TERMS
         .iter()
         .any(|term| contains_term(&reason_lower, term))
     {
         return false;
     }
-    let reason_states_unavailability = UNAVAILABILITY_REASON_TERMS
-        .iter()
-        .any(|term| contains_term(&reason_lower, term));
-    let reason_names_dep_or_locality = EXTERNAL_DEPENDENCY_TERMS
-        .iter()
-        .any(|term| contains_term(&reason_lower, term))
-        || REASON_LOCAL_UNREACHABILITY_TERMS
-            .iter()
-            .any(|term| contains_term(&reason_lower, term));
+    if NAMED_EXTERNAL_PRODUCTS.iter().any(|product| {
+        contains_term(&reason_lower, product)
+            && !contains_term(&item_lower, product)
+            && !contains_term(&dep_lower, product)
+    }) {
+        return false;
+    }
 
-    reason_states_unavailability && reason_names_dep_or_locality
+    true
 }
 
-fn normalize_ask_item(i: Item) -> Item {
-    let text = tamma_core::redact::sanitize(&i.text, 2048);
-    let reason = if !i.done && i.cannot_check_here {
-        i.reason
-            .as_deref()
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .map(|r| tamma_core::redact::sanitize(r, 512))
-            .map(|r| r.trim().to_owned())
-            .filter(|r| !r.is_empty() && allows_cannot_check_here(&text, r))
-    } else {
-        None
-    };
-    let cannot_check_here = !i.done && i.cannot_check_here && reason.is_some();
-    Item {
-        text,
-        done: i.done,
-        cannot_check_here,
+#[cfg(test)]
+pub(crate) fn allows_cannot_check_here(
+    item_text: &str,
+    dependency: Option<&str>,
+    limitation: Option<CannotCheckLimitation>,
+    reason: Option<&str>,
+) -> bool {
+    allows_cannot_check_here_in_scope(
+        item_text,
+        dependency,
+        limitation,
         reason,
+        &LocalScope::default(),
+    )
+}
+
+fn normalize_ask_item(i: Item, local_scope: &LocalScope) -> Item {
+    let text = tamma_core::redact::sanitize(&i.text, 2048);
+    let dependency = i
+        .dependency
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(|d| tamma_core::redact::sanitize(d, 128))
+        .map(|d| d.trim().to_owned())
+        .filter(|d| !d.is_empty());
+    let reason = i
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(|r| tamma_core::redact::sanitize(r, 512))
+        .map(|r| r.trim().to_owned())
+        .filter(|r| !r.is_empty());
+    let allowed = !i.done
+        && i.cannot_check_here
+        && allows_cannot_check_here_in_scope(
+            &text,
+            dependency.as_deref(),
+            i.limitation,
+            reason.as_deref(),
+            local_scope,
+        );
+    if allowed {
+        Item {
+            text,
+            done: false,
+            cannot_check_here: true,
+            dependency,
+            limitation: i.limitation,
+            reason,
+        }
+    } else {
+        Item {
+            text,
+            done: i.done,
+            cannot_check_here: false,
+            dependency: None,
+            limitation: None,
+            reason: None,
+        }
     }
 }
 
 impl Item {
-    /// True when this item is recorded as "can't be checked here" with an eligible outside-dependency reason.
+    /// True when this item is recorded as "can't be checked here" with valid structured fields.
     pub(crate) fn is_cannot_check_here(&self) -> bool {
         !self.done
             && self.cannot_check_here
-            && self
-                .reason
-                .as_deref()
-                .is_some_and(|r| allows_cannot_check_here(&self.text, r))
+            && allows_cannot_check_here_in_scope(
+                &self.text,
+                self.dependency.as_deref(),
+                self.limitation,
+                self.reason.as_deref(),
+                &LocalScope::default(),
+            )
     }
 
     /// True when this item is unfinished and must fail `ask_completed`.
@@ -762,6 +1286,7 @@ fn read_reply<T: serde::de::DeserializeOwned>(
 fn ask_verdict(
     groups: Vec<Vec<Item>>,
     asked: &[String],
+    local_scope: &LocalScope,
 ) -> (Vec<Item>, std::result::Result<(), String>) {
     let unanswered: Vec<String> = asked
         .iter()
@@ -792,7 +1317,7 @@ fn ask_verdict(
     let items: Vec<Item> = groups
         .into_iter()
         .flatten()
-        .map(normalize_ask_item)
+        .map(|item| normalize_ask_item(item, local_scope))
         .collect();
     let missing: Vec<&str> = items
         .iter()
@@ -835,6 +1360,8 @@ fn left_out_verdict(
         text: tamma_core::redact::sanitize(text, 2048),
         done: false,
         cannot_check_here: false,
+        dependency: None,
+        limitation: None,
         reason: None,
     }));
     let said = format!("Left out of the delivered work: {}.", lines.join("; "));
@@ -1079,12 +1606,14 @@ const CODE_COMPLETION_PROMPT: &str = concat!(
     "Mark an item false only when a real requested capability, behavior, bug fix or ",
     "explicit requirement is missing, broken or unverified locally in the landed result. ",
     "If an asked item cannot be verified on this machine because it requires an outside client, ",
-    "external service or human check (for example, checking how a real third-party calendar or ",
-    "mail app behaves on refresh), and the code and local tests did everything possible locally, ",
-    "record it with `done:false`, `cannot_check_here:true`, and a short plain-English `reason` ",
-    "stating what outside check is needed instead of failing it. Never use `cannot_check_here` ",
-    "for missing code, missing local tests, bugs, or anything that can be verified locally — ",
-    "those must stay `done:false` without `cannot_check_here`. ",
+    "physical device, external account/service, or production environment (for example, checking ",
+    "how a real third-party calendar or mail app behaves on refresh), and the code and local tests ",
+    "did everything possible locally, record it with `done:false`, `cannot_check_here:true`, ",
+    "`dependency` (exact outside dependency name appearing in `text`), `limitation` (one of ",
+    "`not_installed`, `no_account_or_credentials`, `no_physical_device`, `no_network_access`, ",
+    "`production_only`), and a short plain-English `reason` instead of failing it. Never use ",
+    "`cannot_check_here` for missing code, missing local tests, bugs, local mocks, or anything ",
+    "that can be verified locally — those must stay `done:false` without `cannot_check_here`. ",
     "Long-running dev or preview server scripts (such as `npm start`, `wrangler dev`, ",
     "`deploy:local`, or `vite`) are verified by intact script definitions, passing `test_results`, ",
     "and `screen_check` when present — do not mark them false for lacking a one-shot exit result. ",
@@ -1093,7 +1622,8 @@ const CODE_COMPLETION_PROMPT: &str = concat!(
     "mark a merge/landing item false because `pull_request` is null unless the user explicitly ",
     "asked for a remote pull request. ",
     "For each source, in order, return a nonempty, concise list of `{text,done}` items (adding ",
-    "`cannot_check_here:true` and `reason` only for items that genuinely cannot be checked here; ",
+    "`cannot_check_here:true`, `dependency`, `limitation`, and `reason` only for items that ",
+    "genuinely cannot be checked here; ",
     "one short phrase per item, grouping related sub-points rather than splitting every sentence ",
     "into a separate item). Set `landing_goal` to `local_merge`, `pr_open`, or `pr_merge` according ",
     "to the user’s requested outcome (default `pr_merge` if a pull request was merged, ",
@@ -1129,10 +1659,13 @@ const PREMERGE_ASK_PROMPT: &str = concat!(
     "request, mark the item done only when the change itself bears the reason out, and false ",
     "otherwise. ",
     "If an asked item cannot be verified on this machine because it requires an outside client, ",
-    "external service or human check (for example, checking how a real third-party calendar or ",
-    "mail app behaves on refresh), and the change and local tests did everything possible locally, ",
-    "record it with `done:false`, `cannot_check_here:true`, and a short plain-English `reason` ",
-    "instead of failing it. Never use `cannot_check_here` for anything that can be verified locally. ",
+    "physical device, external account/service, or production environment (for example, checking ",
+    "how a real third-party calendar or mail app behaves on refresh), and the change and local ",
+    "tests did everything possible locally, record it with `done:false`, `cannot_check_here:true`, ",
+    "`dependency` (exact outside dependency name appearing in `text`), `limitation` (one of ",
+    "`not_installed`, `no_account_or_credentials`, `no_physical_device`, `no_network_access`, ",
+    "`production_only`), and a short plain-English `reason` instead of failing it. Never use ",
+    "`cannot_check_here` for anything that can be verified locally. ",
     "For each source, in order, return a nonempty, concise list of `{text,done}` items (one short ",
     "phrase per item, grouping related sub-points). Missing, partial, uncertain or deferred work is false. ",
     "For each plan task in `plan_tasks`, in order, return a boolean: done in the change. ",
@@ -2280,6 +2813,7 @@ impl Premerge {
         let mut record = json!({
             "revision": self.revision,
             "passed": passed,
+            "guard_version": CANNOT_CHECK_HERE_GUARD_VERSION,
             "failed_checks": self.failed(),
             "verification": self.wire,
         });
@@ -2791,12 +3325,18 @@ impl AskInputs {
             tasks: Option<Vec<bool>>,
         }
         let assessment = read_reply::<Assessment>(reply).ok()?;
+        let local_scope = LocalScope::collect(Some(git), Some(&self.repo), &diff);
         let groups: Vec<Vec<Item>> = assessment
             .sources
             .into_iter()
-            .map(|group| group.into_iter().map(normalize_ask_item).collect())
+            .map(|group| {
+                group
+                    .into_iter()
+                    .map(|item| normalize_ask_item(item, &local_scope))
+                    .collect()
+            })
             .collect();
-        let (mut items, verdict) = ask_verdict(groups.clone(), &asked);
+        let (mut items, verdict) = ask_verdict(groups.clone(), &asked, &local_scope);
         if verdict.is_err() && items.is_empty() {
             // The reply didn't fit the requests: no item was judged, so nothing is known open.
             return None;
@@ -2819,6 +3359,7 @@ impl AskInputs {
             {
                 Some(json!({
                     "head": self.head,
+                    "guard_version": CANNOT_CHECK_HERE_GUARD_VERSION,
                     "asked": self.sources,
                     "inputs_sha256": read_inputs_digest(
                         &self.plan,
@@ -2858,7 +3399,8 @@ impl Workflows {
         }
         let read = evidence.get("ask_read")?;
         let head = read["head"].as_str()?;
-        if read["asked"] != json!(sources)
+        if read["guard_version"].as_u64() != Some(u64::from(CANNOT_CHECK_HERE_GUARD_VERSION))
+            || read["asked"] != json!(sources)
             || read["tasks"].as_array().map(Vec::len) != Some(plan_count)
             || read["inputs_sha256"] != json!(read_inputs_digest(plan, requirements))
             || merged.is_empty()
@@ -4136,8 +4678,10 @@ impl Workflows {
                             "steering message and user decision with the accepted deliverable. ",
                             "Split compound requests into items. For each source, in order, return a nonempty list ",
                             "of {{text,done}} items. If an item cannot be verified locally because it requires an outside ",
-                            "client, external service or human check, set `done:false`, `cannot_check_here:true`, and a ",
-                            "short `reason`. Missing, partial, uncertain or deferred local work is false. ",
+                            "client, physical device, external account/service, or production environment, set `done:false`, ",
+                            "`cannot_check_here:true`, `dependency`, `limitation` (`not_installed`, ",
+                            "`no_account_or_credentials`, `no_physical_device`, `no_network_access`, or `production_only`), ",
+                            "and a short `reason`. Missing, partial, uncertain or deferred local work is false. ",
                             "Return only JSON ",
                             "{{\"landing_goal\":\"document\",\"sources\":[[{{\"text\":\"...\",\"done\":true}}]],\"tasks\":[]}}. Evidence:\n{}"
                         ),
@@ -4165,8 +4709,13 @@ impl Workflows {
                     struct ReadOnlyAssessment {
                         sources: Vec<Vec<Item>>,
                     }
+                    let local_scope = LocalScope::collect(
+                        self.cfg.ports.workspace.as_deref().map(|ws| ws.git()),
+                        wf.params["repo_path"].as_str().map(Path::new),
+                        "",
+                    );
                     match read_reply::<ReadOnlyAssessment>(reply) {
-                        Ok(a) => (items, ask) = ask_verdict(a.sources, &asked),
+                        Ok(a) => (items, ask) = ask_verdict(a.sources, &asked, &local_scope),
                         Err(cause) => ask = Err(not_verified(&cause, &asked)),
                     }
                     if let Some(l) = &ledger {
@@ -4387,7 +4936,12 @@ impl Workflows {
                                 }
                             };
                         }
-                        (items, ask) = ask_verdict(a.sources, &asked);
+                        let local_scope = LocalScope::collect(
+                            self.cfg.ports.workspace.as_deref().map(|ws| ws.git()),
+                            wf.params["repo_path"].as_str().map(Path::new),
+                            &base.diff,
+                        );
+                        (items, ask) = ask_verdict(a.sources, &asked, &local_scope);
                     }
                 }
                 // Delivered work that says an asked item is not supported or out of scope
@@ -4725,6 +5279,7 @@ mod tests {
             "stage": stage,
             "ask_read": {
                 "head": r.head,
+                "guard_version": CANNOT_CHECK_HERE_GUARD_VERSION,
                 "asked": [ASKED],
                 "inputs_sha256": read_inputs_digest(&plan(), Some(REQUIREMENTS)),
                 "landing_goal": "local_merge",
@@ -4795,6 +5350,17 @@ mod tests {
         // Evidence that is not from the check before merge.
         let after = row_with_read(&r, "after_merge");
         assert!(reuse(&after, &r.same, &asked, &plan(), REQUIREMENTS).is_none());
+        // Evidence recorded under an older (or missing) guard version is discarded and rechecked.
+        let mut stale_version = row.clone();
+        stale_version.outputs.get_mut("done_evidence").unwrap()["ask_read"]["guard_version"] =
+            json!(CANNOT_CHECK_HERE_GUARD_VERSION - 1);
+        assert!(reuse(&stale_version, &r.same, &asked, &plan(), REQUIREMENTS).is_none());
+        let mut missing_version = row.clone();
+        missing_version.outputs.get_mut("done_evidence").unwrap()["ask_read"]
+            .as_object_mut()
+            .unwrap()
+            .remove("guard_version");
+        assert!(reuse(&missing_version, &r.same, &asked, &plan(), REQUIREMENTS).is_none());
     }
 
     #[test]
@@ -4871,27 +5437,37 @@ mod tests {
             text: text.into(),
             done,
             cannot_check_here: false,
+            dependency: None,
+            limitation: None,
             reason: None,
         };
         let asked = ["\"A\"".to_owned(), "\"B\"".to_owned()];
-        let (items, verdict) = ask_verdict(vec![vec![item("a", true)], vec![]], &asked);
+        let scope = LocalScope::default();
+        let (items, verdict) = ask_verdict(vec![vec![item("a", true)], vec![]], &asked, &scope);
         assert!(items.is_empty());
         assert_eq!(
             verdict.unwrap_err(),
             "Tamma's completion check gave an empty or blank item list for 1 of 2 requests. Not verified: \"B\"."
         );
-        let (_, verdict) = ask_verdict(vec![vec![item(" ", true)], vec![item("b", true)]], &asked);
+        let (_, verdict) = ask_verdict(
+            vec![vec![item(" ", true)], vec![item("b", true)]],
+            &asked,
+            &scope,
+        );
         assert_eq!(
             verdict.unwrap_err(),
             "Tamma's completion check gave an empty or blank item list for 1 of 2 requests. Not verified: \"A\"."
         );
-        let (_, verdict) = ask_verdict(vec![vec![item("a", true)]], &asked);
+        let (_, verdict) = ask_verdict(vec![vec![item("a", true)]], &asked, &scope);
         assert_eq!(
             verdict.unwrap_err(),
             "Tamma's completion check answered 1 item list for 2 requests. Not verified: \"A\"; \"B\"."
         );
-        let (items, verdict) =
-            ask_verdict(vec![vec![item("a", true)], vec![item("b", false)]], &asked);
+        let (items, verdict) = ask_verdict(
+            vec![vec![item("a", true)], vec![item("b", false)]],
+            &asked,
+            &scope,
+        );
         assert_eq!(items.len(), 2);
         assert_eq!(verdict.unwrap_err(), "Still requested: b");
     }
@@ -4933,6 +5509,8 @@ mod tests {
                     text: "Fix bug".into(),
                     done: true,
                     cannot_check_here: false,
+                    dependency: None,
+                    limitation: None,
                     reason: None,
                 }],
                 open_comments,
@@ -4982,12 +5560,16 @@ mod tests {
                 text: "fix pageCount".into(),
                 done: true,
                 cannot_check_here: false,
+                dependency: None,
+                limitation: None,
                 reason: None,
             },
             Item {
                 text: "validate perPage".into(),
                 done: false,
                 cannot_check_here: false,
+                dependency: None,
+                limitation: None,
                 reason: None,
             },
         ];
@@ -5715,12 +6297,15 @@ mod tests {
     #[test]
     fn cannot_check_here_item_passes_ask_completed_and_lists_reason_in_final_message() {
         let asked = ["\"Move meetings and preserve subscribed calendar notes\"".to_owned()];
+        let scope = LocalScope::default();
         let (items, verdict) = ask_verdict(
             vec![vec![
                 Item {
                     text: "Publish one revised event under the original UID".into(),
                     done: true,
                     cannot_check_here: false,
+                    dependency: None,
+                    limitation: None,
                     reason: None,
                 },
                 Item {
@@ -5729,14 +6314,17 @@ mod tests {
                             .into(),
                     done: false,
                     cannot_check_here: true,
+                    dependency: Some("subscribed calendars".into()),
+                    limitation: Some(CannotCheckLimitation::NotInstalled),
                     reason: Some("Requires a real third-party calendar app".into()),
                 },
             ]],
             &asked,
+            &scope,
         );
         assert!(
             verdict.is_ok(),
-            "outside-client item with reason must not fail ask_completed: {verdict:?}"
+            "outside-client item with structured fields must not fail ask_completed: {verdict:?}"
         );
         assert_eq!(items.len(), 2);
         assert!(items[1].is_cannot_check_here());
@@ -5786,126 +6374,324 @@ mod tests {
 
     #[test]
     fn cannot_check_here_guard_accepts_outside_dependencies_and_refuses_local_work() {
-        // Accepted: verification items naming an outside dependency with an unavailability reason.
-        for (text, reason) in [
+        use CannotCheckLimitation as Lim;
+
+        // Accepted: outside-only verification items with structured dependency + closed-set limitation.
+        for (text, dep, lim, reason) in [
             (
                 "Verify that subscribed calendars retain notes and reminders after refresh",
+                "subscribed calendar",
+                Lim::NotInstalled,
                 "Requires a real third-party calendar app",
             ),
             (
                 "Verify an in-place refresh in a subscribed calendar",
+                "subscribed calendar",
+                Lim::NotInstalled,
                 "Needs an external calendar client",
             ),
-            ("test on a real iPhone", "Requires a physical device"),
+            (
+                "Verify third-party OAuth login",
+                "third-party OAuth",
+                Lim::NoAccountOrCredentials,
+                "No test account is available for the third-party OAuth provider",
+            ),
+            (
+                "Verify third-party OAuth login",
+                "third-party OAuth provider",
+                Lim::NoAccountOrCredentials,
+                "No test account is available for the third-party OAuth provider",
+            ),
+            (
+                "Test on a real iPhone",
+                "real iPhone",
+                Lim::NoPhysicalDevice,
+                "No physical device is attached",
+            ),
+            (
+                "test on a real iPhone",
+                "real iPhone",
+                Lim::NoPhysicalDevice,
+                "Requires a physical device",
+            ),
             (
                 "Verify that notes render in Apple Calendar",
+                "Apple Calendar",
+                Lim::NotInstalled,
                 "Apple Calendar is not installed here",
             ),
             (
                 "Verify that notes render in Apple Calendar",
+                "Apple Calendar",
+                Lim::NotInstalled,
                 "Requires a real third-party calendar app",
             ),
             (
                 "Confirm push notifications arrive on a real iPhone",
+                "real iPhone",
+                Lim::NoPhysicalDevice,
                 "Requires a physical device",
             ),
             (
                 "Verify OAuth login against the external provider account",
+                "OAuth",
+                Lim::NoAccountOrCredentials,
                 "Requires a live external account",
             ),
-            ("Check in production", "Requires access to production"),
+            (
+                "Check in production",
+                "production",
+                Lim::ProductionOnly,
+                "Requires access to production",
+            ),
             (
                 "Verify webhook delivery in production",
+                "production",
+                Lim::ProductionOnly,
                 "No access to production from this machine",
             ),
             (
                 "Make sure invites sync in Outlook",
+                "Outlook",
+                Lim::NotInstalled,
                 "Requires an external calendar client",
             ),
         ] {
             assert!(
-                allows_cannot_check_here(text, reason),
-                "expected guard to allow outside-dependency verification item `{text}` ({reason})"
+                allows_cannot_check_here(text, Some(dep), Some(lim), Some(reason)),
+                "expected guard to allow outside-dependency verification item `{text}` (dep={dep}, lim={lim:?}, reason={reason})"
             );
         }
 
-        // Refused: action-led items (whatever product names they mention), local artifacts,
-        // time/effort/omission excuses, and ambiguous items.
-        for (text, reason) in [
-            ("Fix pageCount.", "I didn't implement this."),
-            ("Fix pageCount.", "Requires production"),
+        // Refused: every Round-1, Round-2, and Round-3 loophole probe.
+        for (text, dep, lim, reason) in [
+            (
+                "Fix pageCount.",
+                Some("production"),
+                Some(Lim::ProductionOnly),
+                Some("I didn't implement this."),
+            ),
+            (
+                "Fix pageCount.",
+                Some("production"),
+                Some(Lim::ProductionOnly),
+                Some("Requires production"),
+            ),
             (
                 "update the Google Calendar export code",
-                "Google Calendar is not installed here",
+                Some("Google Calendar"),
+                Some(Lim::NotInstalled),
+                Some("Google Calendar is not installed here"),
             ),
             (
                 "Document the Google Calendar export",
-                "Google Calendar is not installed here",
+                Some("Google Calendar"),
+                Some(Lim::NotInstalled),
+                Some("Google Calendar is not installed here"),
             ),
             (
                 "Change the Google Calendar label in our settings screen",
-                "Google Calendar is not installed here",
+                Some("Google Calendar"),
+                Some(Lim::NotInstalled),
+                Some("Google Calendar is not installed here"),
             ),
             (
-                "Fix the subscribed calendar ICS bug",
-                "Requires a real third-party calendar app",
+                "Verify the local Google Calendar parser handles malformed dates",
+                Some("Google Calendar"),
+                Some(Lim::NotInstalled),
+                Some("Google Calendar is not installed here"),
             ),
             (
-                "Add a regression test for subscribed calendar refresh",
-                "Requires a real third-party calendar app",
+                "Verify the Google Calendar migration I didn't write",
+                Some("Google Calendar"),
+                Some(Lim::NotInstalled),
+                Some("Google Calendar is not installed here"),
+            ),
+            (
+                "Check that the Google Calendar exporter is updated",
+                Some("Google Calendar"),
+                Some(Lim::NotInstalled),
+                Some("Google Calendar is not installed here"),
+            ),
+            (
+                "Verify the production build passes locally",
+                Some("production"),
+                Some(Lim::ProductionOnly),
+                Some("Production access is unavailable"),
+            ),
+            (
+                "Verify the Google Calendar import, then fix the local parser",
+                Some("Google Calendar"),
+                Some(Lim::NotInstalled),
+                Some("Google Calendar is not installed here"),
+            ),
+            (
+                "Test against Google Calendar",
+                Some("Google Calendar"),
+                Some(Lim::NotInstalled),
+                Some("Google Calendar is unavailable but a local mock exists"),
+            ),
+            (
+                "VeRiFy the local STRIPE parser",
+                Some("Stripe"),
+                Some(Lim::NoAccountOrCredentials),
+                Some("Stripe is unavailable"),
+            ),
+            (
+                "Test against Google Calendar",
+                Some("Google Calendar"),
+                Some(Lim::NotInstalled),
+                Some("I need more time to test Google Calendar"),
+            ),
+            (
+                "Test against Google Calendar",
+                Some("Stripe"),
+                Some(Lim::NoAccountOrCredentials),
+                Some("Stripe is unavailable"),
+            ),
+            (
+                "Test against Google Calendar",
+                Some("Google Calendar"),
+                Some(Lim::NotInstalled),
+                Some("Stripe is unavailable"),
             ),
             (
                 "Verify regression tests for subscribed calendar refresh",
-                "Requires a real third-party calendar app",
-            ),
-            (
-                "Implement subscribed calendar feed endpoint",
-                "Requires a real third-party calendar app",
-            ),
-            ("Update the save button in the UI", "Requires a real device"),
-            (
-                "Check the Google Calendar button in our settings screen",
-                "Google Calendar is not installed here",
+                Some("subscribed calendar"),
+                Some(Lim::NotInstalled),
+                Some("Requires a real third-party calendar app"),
             ),
             (
                 "Update README with subscribed calendar instructions",
-                "Requires an external client",
+                Some("subscribed calendar"),
+                Some(Lim::NotInstalled),
+                Some("Requires an external client"),
             ),
             (
-                "Check README for Google Calendar steps",
-                "Google Calendar is not installed here",
+                "Update the save button in the UI",
+                Some("real device"),
+                Some(Lim::NoPhysicalDevice),
+                Some("Requires a real device"),
             ),
             (
-                "Edit src/calendar.rs for production",
-                "Requires access to production",
+                "check in production",
+                Some("production"),
+                Some(Lim::ProductionOnly),
+                Some("not enough time to check production"),
             ),
-            ("check in production", "not enough time to check production"),
-            ("check in production", "couldn't run it in production"),
-            ("check in production", "didn't get to production"),
             (
-                "Confirm behavior works as expected",
-                "Requires an external service",
+                "check in production",
+                Some("production"),
+                Some(Lim::ProductionOnly),
+                Some("couldn't run it in production"),
+            ),
+            (
+                "تحقق من تقويم جوجل",
+                Some("Google Calendar"),
+                Some(Lim::NotInstalled),
+                Some("Google Calendar is not installed here"),
+            ),
+            // Missing structured fields or blank reason must be refused.
+            (
+                "Verify that notes render in Apple Calendar",
+                None,
+                Some(Lim::NotInstalled),
+                Some("Apple Calendar is not installed here"),
+            ),
+            (
+                "Verify that notes render in Apple Calendar",
+                Some("Apple Calendar"),
+                None,
+                Some("Apple Calendar is not installed here"),
             ),
             (
                 "Verify an in-place refresh in a subscribed calendar",
-                "I didn't implement this.",
+                Some("subscribed calendar"),
+                Some(Lim::NotInstalled),
+                Some("   "),
             ),
-            (
-                "Verify an in-place refresh in a subscribed calendar",
-                "skipped checking subscribed calendar",
-            ),
-            ("Verify an in-place refresh in a subscribed calendar", "   "),
         ] {
             assert!(
-                !allows_cannot_check_here(text, reason),
-                "expected guard to refuse item `{text}` ({reason})"
+                !allows_cannot_check_here(text, dep, lim, reason),
+                "expected guard to refuse item `{text}` (dep={dep:?}, lim={lim:?}, reason={reason:?})"
             );
         }
+
+        // Local diff / repo files and symbols must also disqualify otherwise clean verification items.
+        let diff = concat!(
+            "diff --git a/src/calendar_sync.rs b/src/calendar_sync.rs\n",
+            "+++ b/src/calendar_sync.rs\n",
+            "@@ -1,2 +1,5 @@ pub fn syncGoogleCalendar() {\n",
+            "+pub fn syncGoogleCalendar() {}\n",
+        );
+        let scope = LocalScope::from_diff_and_files(diff, &["src/calendar_sync.rs".into()]);
+        assert!(!allows_cannot_check_here_in_scope(
+            "Verify syncGoogleCalendar works with Google Calendar",
+            Some("Google Calendar"),
+            Some(Lim::NotInstalled),
+            Some("Google Calendar is not installed here"),
+            &scope,
+        ));
+        assert!(!allows_cannot_check_here_in_scope(
+            "Verify calendar_sync works with Google Calendar",
+            Some("Google Calendar"),
+            Some(Lim::NotInstalled),
+            Some("Google Calendar is not installed here"),
+            &scope,
+        ));
+        // Unrelated clean outside-only item is still allowed with the same LocalScope.
+        assert!(allows_cannot_check_here_in_scope(
+            "Verify that notes render in Apple Calendar",
+            Some("Apple Calendar"),
+            Some(Lim::NotInstalled),
+            Some("Apple Calendar is not installed here"),
+            &scope,
+        ));
+
+        // Unknown limitation string from JSON deserializes cleanly to None and fails the guard.
+        let parsed: Item = serde_json::from_value(json!({
+            "text": "Verify that notes render in Apple Calendar",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Apple Calendar",
+            "limitation": "out_of_time",
+            "reason": "Apple Calendar is not installed here",
+        }))
+        .expect("unknown limitation must not fail JSON deserialization");
+        assert!(parsed.limitation.is_none());
+        assert!(!parsed.is_cannot_check_here());
+        assert!(parsed.is_missing());
+
+        // Cached premerge check without current guard_version is rejected.
+        assert!(!premerge_check_is_current(
+            Some(&json!({"revision": "abc", "passed": true})),
+            "abc",
+            None,
+        ));
+        assert!(!premerge_check_is_current(
+            Some(&json!({
+                "revision": "abc",
+                "passed": true,
+                "guard_version": CANNOT_CHECK_HERE_GUARD_VERSION - 1
+            })),
+            "abc",
+            None,
+        ));
+        assert!(premerge_check_is_current(
+            Some(&json!({
+                "revision": "abc",
+                "passed": true,
+                "guard_version": CANNOT_CHECK_HERE_GUARD_VERSION
+            })),
+            "abc",
+            None,
+        ));
     }
 
     #[test]
     fn blank_reason_cannot_check_here_and_unchecked_local_items_still_fail_ask_completed() {
         let asked = ["\"A\"".to_owned(), "\"B\"".to_owned()];
+        let scope = LocalScope::default();
         // Blank reason on cannot_check_here must NOT bypass ask_completed.
         let (items, verdict) = ask_verdict(
             vec![
@@ -5913,16 +6699,21 @@ mod tests {
                     text: "Check real calendar app".into(),
                     done: false,
                     cannot_check_here: true,
+                    dependency: Some("calendar app".into()),
+                    limitation: Some(CannotCheckLimitation::NotInstalled),
                     reason: Some("   ".into()),
                 }],
                 vec![Item {
                     text: "Preserve elapsed duration".into(),
                     done: true,
                     cannot_check_here: false,
+                    dependency: None,
+                    limitation: None,
                     reason: None,
                 }],
             ],
             &asked,
+            &scope,
         );
         assert_eq!(
             verdict.unwrap_err(),
@@ -5939,16 +6730,21 @@ mod tests {
                     text: "Verify an in-place refresh in a subscribed calendar".into(),
                     done: false,
                     cannot_check_here: true,
+                    dependency: Some("subscribed calendar".into()),
+                    limitation: Some(CannotCheckLimitation::NotInstalled),
                     reason: Some("Needs an external calendar client".into()),
                 }],
                 vec![Item {
                     text: "Validate overlapping booking rejection".into(),
                     done: false,
                     cannot_check_here: false,
+                    dependency: None,
+                    limitation: None,
                     reason: None,
                 }],
             ],
             &asked,
+            &scope,
         );
         assert_eq!(
             verdict.unwrap_err(),

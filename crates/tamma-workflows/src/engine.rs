@@ -7731,10 +7731,11 @@ impl Workflows {
         wf.status = fresh.status;
         wf.accepted = fresh.accepted;
         wf.stage_index = fresh.stage_index;
-        let checked = wf
-            .outputs
-            .get("premerge_check")
-            .is_some_and(|p| p["revision"] == head && p["passed"] == true);
+        let checked = crate::completion::premerge_check_is_current(
+            wf.outputs.get("premerge_check"),
+            head,
+            None,
+        );
         if !checked {
             if let Some(mut result) = self.premerge_check_for(&wf, change)? {
                 self.add_premerge_ask(&wf, change, &mut result, false)?;
@@ -10080,11 +10081,11 @@ impl Workflows {
             _ => None,
         };
         if !matches!(moved, Some(Err(_)))
-            && wf.outputs.get("premerge_check").is_some_and(|p| {
-                p["revision"] == head
-                    && p["passed"] == true
-                    && checked_base.as_ref().is_none_or(|b| p["base"] == *b)
-            })
+            && crate::completion::premerge_check_is_current(
+                wf.outputs.get("premerge_check"),
+                head,
+                checked_base.as_deref(),
+            )
         {
             return Ok(None);
         }
@@ -10170,6 +10171,7 @@ impl Workflows {
                 "revision": result.revision,
                 "base": checked_base,
                 "passed": true,
+                "guard_version": crate::completion::CANNOT_CHECK_HERE_GUARD_VERSION,
                 "verification": result.wire,
             });
             let mut event_payload = json!({
