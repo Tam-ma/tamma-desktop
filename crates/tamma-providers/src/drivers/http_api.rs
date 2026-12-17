@@ -1590,8 +1590,12 @@ async fn stream_turn(
     sink: &dyn TurnEventSink,
     control: &TurnControl,
     limits: HttpLimits,
+    remaining: Duration,
 ) -> Result<(TurnOutcome, Vec<ToolCall>), ProviderError> {
-    let deadline = tokio::time::Instant::now() + limits.turn_timeout;
+    if remaining.is_zero() {
+        return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+    }
+    let deadline = tokio::time::Instant::now() + remaining;
     let client = client(limits)?;
     let model = requested_model(&plan);
     let send = client
@@ -1964,9 +1968,18 @@ impl HttpApiDriver {
         let mut tool_activity = false;
         let mut plan = Some(first);
         let mut round: u64 = 0;
+        // One absolute deadline across the entire tool loop (all HTTP rounds, approvals, and
+        // tool executions). Rounds inside this window are unlimited when `max_turns` is `None`.
+        let loop_deadline = std::time::Instant::now() + self.limits.turn_timeout;
         loop {
             if exec.cancel.is_cancelled() {
                 return Err(cancelled_error(tool_activity));
+            }
+            let remaining = loop_deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(
+                    ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()
+                );
             }
             let mut this = match plan.take() {
                 Some(p) => p,
@@ -1983,7 +1996,7 @@ impl HttpApiDriver {
             let limits = self.limits;
             let api = self.api;
             let (mut outcome, calls) = run_isolated(move || async move {
-                stream_turn(api, this, sink.as_ref(), &control, limits).await
+                stream_turn(api, this, sink.as_ref(), &control, limits, remaining).await
             })
             .map_err(|e| scrub_error(e, scrub.as_deref()))?;
             add_usage(&mut usage, &outcome.usage);
@@ -2005,6 +2018,11 @@ impl HttpApiDriver {
             if exec.cancel.is_cancelled() {
                 return Err(cancelled_error(tool_activity));
             }
+            if std::time::Instant::now() >= loop_deadline {
+                return Err(
+                    ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()
+                );
+            }
             let calls = calls
                 .into_iter()
                 .take(MAX_CALLS_PER_REPLY)
@@ -2018,8 +2036,22 @@ impl HttpApiDriver {
                 .collect::<Vec<_>>();
             let mut results = Vec::with_capacity(calls.len());
             for call in &calls {
+                if exec.cancel.is_cancelled() {
+                    return Err(cancelled_error(tool_activity));
+                }
+                if std::time::Instant::now() >= loop_deadline {
+                    return Err(
+                        ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()
+                    );
+                }
                 tool_activity = true;
-                results.push(run_tool(exec, tools.as_mut(), &catalog, call));
+                results.push(run_tool(
+                    exec,
+                    tools.as_mut(),
+                    &catalog,
+                    call,
+                    loop_deadline,
+                )?);
             }
             convo.push_round(&outcome.output, &calls, &results);
             round += 1;
@@ -2036,19 +2068,25 @@ impl HttpApiDriver {
 
 /// Runs one tool the model asked for: the turn's approvals decide it as
 /// `mcp__tamma__<tool>` (as any harness would ask), then the `tamma` server runs it. Returns
-/// the text handed back to the model and whether it is an error.
+/// the text handed back to the model and whether it is an error, or a timeout error if
+/// `loop_deadline` is reached.
 fn run_tool(
     exec: &TurnExecutionContext,
     host: &mut dyn ToolHost,
     catalog: &[McpTool],
     call: &ToolCall,
-) -> (String, bool) {
+    loop_deadline: std::time::Instant,
+) -> Result<(String, bool), ProviderError> {
     if !catalog.iter().any(|t| t.name == call.name) {
-        return (format!("unknown tool `{}`", call.name), true);
+        return Ok((format!("unknown tool `{}`", call.name), true));
     }
     let Ok(arguments) = call_arguments(&call.arguments) else {
-        return ("the tool arguments are not a JSON object".to_owned(), true);
+        return Ok(("the tool arguments are not a JSON object".to_owned(), true));
     };
+    let remaining = loop_deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+    }
     let name = format!("{TAMMA_TOOL_PREFIX}{}", call.name);
     let req = crate::driver::ApprovalRequest {
         request_id: format!("http-{}", uuid::Uuid::new_v4().simple()),
@@ -2063,10 +2101,13 @@ fn run_tool(
     let decision = if exec.cancel.is_cancelled() {
         crate::driver::ApprovalDecision::deny("the turn is being cancelled")
     } else {
-        exec.decide(&req)
+        exec.decide_within(&req, remaining)
     };
+    if std::time::Instant::now() >= loop_deadline {
+        return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+    }
     if let crate::driver::ApprovalDecision::Deny { reason } = decision {
-        return (format!("Tamma did not allow this call: {reason}"), true);
+        return Ok((format!("Tamma did not allow this call: {reason}"), true));
     }
     exec.sink.on_event(TurnEvent::ToolCallStarted {
         call_id: call.id.clone(),
@@ -2074,14 +2115,17 @@ fn run_tool(
         input: arguments.clone(),
         tool_set: None,
     });
-    // A cancelled turn stops waiting on the call (an approval the server is waiting for
-    // included) within a moment.
+    // A cancelled or timed-out turn stops waiting on the call within a moment.
     let cancel = &exec.cancel;
-    let (text, is_error) =
-        match host.call_cancellable(&call.name, &arguments, &|| cancel.is_cancelled()) {
-            Ok(r) => (r.text(), r.is_error),
-            Err(e) => (e.to_string(), true),
-        };
+    let (text, is_error) = match host.call_cancellable(&call.name, &arguments, &|| {
+        cancel.is_cancelled() || std::time::Instant::now() >= loop_deadline
+    }) {
+        Ok(r) => (r.text(), r.is_error),
+        Err(e) => (e.to_string(), true),
+    };
+    if std::time::Instant::now() >= loop_deadline {
+        return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+    }
     let text = tamma_core::redact::truncate_to_budget(&text, MAX_TOOL_RESULT).into_owned();
     exec.sink.on_event(TurnEvent::ToolCallCompleted {
         call_id: call.id.clone(),
@@ -2089,7 +2133,7 @@ fn run_tool(
         is_error,
         exit_code: None,
     });
-    (text, is_error)
+    Ok((text, is_error))
 }
 
 /// `reasoning_effort` for OpenAI's reasoning models (`o1`/`o3`/`o4`/`gpt-5` and later) on

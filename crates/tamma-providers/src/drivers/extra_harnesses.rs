@@ -380,6 +380,11 @@ impl SessionNote {
 #[derive(Debug, Default)]
 struct OpenCodeCodec {
     interactive: bool,
+    /// When `true` (restricted `serve_bridge` turn), the bridge MUST explicitly confirm that
+    /// the running OpenCode server applied the effective `permission: {"*": "ask"}` policy
+    /// before any tool call, approval, or turn completion is accepted.
+    require_permission_policy: bool,
+    permission_policy_confirmed: bool,
     session: SessionNote,
     /// Characters already emitted per text/reasoning part id.
     streamed: HashMap<String, usize>,
@@ -388,6 +393,19 @@ struct OpenCodeCodec {
     usage: TokenUsage,
     cost: Option<i64>,
     saw_step_finish: bool,
+}
+
+/// True only when an OpenCode effective permission map sets `"*": "ask"` and contains no
+/// `"allow"` override that could bypass pre-execution permission prompts.
+fn opencode_policy_enforces_ask(policy: &Value) -> bool {
+    let Some(obj) = policy.as_object() else {
+        return false;
+    };
+    if obj.get("*").and_then(Value::as_str) != Some("ask") {
+        return false;
+    }
+    obj.values()
+        .all(|v| matches!(v.as_str(), Some("ask" | "deny")))
 }
 
 impl OpenCodeCodec {
@@ -537,36 +555,100 @@ impl Codec for OpenCodeCodec {
             .cloned()
             .unwrap_or(Value::Null);
         match kind.as_str() {
+            "permission.policy" | "ready" => {
+                let policy = v
+                    .get("effective")
+                    .or_else(|| props.get("effective"))
+                    .or_else(|| v.get("permissionPolicy"))
+                    .or_else(|| props.get("permissionPolicy"))
+                    .or_else(|| v.get("permission"))
+                    .or_else(|| props.get("permission"));
+                if let Some(p) = policy {
+                    if opencode_policy_enforces_ask(p) {
+                        self.permission_policy_confirmed = true;
+                    } else if self.require_permission_policy {
+                        out.push(Inbound::Done(Err(ProviderError::unsupported(format!(
+                            "OpenCode serve_bridge effective permission policy does not enforce `{{\"*\": \"ask\"}}` (got {p}); failing closed"
+                        )))));
+                    }
+                } else if kind == "permission.policy" && self.require_permission_policy {
+                    out.push(Inbound::Done(Err(ProviderError::unsupported(
+                        "OpenCode serve_bridge sent `permission.policy` without an effective policy object; failing closed",
+                    ))));
+                }
+            }
             "text" | "reasoning" => {
+                if self.require_permission_policy && !self.permission_policy_confirmed {
+                    out.push(Inbound::Done(Err(ProviderError::unsupported(
+                        "OpenCode serve_bridge did not confirm effective `permission: {\"*\": \"ask\"}` policy before turn output (e.g. reused server without overlay); failing closed",
+                    ))));
+                    return out;
+                }
                 let id = s_at(&part, "/id").unwrap_or("part").to_owned();
                 let text = s_at(&part, "/text").unwrap_or_default().to_owned();
                 self.part_text(&id, &text, kind == "reasoning", &mut out);
             }
             "message.part.delta" => {
+                if self.require_permission_policy && !self.permission_policy_confirmed {
+                    out.push(Inbound::Done(Err(ProviderError::unsupported(
+                        "OpenCode serve_bridge did not confirm effective `permission: {\"*\": \"ask\"}` policy before turn output (e.g. reused server without overlay); failing closed",
+                    ))));
+                    return out;
+                }
                 let id = s_at(&props, "/partID").unwrap_or("part").to_owned();
                 let field = s_at(&props, "/field").unwrap_or("text");
                 let delta = s_at(&props, "/delta").unwrap_or_default().to_owned();
                 self.part_delta(&id, &delta, field == "reasoning", &mut out);
             }
-            "message.part.updated" => match s_at(&part, "/type") {
-                Some("text") | Some("reasoning") => {
-                    let id = s_at(&part, "/id").unwrap_or("part").to_owned();
-                    let thinking = s_at(&part, "/type") == Some("reasoning");
-                    if let Some(d) = s_at(&props, "/delta") {
-                        let d = d.to_owned();
-                        self.part_delta(&id, &d, thinking, &mut out);
-                    } else {
-                        let text = s_at(&part, "/text").unwrap_or_default().to_owned();
-                        self.part_text(&id, &text, thinking, &mut out);
-                    }
+            "message.part.updated" => {
+                if self.require_permission_policy && !self.permission_policy_confirmed {
+                    out.push(Inbound::Done(Err(ProviderError::unsupported(
+                        "OpenCode serve_bridge did not confirm effective `permission: {\"*\": \"ask\"}` policy before turn activity (e.g. reused server without overlay); failing closed",
+                    ))));
+                    return out;
                 }
-                Some("tool") => self.tool_part(&part, &mut out),
-                Some("step-finish") => self.step_finish(&part, &mut out),
-                _ => {}
-            },
-            "tool_use" => self.tool_part(&part, &mut out),
-            "step_finish" => self.step_finish(&part, &mut out),
+                match s_at(&part, "/type") {
+                    Some("text") | Some("reasoning") => {
+                        let id = s_at(&part, "/id").unwrap_or("part").to_owned();
+                        let thinking = s_at(&part, "/type") == Some("reasoning");
+                        if let Some(d) = s_at(&props, "/delta") {
+                            let d = d.to_owned();
+                            self.part_delta(&id, &d, thinking, &mut out);
+                        } else {
+                            let text = s_at(&part, "/text").unwrap_or_default().to_owned();
+                            self.part_text(&id, &text, thinking, &mut out);
+                        }
+                    }
+                    Some("tool") => self.tool_part(&part, &mut out),
+                    Some("step-finish") => self.step_finish(&part, &mut out),
+                    _ => {}
+                }
+            }
+            "tool_use" => {
+                if self.require_permission_policy && !self.permission_policy_confirmed {
+                    out.push(Inbound::Done(Err(ProviderError::unsupported(
+                        "OpenCode serve_bridge did not confirm effective `permission: {\"*\": \"ask\"}` policy before tool execution (e.g. reused server without overlay); failing closed",
+                    ))));
+                    return out;
+                }
+                self.tool_part(&part, &mut out);
+            }
+            "step_finish" => {
+                if self.require_permission_policy && !self.permission_policy_confirmed {
+                    out.push(Inbound::Done(Err(ProviderError::unsupported(
+                        "OpenCode serve_bridge did not confirm effective `permission: {\"*\": \"ask\"}` policy before step completion; failing closed",
+                    ))));
+                    return out;
+                }
+                self.step_finish(&part, &mut out);
+            }
             "permission.asked" | "permission.updated" => {
+                if self.require_permission_policy && !self.permission_policy_confirmed {
+                    out.push(Inbound::Done(Err(ProviderError::unsupported(
+                        "OpenCode serve_bridge did not confirm effective `permission: {\"*\": \"ask\"}` policy before permission prompts; failing closed",
+                    ))));
+                    return out;
+                }
                 let p = if props.is_null() { &v } else { &props };
                 let id = s_at(p, "/id").unwrap_or_default().to_owned();
                 let req = ApprovalRequest {
@@ -592,7 +674,15 @@ impl Codec for OpenCodeCodec {
             "session.error" => out.push(Inbound::Done(Err(Self::error(
                 props.get("error").unwrap_or(&Value::Null),
             )))),
-            "session.idle" | "done" => out.push(self.finish()),
+            "session.idle" | "done" => {
+                if self.require_permission_policy && !self.permission_policy_confirmed {
+                    out.push(Inbound::Done(Err(ProviderError::unsupported(
+                        "OpenCode serve_bridge completed without confirming effective `permission: {\"*\": \"ask\"}` policy; failing closed",
+                    ))));
+                } else {
+                    out.push(self.finish());
+                }
+            }
             _ => {}
         }
         out
@@ -1290,7 +1380,10 @@ pub struct PreparedTurn {
 
 #[derive(Debug, Clone, Copy)]
 enum CodecKind {
-    OpenCode { interactive: bool },
+    OpenCode {
+        interactive: bool,
+        require_permission_policy: bool,
+    },
     Pi,
     Cursor,
     Gemini,
@@ -1299,8 +1392,12 @@ enum CodecKind {
 impl CodecKind {
     fn build(self) -> Box<dyn Codec> {
         match self {
-            CodecKind::OpenCode { interactive } => Box::new(OpenCodeCodec {
+            CodecKind::OpenCode {
                 interactive,
+                require_permission_policy,
+            } => Box::new(OpenCodeCodec {
+                interactive,
+                require_permission_policy,
                 ..OpenCodeCodec::default()
             }),
             CodecKind::Pi => Box::new(PiCodec::default()),
@@ -1512,7 +1609,10 @@ impl ExtraHarnessDriver {
                             self.program(ctx),
                             a,
                             Vec::new(),
-                            CodecKind::OpenCode { interactive: false },
+                            CodecKind::OpenCode {
+                                interactive: false,
+                                require_permission_policy: false,
+                            },
                         )
                     }
                     OpenCodeTransport::ServeBridge => {
@@ -1523,7 +1623,7 @@ impl ExtraHarnessDriver {
                                 )
                             },
                         )?;
-                        let start = json!({
+                        let mut start = json!({
                             "type": "start",
                             "protocol": 1,
                             "opencodeBinary": self.program(ctx),
@@ -1532,11 +1632,18 @@ impl ExtraHarnessDriver {
                             "text": prompt,
                             "cwd": cwd.to_string_lossy(),
                         });
+                        let require_permission_policy = req.allowed_tools.is_some();
+                        if require_permission_policy {
+                            start["requirePermissionPolicy"] = json!({ "*": "ask" });
+                        }
                         (
                             bridge,
                             Vec::new(),
                             vec![start],
-                            CodecKind::OpenCode { interactive: true },
+                            CodecKind::OpenCode {
+                                interactive: true,
+                                require_permission_policy,
+                            },
                         )
                     }
                 }

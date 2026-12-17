@@ -631,11 +631,35 @@ pub struct AcpDriver {
 const VERIFIED_ALLOWLIST_ACP_SLUGS: &[&str] = &["kimi-code"];
 
 impl AcpDriver {
-    /// Whether this ACP agent is in the verified pre-execution permission-gating allowlist.
-    fn is_verified_allowlist_agent(&self) -> bool {
+    /// Whether this ACP agent is in the verified pre-execution permission-gating allowlist AND
+    /// uses its standard, uncustomized launch configuration (no custom `config.binary` or
+    /// `config.args` that could bypass approvals or point at an unverified executable).
+    fn is_verified_allowlist_agent(&self, ctx: &DriverContext) -> bool {
+        let cfg = &ctx.instance.config;
         match &self.kind {
-            DriverKind::Antigravity => true,
-            DriverKind::AcpRegistry(slug) => VERIFIED_ALLOWLIST_ACP_SLUGS.contains(&slug.as_str()),
+            DriverKind::Antigravity => cfg.get("binary").is_none() && cfg.get("args").is_none(),
+            DriverKind::AcpRegistry(slug)
+                if VERIFIED_ALLOWLIST_ACP_SLUGS.contains(&slug.as_str()) =>
+            {
+                let binary_ok = match cfg.get("binary") {
+                    None => false,
+                    Some(v) => v.as_str().is_some_and(|raw| {
+                        let name = Path::new(raw)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        matches!(name.as_str(), "kimi" | "kimi.exe")
+                    }),
+                };
+                let args_ok = match cfg.get("args") {
+                    None => true,
+                    Some(v) => v.as_array().is_some_and(|arr| {
+                        arr.is_empty() || (arr.len() == 1 && arr[0].as_str() == Some("acp"))
+                    }),
+                };
+                binary_ok && args_ok
+            }
             _ => false,
         }
     }
@@ -960,7 +984,7 @@ impl AcpDriver {
         cwd: &Path,
         exec: &TurnExecutionContext,
     ) -> Result<(String, Option<String>), ProviderError> {
-        if req.allowed_tools.is_some() && !self.is_verified_allowlist_agent() {
+        if req.allowed_tools.is_some() && !self.is_verified_allowlist_agent(ctx) {
             return Err(ProviderError::unsupported(format!(
                 "`{}` is not in the verified ACP permission-gating allowlist for tool-restricted turns",
                 self.kind,
@@ -1072,17 +1096,28 @@ impl AcpDriver {
                 }
             }
         }
-        // Mode enforcement on restricted turns:
+        // Mode enforcement on ALL restricted turns (fail closed on missing or unknown modes):
+        // - Every restricted turn MUST report `modes.currentModeId`.
         // - Strictly read-only turns (no writes AND no shell/run) MUST enter an advertised
         //   read-only/`plan` mode; if none is advertised or `session/set_mode` fails, fail closed.
-        // - Turns that allow shell execution (`readRun` / write steps) MUST NOT enter `plan` mode
-        //   (e.g. Kimi `plan` forbids all tool execution); if the session opened in an auto-approve
-        //   mode (`auto` / `yolo` / `accept-edits`), switch back to `default` (fail closed on error)
-        //   so manual `session/request_permission` gating stays active.
+        // - Turns that allow shell execution or writes (`readRun` / writing steps) MUST run in the
+        //   verified manual-approval mode (`default`):
+        //   * If already in `default`, stay there.
+        //   * If in a known switchable mode (`plan`, `read-only`, `readonly`, `auto`, `yolo`,
+        //     `accept-edits`) AND `default` is advertised in `availableModes`, switch to `default`
+        //     via `session/set_mode` (fail closed on error).
+        //   * If `currentModeId` is missing, unknown, or `default` is not advertised, fail closed.
         if let Some(tools) = req.allowed_tools.as_deref() {
-            let current = opened
+            let Some(current) = opened
                 .pointer("/modes/currentModeId")
-                .and_then(Value::as_str);
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(ProviderError::unsupported(format!(
+                    "`{}` did not report a session mode (`modes.currentModeId`) for this restricted turn; failing closed",
+                    self.kind,
+                )));
+            };
             if crate::tool_allowlist::is_strictly_read_only(tools) {
                 let Some(mode_id) = advertised_read_only_mode(&opened) else {
                     return Err(ProviderError::unsupported(format!(
@@ -1090,7 +1125,7 @@ impl AcpDriver {
                         self.kind,
                     )));
                 };
-                if current != Some(mode_id.as_str()) {
+                if current != mode_id.as_str() {
                     call(
                         conn,
                         "session/set_mode",
@@ -1103,7 +1138,26 @@ impl AcpDriver {
                         ))
                     })?;
                 }
-            } else if matches!(current, Some("auto" | "yolo" | "accept-edits")) {
+            } else if current == "default" {
+                // Already in verified manual-approval mode.
+            } else if matches!(
+                current,
+                "plan" | "read-only" | "readonly" | "auto" | "yolo" | "accept-edits"
+            ) {
+                let has_default = opened
+                    .pointer("/modes/availableModes")
+                    .and_then(Value::as_array)
+                    .is_some_and(|modes| {
+                        modes
+                            .iter()
+                            .any(|m| m.get("id").and_then(Value::as_str) == Some("default"))
+                    });
+                if !has_default {
+                    return Err(ProviderError::unsupported(format!(
+                        "`{}` opened in mode `{current}` and does not advertise manual approval mode `default`; failing closed",
+                        self.kind,
+                    )));
+                }
                 call(
                     conn,
                     "session/set_mode",
@@ -1111,12 +1165,15 @@ impl AcpDriver {
                 )
                 .map_err(|e| {
                     ProviderError::unsupported(format!(
-                        "`{}` failed to switch from `{}` to manual approval mode `default`: {}",
-                        self.kind,
-                        current.unwrap_or_default(),
-                        e.message,
+                        "`{}` failed to switch from `{current}` to manual approval mode `default`: {}",
+                        self.kind, e.message,
                     ))
                 })?;
+            } else {
+                return Err(ProviderError::unsupported(format!(
+                    "`{}` opened in unknown mode `{current}` on a restricted turn (only verified manual approval mode `default` is accepted); failing closed",
+                    self.kind,
+                )));
             }
         }
         Ok((session_id, effective_model))
@@ -1886,7 +1943,7 @@ impl ProviderDriver for AcpDriver {
         c.native_fork = false;
         c.native_rollback = false;
         c.cancellation = true;
-        c.enforces_tool_allowlist = self.is_verified_allowlist_agent();
+        c.enforces_tool_allowlist = self.is_verified_allowlist_agent(ctx);
         if c.enforces_tool_allowlist {
             c.notes.push(
                 "tool allowlist enforced via verified ACP session/request_permission + fs/read_text_file gate (and mandatory read-only/plan mode on strictly read-only turns)"
@@ -2089,7 +2146,7 @@ impl ProviderDriver for AcpDriver {
         {
             return finish_turn(exec, Err(e));
         }
-        if req.allowed_tools.is_some() && !self.is_verified_allowlist_agent() {
+        if req.allowed_tools.is_some() && !self.is_verified_allowlist_agent(ctx) {
             return finish_turn(
                 exec,
                 Err(ProviderError::unsupported(format!(

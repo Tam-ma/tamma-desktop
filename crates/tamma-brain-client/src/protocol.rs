@@ -264,10 +264,20 @@ pub struct StartRunRequest {
 /// The client runs the `file_issue` step: it files (or reuses, by exact title) a tracker issue
 /// for review findings deferred as a known issue or tech debt (Tamma #745).
 pub const CAPABILITY_FILE_ISSUE: &str = "file_issue";
+/// The client accepts `ExactCall::ProviderTurn` when `max_turns` is omitted or `null` (meaning no
+/// turn limit). Older clients that do not declare this capability keep receiving a legacy integer
+/// `max_turns` from the gateway so strict older decoders do not break.
+pub const CAPABILITY_OPTIONAL_MAX_TURNS: &str = "optional_max_turns";
 
-/// The capabilities a start declares: `file_issue` on v2 runs only (a v1 run never gets it).
+/// The capabilities a start declares: `file_issue` and `optional_max_turns` on v2 runs only
+/// (a v1 run never sends the v2 `capabilities` field).
 pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
-    (protocol_version == Some(PROTOCOL_VERSION_V2)).then(|| vec![CAPABILITY_FILE_ISSUE.to_owned()])
+    (protocol_version == Some(PROTOCOL_VERSION_V2)).then(|| {
+        vec![
+            CAPABILITY_FILE_ISSUE.to_owned(),
+            CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
+        ]
+    })
 }
 
 /// A start's link to the run whose deferred issue it fixes.
@@ -1831,7 +1841,10 @@ mod tests {
     fn a_v2_start_declares_file_issue_and_a_v1_start_does_not() {
         assert_eq!(
             capabilities_for(Some(PROTOCOL_VERSION_V2)),
-            Some(vec!["file_issue".to_owned()])
+            Some(vec![
+                "file_issue".to_owned(),
+                CAPABILITY_OPTIONAL_MAX_TURNS.to_owned(),
+            ])
         );
         assert_eq!(capabilities_for(Some("v1")), None);
         assert_eq!(capabilities_for(None), None);
@@ -1848,7 +1861,10 @@ mod tests {
             "r1",
         );
         let v = serde_json::to_value(&req).unwrap();
-        assert_eq!(v["capabilities"], json!(["file_issue"]));
+        assert_eq!(
+            v["capabilities"],
+            json!(["file_issue", "optional_max_turns"])
+        );
         assert!(v.get("follow_up_of").is_none());
     }
 
@@ -1970,7 +1986,7 @@ mod tests {
         let wire = serde_json::to_value(&without).unwrap();
         assert!(wire.get("max_turns").is_none(), "{wire}");
 
-        // Explicit `max_turns` round-trips intact.
+        // Explicit `max_turns` from an old gateway round-trips intact on a new client.
         let with: ExactCall = serde_json::from_value(json!({
             "type": "provider_turn",
             "role": "planner",
@@ -1980,5 +1996,22 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(serde_json::to_value(&with).unwrap()["max_turns"], 12);
+
+        // Explicit `null` from a mixed-version gateway also decodes as `None`.
+        let with_null: ExactCall = serde_json::from_value(json!({
+            "type": "provider_turn",
+            "role": "planner",
+            "tier": "frontier",
+            "allowed_tools": ["read"],
+            "max_turns": null,
+        }))
+        .unwrap();
+        assert!(matches!(
+            with_null,
+            ExactCall::ProviderTurn {
+                max_turns: None,
+                ..
+            }
+        ));
     }
 }

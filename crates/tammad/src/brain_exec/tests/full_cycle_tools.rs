@@ -156,15 +156,15 @@ fn held_audit_payloads(w: &super::triage_run::World) -> Vec<Value> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn held_write_without_worktree_never_allows_original_checkout_and_enforces_role_denied() {
-    use std::sync::atomic::AtomicBool;
-    use tamma_providers::driver::ApprovalHandler;
+    use tamma_providers::driver::{ApprovalGate, ApprovalHandler};
     use tamma_providers::tool_allowlist::{AllowlistViolation, ToolCategory};
 
     let w = world().await;
     w.wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
     let repo = tempfile::tempdir().unwrap();
-    let target = repo.path().join("src/lib.rs");
+    let repo_root = tamma_core::paths::canonicalize(repo.path()).unwrap();
+    let target = repo_root.join("src/lib.rs");
     std::fs::create_dir_all(target.parent().unwrap()).unwrap();
     std::fs::write(&target, "pub fn orig() {}\n").unwrap();
 
@@ -183,7 +183,7 @@ async fn held_write_without_worktree_never_allows_original_checkout_and_enforces
     };
 
     // 1) Planner step with NO managed worktree (`in_worktree = false`): denied immediately by
-    //    role_denied + routed as `fs.write.outside` (NEVER `fs.write.worktree` / `tool:file_write`).
+    //    step boundary / role_denied + routed as `fs.write.outside` (NEVER `fs.write` / `tool:file_write`).
     let planner_handler = BrainStepApprovals {
         step: "plan".into(),
         role: Role::Planner,
@@ -195,21 +195,21 @@ async fn held_write_without_worktree_never_allows_original_checkout_and_enforces
             worktree_edits: false,
             ..Default::default()
         },
-        scope: Some(repo.path().to_path_buf()),
+        scope: Some(repo_root.clone()),
         cancel: tokio_util::sync::CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
     };
-    let cancel_flag = AtomicBool::new(false);
-    let (dec, may_change) =
-        planner_handler.decide_outside_allowlist(&req, &violation, &cancel_flag);
+    let gate = ApprovalGate::new();
+    let (dec, may_change) = planner_handler.decide_outside_allowlist(&req, &violation, &gate);
     assert!(
         !dec.is_allow(),
         "planner without worktree must be denied: {dec:?}"
     );
     assert!(!may_change);
 
-    // 2) Even an Implementer with NO managed worktree at dial 100 must NEVER auto-allow a held
-    //    write to the original checkout: it routes as `fs.write.outside` (level 101 ALWAYS_HUMAN).
+    // 2) Even an Implementer on a writing step with NO managed worktree at dial 100 must NEVER
+    //    auto-allow a held write to the original checkout: it routes as `fs.write.outside` (level
+    //    101 ALWAYS_HUMAN).
     let impl_handler = BrainStepApprovals {
         step: "implement".into(),
         role: Role::Implementer,
@@ -218,14 +218,15 @@ async fn held_write_without_worktree_never_allows_original_checkout_and_enforces
         workflow: None,
         policy: tamma_providers::approvals::ReadPolicy {
             dial: 100,
-            worktree_edits: false,
+            worktree_edits: true,
             ..Default::default()
         },
-        scope: Some(repo.path().to_path_buf()),
+        scope: Some(repo_root),
         cancel: tokio_util::sync::CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
     };
-    let (dec2, may_change2) = impl_handler.decide_outside_allowlist(&req, &violation, &cancel_flag);
+    let gate2 = ApprovalGate::new();
+    let (dec2, may_change2) = impl_handler.decide_outside_allowlist(&req, &violation, &gate2);
     assert!(
         !dec2.is_allow(),
         "implementer without worktree must NEVER auto-allow edit in original checkout: {dec2:?}"
@@ -233,9 +234,9 @@ async fn held_write_without_worktree_never_allows_original_checkout_and_enforces
     assert!(!may_change2);
 
     // Verify audit events recorded `fs.write.outside` (NOT `fs.write` / `tool:file_write`):
-    // - Planner without worktree: immediately `refuse` (role_denied).
-    // - Implementer without worktree at dial 100: `escalate` at level 101 (`always_human`)
-    //   and denied because standalone has no inbox.
+    // - Planner without worktree: immediately `refuse`.
+    // - Implementer writing step without worktree at dial 100: `escalate` at level 101
+    //   (`always_human`) and denied because standalone has no inbox.
     let held_audits = held_audit_payloads(&w);
     assert_eq!(held_audits.len(), 2, "{held_audits:?}");
     assert_eq!(held_audits[0]["actionKey"], "fs.write.outside");
@@ -246,46 +247,149 @@ async fn held_write_without_worktree_never_allows_original_checkout_and_enforces
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_writing_steps_verify_and_self_review_deny_edits_even_in_worktree_at_high_dial() {
+    use tamma_providers::driver::TurnExecutionContext;
+    use tamma_providers::tool_allowlist;
+
+    let w = world().await;
+    // Dial 100: would allow any normal worktree write if the step boundary weren't enforced.
+    w.wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let wt = tempfile::tempdir().unwrap();
+    let wt_root = tamma_core::paths::canonicalize(wt.path()).unwrap();
+    std::fs::create_dir_all(wt_root.join("src")).unwrap();
+    let src_file = wt_root.join("src/lib.rs");
+    std::fs::write(&src_file, "pub fn ok() {}\n").unwrap();
+
+    let cases = [
+        (
+            "verify",
+            Role::Tester,
+            vec![
+                "read".to_owned(),
+                "grep".to_owned(),
+                "glob".to_owned(),
+                "bash".to_owned(),
+            ],
+            75u8,
+        ),
+        (
+            "self-review",
+            Role::Implementer,
+            vec!["read".to_owned(), "grep".to_owned(), "glob".to_owned()],
+            100u8,
+        ),
+    ];
+
+    for (step, role, allowed_tools, dial) in cases {
+        w.wf.governance_dial_set(json!({"value": dial}), "local:test")
+            .unwrap();
+        let handler = Arc::new(BrainStepApprovals {
+            step: step.into(),
+            role,
+            in_worktree: true,
+            workflows: Arc::downgrade(&w.wf),
+            workflow: None,
+            policy: tamma_providers::approvals::ReadPolicy {
+                dial,
+                worktree_edits: false, // step's allowed_tools has NO write tool
+                ..Default::default()
+            },
+            scope: Some(wt_root.clone()),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        });
+        let exec = TurnExecutionContext::default().with_approvals(handler);
+
+        // Claude Edit inside the managed worktree must be DENIED.
+        let edit_req = tamma_providers::driver::ApprovalRequest {
+            request_id: format!("r-edit-{step}"),
+            tool_name: "Edit".into(),
+            input: json!({"file_path": src_file.to_string_lossy()}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
+        };
+        let dec_edit =
+            tool_allowlist::decide(&exec, Some(&allowed_tools), Some(&wt_root), &edit_req);
+        assert!(
+            !dec_edit.is_allow(),
+            "non-writing step '{step}' ({role:?}, dial={dial}) MUST deny Edit inside worktree: {dec_edit:?}"
+        );
+
+        // Codex apply_patch inside the managed worktree must also be DENIED.
+        let patch_req = tamma_providers::driver::ApprovalRequest {
+            request_id: format!("r-patch-{step}"),
+            tool_name: "apply_patch".into(),
+            input: json!({"changes": [{"path": src_file.to_string_lossy()}]}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(tamma_providers::tool_actions::ToolSet::Codex),
+        };
+        let dec_patch =
+            tool_allowlist::decide(&exec, Some(&allowed_tools), Some(&wt_root), &patch_req);
+        assert!(
+            !dec_patch.is_allow(),
+            "non-writing step '{step}' ({role:?}, dial={dial}) MUST deny apply_patch inside worktree: {dec_patch:?}"
+        );
+    }
+
+    let held_audits = held_audit_payloads(&w);
+    assert_eq!(held_audits.len(), 4, "{held_audits:?}");
+    for audit in &held_audits {
+        assert_eq!(
+            audit["outcome"], "refuse",
+            "every edit on verify/self-review must refuse immediately: {audit}"
+        );
+        assert_eq!(audit["decider"], "rules");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&src_file).unwrap(),
+        "pub fn ok() {}\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn held_edit_preserves_matrix_action_and_strictest_level_across_targets() {
-    use std::sync::atomic::AtomicBool;
-    use tamma_providers::driver::ApprovalHandler;
+    use tamma_providers::driver::{ApprovalGate, ApprovalHandler};
     use tamma_providers::tool_allowlist::{AllowlistViolation, ToolCategory};
 
     let w = world().await;
-    // Dial 50: allows `fs.write.worktree` (25), but MUST escalate/deny `config.ci.write` (70).
+    // Dial 50: on a writing step inside a managed worktree, allows `fs.write` (25), but MUST
+    // escalate/deny `fs.write.ci` (70).
     w.wf.governance_dial_set(json!({"value": 50}), "local:test")
         .unwrap();
     let wt = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(wt.path().join("src")).unwrap();
-    std::fs::create_dir_all(wt.path().join(".github/workflows")).unwrap();
-    let src_file = wt.path().join("src/lib.rs");
-    let ci_file = wt.path().join(".github/workflows/ci.yml");
+    let wt_root = tamma_core::paths::canonicalize(wt.path()).unwrap();
+    std::fs::create_dir_all(wt_root.join("src")).unwrap();
+    std::fs::create_dir_all(wt_root.join(".github/workflows")).unwrap();
+    let src_file = wt_root.join("src/lib.rs");
+    let ci_file = wt_root.join(".github/workflows/ci.yml");
     std::fs::write(&src_file, "pub fn ok() {}\n").unwrap();
     std::fs::write(&ci_file, "name: CI\n").unwrap();
 
     let handler = BrainStepApprovals {
-        step: "verify".into(),
+        step: "implement".into(),
         role: Role::Implementer,
         in_worktree: true,
         workflows: Arc::downgrade(&w.wf),
         workflow: None, // standalone -> level > dial denies immediately instead of blocking
         policy: tamma_providers::approvals::ReadPolicy {
             dial: 50,
-            worktree_edits: false,
+            worktree_edits: true,
             ..Default::default()
         },
-        scope: Some(wt.path().to_path_buf()),
+        scope: Some(wt_root),
         cancel: tokio_util::sync::CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
     };
-    let cancel_flag = AtomicBool::new(false);
     let violation = AllowlistViolation {
         tool_name: "Edit".into(),
         category: ToolCategory::Write,
         allowed_tools: vec!["Read".into()],
     };
 
-    // 1) Normal worktree source edit -> `fs.write.worktree` (25 <= dial 50) -> Allow.
+    // 1) Normal worktree source edit on a writing step -> `fs.write` (25 <= dial 50) -> Allow.
     let src_req = tamma_providers::driver::ApprovalRequest {
         request_id: "r-src".into(),
         tool_name: "Edit".into(),
@@ -294,13 +398,13 @@ async fn held_edit_preserves_matrix_action_and_strictest_level_across_targets() 
         suggestions: None,
         tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
     };
-    let (dec_src, _) = handler.decide_outside_allowlist(&src_req, &violation, &cancel_flag);
+    let (dec_src, _) = handler.decide_outside_allowlist(&src_req, &violation, &ApprovalGate::new());
     assert!(
         dec_src.is_allow(),
-        "src edit at 25 <= dial 50 should allow: {dec_src:?}"
+        "src edit at 25 <= dial 50 should allow on writing step: {dec_src:?}"
     );
 
-    // 2) CI workflow edit -> `config.ci.write` (70 > dial 50) -> NOT allowed at 25!
+    // 2) CI workflow edit -> `fs.write.ci` (70 > dial 50) -> NOT allowed at 25!
     let ci_req = tamma_providers::driver::ApprovalRequest {
         request_id: "r-ci".into(),
         tool_name: "Edit".into(),
@@ -309,7 +413,7 @@ async fn held_edit_preserves_matrix_action_and_strictest_level_across_targets() 
         suggestions: None,
         tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
     };
-    let (dec_ci, _) = handler.decide_outside_allowlist(&ci_req, &violation, &cancel_flag);
+    let (dec_ci, _) = handler.decide_outside_allowlist(&ci_req, &violation, &ApprovalGate::new());
     assert!(
         !dec_ci.is_allow(),
         "CI workflow edit (level 70) must NOT be collapsed to level 25: {dec_ci:?}"
@@ -336,7 +440,7 @@ async fn held_edit_preserves_matrix_action_and_strictest_level_across_targets() 
         allowed_tools: vec!["Read".into()],
     };
     let (dec_patch, _) =
-        handler.decide_outside_allowlist(&patch_req, &patch_violation, &cancel_flag);
+        handler.decide_outside_allowlist(&patch_req, &patch_violation, &ApprovalGate::new());
     assert!(
         !dec_patch.is_allow(),
         "multi-target patch touching CI file must use strictest level 70: {dec_patch:?}"
@@ -364,19 +468,20 @@ async fn held_tool_call_end_to_end_p99_is_under_100ms_on_realistic_repo() {
     // Build a realistic git repo fixture: source tree, CI workflow, `.env`, and a sizable
     // `node_modules` directory so matcher walks + git checks run on real disk state.
     let repo = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(repo.path().join("src/modules")).unwrap();
-    std::fs::create_dir_all(repo.path().join(".github/workflows")).unwrap();
+    let repo_root = tamma_core::paths::canonicalize(repo.path()).unwrap();
+    std::fs::create_dir_all(repo_root.join("src/modules")).unwrap();
+    std::fs::create_dir_all(repo_root.join(".github/workflows")).unwrap();
     for i in 0..40 {
         std::fs::write(
-            repo.path().join(format!("src/modules/mod_{i}.rs")),
+            repo_root.join(format!("src/modules/mod_{i}.rs")),
             format!("pub fn f_{i}() -> usize {{ {i} }}\n"),
         )
         .unwrap();
     }
-    std::fs::write(repo.path().join(".github/workflows/ci.yml"), "name: CI\n").unwrap();
-    std::fs::write(repo.path().join(".env"), "API_KEY=secret\n").unwrap();
+    std::fs::write(repo_root.join(".github/workflows/ci.yml"), "name: CI\n").unwrap();
+    std::fs::write(repo_root.join(".env"), "API_KEY=secret\n").unwrap();
     for pkg in 0..20 {
-        let dir = repo.path().join(format!("node_modules/pkg-{pkg}"));
+        let dir = repo_root.join(format!("node_modules/pkg-{pkg}"));
         std::fs::create_dir_all(&dir).unwrap();
         for f in 0..10 {
             std::fs::write(dir.join(format!("file_{f}.js")), "module.exports = {};\n").unwrap();
@@ -385,7 +490,7 @@ async fn held_tool_call_end_to_end_p99_is_under_100ms_on_realistic_repo() {
     let git = |args: &[&str]| {
         let out = std::process::Command::new("git")
             .args(args)
-            .current_dir(repo.path())
+            .current_dir(&repo_root)
             .env("GIT_AUTHOR_NAME", "Tamma Test")
             .env("GIT_AUTHOR_EMAIL", "test@tamma.local")
             .env("GIT_COMMITTER_NAME", "Tamma Test")
@@ -409,23 +514,21 @@ async fn held_tool_call_end_to_end_p99_is_under_100ms_on_realistic_repo() {
             worktree_edits: false,
             ..Default::default()
         },
-        scope: Some(repo.path().to_path_buf()),
+        scope: Some(repo_root.clone()),
         cancel: tokio_util::sync::CancellationToken::new(),
         confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
     });
     let exec = tamma_providers::driver::TurnExecutionContext::default().with_approvals(handler);
 
-    let src_path = repo
-        .path()
+    let src_path = repo_root
         .join("src/modules/mod_0.rs")
         .to_string_lossy()
         .into_owned();
-    let ci_path = repo
-        .path()
+    let ci_path = repo_root
         .join(".github/workflows/ci.yml")
         .to_string_lossy()
         .into_owned();
-    let env_path = repo.path().join(".env").to_string_lossy().into_owned();
+    let env_path = repo_root.join(".env").to_string_lossy().into_owned();
 
     let cases = [
         (
@@ -490,9 +593,9 @@ async fn held_tool_call_end_to_end_p99_is_under_100ms_on_realistic_repo() {
         ),
         (
             tamma_providers::driver::ApprovalRequest {
-                request_id: "e2e-git".into(),
+                request_id: "e2e-ls".into(),
                 tool_name: "Bash".into(),
-                input: json!({"command": "git status"}),
+                input: json!({"command": if cfg!(windows) { "ls src" } else { "git status" }}),
                 tool_use_id: None,
                 suggestions: None,
                 tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
@@ -551,4 +654,136 @@ async fn held_tool_call_end_to_end_p99_is_under_100ms_on_realistic_repo() {
         rec_p99 <= 100,
         "recorded end-to-end decisionMs p99={rec_p99} exceeded 100 ms"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn driver_to_decision_on_15k_file_repo_stays_under_100ms_from_gate_entry() {
+    use std::time::Instant;
+    use tamma_providers::tool_allowlist;
+
+    let w = world().await;
+    w.wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+
+    // Build a 15,000-file repository fixture matching Astra's benchmark (150 dirs x 100 files).
+    let repo = tempfile::tempdir().unwrap();
+    let repo_root = tamma_core::paths::canonicalize(repo.path()).unwrap();
+    for d in 0..150 {
+        let dir = repo_root.join(format!("packages/pkg-{d:03}/src"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in 0..100 {
+            std::fs::write(dir.join(format!("m_{f:02}.rs")), "pub fn x() {}\n").unwrap();
+        }
+    }
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_root)
+            .env("GIT_AUTHOR_NAME", "Tamma Test")
+            .env("GIT_AUTHOR_EMAIL", "test@tamma.local")
+            .env("GIT_COMMITTER_NAME", "Tamma Test")
+            .env("GIT_COMMITTER_EMAIL", "test@tamma.local")
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?} failed: {out:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "packages/pkg-000"]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    let read_only = tools(&["read", "grep", "glob"]);
+    let handler = Arc::new(BrainStepApprovals {
+        step: "plan".into(),
+        role: Role::Planner,
+        in_worktree: true,
+        workflows: Arc::downgrade(&w.wf),
+        workflow: None,
+        policy: tamma_providers::approvals::ReadPolicy {
+            dial: 75,
+            worktree_edits: false,
+            commands: vec![vec!["cargo".into(), "test".into()]],
+            ..Default::default()
+        },
+        scope: Some(repo_root.clone()),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+    });
+    let exec = tamma_providers::driver::TurnExecutionContext::default().with_approvals(handler);
+
+    let codex_requests = [
+        (
+            "rg_files_hidden",
+            tamma_providers::driver::ApprovalRequest {
+                request_id: "r-15k-rg".into(),
+                tool_name: "shell".into(),
+                input: json!({"command": "rg --files --hidden -g '!.git'"}),
+                tool_use_id: None,
+                suggestions: None,
+                tool_set: Some(tamma_providers::tool_actions::ToolSet::Codex),
+            },
+        ),
+        (
+            "rg_and_cargo_test",
+            tamma_providers::driver::ApprovalRequest {
+                request_id: "r-15k-rg-test".into(),
+                tool_name: "shell".into(),
+                input: json!({"command": "rg --files --hidden -g '!.git' && cargo test"}),
+                tool_use_id: None,
+                suggestions: None,
+                tool_set: Some(tamma_providers::tool_actions::ToolSet::Codex),
+            },
+        ),
+        (
+            "ls_and_cargo_test",
+            tamma_providers::driver::ApprovalRequest {
+                request_id: "r-15k-ls-test".into(),
+                tool_name: "shell".into(),
+                input: json!({"command": "ls packages && cargo test"}),
+                tool_use_id: None,
+                suggestions: None,
+                tool_set: Some(tamma_providers::tool_actions::ToolSet::Codex),
+            },
+        ),
+    ];
+
+    // Warm up lazy TOML matrix/command-map statics once per process.
+    let _ = tool_allowlist::decide(
+        &exec,
+        Some(&read_only),
+        Some(&repo_root),
+        &codex_requests[0].1,
+    );
+
+    const ROUNDS: usize = 10;
+    for (label, req) in &codex_requests {
+        let mut samples = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
+            let t0 = Instant::now();
+            let _dec = tool_allowlist::decide(&exec, Some(&read_only), Some(&repo_root), req);
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let p99 = samples[ROUNDS - 1];
+        eprintln!(
+            "15k-file driver-to-decision [{label}]: p50={:.2} ms, max={p99:.2} ms",
+            samples[ROUNDS / 2],
+        );
+        assert!(
+            p99 <= 100.0,
+            "15k-file driver-to-decision [{label}] exceeded 100 ms budget from gate entry: max={p99:.2} ms (samples={samples:?})"
+        );
+    }
+
+    // Verify every recorded `decisionMs` on `DECISION.AUDIT.MADE` (skipping the 1 warmup) is <= 100 ms.
+    let held_audits = held_audit_payloads(&w);
+    assert!(held_audits.len() >= 10, "{held_audits:?}");
+    for ev in held_audits.iter().skip(1) {
+        let ms = ev["decisionMs"]
+            .as_u64()
+            .expect("decisionMs recorded on DECISION.AUDIT.MADE");
+        assert!(
+            ms <= 100,
+            "recorded decisionMs={ms} exceeded 100 ms on 15k-file fixture: {ev}"
+        );
+    }
 }

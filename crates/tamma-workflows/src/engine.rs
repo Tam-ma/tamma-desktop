@@ -7357,6 +7357,19 @@ impl Workflows {
         call: &HeldToolCall<'_>,
         cancelled: impl Fn() -> bool,
     ) -> Result<HeldToolDecision> {
+        self.authorize_held_tool_call_with_commit(workflow, call, cancelled, || true)
+    }
+
+    /// Same as [`Self::authorize_held_tool_call`], with an atomic `try_claim_commit` callback
+    /// invoked INSIDE the single SQLite terminal-state transaction before recording `Proceed`
+    /// after escalation (preventing timeout-vs-accept races).
+    pub fn authorize_held_tool_call_with_commit(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        call: &HeldToolCall<'_>,
+        cancelled: impl Fn() -> bool,
+        try_claim_commit: impl Fn() -> bool,
+    ) -> Result<HeldToolDecision> {
         use crate::decision::{
             action_entry_from_catalog, emit_decision_audit_with_extra, AbstractContext, ActionRef,
             ChoiceId, ChoiceSet, DeciderKind, DecisionKind, DecisionModule, DecisionOutcome,
@@ -7633,126 +7646,153 @@ impl Workflows {
                 bookmark_id,
                 decision_ms,
             } => loop {
-                if cancelled() {
-                    let now = self.now();
-                    let _ = self.tx(|tx| {
-                        let _ = crate::tasks::consume_bookmark(
-                            tx,
-                            &bookmark_id,
-                            "system:timeout",
-                            &json!({
-                                "decision": "deny",
-                                "reason": "approval timed out or step cancelled",
-                            }),
-                            &now,
-                        )?;
-                        crate::tasks::cancel_task_for_bookmark(tx, &bookmark_id, &now)
-                    });
-                    return Ok(HeldToolDecision::Deny {
-                        decider: "user",
-                        reason: "the step was cancelled or timed out while waiting for approval"
-                            .to_owned(),
-                        decision_ms,
-                    });
-                }
-                let bookmark = self.read(|c| get_bookmark(c, &bookmark_id))?;
-                match bookmark {
-                    Some(b) if b.is_open() => {
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                    }
-                    Some(b) => {
-                        let accepted = b.response.is_some_and(|r| r["decision"] == "accept")
-                            && self.read(|c| {
-                                let d = match call.level {
-                                    None => crate::policy::decide(c, call.action_key)?,
-                                    Some(lvl) => {
-                                        crate::policy::decide_at_level(c, call.action_key, lvl)?
-                                    }
-                                };
-                                Ok(d.decision != Decision::Denied)
-                            })?;
-                        // Record the person's final decision event on the escalated call.
-                        let _ = self.tx(|tx| {
-                            let resolved = match call.level {
-                                None => crate::policy::decide(tx, call.action_key)?,
-                                Some(lvl) => {
-                                    crate::policy::decide_at_level(tx, call.action_key, lvl)?
-                                }
-                            };
-                            let policy = crate::policy::load_policy(tx)?;
-                            let (mut entry, category, traits) = action_entry_from_catalog(
-                                shipped_catalog(),
-                                &policy,
-                                call.action_key,
-                                resolved.dial,
-                            );
-                            if call.level.is_some() {
-                                entry.level = Some(resolved.min_autonomy);
-                            }
-                            let effective_level = entry.level.unwrap_or(ALWAYS_HUMAN);
-                            let mut abstract_view =
-                                AbstractContext::new(&entry.action_id, category, effective_level);
-                            abstract_view.traits = traits;
-                            abstract_view.stage =
-                                Some(tamma_decide::StageKind::classify(call.step));
-                            let req = DecisionRequest {
-                                project_id: project_id.clone(),
-                                run_id: run_id.clone(),
-                                kind: DecisionKind::ToolApproval,
-                                action: ActionRef::from_entry(entry),
-                                concrete: LocalContext {
-                                    subject_id: Some(call.step.to_owned()),
-                                    ..Default::default()
-                                },
-                                abstract_view,
-                                choices: ChoiceSet::for_kind(DecisionKind::ToolApproval),
-                            };
-                            let (_d, mut audit) =
-                                DecisionModule::with_rules(resolved.dial).decide_with_audit(&req);
-                            audit.decider = DeciderKind::User;
-                            audit.escalate = false;
-                            audit.outcome = if accepted {
-                                DecisionOutcome::Proceed
-                            } else {
-                                DecisionOutcome::Refuse
-                            };
-                            audit.choice = Some(if accepted {
-                                ChoiceId::allow_once()
-                            } else {
-                                ChoiceId::deny()
-                            });
-                            emit_decision_audit_with_extra(
-                                tx,
-                                &audit,
-                                &[
-                                    ("step", json!(call.step)),
-                                    ("toolCall", json!(call.tool_call)),
-                                    ("actionKey", json!(call.action_key)),
-                                    ("decisionMs", json!(decision_ms)),
-                                    ("outsideAllowlist", json!(true)),
-                                ],
-                            )
-                        });
-                        if accepted {
-                            return Ok(HeldToolDecision::Allow {
-                                decider: "user",
-                                decision_ms,
-                            });
-                        } else {
-                            return Ok(HeldToolDecision::Deny {
-                                decider: "user",
-                                reason: format!(
-                                    "Denied by the person for '{}' ({}). Continue without using it.",
-                                    call.tool_call, call.action_key,
-                                ),
-                                decision_ms,
-                            });
+                if !cancelled() {
+                    if let Some(b) = self.read(|c| get_bookmark(c, &bookmark_id))? {
+                        if b.is_open() {
+                            std::thread::sleep(std::time::Duration::from_millis(15));
+                            continue;
                         }
                     }
-                    None => {
+                }
+                // Single atomic terminal-state transaction: re-check cancellation, commit-claim
+                // gate, workflow generation/status, bookmark response, and live policy together.
+                let now = self.now();
+                let wf_ref = workflow;
+                enum Terminal {
+                    StillOpen,
+                    TimedOut,
+                    Allow,
+                    Deny(String),
+                }
+                let term = self.tx(|tx| {
+                    let bm = get_bookmark(tx, &bookmark_id)?;
+                    if cancelled() {
+                        if bm.as_ref().is_some_and(|b| b.is_open()) {
+                            let _ = crate::tasks::consume_bookmark(
+                                tx,
+                                &bookmark_id,
+                                "system:timeout",
+                                &json!({
+                                    "decision": "deny",
+                                    "reason": "approval timed out or step cancelled",
+                                }),
+                                &now,
+                            )?;
+                            crate::tasks::cancel_task_for_bookmark(tx, &bookmark_id, &now)?;
+                        }
+                        return Ok(Terminal::TimedOut);
+                    }
+                    let Some(b) = bm else {
+                        return Ok(Terminal::Deny("Approval request was closed.".to_owned()));
+                    };
+                    if b.is_open() {
+                        return Ok(Terminal::StillOpen);
+                    }
+                    let gen_ok = match wf_ref {
+                        Some(expected) => load_workflow(tx, &expected.workflow_id)
+                            .map(|live| {
+                                live.generation == expected.generation && live.status == "running"
+                            })
+                            .unwrap_or(false),
+                        None => true,
+                    };
+                    let resolved = match call.level {
+                        None => crate::policy::decide(tx, call.action_key)?,
+                        Some(lvl) => crate::policy::decide_at_level(tx, call.action_key, lvl)?,
+                    };
+                    let want_accept = gen_ok
+                        && b.response
+                            .as_ref()
+                            .is_some_and(|r| r["decision"] == "accept")
+                        && resolved.decision != Decision::Denied;
+                    // Claim atomic winner INSIDE the transaction before recording `Proceed`.
+                    if cancelled() || !try_claim_commit() {
+                        return Ok(Terminal::TimedOut);
+                    }
+                    let policy = crate::policy::load_policy(tx)?;
+                    let (mut entry, category, traits) = action_entry_from_catalog(
+                        shipped_catalog(),
+                        &policy,
+                        call.action_key,
+                        resolved.dial,
+                    );
+                    if call.level.is_some() {
+                        entry.level = Some(resolved.min_autonomy);
+                    }
+                    let effective_level = entry.level.unwrap_or(ALWAYS_HUMAN);
+                    let mut abstract_view =
+                        AbstractContext::new(&entry.action_id, category, effective_level);
+                    abstract_view.traits = traits;
+                    abstract_view.stage = Some(tamma_decide::StageKind::classify(call.step));
+                    let req = DecisionRequest {
+                        project_id: project_id.clone(),
+                        run_id: run_id.clone(),
+                        kind: DecisionKind::ToolApproval,
+                        action: ActionRef::from_entry(entry),
+                        concrete: LocalContext {
+                            subject_id: Some(call.step.to_owned()),
+                            ..Default::default()
+                        },
+                        abstract_view,
+                        choices: ChoiceSet::for_kind(DecisionKind::ToolApproval),
+                    };
+                    let (_d, mut audit) =
+                        DecisionModule::with_rules(resolved.dial).decide_with_audit(&req);
+                    audit.decider = DeciderKind::User;
+                    audit.escalate = false;
+                    audit.outcome = if want_accept {
+                        DecisionOutcome::Proceed
+                    } else {
+                        DecisionOutcome::Refuse
+                    };
+                    audit.choice = Some(if want_accept {
+                        ChoiceId::allow_once()
+                    } else {
+                        ChoiceId::deny()
+                    });
+                    emit_decision_audit_with_extra(
+                        tx,
+                        &audit,
+                        &[
+                            ("step", json!(call.step)),
+                            ("toolCall", json!(call.tool_call)),
+                            ("actionKey", json!(call.action_key)),
+                            ("decisionMs", json!(decision_ms)),
+                            ("outsideAllowlist", json!(true)),
+                        ],
+                    )?;
+                    if want_accept {
+                        Ok(Terminal::Allow)
+                    } else {
+                        Ok(Terminal::Deny(format!(
+                            "Denied by the person for '{}' ({}). Continue without using it.",
+                            call.tool_call, call.action_key,
+                        )))
+                    }
+                })?;
+                match term {
+                    Terminal::StillOpen => {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                    Terminal::TimedOut => {
                         return Ok(HeldToolDecision::Deny {
                             decider: "user",
-                            reason: "Approval request was closed.".to_owned(),
+                            reason:
+                                "the step was cancelled or timed out while waiting for approval"
+                                    .to_owned(),
+                            decision_ms,
+                        });
+                    }
+                    Terminal::Allow => {
+                        return Ok(HeldToolDecision::Allow {
+                            decider: "user",
+                            decision_ms,
+                        });
+                    }
+                    Terminal::Deny(reason) => {
+                        return Ok(HeldToolDecision::Deny {
+                            decider: "user",
+                            reason,
                             decision_ms,
                         });
                     }

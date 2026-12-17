@@ -133,6 +133,9 @@ pub struct Classified {
     pub request: DecisionRequest,
     /// Why the rules ask, when they do.
     pub reason: Option<AskReason>,
+    /// Whether this request satisfied [`ReadPolicy::in_scope`] during the single classification
+    /// pass (including `shell_stays_in_folder` for shell commands without a second walk).
+    pub in_scope: bool,
 }
 
 #[cfg(test)]
@@ -405,8 +408,13 @@ impl ReadPolicy {
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> Classified {
-        let (request, reason) = self.classify_decision_inner(project_id, run_id, root, req);
-        Classified { request, reason }
+        let (request, reason, in_scope) =
+            self.classify_decision_inner(project_id, run_id, root, req);
+        Classified {
+            request,
+            reason,
+            in_scope,
+        }
     }
 
     /// Evaluates one tool approval through [`DecisionModule::decide`] using today's rules
@@ -475,7 +483,7 @@ impl ReadPolicy {
         run_id: &str,
         root: Option<&Path>,
         req: &ApprovalRequest,
-    ) -> (DecisionRequest, Option<AskReason>) {
+    ) -> (DecisionRequest, Option<AskReason>, bool) {
         #[cfg(test)]
         CLASSIFIER_RUNS.with(|n| n.set(n.get() + 1));
         // Every driver's tool names one of the shapes below, or an action of its own.
@@ -562,6 +570,7 @@ impl ReadPolicy {
         // The guard that puts the primary action out of scope or forces a person, set wherever
         // either flag is: what [`ask_reason_of`] names when the rules ask for that reason.
         let mut guard: Option<AskReason> = None;
+        let mut shell_stays_in = true;
         let (entry, abstract_view) = match (own, req.tool_name.as_str()) {
             // A tool that is one action whatever it is given.
             (Some(Own::Fixed(id)), _) => {
@@ -1135,6 +1144,7 @@ impl ReadPolicy {
                 // as the command it carries.
                 shape_parts = cls.part_decisions.clone();
                 net_target = cls.net_target.clone();
+                shell_stays_in = shell_stays_in_folder(&cls);
                 let mut abs = AbstractContext::from_classification(&cls);
                 // A read-only turn runs a shell part that changes or runs something in the
                 // folder only as Edit would: it asks. The confirmed test command still runs.
@@ -1356,6 +1366,15 @@ impl ReadPolicy {
             spend.as_ref(),
             self.dial,
         );
+        let request_in_scope =
+            if own.is_none() && matches!(req.tool_name.as_str(), "Bash" | "shell") {
+                !missing_mounted_scratch
+                    && !reads_secret_file(eff_req)
+                    && !entry.out_of_scope
+                    && shell_stays_in
+            } else {
+                in_scope()
+            };
         let request = DecisionRequest {
             project_id: project_id.to_owned(),
             run_id: run_id.to_owned(),
@@ -1385,7 +1404,7 @@ impl ReadPolicy {
             abstract_view,
             choices: ChoiceSet::tool_approval(),
         };
-        (request, ask_reason)
+        (request, ask_reason, request_in_scope)
     }
 
     /// True when the environment access floor denies this request: no person may allow it.
@@ -1936,7 +1955,7 @@ impl ReadPolicy {
     /// unread is all it asks about: the list names every path the call opens, and each is classed
     /// against the floor. Whatever else the floor asks about is ([`Self::floor_beyond_reading`]).
     pub(crate) fn held_beyond_reading(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        let (request, reason) = self.classify_decision_inner("", "", root, req);
+        let (request, reason, _) = self.classify_decision_inner("", "", root, req);
         let action = &request.action;
         let holds = |e: &ActionEntry| {
             !crate::env_access::is_unresolved(e)
@@ -1969,7 +1988,7 @@ impl ReadPolicy {
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> Option<AskReason> {
-        let (request, reason) = self.classify_decision_inner("", "", root, req);
+        let (request, reason, _) = self.classify_decision_inner("", "", root, req);
         let reason = reason?;
         let soft = reason.is_soft_scope_guard();
         let action = &request.action;
@@ -2673,7 +2692,9 @@ impl ReadPolicy {
             .with_net(self.net.policy());
         // What git in the run starts for a diff, read once from its settings, for the map's
         // patch-diff form. Not read, both stay off and that form does not match.
-        if command.contains("git") {
+        // Avoid spawning `git config` for non-git commands that merely mention `.git` / `.github`
+        // (such as `rg --files --hidden -g '!.git'`).
+        if mentions_git_command(command) {
             let programs = git_programs(cwd);
             ctx = ctx.with_git_programs_off(!programs.diff, !programs.other);
             // `git config --list` prints every setting: read them first, and the map's list
@@ -4887,6 +4908,29 @@ fn rev_kind(cwd: &Path, rev: &str) -> RevKind {
 }
 
 /// The programs git would start in `cwd`. When git can't tell, both kinds count.
+/// True when `command` contains a word-like `git` token (e.g. `git status`, `/usr/bin/git diff`,
+/// `git.exe log`) rather than a dot-prefixed path/glob such as `.git`, `.gitignore`, or `.github`.
+fn mentions_git_command(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = command[start..].find("git") {
+        let idx = start + rel;
+        let prev_ok = idx == 0
+            || !matches!(
+                bytes[idx - 1],
+                b'.' | b'_' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9'
+            );
+        let next = idx + 3;
+        let next_ok = next == bytes.len()
+            || !matches!(bytes[next], b'_' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9');
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = idx + 3;
+    }
+    false
+}
+
 fn git_programs(cwd: &Path) -> GitPrograms {
     let unknown = GitPrograms {
         diff: true,

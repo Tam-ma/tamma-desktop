@@ -2883,7 +2883,9 @@ fn recording_gate() -> (SeenTools, TurnExecutionContext) {
 }
 
 /// Every approval request a Codex app server sends reaches the gate, through the driver's own
-/// handler, as a tool of Codex's set with an action: none is `tool:unknown`.
+/// handler, as a tool of Codex's set with an action: none is `tool:unknown`, AND every reply
+/// matches its method's Codex JSON schema (`CommandExecutionRequestApprovalResponse`,
+/// `FileChangeRequestApprovalResponse`, `PermissionsRequestApprovalResponse`).
 #[test]
 fn every_codex_approval_request_names_a_tool_with_an_action() {
     const METHODS: &[&str] = &[
@@ -2897,12 +2899,41 @@ fn every_codex_approval_request_names_a_tool_with_an_action() {
         codex_open(&a, "thread/start", "th-1", "tu-1");
         for (i, method) in METHODS.iter().enumerate() {
             let id = 900 + i as u64;
-            a.request(
-                id,
-                method,
-                json!({"threadId": "th-1", "turnId": "tu-1", "itemId": format!("i{i}"), "command": "ls"}),
-            );
-            assert_eq!(a.recv()["id"], id);
+            let params = match *method {
+                "item/permissions/requestApproval" => json!({
+                    "threadId": "th-1",
+                    "turnId": "tu-1",
+                    "itemId": format!("i{i}"),
+                    "permissions": {"network": {"enabled": true}}
+                }),
+                _ => json!({
+                    "threadId": "th-1",
+                    "turnId": "tu-1",
+                    "itemId": format!("i{i}"),
+                    "command": "ls"
+                }),
+            };
+            a.request(id, method, params);
+            let reply = a.recv();
+            assert_eq!(reply["id"], id);
+            let res = reply["result"].as_object().expect("result object");
+            match *method {
+                "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                    assert_eq!(res.get("decision").and_then(Value::as_str), Some("decline"));
+                    assert!(res.get("permissions").is_none());
+                }
+                "item/permissions/requestApproval" => {
+                    // PermissionsRequestApprovalResponse: required `permissions` object + `scope`,
+                    // NEVER a `decision` field.
+                    assert_eq!(res.get("permissions"), Some(&json!({})));
+                    assert_eq!(res.get("scope").and_then(Value::as_str), Some("turn"));
+                    assert!(
+                        res.get("decision").is_none(),
+                        "PermissionsRequestApprovalResponse must not carry `decision`: {reply}"
+                    );
+                }
+                _ => unreachable!(),
+            }
         }
         codex_complete(&a, "th-1", "tu-1");
         a.wait_eof();

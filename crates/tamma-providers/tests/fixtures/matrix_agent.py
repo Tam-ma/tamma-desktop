@@ -96,6 +96,8 @@ else:
                    "itemId": "item-1", "delta": reply})
             notify("turn/completed", {"threadId": session, "turn": {"id": "turn-1", "status": "completed"}})
             continue
+        elif method == "config/read":
+            result = {"config": {}, "layers": []}
         elif method in ("authenticate", "thread/rollback", "thread/resume", "thread/start"):
             result = {"thread": {"id": "fixture-session"}}
         else:

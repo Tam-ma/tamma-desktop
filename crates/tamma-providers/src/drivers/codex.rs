@@ -1439,6 +1439,80 @@ const RESTRICTED_DISABLED_CODEX_FEATURES: &[&str] = &[
     "features.js_repl",
 ];
 
+/// Collects all MCP server names present in a Codex app-server `config/read` response
+/// (`result.config.mcp_servers` and every layer's `config.mcp_servers`). Fails closed if
+/// `result.config` is missing or not a JSON object.
+fn mcp_server_names_from_config_read(v: &Value) -> Result<Vec<String>, ProviderError> {
+    let Some(cfg) = v.get("config").and_then(Value::as_object) else {
+        return Err(ProviderError::unsupported(
+            "Codex config/read returned no config object; failing closed on restricted turn",
+        ));
+    };
+    let mut names = std::collections::BTreeSet::new();
+    if let Some(tbl) = cfg.get("mcp_servers").and_then(Value::as_object) {
+        for name in tbl.keys() {
+            names.insert(name.clone());
+        }
+    }
+    if let Some(layers) = v.get("layers").and_then(Value::as_array) {
+        for layer in layers {
+            if let Some(tbl) = layer
+                .pointer("/config/mcp_servers")
+                .and_then(Value::as_object)
+            {
+                for name in tbl.keys() {
+                    names.insert(name.clone());
+                }
+            }
+        }
+    }
+    Ok(names.into_iter().collect())
+}
+
+/// Checks whether a `thread/start` response still reports any enabled MCP server on a
+/// restricted turn (fails closed if so).
+fn verify_no_enabled_mcp_in_thread_response(v: &Value) -> Result<(), ProviderError> {
+    for ptr in ["/config/mcp_servers", "/thread/mcp_servers"] {
+        if let Some(tbl) = v.pointer(ptr).and_then(Value::as_object) {
+            for (name, spec) in tbl {
+                let enabled = spec.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                if enabled {
+                    return Err(ProviderError::unsupported(format!(
+                        "Codex restricted turn still has enabled MCP server `{name}` after disabling overrides; failing closed"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Encodes the JSON-RPC response body for one of Codex's three approval request methods per
+/// Codex's generated protocol schemas:
+/// - `item/commandExecution/requestApproval` -> `CommandExecutionRequestApprovalResponse` (`{"decision": ...}`)
+/// - `item/fileChange/requestApproval` -> `FileChangeRequestApprovalResponse` (`{"decision": ...}`)
+/// - `item/permissions/requestApproval` -> `PermissionsRequestApprovalResponse` (`{"permissions": ..., "scope": "turn"}`)
+fn codex_approval_response(method: &str, params: &Value, decision: &ApprovalDecision) -> Value {
+    match method {
+        "item/permissions/requestApproval" => {
+            let permissions = if decision.is_allow() {
+                params
+                    .get("permissions")
+                    .filter(|v| v.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| json!({}))
+            } else {
+                json!({})
+            };
+            json!({
+                "permissions": permissions,
+                "scope": "turn",
+            })
+        }
+        _ => json!({"decision": codex_decision(decision)}),
+    }
+}
+
 /// Reads user-configured `[mcp_servers.<name>]` keys from the Codex home's `config.toml` so a
 /// restricted turn can disable every server explicitly (`mcp_servers.<name>.enabled = false`).
 /// Returns `Err` if `config.toml` exists but cannot be read or parsed (fail closed).
@@ -1724,7 +1798,39 @@ impl CodexDriver {
         exec: &TurnExecutionContext,
     ) -> Result<(String, Option<String>), ProviderError> {
         let disabled_user_mcp = if req.allowed_tools.is_some() {
-            codex_home_mcp_server_names(ctx)?
+            // Read the effective Codex config (including trusted project `.codex/config.toml`
+            // and system/user layers) for the real turn `cwd` via `config/read` before starting
+            // the thread. Fail closed if `config/read` fails so no project-level ungated MCP
+            // server can slip through.
+            let mut read_params = json!({"includeLayers": true});
+            if let Some(cwd) = &ctx.cwd {
+                read_params["cwd"] = json!(cwd.to_string_lossy());
+            }
+            let effective = conn
+                .call(
+                    "config/read",
+                    read_params,
+                    self.limits.request_timeout,
+                    &exec.cancel,
+                )
+                .map_err(|e| {
+                    let inner = call_error("config/read", e, conn);
+                    ProviderError::new(
+                        ErrorKind::Unsupported,
+                        format!(
+                            "cannot read effective Codex config to disable ungated MCP servers on a restricted turn: {}",
+                            inner.message
+                        ),
+                    )
+                })?;
+            let mut all = std::collections::BTreeSet::new();
+            for name in mcp_server_names_from_config_read(&effective)? {
+                all.insert(name);
+            }
+            for name in codex_home_mcp_server_names(ctx)? {
+                all.insert(name);
+            }
+            all.into_iter().collect()
         } else {
             Vec::new()
         };
@@ -1770,6 +1876,9 @@ impl CodexDriver {
             other => other,
         }
         .map_err(|e| call_error(method, e, conn))?;
+        if req.allowed_tools.is_some() {
+            verify_no_enabled_mcp_in_thread_response(&v)?;
+        }
         let id = v
             .pointer("/thread/id")
             .and_then(Value::as_str)
@@ -2018,7 +2127,7 @@ impl CodexDriver {
                 } else {
                     crate::tool_allowlist::decide(exec, allowed_tools, cwd, &req)
                 };
-                conn.respond(id, json!({"decision": codex_decision(&decision)}));
+                conn.respond(id, codex_approval_response(method, params, &decision));
             }
             "item/tool/requestUserInput" => {
                 exec.sink

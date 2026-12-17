@@ -196,12 +196,10 @@ fn saved_accounts_drive_launch_restrictions_and_context_continuity() {
             caps.satisfies(None, Some(1)),
             "{wire}: max_turns never excludes"
         );
-        let is_verified_acp = matches!(kind, DriverKind::Antigravity)
-            || matches!(kind, DriverKind::AcpRegistry(ref s) if s == "kimi-code");
-        let enforces_named =
-            matches!(kind, DriverKind::ClaudeAgent | DriverKind::Codex) || is_verified_acp;
-        let enforces_empty =
-            protocol == Http || matches!(kind, DriverKind::ClaudeAgent) || is_verified_acp;
+        // Custom `config.binary` (`matrix_agent.py`) disqualifies ACP drivers from claiming
+        // allowlist enforcement (fail closed on custom launch configs).
+        let enforces_named = matches!(kind, DriverKind::ClaudeAgent | DriverKind::Codex);
+        let enforces_empty = protocol == Http || matches!(kind, DriverKind::ClaudeAgent);
         assert_eq!(caps.satisfies(Some(&[]), None), enforces_empty, "{wire}");
         assert_eq!(
             caps.satisfies(Some(&["Read".into()]), Some(1)),
@@ -521,9 +519,10 @@ fn check_cli_methods(kind: &DriverKind, driver: &dyn ProviderDriver, ctx: &Drive
     }
     req.allowed_tools = Some(vec!["Read".into()]);
     let restricted_result = driver.run_turn(ctx, &req);
-    let is_verified_acp = matches!(kind, DriverKind::Antigravity)
-        || matches!(kind, DriverKind::AcpRegistry(ref s) if s == "kimi-code");
-    if matches!(kind, DriverKind::ClaudeAgent | DriverKind::Codex) || is_verified_acp {
+    // In this matrix, every account uses a custom fixture `config.binary` (`matrix_agent.py`),
+    // so ACP drivers (`Antigravity` / `kimi-code`) reject custom launch configs for allowlist
+    // enforcement and fail closed; Claude and Codex still enforce through their protocols.
+    if matches!(kind, DriverKind::ClaudeAgent | DriverKind::Codex) {
         assert_eq!(restricted_result.unwrap().output, "fixture reply", "{kind}");
     } else {
         assert_eq!(

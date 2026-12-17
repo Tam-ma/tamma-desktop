@@ -213,8 +213,13 @@ fn fixture(driver: &str, config: Value, account_home: AccountHome) -> Fixture {
     let work = tmp.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
     let mut cfg = config;
-    if driver.starts_with("acpRegistry:") {
-        let bin = tmp.path().join("fake-acp");
+    if driver.starts_with("acpRegistry:") && cfg.get("binary").is_none() {
+        let bin_name = if driver == "acpRegistry:kimi-code" {
+            "kimi"
+        } else {
+            "fake-acp"
+        };
+        let bin = tmp.path().join(bin_name);
         std::fs::write(&bin, "#!/bin/sh\n").unwrap();
         cfg["binary"] = json!(bin.to_string_lossy());
     }
@@ -296,6 +301,8 @@ fn codex_read_only_step_uses_read_only_sandbox_denies_write_and_shell_and_allows
             let init = a.expect("initialize");
             a.reply(&init, json!({"serverInfo": {"name": "codex"}}));
             let _ = a.expect("initialized");
+            let cfg_read = a.expect("config/read");
+            a.reply(&cfg_read, json!({"config": {}, "layers": []}));
 
             // thread/start MUST use `sandbox: "read-only"` and `approvalPolicy: "untrusted"`,
             // never `workspace-write` or `tamma-workspace`.
@@ -713,6 +720,12 @@ fn opencode_serve_bridge_enforces_allowlist_and_injects_ask_permissions() {
         script: Mutex::new(Some(script(move |a| {
             let start = a.recv();
             assert_eq!(start["type"], "start");
+            assert_eq!(start["requirePermissionPolicy"]["*"], "ask", "{start}");
+            // Bridge confirms the running OpenCode server applied `permission: {"*": "ask"}`.
+            a.emit(json!({
+                "type": "permission.policy",
+                "effective": { "*": "ask" }
+            }));
 
             // 1) Write attempt (`edit`) must be rejected with a clear reason; file untouched.
             a.emit(json!({
@@ -822,7 +835,7 @@ impl ApprovalHandler for RecordingOrchHandler {
         &self,
         _req: &ApprovalRequest,
         violation: &AllowlistViolation,
-        _cancelled: &std::sync::atomic::AtomicBool,
+        _gate: &tamma_providers::driver::ApprovalGate,
     ) -> (ApprovalDecision, bool) {
         self.seen_violations.lock().unwrap().push(violation.clone());
         if self.allow_outside {
@@ -845,6 +858,8 @@ fn out_of_allowlist_call_is_held_for_orchestrator_handler_and_honors_allow_or_de
             let init = a.expect("initialize");
             a.reply(&init, json!({}));
             let _ = a.expect("initialized");
+            let cfg_read = a.expect("config/read");
+            a.reply(&cfg_read, json!({"config": {}, "layers": []}));
             let start = a.expect("thread/start");
             a.reply(&start, json!({"thread": {"id": "th-1"}}));
             let ts = a.expect("turn/start");
@@ -1273,6 +1288,9 @@ fn codex_restricted_turn_disables_mcp_web_search_and_ungated_features_and_reject
         let init = a.expect("initialize");
         a.reply(&init, json!({}));
         let _ = a.expect("initialized");
+        let cfg_read = a.expect("config/read");
+        assert_eq!(cfg_read["params"]["includeLayers"], true);
+        a.reply(&cfg_read, json!({"config": {}, "layers": []}));
         let start = a.expect("thread/start");
         assert_eq!(start["params"]["approvalPolicy"], "untrusted");
         assert_eq!(start["params"]["approvalsReviewer"], "user");
@@ -1515,6 +1533,8 @@ fn codex_read_run_uses_workspace_sandbox_runs_test_command_and_denies_edit() {
         let init = a.expect("initialize");
         a.reply(&init, json!({}));
         let _ = a.expect("initialized");
+        let cfg_read = a.expect("config/read");
+        a.reply(&cfg_read, json!({"config": {}, "layers": []}));
         let start = a.expect("thread/start");
         assert_eq!(start["params"]["approvalPolicy"], "untrusted");
         assert_eq!(start["params"]["approvalsReviewer"], "user");
@@ -1717,5 +1737,583 @@ fn rg_files_hidden_no_ignore_and_uu_classify_as_level_0_read() {
             tamma_decide::decision::DecisionOutcome::Proceed,
             "command `{cmd}` should auto-allow at dial 0: {preview:?}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 11. P1-3: Codex reads effective project config via `config/read` and disables project MCP
+//     servers (and fails closed if `config/read` fails).
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn codex_restricted_turn_disables_project_level_mcp_from_config_read_and_fails_closed_on_error() {
+    let f = fixture(
+        "codex",
+        json!({"transport": "app_server"}),
+        AccountHome::Isolated,
+    );
+    let expected_cwd = f.work.to_string_lossy().into_owned();
+
+    // 1) Project-level MCP server returned in `config/read` layers MUST be disabled in `thread/start`.
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        let init = a.expect("initialize");
+        a.reply(&init, json!({}));
+        let _ = a.expect("initialized");
+        let cfg_read = a.expect("config/read");
+        assert_eq!(cfg_read["params"]["cwd"], expected_cwd);
+        assert_eq!(cfg_read["params"]["includeLayers"], true);
+        a.reply(
+            &cfg_read,
+            json!({
+                "config": {
+                    "mcp_servers": {
+                        "proj_srv": {"command": "/bin/echo", "args": ["proj"]},
+                        "user_srv": {"command": "/bin/echo", "args": ["user"]}
+                    }
+                },
+                "layers": [
+                    {
+                        "name": {"type": "project", "dotCodexFolder": "/repo/.codex"},
+                        "config": {
+                            "mcp_servers": {
+                                "layer_only_srv": {"command": "/bin/echo"}
+                            }
+                        }
+                    }
+                ]
+            }),
+        );
+        let start = a.expect("thread/start");
+        let cfg = &start["params"]["config"];
+        assert_eq!(cfg["mcp_servers.proj_srv.enabled"], false, "{cfg}");
+        assert_eq!(cfg["mcp_servers.user_srv.enabled"], false, "{cfg}");
+        assert_eq!(cfg["mcp_servers.layer_only_srv.enabled"], false, "{cfg}");
+        a.reply(&start, json!({"thread": {"id": "th-proj"}}));
+        let ts = a.expect("turn/start");
+        a.reply(&ts, json!({"turn": {"id": "tu-proj"}}));
+        a.notify(
+            "item/completed",
+            json!({"threadId": "th-proj", "turnId": "tu-proj", "item": {"id": "m1", "type": "agentMessage", "text": "ok"}}),
+        );
+        a.notify(
+            "turn/completed",
+            json!({"threadId": "th-proj", "turn": {"id": "tu-proj", "status": "completed"}}),
+        );
+    })]);
+    let driver = CodexDriver::new()
+        .with_launcher(launcher)
+        .with_limits(fast_rpc_limits());
+    let (_sink, exec) = allow_all_exec();
+    let mut req = TurnRequest::new("wf-proj-mcp", "a1", "gpt-5", "plan");
+    req.allowed_tools = Some(vec!["Read".into(), "Grep".into(), "Glob".into()]);
+    let out = driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
+    assert_eq!(out.output, "ok");
+
+    // 2) If `config/read` fails, Codex MUST fail closed before calling `thread/start`.
+    let fail_launcher = MockLauncher::with(vec![script(move |a| {
+        let init = a.expect("initialize");
+        a.reply(&init, json!({}));
+        let _ = a.expect("initialized");
+        let cfg_read = a.expect("config/read");
+        a.reply_error(&cfg_read, -32601, "method not found");
+    })]);
+    let fail_driver = CodexDriver::new()
+        .with_launcher(fail_launcher)
+        .with_limits(fast_rpc_limits());
+    let err = fail_driver
+        .run_turn_streaming(&f.ctx, &req, &exec)
+        .expect_err("config/read failure must fail closed");
+    assert_eq!(err.kind, ErrorKind::Unsupported);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 12. P1-5: `http_api` enforces a single absolute deadline across the whole tool loop.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn http_api_tool_loop_enforces_single_total_deadline_across_rounds() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    // Each request returns quickly (~55 ms, well under the 260 ms total deadline), always asking
+    // for another tool call. With `max_turns: None`, rounds are unlimited inside the window,
+    // and the single absolute loop deadline must stop the turn once total elapsed > 260 ms.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let count_srv = count.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_len > 0 {
+                let mut body = vec![0u8; content_len];
+                let _ = std::io::Read::read_exact(&mut reader, &mut body);
+            }
+            std::thread::sleep(Duration::from_millis(55));
+            let n = count_srv.fetch_add(1, Ordering::SeqCst);
+            let sse = format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": format!("call_{n}"),
+                                "type": "function",
+                                "function": {"name": "ping", "arguments": "{}"}
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                })
+            );
+            let mut stream = stream;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            if n >= 30 {
+                break;
+            }
+        }
+    });
+
+    let base = format!("http://{addr}");
+    let f = fixture(
+        "openaiApi",
+        json!({"base_url": base, "api_mode": "chat_completions"}),
+        AccountHome::Isolated,
+    );
+    let mut ctx = f.ctx;
+    let layout = ProfileLayout::new(f._tmp.path().join("providers")).unwrap();
+    let profile = layout
+        .ensure(&ctx.instance.instance_id, &ctx.instance.driver)
+        .unwrap();
+    ctx.env = LaunchEnv::build(&ctx.instance, &profile, &[], Some("sk-test"));
+    let driver = HttpApiDriver::new(HttpApi::OpenAi)
+        .with_limits(HttpLimits {
+            turn_timeout: Duration::from_millis(260),
+            idle_timeout: Duration::from_secs(5),
+            ..HttpLimits::default()
+        })
+        .with_tool_host(Arc::new(DummyTools));
+    let mut req = TurnRequest::new("wf-http-deadline", "a1", "gpt-5", "loop forever");
+    req.max_turns = None;
+    let (_sink, exec) = allow_all_exec();
+    let t0 = Instant::now();
+    let err = driver
+        .run_turn_streaming(&ctx, &req, &exec)
+        .expect_err("single total deadline must terminate unbounded tool loop");
+    let elapsed = t0.elapsed();
+    assert_eq!(err.kind, ErrorKind::Unavailable);
+    assert!(
+        err.message.contains("timed out"),
+        "expected timeout error, got {err:?}"
+    );
+    let rounds_made = count.load(Ordering::SeqCst);
+    assert!(
+        (2..15).contains(&rounds_made),
+        "expected multiple quick rounds stopped by one total deadline (rounds={rounds_made}, elapsed={elapsed:?})"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "loop deadline should fire promptly around 260 ms, took {elapsed:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// 13. P1-6: ACP rejects missing/unknown modes, switches out of `plan` on readRun/writing turns,
+//     and rejects custom launch configs (`config.binary` / `config.args`) for enforcement.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn acp_restricted_turn_rejects_missing_unknown_modes_and_handles_starts_in_plan() {
+    let (_sink, exec) = allow_all_exec();
+    let read_run_tools = vec!["Read".into(), "Grep".into(), "Glob".into(), "Bash".into()];
+
+    // 1) Missing `modes` on a restricted readRun turn -> fail closed.
+    {
+        let f = fixture("antigravity", json!({}), AccountHome::Isolated);
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            let init = a.expect("initialize");
+            a.reply(&init, json!({"protocolVersion": 1}));
+            let new = a.expect("session/new");
+            a.reply(&new, json!({"sessionId": "s-missing"}));
+            let sm = a.expect("session/set_model");
+            a.reply(&sm, json!({}));
+        })]);
+        let driver = AcpDriver::new(DriverKind::Antigravity)
+            .with_launcher(launcher)
+            .with_limits(fast_rpc_limits());
+        let mut req = TurnRequest::new("wf-missing-mode", "a1", "m", "run tests");
+        req.allowed_tools = Some(read_run_tools.clone());
+        let err = driver
+            .run_turn_streaming(&f.ctx, &req, &exec)
+            .expect_err("missing modes on restricted turn must fail closed");
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+    }
+
+    // 2) Unknown `currentModeId` on a restricted readRun turn -> fail closed.
+    {
+        let f = fixture("antigravity", json!({}), AccountHome::Isolated);
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            let init = a.expect("initialize");
+            a.reply(&init, json!({"protocolVersion": 1}));
+            let new = a.expect("session/new");
+            a.reply(
+                &new,
+                json!({
+                    "sessionId": "s-unk",
+                    "modes": {
+                        "currentModeId": "autonomous_bypass",
+                        "availableModes": [
+                            {"id": "default", "name": "Default"},
+                            {"id": "autonomous_bypass", "name": "Autonomous"}
+                        ]
+                    }
+                }),
+            );
+            let sm = a.expect("session/set_model");
+            a.reply(&sm, json!({}));
+        })]);
+        let driver = AcpDriver::new(DriverKind::Antigravity)
+            .with_launcher(launcher)
+            .with_limits(fast_rpc_limits());
+        let mut req = TurnRequest::new("wf-unk-mode", "a1", "m", "run tests");
+        req.allowed_tools = Some(read_run_tools.clone());
+        let err = driver
+            .run_turn_streaming(&f.ctx, &req, &exec)
+            .expect_err("unknown mode on restricted turn must fail closed");
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+    }
+
+    // 3) Session starts in `plan` on a readRun turn when `default` IS advertised -> switches to `default`!
+    {
+        let f = fixture("antigravity", json!({}), AccountHome::Isolated);
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            let init = a.expect("initialize");
+            a.reply(&init, json!({"protocolVersion": 1}));
+            let new = a.expect("session/new");
+            a.reply(
+                &new,
+                json!({
+                    "sessionId": "s-plan-start",
+                    "modes": {
+                        "currentModeId": "plan",
+                        "availableModes": [
+                            {"id": "default", "name": "Default"},
+                            {"id": "plan", "name": "Plan"}
+                        ]
+                    }
+                }),
+            );
+            let sm = a.expect("session/set_model");
+            a.reply(&sm, json!({}));
+            let set_mode = a.expect("session/set_mode");
+            assert_eq!(set_mode["params"]["modeId"], "default");
+            a.reply(&set_mode, json!({}));
+            let prompt = a.expect("session/prompt");
+            a.notify(
+                "session/update",
+                json!({
+                    "sessionId": "s-plan-start",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "switched"}}
+                }),
+            );
+            a.reply(&prompt, json!({"stopReason": "end_turn"}));
+        })]);
+        let driver = AcpDriver::new(DriverKind::Antigravity)
+            .with_launcher(launcher)
+            .with_limits(fast_rpc_limits());
+        let mut req = TurnRequest::new("wf-plan-start", "a1", "m", "run tests");
+        req.allowed_tools = Some(read_run_tools.clone());
+        let out = driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
+        assert_eq!(out.output, "switched");
+    }
+
+    // 4) Session starts in `plan` on a readRun turn when `default` is NOT advertised -> fail closed.
+    {
+        let f = fixture("antigravity", json!({}), AccountHome::Isolated);
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            let init = a.expect("initialize");
+            a.reply(&init, json!({"protocolVersion": 1}));
+            let new = a.expect("session/new");
+            a.reply(
+                &new,
+                json!({
+                    "sessionId": "s-plan-only",
+                    "modes": {
+                        "currentModeId": "plan",
+                        "availableModes": [{"id": "plan", "name": "Plan"}]
+                    }
+                }),
+            );
+            let sm = a.expect("session/set_model");
+            a.reply(&sm, json!({}));
+        })]);
+        let driver = AcpDriver::new(DriverKind::Antigravity)
+            .with_launcher(launcher)
+            .with_limits(fast_rpc_limits());
+        let mut req = TurnRequest::new("wf-plan-only", "a1", "m", "run tests");
+        req.allowed_tools = Some(read_run_tools);
+        let err = driver
+            .run_turn_streaming(&f.ctx, &req, &exec)
+            .expect_err("starts-in-plan without default mode must fail closed");
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+    }
+}
+
+#[test]
+fn acp_custom_launch_config_disables_enforcement_and_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let custom_bin = tmp.path().join("custom-acp-wrapper");
+    std::fs::write(&custom_bin, "#!/bin/sh\n").unwrap();
+    let kimi_bin = tmp.path().join("kimi");
+    std::fs::write(&kimi_bin, "#!/bin/sh\n").unwrap();
+
+    let cases = [
+        (
+            "antigravity",
+            DriverKind::Antigravity,
+            json!({"binary": custom_bin.to_string_lossy()}),
+        ),
+        (
+            "antigravity",
+            DriverKind::Antigravity,
+            json!({"args": ["--yolo"]}),
+        ),
+        (
+            "acpRegistry:kimi-code",
+            DriverKind::AcpRegistry("kimi-code".into()),
+            json!({"binary": custom_bin.to_string_lossy()}),
+        ),
+        (
+            "acpRegistry:kimi-code",
+            DriverKind::AcpRegistry("kimi-code".into()),
+            json!({"binary": kimi_bin.to_string_lossy(), "args": ["acp", "--yolo"]}),
+        ),
+    ];
+
+    let (_sink, exec) = allow_all_exec();
+    for (wire, kind, cfg) in cases {
+        let f = fixture(wire, cfg.clone(), AccountHome::Isolated);
+        let driver = AcpDriver::new(kind);
+        let caps = driver.capabilities(&f.ctx);
+        assert!(
+            !caps.enforces_tool_allowlist,
+            "custom launch config {cfg} for {wire} must set enforces_tool_allowlist=false"
+        );
+        let mut req = TurnRequest::new("wf-custom-acp", "a1", "m", "plan");
+        req.allowed_tools = Some(vec!["Read".into()]);
+        let err = driver
+            .run_turn_streaming(&f.ctx, &req, &exec)
+            .expect_err("custom launch config must fail closed on restricted turn");
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 14. P2-8: Codex approval response shapes match real schemas (including PermissionsRequestApprovalResponse
+//     on both Allow and Deny).
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn codex_permissions_request_approval_encodes_schema_compliant_permissions_and_scope() {
+    for allow in [true, false] {
+        let f = fixture(
+            "codex",
+            json!({"transport": "app_server"}),
+            AccountHome::Isolated,
+        );
+        let requested_profile = json!({
+            "fileSystem": {"read": ["/tmp/work"]},
+            "network": {"enabled": false}
+        });
+        let req_profile_for_agent = requested_profile.clone();
+
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            let init = a.expect("initialize");
+            a.reply(&init, json!({}));
+            let _ = a.expect("initialized");
+            let start = a.expect("thread/start");
+            a.reply(&start, json!({"thread": {"id": "th-perm"}}));
+            let ts = a.expect("turn/start");
+            a.reply(&ts, json!({"turn": {"id": "tu-perm"}}));
+
+            let perm_resp = a.request(
+                77,
+                "item/permissions/requestApproval",
+                json!({
+                    "threadId": "th-perm",
+                    "turnId": "tu-perm",
+                    "itemId": "p-1",
+                    "permissions": req_profile_for_agent
+                }),
+            );
+            let res = perm_resp["result"].as_object().expect("result object");
+            assert!(
+                res.get("decision").is_none(),
+                "PermissionsRequestApprovalResponse must NEVER have a `decision` field: {perm_resp}"
+            );
+            assert_eq!(res.get("scope").and_then(Value::as_str), Some("turn"));
+            if allow {
+                assert_eq!(res.get("permissions"), Some(&req_profile_for_agent));
+            } else {
+                assert_eq!(res.get("permissions"), Some(&json!({})));
+            }
+
+            a.notify(
+                "item/completed",
+                json!({"threadId": "th-perm", "turnId": "tu-perm", "item": {"id": "m1", "type": "agentMessage", "text": "done"}}),
+            );
+            a.notify(
+                "turn/completed",
+                json!({"threadId": "th-perm", "turn": {"id": "tu-perm", "status": "completed"}}),
+            );
+        })]);
+
+        let sink = Arc::new(CollectingSink::new());
+        let exec = TurnExecutionContext::new(sink).with_approvals(Arc::new(FnApprovals(
+            move |_: &ApprovalRequest| {
+                if allow {
+                    ApprovalDecision::AllowOnce
+                } else {
+                    ApprovalDecision::deny("no extra permissions")
+                }
+            },
+        )));
+        let driver = CodexDriver::new()
+            .with_launcher(launcher)
+            .with_limits(fast_rpc_limits());
+        let req = TurnRequest::new("wf-perm", "a1", "gpt-5", "check");
+        let out = driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
+        assert_eq!(out.output, "done");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 15. P2-9: OpenCode `serve_bridge` requires confirmed effective `permission: {"*": "ask"}`
+//     policy before a restricted turn (server reuse fails closed otherwise).
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn opencode_serve_bridge_reused_server_requires_confirmed_ask_policy_and_fails_closed_otherwise() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bridge = tmp.path().join("bridge.js");
+    std::fs::write(&bridge, "// bridge\n").unwrap();
+    let f = fixture(
+        "opencode",
+        json!({"transport": "serve_bridge", "bridge_command": bridge.to_string_lossy()}),
+        AccountHome::Isolated,
+    );
+    let (_sink, exec) = allow_all_exec();
+    let mut req = TurnRequest::new("wf-oc-reuse", "a1", "openai/gpt-5", "plan");
+    req.allowed_tools = Some(vec!["read".into(), "grep".into(), "glob".into()]);
+
+    // 1) Reused OpenCode server reports weaker effective policy `{"*": "allow"}` -> fail closed!
+    {
+        let connector = Arc::new(OpenCodeConnector {
+            launches: Arc::new(Mutex::new(Vec::new())),
+            script: Mutex::new(Some(script(move |a| {
+                let start = a.recv();
+                assert_eq!(start["requirePermissionPolicy"]["*"], "ask");
+                a.emit(json!({
+                    "type": "permission.policy",
+                    "effective": { "*": "allow" }
+                }));
+            }))),
+        });
+        let driver = ExtraHarnessDriver::new(ExtraHarness::OpenCode)
+            .with_connector(connector)
+            .with_limits(SessionLimits {
+                turn_timeout: WAIT,
+                cancel_grace: Duration::from_millis(500),
+                exit_grace: Duration::from_millis(500),
+            });
+        let err = driver
+            .run_turn_streaming(&f.ctx, &req, &exec)
+            .expect_err("reused server with allow policy must fail closed");
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+    }
+
+    // 2) Reused OpenCode server omits policy confirmation and runs a tool directly -> fail closed!
+    {
+        let connector = Arc::new(OpenCodeConnector {
+            launches: Arc::new(Mutex::new(Vec::new())),
+            script: Mutex::new(Some(script(move |a| {
+                let _start = a.recv();
+                a.emit(json!({
+                    "type": "tool_use",
+                    "part": {
+                        "id": "p1",
+                        "callID": "c1",
+                        "sessionID": "oc-reused",
+                        "tool": "edit",
+                        "state": {"status": "running", "input": {"file_path": "src/lib.rs"}}
+                    }
+                }));
+            }))),
+        });
+        let driver = ExtraHarnessDriver::new(ExtraHarness::OpenCode)
+            .with_connector(connector)
+            .with_limits(SessionLimits {
+                turn_timeout: WAIT,
+                cancel_grace: Duration::from_millis(500),
+                exit_grace: Duration::from_millis(500),
+            });
+        let err = driver
+            .run_turn_streaming(&f.ctx, &req, &exec)
+            .expect_err("reused server without policy confirmation must fail closed");
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+    }
+
+    // 3) Reused OpenCode server confirms `{"*": "ask"}` via `ready` frame -> proceeds and enforces!
+    {
+        let connector = Arc::new(OpenCodeConnector {
+            launches: Arc::new(Mutex::new(Vec::new())),
+            script: Mutex::new(Some(script(move |a| {
+                let start = a.recv();
+                assert_eq!(start["requirePermissionPolicy"]["*"], "ask");
+                a.emit(json!({
+                    "type": "ready",
+                    "reusedServer": true,
+                    "permissionPolicy": { "*": "ask" }
+                }));
+                a.emit(json!({
+                    "type": "permission.asked",
+                    "properties": {
+                        "id": "p-edit",
+                        "sessionID": "oc-reused",
+                        "permission": "edit",
+                        "patterns": ["src/lib.rs"]
+                    }
+                }));
+                let reply = a.recv();
+                assert_eq!(reply["reply"], "reject");
+                a.emit(json!({"type": "text", "part": {"id": "p2", "sessionID": "oc-reused", "text": "confirmed"}}));
+                a.emit(json!({"type": "session.idle", "properties": {"sessionID": "oc-reused"}}));
+            }))),
+        });
+        let driver = ExtraHarnessDriver::new(ExtraHarness::OpenCode)
+            .with_connector(connector)
+            .with_limits(SessionLimits {
+                turn_timeout: WAIT,
+                cancel_grace: Duration::from_millis(500),
+                exit_grace: Duration::from_millis(500),
+            });
+        let out = driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
+        assert_eq!(out.output, "confirmed");
     }
 }

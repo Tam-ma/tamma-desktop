@@ -1231,6 +1231,57 @@ impl<F: Fn(TurnEvent) + Send + Sync> TurnEventSink for FnSink<F> {
 }
 
 /// Decides tool approvals for a session.
+/// Atomic single-winner gate coordinating the caller's `approval_timeout` and a held-call
+/// decision worker so a timeout and a person acceptance can never disagree.
+#[derive(Debug, Default)]
+pub struct ApprovalGate {
+    /// 0 = pending, 1 = worker claimed commit, 2 = caller timed out.
+    state: std::sync::atomic::AtomicU8,
+}
+
+impl ApprovalGate {
+    const PENDING: u8 = 0;
+    const WORKER_WON: u8 = 1;
+    const TIMED_OUT: u8 = 2;
+
+    pub fn new() -> Self {
+        Self {
+            state: std::sync::atomic::AtomicU8::new(Self::PENDING),
+        }
+    }
+
+    pub fn is_timed_out(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::TIMED_OUT
+    }
+
+    /// Atomically claims the terminal commit for the decision worker (called inside the single
+    /// commit transaction before recording `Proceed`). Returns `false` if the caller already
+    /// timed out.
+    pub fn try_claim_worker(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::PENDING,
+                Self::WORKER_WON,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Atomically claims timeout for the caller. Returns `false` if the worker already won
+    /// `PENDING -> WORKER_WON`, in which case the caller should receive the committed decision.
+    pub fn try_claim_timeout(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::PENDING,
+                Self::TIMED_OUT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
 pub trait ApprovalHandler: Send + Sync {
     fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision;
     /// [`Self::decide`], and whether the call it allows may change something. A handler that
@@ -1242,20 +1293,51 @@ pub trait ApprovalHandler: Send + Sync {
         (decision, may_change)
     }
 
+    /// Optional live [`crate::approvals::ReadPolicy`] and scope root used by
+    /// [`crate::tool_allowlist::decide`] so a Codex `shell` call is classified at most once under
+    /// the real step policy and reused without re-walking the filesystem.
+    fn allowlist_read_policy(
+        &self,
+        _req: &ApprovalRequest,
+    ) -> Option<(crate::approvals::ReadPolicy, Option<std::path::PathBuf>)> {
+        None
+    }
+
+    /// [`Self::decide_judged`] carrying the shared allowlist gate deadline and optional
+    /// pre-classification computed at gate entry.
+    fn decide_judged_with_gate_ctx(
+        &self,
+        req: &ApprovalRequest,
+        _gate_ctx: &crate::tool_allowlist::AllowlistGateContext,
+    ) -> (ApprovalDecision, bool) {
+        self.decide_judged(req)
+    }
+
     /// Decides a tool call that fell outside the turn's `allowed_tools` allowlist.
     ///
     /// Fails closed by default with a clear denial reason so the model can carry on.
-    /// Orchestrator-backed handlers override this to consult the rules engine (< 100 ms,
-    /// no model call) to allow, deny, or escalate to the person. `cancelled` becomes `true`
-    /// if the caller's approval timeout expires so any waiting escalation worker cancels and
-    /// closes its bookmark cleanly.
+    /// Orchestrator-backed handlers override this to consult the rules engine (<= 100 ms,
+    /// no model call) to allow, deny, or escalate to the person. `gate` coordinates
+    /// cancellation/timeout atomically with the worker's terminal commit transaction.
     fn decide_outside_allowlist(
         &self,
         _req: &ApprovalRequest,
         violation: &crate::tool_allowlist::AllowlistViolation,
-        _cancelled: &AtomicBool,
+        _gate: &ApprovalGate,
     ) -> (ApprovalDecision, bool) {
         (ApprovalDecision::deny(violation.denial_message()), false)
+    }
+
+    /// [`Self::decide_outside_allowlist`] carrying the shared allowlist gate deadline and
+    /// optional pre-classification computed at gate entry.
+    fn decide_outside_allowlist_with_gate_ctx(
+        &self,
+        req: &ApprovalRequest,
+        violation: &crate::tool_allowlist::AllowlistViolation,
+        gate: &ApprovalGate,
+        _gate_ctx: &crate::tool_allowlist::AllowlistGateContext,
+    ) -> (ApprovalDecision, bool) {
+        self.decide_outside_allowlist(req, violation, gate)
     }
 }
 
@@ -1902,8 +1984,23 @@ impl TurnExecutionContext {
         self.steer.as_ref()?.lock().ok()?.try_recv().ok()
     }
 
+    /// Live read policy and scope root from the attached handler (used by `tool_allowlist::decide`
+    /// to classify once and reuse under one shared 100 ms deadline).
+    pub fn allowlist_read_policy(
+        &self,
+        req: &ApprovalRequest,
+    ) -> Option<(crate::approvals::ReadPolicy, Option<std::path::PathBuf>)> {
+        self.approvals.as_ref()?.allowlist_read_policy(req)
+    }
+
     /// Asks the attached handler (or fails closed), bounded by `approval_timeout`.
     pub fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision {
+        self.decide_within(req, self.approval_timeout)
+    }
+
+    /// Asks the attached handler (or fails closed), bounded by `timeout` (clamped by
+    /// `self.approval_timeout`).
+    pub fn decide_within(&self, req: &ApprovalRequest, timeout: Duration) -> ApprovalDecision {
         let Some(handler) = self.approvals.clone() else {
             return DenyAllApprovals.decide(req);
         };
@@ -1911,6 +2008,31 @@ impl TurnExecutionContext {
         let owned = req.clone();
         std::thread::spawn(move || {
             let _ = tx.send(handler.decide_judged(&owned));
+        });
+        let bound = timeout.min(self.approval_timeout);
+        let (decision, may_change) = rx
+            .recv_timeout(bound)
+            .unwrap_or_else(|_| (ApprovalDecision::deny("approval timed out"), false));
+        if decision.is_allow() && may_change {
+            self.side_effects_allowed.store(true, Ordering::Relaxed);
+        }
+        decision
+    }
+
+    /// [`Self::decide`] carrying the allowlist gate's shared deadline and pre-classification.
+    pub fn decide_with_gate_ctx(
+        &self,
+        req: &ApprovalRequest,
+        gate_ctx: &crate::tool_allowlist::AllowlistGateContext,
+    ) -> ApprovalDecision {
+        let Some(handler) = self.approvals.clone() else {
+            return DenyAllApprovals.decide(req);
+        };
+        let (tx, rx) = mpsc::channel();
+        let owned = req.clone();
+        let owned_ctx = gate_ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(handler.decide_judged_with_gate_ctx(&owned, &owned_ctx));
         });
         let (decision, may_change) = rx
             .recv_timeout(self.approval_timeout)
@@ -1929,30 +2051,53 @@ impl TurnExecutionContext {
         req: &ApprovalRequest,
         violation: &crate::tool_allowlist::AllowlistViolation,
     ) -> ApprovalDecision {
+        let gate_ctx = crate::tool_allowlist::AllowlistGateContext::start();
+        self.decide_outside_allowlist_with_gate_ctx(req, violation, &gate_ctx)
+    }
+
+    /// [`Self::decide_outside_allowlist`] carrying the allowlist gate's shared deadline and
+    /// pre-classification.
+    pub fn decide_outside_allowlist_with_gate_ctx(
+        &self,
+        req: &ApprovalRequest,
+        violation: &crate::tool_allowlist::AllowlistViolation,
+        gate_ctx: &crate::tool_allowlist::AllowlistGateContext,
+    ) -> ApprovalDecision {
         let Some(handler) = self.approvals.clone() else {
             return ApprovalDecision::deny(violation.denial_message());
         };
         let (tx, rx) = mpsc::channel();
         let owned_req = req.clone();
         let owned_violation = violation.clone();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let worker_cancelled = Arc::clone(&cancelled);
+        let owned_ctx = gate_ctx.clone();
+        let gate = Arc::new(ApprovalGate::new());
+        let worker_gate = Arc::clone(&gate);
         let handle = std::thread::spawn(move || {
-            let _ = tx.send(handler.decide_outside_allowlist(
+            let _ = tx.send(handler.decide_outside_allowlist_with_gate_ctx(
                 &owned_req,
                 &owned_violation,
-                &worker_cancelled,
+                &worker_gate,
+                &owned_ctx,
             ));
         });
         let (decision, may_change) = match rx.recv_timeout(self.approval_timeout) {
             Ok(res) => res,
             Err(_) => {
-                cancelled.store(true, Ordering::Release);
-                // Give the worker a short grace window to observe cancellation and close any
-                // escalated bookmark before returning so a late acceptance cannot proceed.
-                let _ = rx.recv_timeout(Duration::from_millis(250));
-                drop(handle);
-                (ApprovalDecision::deny("approval timed out"), false)
+                if gate.try_claim_timeout() {
+                    // Caller won the atomic terminal transition: the worker can never commit
+                    // `Proceed`. Wait briefly so it observes timeout and closes its bookmark.
+                    let _ = rx.recv_timeout(Duration::from_millis(250));
+                    drop(handle);
+                    (ApprovalDecision::deny("approval timed out"), false)
+                } else {
+                    // Worker already claimed `WORKER_WON` inside its commit transaction; wait
+                    // for its committed decision so caller and audit log stay 100% consistent.
+                    let res = rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap_or_else(|_| (ApprovalDecision::deny("approval timed out"), false));
+                    drop(handle);
+                    res
+                }
             }
         };
         if decision.is_allow() && may_change {

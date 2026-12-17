@@ -365,7 +365,7 @@ impl tamma_providers::driver::ApprovalHandler for EscalatingHeldHandler {
         &self,
         _req: &tamma_providers::driver::ApprovalRequest,
         violation: &tamma_providers::tool_allowlist::AllowlistViolation,
-        cancelled: &std::sync::atomic::AtomicBool,
+        gate: &tamma_providers::driver::ApprovalGate,
     ) -> (tamma_providers::driver::ApprovalDecision, bool) {
         let call = HeldToolCall {
             step: "plan",
@@ -378,11 +378,12 @@ impl tamma_providers::driver::ApprovalHandler for EscalatingHeldHandler {
             card: None,
             started_at: Some(Instant::now()),
         };
-        match self
-            .wf
-            .authorize_held_tool_call(Some(&self.row), &call, || {
-                cancelled.load(std::sync::atomic::Ordering::Acquire)
-            }) {
+        match self.wf.authorize_held_tool_call_with_commit(
+            Some(&self.row),
+            &call,
+            || gate.is_timed_out(),
+            || gate.try_claim_worker(),
+        ) {
             Ok(HeldToolDecision::Allow { .. }) => {
                 (tamma_providers::driver::ApprovalDecision::AllowOnce, true)
             }
@@ -474,4 +475,169 @@ fn held_tool_call_timeout_cancels_worker_and_closes_bookmark_preventing_late_acc
         proceeded.is_empty(),
         "timed-out escalation must never record Proceed: {proceeded:?}"
     );
+}
+
+#[test]
+fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
+    use std::sync::Barrier;
+
+    // Part 1: Deterministic barrier test proving the exact race window is closed:
+    // the person accepts the task, AND the caller claims timeout BEFORE the worker's single
+    // commit transaction calls `try_claim_worker`. The worker MUST NOT record `Proceed`.
+    {
+        let h = Harness::new();
+        let wf = Arc::new(h.open());
+        wf.governance_dial_set(json!({"value": 75}), "local:test")
+            .unwrap();
+        let row = start_running_workflow(&h, &wf);
+        let gate = Arc::new(tamma_providers::driver::ApprovalGate::new());
+        let entered_commit = Arc::new(Barrier::new(2));
+        let proceed_commit = Arc::new(Barrier::new(2));
+
+        let wf_worker = Arc::clone(&wf);
+        let row_worker = row.clone();
+        let gate_worker = Arc::clone(&gate);
+        let entered_w = Arc::clone(&entered_commit);
+        let proceed_w = Arc::clone(&proceed_commit);
+        let worker = std::thread::spawn(move || {
+            let call = HeldToolCall {
+                step: "plan",
+                tool_call: "Bash",
+                action_key: "shell.run.local",
+                level: Some(85),
+                hard_refusal: None,
+                role_denied: None,
+                title: "Run this project command?",
+                card: None,
+                started_at: Some(Instant::now()),
+            };
+            wf_worker
+                .authorize_held_tool_call_with_commit(
+                    Some(&row_worker),
+                    &call,
+                    || false, // Simulate race: pre-check saw not cancelled before timeout claimed!
+                    || {
+                        // Signal main thread right inside the commit transaction, wait for main
+                        // thread to claim timeout, then try to claim worker commit.
+                        entered_w.wait();
+                        proceed_w.wait();
+                        gate_worker.try_claim_worker()
+                    },
+                )
+                .unwrap()
+        });
+
+        // Wait for the escalation task, accept it as the person.
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let task = loop {
+            let inbox = wf
+                .task_inbox(json!({"workflow_id": row.workflow_id}))
+                .unwrap();
+            if let Some(t) = inbox["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["action_key"] == "shell.run.local")
+            {
+                break t.clone();
+            }
+            assert!(Instant::now() < deadline, "escalation task never appeared");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        respond(&wf, &task, "accept", json!({}));
+
+        // Worker has now read the accepted bookmark and entered its commit transaction.
+        entered_commit.wait();
+        // Caller wins timeout right before `try_claim_worker`.
+        assert!(gate.try_claim_timeout());
+        proceed_commit.wait();
+
+        let worker_decision = worker.join().unwrap();
+        assert!(
+            matches!(worker_decision, HeldToolDecision::Deny { .. }),
+            "worker must return Deny when caller won timeout inside commit tx: {worker_decision:?}"
+        );
+        let proceeded: Vec<_> = h
+            .events_of(DECISION_MADE_EVENT)
+            .into_iter()
+            .filter(|e| e["outsideAllowlist"] == true && e["outcome"] == "proceed")
+            .collect();
+        assert!(
+            proceeded.is_empty(),
+            "must NEVER record Proceed when timeout won the atomic gate: {proceeded:?}"
+        );
+    }
+
+    // Part 2: 12 concurrent accept-vs-timeout stress iterations through `TurnExecutionContext`:
+    // caller decision and committed `DECISION.AUDIT.MADE` (`outcome == "proceed"`) must ALWAYS agree.
+    for iter in 0..12u64 {
+        let h = Harness::new();
+        let wf = Arc::new(h.open());
+        wf.governance_dial_set(json!({"value": 75}), "local:test")
+            .unwrap();
+        let row = start_running_workflow(&h, &wf);
+        let timeout_ms = 25 + (iter % 5) * 10;
+        let exec = tamma_providers::driver::TurnExecutionContext::default()
+            .with_approval_timeout(std::time::Duration::from_millis(timeout_ms))
+            .with_approvals(Arc::new(EscalatingHeldHandler {
+                wf: Arc::clone(&wf),
+                row: row.clone(),
+            }));
+
+        let wf_accepter = Arc::clone(&wf);
+        let wf_id = row.workflow_id.clone();
+        let accepter = std::thread::spawn(move || {
+            let deadline = Instant::now() + std::time::Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Ok(inbox) = wf_accepter.task_inbox(json!({"workflow_id": wf_id})) {
+                    if let Some(t) = inbox["tasks"]
+                        .as_array()
+                        .and_then(|arr| arr.iter().find(|t| t["action_key"] == "shell.run.local"))
+                    {
+                        let _ = wf_accepter.task_respond(
+                            json!({
+                                "task_id": t["task_id"],
+                                "kind": "action",
+                                "response": { "decision": "accept" },
+                            }),
+                            "local:user",
+                        );
+                        return;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+
+        let req = tamma_providers::driver::ApprovalRequest {
+            request_id: format!("r-race-{iter}"),
+            tool_name: "Bash".into(),
+            input: json!({"command": "echo race"}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
+        };
+        let violation = tamma_providers::tool_allowlist::AllowlistViolation {
+            tool_name: "Bash".into(),
+            category: tamma_providers::tool_allowlist::ToolCategory::Shell,
+            allowed_tools: vec!["Read".into()],
+        };
+        let decision = exec.decide_outside_allowlist(&req, &violation);
+        let _ = accepter.join();
+        // Give any finishing worker thread a moment to settle before inspecting SQLite.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let proceeded: Vec<_> = h
+            .events_of(DECISION_MADE_EVENT)
+            .into_iter()
+            .filter(|e| e["outsideAllowlist"] == true && e["outcome"] == "proceed")
+            .collect();
+        assert_eq!(
+            decision.is_allow(),
+            proceeded.len() == 1,
+            "iter {iter}: caller allowed={} but Proceed audit count={}: {proceeded:?}",
+            decision.is_allow(),
+            proceeded.len(),
+        );
+    }
 }
