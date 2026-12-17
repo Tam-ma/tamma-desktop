@@ -30,6 +30,8 @@ use tamma_providers::hub::{TurnSpec, RESTRICTIONS_UNENFORCED};
 use tamma_providers::ProviderHub;
 use zeroize::Zeroizing;
 
+mod file_issue;
+pub(crate) use file_issue::deferred_issue;
 mod triage;
 
 /// Whether the work's project has a git remote to push to. A project git cannot read, or a
@@ -1447,6 +1449,7 @@ impl ExactCallExecutor for DaemonExecutor {
                 }
             }
             ExactCall::McpTool { .. } => CallOutcome::blocked("mcp_tool.not_approved"),
+            ExactCall::FileIssue(f) => return self.file_issue(ctx, f),
         };
         // A delivery action reported `denied` leaves the review standing: the run's fallback
         // (the local merge) delivers that same reviewed change.
@@ -4471,6 +4474,7 @@ mod tests {
             .expect("workflow drive completes after child wait is answered");
     }
     mod check_results;
+    mod file_issue_run;
     mod full_cycle_tools;
     mod probe816;
     mod sec816_gap;

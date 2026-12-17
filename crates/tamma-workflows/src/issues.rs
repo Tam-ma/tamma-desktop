@@ -342,6 +342,15 @@ pub struct Issue {
     pub source_alert: Option<AlertRef>,
 }
 
+/// An issue found by its exact title: its reference, number and web page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundIssue {
+    pub reference: String,
+    pub number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
 /// One sub-issue of an issue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildRef {
@@ -987,6 +996,18 @@ pub trait IssueTracker: Send + Sync + Debug {
     ) -> std::result::Result<Issue, PortError> {
         Err(cannot_yet("create issues"))
     }
+    /// The open issue in `tracker` carrying `label` whose body holds `marker` and that the
+    /// project's own tracker account filed (how a filed deferral is reused; see
+    /// [`crate::deferred_issue::marker`]), if there is one. Every page is read.
+    fn find_own_marked(
+        &self,
+        _ctx: &IssueContext,
+        _tracker: Tracker,
+        _label: &str,
+        _marker: &str,
+    ) -> std::result::Result<Option<FoundIssue>, PortError> {
+        Err(cannot_yet("look up filed issues"))
+    }
     /// Open candidates in `tracker` for `query`. A backend may narrow the list on the server
     /// as an optimisation, but never decides readiness itself: the router applies the rules.
     fn find(
@@ -1107,6 +1128,8 @@ pub struct RecordingIssues {
     alerts: Mutex<Vec<AlertSummary>>,
     unserved: Mutex<BTreeSet<Tracker>>,
     find_error: Mutex<Option<String>>,
+    /// The stable reason `find_error` carries (`None`: a plain failure).
+    find_error_reason: Mutex<Option<String>>,
     github_origin: Mutex<bool>,
 }
 
@@ -1150,6 +1173,14 @@ impl RecordingIssues {
     /// Makes every `find` and `find_alerts` fail with `message` (or work again with `None`).
     pub fn fail_finds(&self, message: Option<&str>) {
         *lock(&self.find_error) = message.map(str::to_owned);
+        *lock(&self.find_error_reason) = None;
+    }
+
+    /// Makes every lookup fail as a tracker does with the stable `reason` (for example
+    /// `CONNECTOR.ACCOUNT.NOT_FOUND`) and `message`.
+    pub fn fail_finds_as(&self, reason: &str, message: &str) {
+        *lock(&self.find_error) = Some(message.to_owned());
+        *lock(&self.find_error_reason) = Some(reason.to_owned());
     }
 
     pub fn updates(&self) -> Vec<RecordedUpdate> {
@@ -1191,13 +1222,42 @@ impl RecordingIssues {
 
     fn find_failure(&self) -> std::result::Result<(), PortError> {
         match lock(&self.find_error).clone() {
-            Some(message) => Err(PortError::fatal(message)),
+            Some(message) => Err(PortError {
+                reason: lock(&self.find_error_reason).clone(),
+                ..PortError::fatal(message)
+            }),
             None => Ok(()),
         }
     }
 }
 
 impl IssueTracker for RecordingIssues {
+    /// Every issue here stands for one filed by the project's own account.
+    fn find_own_marked(
+        &self,
+        _: &IssueContext,
+        tracker: Tracker,
+        label: &str,
+        marker: &str,
+    ) -> std::result::Result<Option<FoundIssue>, PortError> {
+        self.find_failure()?;
+        Ok(lock(&self.issues)
+            .iter()
+            .find(|i| {
+                i.tracker == tracker
+                    && i.state == "open"
+                    && i.body.contains(marker)
+                    && i.labels.iter().any(|l| l == label)
+            })
+            .and_then(|i| {
+                Some(FoundIssue {
+                    reference: i.reference.clone(),
+                    number: i.reference.rsplit(['#', '-']).next()?.parse().ok()?,
+                    url: Some(i.url.clone()).filter(|u| !u.is_empty()),
+                })
+            }))
+    }
+
     fn serves(&self, _: &IssueContext, tracker: Tracker) -> bool {
         !lock(&self.unserved).contains(&tracker)
     }

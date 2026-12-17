@@ -33,6 +33,9 @@ pub fn start_request(context: RunContext, client_request_id: &str) -> StartRunRe
         client_request_id: Some(client_request_id.to_owned()),
         protocol_version: Some(PROTOCOL_VERSION_V2.to_owned()),
         run_context: Some(context),
+        // Requirements runs defer no review findings, so they file no issues.
+        capabilities: None,
+        follow_up_of: None,
     }
 }
 

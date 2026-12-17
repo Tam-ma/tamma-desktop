@@ -101,6 +101,8 @@ pub struct CallOutcome {
     /// When unset, the driver derives it from `status` and `note` (see
     /// [`derive_action_outcome`]).
     pub action_outcome: Option<ActionOutcome>,
+    /// `file_issue`: the issue filed or reused.
+    pub filed_issue: Option<crate::protocol::FiledIssue>,
 }
 
 impl CallOutcome {
@@ -222,7 +224,11 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
     let mut documents = Vec::new();
     let (mut tests, mut lint, mut review, mut changed) = (None, None, None, None);
     let mut notes: Vec<String> = Vec::new();
+    let mut filed_issue = None;
     for o in outcomes {
+        if o.status == CallStatus::Succeeded {
+            filed_issue = o.filed_issue.clone().or(filed_issue);
+        }
         let s = match o.status {
             CallStatus::Succeeded => ReceiptStatus::Succeeded,
             CallStatus::NeedsRevision => ReceiptStatus::NeedsRevision,
@@ -276,6 +282,7 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
         debug: None,
         coding: None,
         review_issues: None,
+        filed_issue,
     }
 }
 
@@ -999,6 +1006,7 @@ impl RemoteRunDriver {
             debug: None,
             coding: None,
             review_issues: None,
+            filed_issue: None,
         })
     }
 
@@ -1049,6 +1057,11 @@ impl RemoteRunDriver {
                     }
                     _ if o.action_outcome.is_some() && is_delivery_action(&stage_id) => {
                         Some(stage_id.as_str())
+                    }
+                    // `file_issue` reports its own outcome (done, needs_approval, denied); a
+                    // client that cannot file says `blocked` with the note `unsupported`.
+                    ExactCall::FileIssue(_) if o.action_outcome.is_some() => {
+                        Some(crate::protocol::file_issue::ACTION_KEY)
                     }
                     _ => None,
                 };

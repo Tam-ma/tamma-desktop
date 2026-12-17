@@ -961,6 +961,7 @@ impl Workflows {
             crate::open_points::check_answer(tx, &task.bookmark_id, principal)?;
             crate::asked::check_answer(tx, &task.bookmark_id, principal)?;
             crate::deps::check_human_answer(tx, &task.bookmark_id, principal)?;
+            crate::deferred_issue::check_person_answer(tx, &task.bookmark_id, principal)?;
             let bookmark = get_bookmark(tx, &task.bookmark_id)?;
             let not_done = bookmark.as_ref().filter(|bm| {
                 bm.gate == "user_escalation" && bm.subject_id == crate::done_gates::NOT_DONE

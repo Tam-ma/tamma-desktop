@@ -2936,7 +2936,8 @@ traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = 
 app      = "tracker"
 verb     = ["write"]
 where    = ["remote"]
-aliases  = ["effect:git.issue.create", "effect:tracker.work-item.create", "tool:issue.create"]
+aliases  = ["effect:git.issue.create", "effect:tracker.work-item.create", "tool:issue.create", "file_issue"]
+note     = "`file_issue` is the Tamma AI file_issue step (Tam-ma/tamma #745): filing a deferred review finding as a known-issue or tech-debt issue. Same risk as any new issue; at a dial below 65 the cell asks the person (approve or skip)."
 
 [[action]]
 id       = "tracker.iteration.create"
