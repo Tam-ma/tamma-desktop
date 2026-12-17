@@ -253,6 +253,7 @@ pub trait RequirementsBackend: Send + Sync + std::fmt::Debug {
     ) -> Result<Advance>;
     fn respond(
         &self,
+        run_id: &str,
         token: &str,
         wait_id: &str,
         choice: &str,
@@ -323,15 +324,18 @@ impl RequirementsBackend for LocalBackend {
 
     fn respond(
         &self,
+        _run_id: &str,
         token: &str,
         wait_id: &str,
         choice: &str,
-        _answered_by: Option<&str>,
+        answered_by: Option<&str>,
         _now_ms: i64,
     ) -> Result<Advance> {
         let state = Self::load(token)?;
         match &state.pending {
-            Some(w) if w.wait_id == wait_id => Self::advance(state.apply_human(Some(choice))),
+            Some(w) if w.wait_id == wait_id => {
+                Self::advance(state.apply_human_by(Some(choice), answered_by))
+            }
             _ => Self::advance(state),
         }
     }

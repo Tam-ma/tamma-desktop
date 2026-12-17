@@ -39,6 +39,17 @@ pub fn start_request(context: RunContext, client_request_id: &str) -> StartRunRe
     }
 }
 
+/// Builds the idempotency key for `POST /v1/workflows/respond`, scoped to `run_id` so two
+/// runs whose waits share a per-run wait id (such as `wait-approve-1`) never collide.
+pub fn respond_client_request_id(run_id: &str, wait_id: &str, choice: &str) -> String {
+    let direct = format!("{run_id}:{wait_id}:{choice}");
+    if direct.len() <= 128 {
+        return direct;
+    }
+    let digest = crate::device::sha256_hex(format!("{run_id}\0{wait_id}\0{choice}").as_bytes());
+    format!("req-respond-{}", &digest[..32])
+}
+
 impl BrainService {
     /// Whether a requirements run can start on the server now (Tamma AI on, signed in, this
     /// device registered, the notice accepted) on the full Brain: Lite does not serve
@@ -97,6 +108,7 @@ impl BrainService {
     /// `POST /v1/workflows/respond` with the choice and approver only (the answers stay here).
     pub async fn requirements_respond(
         &self,
+        run_id: &str,
         run_token: &str,
         wait_id: &str,
         choice: &str,
@@ -109,7 +121,7 @@ impl BrainService {
             answer: None,
             answered_by,
             resume_state: None,
-            client_request_id: Some(format!("{wait_id}:{choice}")),
+            client_request_id: Some(respond_client_request_id(run_id, wait_id, choice)),
         };
         self.check_can_continue(Some(run_token))?;
         self.client()?.respond(&req).await
@@ -258,5 +270,21 @@ mod tests {
         .unwrap();
         assert_eq!(active.runs[0].round, 2);
         assert_eq!(active.runs[0].wait.as_ref().unwrap().questions.len(), 1);
+    }
+
+    #[test]
+    fn respond_client_request_id_includes_run_id_and_stays_within_limit() {
+        let a = respond_client_request_id("run-1", "wait-approve-1", "approve");
+        let b = respond_client_request_id("run-2", "wait-approve-1", "approve");
+        assert_ne!(a, b);
+        assert_eq!(a, "run-1:wait-approve-1:approve");
+        assert_eq!(b, "run-2:wait-approve-1:approve");
+
+        let long = respond_client_request_id(&"r".repeat(120), "wait-approve-1", "approve");
+        assert!(long.len() <= 128, "len={}", long.len());
+        assert_ne!(
+            long,
+            respond_client_request_id(&"s".repeat(120), "wait-approve-1", "approve")
+        );
     }
 }

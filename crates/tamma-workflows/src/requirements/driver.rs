@@ -508,6 +508,22 @@ fn approval_safety_check<'a>(
         .ok_or(ApprovalBlock::NoActionKey)
 }
 
+/// Ordering key for comparing which of two resolved action thresholds is stricter:
+/// disabled/unknown beats enabled, `always_escalate` beats non-escalating, and a higher
+/// `min_autonomy` beats a lower one.
+fn threshold_strictness(t: &crate::governance::ResolvedThreshold) -> (bool, bool, u8) {
+    (!t.enabled, t.always_escalate, t.min_autonomy)
+}
+
+fn same_action_key(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let matrix = tamma_decide::matrix::shipped_matrix();
+    matrix.canonical_action_id(a).is_some()
+        && matrix.canonical_action_id(a) == matrix.canonical_action_id(b)
+}
+
 /// Evaluates whether a requirements approval wait may be approved automatically or by the
 /// orchestrator. Applies [`approval_safety_check`] and enforces `doc.accept.acceptance_criteria`
 /// as the minimum level: if Brain names a different action key, the stricter of the two levels
@@ -517,6 +533,16 @@ fn evaluate_approval_policy(
     row: &RequirementsRunRow,
     data: &store::LocalData,
     wait: &super::ReqWait,
+) -> Result<std::result::Result<bool, ApprovalBlock>> {
+    evaluate_approval_policy_with_warn(tx, row, data, wait, true)
+}
+
+fn evaluate_approval_policy_with_warn(
+    tx: &Connection,
+    row: &RequirementsRunRow,
+    data: &store::LocalData,
+    wait: &super::ReqWait,
+    emit_mismatch: bool,
 ) -> Result<std::result::Result<bool, ApprovalBlock>> {
     let key = match approval_safety_check(row, data, wait) {
         Ok(k) => k,
@@ -530,27 +556,29 @@ fn evaluate_approval_policy(
             && base.automated));
     }
     let other = crate::policy::decide(tx, key)?;
-    tracing::warn!(
-        run_id = %row.run_id,
-        wait_id = %wait.wait_id,
-        action_key = key,
-        expected = policy::APPROVE_ACTION_KEY,
-        action_min_autonomy = other.min_autonomy,
-        expected_min_autonomy = base.min_autonomy,
-        "requirements approval wait named an unexpected action key; applying the stricter level"
-    );
-    event(
-        tx,
-        "REQUIREMENTS.APPROVE.ACTION_KEY_MISMATCH",
-        row,
-        json!({
-            "waitId": wait.wait_id,
-            "actionKey": key,
-            "expectedActionKey": policy::APPROVE_ACTION_KEY,
-            "actionMinAutonomy": other.min_autonomy,
-            "expectedMinAutonomy": base.min_autonomy,
-        }),
-    )?;
+    if emit_mismatch {
+        tracing::warn!(
+            run_id = %row.run_id,
+            wait_id = %wait.wait_id,
+            action_key = key,
+            expected = policy::APPROVE_ACTION_KEY,
+            action_min_autonomy = other.min_autonomy,
+            expected_min_autonomy = base.min_autonomy,
+            "requirements approval wait named an unexpected action key; applying the stricter level"
+        );
+        event(
+            tx,
+            "REQUIREMENTS.APPROVE.ACTION_KEY_MISMATCH",
+            row,
+            json!({
+                "waitId": wait.wait_id,
+                "actionKey": key,
+                "expectedActionKey": policy::APPROVE_ACTION_KEY,
+                "actionMinAutonomy": other.min_autonomy,
+                "expectedMinAutonomy": base.min_autonomy,
+            }),
+        )?;
+    }
     let allowed = !base.always_escalate
         && !other.always_escalate
         && base.decision == crate::governance::Decision::Automated
@@ -1102,7 +1130,9 @@ impl Workflows {
                     let choice = row.pending_choice.as_deref().unwrap_or_default();
                     // A replay after a restart answers as of when the person answered.
                     let at = row.choice_at_ms.unwrap_or(now_ms);
+                    let respond_run_id = row.remote_run_id.as_deref().unwrap_or(&row.run_id);
                     backend.respond(
+                        respond_run_id,
                         &token,
                         wait_id.unwrap_or_default(),
                         choice,
@@ -1506,9 +1536,9 @@ impl Workflows {
                         let reason = match (prev_phase.as_str(), prev_stage.as_str()) {
                             (phase::RESPOND, ASK) if choice.as_deref() == Some(policy::CHOICE_PROCEED) => {
                                 if row.answered_by.as_deref() == Some("person") {
-                                    Some("user_skipped")
+                                    Some(policy::REASON_USER_SKIPPED)
                                 } else {
-                                    Some("skipped_not_by_person")
+                                    Some(policy::REASON_SKIPPED_NOT_BY_PERSON)
                                 }
                             }
                             (phase::STEP, ASSESS) if clarify_or_escalate && row.round >= row.max_rounds => Some("round_cap"),
@@ -2428,9 +2458,45 @@ impl Workflows {
                     r.round = a.round;
                     let mut data = store::data(tx, &row.run_id)?;
                     let mut data_changed = false;
+                    let mut key_mismatch: Option<(String, String, String, String, u8, u8)> = None;
                     if let Some(existing) = r.wait.as_mut() {
-                        if existing.action_key.is_none() && w.action_key.is_some() {
-                            existing.action_key.clone_from(&w.action_key);
+                        let cached = existing
+                            .action_key
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|k| !k.is_empty())
+                            .map(str::to_owned);
+                        let refreshed = w
+                            .action_key
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|k| !k.is_empty())
+                            .map(str::to_owned);
+                        match (cached, refreshed) {
+                            (None, Some(rk)) => {
+                                existing.action_key = Some(rk);
+                            }
+                            (Some(ek), Some(rk)) if !same_action_key(&ek, &rk) => {
+                                let cached_t = crate::policy::decide(tx, &ek)?;
+                                let refreshed_t = crate::policy::decide(tx, &rk)?;
+                                let chosen = if threshold_strictness(&refreshed_t)
+                                    > threshold_strictness(&cached_t)
+                                {
+                                    existing.action_key = Some(rk.clone());
+                                    rk.clone()
+                                } else {
+                                    ek.clone()
+                                };
+                                key_mismatch = Some((
+                                    existing.wait_id.clone(),
+                                    ek,
+                                    rk,
+                                    chosen,
+                                    cached_t.min_autonomy,
+                                    refreshed_t.min_autonomy,
+                                ));
+                            }
+                            _ => {}
                         }
                         if w.assumed {
                             existing.assumed = true;
@@ -2446,14 +2512,58 @@ impl Workflows {
                             }
                         }
                     }
+                    let mut reconcile_warned = false;
+                    if let Some((wait_id, ek, rk, chosen, cached_min, refreshed_min)) = key_mismatch
+                    {
+                        if r.stage == APPROVE {
+                            let expected_t =
+                                crate::policy::decide(tx, policy::APPROVE_ACTION_KEY)?;
+                            tracing::warn!(
+                                run_id = %r.run_id,
+                                wait_id = %wait_id,
+                                cached_action_key = %ek,
+                                refreshed_action_key = %rk,
+                                chosen_action_key = %chosen,
+                                expected = policy::APPROVE_ACTION_KEY,
+                                cached_min_autonomy = cached_min,
+                                refreshed_min_autonomy = refreshed_min,
+                                expected_min_autonomy = expected_t.min_autonomy,
+                                "requirements approval wait action key changed on recovery; keeping the stricter level"
+                            );
+                            event(
+                                tx,
+                                "REQUIREMENTS.APPROVE.ACTION_KEY_MISMATCH",
+                                &r,
+                                json!({
+                                    "waitId": wait_id,
+                                    "actionKey": rk,
+                                    "cachedActionKey": ek,
+                                    "chosenActionKey": chosen,
+                                    "expectedActionKey": policy::APPROVE_ACTION_KEY,
+                                    "actionMinAutonomy": refreshed_min,
+                                    "cachedMinAutonomy": cached_min,
+                                    "expectedMinAutonomy": expected_t.min_autonomy,
+                                    "source": "reconcile",
+                                }),
+                            )?;
+                            reconcile_warned = true;
+                        }
+                    }
                     if data_changed {
                         store::save_data(tx, &row.run_id, &data)?;
                     }
                     let should_approve = if r.stage == APPROVE {
                         match r.wait.as_ref() {
-                            Some(wait) => {
-                                matches!(evaluate_approval_policy(tx, &r, &data, wait)?, Ok(true))
-                            }
+                            Some(wait) => matches!(
+                                evaluate_approval_policy_with_warn(
+                                    tx,
+                                    &r,
+                                    &data,
+                                    wait,
+                                    !reconcile_warned,
+                                )?,
+                                Ok(true)
+                            ),
                             None => false,
                         }
                     } else {

@@ -2079,8 +2079,12 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
         ("ask", "answer") => req_execute(ctx, r, &run_id, "incorporate"),
         ("ask", "proceed") => {
             r.assumed = true;
-            r.assumption_reason
-                .get_or_insert_with(|| "user_skipped".into());
+            let reason = if req.answered_by == Some(crate::protocol::AnsweredBy::User) {
+                "user_skipped"
+            } else {
+                "skipped_not_by_person"
+            };
+            r.assumption_reason.get_or_insert_with(|| reason.into());
             req_execute(ctx, r, &run_id, "write")
         }
         ("approve", "change") => req_execute(ctx, r, &run_id, "incorporate"),

@@ -250,17 +250,18 @@ impl RequirementsBackend for FakeBrain {
 
     fn respond(
         &self,
+        run_id: &str,
         token: &str,
         wait_id: &str,
         choice: &str,
         answered_by: Option<&str>,
         _: i64,
     ) -> Result<Advance> {
-        self.record(json!({"respond": token, "wait_id": wait_id, "choice": choice, "answered_by": answered_by}))?;
+        self.record(json!({"respond": token, "run_id": run_id, "wait_id": wait_id, "choice": choice, "answered_by": answered_by}))?;
         let state = self.state(token);
         match &state.pending {
             Some(w) if w.wait_id == wait_id => {
-                let next = state.apply_human(Some(choice));
+                let next = state.apply_human_by(Some(choice), answered_by);
                 Ok(self.advance(token, next))
             }
             _ => Ok(self.advance(token, state)),
@@ -288,7 +289,15 @@ impl RequirementsBackend for FakeBrain {
                 })
                 .map(|(id, (s, c))| {
                     let wait = match s.decision() {
-                        ReqDecision::Await(w) => Some(w),
+                        ReqDecision::Await(mut w) => {
+                            if self.drop_action_key.load(Ordering::SeqCst) {
+                                w.action_key = None;
+                            } else if let Some(k) = self.override_action_key.lock().unwrap().clone()
+                            {
+                                w.action_key = Some(k);
+                            }
+                            Some(w)
+                        }
                         _ => None,
                     };
                     ActiveRun {
@@ -2675,7 +2684,7 @@ fn an_answer_given_in_time_is_replayed_as_of_when_it_was_given() {
     .unwrap();
     conn.execute(
         "UPDATE requirements_runs SET phase = 'respond', pending_choice = 'proceed',
-            choice_at_ms = ?2 WHERE run_id = ?1",
+            answered_by = 'person', choice_at_ms = ?2 WHERE run_id = ?1",
         rusqlite::params![run, expires - 1_000],
     )
     .unwrap();
@@ -3712,13 +3721,14 @@ fn expired_remote_requirements_persists_local_engine_on_reopen() {
         }
         fn respond(
             &self,
+            run_id: &str,
             t: &str,
             w: &str,
             c: &str,
             by: Option<&str>,
             n: i64,
         ) -> tamma_workflows::Result<tamma_workflows::requirements::Advance> {
-            self.0.respond(t, w, c, by, n)
+            self.0.respond(run_id, t, w, c, by, n)
         }
         fn active(
             &self,
@@ -5875,4 +5885,99 @@ fn brain_approve_action_key_mismatch_enforces_stricter_level_and_warns() {
         events(&h3, "REQUIREMENTS.APPROVE.ACTION_KEY_MISMATCH").len(),
         1
     );
+}
+
+/// P2-4: On recovery, when `/active` returns a different `action_key` than what Desktop cached,
+/// the stricter of cached and refreshed wins (both directions) and a mismatch warning event is
+/// recorded.
+#[test]
+fn recovery_keeps_stricter_of_cached_and_refreshed_action_key_and_warns() {
+    // 1. Cached `doc.accept.acceptance_criteria` (55), `/active` returns stricter `deploy.dev` (70).
+    // At dial 60 (>= 55, < 70), recovery must adopt `deploy.dev`, emit the mismatch event, and NOT
+    // auto-approve.
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 40);
+    let (_, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    let before = get(&wf, &run);
+    assert_eq!(before["status"], "active", "{before}");
+    assert_eq!(before["stage"], "approve", "{before}");
+
+    // Raise dial to 60 (>= 55, < 70) and have `/active` return stricter `deploy.dev` (70).
+    set_dial(&wf, 60);
+    *brain.override_action_key.lock().unwrap() = Some("deploy.dev".into());
+    wf.requirements_resume(json!({})).unwrap();
+
+    let after = get(&wf, &run);
+    assert_eq!(
+        after["status"], "active",
+        "stricter refreshed action_key (level 70) must block auto-approval at dial 60: {after}"
+    );
+    assert_eq!(after["stage"], "approve", "{after}");
+    assert_eq!(after["waiting_for_you"], true, "{after}");
+    let warns = events(&h, "REQUIREMENTS.APPROVE.ACTION_KEY_MISMATCH");
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert_eq!(warns[0].payload["actionKey"], "deploy.dev");
+    assert_eq!(
+        warns[0].payload["cachedActionKey"],
+        "doc.accept.acceptance_criteria"
+    );
+    assert_eq!(warns[0].payload["chosenActionKey"], "deploy.dev");
+    assert_eq!(warns[0].payload["source"], "reconcile");
+
+    // Verify the persisted wait adopted the stricter key.
+    let persisted_wait: Value = {
+        let conn = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        let raw: String = conn
+            .query_row(
+                "SELECT wait FROM requirements_runs WHERE run_id = ?1",
+                rusqlite::params![run],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    };
+    assert_eq!(persisted_wait["action_key"], "deploy.dev");
+
+    // 2. Reverse direction: cached stricter `deploy.dev` (70), `/active` returns looser
+    // `doc.accept.acceptance_criteria` (55). At dial 60, cached stricter key still wins, a
+    // mismatch event is emitted, and recovery does NOT auto-approve.
+    let h2 = Harness::new();
+    let model2 = Model::new();
+    let brain2 = FakeBrain::new();
+    *brain2.override_action_key.lock().unwrap() = Some("deploy.dev".into());
+    let wf2 = open(&h2, &model2, Some(&brain2), 3);
+    set_dial(&wf2, 40);
+    let (_, run2) = start(
+        &wf2,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    assert_eq!(get(&wf2, &run2)["stage"], "approve");
+
+    set_dial(&wf2, 60);
+    *brain2.override_action_key.lock().unwrap() = None; // `/active` now returns doc.accept.acceptance_criteria
+    wf2.requirements_resume(json!({})).unwrap();
+
+    let after2 = get(&wf2, &run2);
+    assert_eq!(
+        after2["status"], "active",
+        "stricter cached action_key (level 70) must win over looser refreshed key at dial 60: {after2}"
+    );
+    assert_eq!(after2["waiting_for_you"], true, "{after2}");
+    let reconcile_warns: Vec<_> = events(&h2, "REQUIREMENTS.APPROVE.ACTION_KEY_MISMATCH")
+        .into_iter()
+        .filter(|e| e.payload["source"] == "reconcile")
+        .collect();
+    assert_eq!(reconcile_warns.len(), 1, "{reconcile_warns:?}");
+    assert_eq!(
+        reconcile_warns[0].payload["actionKey"],
+        "doc.accept.acceptance_criteria"
+    );
+    assert_eq!(reconcile_warns[0].payload["cachedActionKey"], "deploy.dev");
+    assert_eq!(reconcile_warns[0].payload["chosenActionKey"], "deploy.dev");
 }

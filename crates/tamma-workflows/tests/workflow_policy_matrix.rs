@@ -386,7 +386,14 @@ fn asking_for_changes_invalidates_the_old_requirements_approval() {
         panic!("missing first approval")
     };
     let change = backend
-        .respond(&first.token, &first_wait.wait_id, "change", None, 0)
+        .respond(
+            "req-1",
+            &first.token,
+            &first_wait.wait_id,
+            "change",
+            None,
+            0,
+        )
         .unwrap();
     let reassess = backend
         .next_step(
@@ -408,11 +415,25 @@ fn asking_for_changes_invalidates_the_old_requirements_approval() {
     };
     assert_ne!(second_wait.wait_id, first_wait.wait_id);
     let stale = backend
-        .respond(&second.token, &first_wait.wait_id, "approve", None, 1)
+        .respond(
+            "req-1",
+            &second.token,
+            &first_wait.wait_id,
+            "approve",
+            None,
+            1,
+        )
         .unwrap();
     assert_eq!(stale.decision, second.decision);
     let approved = backend
-        .respond(&stale.token, &second_wait.wait_id, "approve", None, 1)
+        .respond(
+            "req-1",
+            &stale.token,
+            &second_wait.wait_id,
+            "approve",
+            None,
+            1,
+        )
         .unwrap();
     assert!(
         matches!(approved.decision,ReqDecision::Complete{document:Some(ref doc),..} if *doc == document("b"))

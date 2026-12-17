@@ -386,6 +386,7 @@ impl RequirementsBackend for BrainRequirements {
 
     fn respond(
         &self,
+        run_id: &str,
         token: &str,
         wait_id: &str,
         choice: &str,
@@ -395,7 +396,7 @@ impl RequirementsBackend for BrainRequirements {
         let by = Some(wire_answered_by(answered_by));
         match self.block(
             self.service
-                .requirements_respond(token, wait_id, choice, by),
+                .requirements_respond(run_id, token, wait_id, choice, by),
         ) {
             Ok(r) => Ok(advance(r)),
             Err(e) if e.code() == Some(ErrorCode::UnknownInstance) => Ok(Advance {
