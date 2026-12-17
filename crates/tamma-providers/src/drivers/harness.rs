@@ -773,9 +773,12 @@ pub fn claude_usage_reported(usage: &Value) -> crate::driver::UsageReported {
 }
 
 /// Strips Claude Code's context-window bracket suffix (`claude-opus-4-6[1m]` →
-/// `claude-opus-4-6`) and validates the token.
+/// `claude-opus-4-6`), ignores Claude's local `<synthetic>` placeholder, and validates the token.
 pub fn normalize_claude_model(raw: &str) -> Option<String> {
     let base = raw.trim().split('[').next().unwrap_or_default().trim();
+    if base.eq_ignore_ascii_case("<synthetic>") || base.eq_ignore_ascii_case("synthetic") {
+        return None;
+    }
     safe_token("model", base).ok().map(str::to_owned)
 }
 
@@ -920,6 +923,64 @@ pub fn claude_result_after_with_models(
         .map(|c| (c * 1_000_000.0).round() as i64);
     let (model, aux_models) = claude_result_models(v, streamed_primary, launched_model);
     let launched = launched_model.and_then(normalize_claude_model);
+    let mut model_usage: Vec<crate::driver::ModelTokenUsage> = Vec::new();
+    if let Some(map) = v.get("modelUsage").and_then(Value::as_object) {
+        for (name, u) in map {
+            let Some(norm) = normalize_claude_model(name) else {
+                continue;
+            };
+            let entry_usage = TokenUsage {
+                input_tokens: u64_at(u, "inputTokens"),
+                output_tokens: u64_at(u, "outputTokens"),
+                cached_input_tokens: u64_at(u, "cacheReadInputTokens"),
+                reasoning_tokens: 0,
+                cache_write_input_tokens: u64_at(u, "cacheCreationInputTokens"),
+            };
+            let entry_reported = crate::driver::UsageReported::from_keys(
+                u,
+                "inputTokens",
+                "outputTokens",
+                Some("cacheReadInputTokens"),
+                Some("cacheCreationInputTokens"),
+            );
+            crate::driver::merge_model_usage(
+                &mut model_usage,
+                &norm,
+                entry_usage,
+                Some(entry_reported),
+            );
+        }
+        model_usage.sort_by(|a, b| a.model.cmp(&b.model));
+    }
+    let mut total_usage = claude_usage(&usage);
+    let mut total_reported = claude_usage_reported(&usage);
+    if !model_usage.is_empty() {
+        let mut sum = TokenUsage::default();
+        let mut sum_reported = crate::driver::UsageReported::default();
+        for entry in &model_usage {
+            sum.input_tokens = sum.input_tokens.saturating_add(entry.usage.input_tokens);
+            sum.output_tokens = sum.output_tokens.saturating_add(entry.usage.output_tokens);
+            sum.cached_input_tokens = sum
+                .cached_input_tokens
+                .saturating_add(entry.usage.cached_input_tokens);
+            sum.cache_write_input_tokens = sum
+                .cache_write_input_tokens
+                .saturating_add(entry.usage.cache_write_input_tokens);
+            if let Some(r) = entry.reported {
+                sum_reported = sum_reported.union(r);
+            }
+        }
+        // When top-level `usage` only covers the primary turn while `modelUsage` includes
+        // subagent/helper calls, take the per-bucket max so billed helper tokens are never dropped.
+        total_usage.input_tokens = total_usage.input_tokens.max(sum.input_tokens);
+        total_usage.output_tokens = total_usage.output_tokens.max(sum.output_tokens);
+        total_usage.cached_input_tokens =
+            total_usage.cached_input_tokens.max(sum.cached_input_tokens);
+        total_usage.cache_write_input_tokens = total_usage
+            .cache_write_input_tokens
+            .max(sum.cache_write_input_tokens);
+        total_reported = total_reported.union(sum_reported);
+    }
     Ok(TurnOutcome {
         output: text.to_owned(),
         native_thread_id: v
@@ -927,14 +988,15 @@ pub fn claude_result_after_with_models(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
-        usage: claude_usage(&usage),
+        usage: total_usage,
         reported_cost_micros: cost,
         headers: Vec::new(),
         usage_id: v.get("uuid").and_then(Value::as_str).map(str::to_owned),
         model,
         launched_model: launched,
         aux_models,
-        usage_reported: Some(claude_usage_reported(&usage)),
+        model_usage,
+        usage_reported: Some(total_reported),
         usage_from_session_log: false,
         single_request: false,
         tool_activity: false,
@@ -1029,13 +1091,21 @@ pub fn parse_codex_events(stdout: &str) -> Result<TurnOutcome, ProviderError> {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        for ptr in ["/model", "/turn/model", "/thread/model", "/item/model"] {
-            if let Some(m) = v
-                .pointer(ptr)
-                .and_then(Value::as_str)
-                .and_then(|s| safe_token("model", s).ok())
-            {
-                models.observe(Some(m));
+        let is_user_item = v
+            .pointer("/item/type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| {
+                t.eq_ignore_ascii_case("user_message") || t.eq_ignore_ascii_case("userMessage")
+            });
+        if !is_user_item {
+            for ptr in ["/model", "/turn/model", "/thread/model", "/item/model"] {
+                if let Some(m) = v
+                    .pointer(ptr)
+                    .and_then(Value::as_str)
+                    .and_then(|s| safe_token("model", s).ok())
+                {
+                    models.observe(Some(m));
+                }
             }
         }
         match v.get("type").and_then(Value::as_str) {
@@ -1109,6 +1179,7 @@ pub fn parse_codex_events(stdout: &str) -> Result<TurnOutcome, ProviderError> {
         model,
         launched_model: None,
         aux_models,
+        model_usage: Vec::new(),
         usage_reported: Some(reported),
         usage_from_session_log: false,
         single_request: false,

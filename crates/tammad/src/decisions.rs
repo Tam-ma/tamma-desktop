@@ -478,6 +478,9 @@ pub(crate) fn decision_usage_record(
             billing: "api".into(),
             model,
             model_source,
+            pricing_model: None,
+            model_usage: Vec::new(),
+            multi_model_single_total: false,
             tokens: TurnTokens {
                 input: TokenCount::reported(e.input_tokens),
                 output: TokenCount(e.output_tokens),
@@ -1075,6 +1078,9 @@ mod tests {
                 billing: "subscription".into(),
                 model: "claude-sonnet-4-5".into(),
                 model_source: ModelSource::Reported,
+                pricing_model: None,
+                model_usage: Vec::new(),
+                multi_model_single_total: false,
                 tokens: TurnTokens {
                     input: TokenCount::reported(1_000),
                     output: TokenCount::reported(100),

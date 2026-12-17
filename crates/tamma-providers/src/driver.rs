@@ -790,6 +790,62 @@ impl TokenUsage {
     }
 }
 
+/// Per-model token breakdown reported by a provider for one turn (e.g. Claude `modelUsage`,
+/// multi-model session logs, or multi-round HTTP tool loops).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelTokenUsage {
+    pub model: String,
+    #[serde(default)]
+    pub usage: TokenUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<UsageReported>,
+}
+
+/// Accumulates a per-model token breakdown into `into`, merging entries for the same model.
+pub fn merge_model_usage(
+    into: &mut Vec<ModelTokenUsage>,
+    model: &str,
+    usage: TokenUsage,
+    reported: Option<UsageReported>,
+) {
+    let model = model.trim();
+    if model.is_empty() {
+        return;
+    }
+    if let Some(existing) = into.iter_mut().find(|e| e.model == model) {
+        existing.usage.input_tokens = existing
+            .usage
+            .input_tokens
+            .saturating_add(usage.input_tokens);
+        existing.usage.output_tokens = existing
+            .usage
+            .output_tokens
+            .saturating_add(usage.output_tokens);
+        existing.usage.cached_input_tokens = existing
+            .usage
+            .cached_input_tokens
+            .saturating_add(usage.cached_input_tokens);
+        existing.usage.reasoning_tokens = existing
+            .usage
+            .reasoning_tokens
+            .saturating_add(usage.reasoning_tokens);
+        existing.usage.cache_write_input_tokens = existing
+            .usage
+            .cache_write_input_tokens
+            .saturating_add(usage.cache_write_input_tokens);
+        existing.reported = match (existing.reported, reported) {
+            (Some(a), Some(b)) => Some(a.union(b)),
+            (a, b) => a.or(b),
+        };
+    } else {
+        into.push(ModelTokenUsage {
+            model: model.to_owned(),
+            usage,
+            reported,
+        });
+    }
+}
+
 /// A completed turn.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TurnOutcome {
@@ -820,6 +876,11 @@ pub struct TurnOutcome {
     /// (e.g. Claude Code `modelUsage` entries other than the primary model).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aux_models: Vec<String>,
+    /// Per-model token breakdown when the provider reports per-model usage (e.g. Claude
+    /// `modelUsage`), so mixed-model turns price each model once and sum rather than pricing all
+    /// tokens under one model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_usage: Vec<ModelTokenUsage>,
     /// Which usage fields the tool reported. `None`: inferred (zeros are unknown).
     #[serde(default)]
     pub usage_reported: Option<UsageReported>,
@@ -2374,6 +2435,7 @@ mod streaming_tests {
                 model: None,
                 launched_model: None,
                 aux_models: Vec::new(),
+                model_usage: Vec::new(),
                 usage_reported: None,
                 usage_from_session_log: false,
                 single_request: false,

@@ -46,6 +46,7 @@ pub fn session_turn_usage(
         reported: UsageReported::all(),
         model: None,
         aux_models: Vec::new(),
+        model_usage: Vec::new(),
         records: 0,
     };
     let mut models = crate::driver::TurnModelTracker::default();
@@ -54,6 +55,13 @@ pub fn session_turn_usage(
         .into_iter()
         .filter(|c| !c.ids.iter().any(|id| before.0.contains(id)))
     {
+        let call_usage = TokenUsage {
+            input_tokens: c.input,
+            output_tokens: c.output,
+            reasoning_tokens: c.reasoning,
+            cached_input_tokens: c.cache_read,
+            cache_write_input_tokens: c.cache_write,
+        };
         let u = &mut out.usage;
         u.input_tokens = u.input_tokens.saturating_add(c.input);
         u.output_tokens = u.output_tokens.saturating_add(c.output);
@@ -61,8 +69,17 @@ pub fn session_turn_usage(
         u.cached_input_tokens = u.cached_input_tokens.saturating_add(c.cache_read);
         u.cache_write_input_tokens = u.cache_write_input_tokens.saturating_add(c.cache_write);
         models.observe(c.model.as_deref());
+        if let Some(m) = c.model.as_deref() {
+            crate::driver::merge_model_usage(
+                &mut out.model_usage,
+                m,
+                call_usage,
+                Some(UsageReported::all()),
+            );
+        }
         out.records += 1;
     }
+    out.model_usage.sort_by(|a, b| a.model.cmp(&b.model));
     let (primary, aux) = models.finish();
     out.model = primary;
     out.aux_models = aux;

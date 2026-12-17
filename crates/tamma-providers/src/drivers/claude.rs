@@ -29,11 +29,13 @@ use serde_json::{json, Map, Value};
 use crate::driver::{
     ApprovalDecision, ApprovalRequest, Capabilities, CollectingSink, DriverContext, ErrorKind,
     HealthReport, ModelOption, ModelOptionChoice, ModelOptionKind, Protocol, ProviderDriver,
-    ProviderError, TurnEvent, TurnExecutionContext, TurnOutcome, TurnRequest, UserQuestionRequest,
+    ProviderError, TokenUsage, TurnEvent, TurnExecutionContext, TurnOutcome, TurnRequest,
+    UserQuestionRequest,
 };
 use crate::drivers::harness::{
     classify_text, claude_limit_notice_error, claude_result_after_with_models, claude_usage,
-    is_claude_limit_notice, normalize_claude_model, safe_token, HarnessDriver, HarnessSpec,
+    claude_usage_reported, is_claude_limit_notice, normalize_claude_model, safe_token,
+    HarnessDriver, HarnessSpec,
 };
 use crate::ids::DriverKind;
 use crate::mcp_config::{mcp_servers_json, merge_servers, validate_servers, McpConfigFile};
@@ -329,12 +331,113 @@ pub(crate) struct StreamState {
     init_model: Option<String>,
     /// Model reported by the primary (non-subagent) `assistant` message frame.
     primary_model: Option<String>,
+    /// Distinct helper/subagent models observed on streamed `assistant` frames (e.g. frames with
+    /// non-null `parent_tool_use_id`), preserved even when the final result omits `modelUsage`.
+    aux_models: Vec<String>,
+    /// Per-message usage deduplicated by `messageId:requestId`, taking the max of each token
+    /// channel as Claude Code repeats assistant blocks during streaming.
+    deduped_usage:
+        std::collections::BTreeMap<String, (String, TokenUsage, crate::driver::UsageReported)>,
+    /// Assistant message usages that carried neither `message.id` nor `requestId`.
+    unkeyed_usage: Vec<(String, TokenUsage, crate::driver::UsageReported)>,
     saw_partial: bool,
     started_tools: HashSet<String>,
     completed_tools: HashSet<String>,
 }
 
 impl StreamState {
+    fn record_usage_entry(
+        &mut self,
+        dedupe_key: Option<String>,
+        model: String,
+        usage: TokenUsage,
+        reported: crate::driver::UsageReported,
+    ) {
+        if !reported.any() && usage.total() == 0 {
+            return;
+        }
+        match dedupe_key {
+            Some(key) => {
+                self.deduped_usage
+                    .entry(key)
+                    .and_modify(|(_, existing, existing_rep)| {
+                        existing.input_tokens = existing.input_tokens.max(usage.input_tokens);
+                        existing.output_tokens = existing.output_tokens.max(usage.output_tokens);
+                        existing.cached_input_tokens =
+                            existing.cached_input_tokens.max(usage.cached_input_tokens);
+                        existing.reasoning_tokens =
+                            existing.reasoning_tokens.max(usage.reasoning_tokens);
+                        existing.cache_write_input_tokens = existing
+                            .cache_write_input_tokens
+                            .max(usage.cache_write_input_tokens);
+                        *existing_rep = existing_rep.union(reported);
+                    })
+                    .or_insert((model, usage, reported));
+            }
+            None => self.unkeyed_usage.push((model, usage, reported)),
+        }
+    }
+
+    fn record_assistant_usage(&mut self, frame: &Value, model: &str) {
+        let Some(usage_val) = frame.pointer("/message/usage") else {
+            return;
+        };
+        if !usage_val.is_object() {
+            return;
+        }
+        let message_id = frame.pointer("/message/id").and_then(Value::as_str);
+        let request_id = frame.get("requestId").and_then(Value::as_str);
+        let base_key = if message_id.is_some() || request_id.is_some() {
+            Some(format!(
+                "{}:{}",
+                message_id.unwrap_or(""),
+                request_id.unwrap_or("")
+            ))
+        } else {
+            None
+        };
+        self.record_usage_entry(
+            base_key.clone(),
+            model.to_owned(),
+            claude_usage(usage_val),
+            claude_usage_reported(usage_val),
+        );
+        // Advisor calls inside `usage.iterations` run on another model at its own rates.
+        if let Some(iterations) = usage_val.get("iterations").and_then(Value::as_array) {
+            for (idx, iter_val) in iterations.iter().enumerate() {
+                if str_at(iter_val, "type") != Some("advisor_message") {
+                    continue;
+                }
+                let Some(adv_model) = str_at(iter_val, "model").and_then(normalize_claude_model)
+                else {
+                    continue;
+                };
+                if self.primary_model.as_deref() != Some(adv_model.as_str())
+                    && !self.aux_models.iter().any(|a| a == &adv_model)
+                {
+                    self.aux_models.push(adv_model.clone());
+                }
+                let adv_key = base_key.as_ref().map(|k| format!("{k}:advisor:{idx}"));
+                self.record_usage_entry(
+                    adv_key,
+                    adv_model,
+                    claude_usage(iter_val),
+                    claude_usage_reported(iter_val),
+                );
+            }
+        }
+    }
+
+    fn per_model_usage(&self) -> Vec<crate::driver::ModelTokenUsage> {
+        let mut out: Vec<crate::driver::ModelTokenUsage> = Vec::new();
+        for (model, usage, reported) in self.deduped_usage.values().chain(self.unkeyed_usage.iter())
+        {
+            crate::driver::merge_model_usage(&mut out, model, *usage, Some(*reported));
+        }
+        out.sort_by(|a, b| a.model.cmp(&b.model));
+        out
+    }
+
     fn note_session(&mut self, v: &Value, out: &mut Vec<Inbound>) {
         if self.session_id.is_some() {
             return;
@@ -639,16 +742,28 @@ impl Wire for StreamJsonWire {
             "assistant" => {
                 st.note_session(&v, &mut out);
                 // Top-level assistant messages (not belonging to a subagent tool call) carry the
-                // authoritative primary model for this turn.
+                // authoritative primary model for this turn; subagent assistant messages record
+                // helper models in `aux_models` so they are preserved even without `modelUsage`.
                 let is_primary = v.get("parent_tool_use_id").is_none_or(Value::is_null);
-                if is_primary {
-                    if let Some(m) = v
-                        .pointer("/message/model")
-                        .and_then(Value::as_str)
-                        .and_then(normalize_claude_model)
-                    {
-                        st.primary_model = Some(m);
+                if let Some(m) = v
+                    .pointer("/message/model")
+                    .and_then(Value::as_str)
+                    .and_then(normalize_claude_model)
+                {
+                    if is_primary {
+                        match &st.primary_model {
+                            None => st.primary_model = Some(m.clone()),
+                            Some(existing)
+                                if existing != &m && !st.aux_models.iter().any(|a| a == &m) =>
+                            {
+                                st.aux_models.push(m.clone());
+                            }
+                            _ => {}
+                        }
+                    } else if !st.aux_models.iter().any(|a| a == &m) {
+                        st.aux_models.push(m.clone());
                     }
+                    st.record_assistant_usage(&v, &m);
                 }
                 let blocks = v
                     .pointer("/message/content")
@@ -930,6 +1045,16 @@ fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
     models.merge(prev.model.as_deref(), &prev.aux_models);
     models.merge(next.model.as_deref(), &next.aux_models);
     let (primary_model, aux_models) = models.finish();
+    let mut model_usage = prev.model_usage;
+    for entry in next.model_usage {
+        crate::driver::merge_model_usage(
+            &mut model_usage,
+            &entry.model,
+            entry.usage,
+            entry.reported,
+        );
+    }
+    model_usage.sort_by(|a, b| a.model.cmp(&b.model));
     TurnOutcome {
         output,
         native_thread_id: next.native_thread_id.or(prev.native_thread_id),
@@ -954,6 +1079,7 @@ fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
         model: primary_model,
         launched_model: prev.launched_model.or(next.launched_model),
         aux_models,
+        model_usage,
         usage_reported: match (prev.usage_reported, next.usage_reported) {
             (Some(a), Some(b)) => Some(a.union(b)),
             (a, b) => a.or(b),
@@ -1114,7 +1240,46 @@ fn drive_inner(
                             rejection.is_some(),
                             streamed_primary,
                             launched_model,
-                        ),
+                        )
+                        .map(|mut o| {
+                            if o.model_usage.is_empty() {
+                                let streamed_usage = st.per_model_usage();
+                                if !streamed_usage.is_empty() {
+                                    let mut sum = TokenUsage::default();
+                                    let mut sum_rep = crate::driver::UsageReported::default();
+                                    for entry in &streamed_usage {
+                                        sum = super::codex::add_usage(sum, entry.usage);
+                                        if let Some(r) = entry.reported {
+                                            sum_rep = sum_rep.union(r);
+                                        }
+                                    }
+                                    o.usage.input_tokens =
+                                        o.usage.input_tokens.max(sum.input_tokens);
+                                    o.usage.output_tokens =
+                                        o.usage.output_tokens.max(sum.output_tokens);
+                                    o.usage.cached_input_tokens =
+                                        o.usage.cached_input_tokens.max(sum.cached_input_tokens);
+                                    o.usage.cache_write_input_tokens = o
+                                        .usage
+                                        .cache_write_input_tokens
+                                        .max(sum.cache_write_input_tokens);
+                                    o.usage_reported =
+                                        Some(o.usage_reported.unwrap_or_default().union(sum_rep));
+                                    o.model_usage = streamed_usage;
+                                }
+                            }
+                            if !st.aux_models.is_empty() {
+                                let mut tracker = crate::driver::TurnModelTracker::default();
+                                tracker.merge(o.model.as_deref(), &o.aux_models);
+                                for m in &st.aux_models {
+                                    tracker.observe_aux(Some(m.as_str()));
+                                }
+                                let (primary, aux) = tracker.finish();
+                                o.model = primary;
+                                o.aux_models = aux;
+                            }
+                            o
+                        }),
                         rejection.as_ref(),
                     );
                     let used = match &parsed {
@@ -1164,7 +1329,20 @@ fn drive_inner(
                     rejection.is_some(),
                     streamed_primary,
                     launched_model,
-                ),
+                )
+                .map(|mut o| {
+                    if !st.aux_models.is_empty() {
+                        let mut tracker = crate::driver::TurnModelTracker::default();
+                        tracker.merge(o.model.as_deref(), &o.aux_models);
+                        for m in &st.aux_models {
+                            tracker.observe_aux(Some(m.as_str()));
+                        }
+                        let (primary, aux) = tracker.finish();
+                        o.model = primary;
+                        o.aux_models = aux;
+                    }
+                    o
+                }),
                 rejection.as_ref(),
             );
             if let Ok(o) = &r {

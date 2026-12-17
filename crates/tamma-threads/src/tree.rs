@@ -2228,12 +2228,15 @@ impl Threads {
             None => clip(&r.output, 2000),
         };
         let previous = row.provider_instance_id.clone();
+        let reported_model = r.reported_model.clone().or_else(|| r.model.clone());
+        let requested_model = r.requested_model.clone();
         tx.execute(
-            "UPDATE thread_attempts SET state = 'completed', provider_instance_id = ?2, model_id = ?3, output = ?4, handoff = ?5, switched_from = ?6, tokens = ?7, finished_at = ?8 WHERE attempt_id = ?1",
+            "UPDATE thread_attempts SET state = 'completed', provider_instance_id = ?2, model_id = ?3, requested_model = ?4, output = ?5, handoff = ?6, switched_from = ?7, tokens = ?8, finished_at = ?9 WHERE attempt_id = ?1",
             params![
                 intent.attempt_id,
                 r.instance_id,
-                r.model,
+                reported_model,
+                requested_model,
                 output,
                 r.handoff.as_ref().map(Value::to_string),
                 previous.as_ref().filter(|p| r.instance_id.as_ref() != Some(*p)),
@@ -2252,7 +2255,9 @@ impl Threads {
         row.last_error_code = None;
         if r.instance_id.is_some() {
             row.provider_instance_id = r.instance_id.clone();
-            row.model_id = r.model.clone();
+            if reported_model.is_some() || row.panel_id.is_none() {
+                row.model_id = reported_model.clone();
+            }
         }
         tx.execute(
             "UPDATE threads SET turns = ?2, tokens = ?3, summary = ?4, provider_instance_id = ?5, model_id = ?6, last_error = NULL, last_error_code = NULL, updated_at = ?7 WHERE thread_id = ?1",
@@ -2266,7 +2271,9 @@ impl Threads {
                 "attemptId": intent.attempt_id,
                 "ordinal": intent.ordinal,
                 "providerInstanceId": r.instance_id,
-                "model": r.model,
+                "model": reported_model,
+                "reportedModel": reported_model,
+                "requestedModel": requested_model,
                 "outputTokens": r.output_tokens,
                 "failoverAttempts": r.attempts.len(),
                 "launch": "local",
@@ -2290,7 +2297,8 @@ impl Threads {
                     row,
                     from,
                     to,
-                    r.model.as_deref(),
+                    reported_model.as_deref(),
+                    requested_model.as_deref(),
                     reason,
                     r.handoff.as_ref(),
                 )?;
@@ -2320,17 +2328,21 @@ impl Threads {
 
     /// Records a provider switch on a thread (`THREAD.PROVIDER.SWITCHED` + a parent notice).
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn provider_switched(
         &self,
         tx: &Transaction<'_>,
         row: &ThreadRow,
         from: &str,
         to: &str,
-        model: Option<&str>,
+        reported_model: Option<&str>,
+        requested_model: Option<&str>,
         reason: &str,
         handoff: Option<&Value>,
     ) -> Result<()> {
-        let family = model.map(|m| model_family(m, None));
+        let family = reported_model
+            .or(requested_model)
+            .map(|m| model_family(m, None));
         ev(
             "THREAD.PROVIDER.SWITCHED",
             json!({
@@ -2338,7 +2350,9 @@ impl Threads {
                 "parentThreadId": row.parent_thread_id,
                 "from": from,
                 "to": to,
-                "model": model,
+                "model": reported_model,
+                "reportedModel": reported_model,
+                "requestedModel": requested_model,
                 "reason": reason,
                 "handoffStrategy": handoff.and_then(|h| h["strategy"].as_str()),
                 "coveredRuns": handoff.and_then(|h| h["covered_runs"].as_array()).map(Vec::len),
@@ -2903,7 +2917,7 @@ pub(crate) fn thread_detail(c: &Connection, id: &str) -> Result<Value> {
         "thread": row.view(),
         "children": kids.iter().map(|k| json!({"thread_id": k.thread_id, "role_id": k.role_id, "work_state": k.work_state})).collect::<Vec<_>>(),
         "messages": q("SELECT message_id, thread_id, ordinal, mode, state, generation, attempt_id, created_at, sender_kind, sender_thread_id, sender_attempt_id, hop,(SELECT title FROM threads WHERE thread_id=sender_thread_id) AS sender_thread_title FROM thread_messages WHERE thread_id = ?1 ORDER BY ordinal")?,
-        "attempts": q("SELECT attempt_id, ordinal, generation, state, provider_instance_id, model_id, switched_from, handoff, tokens, started_at, finished_at FROM thread_attempts WHERE thread_id = ?1 ORDER BY ordinal")?,
+        "attempts": q("SELECT attempt_id, ordinal, generation, state, provider_instance_id, model_id, requested_model, switched_from, handoff, tokens, started_at, finished_at FROM thread_attempts WHERE thread_id = ?1 ORDER BY ordinal")?,
         "notices": q("SELECT notice_id, child_thread_id, kind, payload, created_at, consumed_at FROM child_notices WHERE parent_thread_id = ?1 ORDER BY notice_id")?,
         "context": q("SELECT entry_id, kind, source_thread_id, payload, created_at FROM thread_context WHERE thread_id = ?1 ORDER BY entry_id")?,
         "outputs": q("SELECT output_id, attempt_id, kind, payload, created_at FROM thread_outputs WHERE thread_id = ?1 ORDER BY output_id")?,

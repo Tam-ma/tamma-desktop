@@ -2841,3 +2841,36 @@ fn gemini_reaches_tamma_through_its_session_settings() {
         "removed after the session"
     );
 }
+
+#[test]
+fn opencode_ignores_user_message_model_and_records_assistant_model() {
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        // User message frame naming `"selected"` must NOT be recorded as primary or aux.
+        p.emit(json!({
+            "type": "message.updated",
+            "role": "user",
+            "modelID": "selected-user-model",
+            "sessionID": "oc-1"
+        }));
+        p.emit(json!({
+            "type": "text",
+            "role": "assistant",
+            "modelID": "actual-assistant-model",
+            "sessionID": "oc-1",
+            "part": {"text": "answer"}
+        }));
+        p.emit(json!({
+            "type": "step_finish",
+            "sessionID": "oc-1",
+            "part": {"reason": "stop", "tokens": {"input": 12, "output": 8}}
+        }));
+    });
+    let (_t, ctx) = mk_ctx("opencode", json!({}), None);
+    let (_sink, exec) = collecting();
+    let out = harness(ExtraHarness::OpenCode, connector)
+        .run_turn_streaming(&ctx, &req("selected-user-model", "hi"), &exec)
+        .unwrap();
+    assert_eq!(out.model.as_deref(), Some("actual-assistant-model"));
+    assert!(out.aux_models.is_empty(), "{:?}", out.aux_models);
+}

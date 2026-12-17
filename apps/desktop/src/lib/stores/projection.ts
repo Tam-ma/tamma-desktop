@@ -115,6 +115,7 @@ export const PROJECTED_TYPES = [
   "SUBTHREAD.OUTPUT.APPENDED",
   "SUBTHREAD.STEER.SUBMITTED",
   "SUBTHREAD.STEER.REPLIED",
+  "THREAD.ROLE.UPDATED",
   "THREAD.MESSAGE.QUEUED",
   "THREAD.STEER.APPLIED",
   "THREAD.AGENT_MESSAGE.SENT",
@@ -434,7 +435,7 @@ const WORKFLOW_STAGE_META: Record<string, { title: string; agent: string }> = {
   ux_design: { title: "Design the interface", agent: "ux_designer" },
   test_spec: { title: "Plan tests", agent: "tester" },
   implement: { title: "Implement", agent: "developer" },
-  visual_verify: { title: "Check app screens", agent: "tester" },
+  visual_verify: { title: "Check app screens", agent: "tamma" },
   diff_review: { title: "Review changes", agent: "reviewer" },
   push: { title: "Push changes", agent: "forge" },
   pr: { title: "Open pull request", agent: "forge" },
@@ -498,16 +499,19 @@ function upsertWorkflowStageSubThread(
     projectId: string;
     stageId: string;
     status: SubThreadStatus;
+    agent?: string;
     failure?: { code: string; message: string; details: unknown };
   },
 ): void {
   const id = `${opts.workflowId}:${opts.stageId}`;
   const meta = workflowStageMeta(opts.stageId);
+  const resolvedAgent = opts.agent ? canonicalSubAgentRole(opts.agent) : meta.agent;
   const existing = state.subThreads.find((s) => s.id === id);
   if (existing) {
     existing.status = opts.status;
     existing.workflowId = opts.workflowId;
     existing.workflowStage = true;
+    if (opts.agent) existing.agent = resolvedAgent;
     if (!existing.title) existing.title = meta.title;
     if (opts.failure) existing.failure = opts.failure;
     else if (opts.status !== "error") delete existing.failure;
@@ -517,7 +521,7 @@ function upsertWorkflowStageSubThread(
   state.subThreads.push({
     id,
     projectId: opts.projectId,
-    agent: meta.agent,
+    agent: resolvedAgent,
     workflowId: opts.workflowId,
     workflowStage: true,
     title: meta.title,
@@ -1555,12 +1559,14 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const stageTitle = plainStageTitle(str(p, "title"));
       const parentThreadId = str(p, "parentThreadId") ?? str(p, "parent_thread_id");
       const isLead = bool(p, "isLead") ?? bool(p, "is_lead");
+      const nextAgent = str(p, "executor") ?? str(p, "agent");
       if (existing) {
         // Older daemons say "waiting" for a stage whose run is busy on its own coding run:
         // nothing is asked of you, so it stays working. A status that says what it waits on
         // (`waitingOn`, e.g. a tool approval of that coding run) is taken as given.
         const said = str(p, "waitingOn") !== null;
         if (status) existing.status = status === "waiting" && !said && busyCodingStage(state, id, str(p, "workflowId") ?? existing.workflowId ?? null) ? "running" : status;
+        if (nextAgent) existing.agent = canonicalSubAgentRole(nextAgent);
         const workflowId = str(p, "workflowId");
         if (workflowId) existing.workflowId = workflowId;
         if (parentThreadId) existing.parentThreadId = parentThreadId;
@@ -1578,7 +1584,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       state.subThreads.push({
         id,
         projectId,
-        agent: canonicalSubAgentRole(str(p, "agent") ?? "agent"),
+        agent: canonicalSubAgentRole(nextAgent ?? "agent"),
         ...(failure ? { failure } : {}),
         ...(str(p,"workflowId") ? {workflowId: String(p["workflowId"])} : {}),
         ...(parentThreadId ? { parentThreadId } : {}),
@@ -1588,6 +1594,14 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         status: status === "waiting" && str(p, "waitingOn") === null && busyCodingStage(state, id, str(p, "workflowId")) ? "running" : status ?? "running",
         lines: [],
       });
+      return;
+    }
+    case "THREAD.ROLE.UPDATED": {
+      const id = str(p, "threadId") ?? str(p, "subThreadId");
+      const nextRole = str(p, "role") ?? str(p, "agent");
+      if (!id || !nextRole) return;
+      const existing = state.subThreads.find((s) => s.id === id);
+      if (existing) existing.agent = canonicalSubAgentRole(nextRole);
       return;
     }
     case "SUBTHREAD.OUTPUT.APPENDED":
@@ -2063,14 +2077,19 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const usage = p["usage"] && typeof p["usage"] === "object" ? (p["usage"] as Payload) : null;
       const account = str(p, "accountId");
       if (!usage || !account) return;
-      // The model a usage row is priced and grouped by: the model the tool reported, else the
-      // one Tamma asked it for (`resolvedModel`), else the requested one. Events from before
-      // `modelSource` carried the priced model as `actualModel` whatever its kind.
-      const model = str(p, "actualModel") ?? str(p, "resolvedModel") ?? str(p, "model") ?? "Default model";
-      // The model that ran: only what the tool reported, never the requested or resolved
-      // model. An event without `modelSource` predates that rule, so the model that ran is
-      // unknown however its `actualModel` reads.
-      const actualModel = str(p, "modelSource") === "reported" ? str(p, "actualModel") : undefined;
+      // The model a usage row is grouped by matches daemon `TurnUsageRecord.model`:
+      // - `modelSource === "reported"` → the provider-reported `actualModel`
+      // - `modelSource === "unresolved"` → `"unknown"` (never the requested/launched/catalog model)
+      // - legacy events with older `modelSource` values or without `modelSource` fall back to
+      //   their stored resolved/requested fields.
+      const modelSource = str(p, "modelSource");
+      const actualModel = modelSource === "reported" ? str(p, "actualModel") : undefined;
+      const model =
+        modelSource === "reported"
+          ? (actualModel ?? "unknown")
+          : modelSource === "unresolved"
+            ? "unknown"
+            : (str(p, "actualModel") ?? str(p, "resolvedModel") ?? str(p, "model") ?? "Default model");
       const cached = num(usage, "cached_input_tokens") ?? 0;
       const cacheWrite = num(usage, "cache_write_input_tokens") ?? 0;
       state.usage.push({
@@ -2342,10 +2361,12 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const blocksCompletion = bool(p, "blocks_completion") ?? (!passed && !skipped);
       const summary = str(p, "summary");
       const skipReason = str(p, "skip_reason");
+      const executor = str(p, "executor") ?? "tamma";
       upsertWorkflowStageSubThread(state, {
         workflowId,
         projectId,
         stageId,
+        agent: executor,
         status: blocksCompletion && !skipped ? "error" : "done",
         ...(blocksCompletion && !skipped
           ? {

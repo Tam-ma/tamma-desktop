@@ -21,7 +21,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::error::Result;
 
 /// Bumped with each additive migration.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -125,6 +125,7 @@ CREATE TABLE IF NOT EXISTS thread_attempts (
     state TEXT NOT NULL,
     provider_instance_id TEXT,
     model_id TEXT,
+    requested_model TEXT,
     output TEXT,
     handoff TEXT,
     switched_from TEXT,
@@ -371,6 +372,10 @@ pub fn open(path: &Path) -> Result<Connection> {
     if version < 5 {
         // The closed failure code a paired phone reads (#549).
         columns.push(("threads", "last_error_code"));
+    }
+    if version < 6 {
+        // Separate requested model from authoritative provider-reported model_id.
+        columns.push(("thread_attempts", "requested_model"));
     }
     for (table, column) in columns {
         let present: bool = tx.query_row(

@@ -2472,6 +2472,9 @@ fn turn_trace(
         launched_model,
         reported_model,
         aux_models: aux,
+        model_usage: record.trace.model_usage.clone(),
+        token_breakdown: record.trace.token_breakdown,
+        cost_source: record.trace.cost_source,
         resumed: d
             .request
             .native_thread_id
@@ -9910,7 +9913,9 @@ impl ProviderHub {
             "handoff": applied,
             "model_requested": models.requested,
             "model_resolved": models.resolved,
+            "model_launched": record.trace.launched_model,
             "model_reported": models.reported,
+            "aux_models": record.trace.aux_models,
             "reviewer_independence": review.map(|r| r.independence),
             "reviewer_independence_basis": review.map(|r| r.basis),
             "reviewer_independence_failed": review.map(|r| r.failed),
@@ -9929,19 +9934,39 @@ impl ProviderHub {
         now: i64,
     ) -> crate::turn_usage::TurnUsageRecord {
         use crate::turn_usage::{
-            price_turn, resolve_model, ModelSource, TurnFacts, TurnTokens, UsageSource,
+            price_turn, resolve_model, resolve_pricing_hint, ModelSource, TurnFacts, TurnTokens,
+            UsageSource,
         };
-        let ambiguous_reported = outcome.model.is_none() && outcome.aux_models.len() > 1;
-        let (model, model_source) = if ambiguous_reported {
-            ("unknown".to_owned(), ModelSource::Unresolved)
-        } else {
-            resolve_model(
-                outcome.model.as_deref(),
-                &d.selection.model,
-                inst.default_model.as_deref(),
-                &inst.models,
-                &inst.driver.display_provider(),
-            )
+        let reported = outcome
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let (model, model_source, pricing_model) = match reported {
+            Some(m) => (m, ModelSource::Reported, None),
+            None => {
+                // Never claim a selected, launched, or catalog model actually ran. Keep the
+                // actual model identity "unknown" and pass any launched/configured hint solely
+                // as a separate pricing key (which always marks the cost Estimated).
+                let launched_hint = outcome
+                    .launched_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|m| resolve_pricing_hint(m, &inst.models));
+                let pricing_key = launched_hint.or_else(|| {
+                    let (resolved, src) = resolve_model(
+                        None,
+                        &d.selection.model,
+                        inst.default_model.as_deref(),
+                        &inst.models,
+                        &inst.driver.display_provider(),
+                    );
+                    (src != ModelSource::Unresolved).then_some(resolved)
+                });
+                ("unknown".to_owned(), ModelSource::Unresolved, pricing_key)
+            }
         };
         let tokens = TurnTokens::from_usage(&outcome.usage, outcome.usage_reported);
         let usage_source = if !tokens.any_reported() {
@@ -9974,6 +9999,10 @@ impl ProviderHub {
                 billing: billing.into(),
                 model,
                 model_source,
+                pricing_model,
+                model_usage: outcome.model_usage.clone(),
+                multi_model_single_total: outcome.model_usage.is_empty()
+                    && !outcome.aux_models.is_empty(),
                 tokens,
                 usage_source,
                 duration_ms: u64::try_from(now.saturating_sub(d.started_at_ms)).ok(),
@@ -10181,6 +10210,7 @@ impl ProviderHub {
                 model: None,
                 launched_model: None,
                 aux_models: Vec::new(),
+                model_usage: Vec::new(),
                 usage_reported: None,
                 usage_from_session_log: false,
                 single_request: false,

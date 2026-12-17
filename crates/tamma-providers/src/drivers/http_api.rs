@@ -1669,6 +1669,7 @@ async fn stream_turn(
         model: reported_model,
         launched_model: model,
         aux_models,
+        model_usage: Vec::new(),
         usage_reported: Some(acc.reported),
         usage_from_session_log: false,
         // One HTTP completion; the tool loop counts its own.
@@ -1966,6 +1967,7 @@ impl HttpApiDriver {
         let mut cost: Option<i64> = None;
         let mut reported = crate::driver::UsageReported::default();
         let mut models = crate::driver::TurnModelTracker::default();
+        let mut per_model_usage: Vec<crate::driver::ModelTokenUsage> = Vec::new();
         let launched_model = requested_model(&first);
         let mut tool_activity = false;
         let mut plan = Some(first);
@@ -1995,16 +1997,26 @@ impl HttpApiDriver {
             if let Some(r) = outcome.usage_reported {
                 reported = reported.union(r);
             }
+            if let Some(m) = outcome.model.as_deref() {
+                crate::driver::merge_model_usage(
+                    &mut per_model_usage,
+                    m,
+                    outcome.usage,
+                    outcome.usage_reported,
+                );
+            }
             models.merge(outcome.model.as_deref(), &outcome.aux_models);
             exec.sink.on_event(TurnEvent::UsageUpdated(usage));
             let Some(tools) = host.as_mut().filter(|_| !calls.is_empty() && !last) else {
                 let (primary_model, aux_models) = models.finish();
+                per_model_usage.sort_by(|a, b| a.model.cmp(&b.model));
                 outcome.usage = usage;
                 outcome.reported_cost_micros = cost;
                 outcome.usage_reported = Some(reported);
                 outcome.model = primary_model;
                 outcome.launched_model = launched_model.or(outcome.launched_model);
                 outcome.aux_models = aux_models;
+                outcome.model_usage = per_model_usage;
                 outcome.single_request = round == 0;
                 outcome.tool_activity = tool_activity;
                 return Ok(outcome);

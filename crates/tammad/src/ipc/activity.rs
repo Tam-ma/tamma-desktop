@@ -2991,6 +2991,9 @@ mod tests {
                 billing: "api".into(),
                 model: "claude-sonnet-4-5".into(),
                 model_source: ModelSource::Reported,
+                pricing_model: None,
+                model_usage: Vec::new(),
+                multi_model_single_total: false,
                 tokens: TurnTokens {
                     input: TokenCount::reported(100),
                     output: TokenCount::reported(20),

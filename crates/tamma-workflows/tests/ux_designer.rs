@@ -579,6 +579,7 @@ fn scripted_turn(output: String) -> TurnOutcome {
         model: Some("fixture-model".into()),
         launched_model: None,
         aux_models: Vec::new(),
+        model_usage: Vec::new(),
         usage_reported: None,
         usage_from_session_log: false,
         single_request: true,

@@ -37,6 +37,7 @@ fn outcome(model: Option<&str>, usage: TokenUsage, reported: Option<UsageReporte
         model: model.map(str::to_owned),
         launched_model: None,
         aux_models: Vec::new(),
+        model_usage: Vec::new(),
         usage_reported: reported,
         usage_from_session_log: false,
         single_request: false,
@@ -629,20 +630,29 @@ impl Fixture {
 }
 
 /// `actualModel` is present only when the tool reported the model, and is then exactly that.
-/// Otherwise the record's model is the resolved one (absent for a placeholder).
+/// Otherwise the usage record's `model` stays `"unknown"` (`model_source = "unresolved"`) while
+/// `resolvedModel` / `resolvedModelSource` keep the separate routing/catalog hint.
 fn assert_actual_only_when_reported(rec: &TurnUsageRecord, finish: &Value, source: &str) {
-    assert_eq!(json_source(rec), source, "{finish}");
-    assert_eq!(finish["modelSource"], source, "{finish}");
     match source {
-        "reported" => assert_eq!(finish["actualModel"], rec.model.as_str(), "{finish}"),
+        "reported" => {
+            assert_eq!(json_source(rec), "reported", "{finish}");
+            assert_eq!(finish["modelSource"], "reported", "{finish}");
+            assert_eq!(finish["actualModel"], rec.model.as_str(), "{finish}");
+        }
         "unresolved" => {
+            assert_eq!(json_source(rec), "unresolved", "{finish}");
+            assert_eq!(finish["modelSource"], "unresolved", "{finish}");
+            assert_eq!(rec.model, "unknown", "{finish}");
             assert!(finish.get("actualModel").is_none(), "{finish}");
             assert!(finish.get("resolvedModel").is_none(), "{finish}");
             assert_eq!(finish["resolvedModelSource"], "unresolved", "{finish}");
         }
         _ => {
+            assert_eq!(json_source(rec), "unresolved", "{finish}");
+            assert_eq!(finish["modelSource"], "unresolved", "{finish}");
+            assert_eq!(rec.model, "unknown", "{finish}");
             assert!(finish.get("actualModel").is_none(), "{finish}");
-            assert_eq!(finish["resolvedModel"], rec.model.as_str(), "{finish}");
+            assert!(finish.get("resolvedModel").is_some(), "{finish}");
             assert_eq!(finish["resolvedModelSource"], source, "{finish}");
         }
     }
@@ -730,7 +740,7 @@ fn finish_has_no_actual_model_when_the_model_is_a_placeholder() {
         .unwrap();
     let (rec, finish) = fx.finish_on("cursor-work", None, None);
     assert_actual_only_when_reported(&rec, &finish, "unresolved");
-    assert!(rec.model.ends_with("-default"), "{finish}");
+    assert_eq!(rec.model, "unknown", "{finish}");
 }
 
 #[test]
@@ -776,11 +786,11 @@ fn unreported_usage_is_not_zero_and_the_account_default_is_resolved() {
     assert!(resolved["actualModel"].is_null(), "{resolved}");
     let rec = fx.records().pop().unwrap();
     assert!(!rec.model.is_empty(), "the model is never empty");
-    // The account lists several Sonnet generations, so the alias names no single model: it is
-    // kept, and the price table maps Claude Code's `sonnet` to the current generation.
-    assert_eq!(rec.model, "sonnet");
+    // Unreported model stays "unknown" as the actual model identity; the separate pricing hint
+    // resolves Claude Code's `sonnet` alias to the current generation in the price table.
+    assert_eq!(rec.model, "unknown");
     assert_eq!(rec.price_model.as_deref(), Some("claude-sonnet-5-5"));
-    assert_eq!(json_source(&rec), "account_default");
+    assert_eq!(json_source(&rec), "unresolved");
     let json = serde_json::to_value(&rec).unwrap();
     assert_eq!(json["tokens"]["input"], "not_reported");
     assert_eq!(json["tokens"]["output"], "not_reported");
@@ -1019,10 +1029,11 @@ fn a_step_turn_records_its_place_and_real_role_and_a_plain_turn_adds_nothing() {
     }
     // An earlier record, stored before these fields existed, still reads.
     let mut legacy_plain = plain.clone();
-    legacy_plain
-        .as_object_mut()
-        .unwrap()
-        .remove("launchedModel");
+    if let Some(obj) = legacy_plain.as_object_mut() {
+        obj.remove("launchedModel");
+        obj.remove("tokenBreakdown");
+        obj.remove("costSource");
+    }
     let read: TurnUsageRecord = serde_json::from_value(legacy_plain).unwrap();
     assert_eq!(read.trace, Default::default());
 }
@@ -1044,6 +1055,7 @@ fn ambiguous_multi_model_turn_records_unknown_and_keeps_launched_model_separate(
         model: None,
         launched_model: Some("opus".into()),
         aux_models: vec!["claude-opus-4-1".into(), "claude-opus-4-6".into()],
+        model_usage: Vec::new(),
         usage_reported: Some(UsageReported::all()),
         usage_from_session_log: false,
         single_request: false,
@@ -1098,6 +1110,7 @@ fn ambiguous_multi_model_turn_records_unknown_and_keeps_launched_model_separate(
         model: Some("claude-opus-4-6".into()),
         launched_model: Some("opus".into()),
         aux_models: vec!["claude-sonnet-4-6".into()],
+        model_usage: Vec::new(),
         usage_reported: Some(UsageReported::all()),
         usage_from_session_log: false,
         single_request: false,
@@ -1140,4 +1153,219 @@ fn a_turn_run_through_the_registry_records_its_live_turn_and_sub_thread() {
         .filter_map(|e| e.payload["turnId"].as_str().map(str::to_owned))
         .collect();
     assert!(ids.contains(&live_id), "{live_id} in {ids:?}");
+}
+
+#[test]
+fn unreported_model_and_launch_only_opus_stay_unknown_with_estimated_cost() {
+    use tamma_providers::turn_usage::{
+        cost_note, CostBasis, CostSource, ModelSource, TokenBreakdown,
+    };
+
+    let fx = Fixture::new();
+    // 1. No reported model, no selection, no modelUsage: catalog has sonnet, but actual model
+    //    identity MUST stay "unknown" (never "sonnet" from catalog), with estimated cost.
+    fx.factory.account("claude-work").next_turn(outcome(
+        None,
+        TokenUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+            ..TokenUsage::default()
+        },
+        Some(UsageReported::all()),
+    ));
+    let _ = fx.run("developer", Some("run-catalog-only"));
+    let rec_catalog = fx.records().pop().unwrap();
+    assert_eq!(rec_catalog.model, "unknown");
+    assert_eq!(rec_catalog.model_source, ModelSource::Unresolved);
+    assert_eq!(rec_catalog.cost_basis, CostBasis::Estimated);
+    assert!(
+        rec_catalog
+            .cost_notes
+            .contains(&cost_note::ESTIMATED_MODEL.to_owned()),
+        "{:?}",
+        rec_catalog.cost_notes
+    );
+
+    // 2. Explicit `opus` launch with tokens but no reported model: actual model stays "unknown",
+    //    launchedModel stays "opus", pricing uses the separate pricing key, and cost is Estimated
+    //    (NEVER ListPrice) with `estimated_model`.
+    fx.factory.account("claude-work").next_turn(TurnOutcome {
+        output: "ok".into(),
+        native_thread_id: Some("n-opus-only".into()),
+        usage: TokenUsage {
+            input_tokens: 0,
+            output_tokens: 1_000,
+            ..TokenUsage::default()
+        },
+        reported_cost_micros: None,
+        headers: Vec::new(),
+        usage_id: Some("u-opus-only".into()),
+        model: None,
+        launched_model: Some("opus".into()),
+        aux_models: Vec::new(),
+        model_usage: Vec::new(),
+        usage_reported: Some(UsageReported::all()),
+        usage_from_session_log: false,
+        single_request: false,
+        tool_activity: false,
+    });
+    let res = fx
+        .hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-launch-only",
+            "role": "planner",
+            "input": "design",
+            "model": {"instance_id": "claude-work", "model": "opus"},
+        })))
+        .unwrap();
+    assert!(res["model_reported"].is_null(), "{res}");
+    let rec = fx.records().pop().unwrap();
+    assert_eq!(rec.model, "unknown");
+    assert_eq!(rec.model_source, ModelSource::Unresolved);
+    assert_eq!(rec.trace.launched_model.as_deref(), Some("opus"));
+    assert_eq!(rec.price_model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(rec.cost_basis, CostBasis::Estimated);
+    assert!(
+        rec.cost_notes
+            .contains(&cost_note::ESTIMATED_MODEL.to_owned()),
+        "{:?}",
+        rec.cost_notes
+    );
+    assert_eq!(rec.trace.token_breakdown, Some(TokenBreakdown::SingleTotal));
+    assert_eq!(rec.trace.cost_source, Some(CostSource::ModelPriced));
+}
+
+#[test]
+fn mixed_model_harness_usage_prices_each_model_separately_and_skips_synthetic() {
+    use tamma_providers::drivers::harness::claude_result_after_with_models;
+    use tamma_providers::turn_usage::{CostBasis, CostSource, ModelSource, TokenBreakdown};
+
+    let fx = Fixture::new();
+
+    // 1. Claude mixed-model result: Sonnet 10 out ($0.000150) + Haiku 1,000 out ($0.005000)
+    //    = $0.005150 (5,150 micros), skipping `<synthetic>`.
+    let mixed_combined = claude_result_after_with_models(
+        &json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "session_id": "s-mix-1",
+            "result": "done",
+            "model": "claude-sonnet-4-6",
+            "usage": {"input_tokens": 0, "output_tokens": 1_010, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+            "modelUsage": {
+                "claude-sonnet-4-6": {"inputTokens": 0, "outputTokens": 10, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0},
+                "claude-haiku-4-5-20251001": {"inputTokens": 0, "outputTokens": 1_000, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0},
+                "<synthetic>": {"inputTokens": 999, "outputTokens": 999}
+            }
+        }),
+        false,
+        None,
+        Some("sonnet"),
+    )
+    .unwrap();
+    assert!(
+        !mixed_combined
+            .model_usage
+            .iter()
+            .any(|m| m.model.contains("synthetic")),
+        "{:?}",
+        mixed_combined.model_usage
+    );
+    fx.factory.account("claude-work").next_turn(mixed_combined);
+    fx.run("developer", Some("run-mix-1"));
+    let rec1 = fx.records().pop().unwrap();
+    assert_eq!(rec1.model, "claude-sonnet-4-6");
+    assert_eq!(rec1.equivalent_cost_micros, Some(5_150));
+    assert_eq!(rec1.equivalent_cost_usd.as_deref(), Some("0.005150"));
+    assert_eq!(rec1.cost_basis, CostBasis::ListPrice);
+    assert_eq!(rec1.trace.token_breakdown, Some(TokenBreakdown::PerModel));
+    assert_eq!(rec1.trace.cost_source, Some(CostSource::ModelPriced));
+    assert_eq!(rec1.trace.model_usage.len(), 2);
+
+    // 2. Same per-model split when top-level `usage` only covers Sonnet (10 out):
+    //    must still total $0.005150, never $0.000150.
+    let mixed_sonnet_only_top = claude_result_after_with_models(
+        &json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "session_id": "s-mix-2",
+            "result": "done",
+            "model": "claude-sonnet-4-6",
+            "usage": {"input_tokens": 0, "output_tokens": 10, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+            "modelUsage": {
+                "claude-sonnet-4-6": {"inputTokens": 0, "outputTokens": 10, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0},
+                "claude-haiku-4-5-20251001": {"inputTokens": 0, "outputTokens": 1_000, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}
+            }
+        }),
+        false,
+        None,
+        Some("sonnet"),
+    )
+    .unwrap();
+    fx.factory
+        .account("claude-work")
+        .next_turn(mixed_sonnet_only_top);
+    fx.run("developer", Some("run-mix-2"));
+    let rec2 = fx.records().pop().unwrap();
+    assert_eq!(rec2.equivalent_cost_micros, Some(5_150));
+    assert_eq!(rec2.equivalent_cost_usd.as_deref(), Some("0.005150"));
+    assert_eq!(rec2.cost_basis, CostBasis::ListPrice);
+
+    // 3. Ambiguous Opus (`claude-opus-4-5` + `claude-opus-5-5`) with launched `"opus"`:
+    //    actual model stays "unknown", priced from per-model harness breakdown (NOT $0 unpriced).
+    let ambig_opus = claude_result_after_with_models(
+        &json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "session_id": "s-mix-3",
+            "result": "done",
+            "usage": {"input_tokens": 0, "output_tokens": 30, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+            "modelUsage": {
+                "claude-opus-4-5": {"inputTokens": 0, "outputTokens": 10, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0},
+                "claude-opus-5-5": {"inputTokens": 0, "outputTokens": 20, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}
+            }
+        }),
+        false,
+        None,
+        Some("opus"),
+    )
+    .unwrap();
+    fx.factory.account("claude-work").next_turn(ambig_opus);
+    fx.run("planner", Some("run-mix-3"));
+    let rec3 = fx.records().pop().unwrap();
+    assert_eq!(rec3.model, "unknown");
+    assert_eq!(rec3.model_source, ModelSource::Unresolved);
+    // 10 out @ $25/Mtok (250 micros) + 20 out @ $20/Mtok (400 micros) = 650 micros.
+    assert_eq!(rec3.equivalent_cost_micros, Some(650));
+    assert_eq!(rec3.trace.token_breakdown, Some(TokenBreakdown::PerModel));
+    assert_eq!(rec3.trace.cost_source, Some(CostSource::ModelPriced));
+
+    // 4. Unlisted model in `modelUsage` without a provider-reported cost stays unpriced
+    //    (`None`, never `$0`) with `cost_source = Unpriced`.
+    let unpriced_model = claude_result_after_with_models(
+        &json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "session_id": "s-mix-4",
+            "result": "done",
+            "model": "claude-opus-99-unlisted",
+            "usage": {"input_tokens": 0, "output_tokens": 50, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+            "modelUsage": {
+                "claude-opus-99-unlisted": {"inputTokens": 0, "outputTokens": 50, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}
+            }
+        }),
+        false,
+        None,
+        Some("opus"),
+    )
+    .unwrap();
+    fx.factory.account("claude-work").next_turn(unpriced_model);
+    fx.run("planner", Some("run-mix-4"));
+    let rec4 = fx.records().pop().unwrap();
+    assert_eq!(rec4.equivalent_cost_micros, None);
+    assert_eq!(rec4.trace.cost_source, Some(CostSource::Unpriced));
 }

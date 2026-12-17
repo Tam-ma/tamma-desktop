@@ -1959,5 +1959,65 @@ max_concurrent_instances = 3
     assert_eq!(completed["agent"], "architect", "{completed}");
 }
 
+#[test]
+fn thread_turn_records_requested_and_reported_models_separately() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let tid = root(&fx, &t, true);
+    // Routing selects `claude-opus-5-5` (from the default chain on `claude-work`), while the
+    // provider actually reports `claude-sonnet-4-6`.
+    let mut o = outcome("sonnet answered");
+    o.model = Some("claude-sonnet-4-6".into());
+    fx.factory.account("claude-work").next_turn(o);
+    ok(
+        &t,
+        "thread.send",
+        json!({"thread_id": tid, "text": "Plan it"}),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": tid}));
+
+    let completed = fx
+        .events_of("THREAD.TURN.COMPLETED")
+        .into_iter()
+        .find(|e| e["threadId"] == tid)
+        .expect("THREAD.TURN.COMPLETED");
+    assert_eq!(completed["model"], "claude-sonnet-4-6", "{completed}");
+    assert_eq!(
+        completed["reportedModel"], "claude-sonnet-4-6",
+        "{completed}"
+    );
+    assert!(
+        completed["requestedModel"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty() && m != "claude-sonnet-4-6"),
+        "requestedModel must stay distinct from reportedModel: {completed}"
+    );
+    let requested = completed["requestedModel"].as_str().unwrap().to_owned();
+
+    let view = get(&t, &tid);
+    let attempt = view["attempts"].as_array().unwrap().last().unwrap();
+    assert_eq!(attempt["model_id"], "claude-sonnet-4-6", "{attempt}");
+    assert_eq!(attempt["requested_model"], requested, "{attempt}");
+
+    let hist = t
+        .thread_history("payments", None, Some(&tid), false, None, 20)
+        .unwrap();
+    let hist_attempt = hist["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["kind"] == "attempt")
+        .expect("attempt in thread.history");
+    assert_eq!(
+        hist_attempt["model_id"], "claude-sonnet-4-6",
+        "{hist_attempt}"
+    );
+    assert_eq!(
+        hist_attempt["reported_model"], "claude-sonnet-4-6",
+        "{hist_attempt}"
+    );
+    assert_eq!(hist_attempt["requested_model"], requested, "{hist_attempt}");
+}
+
 #[path = "unit/panel_receipts.rs"]
 mod panel_receipts;

@@ -2592,3 +2592,94 @@ fn session_metadata_joins_by_live_turn_id_with_legacy_fallback_and_no_retry_doub
     assert_eq!(ab.ms, 3_000);
     assert_eq!(aa.ms + ab.ms, 4_500);
 }
+
+#[test]
+fn retry_switching_cli_joins_sessions_per_attempt_and_bounds_inferred_intervals() {
+    let base_ms = parse_ms("2026-12-06T10:00:00.000Z").unwrap();
+    let cost_ev =
+        |seq: u64, at_ms_offset: i64, turn_id: &str, live_turn_id: &str, provider: &str| {
+            ev(
+                seq,
+                "COST.TURN.RECORDED",
+                (at_ms_offset / 1_000) as u32,
+                json!({
+                    "turn_id": turn_id,
+                    "live_turn_id": live_turn_id,
+                    "run_id": "wf-retry-cli",
+                    "agent_id": "wf-retry-cli:implement",
+                    "role": "developer",
+                    "provider": provider,
+                    "model": "claude-sonnet-4-6",
+                    "model_source": "reported",
+                    "at_ms": base_ms + at_ms_offset,
+                    "tokens": {"input": 100, "output": 20},
+                    "equivalent_cost_micros": 100,
+                    "cost_basis": "list_price",
+                    "stage_id": "implement",
+                }),
+            )
+        };
+    // Workflow starts at t=10s. A 5s live turn retries from Claude (11s–13s, 2s) to Codex
+    // (13s–16s, 3s), with one shared ACT.SESSION.ENDED(durationMs=5000) and no explicit
+    // per-attempt `duration_ms`.
+    let events = vec![
+        ev(
+            1,
+            "WORKFLOW.RUN.STARTED",
+            10,
+            json!({"workflow_id": "wf-retry-cli"}),
+        ),
+        ev(
+            2,
+            "ACT.SESSION.STARTED",
+            11,
+            json!({"turnId": "live-cc", "cli": {"kind": "program", "name": "claude"}}),
+        ),
+        cost_ev(3, 13_000, "att-claude", "live-cc", "claude"),
+        ev(
+            4,
+            "ACT.SESSION.STARTED",
+            13,
+            json!({"turnId": "live-cc", "cli": {"kind": "program", "name": "codex"}}),
+        ),
+        cost_ev(5, 16_000, "att-codex", "live-cc", "codex"),
+        ev(
+            6,
+            "ACT.SESSION.ENDED",
+            16,
+            json!({"turnId": "live-cc", "durationMs": 5_000}),
+        ),
+        ev(
+            7,
+            "WORKFLOW.RUN.COMPLETED",
+            17,
+            json!({"workflow_id": "wf-retry-cli", "status": "completed"}),
+        ),
+    ];
+    let t = build("wf-retry-cli", &events).unwrap();
+    assert_eq!(t.turns.len(), 2, "{:#?}", t.turns);
+    let first = t.turns.iter().find(|x| x.turn_id == "att-claude").unwrap();
+    let second = t.turns.iter().find(|x| x.turn_id == "att-codex").unwrap();
+    assert_eq!(
+        first.cli.as_ref().and_then(|c| c.name.as_deref()),
+        Some("claude")
+    );
+    assert_eq!(
+        second.cli.as_ref().and_then(|c| c.name.as_deref()),
+        Some("codex")
+    );
+    assert_eq!(
+        first.ms, 2_000,
+        "bounded by session start, not 5000ms: {first:#?}"
+    );
+    assert_eq!(
+        second.ms, 3_000,
+        "gets remaining 3000ms, not 0ms: {second:#?}"
+    );
+    assert_eq!(first.ms + second.ms, 5_000);
+    // Inferred start must never precede workflow start (t=10s -> base_ms + 10_000).
+    assert!(
+        first.started_at_ms >= base_ms + 10_000,
+        "first turn must start at/after workflow start: {first:#?}"
+    );
+}

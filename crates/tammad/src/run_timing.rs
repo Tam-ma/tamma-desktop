@@ -982,39 +982,68 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         .filter(|e| is_ours(e.s("workflow_id")) || is_ours(e.s("run_id")))
         .collect();
     let mut inputs_used = vec![false; inputs.len()];
-    // The first session start of each turn: the CLI it ran.
-    let mut clis: HashMap<&str, TurnCli> = HashMap::new();
+    struct SessionStart<'a> {
+        seq: u64,
+        ms: i64,
+        attempt_id: Option<&'a str>,
+        cli: Option<TurnCli>,
+    }
+    struct SessionEnd<'a> {
+        attempt_id: Option<&'a str>,
+        duration_ms: i64,
+    }
+    // Every session start and end per turn key (`live_turn_id` or legacy `turn_id`), in event
+    // order, so retries that switch CLI (e.g. Claude → Codex) each match their own session start
+    // and never borrow duration from another attempt or extend before workflow start.
+    let mut session_starts: HashMap<&str, Vec<SessionStart<'_>>> = HashMap::new();
     for e in evs.iter().filter(|e| e.ty == "ACT.SESSION.STARTED") {
-        if let (Some(turn), Some(cli)) = (e.s("turnId"), e.p.get("cli")) {
-            clis.entry(turn).or_insert_with(|| TurnCli {
+        if let Some(turn) = e.s("turnId") {
+            let cli = e.p.get("cli").map(|cli| TurnCli {
                 kind: str_at(cli, "kind"),
                 name: str_at(cli, "name"),
                 version: str_at(cli, "version"),
                 path: str_at(cli, "path"),
             });
+            session_starts.entry(turn).or_default().push(SessionStart {
+                seq: e.seq,
+                ms: e.ms,
+                attempt_id: e.s("attemptId"),
+                cli,
+            });
         }
     }
-    let session_ms: HashMap<&str, i64> = evs
-        .iter()
-        .filter(|e| e.ty == "ACT.SESSION.ENDED")
-        .filter_map(|e| Some((e.s("turnId")?, u64_at(e.p, "durationMs")? as i64)))
-        .collect();
+    let mut session_ends: HashMap<&str, Vec<SessionEnd<'_>>> = HashMap::new();
+    for e in evs.iter().filter(|e| e.ty == "ACT.SESSION.ENDED") {
+        if let (Some(turn), Some(dur)) = (e.s("turnId"), u64_at(e.p, "durationMs")) {
+            session_ends.entry(turn).or_default().push(SessionEnd {
+                attempt_id: e.s("attemptId"),
+                duration_ms: dur as i64,
+            });
+        }
+    }
     let mut chat_turns = 0u32;
     let mut no_duration = 0u32;
     let mut turns: Vec<Turn> = Vec::new();
     let mut turn_intervals: Vec<(i64, i64, Option<String>)> = Vec::new();
     let session_key_of = |e: &Ev<'_>| -> Option<&str> {
+        let lookup = |id: &str| {
+            session_starts
+                .get_key_value(id)
+                .map(|(&k, _)| k)
+                .or_else(|| session_ends.get_key_value(id).map(|(&k, _)| k))
+        };
         e.s("live_turn_id")
-            .and_then(|id| session_ms.get_key_value(id).map(|(&k, _)| k))
-            .or_else(|| {
-                e.s("turn_id")
-                    .and_then(|id| session_ms.get_key_value(id).map(|(&k, _)| k))
-            })
+            .and_then(lookup)
+            .or_else(|| e.s("turn_id").and_then(lookup))
     };
-    let turn_ms = |e: &Ev| {
-        u64_at(e.p, "duration_ms")
-            .map(|d| d as i64)
-            .or_else(|| session_key_of(e).and_then(|id| session_ms.get(id).copied()))
+    let turn_ms_hint = |e: &Ev| {
+        u64_at(e.p, "duration_ms").map(|d| d as i64).or_else(|| {
+            session_key_of(e).and_then(|id| {
+                session_ends
+                    .get(id)
+                    .map(|ends| ends.iter().map(|s| s.duration_ms).sum())
+            })
+        })
     };
     // The run's own turns that started before its end, and the Orchestrator's chat turns in
     // the run's project that ended inside its time (chat turns carry no run id).
@@ -1030,7 +1059,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
                 && e.s("run_id").is_none()
                 && e.e.tag("projectId") == run_project;
             if ours {
-                at - turn_ms(e).unwrap_or(0) < end
+                at - turn_ms_hint(e).unwrap_or(0) < end
             } else {
                 chat && at > start && at <= end
             }
@@ -1041,12 +1070,28 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         .filter_map(|e| e.s("agent_id"))
         .filter(|a| a.starts_with("orc-"))
         .collect();
+    // Order turns chronologically; for records without an explicit `duration_ms`, bound the
+    // estimated start by the matching preceding `ACT.SESSION.STARTED` and workflow `start` so
+    // retries sharing a live turn stay in execution order and never jump before workflow start.
     cost_turns.sort_by_key(|e| {
         let at = u64_at(e.p, "at_ms").map_or(e.ms, |v| v as i64);
-        (at - turn_ms(e).unwrap_or(0), e.seq)
+        let est_start = match u64_at(e.p, "duration_ms").map(|d| d as i64) {
+            Some(d) => at - d,
+            None => {
+                let sess_floor = session_key_of(e)
+                    .and_then(|key| session_starts.get(key))
+                    .and_then(|starts| starts.iter().rfind(|s| s.seq < e.seq).map(|s| s.ms))
+                    .unwrap_or(start)
+                    .max(start);
+                let hint = turn_ms_hint(e).unwrap_or(0);
+                (at - hint).max(sess_floor)
+            }
+        };
+        (est_start, e.seq)
     });
-    // Track explicit per-attempt durations and consume each `ACT.SESSION.ENDED` whole-session
-    // duration at most once so retries sharing one `live_turn_id` never double-count it.
+    // Track explicit per-attempt durations and remaining shared session budgets so retries
+    // sharing one `live_turn_id` each receive only their bounded elapsed share (never doubled
+    // and never extending before workflow start or a prior attempt's end).
     let mut explicit_by_session: HashMap<&str, i64> = HashMap::new();
     for e in &cost_turns {
         if let Some(d) = u64_at(e.p, "duration_ms").map(|d| d as i64) {
@@ -1055,32 +1100,120 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             }
         }
     }
-    let mut session_ms_consumed: HashSet<&str> = HashSet::new();
+    let mut used_starts: HashMap<&str, Vec<bool>> = session_starts
+        .iter()
+        .map(|(&k, v)| (k, vec![false; v.len()]))
+        .collect();
+    let mut used_ends: HashMap<&str, Vec<bool>> = session_ends
+        .iter()
+        .map(|(&k, v)| (k, vec![false; v.len()]))
+        .collect();
+    let mut remaining_session_ms: HashMap<&str, i64> = session_ends
+        .iter()
+        .map(|(&k, ends)| {
+            let total: i64 = ends
+                .iter()
+                .filter(|s| s.attempt_id.is_none())
+                .map(|s| s.duration_ms)
+                .sum();
+            let already = explicit_by_session.get(k).copied().unwrap_or(0);
+            (k, (total - already).max(0))
+        })
+        .collect();
+    let mut last_attempt_end: HashMap<&str, i64> = HashMap::new();
     for e in cost_turns {
         let agent_id = e.s("agent_id").unwrap_or_default();
         let at = u64_at(e.p, "at_ms").map_or(e.ms, |v| v as i64);
-        let duration = match u64_at(e.p, "duration_ms").map(|d| d as i64) {
-            Some(d) => d,
-            None => match session_key_of(e).and_then(|key| {
-                session_ms_consumed.insert(key).then(|| {
-                    let total = session_ms[key];
-                    let already = explicit_by_session.get(key).copied().unwrap_or(0);
-                    (total - already).max(0)
+        let turn_id = e.s("turn_id").unwrap_or_default().to_owned();
+        let sess_key = session_key_of(e);
+        // Join this attempt to its own `ACT.SESSION.STARTED`: exact `attemptId` first, then the
+        // latest unused session start preceding this cost record, falling back to the latest
+        // preceding session start when multiple retries share a single session start.
+        let matched_start: Option<(i64, Option<TurnCli>)> = sess_key.and_then(|key| {
+            let starts = session_starts.get(key)?;
+            let used = used_starts.get_mut(key)?;
+            let idx = starts
+                .iter()
+                .enumerate()
+                .find(|(i, s)| !used[*i] && s.attempt_id == Some(turn_id.as_str()))
+                .or_else(|| {
+                    starts
+                        .iter()
+                        .enumerate()
+                        .rfind(|(i, s)| !used[*i] && s.seq < e.seq)
                 })
-            }) {
-                Some(d) => d,
-                None => {
-                    no_duration += 1;
-                    0
+                .or_else(|| starts.iter().enumerate().rfind(|(_, s)| s.seq < e.seq))
+                .or_else(|| starts.iter().enumerate().next())
+                .map(|(i, _)| i)?;
+            used[idx] = true;
+            Some((starts[idx].ms, starts[idx].cli.clone()))
+        });
+        let (sess_start_ms, matched_cli) = match matched_start {
+            Some((ms, cli)) => (Some(ms), cli),
+            None => (None, None),
+        };
+        let duration = match u64_at(e.p, "duration_ms").map(|d| d as i64) {
+            Some(d) => {
+                if let Some(key) = sess_key {
+                    last_attempt_end.insert(key, at);
                 }
-            },
+                d
+            }
+            None => {
+                let mut lower_bound = start;
+                if let Some(ms) = sess_start_ms {
+                    lower_bound = lower_bound.max(ms);
+                }
+                if let Some(prev_end) = sess_key.and_then(|k| last_attempt_end.get(k).copied()) {
+                    lower_bound = lower_bound.max(prev_end);
+                }
+                let max_possible = (at - lower_bound).max(0);
+                // Check for an attempt-specific `ACT.SESSION.ENDED` first.
+                let exact_end = sess_key.and_then(|key| {
+                    let ends = session_ends.get(key)?;
+                    let used = used_ends.get_mut(key)?;
+                    let idx = ends
+                        .iter()
+                        .enumerate()
+                        .find(|(i, s)| !used[*i] && s.attempt_id == Some(turn_id.as_str()))
+                        .map(|(i, _)| i)?;
+                    used[idx] = true;
+                    Some(ends[idx].duration_ms)
+                });
+                let inferred = if let Some(d) = exact_end {
+                    Some(d.min(max_possible))
+                } else if let Some(key) = sess_key {
+                    if let Some(rem) = remaining_session_ms.get_mut(key) {
+                        if session_ends.contains_key(key) {
+                            let take = (*rem).min(max_possible);
+                            *rem = (*rem - take).max(0);
+                            Some(take)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(key) = sess_key {
+                    last_attempt_end.insert(key, at);
+                }
+                match inferred {
+                    Some(d) => d,
+                    None => {
+                        no_duration += 1;
+                        0
+                    }
+                }
+            }
         };
         let t_start = at - duration;
         let chat = agent_id.starts_with("orc-");
         if chat {
             chat_turns += 1;
         }
-        let turn_id = e.s("turn_id").unwrap_or_default().to_owned();
         let finish = finishes.get(turn_id.as_str()).copied();
         let role_ev = finish.and_then(|f| {
             evs.iter().find(|r| {
@@ -1196,11 +1329,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             .or_else(|| str_at(e.p, "stage"))
             .or(step)
             .or_else(|| (in_req || in_dev).then(|| stage.clone()).flatten());
-        let cli = e
-            .s("live_turn_id")
-            .and_then(|id| clis.get(id))
-            .or_else(|| clis.get(turn_id.as_str()))
-            .cloned();
+        let cli = matched_cli;
         phases[phase_idx].turns += 1;
         turns.push(Turn {
             index: turns.len() as u32 + 1,

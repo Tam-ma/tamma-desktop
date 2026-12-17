@@ -1168,6 +1168,7 @@ struct CodexTurn {
     last_error: Option<String>,
     /// True once the peer emits any non-user-echo model/tool/reasoning/usage frame for this turn.
     saw_activity: bool,
+    models: crate::driver::TurnModelTracker,
 }
 
 /// What a frame meant for the turn.
@@ -1219,6 +1220,29 @@ impl CodexTurn {
         }
         if self.foreign(params) {
             return Step::Continue;
+        }
+        let is_user_item = params
+            .pointer("/item/type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| {
+                t.eq_ignore_ascii_case("userMessage") || t.eq_ignore_ascii_case("user_message")
+            });
+        if !is_user_item {
+            for ptr in [
+                "/model",
+                "/turn/model",
+                "/item/model",
+                "/tokenUsage/model",
+                "/tokenUsage/last/model",
+            ] {
+                if let Some(m) = params
+                    .pointer(ptr)
+                    .and_then(Value::as_str)
+                    .and_then(|s| safe_token("model", s).ok())
+                {
+                    self.models.observe(Some(m));
+                }
+            }
         }
         match method {
             "item/agentMessage/delta" => {
@@ -1723,6 +1747,16 @@ impl CodexDriver {
                 .to_owned(),
             ..CodexTurn::default()
         };
+        st.models.observe(thread_model.as_deref());
+        for ptr in ["/turn/model", "/model"] {
+            if let Some(m) = turn
+                .pointer(ptr)
+                .and_then(Value::as_str)
+                .and_then(|s| safe_token("model", s).ok())
+            {
+                st.models.observe(Some(m));
+            }
+        }
         let turn_started = Instant::now();
         let mut interrupted_at: Option<Instant> = None;
 
@@ -1811,6 +1845,7 @@ impl CodexDriver {
                 Frame::Response { .. } => {}
             }
         };
+        let (reported_model, aux_models) = st.models.clone().finish();
         let result = done.map(|()| TurnOutcome {
             output: st.output(),
             native_thread_id: Some(st.thread_id.clone()),
@@ -1818,9 +1853,10 @@ impl CodexDriver {
             reported_cost_micros: None,
             headers: Vec::new(),
             usage_id: (!st.turn_id.is_empty()).then(|| st.turn_id.clone()),
-            model: thread_model,
+            model: reported_model,
             launched_model: model.map(str::to_owned),
-            aux_models: Vec::new(),
+            aux_models,
+            model_usage: Vec::new(),
             usage_reported: Some(st.usage_reported),
             usage_from_session_log: false,
             single_request: false,
@@ -2028,6 +2064,8 @@ impl CodexDriver {
         let started = Instant::now();
         let mut kept = String::new();
         let mut tools = HashSet::new();
+        let mut stream_models = crate::driver::TurnModelTracker::default();
+        let launched = super::harness::optional_model(&req.model)?.map(str::to_owned);
         loop {
             if exec.cancel.is_cancelled() {
                 conn.kill();
@@ -2051,6 +2089,21 @@ impl CodexDriver {
             let item = v.get("item").unwrap_or(&Value::Null);
             let item_ty = str_at(item, "type").unwrap_or_default();
             let item_id = str_at(item, "id").unwrap_or_default().to_owned();
+            // Record model observations from every non-user event BEFORE filtering `kept`, so
+            // frames like `turn.started` establish the authoritative primary model.
+            if !item_ty.eq_ignore_ascii_case("user_message")
+                && !item_ty.eq_ignore_ascii_case("userMessage")
+            {
+                for ptr in ["/model", "/turn/model", "/thread/model", "/item/model"] {
+                    if let Some(m) = v
+                        .pointer(ptr)
+                        .and_then(Value::as_str)
+                        .and_then(|s| safe_token("model", s).ok())
+                    {
+                        stream_models.observe(Some(m));
+                    }
+                }
+            }
             match ty.as_str() {
                 "thread.started" => {
                     if let Some(id) = str_at(&v, "thread_id") {
@@ -2110,7 +2163,7 @@ impl CodexDriver {
                 "item.completed" => item_ty == "agent_message",
                 t => matches!(
                     t,
-                    "thread.started" | "turn.completed" | "turn.failed" | "error"
+                    "thread.started" | "turn.started" | "turn.completed" | "turn.failed" | "error"
                 ),
             };
             if wanted {
@@ -2120,7 +2173,14 @@ impl CodexDriver {
         }
         let stderr = conn.finish(self.limits.exit_grace);
         match parse_codex_events(&kept) {
-            Ok(o) => {
+            Ok(mut o) => {
+                stream_models.merge(o.model.as_deref(), &o.aux_models);
+                let (primary, aux) = stream_models.finish();
+                o.model = primary;
+                o.aux_models = aux;
+                if o.launched_model.is_none() {
+                    o.launched_model = launched;
+                }
                 exec.sink.on_event(TurnEvent::UsageUpdated(o.usage));
                 Ok(o)
             }

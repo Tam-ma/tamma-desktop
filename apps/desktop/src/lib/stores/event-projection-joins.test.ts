@@ -89,7 +89,7 @@ describe("stored event consumers", () => {
     // Nothing reported, nothing requested and nothing resolved: no model is named.
     append("PROVIDER_RUN.FINISH.SUCCEEDED", { accountId: "local:test", resolvedModelSource: "unresolved",
       modelSource: "unresolved", usage: {} });
-    expect(state.usage.at(-1)).toMatchObject({ model: "Default model" });
+    expect(state.usage.at(-1)).toMatchObject({ model: "unknown" });
   });
 
   it("renders a proposed change only once and retains the valid entries in its diff", () => {
@@ -220,5 +220,96 @@ describe("replaying project history", () => {
     append("PROVIDER.QUOTA.EXHAUSTED", account);
     append("PROVIDER.QUOTA.RECOVERED", account);
     expect(state.accounts[0]?.status).toBe("standby");
+  });
+
+  it("updates sub-thread role on THREAD.ROLE.UPDATED and authoritative status changes", () => {
+    const { state, append } = timeline();
+    append("SUBTHREAD.SPAWN.RECORDED", {
+      subThreadId: "child-1",
+      projectId: "proj-1",
+      agent: "architect",
+      title: "Audit plan",
+      status: "running",
+    });
+    expect(state.subThreads[0]).toMatchObject({ id: "child-1", agent: "architect", status: "running" });
+
+    // Rerouted before/at dispatch via THREAD.ROLE.UPDATED, then running & completed.
+    append("THREAD.ROLE.UPDATED", {
+      threadId: "child-1",
+      projectId: "proj-1",
+      persona: "auditor",
+      previousRole: "architect",
+      role: "tester",
+    });
+    expect(state.subThreads[0]).toMatchObject({ id: "child-1", agent: "tester", status: "running" });
+
+    append("SUBTHREAD.STATUS.CHANGED", {
+      subThreadId: "child-1",
+      projectId: "proj-1",
+      agent: "tester",
+      status: "running",
+    });
+    append("SUBTHREAD.STATUS.CHANGED", {
+      subThreadId: "child-1",
+      projectId: "proj-1",
+      agent: "tester",
+      status: "done",
+    });
+    expect(state.subThreads[0]).toMatchObject({ id: "child-1", agent: "tester", status: "done" });
+
+    // Even if only SUBTHREAD.STATUS.CHANGED carries the updated agent, it updates in place.
+    append("SUBTHREAD.STATUS.CHANGED", {
+      subThreadId: "child-1",
+      projectId: "proj-1",
+      agent: "reviewer",
+      status: "done",
+    });
+    expect(state.subThreads[0]).toMatchObject({ id: "child-1", agent: "reviewer", status: "done" });
+  });
+
+  it("groups unresolved provider finishes under unknown instead of the requested model", () => {
+    const { state, append } = timeline();
+    append("PROVIDER_RUN.FINISH.SUCCEEDED", {
+      accountId: "claude:work",
+      model: "opus",
+      requestedModel: "opus",
+      resolvedModel: "claude-opus-5-5",
+      resolvedModelSource: "selected",
+      modelSource: "unresolved",
+      usage: { input_tokens: 100, output_tokens: 20 },
+    });
+    expect(state.usage.at(-1)).toMatchObject({ model: "unknown" });
+  });
+
+  it("records visual_verify sub-threads with executor tamma rather than tester", () => {
+    const { state, append } = timeline();
+    append("WORKFLOW.VISUAL_VERIFY.COMPLETED", {
+      workflow_id: "wf-vv",
+      project_id: "proj-1",
+      stage_id: "visual_verify",
+      passed: false,
+      skipped: true,
+      skip_reason: "headless",
+      executor: "tamma",
+    });
+    expect(state.subThreads[0]).toMatchObject({
+      id: "wf-vv:visual_verify",
+      agent: "tamma",
+      status: "done",
+    });
+
+    // Even without an explicit executor field, WORKFLOW_STAGE_META defaults visual_verify to tamma.
+    append("WORKFLOW.VISUAL_VERIFY.COMPLETED", {
+      workflow_id: "wf-vv-2",
+      project_id: "proj-1",
+      stage_id: "visual_verify",
+      passed: true,
+      skipped: false,
+    });
+    expect(state.subThreads[1]).toMatchObject({
+      id: "wf-vv-2:visual_verify",
+      agent: "tamma",
+      status: "done",
+    });
   });
 });

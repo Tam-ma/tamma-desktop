@@ -3359,3 +3359,162 @@ fn acp_preserves_current_model_id_across_turns_and_collects_aux_models() {
     drop(driver_missing);
     launcher_missing.join();
 }
+
+#[test]
+fn acp_empty_set_model_ack_and_config_update_refresh_reported_model() {
+    let f = fixture("acpRegistry:kimi-code", json!({}));
+    let bin = f.root.join("kimi-bin");
+    std::fs::write(&bin, "").unwrap();
+    let mut ctx = f.ctx.clone();
+    ctx.instance.config = json!({"binary": bin.to_string_lossy()});
+    let launcher = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({}));
+        // Turn 1: `session/new` has no currentModelId, `session/set_model` returns empty ack `{}`
+        // (must NOT record requested model as primary), and `session/prompt` reports `"provider-actual"`.
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-ack"}));
+        let set = a.expect("session/set_model");
+        a.reply(&set, json!({}));
+        let p1 = a.expect("session/prompt");
+        a.notify(
+            "session/update",
+            update(
+                "s-ack",
+                json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "one"}}),
+            ),
+        );
+        a.reply(
+            &p1,
+            json!({"stopReason": "end_turn", "models": {"currentModelId": "provider-actual"}}),
+        );
+
+        // Turn 2 on the reused session: a `config_option_update` changes model to `"second-actual"`,
+        // and the prompt result omits `currentModelId` — reused cache must reflect `"second-actual"`,
+        // not stale `"provider-actual"`.
+        let p2 = a.expect("session/prompt");
+        a.notify(
+            "session/update",
+            update(
+                "s-ack",
+                json!({
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [{"id": "model", "category": "model", "currentValue": "second-actual"}]
+                }),
+            ),
+        );
+        a.notify(
+            "session/update",
+            update(
+                "s-ack",
+                json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "two"}}),
+            ),
+        );
+        a.reply(&p2, json!({"stopReason": "end_turn"}));
+
+        // Turn 3 on the same session without any new updates: must still use refreshed `"second-actual"`.
+        let p3 = a.expect("session/prompt");
+        a.notify(
+            "session/update",
+            update(
+                "s-ack",
+                json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "three"}}),
+            ),
+        );
+        a.reply(&p3, json!({"stopReason": "end_turn"}));
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::AcpRegistry("kimi-code".into()), &launcher);
+    let out1 = driver
+        .run_turn(&ctx, &turn("requested-model", "first"))
+        .unwrap();
+    assert_eq!(out1.model.as_deref(), Some("provider-actual"));
+    assert_eq!(out1.launched_model.as_deref(), Some("requested-model"));
+    assert!(out1.aux_models.is_empty(), "{:?}", out1.aux_models);
+
+    let mut req2 = turn("", "second");
+    req2.native_thread_id = out1.native_thread_id.clone();
+    let out2 = driver.run_turn(&ctx, &req2).unwrap();
+    assert_eq!(out2.model.as_deref(), Some("second-actual"));
+
+    let mut req3 = turn("", "third");
+    req3.native_thread_id = out1.native_thread_id.clone();
+    let out3 = driver.run_turn(&ctx, &req3).unwrap();
+    assert_eq!(out3.model.as_deref(), Some("second-actual"));
+    assert!(out3.aux_models.is_empty(), "{:?}", out3.aux_models);
+
+    drop(driver);
+    launcher.join();
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_jsonl_and_app_server_preserve_primary_and_track_aux_models() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Codex JSONL exec fallback: `turn.started` reports `"gpt-5-primary"` while a later
+    //    assistant item reports `"gpt-5-helper"`. `turn.started` must NOT be dropped before
+    //    model tracking, so primary stays `"gpt-5-primary"` and helper is in `aux_models`.
+    let f = fixture("codex", json!({}));
+    let fake_codex = f.root.join("fake-codex");
+    std::fs::write(
+        &fake_codex,
+        r#"#!/bin/sh
+echo '{"type":"thread.started","thread_id":"th-jsonl"}'
+echo '{"type":"turn.started","model":"gpt-5-primary"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","model":"gpt-5-helper","text":"helper note"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut ctx = f.ctx.clone();
+    ctx.instance.config = json!({
+        "transport": "exec",
+        "binary": fake_codex.to_string_lossy(),
+    });
+    let driver = CodexDriver::new();
+    let (_sink, exec) = collecting();
+    let jsonl_out = driver
+        .run_turn_streaming(&ctx, &turn("gpt-5-primary", "go"), &exec)
+        .unwrap();
+    assert_eq!(jsonl_out.model.as_deref(), Some("gpt-5-primary"));
+    assert_eq!(jsonl_out.aux_models, vec!["gpt-5-helper".to_owned()]);
+
+    // 2. Codex app-server RPC: `thread/start` reports `"gpt-5-primary"` and an RPC notification
+    //    names helper `"gpt-5-helper"` — `aux_models` must contain `"gpt-5-helper"`.
+    let f_rpc = fixture("codex", json!({}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        let st = a.expect("thread/start");
+        a.reply(
+            &st,
+            json!({"thread": {"id": "th-rpc"}, "model": "gpt-5-primary"}),
+        );
+        let tu = a.expect("turn/start");
+        a.reply(&tu, json!({"turn": {"id": "tu-rpc"}}));
+        a.notify(
+            "item/completed",
+            json!({"threadId": "th-rpc", "turnId": "tu-rpc", "item": {"type": "agentMessage", "model": "gpt-5-helper", "text": "done"}}),
+        );
+        a.notify(
+            "item/agentMessage/delta",
+            json!({"threadId": "th-rpc", "turnId": "tu-rpc", "itemId": "m-1", "delta": "ok"}),
+        );
+        a.notify(
+            "turn/completed",
+            json!({"threadId": "th-rpc", "turnId": "tu-rpc", "turn": {"id": "tu-rpc", "status": "completed"}}),
+        );
+        a.wait_eof();
+    })]);
+    let rpc_driver = CodexDriver::new()
+        .with_launcher(launcher.clone())
+        .with_limits(limits());
+    let (_sink, exec) = collecting();
+    let rpc_out = rpc_driver
+        .run_turn_streaming(&f_rpc.ctx, &turn("gpt-5-primary", "go"), &exec)
+        .unwrap();
+    assert_eq!(rpc_out.model.as_deref(), Some("gpt-5-primary"));
+    assert_eq!(rpc_out.aux_models, vec!["gpt-5-helper".to_owned()]);
+    drop(rpc_driver);
+    launcher.join();
+}

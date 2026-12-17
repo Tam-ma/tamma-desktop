@@ -148,6 +148,41 @@ pub enum UsageSource {
     None,
 }
 
+/// Whether the harness reported tokens split per model or as one combined total.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenBreakdown {
+    /// The harness reported token counts per model (stored in `modelUsage`).
+    PerModel,
+    /// The harness reported only a single total with no per-model split.
+    SingleTotal,
+}
+
+/// How a turn's or per-model record's cost was determined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostSource {
+    /// Cost reported directly by the provider harness.
+    ProviderReported,
+    /// Priced from the harness-reported token counts × that model's published/override rates.
+    ModelPriced,
+    /// Neither a provider-reported cost nor a model rate was available (shown as unknown, never $0).
+    Unpriced,
+}
+
+/// One model's harness-reported token counts and per-model cost inside a turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PricedModelUsage {
+    pub model: String,
+    #[serde(default)]
+    pub usage: TokenUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_micros: Option<Micros>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<String>,
+    pub cost_source: CostSource,
+}
+
 /// One turn's usage and equivalent cost, as stored.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnUsageRecord {
@@ -276,6 +311,31 @@ pub struct TurnTrace {
         alias = "aux_models"
     )]
     pub aux_models: Vec<String>,
+    /// Per-model token breakdown reported by the provider harness, priced per model.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        rename = "modelUsage",
+        alias = "model_usage"
+    )]
+    pub model_usage: Vec<PricedModelUsage>,
+    /// Whether the harness reported tokens per model (`"per_model"`) or as a single total with
+    /// no per-model split (`"single_total"`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "tokenBreakdown",
+        alias = "token_breakdown"
+    )]
+    pub token_breakdown: Option<TokenBreakdown>,
+    /// How this turn's cost was obtained (`"provider_reported"`, `"model_priced"`, or `"unpriced"`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "costSource",
+        alias = "cost_source"
+    )]
+    pub cost_source: Option<CostSource>,
     /// The turn resumed the provider's earlier session instead of starting a new one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resumed: bool,
@@ -306,6 +366,14 @@ pub struct TurnFacts {
     pub billing: String,
     pub model: String,
     pub model_source: ModelSource,
+    /// Separate pricing hint (e.g. launched or selected model) used when `model` is unresolved.
+    /// Pricing via this hint always records [`cost_note::ESTIMATED_MODEL`] and [`CostBasis::Estimated`].
+    pub pricing_model: Option<String>,
+    /// Per-model token breakdowns reported by the provider, when available.
+    pub model_usage: Vec<crate::driver::ModelTokenUsage>,
+    /// Multiple models ran in this turn, but the harness reported only a single token total
+    /// without a per-model split.
+    pub multi_model_single_total: bool,
     pub tokens: TurnTokens,
     pub usage_source: UsageSource,
     pub duration_ms: Option<u64>,
@@ -373,6 +441,12 @@ fn resolve_alias(model: &str, discovered: &[String]) -> String {
     }
 }
 
+/// Resolves a non-authoritative pricing hint (e.g. launched model) against the account's
+/// discovered catalog only when the alias matches unambiguously.
+pub fn resolve_pricing_hint(model: &str, discovered: &[String]) -> String {
+    resolve_alias(model, discovered)
+}
+
 /// The model a turn is recorded and priced by: the reported model, else the resolved one (see
 /// [`ModelSource`], which says which; only `Reported` is the model that ran). Never empty.
 pub fn resolve_model(
@@ -431,102 +505,332 @@ pub mod cost_note {
     /// The turn's prompt total crossed a context price tier, but the turn spanned several
     /// requests whose individual prompt sizes are not known, so the standard price was used.
     pub const LONG_CONTEXT_POSSIBLE: &str = "long_context_possible";
+    /// The actual model that ran was not authoritatively reported; the cost was estimated from
+    /// the launched/configured model hint instead.
+    pub const ESTIMATED_MODEL: &str = "estimated_model";
+    /// Multiple models were observed during the turn, but the harness reported only a single
+    /// combined token total without a per-model split.
+    pub const SINGLE_TOTAL_MULTI_MODEL: &str = "single_total_multi_model";
+}
+
+fn push_unique(notes: &mut Vec<String>, note: &str) {
+    if !notes.iter().any(|n| n == note) {
+        notes.push(note.to_owned());
+    }
+}
+
+fn price_tokens_for_model(
+    r: &crate::pricing::ResolvedPrice,
+    tokens: TurnTokens,
+    single_request: bool,
+    notes: &mut Vec<String>,
+    tier: &mut Option<u64>,
+) -> (i128, bool, bool, UnitPrices) {
+    let prompt = [tokens.input, tokens.cache_read, tokens.cache_write]
+        .iter()
+        .filter_map(|t| t.0)
+        .fold(0u64, u64::saturating_add);
+    // The highest context tier the prompt crosses.
+    let crossed = r
+        .tiers
+        .iter()
+        .filter(|t| prompt > t.above_prompt_tokens)
+        .max_by_key(|t| t.above_prompt_tokens);
+    let p = match crossed {
+        Some(t) if single_request => {
+            *tier = Some(t.above_prompt_tokens);
+            UnitPrices {
+                input: t.prices.input.or(r.prices.input),
+                output: t.prices.output.or(r.prices.output),
+                cache_read: t.prices.cache_read.or(r.prices.cache_read),
+                cache_write: t.prices.cache_write.or(r.prices.cache_write),
+            }
+        }
+        Some(_) => {
+            push_unique(notes, cost_note::LONG_CONTEXT_POSSIBLE);
+            r.prices
+        }
+        None => r.prices,
+    };
+    let output = match (tokens.output.0, tokens.reasoning.0) {
+        (Some(o), Some(x)) => Some(o.saturating_add(x)),
+        (o, x) => o.or(x),
+    };
+    let kinds = [
+        ("input", tokens.input.0, p.input),
+        ("output", output, p.output),
+        ("cache_read", tokens.cache_read.0, p.cache_read),
+        ("cache_write", tokens.cache_write.0, p.cache_write),
+    ];
+    let mut total: i128 = 0;
+    let mut counted = false;
+    let mut missing = false;
+    let mut overflow = false;
+    let mut derived_used = false;
+    for (kind, tok, price) in kinds {
+        let Some(price) = price else { continue };
+        match tok {
+            Some(n) => {
+                counted = true;
+                derived_used |= n > 0 && r.derived.iter().any(|d| d == kind);
+                match part(n, price).and_then(|v| total.checked_add(v)) {
+                    Some(t) => total = t,
+                    None => overflow = true,
+                }
+            }
+            None => missing = true,
+        }
+    }
+    if !r.exact {
+        push_unique(notes, cost_note::FAMILY_PRICE);
+    }
+    if missing {
+        push_unique(notes, cost_note::TOKENS_MISSING);
+    }
+    if derived_used {
+        push_unique(notes, cost_note::DERIVED_PRICE);
+    }
+    (total, counted, overflow, p)
 }
 
 /// Prices one turn with `pricing` (see [`CostBasis`] and [`cost_note`] for the rules).
 pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
-    let resolved = pricing.resolve(&f.model);
     let mut notes: Vec<String> = Vec::new();
     let mut tier: Option<u64> = None;
-    let (cost, basis, prices) = match &resolved {
-        None => {
-            notes.push(cost_note::PRICE_UNKNOWN.into());
-            let basis = if f.tokens.any_reported() {
-                CostBasis::Estimated
-            } else {
-                notes.push(cost_note::TOKENS_NOT_REPORTED.into());
-                CostBasis::NotReported
-            };
-            (None, basis, UnitPrices::default())
+    let mut priced_entries: Vec<PricedModelUsage> = Vec::new();
+
+    let (resolved, cost, basis, prices) = if !f.model_usage.is_empty() {
+        let mut sum_input = 0u64;
+        let mut sum_output = 0u64;
+        let mut sum_cache_read = 0u64;
+        let mut sum_cache_write = 0u64;
+        let mut sum_reasoning = 0u64;
+        for entry in &f.model_usage {
+            sum_input = sum_input.saturating_add(entry.usage.input_tokens);
+            sum_output = sum_output.saturating_add(entry.usage.output_tokens);
+            sum_cache_read = sum_cache_read.saturating_add(entry.usage.cached_input_tokens);
+            sum_cache_write = sum_cache_write.saturating_add(entry.usage.cache_write_input_tokens);
+            sum_reasoning = sum_reasoning.saturating_add(entry.usage.reasoning_tokens);
         }
-        Some(r) => {
-            let prompt = [f.tokens.input, f.tokens.cache_read, f.tokens.cache_write]
-                .iter()
-                .filter_map(|t| t.0)
-                .fold(0u64, u64::saturating_add);
-            // The highest context tier the prompt crosses.
-            let crossed = r
-                .tiers
-                .iter()
-                .filter(|t| prompt > t.above_prompt_tokens)
-                .max_by_key(|t| t.above_prompt_tokens);
-            let p = match crossed {
-                Some(t) if f.single_request => {
-                    tier = Some(t.above_prompt_tokens);
-                    UnitPrices {
-                        input: t.prices.input.or(r.prices.input),
-                        output: t.prices.output.or(r.prices.output),
-                        cache_read: t.prices.cache_read.or(r.prices.cache_read),
-                        cache_write: t.prices.cache_write.or(r.prices.cache_write),
+        let mut total: i128 = 0;
+        let mut counted = false;
+        let mut overflow = false;
+        let mut any_unpriced = false;
+        let mut chosen_resolved: Option<crate::pricing::ResolvedPrice> = None;
+        let mut chosen_prices = UnitPrices::default();
+        let single_entry_req = f.single_request && f.model_usage.len() == 1;
+
+        for entry in &f.model_usage {
+            let r = entry
+                .reported
+                .unwrap_or_else(|| UsageReported::inferred(&entry.usage));
+            let pick = |flag: bool, top: TokenCount, n: u64| {
+                if flag || top.0.is_some() {
+                    TokenCount::reported(n)
+                } else {
+                    TokenCount::NOT_REPORTED
+                }
+            };
+            let entry_tokens = TurnTokens {
+                input: pick(r.input, f.tokens.input, entry.usage.input_tokens),
+                output: pick(r.output, f.tokens.output, entry.usage.output_tokens),
+                cache_read: pick(
+                    r.cache_read,
+                    f.tokens.cache_read,
+                    entry.usage.cached_input_tokens,
+                ),
+                cache_write: pick(
+                    r.cache_write,
+                    f.tokens.cache_write,
+                    entry.usage.cache_write_input_tokens,
+                ),
+                reasoning: if entry.usage.reasoning_tokens > 0 {
+                    TokenCount::reported(entry.usage.reasoning_tokens)
+                } else {
+                    TokenCount::NOT_REPORTED
+                },
+            };
+            match pricing.resolve(&entry.model) {
+                None => {
+                    if entry.usage.total() > 0 || f.model_usage.len() == 1 {
+                        push_unique(&mut notes, cost_note::PRICE_UNKNOWN);
+                        any_unpriced = true;
                     }
+                    priced_entries.push(PricedModelUsage {
+                        model: entry.model.clone(),
+                        usage: entry.usage,
+                        cost_micros: None,
+                        cost_usd: None,
+                        cost_source: CostSource::Unpriced,
+                    });
                 }
-                Some(_) => {
-                    notes.push(cost_note::LONG_CONTEXT_POSSIBLE.into());
-                    r.prices
-                }
-                None => r.prices,
-            };
-            let output = match (f.tokens.output.0, f.tokens.reasoning.0) {
-                (Some(o), Some(x)) => Some(o.saturating_add(x)),
-                (o, x) => o.or(x),
-            };
-            let kinds = [
-                ("input", f.tokens.input.0, p.input),
-                ("output", output, p.output),
-                ("cache_read", f.tokens.cache_read.0, p.cache_read),
-                ("cache_write", f.tokens.cache_write.0, p.cache_write),
-            ];
-            let mut total: i128 = 0;
-            let mut counted = false;
-            let mut missing = false;
-            let mut overflow = false;
-            let mut derived_used = false;
-            for (kind, tokens, price) in kinds {
-                let Some(price) = price else { continue };
-                match tokens {
-                    Some(n) => {
+                Some(res) => {
+                    let (sub_total, sub_counted, sub_overflow, sub_prices) = price_tokens_for_model(
+                        &res,
+                        entry_tokens,
+                        single_entry_req,
+                        &mut notes,
+                        &mut tier,
+                    );
+                    let entry_cost = (sub_counted && !sub_overflow)
+                        .then(|| Micros::try_from(sub_total).ok())
+                        .flatten();
+                    priced_entries.push(PricedModelUsage {
+                        model: entry.model.clone(),
+                        usage: entry.usage,
+                        cost_micros: entry_cost,
+                        cost_usd: entry_cost.map(format_usd),
+                        cost_source: if entry_cost.is_some() {
+                            CostSource::ModelPriced
+                        } else {
+                            CostSource::Unpriced
+                        },
+                    });
+                    if sub_overflow {
+                        overflow = true;
+                    } else if sub_counted {
                         counted = true;
-                        derived_used |= n > 0 && r.derived.iter().any(|d| d == kind);
-                        match part(n, price).and_then(|v| total.checked_add(v)) {
+                        match total.checked_add(sub_total) {
                             Some(t) => total = t,
                             None => overflow = true,
                         }
                     }
-                    None => missing = true,
+                    let is_primary = f.model_source == ModelSource::Reported
+                        && entry.model.eq_ignore_ascii_case(&f.model);
+                    if chosen_resolved.is_none() || is_primary {
+                        chosen_resolved = Some(res);
+                        chosen_prices = sub_prices;
+                    }
                 }
             }
-            if !r.exact {
-                notes.push(cost_note::FAMILY_PRICE.into());
+        }
+
+        // Price any residual top-level tokens that exceed the per-model sum.
+        let has_remainder = [
+            (f.tokens.input.0, sum_input),
+            (f.tokens.output.0, sum_output),
+            (f.tokens.cache_read.0, sum_cache_read),
+            (f.tokens.cache_write.0, sum_cache_write),
+            (f.tokens.reasoning.0, sum_reasoning),
+        ]
+        .into_iter()
+        .any(|(top, sum)| top.is_some_and(|t| t > sum));
+        if has_remainder {
+            let rem_bucket = |top: TokenCount, sum: u64| match top.0 {
+                Some(t) => TokenCount::reported(t.saturating_sub(sum)),
+                None => TokenCount::NOT_REPORTED,
+            };
+            let remainder = TurnTokens {
+                input: rem_bucket(f.tokens.input, sum_input),
+                output: rem_bucket(f.tokens.output, sum_output),
+                cache_read: rem_bucket(f.tokens.cache_read, sum_cache_read),
+                cache_write: rem_bucket(f.tokens.cache_write, sum_cache_write),
+                reasoning: rem_bucket(f.tokens.reasoning, sum_reasoning),
+            };
+            let rem_key = f.pricing_model.as_deref().unwrap_or(&f.model);
+            match pricing.resolve(rem_key) {
+                None => {
+                    push_unique(&mut notes, cost_note::PRICE_UNKNOWN);
+                    any_unpriced = true;
+                }
+                Some(res) => {
+                    if f.model_source != ModelSource::Reported {
+                        push_unique(&mut notes, cost_note::ESTIMATED_MODEL);
+                    }
+                    let (sub_total, sub_counted, sub_overflow, sub_prices) =
+                        price_tokens_for_model(&res, remainder, false, &mut notes, &mut tier);
+                    if sub_overflow {
+                        overflow = true;
+                    } else if sub_counted {
+                        counted = true;
+                        match total.checked_add(sub_total) {
+                            Some(t) => total = t,
+                            None => overflow = true,
+                        }
+                    }
+                    if chosen_resolved.is_none() {
+                        chosen_resolved = Some(res);
+                        chosen_prices = sub_prices;
+                    }
+                }
             }
-            if missing {
-                notes.push(cost_note::TOKENS_MISSING.into());
-            }
-            if derived_used {
-                notes.push(cost_note::DERIVED_PRICE.into());
-            }
+        }
+
+        let (cost, basis) = if any_unpriced {
+            let basis = if f.tokens.any_reported() {
+                CostBasis::Estimated
+            } else {
+                push_unique(&mut notes, cost_note::TOKENS_NOT_REPORTED);
+                CostBasis::NotReported
+            };
+            (None, basis)
+        } else {
             let cost = (counted && !overflow)
                 .then(|| Micros::try_from(total).ok())
                 .flatten();
             let basis = match cost {
                 None => {
-                    notes.push(cost_note::TOKENS_NOT_REPORTED.into());
+                    push_unique(&mut notes, cost_note::TOKENS_NOT_REPORTED);
                     CostBasis::NotReported
                 }
                 Some(_) if notes.is_empty() => CostBasis::ListPrice,
                 Some(_) => CostBasis::Estimated,
             };
-            (cost, basis, p)
-        }
+            (cost, basis)
+        };
+        (chosen_resolved, cost, basis, chosen_prices)
+    } else {
+        let pricing_key = f.pricing_model.as_deref().unwrap_or(&f.model);
+        let resolved = pricing.resolve(pricing_key);
+        let (cost, basis, prices) = match &resolved {
+            None => {
+                push_unique(&mut notes, cost_note::PRICE_UNKNOWN);
+                let basis = if f.tokens.any_reported() {
+                    CostBasis::Estimated
+                } else {
+                    push_unique(&mut notes, cost_note::TOKENS_NOT_REPORTED);
+                    CostBasis::NotReported
+                };
+                (None, basis, UnitPrices::default())
+            }
+            Some(r) => {
+                let (total, counted, overflow, p) =
+                    price_tokens_for_model(r, f.tokens, f.single_request, &mut notes, &mut tier);
+                let cost = (counted && !overflow)
+                    .then(|| Micros::try_from(total).ok())
+                    .flatten();
+                if cost.is_some() && f.model_source != ModelSource::Reported {
+                    push_unique(&mut notes, cost_note::ESTIMATED_MODEL);
+                }
+                if cost.is_some() && f.multi_model_single_total {
+                    push_unique(&mut notes, cost_note::SINGLE_TOTAL_MULTI_MODEL);
+                }
+                let basis = match cost {
+                    None => {
+                        push_unique(&mut notes, cost_note::TOKENS_NOT_REPORTED);
+                        CostBasis::NotReported
+                    }
+                    Some(_) if notes.is_empty() => CostBasis::ListPrice,
+                    Some(_) => CostBasis::Estimated,
+                };
+                (cost, basis, p)
+            }
+        };
+        (resolved, cost, basis, prices)
+    };
+    let token_breakdown = if !priced_entries.is_empty() {
+        Some(TokenBreakdown::PerModel)
+    } else if f.tokens.any_reported() {
+        Some(TokenBreakdown::SingleTotal)
+    } else {
+        None
+    };
+    let cost_source = if f.provider_reported_cost_micros.is_some() {
+        Some(CostSource::ProviderReported)
+    } else if cost.is_some() {
+        Some(CostSource::ModelPriced)
+    } else {
+        Some(CostSource::Unpriced)
     };
     TurnUsageRecord {
         record_version: RECORD_VERSION,
@@ -554,7 +858,12 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
         price_tier_above_tokens: tier,
         unit_prices_per_mtok: prices,
         provider_reported_cost_usd: f.provider_reported_cost_micros.map(format_usd),
-        trace: TurnTrace::default(),
+        trace: TurnTrace {
+            model_usage: priced_entries,
+            token_breakdown,
+            cost_source,
+            ..TurnTrace::default()
+        },
     }
 }
 
@@ -811,6 +1120,9 @@ mod tests {
             billing: "subscription".into(),
             model: model.into(),
             model_source: ModelSource::Reported,
+            pricing_model: None,
+            model_usage: Vec::new(),
+            multi_model_single_total: false,
             tokens,
             usage_source: UsageSource::Turn,
             duration_ms: Some(1_000),

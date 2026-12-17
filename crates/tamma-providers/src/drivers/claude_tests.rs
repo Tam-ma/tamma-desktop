@@ -1800,3 +1800,103 @@ fn streaming_session_keeps_opus_primary_model_when_sonnet_helper_uses_more_token
     assert_eq!(out.model.as_deref(), Some("claude-opus-4-6"));
     assert_eq!(out.aux_models, vec!["claude-sonnet-4-6".to_owned()]);
 }
+
+#[test]
+fn claude_streamed_subagent_model_and_deduped_usage_recorded_without_model_usage() {
+    let (peer, _seen) = mock(|m| {
+        m.recv();
+        m.emit(json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": "s-stream-aux",
+            "model": "claude-opus-4-6"
+        }));
+        // Repeated assistant content blocks sharing `messageId:requestId`: max per channel wins.
+        m.emit(json!({
+            "type": "assistant",
+            "session_id": "s-stream-aux",
+            "requestId": "req-1",
+            "message": {
+                "id": "msg-1",
+                "model": "claude-opus-4-6",
+                "usage": {"input_tokens": 100, "output_tokens": 5},
+                "content": [{"type": "thinking", "thinking": "hmm"}]
+            }
+        }));
+        m.emit(json!({
+            "type": "assistant",
+            "session_id": "s-stream-aux",
+            "requestId": "req-1",
+            "message": {
+                "id": "msg-1",
+                "model": "claude-opus-4-6",
+                "usage": {"input_tokens": 100, "output_tokens": 10},
+                "content": [{"type": "text", "text": "main"}]
+            }
+        }));
+        // Subagent helper message on Sonnet (`parent_tool_use_id` non-null).
+        m.emit(json!({
+            "type": "assistant",
+            "session_id": "s-stream-aux",
+            "parent_tool_use_id": "toolu_sub_1",
+            "requestId": "req-2",
+            "message": {
+                "id": "msg-2",
+                "model": "claude-sonnet-4-6",
+                "usage": {"input_tokens": 200, "output_tokens": 100},
+                "content": [{"type": "text", "text": "subagent"}]
+            }
+        }));
+        // Local `<synthetic>` placeholder must be skipped completely.
+        m.emit(json!({
+            "type": "assistant",
+            "session_id": "s-stream-aux",
+            "requestId": "req-3",
+            "message": {
+                "id": "msg-3",
+                "model": "<synthetic>",
+                "usage": {"input_tokens": 999, "output_tokens": 999},
+                "content": [{"type": "text", "text": "local"}]
+            }
+        }));
+        // Final result omits `modelUsage` entirely.
+        m.emit(json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "session_id": "s-stream-aux",
+            "result": "done",
+            "usage": {"input_tokens": 100, "output_tokens": 10}
+        }));
+        m.wait_eof();
+    });
+    let (_sink, exec) = collecting();
+    let wire = StreamJsonWire;
+    let out = drive_session_restricted(
+        peer,
+        &wire,
+        &[wire.user_frame("go")],
+        &exec,
+        limits(),
+        None,
+        Some("opus"),
+    )
+    .unwrap();
+    assert_eq!(out.model.as_deref(), Some("claude-opus-4-6"));
+    assert_eq!(out.aux_models, vec!["claude-sonnet-4-6".to_owned()]);
+    assert_eq!(out.model_usage.len(), 2, "{:?}", out.model_usage);
+    let opus = out
+        .model_usage
+        .iter()
+        .find(|u| u.model == "claude-opus-4-6")
+        .unwrap();
+    assert_eq!(opus.usage.input_tokens, 100);
+    assert_eq!(opus.usage.output_tokens, 10);
+    let sonnet = out
+        .model_usage
+        .iter()
+        .find(|u| u.model == "claude-sonnet-4-6")
+        .unwrap();
+    assert_eq!(sonnet.usage.input_tokens, 200);
+    assert_eq!(sonnet.usage.output_tokens, 100);
+}

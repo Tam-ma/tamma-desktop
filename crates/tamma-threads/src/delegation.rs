@@ -1128,6 +1128,7 @@ impl Threads {
                         &row,
                         row.provider_instance_id.as_deref().unwrap_or("unassigned"),
                         instance,
+                        None,
                         model,
                         "manual",
                         None,

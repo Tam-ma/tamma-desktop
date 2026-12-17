@@ -542,18 +542,40 @@ impl Codec for OpenCodeCodec {
             .or_else(|| props.get("part"))
             .cloned()
             .unwrap_or(Value::Null);
-        for candidate in [
-            s_at(&v, "/model"),
-            s_at(&v, "/modelID"),
-            s_at(&props, "/model"),
-            s_at(&props, "/modelID"),
-            s_at(&props, "/info/modelID"),
-            s_at(&props, "/info/model/modelID"),
-            s_at(&part, "/model"),
-            s_at(&part, "/modelID"),
-        ] {
-            if let Some(m) = candidate.and_then(|s| safe_token("model", s).ok()) {
-                self.models.observe(Some(m));
+        // Only assistant/execution frames count as provider-reported model evidence; user message
+        // echoes carrying a requested/selected model must never establish primary.
+        let frame_role = s_at(&v, "/role")
+            .or_else(|| s_at(&props, "/role"))
+            .or_else(|| s_at(&props, "/info/role"))
+            .or_else(|| s_at(&props, "/message/role"))
+            .or_else(|| s_at(&part, "/role"));
+        let is_user_frame =
+            frame_role.is_some_and(|r| r.eq_ignore_ascii_case("user")) || kind == "user";
+        let is_execution_frame = !is_user_frame
+            && (frame_role.is_some_and(|r| r.eq_ignore_ascii_case("assistant"))
+                || matches!(
+                    kind.as_str(),
+                    "text"
+                        | "reasoning"
+                        | "tool_use"
+                        | "step_finish"
+                        | "message.part.delta"
+                        | "message.part.updated"
+                ));
+        if is_execution_frame {
+            for candidate in [
+                s_at(&v, "/model"),
+                s_at(&v, "/modelID"),
+                s_at(&props, "/model"),
+                s_at(&props, "/modelID"),
+                s_at(&props, "/info/modelID"),
+                s_at(&props, "/info/model/modelID"),
+                s_at(&part, "/model"),
+                s_at(&part, "/modelID"),
+            ] {
+                if let Some(m) = candidate.and_then(|s| safe_token("model", s).ok()) {
+                    self.models.observe(Some(m));
+                }
             }
         }
         match kind.as_str() {
@@ -1255,6 +1277,7 @@ fn drive(
                 model: fin.model,
                 launched_model: None,
                 aux_models: fin.aux_models,
+                model_usage: Vec::new(),
                 usage_reported: None,
                 usage_from_session_log: false,
                 single_request: false,
