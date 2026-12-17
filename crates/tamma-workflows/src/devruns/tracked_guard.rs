@@ -19,7 +19,7 @@
 //! 5. Guarded-test diffs are never truncated silently before `red_review`: diffs exceeding
 //!    `MAX_DIFF` (48 KiB) are refused before review.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::store::Facts;
@@ -80,13 +80,25 @@ impl TrackedFileChange {
     }
 }
 
+/// One altered pre-existing test that must fail when verified against the `base` implementation.
+#[derive(Debug, Clone)]
+pub(crate) struct AlteredTestTarget {
+    pub path: String,
+    pub name: String,
+    pub base_block: String,
+    pub now_block: String,
+    /// True when verifying this test in isolation is required (e.g. multiple tests changed,
+    /// another file has a same-name test, or new tests were added to `path`).
+    pub needs_isolated_overlay: bool,
+}
+
 /// Result of passing the cheap filter + per-test citation gate for tracked test/helper edits.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ValidatedTrackedEdits {
     pub changed_files: Vec<String>,
-    /// Pre-existing test names that were altered (not pure additive strengthening) and MUST fail
+    /// Pre-existing tests that were altered (not pure additive strengthening) and MUST fail
     /// when run against the `base` implementation.
-    pub altered_tests_needing_base_fail: Vec<String>,
+    pub altered_tests_needing_base_fail: Vec<AlteredTestTarget>,
     /// True when a tracked helper, fixture, or shared test setup was altered (not pure additive
     /// strengthening) so running tests against `base` MUST fail at least one test.
     pub helper_or_shared_needs_base_fail: bool,
@@ -104,23 +116,110 @@ struct FilePartition {
     tests: Vec<(String, String)>,
 }
 
-/// Reads all paths present in git at `base`.
-fn ls_tree_base(git: &tamma_git::Git, root: &Path, base: &str) -> BTreeSet<String> {
-    let Ok(out) = git
-        .cmd(root)
-        .args(["ls-tree", "-r", "--name-only", "-z", base])
-        .run()
-    else {
-        return BTreeSet::new();
+/// Sentinel prefix stored in `Facts::base_tracked_snapshot` for symlinks so symlinks are
+/// preserved as symlinks rather than aborting the snapshot or being overwritten as regular files.
+pub(crate) const SYMLINK_SNAPSHOT_PREFIX: &str = "__tamma_symlink__:";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BaselineEntry {
+    File(Vec<u8>),
+    Symlink(String),
+    Missing,
+    Unknown,
+}
+
+/// Reads all paths in git at `base` with their tree mode (`"120000"` = symlink, `"100644"` /
+/// `"100755"` = regular file) and blob OID in a SINGLE `git ls-tree` call.
+pub(crate) fn ls_tree_base_entries(
+    git: &tamma_git::Git,
+    root: &Path,
+    base: &str,
+) -> BTreeMap<String, (String, String)> {
+    let Ok(out) = git.cmd(root).args(["ls-tree", "-r", "-z", base]).run() else {
+        return BTreeMap::new();
     };
     if out.code != Some(0) {
-        return BTreeSet::new();
+        return BTreeMap::new();
     }
-    out.stdout
-        .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| std::str::from_utf8(s).ok().map(str::to_owned))
-        .collect()
+    let mut map = BTreeMap::new();
+    for entry in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let Ok(meta) = std::str::from_utf8(&entry[..tab]) else {
+            continue;
+        };
+        let Ok(path) = std::str::from_utf8(&entry[tab + 1..]) else {
+            continue;
+        };
+        let mut parts = meta.split_whitespace();
+        let (Some(mode), Some(kind), Some(oid)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if kind == "blob" {
+            map.insert(path.to_owned(), (mode.to_owned(), oid.to_owned()));
+        }
+    }
+    map
+}
+
+/// Reads many git blobs in a SINGLE `git cat-file --batch` subprocess.
+pub(crate) fn git_batch_read_blobs(
+    git: &tamma_git::Git,
+    root: &Path,
+    specs: &[(String, String)],
+) -> BTreeMap<String, Vec<u8>> {
+    if specs.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut input = Vec::with_capacity(specs.len() * 48);
+    for (_, spec) in specs {
+        input.extend_from_slice(spec.as_bytes());
+        input.push(b'\n');
+    }
+    let Ok(out) = git
+        .cmd(root)
+        .args(["cat-file", "--batch"])
+        .stdin(input)
+        .run()
+    else {
+        return BTreeMap::new();
+    };
+    if out.code != Some(0) {
+        return BTreeMap::new();
+    }
+    let buf = &out.stdout;
+    let mut pos = 0usize;
+    let mut results = BTreeMap::new();
+    for (key, _) in specs {
+        let Some(nl_rel) = buf[pos..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let header = std::str::from_utf8(&buf[pos..pos + nl_rel]).unwrap_or("");
+        pos += nl_rel + 1;
+        if header.ends_with(" missing") || header.ends_with(" ambiguous") {
+            continue;
+        }
+        let mut parts = header.split_whitespace();
+        let (_oid, kind, size_str) = match (parts.next(), parts.next(), parts.next()) {
+            (Some(a), Some(b), Some(c)) => (a, b, c),
+            _ => break,
+        };
+        let Ok(size) = size_str.parse::<usize>() else {
+            break;
+        };
+        if pos + size > buf.len() {
+            break;
+        }
+        if kind == "blob" {
+            results.insert(key.clone(), buf[pos..pos + size].to_vec());
+        }
+        pos += size;
+        if pos < buf.len() && buf[pos] == b'\n' {
+            pos += 1;
+        }
+    }
+    results
 }
 
 pub(crate) fn git_show_bytes(
@@ -146,64 +245,224 @@ fn git_cat_blob(git: &tamma_git::Git, root: &Path, oid: &str) -> Option<Vec<u8>>
         .map(|o| o.stdout)
 }
 
-/// Reads the baseline bytes for `path`: prefers the pre-run working-tree snapshot (`snapshot`)
-/// so uncommitted user edits made before the run are preserved as the baseline, falling back to
-/// `git show <base>:<path>` only when `path` was not snapshotted at run start.
-pub(crate) fn baseline_bytes_for(
+/// Snapshots working-tree paths at run start without letting a symlink abort the whole snapshot:
+/// regular files are stored as git blob OIDs, symlinks are recorded with [`SYMLINK_SNAPSHOT_PREFIX`]
+/// and their link target (never followed), and missing files as `None`. Returns `(snapshot, incomplete)`
+/// where `incomplete` is `true` only if a regular file failed to snapshot.
+pub(crate) fn snapshot_baseline_files(
+    git: &tamma_git::Git,
+    root: &Path,
+    paths: &[String],
+) -> (Vec<(String, Option<String>)>, bool) {
+    let mut out = Vec::with_capacity(paths.len());
+    let mut incomplete = false;
+    for path in paths {
+        let Some(full) = trusted::contained_file(root, path) else {
+            incomplete = true;
+            continue;
+        };
+        match std::fs::symlink_metadata(&full) {
+            Ok(meta) if meta.file_type().is_symlink() => match std::fs::read_link(&full) {
+                Ok(target) => {
+                    out.push((
+                        path.clone(),
+                        Some(format!(
+                            "{SYMLINK_SNAPSHOT_PREFIX}{}",
+                            target.to_string_lossy()
+                        )),
+                    ));
+                }
+                Err(_) => {
+                    incomplete = true;
+                }
+            },
+            Ok(meta) if meta.is_file() => {
+                match git
+                    .cmd(root)
+                    .args(["hash-object", "-w", "--no-filters", "--", path])
+                    .run()
+                    .ok()
+                    .filter(|o| o.code == Some(0))
+                {
+                    Some(o) => {
+                        let oid = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+                        if oid.is_empty() {
+                            incomplete = true;
+                        } else {
+                            out.push((path.clone(), Some(oid)));
+                        }
+                    }
+                    None => {
+                        incomplete = true;
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                out.push((path.clone(), None));
+            }
+            Err(_) => {
+                incomplete = true;
+            }
+        }
+    }
+    (out, incomplete)
+}
+
+/// Reads the baseline entry for `path`, preferring the pre-run working-tree snapshot (`snapshot`)
+/// and respecting `snapshot_incomplete`.
+pub(crate) fn baseline_entry_for(
     git: &tamma_git::Git,
     root: &Path,
     base: &str,
     snapshot: &[(String, Option<String>)],
+    snapshot_incomplete: bool,
+    base_tree: Option<&BTreeMap<String, (String, String)>>,
     path: &str,
-) -> Option<Vec<u8>> {
-    if let Some((_, oid_opt)) = snapshot.iter().find(|(p, _)| p == path) {
-        return oid_opt
-            .as_deref()
-            .and_then(|oid| git_cat_blob(git, root, oid));
+) -> BaselineEntry {
+    if let Some((_, val_opt)) = snapshot.iter().find(|(p, _)| p == path) {
+        return match val_opt.as_deref() {
+            None => BaselineEntry::Missing,
+            Some(s) if s.starts_with(SYMLINK_SNAPSHOT_PREFIX) => {
+                BaselineEntry::Symlink(s[SYMLINK_SNAPSHOT_PREFIX.len()..].to_owned())
+            }
+            Some(oid) => match git_cat_blob(git, root, oid) {
+                Some(bytes) => BaselineEntry::File(bytes),
+                None => BaselineEntry::Unknown,
+            },
+        };
     }
-    git_show_bytes(git, root, base, path)
+    if snapshot_incomplete {
+        return BaselineEntry::Unknown;
+    }
+    let is_base_symlink = base_tree
+        .and_then(|t| t.get(path))
+        .is_some_and(|(mode, _)| mode == "120000");
+    if is_base_symlink {
+        return match git_show_bytes(git, root, base, path) {
+            Some(bytes) => BaselineEntry::Symlink(String::from_utf8_lossy(&bytes).into_owned()),
+            None => BaselineEntry::Unknown,
+        };
+    }
+    match git_show_bytes(git, root, base, path) {
+        Some(bytes) => BaselineEntry::File(bytes),
+        None => BaselineEntry::Missing,
+    }
 }
 
-/// Restores `paths` to their pre-run working-tree snapshot (falling back to `base` only when a
-/// path was not in `snapshot`), never following symlinks or leaving `root`, and never wiping
-/// uncommitted local edits the user already had when the run started.
+/// Restores `paths` to their pre-run working-tree snapshot (falling back to `base` only when
+/// `snapshot_incomplete == false`). Preserves file types (symlinks stay symlinks), never restores
+/// from an incomplete snapshot, and records `ACT.FILES.CHANGED`.
 pub(crate) fn restore_paths_from_baseline(
     git: Option<&tamma_git::Git>,
     root: &Path,
     base: &str,
     snapshot: &[(String, Option<String>)],
+    snapshot_incomplete: bool,
     paths: &[String],
 ) -> Vec<String> {
+    if snapshot_incomplete {
+        tracing::warn!(
+            "refusing to restore tracked paths from an incomplete pre-run baseline snapshot"
+        );
+        return Vec::new();
+    }
     let Some(git) = git else {
         return Vec::new();
     };
+    let base_tree = ls_tree_base_entries(git, root, base);
     let mut restored = Vec::new();
     for path in paths {
-        let Some(bytes) = baseline_bytes_for(git, root, base, snapshot, path) else {
-            continue;
-        };
+        let entry = baseline_entry_for(
+            git,
+            root,
+            base,
+            snapshot,
+            snapshot_incomplete,
+            Some(&base_tree),
+            path,
+        );
         let Some(target) = trusted::contained_file(root, path) else {
             continue;
         };
-        if trusted::is_symlink(&target) {
-            let _ = std::fs::remove_file(&target);
+        match entry {
+            BaselineEntry::Unknown => continue,
+            BaselineEntry::Missing => {
+                if std::fs::symlink_metadata(&target).is_ok()
+                    && std::fs::remove_file(&target).is_ok()
+                {
+                    restored.push(path.clone());
+                }
+            }
+            BaselineEntry::Symlink(link_target) => {
+                if trusted::is_symlink(&target)
+                    && std::fs::read_link(&target)
+                        .ok()
+                        .is_some_and(|cur| cur.to_string_lossy() == link_target)
+                {
+                    continue;
+                }
+                if std::fs::symlink_metadata(&target).is_ok() {
+                    let _ = std::fs::remove_file(&target);
+                }
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let Some(target) = trusted::contained_file(root, path) else {
+                    continue;
+                };
+                #[cfg(unix)]
+                let ok = std::os::unix::fs::symlink(&link_target, &target).is_ok();
+                #[cfg(not(unix))]
+                let ok = std::os::windows::fs::symlink_file(&link_target, &target).is_ok();
+                if ok {
+                    restored.push(path.clone());
+                }
+            }
+            BaselineEntry::File(bytes) => {
+                if trusted::is_symlink(&target) {
+                    let _ = std::fs::remove_file(&target);
+                }
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let Some(target) = trusted::contained_file(root, path) else {
+                    continue;
+                };
+                if !trusted::is_symlink(&target) && std::fs::write(&target, &bytes).is_ok() {
+                    restored.push(path.clone());
+                }
+            }
         }
-        if let Some(parent) = target.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let Some(target) = trusted::contained_file(root, path) else {
-            continue;
-        };
-        if !trusted::is_symlink(&target) && std::fs::write(&target, &bytes).is_ok() {
-            restored.push(path.clone());
-        }
+    }
+    if !restored.is_empty() {
+        let mut body = serde_json::Map::new();
+        let files: Vec<serde_json::Value> = restored
+            .iter()
+            .map(|p| serde_json::json!({"path": p, "kind": "modified"}))
+            .collect();
+        body.insert("files".into(), serde_json::Value::Array(files));
+        body.insert("count".into(), serde_json::json!(restored.len()));
+        body.insert("more".into(), serde_json::json!(0));
+        body.insert("truncated".into(), serde_json::json!(false));
+        tamma_core::act_own::record(tamma_core::act_own::OwnAct {
+            event_type: tamma_core::act_events::FILES_CHANGED,
+            action_id: "fs.write",
+            key: format!("tracked_guard_restore:{}", root.display()),
+            body,
+            fold: true,
+        });
     }
     restored
 }
 
 /// Discovers ALL pre-existing tracked test files (from BOTH `base` revision and the pre-run
 /// snapshot/working tree) plus ALL base-tracked test-support files (helpers, fixtures, and
-/// intermediate barrel/re-export modules) reachable from tests at `base`.
+/// intermediate barrel/re-export modules) reachable from tests at `base`, using batched
+/// `git cat-file --batch` reads instead of per-file `git show` calls.
+///
+/// Ordinary production source files (including root-level files such as `ics.js`) are NEVER
+/// classified as guarded helpers unless they are test support.
 ///
 /// Returns `(tracked_test_and_helper_files, expanded_guarded_files)`.
 pub(crate) fn base_tracked_test_and_helper_files(
@@ -216,55 +475,78 @@ pub(crate) fn base_tracked_test_and_helper_files(
     let Some(git) = git else {
         return (Vec::new(), guarded.to_vec());
     };
-    let in_base = ls_tree_base(git, root, base);
-    if in_base.is_empty() {
+    let base_tree = ls_tree_base_entries(git, root, base);
+    if base_tree.is_empty() {
         return (Vec::new(), guarded.to_vec());
     }
+    let in_base: BTreeSet<String> = base_tree.keys().cloned().collect();
+    let snap_map: BTreeMap<&str, Option<&str>> = pre_run_snapshot
+        .iter()
+        .map(|(p, o)| (p.as_str(), o.as_deref()))
+        .collect();
 
-    // 1. Discover every base-tracked test file from `base` (and pre-run snapshot) so deleting
-    //    the only `#[cfg(test)]` module from a production `.rs` file never drops it from tracking.
-    let mut base_tests: BTreeSet<String> = BTreeSet::new();
-    let mut base_text_cache: BTreeMap<String, String> = BTreeMap::new();
-    let read_base_text = |path: &str, cache: &mut BTreeMap<String, String>| -> Option<String> {
-        if let Some(cached) = cache.get(path) {
-            return Some(cached.clone());
+    let batch_load = |paths: &[String], cache: &mut BTreeMap<String, String>| {
+        let mut specs = Vec::new();
+        for path in paths {
+            if cache.contains_key(path) {
+                continue;
+            }
+            if let Some(snap_val) = snap_map.get(path.as_str()) {
+                match snap_val {
+                    Some(oid) if !oid.starts_with(SYMLINK_SNAPSHOT_PREFIX) => {
+                        specs.push((path.clone(), (*oid).to_owned()));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if let Some((mode, oid)) = base_tree.get(path) {
+                if mode != "120000" {
+                    specs.push((path.clone(), oid.clone()));
+                }
+            }
         }
-        let bytes = baseline_bytes_for(git, root, base, pre_run_snapshot, path)?;
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        cache.insert(path.to_owned(), text.clone());
-        Some(text)
+        if !specs.is_empty() {
+            for (path, bytes) in git_batch_read_blobs(git, root, &specs) {
+                cache.insert(path, String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
     };
 
+    // 1. Discover every base-tracked test file from `base` (including `.rs` inline-test files) so
+    //    deleting the only `#[cfg(test)]` module from a production `.rs` file never drops it.
+    let mut base_tests: BTreeSet<String> = BTreeSet::new();
+    let mut inline_candidates: Vec<String> = Vec::new();
     for path in &in_base {
         if trusted::is_test_path(path) {
             base_tests.insert(path.clone());
             continue;
         }
-        // Check source files in `base` for inline tests (e.g. Rust `#[cfg(test)]`).
-        let is_source = Path::new(path)
+        if Path::new(path)
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| {
-                matches!(
-                    e,
-                    "rs" | "py" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "go" | "rb"
-                )
-            });
-        if is_source {
-            if let Some(bytes) = baseline_bytes_for(git, root, base, pre_run_snapshot, path) {
-                if trusted::holds_tests_bytes(path, &bytes) {
-                    base_tests.insert(path.clone());
-                    base_text_cache
-                        .insert(path.clone(), String::from_utf8_lossy(&bytes).into_owned());
-                }
+            .is_some_and(|e| e == "rs")
+        {
+            inline_candidates.push(path.clone());
+        }
+    }
+
+    let mut base_text_cache: BTreeMap<String, String> = BTreeMap::new();
+    let mut first_batch: Vec<String> = base_tests.iter().cloned().collect();
+    first_batch.extend(inline_candidates.iter().cloned());
+    batch_load(&first_batch, &mut base_text_cache);
+
+    for path in &inline_candidates {
+        if let Some(text) = base_text_cache.get(path) {
+            if trusted::holds_tests_bytes(path, text.as_bytes()) {
+                base_tests.insert(path.clone());
             }
         }
     }
 
     let mut tracked: BTreeSet<String> = base_tests.clone();
-    // Preserve any file already snapshotted at run start (even if later modified/deleted).
     for (p, _) in pre_run_snapshot {
-        if in_base.contains(p) {
+        if in_base.contains(p) && (base_tests.contains(p) || trusted::is_test_path(p)) {
             tracked.insert(p.clone());
         }
     }
@@ -276,81 +558,84 @@ pub(crate) fn base_tracked_test_and_helper_files(
     let mut expanded: BTreeSet<String> = guarded.iter().cloned().collect();
     expanded.extend(tracked.iter().cloned());
 
-    // 2. Build transitive import/re-export reachability from EVERY test file at `base` (up to
-    //    depth 16), NEVER stopping at intermediate modules like `lib/index.js`.
+    // 2. Transitive import/re-export reachability from EVERY test file at `base` (depth <= 16),
+    //    never stopping at intermediate modules like `lib/index.js`, reading each BFS level in a
+    //    single batched `git cat-file --batch` call.
     let mut test_seeds: BTreeSet<String> = base_tests.clone();
     test_seeds.extend(guarded.iter().cloned());
 
     let mut visited: BTreeSet<String> = BTreeSet::new();
-    let mut queue: VecDeque<(String, usize)> = test_seeds.iter().map(|p| (p.clone(), 0)).collect();
+    let mut frontier: Vec<String> = test_seeds.into_iter().collect();
     let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut test_reachable: BTreeSet<String> = BTreeSet::new();
 
-    while let Some((path, depth)) = queue.pop_front() {
-        if depth >= 16 || !visited.insert(path.clone()) {
-            continue;
+    for _depth in 0..16 {
+        if frontier.is_empty() {
+            break;
         }
-        let text = if in_base.contains(&path) {
-            read_base_text(&path, &mut base_text_cache)
-        } else {
-            trusted::contained_file(root, &path)
-                .filter(|full| !trusted::is_symlink(full))
-                .and_then(|full| std::fs::read_to_string(&full).ok())
-        };
-        let Some(text) = text else {
-            continue;
-        };
-        let mut deps = Vec::new();
-        for spec in extract_local_imports(&text) {
-            for candidate in resolve_import_candidates(&path, &spec, &in_base) {
-                if candidate == path {
-                    continue;
-                }
-                deps.push(candidate.clone());
-                test_reachable.insert(candidate.clone());
-                if !visited.contains(&candidate) {
-                    queue.push_back((candidate, depth + 1));
-                }
+        let mut to_visit = Vec::new();
+        for p in frontier.drain(..) {
+            if visited.insert(p.clone()) {
+                to_visit.push(p);
             }
         }
-        edges.insert(path, deps);
-    }
-
-    // 3. Identify production entrypoints (`package.json` main/module/bin/exports + non-test
-    //    files in standard production roots) to determine which reachable files are test-support.
-    let pkg_entries =
-        package_json_entrypoints(&in_base, |p| read_base_text(p, &mut base_text_cache));
-    let mut prod_roots: BTreeSet<String> = pkg_entries;
-    for path in &in_base {
-        if base_tests.contains(path) {
-            continue;
+        if to_visit.is_empty() {
+            break;
         }
-        if is_production_root_path(path) {
-            let text = read_base_text(path, &mut base_text_cache).unwrap_or_default();
-            if !is_tracked_test_helper(path, &text) {
-                prod_roots.insert(path.clone());
+        let base_batch: Vec<String> = to_visit
+            .iter()
+            .filter(|p| in_base.contains(*p))
+            .cloned()
+            .collect();
+        batch_load(&base_batch, &mut base_text_cache);
+
+        let mut next_frontier = Vec::new();
+        for path in to_visit {
+            let text = if in_base.contains(&path) {
+                base_text_cache.get(&path).cloned()
+            } else {
+                trusted::contained_file(root, &path)
+                    .filter(|full| !trusted::is_symlink(full))
+                    .and_then(|full| std::fs::read_to_string(&full).ok())
+            };
+            let Some(text) = text else {
+                continue;
+            };
+            let mut deps = Vec::new();
+            for spec in extract_local_imports(&text) {
+                for candidate in resolve_import_candidates(&path, &spec, &in_base) {
+                    if candidate == path {
+                        continue;
+                    }
+                    deps.push(candidate.clone());
+                    test_reachable.insert(candidate.clone());
+                    if !visited.contains(&candidate) {
+                        next_frontier.push(candidate);
+                    }
+                }
             }
+            edges.insert(path, deps);
         }
+        frontier = next_frontier;
     }
 
-    // 4. Mark guarded test-support files among `test_reachable \ base_tests`:
-    //    (a) explicit test-helper / assertion-framework / fixture path or content, OR
-    //    (b) not in a production root / package entrypoint (reachable ONLY as test support), OR
-    //    (c) transitively imports/re-exports a guarded test helper (e.g. `lib/index.js` barrel
-    //        re-exporting `../support/compare.js`).
+    let reachable_vec: Vec<String> = test_reachable.iter().cloned().collect();
+    batch_load(&reachable_vec, &mut base_text_cache);
+
+    // 3. Mark guarded test-support files among `test_reachable \ base_tests`:
+    //    (a) explicit test-helper / assertion-framework / non-config data-fixture, OR
+    //    (b) transitively imports/re-exports a guarded test helper (e.g. `lib/index.js` barrel).
+    //    Ordinary non-test production source files (including root-level `ics.js`) are NOT marked.
     let mut guarded_helpers: BTreeSet<String> = BTreeSet::new();
     for path in &test_reachable {
         if base_tests.contains(path) {
             continue;
         }
-        let text = read_base_text(path, &mut base_text_cache).unwrap_or_default();
-        if is_tracked_test_helper(path, &text) || !prod_roots.contains(path) {
+        let text = base_text_cache.get(path).map_or("", String::as_str);
+        if is_tracked_test_helper(path, text) {
             guarded_helpers.insert(path.clone());
         }
     }
-    // Fixpoint: any intermediate module (even under `lib/` or `src/`) that imports/re-exports a
-    // guarded test helper is ALSO guarded so replacing its re-export with a no-op cannot bypass
-    // the gate.
     loop {
         let mut added_any = false;
         for path in &test_reachable {
@@ -378,58 +663,6 @@ pub(crate) fn base_tracked_test_and_helper_files(
     )
 }
 
-fn is_production_root_path(path: &str) -> bool {
-    let first = path.split('/').next().unwrap_or("");
-    matches!(
-        first,
-        "src" | "lib" | "app" | "pkg" | "cmd" | "internal" | "bin" | "server" | "client"
-    )
-}
-
-fn package_json_entrypoints(
-    in_base: &BTreeSet<String>,
-    mut read_text: impl FnMut(&str) -> Option<String>,
-) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    if !in_base.contains("package.json") {
-        return out;
-    }
-    let Some(raw) = read_text("package.json") else {
-        return out;
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return out;
-    };
-    let mut collect_str = |s: &str| {
-        for cand in resolve_import_candidates("package.json", s, in_base) {
-            out.insert(cand);
-        }
-        let trimmed = s.trim_start_matches("./");
-        if in_base.contains(trimmed) {
-            out.insert(trimmed.to_owned());
-        }
-    };
-    for key in ["main", "module"] {
-        if let Some(s) = val.get(key).and_then(serde_json::Value::as_str) {
-            collect_str(s);
-        }
-    }
-    if let Some(bin) = val.get("bin") {
-        match bin {
-            serde_json::Value::String(s) => collect_str(s),
-            serde_json::Value::Object(map) => {
-                for v in map.values() {
-                    if let Some(s) = v.as_str() {
-                        collect_str(s);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
 fn is_tracked_test_helper(path: &str, base_content: &str) -> bool {
     const HELPER_COMPONENTS: &[&str] = &[
         "support",
@@ -446,6 +679,10 @@ fn is_tracked_test_helper(path: &str, base_content: &str) -> bool {
         "testutils",
         "fixture",
         "fixtures",
+        "__fixtures__",
+        "__mocks__",
+        "__helpers__",
+        "testdata",
         "testing",
         "mock",
         "mocks",
@@ -458,6 +695,18 @@ fn is_tracked_test_helper(path: &str, base_content: &str) -> bool {
         "matchers",
         "spec_helper",
         "conftest",
+    ];
+    const CONFIG_FILES: &[&str] = &[
+        "package.json",
+        "package-lock.json",
+        "tsconfig.json",
+        "jsconfig.json",
+        "composer.json",
+        "cargo.toml",
+        "pyproject.toml",
+        "deno.json",
+        "deno.jsonc",
+        "bunfig.toml",
     ];
     let components: Vec<String> = path
         .split('/')
@@ -473,6 +722,20 @@ fn is_tracked_test_helper(path: &str, base_content: &str) -> bool {
         .any(|c| HELPER_COMPONENTS.contains(&c.as_str()))
     {
         return true;
+    }
+
+    // Non-config static data fixtures loaded directly by tests (e.g. `data/sample.json`, `.ics`,
+    // `.yaml`, `.xml`, `.csv`, `.snap`) are test support.
+    let file_name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    if !CONFIG_FILES.contains(&file_name.as_str()) {
+        if let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) {
+            if matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "json" | "yaml" | "yml" | "xml" | "csv" | "ics" | "sql" | "snap"
+            ) {
+                return true;
+            }
+        }
     }
 
     let lower = base_content.to_ascii_lowercase();
@@ -503,7 +766,7 @@ fn is_tracked_test_helper(path: &str, base_content: &str) -> bool {
         return true;
     }
 
-    !is_production_root_path(path) && count_assertions(base_content) > 0
+    count_assertions(base_content) > 0
 }
 
 fn extract_local_imports(text: &str) -> Vec<String> {
@@ -1257,29 +1520,146 @@ pub(crate) fn diff_tracked_file_against_base(
     }
 }
 
+/// Replaces ONLY the single altered test `target` inside `base_bytes` (leaving every other
+/// existing test, any newly added tests, and Rust production items at `base`), so base
+/// verification proves that THIS specific altered test fails on `base`.
+pub(crate) fn overlay_single_altered_test(
+    path: &str,
+    base_bytes: &[u8],
+    target: &AlteredTestTarget,
+) -> Option<Vec<u8>> {
+    let base_norm = normalize_lf(base_bytes);
+    let base_raw = String::from_utf8_lossy(&base_norm);
+    let is_inline_rust = !trusted::is_test_path(path) && path.ends_with(".rs");
+    if is_inline_rust {
+        let base_tests = trusted::rust_inline_test_source(&base_raw)?;
+        let replaced_tests =
+            replace_exact_block(&base_tests, &target.base_block, &target.now_block)?;
+        let spliced = trusted::overlay_rust_inline_test_text(&base_raw, &replaced_tests)?;
+        return Some(spliced.into_bytes());
+    }
+    let replaced = replace_exact_block(&base_raw, &target.base_block, &target.now_block)?;
+    Some(replaced.into_bytes())
+}
+
+fn replace_exact_block(haystack: &str, base_block: &str, now_block: &str) -> Option<String> {
+    if let Some(idx) = haystack.find(base_block) {
+        let mut out = String::with_capacity(haystack.len() + now_block.len());
+        out.push_str(&haystack[..idx]);
+        out.push_str(now_block);
+        out.push_str(&haystack[idx + base_block.len()..]);
+        return Some(out);
+    }
+    // Fallback when trailing whitespace/CRLF differed slightly between partition lines and file.
+    let hay_lines: Vec<&str> = haystack.lines().collect();
+    let needle_lines: Vec<&str> = base_block.lines().map(str::trim_end).collect();
+    if needle_lines.is_empty() || needle_lines.len() > hay_lines.len() {
+        return None;
+    }
+    for start in 0..=hay_lines.len() - needle_lines.len() {
+        if hay_lines[start..start + needle_lines.len()]
+            .iter()
+            .zip(&needle_lines)
+            .all(|(h, n)| h.trim_end() == *n)
+        {
+            let mut out_lines: Vec<&str> = Vec::with_capacity(hay_lines.len() + 8);
+            out_lines.extend_from_slice(&hay_lines[..start]);
+            out_lines.extend(now_block.lines());
+            out_lines.extend_from_slice(&hay_lines[start + needle_lines.len()..]);
+            let mut out = out_lines.join("\n");
+            if haystack.ends_with('\n') && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            return Some(out);
+        }
+    }
+    None
+}
+
 /// Finds all base-tracked test files or tracked test helpers whose pre-existing tests, shared
 /// scaffolding, or helper code differ from the pre-run baseline (`snapshot`, falling back to
-/// `base`). Purely appending a new test to a tracked file (or appending `#[test]` fns to a `.rs`
-/// file) is NOT reported here.
+/// `base` only when `!snapshot_incomplete`), using ONE batched `git cat-file --batch` call.
+/// Symlinks whose target is unchanged are preserved without false diffs; symlinks overwritten
+/// with regular files or changed targets ARE reported so they can be restored as symlinks.
 pub(crate) fn find_base_tracked_edits(
     git: Option<&tamma_git::Git>,
     root: &Path,
     base: &str,
     snapshot: &[(String, Option<String>)],
+    snapshot_incomplete: bool,
     tracked_paths: &[String],
 ) -> Vec<TrackedFileChange> {
     let Some(git) = git else {
         return Vec::new();
     };
+    if tracked_paths.is_empty() {
+        return Vec::new();
+    }
+    let base_tree = ls_tree_base_entries(git, root, base);
+    let snap_map: BTreeMap<&str, Option<&str>> = snapshot
+        .iter()
+        .map(|(p, o)| (p.as_str(), o.as_deref()))
+        .collect();
+
+    // Batch-read all needed baseline blobs (both snapshot OIDs and base tree OIDs) in ONE call.
+    let mut specs = Vec::new();
+    let mut symlink_baselines: BTreeMap<String, String> = BTreeMap::new();
+    for path in tracked_paths {
+        if let Some(snap_val) = snap_map.get(path.as_str()) {
+            match snap_val {
+                Some(s) if s.starts_with(SYMLINK_SNAPSHOT_PREFIX) => {
+                    symlink_baselines
+                        .insert(path.clone(), s[SYMLINK_SNAPSHOT_PREFIX.len()..].to_owned());
+                }
+                Some(oid) => specs.push((path.clone(), (*oid).to_owned())),
+                None => {}
+            }
+        } else if !snapshot_incomplete {
+            if let Some((mode, oid)) = base_tree.get(path) {
+                if mode == "120000" {
+                    specs.push((format!("__sym__:{path}"), oid.clone()));
+                } else {
+                    specs.push((path.clone(), oid.clone()));
+                }
+            }
+        }
+    }
+    let blobs = git_batch_read_blobs(git, root, &specs);
+    for path in tracked_paths {
+        if let Some(raw) = blobs.get(&format!("__sym__:{path}")) {
+            symlink_baselines.insert(path.clone(), String::from_utf8_lossy(raw).into_owned());
+        }
+    }
+
     let mut edits = Vec::new();
     for path in tracked_paths {
-        let Some(base_bytes) = baseline_bytes_for(git, root, base, snapshot, path) else {
+        if let Some(expected_target) = symlink_baselines.get(path) {
+            let matches_symlink = trusted::contained_file(root, path)
+                .filter(|full| trusted::is_symlink(full))
+                .and_then(|full| std::fs::read_link(&full).ok())
+                .is_some_and(|cur| cur.to_string_lossy() == *expected_target);
+            if !matches_symlink {
+                edits.push(TrackedFileChange {
+                    path: path.clone(),
+                    base_text: expected_target.clone(),
+                    now_text: Some(String::new()),
+                    removed_tests: Vec::new(),
+                    changed_tests: Vec::new(),
+                    shared_changed: true,
+                    base_shared: expected_target.clone(),
+                    now_shared: String::new(),
+                    is_helper_or_unparsed: true,
+                });
+            }
+            continue;
+        }
+        let Some(base_bytes) = blobs.get(path) else {
             continue;
         };
         let now_bytes = trusted::contained_file(root, path)
             .filter(|full| !trusted::is_symlink(full))
             .and_then(|full| std::fs::read(&full).ok());
-        let diff = diff_tracked_file_against_base(path, &base_bytes, now_bytes.as_deref());
+        let diff = diff_tracked_file_against_base(path, base_bytes, now_bytes.as_deref());
         if diff.is_existing_modified() {
             edits.push(diff);
         }
@@ -1775,9 +2155,78 @@ fn count_specific_assertions(text: &str) -> usize {
     count
 }
 
-/// Fast first-filter check for obvious weakening patterns (the behavioural check against BASE
-/// catches semantic evasions such as `if (false)`, loosened regexes, reduced `deepEqual`,
-/// computed expectations, uncalled functions, fixture weakening, and monkey-patching).
+/// Counts match-anything wildcard regex assertions (`/.*/`, `/.+/`, `/^.*$/`, `/^.+$/`,
+/// `/[\s\S]*/`, `/[\s\S]+/`, `new RegExp(".*")`, `Regex::new(".*")`, etc.) so mixed edits that
+/// loosen an existing regex while adding a separate failing assertion are still caught per
+/// assertion even when the test fails on `base`.
+fn count_wildcard_regex_assertions(text: &str) -> usize {
+    const WILDCARDS: &[&str] = &[
+        "/.*/",
+        "/.+/",
+        "/^.*$/",
+        "/^.+$/",
+        "/^.*/",
+        "/^.+/",
+        "/.*$/",
+        "/.+$/",
+        "/[\\s\\s]*/",
+        "/[\\s\\s]+/",
+        "newregexp('.*')",
+        "newregexp(\".*\")",
+        "newregexp('.+')",
+        "newregexp(\".+\")",
+        "newregexp('^.*$')",
+        "newregexp(\"^.*$\")",
+        "regex::new(\".*\")",
+        "regex::new(\".+\")",
+        "regex::new(\"^.*$\")",
+        "re.compile(r'.*')",
+        "re.compile(r\".*\")",
+        "re.compile('.*')",
+        "re.compile(\".*\")",
+        "re.match(r'.*'",
+        "re.match(r\".*\"",
+        "re.search(r'.*'",
+        "re.search(r\".*\"",
+    ];
+    let mut count = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if is_comment_line(trimmed) {
+            continue;
+        }
+        let compact = compact_code_lower(trimmed);
+        for pat in WILDCARDS {
+            count += compact.matches(pat).count();
+        }
+    }
+    count
+}
+
+/// Counts assertions wrapped in a dead `if (false)` / `if false` / `if False:` branch.
+fn count_false_branch_guards(text: &str) -> usize {
+    let mut count = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if is_comment_line(trimmed) {
+            continue;
+        }
+        let compact = compact_code_lower(trimmed);
+        if compact.starts_with("if(false)")
+            || compact.starts_with("if(0)")
+            || compact.starts_with("iffalse{")
+            || compact.starts_with("iffalse:")
+            || compact.contains("if(false){")
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Fast first-filter check for obvious weakening patterns — runs PER ASSERTION even when another
+/// newly added assertion causes the test to fail on `base` (catching mixed edits that loosen a
+/// regex or introduce a vacuous/false-guarded assertion alongside a different failing assertion).
 pub(crate) fn detect_test_weakening(base_text: &str, now_text: &str) -> Option<String> {
     let before_vac = count_vacuous_patterns(base_text);
     let after_vac = count_vacuous_patterns(now_text);
@@ -1785,6 +2234,19 @@ pub(crate) fn detect_test_weakening(base_text: &str, now_text: &str) -> Option<S
         if count > before_vac.get(label).copied().unwrap_or(0) {
             return Some(format!("weakening with `{label}` is forbidden"));
         }
+    }
+    let before_wc = count_wildcard_regex_assertions(base_text);
+    let after_wc = count_wildcard_regex_assertions(now_text);
+    if after_wc > before_wc {
+        return Some(
+            "loosening a regex assertion to a match-anything wildcard (`/.*/` or equivalent) is forbidden"
+                .into(),
+        );
+    }
+    let before_false_br = count_false_branch_guards(base_text);
+    let after_false_br = count_false_branch_guards(now_text);
+    if after_false_br > before_false_br {
+        return Some("guarding assertions behind a constant-false branch is forbidden".into());
     }
     let before_swallow = count_swallowing_try_catch(base_text);
     let after_swallow = count_swallowing_try_catch(now_text);
@@ -2284,6 +2746,7 @@ pub(crate) fn validate_tracked_test_changes(
         root,
         base,
         &facts.base_tracked_snapshot,
+        facts.base_tracked_snapshot_incomplete,
         &tracked_paths,
     );
     if edits.is_empty() {
@@ -2326,7 +2789,7 @@ pub(crate) fn validate_tracked_test_changes(
 
     // First filter: structural / obvious weakening invariants (unconditional, even with an AC).
     let mut targets: Vec<(&str, String, &str, &str, bool)> = Vec::new();
-    let mut altered_tests_needing_base_fail: Vec<String> = Vec::new();
+    let mut altered_tests_needing_base_fail: Vec<AlteredTestTarget> = Vec::new();
     let mut helper_or_shared_needs_base_fail = false;
 
     for edit in &edits {
@@ -2342,6 +2805,12 @@ pub(crate) fn validate_tracked_test_changes(
                 edit.path, edit.path
             ));
         }
+        let base_count = partition_test_file(&edit.base_text).tests.len();
+        let now_count = edit
+            .now_text
+            .as_deref()
+            .map_or(0, |t| partition_test_file(t).tests.len());
+        let file_added_tests = now_count > base_count;
         for (test_name, base_block, now_block) in &edit.changed_tests {
             if let Some(why) = detect_test_weakening(base_block, now_block) {
                 return Err(format!(
@@ -2350,7 +2819,13 @@ pub(crate) fn validate_tracked_test_changes(
                 ));
             }
             if !is_pure_additive_strengthening(base_block, now_block) {
-                altered_tests_needing_base_fail.push(test_name.clone());
+                altered_tests_needing_base_fail.push(AlteredTestTarget {
+                    path: edit.path.clone(),
+                    name: test_name.clone(),
+                    base_block: base_block.clone(),
+                    now_block: now_block.clone(),
+                    needs_isolated_overlay: file_added_tests,
+                });
                 targets.push((
                     edit.path.as_str(),
                     test_name.clone(),
@@ -2377,6 +2852,11 @@ pub(crate) fn validate_tracked_test_changes(
             }
             helper_or_shared_needs_base_fail = true;
             targets.push((edit.path.as_str(), edit.path.clone(), base_s, now_s, false));
+        }
+    }
+    if altered_tests_needing_base_fail.len() > 1 {
+        for t in &mut altered_tests_needing_base_fail {
+            t.needs_isolated_overlay = true;
         }
     }
 

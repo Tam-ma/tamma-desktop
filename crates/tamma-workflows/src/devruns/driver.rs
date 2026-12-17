@@ -313,39 +313,198 @@ fn ran(o: &crate::ports::CommandOutcome) -> bool {
 /// The dependency folders a test run needs that git does not hold.
 const DEPENDENCY_FOLDERS: &[&str] = &["node_modules", ".venv", "venv"];
 
-/// Gives `scratch` the run worktree's dependency folders: a copy-on-write clone where the
-/// system can make one, or else a symlink to the worktree's folder. A folder the base commit
-/// already has (one git tracks) is kept. A folder that can be neither cloned nor linked is an
-/// error.
+/// Discovers root and nested dependency folders (e.g. `node_modules`, `packages/sub/node_modules`,
+/// `.venv`, `venv`) inside `root` without following symlinks and without descending into `.git`,
+/// build outputs, or already-matched dependency folders.
+fn discover_dependency_folders(root: &Path) -> Vec<std::path::PathBuf> {
+    fn walk(dir: &Path, rel: &Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
+        if depth > 8 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut names: Vec<std::ffi::OsString> = entries
+            .filter_map(|e| e.ok().map(|e| e.file_name()))
+            .collect();
+        names.sort();
+        for name in names {
+            let child = dir.join(&name);
+            let Ok(meta) = std::fs::symlink_metadata(&child) else {
+                continue;
+            };
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if DEPENDENCY_FOLDERS.contains(&name_str) {
+                // Allow a project's own `.venv -> ../real-venv` symlink to be discovered so
+                // `copy_dependency_folders_with_cow` canonicalizes and makes an isolated copy.
+                if child.is_dir() {
+                    out.push(rel.join(&name));
+                }
+                continue;
+            }
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            if matches!(
+                name_str,
+                ".git" | "target" | "dist" | "build" | ".next" | ".turbo" | ".cache"
+            ) {
+                continue;
+            }
+            let child_rel = rel.join(&name);
+            walk(&child, &child_rel, depth + 1, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, Path::new(""), 0, &mut out);
+    out
+}
+
+/// Gives `scratch` isolated copies of every root and nested dependency folder (`node_modules`,
+/// `.venv`, `venv`): copy-on-write clone where the system supports it, or an isolated recursive
+/// copy otherwise — NEVER symlinking back into `root` so scratch tests cannot mutate the real
+/// worktree. A folder that `base` already tracks is kept; any copy failure fails closed.
 fn link_dependency_folders(root: &Path, scratch: &Path) -> std::result::Result<(), String> {
-    for name in DEPENDENCY_FOLDERS {
-        let to = scratch.join(name);
+    copy_dependency_folders_with_cow(root, scratch, true)
+}
+
+fn copy_dependency_folders_with_cow(
+    root: &Path,
+    scratch: &Path,
+    allow_cow: bool,
+) -> std::result::Result<(), String> {
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_scratch = std::fs::canonicalize(scratch).unwrap_or_else(|_| scratch.to_path_buf());
+    let dep_rels = discover_dependency_folders(root);
+    let mut copied_any = Vec::new();
+    for rel in dep_rels {
+        let to = scratch.join(&rel);
         if to.symlink_metadata().is_ok() {
             continue;
         }
-        // Absolute, with any symlink resolved: the clone or link reaches the real folder
-        // wherever the scratch checkout is.
-        let Ok(from) = std::fs::canonicalize(root.join(name)) else {
+        let Ok(from) = std::fs::canonicalize(root.join(&rel)) else {
             continue;
         };
         if !from.is_dir() {
             continue;
         }
-        if clone_dir(&from, &to) {
-            continue;
-        }
-        // A clone that failed part way is removed (as a tree; a link in it is not followed).
-        if to.symlink_metadata().is_ok() {
-            std::fs::remove_dir_all(&to).map_err(|e| {
-                format!("a partial copy of the dependency folder {name} could not be removed: {e}")
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "parent folder for dependency `{}` could not be created: {e}",
+                    rel.display()
+                )
             })?;
         }
-        #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(&from, &to);
-        #[cfg(not(unix))]
-        let linked = std::os::windows::fs::symlink_dir(&from, &to);
-        linked.map_err(|e| format!("the dependency folder {name} could not be linked: {e}"))?;
+        if allow_cow && clone_dir(&from, &to) {
+            continue;
+        }
+        // A clone that failed part way is removed before attempting an isolated copy.
+        if to.symlink_metadata().is_ok() {
+            std::fs::remove_dir_all(&to).map_err(|e| {
+                format!(
+                    "a partial copy of dependency folder `{}` could not be removed: {e}",
+                    rel.display()
+                )
+            })?;
+        }
+        copy_dir_isolated(&from, &to, &canon_root, &canon_scratch).map_err(|e| {
+            format!(
+                "dependency folder `{}` could not be copied into scratch: {e}",
+                rel.display()
+            )
+        })?;
+        copied_any.push(rel.to_string_lossy().replace('\\', "/"));
     }
+    if !copied_any.is_empty() {
+        let mut body = serde_json::Map::new();
+        let files: Vec<Value> = copied_any
+            .iter()
+            .map(|p| json!({"path": p, "kind": "created"}))
+            .collect();
+        body.insert("files".into(), Value::Array(files));
+        body.insert("count".into(), json!(copied_any.len()));
+        body.insert("more".into(), json!(0));
+        body.insert("truncated".into(), json!(false));
+        tamma_core::act_own::record(tamma_core::act_own::OwnAct {
+            event_type: tamma_core::act_events::FILES_CHANGED,
+            action_id: "fs.write",
+            key: format!("scratch_deps:{}", scratch.display()),
+            body,
+            fold: true,
+        });
+    }
+    Ok(())
+}
+
+/// Recursively copies `from` into `to` without symlinking back into `canon_root`: regular files
+/// are copied, relative symlinks (e.g. `node_modules/.bin/*` and monorepo workspace links) are
+/// preserved relative to `scratch`, and absolute symlinks inside `canon_root` are rewritten into
+/// `canon_scratch`. Fails closed if any symlink points outside `canon_root` or copy fails.
+fn copy_dir_isolated(
+    from: &Path,
+    to: &Path,
+    canon_root: &Path,
+    canon_scratch: &Path,
+) -> std::io::Result<()> {
+    const MAX_ENTRIES: usize = 100_000;
+    let mut stack: Vec<(std::path::PathBuf, std::path::PathBuf)> =
+        vec![(from.to_path_buf(), to.to_path_buf())];
+    let mut count = 0usize;
+    while let Some((src, dst)) = stack.pop() {
+        std::fs::create_dir_all(&dst)?;
+        for entry in std::fs::read_dir(&src)? {
+            let entry = entry?;
+            count += 1;
+            if count > MAX_ENTRIES {
+                return Err(std::io::Error::other(
+                    "dependency folder exceeds isolated copy entry cap",
+                ));
+            }
+            let src_path = entry.path();
+            let dst_path = dst.join(entry.file_name());
+            let meta = std::fs::symlink_metadata(&src_path)?;
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&src_path)?;
+                let new_target = if target.is_relative() {
+                    target
+                } else if let Ok(rel) = target.strip_prefix(canon_root) {
+                    canon_scratch.join(rel)
+                } else {
+                    return Err(std::io::Error::other(format!(
+                        "refused external symlink in dependency folder: {}",
+                        src_path.display()
+                    )));
+                };
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&new_target, &dst_path)?;
+                #[cfg(not(unix))]
+                {
+                    let is_dir = std::fs::metadata(&src_path).is_ok_and(|m| m.is_dir());
+                    if is_dir {
+                        std::os::windows::fs::symlink_dir(&new_target, &dst_path)?;
+                    } else {
+                        std::os::windows::fs::symlink_file(&new_target, &dst_path)?;
+                    }
+                }
+            } else if meta.is_dir() {
+                stack.push((src_path, dst_path));
+            } else if meta.is_file() {
+                std::fs::copy(&src_path, &dst_path)?;
+            }
+        }
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("count".into(), json!(count));
+    tamma_core::act_own::record(tamma_core::act_own::OwnAct {
+        event_type: tamma_core::act_events::FILES_CHANGED,
+        action_id: "fs.write",
+        key: format!("scratch_dep_copy:{}", to.display()),
+        body,
+        fold: true,
+    });
     Ok(())
 }
 
@@ -2210,11 +2369,13 @@ impl Workflows {
             link_dependency_folders(root, scratch.path())
                 .map_err(|e| ("dependencies_not_linked", e))?;
             let inspected = inspect(scratch.path(), &overlaid);
-            let out = runner_report::run_with_report(
+            let cancel_flag = self.devrun_test_cancel_flag(run_id);
+            let out = runner_report::run_with_report_cancellable(
                 self.cfg.ports.runner.as_ref(),
                 scratch.path(),
                 cmd,
                 self.cfg.limits.test_timeout,
+                &move || cancel_flag.load(std::sync::atomic::Ordering::Acquire),
             );
             if !ran(&out) {
                 return Err((
@@ -2232,9 +2393,32 @@ impl Workflows {
         result
     }
 
+    /// Returns (creating if absent) the atomic cancellation flag for `run_id`'s in-flight test
+    /// commands, pre-set to `true` if `run_id` is already cancelled/terminal in the store.
+    fn devrun_test_cancel_flag(&self, run_id: &str) -> Arc<std::sync::atomic::AtomicBool> {
+        let already_stopped = self
+            .read(|c| store::load(c, run_id))
+            .ok()
+            .is_some_and(|r| r.status != status::ACTIVE);
+        let mut map = lock(&self.devrun_test_cancels);
+        let flag = map
+            .entry(run_id.to_owned())
+            .or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false)))
+            .clone();
+        if already_stopped {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        flag
+    }
+
     /// Runs `cmd` in a scratch checkout of `base` with ONLY the modified guarded test/helper
-    /// files overlaid (leaving all production code at `base`), verifying that altered pre-existing
-    /// tests actually FAIL against the base implementation.
+    /// files (and for `.rs` production files, ONLY their inline test spans) overlaid, verifying
+    /// that EVERY altered pre-existing test fails against the base implementation.
+    ///
+    /// When multiple tests changed, duplicate names exist, or new tests were added to the same
+    /// file, verifies each altered test in isolation so a failure in another file or sibling test
+    /// can never mask a loosened assertion. Propagates run cancellation promptly to the test
+    /// process and removes the scratch checkout on return.
     #[allow(clippy::too_many_arguments)]
     fn verify_changed_tests_fail_on_base(
         &self,
@@ -2255,6 +2439,10 @@ impl Workflows {
                 "Git is unavailable to check out the base implementation for verifying the changed existing test(s).".into(),
             );
         };
+        let cancel_flag = self.devrun_test_cancel_flag(run_id);
+        if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+            return BaseVerify::Unavailable("Run cancelled during base verification.".into());
+        }
         let base = facts.base_oid.as_deref().unwrap_or("HEAD");
         let parent = match self.run_baseline_dir(run_id) {
             Ok(p) => p,
@@ -2275,7 +2463,8 @@ impl Workflows {
                 ));
             }
         };
-        let outcome = (|| -> std::result::Result<crate::ports::CommandOutcome, String> {
+
+        let setup_res: std::result::Result<(), String> = (|| {
             let target = scratch.path().to_string_lossy().into_owned();
             git.cmd(root)
                 .args([
@@ -2292,63 +2481,164 @@ impl Workflows {
                 .args(["checkout", "--quiet", "--detach", base])
                 .run()
                 .map_err(|e| format!("base checkout failed: {e}"))?;
-            apply_guarded_overlay(root, scratch.path(), &validated.changed_files)?;
             link_dependency_folders(root, scratch.path())?;
-            let out = runner_report::run_with_report(
-                self.cfg.ports.runner.as_ref(),
-                scratch.path(),
-                cmd,
-                self.cfg.limits.test_timeout,
-            );
-            if !ran(&out) {
-                return Err("the test command did not start on the base implementation".into());
-            }
-            Ok(out)
+            Ok(())
         })();
+
+        let run_one =
+            |scratch_path: &Path| -> std::result::Result<crate::ports::CommandOutcome, String> {
+                if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err("run cancelled".into());
+                }
+                let flag = cancel_flag.clone();
+                let out = runner_report::run_with_report_cancellable(
+                    self.cfg.ports.runner.as_ref(),
+                    scratch_path,
+                    cmd,
+                    self.cfg.limits.test_timeout,
+                    &move || flag.load(std::sync::atomic::Ordering::Acquire),
+                );
+                if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err("run cancelled".into());
+                }
+                if !ran(&out) {
+                    return Err("the test command did not start on the base implementation".into());
+                }
+                Ok(out)
+            };
+
+        let verdict = match setup_res {
+            Err(why) => BaseVerify::Unavailable(format!(
+                "Could not prepare scratch checkout to verify changed existing test(s) on base ({why})."
+            )),
+            Ok(()) => {
+                let any_isolated = validated
+                    .altered_tests_needing_base_fail
+                    .iter()
+                    .any(|t| t.needs_isolated_overlay);
+                let mut res = BaseVerify::Confirmed;
+
+                if any_isolated {
+                    for target in &validated.altered_tests_needing_base_fail {
+                        let reset_ok = git
+                            .cmd(scratch.path())
+                            .args(["checkout", "--quiet", "--force", base, "--", &target.path])
+                            .run()
+                            .is_ok();
+                        if !reset_ok {
+                            res = BaseVerify::Unavailable(format!(
+                                "Could not reset `{}` in scratch checkout to verify `{}` on base.",
+                                target.path, target.name
+                            ));
+                            break;
+                        }
+                        if let Err(e) = apply_single_test_overlay(scratch.path(), target) {
+                            res = BaseVerify::Unavailable(e);
+                            break;
+                        }
+                        let base_out = match run_one(scratch.path()) {
+                            Ok(o) => o,
+                            Err(why) => {
+                                res = BaseVerify::Unavailable(format!(
+                                    "Could not run `{}` against base implementation ({why}).",
+                                    target.name
+                                ));
+                                break;
+                            }
+                        };
+                        let text = base_out.full_text();
+                        let base_failing = trusted::failing_tests(&base_out);
+                        let base_counts = trusted::parse_counts(&base_out);
+                        if trusted::compile_error(text)
+                            || (!base_out.passed()
+                                && base_failing.is_empty()
+                                && base_counts.total.unwrap_or(0) == 0)
+                        {
+                            res = BaseVerify::Unavailable(
+                                "The base implementation could not build or run tests with the modified existing test(s).".into(),
+                            );
+                            break;
+                        }
+                        if !base_outcome_fails_target(&base_out, &base_failing, target) {
+                            res = BaseVerify::Refused(format!(
+                                "Refused edit to existing tracked test `{}` in `{}`: running this modified test in isolation against the base implementation still passes (or did not fail `{}`), so the edit weakens or bypasses the test instead of verifying a requested behaviour change. Restoring tracked test files.",
+                                target.name, target.path, target.name
+                            ));
+                            break;
+                        }
+                        let _ = git
+                            .cmd(scratch.path())
+                            .args(["checkout", "--quiet", "--force", base, "--", &target.path])
+                            .run();
+                    }
+                }
+
+                if matches!(res, BaseVerify::Confirmed)
+                    && (!any_isolated || validated.helper_or_shared_needs_base_fail)
+                {
+                    if let Err(why) =
+                        apply_guarded_overlay(root, scratch.path(), &validated.changed_files)
+                    {
+                        res = BaseVerify::Unavailable(format!(
+                            "Could not overlay guarded test/helper files onto base ({why})."
+                        ));
+                    } else {
+                        match run_one(scratch.path()) {
+                            Err(why) => {
+                                res = BaseVerify::Unavailable(format!(
+                                    "Could not run the modified existing test(s) against the base implementation ({why})."
+                                ));
+                            }
+                            Ok(base_out) => {
+                                let text = base_out.full_text();
+                                let base_failing = trusted::failing_tests(&base_out);
+                                let base_counts = trusted::parse_counts(&base_out);
+                                if trusted::compile_error(text)
+                                    || (!base_out.passed()
+                                        && base_failing.is_empty()
+                                        && base_counts.total.unwrap_or(0) == 0)
+                                {
+                                    res = BaseVerify::Unavailable(
+                                        "The base implementation could not build or run tests with the modified existing test(s).".into(),
+                                    );
+                                } else {
+                                    if !any_isolated {
+                                        for target in &validated.altered_tests_needing_base_fail {
+                                            if !base_outcome_fails_target(
+                                                &base_out,
+                                                &base_failing,
+                                                target,
+                                            ) {
+                                                res = BaseVerify::Refused(format!(
+                                                    "Refused edit to existing tracked test `{}` in `{}`: running the modified test against the base implementation still passes (or did not fail `{}`), so the edit weakens or bypasses the test instead of verifying a requested behaviour change. Restoring tracked test files.",
+                                                    target.name, target.path, target.name
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if matches!(res, BaseVerify::Confirmed)
+                                        && validated.helper_or_shared_needs_base_fail
+                                        && (base_out.passed() || base_failing.is_empty())
+                                    {
+                                        res = BaseVerify::Refused(
+                                            "Refused edit to tracked test helper or shared test setup: running the test suite against the base implementation still passes with zero failures, so the edit weakens or bypasses existing checks instead of asserting a requested behaviour change. Restoring tracked test/helper files.".into(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                res
+            }
+        };
+
         if let Err(e) = scratch.close() {
             tracing::warn!(run_id, error = %e, "base-verify scratch checkout could not be removed");
         }
         self.remove_run_baseline_dir(run_id);
-
-        let base_out = match outcome {
-            Ok(o) => o,
-            Err(why) => {
-                return BaseVerify::Unavailable(format!(
-                    "Could not run the modified existing test(s) against the base implementation ({why})."
-                ));
-            }
-        };
-        let text = base_out.full_text();
-        let base_failing = trusted::failing_tests(&base_out);
-        let base_counts = trusted::parse_counts(&base_out);
-        if trusted::compile_error(text)
-            || (!base_out.passed()
-                && base_failing.is_empty()
-                && base_counts.total.unwrap_or(0) == 0)
-        {
-            return BaseVerify::Unavailable(
-                "The base implementation could not build or run tests with the modified existing test(s).".into(),
-            );
-        }
-
-        for name in &validated.altered_tests_needing_base_fail {
-            let failed_on_base = base_failing
-                .iter()
-                .any(|f| f == name || trusted::leaf_of(f) == name.as_str());
-            if !failed_on_base {
-                return BaseVerify::Refused(format!(
-                    "Refused edit to existing tracked test `{name}`: running the modified test against the base implementation still passes (or did not fail `{name}`), so the edit weakens or bypasses the test instead of verifying a requested behaviour change. Restoring tracked test files."
-                ));
-            }
-        }
-        if validated.helper_or_shared_needs_base_fail
-            && (base_out.passed() || base_failing.is_empty())
-        {
-            return BaseVerify::Refused(
-                "Refused edit to tracked test helper or shared test setup: running the test suite against the base implementation still passes with zero failures, so the edit weakens or bypasses existing checks instead of asserting a requested behaviour change. Restoring tracked test/helper files.".into(),
-            );
-        }
-        BaseVerify::Confirmed
+        verdict
     }
 
     /// The old tests' run once more at baseline: in a scratch checkout of `base` in the run's
@@ -2574,25 +2864,19 @@ impl Workflows {
                 .as_ref()
                 .map(|g| trusted::dirty_files(g, &root))
                 .unwrap_or_default();
-            // Snapshot every pre-existing tracked test file and transitive tracked test helper
-            // from the working tree BEFORE the model runs so uncommitted local edits are preserved
-            // as the baseline (never wiped on restore) and files whose `#[cfg(test)]` module is
-            // later deleted stay tracked.
-            let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
-            let initial_tracked_tests = git
-                .as_ref()
-                .map(|g| trusted::tracked_test_files(g, &root))
-                .unwrap_or_default();
-            let (initial_tracked, _) = tracked_guard::base_tracked_test_and_helper_files(
-                git.as_ref(),
-                &root,
-                base_ref,
-                &initial_tracked_tests,
-                &[],
-            );
+            // Snapshot ONLY pre-existing dirty files (`facts.dirty_before`) BEFORE the model runs:
+            // O(#dirty_before) (zero git calls on a clean repo!) while preserving every uncommitted
+            // user edit AND preserving symlinks via `SYMLINK_SNAPSHOT_PREFIX` (never aborting the
+            // whole snapshot when a symlink sits under `tests/`). Any clean file's pre-run content
+            // is identical to `base_oid`.
+            let dirty_before_paths: Vec<String> =
+                facts.dirty_before.iter().map(|(p, _)| p.clone()).collect();
             if let Some(g) = git.as_ref() {
-                if let Some(snap) = trusted::snapshot_files(g, &root, &initial_tracked) {
+                if !dirty_before_paths.is_empty() {
+                    let (snap, incomplete) =
+                        tracked_guard::snapshot_baseline_files(g, &root, &dirty_before_paths);
                     facts.base_tracked_snapshot = snap;
+                    facts.base_tracked_snapshot_incomplete = incomplete;
                 }
             }
             let saved = facts.clone();
@@ -2600,7 +2884,7 @@ impl Workflows {
         } else if kind == Kind::Coding
             && facts.direct_fix_reason.is_some()
             && matches!(stage.as_str(), coding::GREEN | coding::SESSION)
-            && facts.base_tracked_snapshot.is_empty()
+            && !facts.base_discovery_done
             && facts.tracked_test_files.is_empty()
         {
             if facts.base_oid.is_none() {
@@ -2613,27 +2897,19 @@ impl Workflows {
                         .filter(|s| !s.is_empty())
                 });
             }
-            let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
-            let initial_tracked_tests = git
+            facts.dirty_before = git
                 .as_ref()
-                .map(|g| trusted::tracked_test_files(g, &root))
+                .map(|g| trusted::dirty_files(g, &root))
                 .unwrap_or_default();
-            let (initial_tracked, initial_guarded) =
-                tracked_guard::base_tracked_test_and_helper_files(
-                    git.as_ref(),
-                    &root,
-                    base_ref,
-                    &initial_tracked_tests,
-                    &[],
-                );
+            let dirty_before_paths: Vec<String> =
+                facts.dirty_before.iter().map(|(p, _)| p.clone()).collect();
             if let Some(g) = git.as_ref() {
-                if let Some(snap) = trusted::snapshot_files(g, &root, &initial_tracked) {
+                if !dirty_before_paths.is_empty() {
+                    let (snap, incomplete) =
+                        tracked_guard::snapshot_baseline_files(g, &root, &dirty_before_paths);
                     facts.base_tracked_snapshot = snap;
+                    facts.base_tracked_snapshot_incomplete = incomplete;
                 }
-            }
-            facts.tracked_test_files = initial_tracked;
-            if facts.guarded_test_files.is_empty() {
-                facts.guarded_test_files = initial_guarded;
             }
             let saved = facts.clone();
             self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
@@ -3484,8 +3760,9 @@ impl Workflows {
                 } else {
                     with_tests
                 };
-                // Guard every test file git tracks too, plus base-tracked test helpers imported
-                // by tests (e.g. `support/compare.js`).
+                // Guard every test file git tracks too. Only run the full base-revision
+                // test + transitive-helper discovery when a base-tracked file was actually
+                // touched during RED (lazy & cached once per run for speed).
                 let mut guarded = facts.red_files.clone();
                 guarded.extend(
                     git.map(|g| trusted::tracked_test_files(g, root))
@@ -3493,16 +3770,24 @@ impl Workflows {
                 );
                 guarded.sort();
                 guarded.dedup();
-                let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
-                let (tracked, expanded_guarded) = tracked_guard::base_tracked_test_and_helper_files(
+                let base_ref = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
+                let changed_since_start = trusted::changed_between(&facts.dirty_before, &dirty);
+                let red_touched_base = ensure_base_discovery_if_needed(
                     git,
                     root,
-                    base_ref,
+                    &base_ref,
+                    &changed_since_start,
                     &guarded,
-                    &facts.base_tracked_snapshot,
+                    facts,
                 );
-                facts.tracked_test_files = tracked;
-                facts.guarded_test_files = expanded_guarded;
+                facts.guarded_test_files = guarded;
+                if facts.base_discovery_done {
+                    facts
+                        .guarded_test_files
+                        .extend(facts.tracked_test_files.iter().cloned());
+                    facts.guarded_test_files.sort();
+                    facts.guarded_test_files.dedup();
+                }
                 facts.changed_tracked_test_files.clear();
                 facts.red_new_tests.clear();
                 facts.lint_red_hash = None;
@@ -3513,13 +3798,18 @@ impl Workflows {
                 // module), but MUST NEVER modify, weaken, or delete pre-existing tracked tests or
                 // tracked test helpers relative to the pre-run baseline: refuse and restore to
                 // the pre-run snapshot (never wiping uncommitted local edits the user already had).
-                let red_base_edits = tracked_guard::find_base_tracked_edits(
-                    git,
-                    root,
-                    base_ref,
-                    &facts.base_tracked_snapshot,
-                    &facts.tracked_test_files,
-                );
+                let red_base_edits = if red_touched_base {
+                    tracked_guard::find_base_tracked_edits(
+                        git,
+                        root,
+                        &base_ref,
+                        &facts.base_tracked_snapshot,
+                        facts.base_tracked_snapshot_incomplete,
+                        &facts.tracked_test_files,
+                    )
+                } else {
+                    Vec::new()
+                };
                 if !red_base_edits.is_empty() {
                     let edited_paths: Vec<String> =
                         red_base_edits.iter().map(|e| e.path.clone()).collect();
@@ -3531,8 +3821,9 @@ impl Workflows {
                     let _ = tracked_guard::restore_paths_from_baseline(
                         git,
                         root,
-                        base_ref,
+                        &base_ref,
                         &facts.base_tracked_snapshot,
+                        facts.base_tracked_snapshot_incomplete,
                         &edited_paths,
                     );
                     let refusal_note = format!(
@@ -3874,9 +4165,10 @@ impl Workflows {
                 if stage == coding::GREEN {
                     let held = facts
                         .held_red_sha256
-                        .as_deref()
-                        .or(facts.red_tests_sha256.as_deref());
-                    let hash_changed = checked_hash.as_deref() != held;
+                        .clone()
+                        .or_else(|| facts.red_tests_sha256.clone());
+                    let mut hash_changed = checked_hash != held;
+                    let mut checked_hash = checked_hash.clone();
                     let already_approved = checked_hash.as_deref().is_some_and(|sha| {
                         facts.approved_red_changes.iter().any(|a| a.sha256 == sha)
                     });
@@ -3901,51 +4193,87 @@ impl Workflows {
                     let mut tracked_refused = false;
                     let mut validated_edits = tracked_guard::ValidatedTrackedEdits::default();
                     if !already_approved {
-                        let corpus = self.requirements_corpus(run_id, work);
-                        match tracked_guard::validate_tracked_test_changes(
+                        let base_ref = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
+                        let dirty_now = git
+                            .map(|g| trusted::dirty_files(g, root))
+                            .unwrap_or_default();
+                        let changed_since_start =
+                            trusted::changed_between(&facts.dirty_before, &dirty_now);
+                        let guarded_snapshot = facts.guarded_test_files.clone();
+                        let touched_base = ensure_base_discovery_if_needed(
                             git,
                             root,
+                            &base_ref,
+                            &changed_since_start,
+                            &guarded_snapshot,
                             facts,
-                            human_reason.as_deref(),
-                            &corpus,
-                        ) {
-                            Ok(validated) => {
-                                facts
-                                    .changed_tracked_test_files
-                                    .clone_from(&validated.changed_files);
-                                validated_edits = validated;
-                            }
-                            Err(refusal) => {
-                                tracked_refused = true;
-                                c.red_change_reason = None;
-                                facts.proposed_red_tests_sha256 = None;
-                                facts.proposed_red_change_reason = None;
-                                facts.changed_tracked_test_files.clear();
-                                facts.notes = Some(match facts.notes.take() {
-                                    Some(n) if !n.trim().is_empty() => format!("{n}\n\n{refusal}"),
-                                    _ => refusal,
-                                });
-                                if !hash_changed {
-                                    let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
-                                    let edited: Vec<String> =
-                                        tracked_guard::find_base_tracked_edits(
+                        );
+                        if touched_base || !facts.tracked_test_files.is_empty() {
+                            let corpus = self.requirements_corpus(run_id, work);
+                            match tracked_guard::validate_tracked_test_changes(
+                                git,
+                                root,
+                                facts,
+                                human_reason.as_deref(),
+                                &corpus,
+                            ) {
+                                Ok(validated) => {
+                                    facts
+                                        .changed_tracked_test_files
+                                        .clone_from(&validated.changed_files);
+                                    if !validated.changed_files.is_empty() {
+                                        let mut added_to_guarded = false;
+                                        for p in &validated.changed_files {
+                                            if !facts.guarded_test_files.contains(p) {
+                                                facts.guarded_test_files.push(p.clone());
+                                                added_to_guarded = true;
+                                            }
+                                        }
+                                        if added_to_guarded {
+                                            facts.guarded_test_files.sort();
+                                            facts.guarded_test_files.dedup();
+                                            c.red_tests_sha256 = step_hash(facts);
+                                            checked_hash = c.red_tests_sha256.clone();
+                                            hash_changed = checked_hash != held;
+                                        }
+                                    }
+                                    validated_edits = validated;
+                                }
+                                Err(refusal) => {
+                                    tracked_refused = true;
+                                    c.red_change_reason = None;
+                                    facts.proposed_red_tests_sha256 = None;
+                                    facts.proposed_red_change_reason = None;
+                                    facts.changed_tracked_test_files.clear();
+                                    facts.notes = Some(match facts.notes.take() {
+                                        Some(n) if !n.trim().is_empty() => {
+                                            format!("{n}\n\n{refusal}")
+                                        }
+                                        _ => refusal,
+                                    });
+                                    if !hash_changed {
+                                        let edited: Vec<String> =
+                                            tracked_guard::find_base_tracked_edits(
+                                                git,
+                                                root,
+                                                &base_ref,
+                                                &facts.base_tracked_snapshot,
+                                                facts.base_tracked_snapshot_incomplete,
+                                                &facts.tracked_test_files,
+                                            )
+                                            .into_iter()
+                                            .map(|e| e.path)
+                                            .collect();
+                                        let _ = tracked_guard::restore_paths_from_baseline(
                                             git,
                                             root,
-                                            base_ref,
+                                            &base_ref,
                                             &facts.base_tracked_snapshot,
-                                            &facts.tracked_test_files,
-                                        )
-                                        .into_iter()
-                                        .map(|e| e.path)
-                                        .collect();
-                                    let _ = tracked_guard::restore_paths_from_baseline(
-                                        git,
-                                        root,
-                                        base_ref,
-                                        &facts.base_tracked_snapshot,
-                                        &edited,
-                                    );
-                                    c.red_tests_sha256 = None;
+                                            facts.base_tracked_snapshot_incomplete,
+                                            &edited,
+                                        );
+                                        c.red_tests_sha256 = None;
+                                    }
                                 }
                             }
                         }
@@ -4047,6 +4375,7 @@ impl Workflows {
                                         root,
                                         base_ref,
                                         &facts.base_tracked_snapshot,
+                                        facts.base_tracked_snapshot_incomplete,
                                         &validated.changed_files,
                                     );
                                     c.red_tests_sha256 = None;
@@ -4059,6 +4388,7 @@ impl Workflows {
                                     root,
                                     base_ref,
                                     &facts.base_tracked_snapshot,
+                                    facts.base_tracked_snapshot_incomplete,
                                     &validated.changed_files,
                                 );
                                 let c = receipt.coding.get_or_insert_with(Default::default);
@@ -4320,16 +4650,24 @@ impl Workflows {
             );
             guarded.sort();
             guarded.dedup();
-            let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
-            let (tracked, expanded_guarded) = tracked_guard::base_tracked_test_and_helper_files(
+            let base_ref = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
+            let red_files_snapshot = facts.red_files.clone();
+            ensure_base_discovery_if_needed(
                 git,
                 root,
-                base_ref,
+                &base_ref,
+                &red_files_snapshot,
                 &guarded,
-                &facts.base_tracked_snapshot,
+                facts,
             );
-            facts.tracked_test_files = tracked;
-            facts.guarded_test_files = expanded_guarded;
+            facts.guarded_test_files = guarded;
+            if facts.base_discovery_done {
+                facts
+                    .guarded_test_files
+                    .extend(facts.tracked_test_files.iter().cloned());
+                facts.guarded_test_files.sort();
+                facts.guarded_test_files.dedup();
+            }
             if facts.held_red_sha256.is_none() {
                 facts.lint_red_hash = None;
             }
@@ -4507,16 +4845,27 @@ impl Workflows {
         };
 
         facts.red_files = inspected.red_files;
-        let base_ref = facts.base_oid.as_deref().unwrap_or("HEAD");
-        let (tracked, expanded_guarded) = tracked_guard::base_tracked_test_and_helper_files(
+        let base_ref = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
+        let dirty_now = git
+            .map(|g| trusted::dirty_files(g, root))
+            .unwrap_or_default();
+        let changed_since_start = trusted::changed_between(&facts.dirty_before, &dirty_now);
+        ensure_base_discovery_if_needed(
             git,
             root,
-            base_ref,
+            &base_ref,
+            &changed_since_start,
             &inspected.guarded,
-            &facts.base_tracked_snapshot,
+            facts,
         );
-        facts.tracked_test_files = tracked;
-        facts.guarded_test_files = expanded_guarded;
+        facts.guarded_test_files = inspected.guarded;
+        if facts.base_discovery_done {
+            facts
+                .guarded_test_files
+                .extend(facts.tracked_test_files.iter().cloned());
+            facts.guarded_test_files.sort();
+            facts.guarded_test_files.dedup();
+        }
         if !has_held_red {
             facts.lint_red_hash = None;
         }
@@ -4810,6 +5159,7 @@ impl Workflows {
                             root,
                             base_ref,
                             &facts.base_tracked_snapshot,
+                            facts.base_tracked_snapshot_incomplete,
                             &facts.tracked_test_files,
                         )
                         .into_iter()
@@ -4820,6 +5170,7 @@ impl Workflows {
                             root,
                             base_ref,
                             &facts.base_tracked_snapshot,
+                            facts.base_tracked_snapshot_incomplete,
                             &edited,
                         );
                         c.head_red_tests_sha256 = None;
@@ -4919,6 +5270,7 @@ impl Workflows {
                             root,
                             base_ref,
                             &facts.base_tracked_snapshot,
+                            facts.base_tracked_snapshot_incomplete,
                             &session_validated.changed_files,
                         );
                         c.head_red_tests_sha256 = None;
@@ -4931,6 +5283,7 @@ impl Workflows {
                         root,
                         base_ref,
                         &facts.base_tracked_snapshot,
+                        facts.base_tracked_snapshot_incomplete,
                         &session_validated.changed_files,
                     );
                     let c = receipt.coding.get_or_insert_with(Default::default);
@@ -6007,7 +6360,10 @@ impl Workflows {
             };
             Ok((remote, wake_after, children, Some(turns)))
         })?;
-        // Stop the run's turn now; a test command it started ends at its time limit.
+        // Stop both the run's model turn AND any in-flight local test / base-verification command.
+        if let Some(flag) = lock(&self.devrun_test_cancels).get(run_id).cloned() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let (Some((workflow, kind)), Some(agent)) = (turns, self.cfg.ports.dev_agent.as_ref()) {
             agent.cancel_turns(&workflow, kind);
         }
@@ -6426,7 +6782,17 @@ fn keep_red_snapshot(git: Option<&tamma_git::Git>, root: &Path, facts: &mut Fact
     } else if facts.red_snapshots.iter().any(|s| s.sha256 == sha) {
         return;
     }
-    let Some(files) = trusted::snapshot_files(git, root, &facts.guarded_test_files) else {
+    // Exclude symlinks from `trusted::snapshot_files` so a committed symlink under `tests/`
+    // never drops the entire RED snapshot (symlinks are preserved separately via baseline guards).
+    let non_symlink_guarded: Vec<String> = facts
+        .guarded_test_files
+        .iter()
+        .filter(|p| {
+            trusted::contained_file(root, p).is_some_and(|full| !trusted::is_symlink(&full))
+        })
+        .cloned()
+        .collect();
+    let Some(files) = trusted::snapshot_files(git, root, &non_symlink_guarded) else {
         tracing::warn!("could not keep the red test files");
         return;
     };
@@ -7287,11 +7653,150 @@ enum BaseVerify {
 /// Overlays modified guarded test/helper files from `root` onto a scratch checkout of `base`.
 /// Unlike `apply_test_overlay`, this also allows tracked test helpers and fixtures (not just
 /// `is_test_path`), while rejecting unsafe paths, path traversal, and symlinks.
+/// Lazily discovers and caches base-tracked tests + transitive test helpers ONCE per run,
+/// skipping full-tree discovery completely when no base-tracked file was touched since run start.
+fn ensure_base_discovery_if_needed(
+    git: Option<&tamma_git::Git>,
+    root: &Path,
+    base_ref: &str,
+    changed_since_start: &[String],
+    guarded: &[String],
+    facts: &mut Facts,
+) -> bool {
+    if facts.base_discovery_done {
+        return !changed_since_start.is_empty();
+    }
+    if changed_since_start.is_empty() {
+        return false;
+    }
+    let Some(git_ref) = git else {
+        return false;
+    };
+    let base_tree = tracked_guard::ls_tree_base_entries(git_ref, root, base_ref);
+    let touched_base = changed_since_start
+        .iter()
+        .any(|p| base_tree.contains_key(p));
+    if !touched_base {
+        return false;
+    }
+    let (tracked, _) = tracked_guard::base_tracked_test_and_helper_files(
+        git,
+        root,
+        base_ref,
+        guarded,
+        &facts.base_tracked_snapshot,
+    );
+    facts.tracked_test_files = tracked;
+    facts.base_discovery_done = true;
+    true
+}
+
+/// Checks whether `base_out` proves that `target` (matched by file/scope + test identity) failed
+/// on `base`. When the runner provides a structured report with `scope` (file/suite/module),
+/// requires a failing test whose `scope` matches `target.path` AND whose name matches `target.name`.
+fn base_outcome_fails_target(
+    base_out: &crate::ports::CommandOutcome,
+    base_failing: &std::collections::BTreeSet<String>,
+    target: &tracked_guard::AlteredTestTarget,
+) -> bool {
+    let bare_target = target.name.split('#').next().unwrap_or(&target.name);
+    let file_stem = Path::new(&target.path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&target.path)
+        .to_ascii_lowercase();
+    let file_name = Path::new(&target.path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&target.path)
+        .to_ascii_lowercase();
+    let norm_path = target.path.replace('\\', "/").to_ascii_lowercase();
+    let scope_matches_path = |scope: &str| -> bool {
+        let s = scope.replace('\\', "/").to_ascii_lowercase();
+        s.contains(&norm_path)
+            || s.contains(&file_name)
+            || (!file_stem.is_empty()
+                && s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                    .any(|tok| tok == file_stem))
+    };
+
+    if let Some(report) = base_out.report.as_ref().filter(|r| r.complete) {
+        let failed_entries: Vec<_> = report
+            .tests
+            .iter()
+            .filter(|t| t.status == runner_report::Status::Failed)
+            .collect();
+        let any_has_scope = failed_entries.iter().any(|t| t.scope.is_some());
+        if any_has_scope {
+            return failed_entries.iter().any(|t| {
+                let name_ok = t.name == target.name
+                    || t.name == bare_target
+                    || trusted::leaf_of(&t.name) == bare_target;
+                let scope_ok = t.scope.as_deref().is_some_and(scope_matches_path);
+                name_ok && scope_ok
+            });
+        }
+    }
+
+    base_failing
+        .iter()
+        .any(|f| f == &target.name || f == bare_target || trusted::leaf_of(f) == bare_target)
+}
+
+/// Applies ONLY `target`'s single altered test block onto the `base` file already checked out in
+/// `scratch` (keeping all other tests, any newly added tests, and Rust production functions at
+/// `base`), recording `ACT.FILES.CHANGED`.
+fn apply_single_test_overlay(
+    scratch: &Path,
+    target: &tracked_guard::AlteredTestTarget,
+) -> std::result::Result<(), String> {
+    let rel = &target.path;
+    if rel.is_empty()
+        || rel.contains('\0')
+        || rel.contains('\\')
+        || !Path::new(rel)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(format!("refused unsafe overlay path: {rel}"));
+    }
+    let dst = trusted::contained_file(scratch, rel)
+        .ok_or_else(|| format!("refused overlay target outside scratch checkout: {rel}"))?;
+    if trusted::is_symlink(&dst) {
+        return Err(format!("refused symlink target in scratch checkout: {rel}"));
+    }
+    let base_bytes = std::fs::read(&dst)
+        .map_err(|e| format!("could not read base file {rel} in scratch checkout: {e}"))?;
+    let overlaid = tracked_guard::overlay_single_altered_test(rel, &base_bytes, target)
+        .ok_or_else(|| {
+            format!(
+                "could not isolate altered test `{}` inside `{rel}` for base verification",
+                target.name
+            )
+        })?;
+    std::fs::write(&dst, overlaid)
+        .map_err(|e| format!("could not write isolated overlay file {rel}: {e}"))?;
+    let mut body = serde_json::Map::new();
+    body.insert("files".into(), json!([{"path": rel, "kind": "modified"}]));
+    body.insert("count".into(), json!(1));
+    body.insert("more".into(), json!(0));
+    body.insert("truncated".into(), json!(false));
+    tamma_core::act_own::record(tamma_core::act_own::OwnAct {
+        event_type: tamma_core::act_events::FILES_CHANGED,
+        action_id: "fs.write",
+        key: format!("isolated_overlay:{}", scratch.display()),
+        body,
+        fold: true,
+    });
+    Ok(())
+}
+
 fn apply_guarded_overlay(
     root: &Path,
     scratch: &Path,
     paths: &[String],
 ) -> std::result::Result<(), String> {
+    let mut applied = Vec::new();
     for rel in paths {
         if rel.is_empty()
             || rel.contains('\0')
@@ -7313,13 +7818,27 @@ fn apply_guarded_overlay(
         if !meta.is_file() {
             continue;
         }
-        let bytes =
+        let src_bytes =
             std::fs::read(&src).map_err(|e| format!("could not read guarded file {rel}: {e}"))?;
         let dst = trusted::contained_file(scratch, rel)
             .ok_or_else(|| format!("refused overlay target outside scratch checkout: {rel}"))?;
         if trusted::is_symlink(&dst) {
             return Err(format!("refused symlink target in scratch checkout: {rel}"));
         }
+        // For non-test `.rs` production files with inline tests, splice ONLY the changed inline
+        // test spans onto the base file so production functions stay at `base` during verification.
+        let bytes = if rel.ends_with(".rs") && !trusted::is_test_path(rel) && dst.is_file() {
+            let base_str = std::fs::read_to_string(&dst)
+                .map_err(|e| format!("could not read base Rust file {rel}: {e}"))?;
+            let now_str = String::from_utf8_lossy(&src_bytes);
+            trusted::overlay_rust_inline_tests(&base_str, &now_str)
+                .map(String::into_bytes)
+                .ok_or_else(|| {
+                    format!("could not overlay Rust inline test spans onto base file {rel}")
+                })?
+        } else {
+            src_bytes
+        };
         if let Some(dir) = dst.parent() {
             std::fs::create_dir_all(dir)
                 .map_err(|e| format!("could not create directory for overlay {rel}: {e}"))?;
@@ -7331,6 +7850,25 @@ fn apply_guarded_overlay(
         }
         std::fs::write(&dst, bytes)
             .map_err(|e| format!("could not write guarded overlay file {rel}: {e}"))?;
+        applied.push(rel.clone());
+    }
+    if !applied.is_empty() {
+        let mut body = serde_json::Map::new();
+        let files: Vec<Value> = applied
+            .iter()
+            .map(|p| json!({"path": p, "kind": "modified"}))
+            .collect();
+        body.insert("files".into(), Value::Array(files));
+        body.insert("count".into(), json!(applied.len()));
+        body.insert("more".into(), json!(0));
+        body.insert("truncated".into(), json!(false));
+        tamma_core::act_own::record(tamma_core::act_own::OwnAct {
+            event_type: tamma_core::act_events::FILES_CHANGED,
+            action_id: "fs.write",
+            key: format!("guarded_overlay:{}", scratch.display()),
+            body,
+            fold: true,
+        });
     }
     Ok(())
 }
@@ -8464,5 +9002,91 @@ diff --git a/src/greet.rs b/src/greet.rs
                 "smuggling payload `{label}` must fail closed"
             );
         }
+    }
+
+    /// Round-5 Finding 3: overlaying a modified `.rs` production file that changed BOTH a
+    /// production function (`1 -> 2`) and its inline `#[test]` (`1 -> 2`) MUST splice ONLY the
+    /// inline test spans onto `base`, leaving the base implementation (`1`) intact in scratch so
+    /// the modified test fails on `base`.
+    #[test]
+    fn apply_guarded_overlay_splices_only_rust_inline_test_spans_leaving_base_fn_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let scratch = dir.path().join("scratch");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(scratch.join("src")).unwrap();
+        let base_rs = "pub fn version() -> u32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn returns_version() {\n        assert_eq!(version(), 1);\n    }\n}\n";
+        let now_rs = "pub fn version() -> u32 { 2 }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn returns_version() {\n        assert_eq!(version(), 2);\n    }\n}\n";
+        std::fs::write(scratch.join("src/lib.rs"), base_rs).unwrap();
+        std::fs::write(root.join("src/lib.rs"), now_rs).unwrap();
+
+        apply_guarded_overlay(&root, &scratch, &["src/lib.rs".into()]).unwrap();
+        let overlaid = std::fs::read_to_string(scratch.join("src/lib.rs")).unwrap();
+        assert!(
+            overlaid.contains("pub fn version() -> u32 { 1 }"),
+            "base production function must stay at 1: {overlaid}"
+        );
+        assert!(
+            !overlaid.contains("pub fn version() -> u32 { 2 }"),
+            "new production function must NOT leak into base scratch: {overlaid}"
+        );
+        assert!(
+            overlaid.contains("assert_eq!(version(), 2);"),
+            "new inline test expectation must be overlaid: {overlaid}"
+        );
+    }
+
+    /// Round-5 Findings 5 & 6: when CoW cloning fails (`allow_cow = false`), root AND nested
+    /// monorepo dependency folders (`packages/sub/node_modules`) are copied in isolation rather
+    /// than symlinked into the real repo — writing `node_modules/marker` in scratch MUST NOT
+    /// create `node_modules/marker` in `root`.
+    #[test]
+    fn copy_dependency_folders_without_cow_isolates_root_and_monorepo_node_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let scratch = dir.path().join("scratch");
+        std::fs::create_dir_all(root.join("node_modules/root-dep")).unwrap();
+        std::fs::create_dir_all(root.join("packages/sub/node_modules/local-dep")).unwrap();
+        std::fs::create_dir_all(scratch.join("packages/sub")).unwrap();
+        std::fs::write(
+            root.join("node_modules/root-dep/index.js"),
+            "exports.ok = true;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/sub/node_modules/local-dep/index.js"),
+            "exports.tag = 'local';\n",
+        )
+        .unwrap();
+
+        copy_dependency_folders_with_cow(&root, &scratch, false).unwrap();
+
+        assert!(
+            !trusted::is_symlink(&scratch.join("node_modules")),
+            "root node_modules must be an isolated copy, not a symlink to root"
+        );
+        assert!(
+            !trusted::is_symlink(&scratch.join("packages/sub/node_modules")),
+            "nested monorepo node_modules must be an isolated copy, not a symlink to root"
+        );
+        assert!(scratch
+            .join("packages/sub/node_modules/local-dep/index.js")
+            .is_file());
+
+        // Writing inside scratch's node_modules must NEVER pollute the real repo.
+        std::fs::write(scratch.join("node_modules/marker"), "scratch-only").unwrap();
+        std::fs::write(
+            scratch.join("packages/sub/node_modules/marker"),
+            "scratch-sub-only",
+        )
+        .unwrap();
+        assert!(
+            !root.join("node_modules/marker").exists(),
+            "scratch write leaked into real repo root node_modules!"
+        );
+        assert!(
+            !root.join("packages/sub/node_modules/marker").exists(),
+            "scratch write leaked into real repo nested node_modules!"
+        );
     }
 }

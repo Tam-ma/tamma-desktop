@@ -2045,6 +2045,18 @@ impl CommandOutcome {
 /// Runs a declared argv in a worktree.
 pub trait CommandRunner: Send + Sync + Debug {
     fn run(&self, cwd: &Path, argv: &[String], timeout: Duration) -> CommandOutcome;
+
+    /// Runs `argv` while polling `cancelled`; default delegates to [`Self::run`].
+    fn run_cancellable_with(
+        &self,
+        cwd: &Path,
+        argv: &[String],
+        timeout: Duration,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> CommandOutcome {
+        let _ = cancelled;
+        self.run(cwd, argv, timeout)
+    }
 }
 
 /// `std::process` runner: argv only (no shell interpolation of untrusted text), cleared
@@ -2249,6 +2261,16 @@ fn read_bounded_stream(mut r: impl Read) -> Vec<u8> {
 
 impl CommandRunner for ProcessRunner {
     fn run(&self, cwd: &Path, argv: &[String], timeout: Duration) -> CommandOutcome {
+        self.run_cancellable_with(cwd, argv, timeout, &|| false)
+    }
+
+    fn run_cancellable_with(
+        &self,
+        cwd: &Path,
+        argv: &[String],
+        timeout: Duration,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> CommandOutcome {
         #[cfg(unix)]
         if let Some(sandbox) = self
             .confine_with
@@ -2259,9 +2281,16 @@ impl CommandRunner for ProcessRunner {
                 .confine_with
                 .as_ref()
                 .is_some_and(|hub| hub.local_test_server_enabled());
-            return self.run_in_fresh_scratch(&sandbox, local_servers, cwd, argv, timeout);
+            return self.run_in_fresh_scratch(
+                &sandbox,
+                local_servers,
+                cwd,
+                argv,
+                timeout,
+                cancelled,
+            );
         }
-        self.run_cancellable(cwd, argv, timeout, || false)
+        self.run_cancellable(cwd, argv, timeout, cancelled)
     }
 }
 
@@ -2528,6 +2557,7 @@ impl ProcessRunner {
         cwd: &Path,
         argv: &[String],
         timeout: Duration,
+        cancelled: impl Fn() -> bool,
     ) -> CommandOutcome {
         let refused = |code: &str| {
             not_run(format!(
@@ -2555,7 +2585,7 @@ impl ProcessRunner {
             cwd,
             argv,
             timeout,
-            || false,
+            cancelled,
         ) {
             Ok(outcome) => outcome,
             Err(e) => {

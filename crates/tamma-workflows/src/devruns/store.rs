@@ -606,6 +606,14 @@ pub struct Facts {
     /// model, and files whose `#[cfg(test)]` module is later deleted stay tracked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub base_tracked_snapshot: Vec<(String, Option<String>)>,
+    /// True when pre-run baseline snapshotting encountered an unreadable regular file: never
+    /// fall back to restoring from the committed `base` tree when the snapshot is incomplete.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub base_tracked_snapshot_incomplete: bool,
+    /// True once full base-revision test & transitive-helper discovery has been computed and
+    /// cached in `tracked_test_files` for this run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub base_discovery_done: bool,
     /// Transient escalation reason when a changed existing tracked test cannot be verified
     /// against the base implementation (no runnable test command, or base fails to build).
     #[serde(skip)]

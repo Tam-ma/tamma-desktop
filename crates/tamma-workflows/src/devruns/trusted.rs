@@ -2277,6 +2277,95 @@ fn parsed_inline_test_source(text: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Replaces ONLY the inline test spans in `base_rs` with the inline test spans from `now_rs`,
+/// keeping every production item in `base_rs` intact. Used during base-implementation verification
+/// so editing both a Rust function and its inline `#[test]` tests the new test against the BASE
+/// implementation rather than copying the new implementation into scratch.
+pub(crate) fn overlay_rust_inline_tests(base_rs: &str, now_rs: &str) -> Option<String> {
+    let now_tests = rust_inline_test_source(now_rs)?;
+    overlay_rust_inline_test_text(base_rs, &now_tests)
+}
+
+/// Replaces the inline test spans of `base_rs` with `replacement_tests`, keeping every
+/// non-test production item of `base_rs` verbatim.
+pub(crate) fn overlay_rust_inline_test_text(
+    base_rs: &str,
+    replacement_tests: &str,
+) -> Option<String> {
+    std::thread::scope(|scope| {
+        let nesting = std::thread::Builder::new()
+            .name("rust-test-overlay-nest".into())
+            .spawn_scoped(scope, || nesting(without_shebang(base_rs)))
+            .ok()?
+            .join()
+            .ok()??;
+        if nesting.cost > MAX_NESTING_COST || nesting.depth > MAX_BRACKET_DEPTH {
+            return None;
+        }
+        std::thread::Builder::new()
+            .name("rust-test-overlay".into())
+            .stack_size(BASE_STACK + nesting.cost * STACK_PER_NESTING)
+            .spawn_scoped(scope, || {
+                let file = syn::parse_file(base_rs).ok()?;
+                if file.attrs.iter().any(names_test) {
+                    return Some(replacement_tests.to_owned());
+                }
+                let mut found = TestSpans::default();
+                found.within("file", "", &file.attrs, |found| {
+                    syn::visit::Visit::visit_file(found, &file);
+                });
+                let skipped = if base_rs.starts_with('\u{feff}') {
+                    3
+                } else {
+                    0
+                } + file.shebang.as_ref().map_or(0, String::len);
+                let mut ranges: Vec<(usize, usize)> = found
+                    .pieces
+                    .iter()
+                    .filter_map(|(_, r)| {
+                        let s = skipped + r.start;
+                        let e = skipped + r.end;
+                        (s <= e && e <= base_rs.len()).then_some((s, e))
+                    })
+                    .collect();
+                ranges.sort_by_key(|(s, e)| (*s, *e));
+                // Merge overlapping/nested spans so we never splice twice.
+                let mut merged: Vec<(usize, usize)> = Vec::new();
+                for (s, e) in ranges {
+                    if let Some((_, last_e)) = merged.last_mut() {
+                        if s <= *last_e {
+                            *last_e = (*last_e).max(e);
+                            continue;
+                        }
+                    }
+                    merged.push((s, e));
+                }
+                let mut out = String::with_capacity(base_rs.len() + replacement_tests.len() + 2);
+                let mut cursor = 0usize;
+                for (s, e) in merged {
+                    if cursor < s {
+                        out.push_str(&base_rs[cursor..s]);
+                    }
+                    cursor = cursor.max(e);
+                }
+                if cursor < base_rs.len() {
+                    out.push_str(&base_rs[cursor..]);
+                }
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(replacement_tests);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                Some(out)
+            })
+            .ok()?
+            .join()
+            .ok()?
+    })
+}
+
 /// [`rust_test_code`] on the thread that reads it.
 fn parsed_test_code(text: &str) -> Option<Vec<u8>> {
     let file = syn::parse_file(text).ok()?;
