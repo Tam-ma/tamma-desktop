@@ -2833,7 +2833,7 @@ fn outside_client_item_cannot_check_here_does_not_block_and_uses_distinct_outcom
     assert!(
         s["outputs"]["premerge_check"]["guard_version"]
             .as_u64()
-            .is_some_and(|v| v >= 11),
+            .is_some_and(|v| v >= 12),
         "passing premerge_check must persist bumped guard_version: {s}"
     );
     assert_eq!(
@@ -3574,13 +3574,13 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         .expect("implement base_oid")
         .to_owned();
 
-    // Inject a cached passing premerge_check & ask_read from old guard_version 10,
-    // mimicking a persisted workflow record created before the v11 guard tightened.
+    // Inject a cached passing premerge_check & ask_read from old guard_version 11,
+    // mimicking a persisted workflow record created before the v12 guard tightened.
     let stale_premerge = json!({
         "revision": head,
         "base": base_oid,
         "passed": true,
-        "guard_version": 10,
+        "guard_version": 11,
         "failed_checks": [],
         "verification": {},
     });
@@ -3588,7 +3588,7 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         "stage": "before_merge",
         "ask_read": {
             "head": head,
-            "guard_version": 10,
+            "guard_version": 11,
             "asked": ["Fix the bug"],
             "landing_goal": "local_merge",
             "sources": [[{
@@ -4429,5 +4429,179 @@ fn round12_duplicate_keys_fail_closed_on_both_premerge_and_postmerge_paths() {
             s["completion_check"]["verdict"], "all_done",
             "post-merge must fail closed on {label}: {s}"
         );
+    }
+}
+
+#[test]
+fn round13_unified_completion_reply_parser_on_both_paths() {
+    #[derive(Debug)]
+    struct ReplyModeChat {
+        premerge_text: &'static str,
+        postmerge_text: &'static str,
+    }
+    impl ChatModel for ReplyModeChat {
+        fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+            let reply = |text: &str| {
+                Ok(ChatReply {
+                    models: Default::default(),
+                    text: text.to_owned(),
+                    tool_calls: vec![],
+                    provider_instance_id: Some("tamma-chat".into()),
+                    output_tokens: 12,
+                })
+            };
+            if req.prompt.starts_with("Check before merge.") {
+                return reply(self.premerge_text);
+            }
+            if req.prompt.contains("Evidence:\n") {
+                return reply(self.postmerge_text);
+            }
+            ClaimsDone.reply(req)
+        }
+    }
+
+    let valid_json = r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix the bug","done":true}]],"tasks":[true,true]}"#;
+
+    // 1. Failing cases — each MUST fail closed on BOTH pre-merge AND post-merge paths.
+    let fail_cases = [
+        (
+            "done:false followed by fenced done:true",
+            "{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":false}]],\"tasks\":[true,true]}\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\n```",
+        ),
+        (
+            "truncated first assessment followed by fenced one",
+            "{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":false}]\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\n```",
+        ),
+        ("empty reply", ""),
+        ("whitespace reply", "   \n\t "),
+        ("null comma fragment", "null,"),
+        ("done:false fragment", r#""done":false"#),
+    ];
+
+    for (label, raw) in fail_cases {
+        // Pre-merge path: fails closed before merge.
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_chat(
+            &h,
+            Arc::new(ReplyModeChat {
+                premerge_text: raw,
+                postmerge_text: valid_json,
+            }),
+        );
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+        let s = start(&h, &wf, &repo, Start::default());
+        assert_eq!(
+            s["outputs"]["premerge_check"]["passed"], false,
+            "pre-merge must fail closed on {label}: {s}"
+        );
+        assert!(
+            s["outputs"].get("merge").is_none(),
+            "pre-merge must not merge on {label}: {s}"
+        );
+        not_done(&h, &wf, &s, &["ask_completed"]);
+
+        // Post-merge path: pre-merge uses plain stub prose (#780 fallback) so post-merge
+        // parses `raw` directly and MUST fail closed.
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_chat(
+            &h,
+            Arc::new(ReplyModeChat {
+                premerge_text: "I could not decide.",
+                postmerge_text: raw,
+            }),
+        );
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+        let s = start(&h, &wf, &repo, Start::default());
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert_ne!(
+            s["completion_check"]["verdict"], "all_done",
+            "post-merge must fail closed on {label}: {s}"
+        );
+    }
+
+    // 2. Passing cases — each MUST pass on BOTH pre-merge AND post-merge paths.
+    let pass_cases = [
+        (
+            "prose + fenced assessment + Thanks.",
+            "Here is the completion check:\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\n```\nThanks.",
+        ),
+        (
+            "bare JSON with ``` inside item text",
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix ```rust\nfn ok() {}\n``` formatting","done":true}]],"tasks":[true,true]}"#,
+        ),
+    ];
+
+    for (label, raw) in pass_cases {
+        // Pre-merge path: passes pre-merge and records reusable ask_read.
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_chat(
+            &h,
+            Arc::new(ReplyModeChat {
+                premerge_text: raw,
+                postmerge_text: "unexpected postmerge call",
+            }),
+        );
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+        let s = start(&h, &wf, &repo, Start::default());
+        assert_eq!(
+            s["outputs"]["premerge_check"]["passed"], true,
+            "pre-merge must accept {label}: {s}"
+        );
+        all_done(&s);
+
+        // Post-merge path: pre-merge uses plain stub prose (#780 fallback) so post-merge
+        // parses `raw` directly and passes.
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_chat(
+            &h,
+            Arc::new(ReplyModeChat {
+                premerge_text: "I could not decide.",
+                postmerge_text: raw,
+            }),
+        );
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+        let s = start(&h, &wf, &repo, Start::default());
+        all_done(&s);
+    }
+
+    // 3. Plain stub prose: #780 fallback on pre-merge (merges & passes when post-merge is valid),
+    //    and fails closed on post-merge.
+    {
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_chat(
+            &h,
+            Arc::new(ReplyModeChat {
+                premerge_text: "Acknowledged: Check before merge",
+                postmerge_text: valid_json,
+            }),
+        );
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+        let s = start(&h, &wf, &repo, Start::default());
+        all_done(&s);
+    }
+    {
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_chat(
+            &h,
+            Arc::new(ReplyModeChat {
+                premerge_text: "Acknowledged: Check before merge",
+                postmerge_text: "Acknowledged: Completion check",
+            }),
+        );
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+        let s = start(&h, &wf, &repo, Start::default());
+        not_done(&h, &wf, &s, &["ask_completed"]);
     }
 }

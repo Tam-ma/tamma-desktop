@@ -132,7 +132,7 @@ pub(crate) fn is_completed_verdict(verdict: Option<&str>) -> bool {
 /// Version of the `cannot_check_here` guard rules. Bump whenever the guard tightens so
 /// cached passing `premerge_check` and `ask_read` records created under older rules are
 /// discarded and rechecked instead of bypassing push, PR creation, merge, or completion.
-pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 11;
+pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 12;
 
 /// True only when a recorded `outputs.premerge_check` passed for `head` (and `checked_base`,
 /// when provided) under the current [`CANNOT_CHECK_HERE_GUARD_VERSION`].
@@ -363,81 +363,71 @@ enum CompletionJson {
     Object(Value),
 }
 
-fn parse_strict_json_object(slice: &str) -> Option<Value> {
-    match serde_json::from_str::<StrictJsonValue>(slice).ok()?.0 {
-        v @ Value::Object(_) => Some(v),
-        _ => None,
-    }
+fn contains_bare_json_literal(text: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|tok| matches!(tok, "null" | "true" | "false"))
 }
 
-/// Classifies and extracts a completion JSON object from raw model text, rejecting duplicate keys
-/// at any depth, truncated JSON, trailing commas, top-level arrays/scalars (`[]`, `null`), and
-/// array-wrapped assessments (`[{"sources":...}]`).
+/// Parses a completion reply using one uniform rule across all completion paths:
+/// 1. Empty/whitespace replies fail closed (`Malformed`).
+/// 2. If the whole trimmed reply parses as one `StrictJsonValue`, it must be a JSON object
+///    (covering bare JSON even when strings contain backticks), else `Malformed`.
+/// 3. Otherwise, scan the entire reply for top-level JSON values via strict stream parsing at
+///    every `{` and `[` (rejecting stray `}` / `]`, truncated/invalid values, non-objects, or
+///    two+ values anywhere in the reply). Exactly one valid JSON object returns `Object`.
+/// 4. If no JSON value was found, allow the #780 stub fallback (`NonJsonProse`) ONLY when the
+///    reply contains none of `{`, `[`, `"done"`, `"cannot_check_here"`, `"sources"`, or a bare
+///    `null`/`true`/`false` token; otherwise `Malformed`.
 fn extract_completion_json(raw: &str) -> CompletionJson {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return CompletionJson::NonJsonProse;
-    }
-
-    // 1. Optional preamble prose followed by one fenced ```[json] ... ``` block.
-    if let Some(fence_start) = trimmed.find("```") {
-        let after_open = &trimmed[fence_start + 3..];
-        let Some(fence_end_rel) = after_open.find("```") else {
-            return CompletionJson::Malformed;
-        };
-        if !after_open[fence_end_rel + 3..].trim().is_empty() {
-            return CompletionJson::Malformed;
-        }
-        let inner = &after_open[..fence_end_rel];
-        let body = inner
-            .strip_prefix("json")
-            .or_else(|| inner.strip_prefix("JSON"))
-            .unwrap_or(inner)
-            .trim();
-        return match parse_strict_json_object(body) {
-            Some(v) => CompletionJson::Object(v),
-            None => CompletionJson::Malformed,
-        };
-    }
-
-    // 2. Direct JSON values (object, array, null, bool, number, string).
-    if trimmed.starts_with('{') {
-        return match parse_strict_json_object(trimmed) {
-            Some(v) => CompletionJson::Object(v),
-            None => CompletionJson::Malformed,
-        };
-    }
-    if trimmed.starts_with('[') || serde_json::from_str::<Value>(trimmed).is_ok() {
         return CompletionJson::Malformed;
     }
 
-    // 3. Embedded JSON after prose: reject array-wrapped, truncated, or trailing-garbage forms.
-    let first_brace = trimmed.find('{');
-    let first_bracket = trimmed.find('[');
-    let has_close = trimmed.contains('}') || trimmed.contains(']');
-    match (first_brace, first_bracket) {
-        (None, None) => {
-            if has_close {
-                CompletionJson::Malformed
-            } else {
-                CompletionJson::NonJsonProse
+    if let Ok(StrictJsonValue(v)) = serde_json::from_str::<StrictJsonValue>(trimmed) {
+        return match v {
+            Value::Object(_) => CompletionJson::Object(v),
+            _ => CompletionJson::Malformed,
+        };
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut found: Option<Value> = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' | b'[' => {
+                let mut stream = serde_json::Deserializer::from_str(&trimmed[i..])
+                    .into_iter::<StrictJsonValue>();
+                match stream.next() {
+                    Some(Ok(StrictJsonValue(val))) => {
+                        if found.is_some() || !val.is_object() {
+                            return CompletionJson::Malformed;
+                        }
+                        found = Some(val);
+                        i += stream.byte_offset().max(1);
+                    }
+                    Some(Err(_)) | None => return CompletionJson::Malformed,
+                }
             }
-        }
-        (None, Some(_)) => CompletionJson::Malformed,
-        (Some(b), Some(br)) if br < b => CompletionJson::Malformed,
-        (Some(start), _) => {
-            let Some(end) = trimmed.rfind('}') else {
-                return CompletionJson::Malformed;
-            };
-            if end <= start || !trimmed[end + 1..].trim().is_empty() {
-                return CompletionJson::Malformed;
-            }
-            match parse_strict_json_object(&trimmed[start..=end]) {
-                Some(v) => CompletionJson::Object(v),
-                None => CompletionJson::Malformed,
-            }
+            b'}' | b']' => return CompletionJson::Malformed,
+            _ => i += 1,
         }
     }
+
+    if let Some(obj) = found {
+        return CompletionJson::Object(obj);
+    }
+
+    if trimmed.contains("\"done\"")
+        || trimmed.contains("\"cannot_check_here\"")
+        || trimmed.contains("\"sources\"")
+        || contains_bare_json_literal(trimmed)
+    {
+        return CompletionJson::Malformed;
+    }
+
+    CompletionJson::NonJsonProse
 }
 
 impl<'de> Deserialize<'de> for Item {
@@ -7725,10 +7715,13 @@ mod tests {
             );
         }
 
-        // Valid single JSON objects (bare or fenced with optional preamble) parse cleanly.
+        // Valid single JSON objects (bare, bare with ``` inside strings, or fenced with prose
+        // before and after) parse cleanly.
         for valid in [
             r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true}]],"tasks":[]}"#,
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix ```rust\nfn x() {}\n``` formatting","done":true}]],"tasks":[]}"#,
             "Here is the completion check:\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]],\"tasks\":[]}\n```",
+            "Here is the completion check:\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]],\"tasks\":[]}\n```\nThanks.",
         ] {
             assert!(
                 matches!(extract_completion_json(valid), CompletionJson::Object(_)),
@@ -7736,26 +7729,39 @@ mod tests {
             );
         }
 
-        // Malformed JSON shapes, invalid top-level values, array-wrapped assessments, and
-        // duplicate keys at BOTH assessment level and item level must classify as Malformed.
+        // Malformed JSON shapes, empty/whitespace replies, fragments (`null,`, `"done":false`),
+        // invalid top-level values, array-wrapped assessments, multiple JSON values, truncated
+        // first assessments, and duplicate keys at BOTH assessment level and item level must
+        // classify as Malformed.
         for bad in [
+            // Empty / whitespace
+            "",
+            "   \n\t ",
             // Truncated JSON
             r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true}]"#,
             // Trailing comma
             r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true},]],}"#,
-            // Empty / invalid top-level JSON values
+            // Empty / invalid top-level JSON values & fragments
             "[]",
             "null",
+            "null,",
             "true",
             "false",
             "123",
             r#""just a string""#,
+            r#""done":false"#,
+            r#""cannot_check_here":true"#,
+            r#""sources": []"#,
             // Array-wrapped assessments (bare, fenced, and after prose)
             r#"[{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true}]],"tasks":[]}]"#,
             "```json\n[{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]],\"tasks\":[]}]\n```",
             "Result:\n[{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]],\"tasks\":[]}]",
-            // Unclosed fence
-            "```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]]}",
+            // Two assessments: done:false followed by fenced done:true
+            "{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":false}]],\"tasks\":[]}\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]],\"tasks\":[]}\n```",
+            // Truncated first assessment followed by a fenced valid one
+            "{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":false}]\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]],\"tasks\":[]}\n```",
+            // Truncated JSON inside a fence
+            "```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]",
             // Duplicate item-level `done`
             r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":false,"done":true}]],"tasks":[]}"#,
             // Duplicate item-level `cannot_check_here` with malformed value first + `done: true`
