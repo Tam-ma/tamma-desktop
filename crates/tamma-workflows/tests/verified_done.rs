@@ -2789,7 +2789,7 @@ fn outside_client_item_cannot_check_here_does_not_block_and_uses_distinct_outcom
     assert!(
         s["outputs"]["premerge_check"]["guard_version"]
             .as_u64()
-            .is_some_and(|v| v >= 4),
+            .is_some_and(|v| v >= 5),
         "passing premerge_check must persist bumped guard_version: {s}"
     );
     assert_eq!(
@@ -2904,6 +2904,14 @@ fn full_workflow_allows_all_outside_only_cannot_check_here_probes() {
             "dependency": "production",
             "limitation": "production_only",
             "reason": "Requires access to production"
+        }),
+        json!({
+            "text": "Verify that Slack delivers the message and shows the preview",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Slack",
+            "limitation": "no_account_or_credentials",
+            "reason": "No Slack workspace credentials are available here"
         }),
     ];
 
@@ -3119,6 +3127,30 @@ fn independent_judge_rejects_local_behavior_mismatches_and_fails_closed_on_error
             }),
             JudgeBehavior::Raw(r#"{"outside_only":true,"reason":"   "}"#),
         ),
+        (
+            json!({
+                "text": "Verify PayPal checkout completes",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "PayPal",
+                "limitation": "no_account_or_credentials",
+                "reason": "PayPal credentials are missing"
+            }),
+            JudgeBehavior::Raw(
+                r#"{"outside_only":false,"outside_only":true,"reason":"unavailable"}"#,
+            ),
+        ),
+        (
+            json!({
+                "text": "Verify PayPal checkout completes",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "PayPal",
+                "limitation": "no_account_or_credentials",
+                "reason": "PayPal credentials are missing"
+            }),
+            JudgeBehavior::Raw(r#"{"outside_only":true,"reason":"unavailable","extra":1}"#),
+        ),
     ];
 
     for (probe, behavior) in cases {
@@ -3267,6 +3299,22 @@ fn full_workflow_prefilter_refuses_changeset_service_stem_multi_sentence_and_sec
                 "limitation": "not_installed",
                 "reason": "Google Calendar is not installed here"
             }),
+            json!({
+                "text": "Verify Google Calendar and also run the unit tests",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            json!({
+                "text": "Verify Google Calendar and locally check the label",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
         ],
     );
     // Symbol added in an unrelated file (`src/payments.rs` defining `pub fn charge(...)`) must
@@ -3382,13 +3430,13 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         .expect("implement base_oid")
         .to_owned();
 
-    // Inject a cached passing premerge_check & ask_read from old guard_version 3,
-    // mimicking a persisted workflow record created before the v4 guard tightened.
+    // Inject a cached passing premerge_check & ask_read from old guard_version 4,
+    // mimicking a persisted workflow record created before the v5 guard tightened.
     let stale_premerge = json!({
         "revision": head,
         "base": base_oid,
         "passed": true,
-        "guard_version": 3,
+        "guard_version": 4,
         "failed_checks": [],
         "verification": {},
     });
@@ -3396,7 +3444,7 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         "stage": "before_merge",
         "ask_read": {
             "head": head,
-            "guard_version": 3,
+            "guard_version": 4,
             "asked": ["Fix the bug"],
             "landing_goal": "local_merge",
             "sources": [[{

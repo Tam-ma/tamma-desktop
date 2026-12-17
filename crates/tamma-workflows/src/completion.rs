@@ -132,7 +132,7 @@ pub(crate) fn is_completed_verdict(verdict: Option<&str>) -> bool {
 /// Version of the `cannot_check_here` guard rules. Bump whenever the guard tightens so
 /// cached passing `premerge_check` and `ask_read` records created under older rules are
 /// discarded and rechecked instead of bypassing push, PR creation, merge, or completion.
-pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 4;
+pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 5;
 
 /// True only when a recorded `outputs.premerge_check` passed for `head` (and `checked_base`,
 /// when provided) under the current [`CANNOT_CHECK_HERE_GUARD_VERSION`].
@@ -719,42 +719,48 @@ fn contains_multiple_sentences(item: &str) -> bool {
     false
 }
 
-/// True when `clause` (already whitespace-normalized and lowercased) starts with a verb/second
-/// action rather than a coordinated noun phrase (such as `reminders after refresh`).
-fn starts_second_clause(clause: &str) -> bool {
-    let mut words = clause
-        .split_whitespace()
-        .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric()));
-    let Some(first) = words.next().filter(|w| !w.is_empty()) else {
-        return false;
-    };
-    let second = words.next().filter(|w| !w.is_empty());
-
-    // Direct imperative verbs (both action and secondary verification verbs) always indicate a
-    // second task/check even without an article (`and run tests`, `and check offline mode`).
-    const IMPERATIVE_VERBS: &[&str] = &[
+/// True when `clause` (already whitespace-normalized and lowercased) after a joining word
+/// (`and`, `then`, `also`, `plus`, or `,`) introduces a local action or a secondary verification
+/// targeting something local, rather than a joined observation of the same outside service
+/// (e.g. `and shows the preview`, `and displays the card`, `and returns a receipt`).
+fn is_joined_local_action_clause(clause: &str, local_scope: &LocalScope) -> bool {
+    const LEADING_MODIFIERS: &[&str] = &[
+        "and",
+        "then",
+        "also",
+        "plus",
+        "locally",
+        "still",
+        "properly",
+        "correctly",
+        "accurately",
+        "manually",
+        "separately",
+        "additionally",
+        "furthermore",
+        "actually",
+        "just",
+        "quickly",
+        "please",
+        "finally",
+        "first",
+        "next",
+    ];
+    const ALWAYS_LOCAL_ACTION_VERBS: &[&str] = &[
         "run",
         "execute",
-        "check",
-        "verify",
-        "confirm",
-        "test",
-        "ensure",
-        "validate",
-        "inspect",
-        "assert",
         "fix",
+        "correct",
         "update",
-        "implement",
-        "add",
         "change",
+        "add",
         "write",
+        "implement",
+        "edit",
         "refactor",
-        "document",
+        "rename",
         "remove",
         "delete",
-        "rename",
-        "edit",
         "create",
         "build",
         "compile",
@@ -762,63 +768,158 @@ fn starts_second_clause(clause: &str) -> bool {
         "format",
         "migrate",
         "patch",
-        "correct",
         "adjust",
         "modify",
         "replace",
         "clean",
         "wire",
         "expose",
+        "document",
+        "polish",
+        "style",
+        "move",
         "make",
+        "install",
+        "configure",
+        "setup",
+        "deploy",
+        "commit",
+        "push",
+        "merge",
     ];
-    if IMPERATIVE_VERBS.contains(&first) {
-        return true;
+    const SECONDARY_VERIFY_VERBS: &[&str] = &[
+        "check", "verify", "confirm", "test", "ensure", "validate", "inspect", "assert", "see",
+        "try", "observe",
+    ];
+    const LOCAL_TARGET_TERMS: &[&str] = &[
+        "local",
+        "locally",
+        "offline",
+        "label",
+        "labels",
+        "button",
+        "buttons",
+        "screen",
+        "page",
+        "pages",
+        "dialog",
+        "modal",
+        "menu",
+        "sidebar",
+        "tooltip",
+        "ui",
+        "css",
+        "style",
+        "layout",
+        "preferences",
+        "settings",
+        "preference",
+        "setting",
+        "test",
+        "tests",
+        "unit",
+        "spec",
+        "specs",
+        "suite",
+        "regression",
+        "code",
+        "file",
+        "files",
+        "repo",
+        "readme",
+        "doc",
+        "docs",
+        "documentation",
+        "parser",
+        "exporter",
+        "importer",
+        "migration",
+        "build",
+        "lint",
+        "format",
+        "typecheck",
+        "schema",
+        "config",
+        "cli",
+        "endpoint",
+        "handler",
+        "function",
+        "method",
+        "module",
+        "crate",
+        "component",
+        "spelling",
+        "typo",
+        "heading",
+        "placeholder",
+        "form",
+        "input",
+        "toggle",
+        "checkbox",
+        "dropdown",
+        "tab",
+        "badge",
+        "banner",
+        "toast",
+    ];
+
+    let words: Vec<&str> = clause
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        return false;
     }
 
-    // General grammatical clause detector: `<word> <determiner/clause-introducer>` (e.g.
-    // `and polish the button`, `and verify whether ...`) catches any verb outside the list above
-    // without misfiring on coordinated nouns (`notes and reminders after refresh`).
-    const NON_VERB_STARTERS: &[&str] = &[
-        "in", "on", "at", "to", "for", "of", "from", "with", "without", "by", "as", "into", "onto",
-        "over", "under", "after", "before", "during", "through", "across", "against", "between",
-        "about", "around", "near", "via", "the", "a", "an", "that", "when", "while", "if",
-        "whether", "not", "no", "also", "only", "all", "both",
-    ];
-    const OBJECT_INTRODUCERS: &[&str] = &[
-        "the", "a", "an", "this", "that", "these", "those", "our", "my", "your", "its", "their",
-        "all", "every", "each", "any", "if", "whether", "how", "what", "when", "where", "why",
-        "it", "them", "both", "sure",
-    ];
-    if let Some(next) = second {
-        if !NON_VERB_STARTERS.contains(&first) && OBJECT_INTRODUCERS.contains(&next) {
+    let mut idx = 0usize;
+    let mut had_locally = false;
+    while idx < words.len() && idx < 4 && LEADING_MODIFIERS.contains(&words[idx]) {
+        if words[idx] == "locally" {
+            had_locally = true;
+        }
+        idx += 1;
+    }
+    let Some(&verb) = words.get(idx) else {
+        return false;
+    };
+    if ALWAYS_LOCAL_ACTION_VERBS.contains(&verb) {
+        return true;
+    }
+    if SECONDARY_VERIFY_VERBS.contains(&verb) {
+        if had_locally || local_scope.matches(clause) {
+            return true;
+        }
+        let remainder = words[idx + 1..].join(" ");
+        if LOCAL_TARGET_TERMS
+            .iter()
+            .any(|term| contains_term(&remainder, term))
+        {
             return true;
         }
     }
     false
 }
 
-/// True when `item_lower` (already whitespace-normalized) contains a second action or second
-/// verification clause (`then ...`, `and <verb> ...`, `, <verb> ...`).
-fn contains_second_action(item_lower: &str) -> bool {
-    if contains_term(item_lower, "then") {
-        return true;
-    }
-    let mut search = item_lower;
-    while let Some(idx) = search.find(" and ") {
-        let after = &search[idx + 5..];
-        if starts_second_clause(after) {
-            return true;
+/// True when `item_lower` (already whitespace-normalized) contains a joined local action or a
+/// secondary verification targeting something local (`and/then/also/plus/,` + optional adverbs +
+/// local action verb or verify verb with a local target). Joined observations of the same outside
+/// service (e.g. `Verify that Slack delivers the message and shows the preview`) are allowed to
+/// reach the independent judge.
+fn contains_second_local_action(item_lower: &str, local_scope: &LocalScope) -> bool {
+    for sep in [" and ", " then ", " also ", " plus "] {
+        let mut search = item_lower;
+        while let Some(idx) = search.find(sep) {
+            let after = &search[idx + sep.len()..];
+            if is_joined_local_action_clause(after, local_scope) {
+                return true;
+            }
+            search = after;
         }
-        search = after;
     }
     for part in item_lower.split(',').skip(1) {
         let clause = part.trim_start();
-        let clause = clause
-            .strip_prefix("and ")
-            .or_else(|| clause.strip_prefix("then "))
-            .map(str::trim_start)
-            .unwrap_or(clause);
-        if starts_second_clause(clause) {
+        if is_joined_local_action_clause(clause, local_scope) {
             return true;
         }
     }
@@ -914,7 +1015,7 @@ pub(crate) fn pre_filter_cannot_check_here(
     if !starts_with_verification_verb(&item_lower) {
         return false;
     }
-    if contains_second_action(&item_lower) {
+    if contains_second_local_action(&item_lower, local_scope) {
         return false;
     }
     if item_lower.contains('`')
@@ -1014,10 +1115,16 @@ fn summarize_diff_for_judge(diff: &str) -> String {
 
 /// Strictly parses an independent judge reply. Accepts ONLY a reply whose entire content is a
 /// single JSON object (optionally wrapped in one exact Markdown code fence with zero prose
-/// outside it) containing `"outside_only": true` and a non-empty string `"reason"`.
-/// Rejects arrays (`[{"outside_only":true}]`), prose containing embedded JSON, missing or
-/// non-string/blank `reason`, or anything else.
+/// outside it) matching `StrictJudgeVerdict` (`outside_only: bool`, `reason: String`, no duplicate
+/// keys, no unknown fields) with `outside_only == true` and a non-empty `reason`.
 fn parse_strict_judge_approval(raw: &str) -> bool {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StrictJudgeVerdict {
+        outside_only: bool,
+        reason: String,
+    }
+
     let trimmed = raw.trim();
     let body = if let Some(rest) = trimmed.strip_prefix("```") {
         let Some(rest) = rest.strip_suffix("```") else {
@@ -1037,18 +1144,10 @@ fn parse_strict_judge_approval(raw: &str) -> bool {
     if !body.starts_with('{') || !body.ends_with('}') {
         return false;
     }
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(body) else {
+    let Ok(verdict) = serde_json::from_str::<StrictJudgeVerdict>(body) else {
         return false;
     };
-    let outside_only = map
-        .get("outside_only")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let has_non_empty_reason = map
-        .get("reason")
-        .and_then(Value::as_str)
-        .is_some_and(|r| !r.trim().is_empty());
-    outside_only && has_non_empty_reason
+    verdict.outside_only && !verdict.reason.trim().is_empty()
 }
 
 /// Runs one short independent model call (in its own session key registered under the parent
@@ -6981,6 +7080,8 @@ mod tests {
             r#"{"outside_only":true,"reason":""}"#,
             r#"{"outside_only":true,"reason":"   "}"#,
             r#"{"outside_only":false,"reason":"Local behavior"}"#,
+            r#"{"outside_only":false,"outside_only":true,"reason":"unavailable"}"#,
+            r#"{"outside_only":true,"reason":"unavailable","extra":1}"#,
             "",
             "not json",
         ] {
@@ -7050,20 +7151,51 @@ mod tests {
                 Some(Lim::NoAccountOrCredentials),
                 Some("No Stripe credentials configured"),
             ),
+            (
+                "Verify Google Calendar and also run the unit tests",
+                Some("Google Calendar"),
+                Some(Lim::NotInstalled),
+                Some("Google Calendar is not installed here"),
+            ),
+            (
+                "Verify Google Calendar and locally check the label",
+                Some("Google Calendar"),
+                Some(Lim::NotInstalled),
+                Some("Google Calendar is not installed here"),
+            ),
+            (
+                "Verify Google Calendar plus fix the local parser",
+                Some("Google Calendar"),
+                Some(Lim::NotInstalled),
+                Some("Google Calendar is not installed here"),
+            ),
         ] {
             assert!(
                 !pre_filter_cannot_check_here(text, dep, lim, reason, &scope),
-                "round-5 pre-filter must refuse `{text}`"
+                "round-5/6 pre-filter must refuse `{text}`"
             );
         }
 
-        // Single-check phrases with coordinated nouns (`notes and reminders`) still pass pre-filter.
-        assert!(pre_filter_cannot_check_here(
-            "Verify that subscribed calendars retain notes and reminders after refresh",
-            Some("subscribed calendars"),
-            Some(Lim::NotInstalled),
-            Some("Requires a real third-party calendar app"),
-            &scope,
-        ));
+        // Single-check phrases with coordinated nouns (`notes and reminders`) or joined
+        // observations of the same outside service (`delivers ... and shows ...`) still pass pre-filter.
+        for (text, dep, lim, reason) in [
+            (
+                "Verify that subscribed calendars retain notes and reminders after refresh",
+                Some("subscribed calendars"),
+                Some(Lim::NotInstalled),
+                Some("Requires a real third-party calendar app"),
+            ),
+            (
+                "Verify that Slack delivers the message and shows the preview",
+                Some("Slack"),
+                Some(Lim::NoAccountOrCredentials),
+                Some("No Slack test workspace credentials are available"),
+            ),
+        ] {
+            assert!(
+                pre_filter_cannot_check_here(text, dep, lim, reason, &scope),
+                "outside-only observation `{text}` must pass pre-filter to reach judge"
+            );
+        }
     }
 }
