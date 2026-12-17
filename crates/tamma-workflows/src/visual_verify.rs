@@ -2503,8 +2503,10 @@ struct KnownNetworkRequest {
     method: String,
     url: String,
     status: u16,
+    status_text: Option<String>,
     resource_type: String,
     initiator_type: Option<String>,
+    loader_id: Option<String>,
 }
 
 struct PendingConsole404 {
@@ -2535,10 +2537,12 @@ struct ConsoleErrorCursor {
     /// favicon response can only remove its own finding and never erase a sibling missing-script
     /// failure, and an explicit favicon-URL 404 waits for its request metadata before deciding.
     pending_404s: Vec<PendingConsole404>,
-    /// Absolute URLs (credentials and fragment stripped) declared by `<link rel~="icon">`
-    /// elements observed in the document at collection time. A `/favicon.ico` 404 matching any
-    /// declared icon is a real broken asset and is never ignored.
-    declared_icon_urls: std::collections::HashSet<String>,
+    /// Per-document (`loader_id`) union of absolute URLs (credentials and fragment stripped)
+    /// declared by `<link rel~="icon">` elements observed at icon response arrival or collection
+    /// time. A `/favicon.ico` 404 matching any declared icon for that document — or arriving from
+    /// a document that is no longer current — is a real broken asset and is never ignored.
+    declared_icons_by_loader:
+        std::collections::HashMap<Option<String>, std::collections::HashSet<String>>,
 }
 
 impl ConsoleErrorCursor {
@@ -2548,7 +2552,7 @@ impl ConsoleErrorCursor {
         self.network_unsynced = false;
         self.known_requests.clear();
         self.pending_404s.clear();
-        self.declared_icon_urls.clear();
+        self.declared_icons_by_loader.clear();
     }
 }
 
@@ -2687,17 +2691,18 @@ fn collect_console_errors(
         cursor.pending_404s.retain(|u| u.request_id.is_some());
     }
 
-    let declared_icons_checked = match broker.declared_icon_urls(thread_id, session_id) {
-        Ok(urls) => {
-            cursor.declared_icon_urls.extend(urls);
-            true
-        }
-        Err(_) => false,
-    };
-    let declared_icon_urls = cursor.declared_icon_urls.clone();
-    let is_declared_icon = |url: &str| !declared_icons_checked || declared_icon_urls.contains(url);
+    struct RawParsedNetwork {
+        method: String,
+        raw_url: String,
+        clean_url: String,
+        status: u16,
+        resource_type: String,
+        initiator_type: Option<String>,
+        request_id: Option<String>,
+        loader_id: Option<String>,
+    }
 
-    let mut failed_network: Vec<FailedNetworkEntry> = raw_network
+    let raw_parsed_network: Vec<RawParsedNetwork> = raw_network
         .iter()
         .filter_map(|n| {
             let raw_url = n["url"].as_str()?.trim();
@@ -2708,12 +2713,21 @@ fn collect_console_errors(
             if status < 400 {
                 return None;
             }
+            let status_text = n
+                .get("status_text")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let method = n["method"].as_str().unwrap_or("GET").to_owned();
             let resource_type = n["resource_type"].as_str().unwrap_or("other").to_owned();
             let initiator_type = n["initiator_type"]
                 .as_str()
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            let loader_id = n["loader_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
                 .map(str::to_owned);
             let clean_url = strip_url_credentials(raw_url);
             let request_id = n["request_id"]
@@ -2731,33 +2745,127 @@ fn collect_console_errors(
                         method: method.clone(),
                         url: clean_url.clone(),
                         status,
+                        status_text,
                         resource_type: resource_type.clone(),
                         initiator_type: initiator_type.clone(),
+                        loader_id: loader_id.clone(),
                     },
                 );
             }
+            Some(RawParsedNetwork {
+                method,
+                raw_url: raw_url.to_owned(),
+                clean_url,
+                status,
+                resource_type,
+                initiator_type,
+                request_id,
+                loader_id,
+            })
+        })
+        .collect();
+
+    let is_probe_net = |method: &str, url: &str, status: u16, rtype: &str, init: Option<&str>| {
+        tamma_computer_use::browser::backend::is_browser_favicon_probe_network(
+            method, url, status, rtype, init,
+        )
+    };
+    let has_favicon_candidate = raw_parsed_network.iter().any(|n| {
+        is_probe_net(
+            &n.method,
+            &n.raw_url,
+            n.status,
+            &n.resource_type,
+            n.initiator_type.as_deref(),
+        )
+    }) || new_entries.iter().any(|e| {
+        e["request_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .and_then(|id| cursor.known_requests.get(id))
+            .is_some_and(|r| {
+                is_probe_net(
+                    &r.method,
+                    &r.url,
+                    r.status,
+                    &r.resource_type,
+                    r.initiator_type.as_deref(),
+                )
+            })
+    }) || cursor.pending_404s.iter().any(|p| {
+        p.request_id
+            .as_deref()
+            .and_then(|id| cursor.known_requests.get(id))
+            .is_some_and(|r| {
+                is_probe_net(
+                    &r.method,
+                    &r.url,
+                    r.status,
+                    &r.resource_type,
+                    r.initiator_type.as_deref(),
+                )
+            })
+    });
+
+    // Only pay for the DOM icon declaration read when there is an actual candidate `/favicon.ico`
+    // 404 probe in this collection (avoiding per-collection DOM eval overhead on clean pages).
+    let (declared_icons_checked, current_loader_id) = if has_favicon_candidate {
+        match broker.declared_icon_urls(thread_id, session_id) {
+            Ok(snap) => {
+                cursor
+                    .declared_icons_by_loader
+                    .entry(snap.loader_id.clone())
+                    .or_default()
+                    .extend(snap.urls);
+                (true, snap.loader_id)
+            }
+            Err(_) => (false, None),
+        }
+    } else {
+        (false, None)
+    };
+    let is_declared_or_stale_doc = |url: &str, req_loader_id: Option<&str>| -> bool {
+        if !declared_icons_checked {
+            return true;
+        }
+        // Tie each icon 404 to the document (`loader_id`) that requested it: if that document
+        // is no longer current at collection (e.g. navigated away), fail closed and block.
+        if req_loader_id != current_loader_id.as_deref() {
+            return true;
+        }
+        let key = req_loader_id.map(str::to_owned);
+        cursor
+            .declared_icons_by_loader
+            .get(&key)
+            .is_some_and(|urls| urls.contains(url))
+    };
+
+    let mut failed_network: Vec<FailedNetworkEntry> = raw_parsed_network
+        .into_iter()
+        .filter_map(|n| {
             // Exclude ONLY positively identified browser-initiated automatic GET /favicon.ico
             // 404 probes (exact lowercase path, no query, resource_type=other, initiator=other,
-            // AND not declared by a `<link rel~="icon">` in the document) from the status-only
-            // correlation pool so they never attach to an unrelated URL-less error.
-            // Declared icons, app fetches (e.g. `fetch('/favicon.ico?app=1')`), `/FAVICON.ICO`,
-            // POSTs, and 500s stay real failures.
-            if !is_declared_icon(&clean_url)
-                && tamma_computer_use::browser::backend::is_browser_favicon_probe_network(
-                    &method,
-                    raw_url,
-                    status,
-                    &resource_type,
-                    initiator_type.as_deref(),
+            // from the current document, AND not declared by `<link rel~="icon">`) from the
+            // status-only correlation pool so they never attach to an unrelated URL-less error.
+            // Declared icons, stale-document icons, app fetches, `/FAVICON.ICO`, POSTs, and 500s
+            // stay real failures.
+            if !is_declared_or_stale_doc(&n.clean_url, n.loader_id.as_deref())
+                && is_probe_net(
+                    &n.method,
+                    &n.raw_url,
+                    n.status,
+                    &n.resource_type,
+                    n.initiator_type.as_deref(),
                 )
             {
                 return None;
             }
             Some(FailedNetworkEntry {
-                method,
-                url: clean_url,
-                status,
-                request_id,
+                method: n.method,
+                url: n.clean_url,
+                status: n.status,
+                request_id: n.request_id,
                 used: false,
             })
         })
@@ -2797,16 +2905,15 @@ fn collect_console_errors(
             let known_req = request_id
                 .as_deref()
                 .and_then(|id| cursor.known_requests.get(id));
-            let probe = known_req.map(|r| {
-                (
-                    r.method.as_str(),
-                    r.url.as_str(),
-                    r.status,
-                    r.resource_type.as_str(),
-                    r.initiator_type.as_deref(),
-                )
+            let probe = known_req.map(|r| tamma_computer_use::browser::backend::FaviconProbeMeta {
+                method: r.method.as_str(),
+                url: r.url.as_str(),
+                status: r.status,
+                status_text: r.status_text.as_deref(),
+                resource_type: r.resource_type.as_str(),
+                initiator_type: r.initiator_type.as_deref(),
             });
-            if known_req.is_some_and(|r| !is_declared_icon(&r.url))
+            if known_req.is_some_and(|r| !is_declared_or_stale_doc(&r.url, r.loader_id.as_deref()))
                 && tamma_computer_use::browser::backend::is_sole_favicon_get_404_message(
                     text, probe,
                 )
@@ -2957,14 +3064,15 @@ fn collect_console_errors(
                     {
                         failed_network[net_idx].used = true;
                     }
-                    let probe = Some((
-                        net.method.as_str(),
-                        net.url.as_str(),
-                        net.status,
-                        net.resource_type.as_str(),
-                        net.initiator_type.as_deref(),
-                    ));
-                    if !is_declared_icon(&net.url)
+                    let probe = Some(tamma_computer_use::browser::backend::FaviconProbeMeta {
+                        method: net.method.as_str(),
+                        url: net.url.as_str(),
+                        status: net.status,
+                        status_text: net.status_text.as_deref(),
+                        resource_type: net.resource_type.as_str(),
+                        initiator_type: net.initiator_type.as_deref(),
+                    });
+                    if !is_declared_or_stale_doc(&net.url, net.loader_id.as_deref())
                         && tamma_computer_use::browser::backend::is_sole_favicon_get_404_message(
                             &pending.text,
                             probe,
@@ -3098,7 +3206,7 @@ fn collect_console_errors(
             if !has_network_meta
                 && item.request_id.is_some()
                 && tamma_computer_use::browser::backend::is_auto_favicon_ico_url(clean_url)
-                && tamma_computer_use::browser::backend::is_exact_browser_favicon_404_message(
+                && tamma_computer_use::browser::backend::is_potential_browser_favicon_404_message(
                     item.text,
                 )
             {
@@ -5069,37 +5177,45 @@ mod rev580r6 {
                 method: "GET".into(),
                 url: "http://127.0.0.1:4173/favicon.ico".into(),
                 status: 404,
+                status_text: None,
                 resource_type: "other".into(),
                 request_headers: Vec::new(),
                 request_id: None,
                 initiator_type: Some("other".into()),
+                loader_id: None,
             },
             NetworkEntry {
                 method: "GET".into(),
                 url: "http://127.0.0.1:4173/explicit.js".into(),
                 status: 404,
+                status_text: None,
                 resource_type: "script".into(),
                 request_headers: Vec::new(),
                 request_id: None,
                 initiator_type: None,
+                loader_id: None,
             },
             NetworkEntry {
                 method: "GET".into(),
                 url: "http://127.0.0.1:4173/implicit.js".into(),
                 status: 404,
+                status_text: None,
                 resource_type: "script".into(),
                 request_headers: Vec::new(),
                 request_id: None,
                 initiator_type: None,
+                loader_id: None,
             },
             NetworkEntry {
                 method: "GET".into(),
                 url: "http://127.0.0.1:4173/extra.js".into(),
                 status: 404,
+                status_text: None,
                 resource_type: "script".into(),
                 request_headers: Vec::new(),
                 request_id: None,
                 initiator_type: None,
+                loader_id: None,
             },
         ]);
         let mut cursor = ConsoleErrorCursor::default();
@@ -5182,10 +5298,12 @@ mod rev580r6 {
                 method: "GET".into(),
                 url: "http://127.0.0.1:4173/old.js".into(),
                 status: 500,
+                status_text: None,
                 resource_type: "script".into(),
                 request_headers: Vec::new(),
                 request_id: None,
                 initiator_type: None,
+                loader_id: None,
             };
             4
         ];
@@ -5193,19 +5311,23 @@ mod rev580r6 {
             method: "GET".into(),
             url: "http://127.0.0.1:4173/old-stale.js".into(),
             status: 404,
+            status_text: None,
             resource_type: "script".into(),
             request_headers: Vec::new(),
             request_id: None,
             initiator_type: None,
+            loader_id: None,
         });
         net_list.push(NetworkEntry {
             method: "GET".into(),
             url: "http://127.0.0.1:4173/new-recovery.js".into(),
             status: 404,
+            status_text: None,
             resource_type: "script".into(),
             request_headers: Vec::new(),
             request_id: None,
             initiator_type: None,
+            loader_id: None,
         });
         console_list.push(ConsoleEntry {
             level: "error".into(),
@@ -5258,10 +5380,12 @@ mod rev580r6 {
                 method: "GET".into(),
                 url: format!("http://127.0.0.1:4173/noise-{i}.js"),
                 status: 500,
+                status_text: None,
                 resource_type: "script".into(),
                 request_headers: Vec::new(),
                 request_id: None,
                 initiator_type: None,
+                loader_id: None,
             });
         }
         fake.set_console(console_list.clone());
@@ -5289,10 +5413,12 @@ mod rev580r6 {
             method: "GET".into(),
             url: "http://127.0.0.1:4173/late-missing.js".into(),
             status: 404,
+            status_text: None,
             resource_type: "script".into(),
             request_headers: Vec::new(),
             request_id: None,
             initiator_type: None,
+            loader_id: None,
         });
         fake.set_console(console_list);
         fake.set_network(net_list);
@@ -5366,28 +5492,34 @@ mod rev580r6 {
                 method: "GET".into(),
                 url: "http://127.0.0.1:4173/known.js".into(),
                 status: 404,
+                status_text: None,
                 resource_type: "script".into(),
                 request_headers: Vec::new(),
                 request_id: None,
                 initiator_type: None,
+                loader_id: None,
             },
             NetworkEntry {
                 method: "GET".into(),
                 url: "http://127.0.0.1:4173/other.js".into(),
                 status: 404,
+                status_text: None,
                 resource_type: "script".into(),
                 request_headers: Vec::new(),
                 request_id: None,
                 initiator_type: None,
+                loader_id: None,
             },
             NetworkEntry {
                 method: "POST".into(),
                 url: "http://127.0.0.1:4173/api/fail".into(),
                 status: 500,
+                status_text: None,
                 resource_type: "fetch".into(),
                 request_headers: Vec::new(),
                 request_id: None,
                 initiator_type: None,
+                loader_id: None,
             },
         ]);
         let mut cursor = ConsoleErrorCursor::default();
@@ -5422,10 +5554,12 @@ mod rev580r6 {
                 method: "GET".into(),
                 url: format!("http://127.0.0.1:4173/stale-{i}.js"),
                 status: 404,
+                status_text: None,
                 resource_type: "script".into(),
                 request_headers: Vec::new(),
                 request_id: None,
                 initiator_type: None,
+                loader_id: None,
             });
         }
         fake.set_console(vec![]);
@@ -5499,10 +5633,12 @@ mod rev580r6 {
             method: "GET".into(),
             url: "http://127.0.0.1:4173/favicon.ico".into(),
             status: 404,
+            status_text: None,
             resource_type: "other".into(),
             request_headers: Vec::new(),
             request_id: Some("fav-auto-1".into()),
             initiator_type: Some("other".into()),
+            loader_id: None,
         }]);
         let mut cursor = ConsoleErrorCursor::default();
         let mut findings = Vec::new();
@@ -5545,10 +5681,12 @@ mod rev580r6 {
                 method: "GET".into(),
                 url: "http://127.0.0.1:4173/favicon.ico".into(),
                 status: 404,
+                status_text: None,
                 resource_type: "other".into(),
                 request_headers: Vec::new(),
                 request_id: None,
                 initiator_type: Some("other".into()),
+                loader_id: None,
             };
             2
         ];
@@ -5579,10 +5717,12 @@ mod rev580r6 {
             method: "GET".into(),
             url: "http://127.0.0.1:4173/app.js".into(),
             status: 404,
+            status_text: None,
             resource_type: "script".into(),
             request_headers: Vec::new(),
             request_id: None,
             initiator_type: Some("parser".into()),
+            loader_id: None,
         });
         fake.set_network(net_entries.clone());
         let blocking_second = collect_console_errors(
@@ -5659,10 +5799,12 @@ mod rev580r6 {
             method: "GET".into(),
             url: "http://localhost/favicon.ico?v=4042".into(),
             status: 500,
+            status_text: None,
             resource_type: "other".into(),
             request_headers: Vec::new(),
             request_id: None,
             initiator_type: Some("other".into()),
+            loader_id: None,
         });
         fake.set_console(console_entries);
         fake.set_network(net_entries);
@@ -5730,10 +5872,12 @@ mod rev580r6 {
             method: "GET".into(),
             url: "http://127.0.0.1:4173/favicon.ico".into(),
             status: 404,
+            status_text: None,
             resource_type: "other".into(),
             request_headers: Vec::new(),
             request_id: Some("fav-prev".into()),
             initiator_type: Some("other".into()),
+            loader_id: None,
         });
         fake.set_console(console_entries.clone());
         fake.set_network(net_entries.clone());
@@ -5777,10 +5921,12 @@ mod rev580r6 {
             method: "GET".into(),
             url: "http://127.0.0.1:4173/favicon.ico".into(),
             status: 404,
+            status_text: None,
             resource_type: "other".into(),
             request_headers: Vec::new(),
             request_id: Some("fav-same".into()),
             initiator_type: Some("other".into()),
+            loader_id: None,
         });
         console_entries.push(ConsoleEntry {
             level: "error".into(),
@@ -5834,10 +5980,12 @@ mod rev580r6 {
             method: "GET".into(),
             url: "http://127.0.0.1:4173/favicon.ico".into(),
             status: 404,
+            status_text: None,
             resource_type: "other".into(),
             request_headers: Vec::new(),
             request_id: Some("fav-next".into()),
             initiator_type: Some("other".into()),
+            loader_id: None,
         });
         fake.set_network(net_entries.clone());
         assert_eq!(
@@ -5883,10 +6031,12 @@ mod rev580r6 {
             method: "POST".into(),
             url: "http://127.0.0.1:4173/favicon.ico".into(),
             status: 404,
+            status_text: None,
             resource_type: "fetch".into(),
             request_headers: Vec::new(),
             request_id: Some("fav-post-late".into()),
             initiator_type: Some("script".into()),
+            loader_id: None,
         });
         fake.set_network(net_entries);
         assert_eq!(
@@ -5972,19 +6122,23 @@ mod rev580r6 {
                     method: "GET".into(),
                     url: "http://127.0.0.1:4173/favicon.ico".into(),
                     status: 404,
+                    status_text: None,
                     resource_type: "other".into(),
                     request_headers: Vec::new(),
                     request_id: Some("fav-r3".into()),
                     initiator_type: Some("other".into()),
+                    loader_id: None,
                 },
                 NetworkEntry {
                     method: "GET".into(),
                     url: "http://127.0.0.1:4173/app.js".into(),
                     status: 404,
+                    status_text: None,
                     resource_type: "script".into(),
                     request_headers: Vec::new(),
                     request_id: Some("app-r3".into()),
                     initiator_type: Some("parser".into()),
+                    loader_id: None,
                 },
             ]);
             // Also add a new console error in collection 2 to verify finding IDs stay unique (round 3 finding 4).
@@ -6073,19 +6227,23 @@ mod rev580r6 {
                     method: "GET".into(),
                     url: "http://127.0.0.1:4173/favicon.ico".into(),
                     status: 404,
+                    status_text: None,
                     resource_type: "other".into(),
                     request_headers: Vec::new(),
                     request_id: Some("fav-r3b".into()),
                     initiator_type: Some("other".into()),
+                    loader_id: None,
                 },
                 NetworkEntry {
                     method: "GET".into(),
                     url: "http://127.0.0.1:4173/app.js".into(),
                     status: 404,
+                    status_text: None,
                     resource_type: "script".into(),
                     request_headers: Vec::new(),
                     request_id: None,
                     initiator_type: Some("parser".into()),
+                    loader_id: None,
                 },
             ]);
             let _ = collect_console_errors(
@@ -6105,6 +6263,149 @@ mod rev580r6 {
                 findings[0]
                     .message
                     .contains("GET http://127.0.0.1:4173/app.js"),
+                "{findings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_collection_skips_declared_icon_eval_and_stale_loader_blocks() {
+        use tamma_computer_use::browser::backend::{ConsoleEntry, NetworkEntry};
+        use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
+        use tamma_computer_use::{
+            memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig,
+        };
+
+        // 1. Clean collection (and non-favicon 404 collection) must NOT invoke `declared_icon_urls`.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+            let mut cfg = RuntimeConfig::new(tmp.path().join("native-r5-clean"));
+            let mut backends = Backends::platform_default();
+            backends.browser = vec![Arc::new(fake.clone())];
+            cfg.backends = backends;
+            cfg.clock = Arc::new(ManualClock::new(0));
+            let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+            let session = rt
+                .browser
+                .open_headless_session("t-r5-clean", Some("http://127.0.0.1:4173/".into()))
+                .unwrap();
+
+            let mut cursor = ConsoleErrorCursor::default();
+            let mut findings = Vec::new();
+            fake.set_console(vec![]);
+            fake.set_network(vec![]);
+            assert_eq!(
+                collect_console_errors(
+                    &rt.browser,
+                    "t-r5-clean",
+                    &session.session_id,
+                    "initial",
+                    &mut cursor,
+                    &mut findings,
+                ),
+                0
+            );
+            assert_eq!(
+                fake.declared_icon_eval_count(),
+                0,
+                "clean collection must skip DOM declared_icon_urls eval"
+            );
+
+            fake.set_console(vec![ConsoleEntry {
+                level: "error".into(),
+                text:
+                    "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                        .into(),
+                url: Some("http://127.0.0.1:4173/app.js".into()),
+                request_id: Some("req-app".into()),
+            }]);
+            fake.set_network(vec![NetworkEntry {
+                method: "GET".into(),
+                url: "http://127.0.0.1:4173/app.js".into(),
+                status: 404,
+                status_text: Some("Not Found".into()),
+                resource_type: "script".into(),
+                request_headers: Vec::new(),
+                request_id: Some("req-app".into()),
+                initiator_type: Some("parser".into()),
+                loader_id: Some("loader-1".into()),
+            }]);
+            assert_eq!(
+                collect_console_errors(
+                    &rt.browser,
+                    "t-r5-clean",
+                    &session.session_id,
+                    "after",
+                    &mut cursor,
+                    &mut findings,
+                ),
+                1
+            );
+            assert_eq!(
+                fake.declared_icon_eval_count(),
+                0,
+                "non-favicon 404 collection must also skip DOM declared_icon_urls eval"
+            );
+        }
+
+        // 2. A favicon 404 tied to an older document `loader_id` (page navigated away before
+        //    collection) MUST block even when the current document declares no icons.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+            fake.set_loader_id(Some("loader-new".into()));
+            fake.set_declared_icon_urls(vec![]);
+            let mut cfg = RuntimeConfig::new(tmp.path().join("native-r5-stale"));
+            let mut backends = Backends::platform_default();
+            backends.browser = vec![Arc::new(fake.clone())];
+            cfg.backends = backends;
+            cfg.clock = Arc::new(ManualClock::new(0));
+            let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+            let session = rt
+                .browser
+                .open_headless_session("t-r5-stale", Some("http://127.0.0.1:4173/clean".into()))
+                .unwrap();
+
+            let mut cursor = ConsoleErrorCursor::default();
+            let mut findings = Vec::new();
+            fake.set_console(vec![ConsoleEntry {
+                level: "error".into(),
+                text:
+                    "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                        .into(),
+                url: Some("http://127.0.0.1:4173/favicon.ico".into()),
+                request_id: Some("fav-old-doc".into()),
+            }]);
+            fake.set_network(vec![NetworkEntry {
+                method: "GET".into(),
+                url: "http://127.0.0.1:4173/favicon.ico".into(),
+                status: 404,
+                status_text: Some("Not Found".into()),
+                resource_type: "other".into(),
+                request_headers: Vec::new(),
+                request_id: Some("fav-old-doc".into()),
+                initiator_type: Some("other".into()),
+                loader_id: Some("loader-old".into()),
+            }]);
+            assert_eq!(
+                collect_console_errors(
+                    &rt.browser,
+                    "t-r5-stale",
+                    &session.session_id,
+                    "initial",
+                    &mut cursor,
+                    &mut findings,
+                ),
+                1,
+                "stale-document favicon 404 must block: {findings:?}"
+            );
+            assert_eq!(fake.declared_icon_eval_count(), 1);
+            assert_eq!(findings.len(), 1);
+            assert!(
+                findings[0]
+                    .message
+                    .contains("GET http://127.0.0.1:4173/favicon.ico"),
                 "{findings:?}"
             );
         }

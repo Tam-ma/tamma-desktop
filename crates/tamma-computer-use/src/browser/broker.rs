@@ -872,34 +872,37 @@ impl BrowserBroker {
         super::visual_audit::parse_page_audit(val)
     }
 
-    /// Reads all `<link rel="...icon...">` `href` values declared in the current document,
-    /// resolved against `document.baseURI` to absolute URLs (including icons inserted later
-    /// by page scripts).
-    pub fn declared_icon_urls(&self, thread_id: &str, session_id: &str) -> Result<Vec<String>> {
-        const DECLARED_ICONS_SCRIPT: &str = r#"(() => {
-            const out = [];
-            const links = document.querySelectorAll('link[rel~="icon" i]');
-            for (const el of links) {
-                const raw = el.getAttribute('href');
-                if (!raw || !raw.trim()) continue;
-                try {
-                    out.push(new URL(raw.trim(), document.baseURI).href);
-                } catch (_) {}
-            }
-            return out;
-        })()"#;
-        let val = self.evaluate_headless_json(thread_id, session_id, DECLARED_ICONS_SCRIPT)?;
-        let Some(arr) = val.as_array() else {
-            return Err(CuError::internal(
-                "declared icon inspection did not return a JSON array",
-            ));
-        };
-        Ok(arr
-            .iter()
-            .filter_map(|v| v.as_str().map(str::trim))
-            .filter(|s| !s.is_empty())
-            .map(|s| strip_url_credentials(s.split('#').next().unwrap_or(s)))
-            .collect())
+    /// Reads all `<link rel="...icon...">` `href` values declared in the current document (plus
+    /// any declarations observed when an icon response arrived or before `<link>` removal / `<base>`
+    /// mutation), tied to the current document's loader identity.
+    pub fn declared_icon_urls(
+        &self,
+        thread_id: &str,
+        session_id: &str,
+    ) -> Result<DeclaredIconsSnapshot> {
+        self.run(
+            thread_id,
+            session_id,
+            PreviewOp::Snapshot,
+            json!({}),
+            |b, s| {
+                if !s.backend.is_headless() {
+                    return Err(CuError::forbidden(
+                        codes::CONSENT_REQUIRED,
+                        "headless page evaluation is only permitted on headless browser sessions",
+                    ));
+                }
+                let mut snap = b.declared_icon_urls(&s.tab)?;
+                snap.urls = snap
+                    .urls
+                    .into_iter()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| strip_url_credentials(s.split('#').next().unwrap_or(&s)))
+                    .collect();
+                Ok(snap)
+            },
+        )
     }
 
     /// Evaluates a read-only inspection expression inside a headless browser session.
@@ -1020,6 +1023,9 @@ impl BrowserBroker {
                             "resource_type": e.resource_type,
                             "request_headers": redact_headers(&e.request_headers),
                         });
+                        if let Some(status_text) = e.status_text.as_deref() {
+                            row["status_text"] = json!(scrub_text(status_text));
+                        }
                         if let Some(req_id) = e
                             .request_id
                             .as_deref()
@@ -1035,6 +1041,14 @@ impl BrowserBroker {
                             .filter(|t| !t.is_empty())
                         {
                             row["initiator_type"] = json!(init);
+                        }
+                        if let Some(loader_id) = e
+                            .loader_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                        {
+                            row["loader_id"] = json!(loader_id);
                         }
                         row
                     })

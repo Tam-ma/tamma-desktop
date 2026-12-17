@@ -1542,47 +1542,57 @@ fn fake_broker_console_error_findings_include_scrubbed_urls_and_network_fallback
             method: "GET".into(),
             url: "http://127.0.0.1:4173/favicon.ico".into(),
             status: 404,
+                    status_text: None,
             resource_type: "other".into(),
             request_headers: Vec::new(),
             request_id: None,
             initiator_type: Some("other".into()),
+                    loader_id: None,
         },
         NetworkEntry {
             method: "GET".into(),
             url: "http://alice:pw-secret@127.0.0.1:4173/missing.js?token=tok-secret&v=1#access_token=frag-secret"
                 .into(),
             status: 404,
+                    status_text: None,
             resource_type: "script".into(),
             request_headers: Vec::new(),
             request_id: None,
             initiator_type: None,
+                    loader_id: None,
         },
         NetworkEntry {
             method: "GET".into(),
             url: "http://bob:pw2@127.0.0.1:4173/fallback.js?api_key=k-secret".into(),
             status: 404,
+                    status_text: None,
             resource_type: "script".into(),
             request_headers: Vec::new(),
             request_id: None,
             initiator_type: None,
+                    loader_id: None,
         },
         NetworkEntry {
             method: "POST".into(),
             url: "http://127.0.0.1:4173/api/save".into(),
             status: 500,
+                    status_text: None,
             resource_type: "fetch".into(),
             request_headers: Vec::new(),
             request_id: None,
             initiator_type: None,
+                    loader_id: None,
         },
         NetworkEntry {
             method: "POST".into(),
             url: "http://127.0.0.1:4173/api/unrelated".into(),
             status: 502,
+                    status_text: None,
             resource_type: "fetch".into(),
             request_headers: Vec::new(),
             request_id: None,
             initiator_type: None,
+                    loader_id: None,
         },
     ]);
     let rt = fake_native_runtime(&h.base.join("native-console-url"), fake);
@@ -1668,10 +1678,12 @@ fn favicon_404_is_ignored_and_unresolved_url_less_404_stays_blocking() {
             method: "GET".into(),
             url: "http://127.0.0.1:4173/favicon.ico".into(),
             status: 404,
+            status_text: None,
             resource_type: "other".into(),
             request_headers: Vec::new(),
             request_id: Some("req-fav-1".into()),
             initiator_type: Some("other".into()),
+            loader_id: None,
         }]);
         let rt = fake_native_runtime(&h.base.join("native-favicon-only"), fake);
         let h = h.with_native(rt);
@@ -1723,10 +1735,12 @@ fn favicon_404_is_ignored_and_unresolved_url_less_404_stays_blocking() {
             method: "GET".into(),
             url: "http://127.0.0.1:4173/favicon.ico".into(),
             status: 404,
+            status_text: None,
             resource_type: "other".into(),
             request_headers: Vec::new(),
             request_id: None,
             initiator_type: Some("other".into()),
+            loader_id: None,
         }]);
         let rt = fake_native_runtime(&h.base.join("native-unknown-404"), fake);
         let h = h.with_native(rt);
@@ -2850,6 +2864,183 @@ fn headless_auto_favicon_404_with_custom_reason_phrase_produces_no_finding() {
         vv["findings"].as_array().unwrap().is_empty(),
         "automatic /favicon.ico 404 (Missing) must produce no findings: {vv}"
     );
+}
+
+#[test]
+fn headless_auto_favicon_404_with_parens_semicolon_long_reason_and_apple_touch_icon_passes() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    let clean_html: &'static [u8] = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Custom 404 Reason</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Custom 404 Reason</h1><p>Clean page without icon link.</p></body></html>";
+    let apple_touch_html: &'static [u8] = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Apple Touch Only</title><link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Apple Touch Only</h1><p>Only apple-touch-icon is declared; browser still probes /favicon.ico.</p></body></html>";
+    let long_reason: &'static str = Box::leak(
+        format!("404 {}", "Resource not found on upstream server ".repeat(5)).into_boxed_str(),
+    );
+    assert!(long_reason.len() > 140);
+
+    for (html, status_line, issue_id) in [
+        (
+            clean_html,
+            "404 Not Found (ENOENT)",
+            "UI-FAVICON-404-ENOENT",
+        ),
+        (
+            clean_html,
+            "404 Missing; no icon",
+            "UI-FAVICON-404-SEMICOLON",
+        ),
+        (clean_html, long_reason, "UI-FAVICON-404-LONG"),
+        (apple_touch_html, "404 Not Found", "UI-FAVICON-APPLE-TOUCH"),
+    ] {
+        let (vv, paths) = run_headless_favicon_fixture(html, status_line, issue_id);
+        assert!(
+            paths.iter().any(|p| p == "/favicon.ico"),
+            "Chrome should auto-probe /favicon.ico for `{status_line}`; seen={paths:?}, vv={vv}"
+        );
+        assert_eq!(
+            vv["passed"], true,
+            "automatic /favicon.ico `{status_line}` must pass: {vv}"
+        );
+        assert_eq!(vv["blocks_completion"], false, "{vv}");
+        assert!(
+            vv["findings"].as_array().unwrap().is_empty(),
+            "automatic /favicon.ico `{status_line}` must produce zero findings: {vv}"
+        );
+    }
+}
+
+#[test]
+fn headless_declared_icon_removed_or_base_mutated_before_collection_blocks() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    // Case 1: Page declares `<link rel="icon" href="/favicon.ico">`, then removes the `<link>`
+    // element right after load (before collection runs). Must still block.
+    let removed_link_html = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Removed Icon</title><link id=\"ico\" rel=\"icon\" href=\"/favicon.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Removed Icon</h1><p>Icon link is removed after load.</p><script>window.addEventListener('load', () => { setTimeout(() => { document.getElementById('ico')?.remove(); }, 30); });</script></body></html>";
+    let (vv, paths) =
+        run_headless_favicon_fixture(removed_link_html, "404 Not Found", "UI-REMOVED-ICON-404");
+    assert!(
+        paths.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should request /favicon.ico; seen={paths:?}, vv={vv}"
+    );
+    assert_eq!(
+        vv["passed"], false,
+        "declared icon removed before collection must still block: {vv}"
+    );
+    assert_eq!(vv["blocks_completion"], true, "{vv}");
+
+    // Case 2: Page declares `<link rel="icon" href="favicon.ico">`, then mutates `<base href="/other/">`
+    // after load so live DOM resolves the link to `/other/favicon.ico` instead of `/favicon.ico`.
+    // Must still block.
+    let mutated_base_html = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Mutated Base</title><link rel=\"icon\" href=\"favicon.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Mutated Base</h1><p>Base URI changes after load.</p><script>window.addEventListener('load', () => { setTimeout(() => { const b = document.createElement('base'); b.href = '/other/'; document.head.prepend(b); }, 30); });</script></body></html>";
+    let (vv2, paths2) =
+        run_headless_favicon_fixture(mutated_base_html, "404 Not Found", "UI-BASE-MUTATED-404");
+    assert!(
+        paths2.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should request /favicon.ico; seen={paths2:?}, vv={vv2}"
+    );
+    assert_eq!(
+        vv2["passed"], false,
+        "declared icon whose <base> changed before collection must still block: {vv2}"
+    );
+    assert_eq!(vv2["blocks_completion"], true, "{vv2}");
+}
+
+#[test]
+fn headless_declared_icon_navigating_away_before_collection_blocks() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop.clone();
+    let seen_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_paths_srv = seen_paths.clone();
+    let handle = std::thread::spawn(move || {
+        let first_html: &[u8] = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Page One</title><link rel=\"icon\" href=\"/favicon.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Page One</h1><p>Declares /favicon.ico then navigates to /clean.</p><script>window.addEventListener('load', () => { setTimeout(() => { window.location.replace('/clean'); }, 150); });</script></body></html>";
+        let clean_html: &[u8] = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Clean Page</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Clean Page</h1><p>Navigated destination without icon link.</p></body></html>";
+        while !stop_flag.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    seen_paths_srv.lock().unwrap().push(path.to_owned());
+                    let (status, ct, body): (&str, &str, &[u8]) = if path == "/" {
+                        ("200 OK", "text/html; charset=utf-8", first_html)
+                    } else if path == "/clean" {
+                        ("200 OK", "text/html; charset=utf-8", clean_html)
+                    } else {
+                        (
+                            "404 Not Found",
+                            "application/json",
+                            b"{\"error\":\"not found\"}",
+                        )
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/favnav.txt", "ok\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "UI-NAV-AWAY-ICON-404",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": format!("http://127.0.0.1:{}/", addr.port()),
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+
+    let vv = s["outputs"]["visual_verify"].clone();
+    assert_chrome_ran(&vv);
+    let paths = seen_paths.lock().unwrap().clone();
+    assert!(
+        paths.iter().any(|p| p == "/favicon.ico") && paths.iter().any(|p| p == "/clean"),
+        "Chrome should request /favicon.ico and navigate to /clean; seen={paths:?}, vv={vv}"
+    );
+    assert_eq!(
+        vv["passed"], false,
+        "declared icon on a document that navigated away before collection must block: {vv}"
+    );
+    assert_eq!(vv["blocks_completion"], true, "{vv}");
 }
 
 #[test]

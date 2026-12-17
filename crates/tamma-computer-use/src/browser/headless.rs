@@ -345,12 +345,61 @@ impl Drop for ChromeProcessGuard {
     }
 }
 
+/// Installed on every new document via `Page.addScriptToEvaluateOnNewDocument` so `<link rel~="icon">`
+/// declarations are captured the moment they enter the DOM (before any script removes `<link>` or
+/// mutates `<base>`).
+const ICON_OBSERVER_INIT_JS: &str = r#"(() => {
+    const KEY = Symbol.for('__tamma_declared_icons');
+    const seen = window[KEY] instanceof Set ? window[KEY] : (window[KEY] = new Set());
+    const record = (el) => {
+        if (!el || el.nodeType !== 1) return;
+        if (el.matches && el.matches('link[rel~="icon" i]')) {
+            const raw = el.getAttribute('href');
+            if (raw && raw.trim()) {
+                try { seen.add(new URL(raw.trim(), document.baseURI).href); } catch (_) {}
+            }
+        }
+        if (el.querySelectorAll) {
+            for (const child of el.querySelectorAll('link[rel~="icon" i]')) {
+                const raw = child.getAttribute('href');
+                if (raw && raw.trim()) {
+                    try { seen.add(new URL(raw.trim(), document.baseURI).href); } catch (_) {}
+                }
+            }
+        }
+    };
+    const scan = () => {
+        if (!document || !document.querySelectorAll) return;
+        for (const el of document.querySelectorAll('link[rel~="icon" i]')) record(el);
+    };
+    scan();
+    try {
+        const mo = new MutationObserver((records) => {
+            for (const m of records) {
+                if (m.type === 'attributes') record(m.target);
+                for (const n of m.addedNodes) record(n);
+                for (const n of m.removedNodes) record(n);
+            }
+            scan();
+        });
+        mo.observe(document, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['rel', 'href'],
+        });
+    } catch (_) {}
+})();"#;
+
+const MAX_TRACKED_ICON_LOADERS: usize = 32;
+
 #[derive(Debug, Clone)]
 struct PendingRequestMeta {
     seq: u64,
     method: String,
     url: Option<String>,
     initiator_type: Option<String>,
+    loader_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -367,12 +416,15 @@ struct RequestMethodTracker {
     next_failed_seq: u64,
     recent_failed_responses: HashMap<String, FailedResponseInfo>,
     failed_order: VecDeque<(u64, String)>,
+    current_loader_id: Option<String>,
+    declared_icons_by_loader: HashMap<String, HashSet<String>>,
+    declared_loader_order: VecDeque<String>,
 }
 
 impl RequestMethodTracker {
     #[cfg(test)]
     fn record(&mut self, request_id: &str, method: &str) {
-        self.record_request(request_id, Some(method), None, None);
+        self.record_request(request_id, Some(method), None, None, None);
     }
 
     fn record_request(
@@ -381,11 +433,13 @@ impl RequestMethodTracker {
         method: Option<&str>,
         url: Option<&str>,
         initiator_type: Option<&str>,
+        loader_id: Option<&str>,
     ) {
         let method = method.map(str::trim).filter(|m| !m.is_empty());
         let url = url.map(str::trim).filter(|u| !u.is_empty());
         let initiator_type = initiator_type.map(str::trim).filter(|t| !t.is_empty());
-        if method.is_none() && url.is_none() && initiator_type.is_none() {
+        let loader_id = loader_id.map(str::trim).filter(|l| !l.is_empty());
+        if method.is_none() && url.is_none() && initiator_type.is_none() && loader_id.is_none() {
             return;
         }
         let seq = self.next_seq;
@@ -401,6 +455,9 @@ impl RequestMethodTracker {
         let resolved_initiator = initiator_type
             .map(str::to_owned)
             .or_else(|| prev.and_then(|m| m.initiator_type.clone()));
+        let resolved_loader = loader_id
+            .map(str::to_owned)
+            .or_else(|| prev.and_then(|m| m.loader_id.clone()));
         self.methods.insert(
             request_id.to_owned(),
             PendingRequestMeta {
@@ -408,6 +465,7 @@ impl RequestMethodTracker {
                 method: resolved_method,
                 url: resolved_url,
                 initiator_type: resolved_initiator,
+                loader_id: resolved_loader,
             },
         );
         self.order.push_back((seq, request_id.to_owned()));
@@ -472,6 +530,45 @@ impl RequestMethodTracker {
             .and_then(|m| m.initiator_type.as_deref())
     }
 
+    fn loader_id(&self, request_id: &str) -> Option<&str> {
+        self.methods
+            .get(request_id)
+            .and_then(|m| m.loader_id.as_deref())
+    }
+
+    fn record_declared_icons(&mut self, loader_id: &str, urls: impl IntoIterator<Item = String>) {
+        if loader_id.is_empty() {
+            return;
+        }
+        let is_new = !self.declared_icons_by_loader.contains_key(loader_id);
+        let set = self
+            .declared_icons_by_loader
+            .entry(loader_id.to_owned())
+            .or_default();
+        for url in urls {
+            let trimmed = url.trim();
+            if !trimmed.is_empty() {
+                set.insert(trimmed.to_owned());
+            }
+        }
+        if is_new {
+            self.declared_loader_order.push_back(loader_id.to_owned());
+            while self.declared_icons_by_loader.len() > MAX_TRACKED_ICON_LOADERS {
+                let Some(oldest) = self.declared_loader_order.pop_front() else {
+                    break;
+                };
+                self.declared_icons_by_loader.remove(&oldest);
+            }
+        }
+    }
+
+    fn declared_icons_for(&self, loader_id: &str) -> Vec<String> {
+        self.declared_icons_by_loader
+            .get(loader_id)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     fn url(&self, request_id: &str) -> Option<&str> {
         self.recent_failed_responses
             .get(request_id)
@@ -520,9 +617,19 @@ struct TabSessionRef<'a> {
 }
 
 impl TabSessionRef<'_> {
-    fn push_response(&mut self, req_id: Option<&str>, rtype: Option<&str>, resp: &Value) {
+    fn push_response(
+        &mut self,
+        req_id: Option<&str>,
+        rtype: Option<&str>,
+        event_loader_id: Option<&str>,
+        resp: &Value,
+    ) -> bool {
         let url = resp["url"].as_str().unwrap_or_default().to_owned();
         let status = resp["status"].as_u64().unwrap_or(0) as u16;
+        let status_text = resp
+            .get("statusText")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let resource_type = rtype
             .filter(|s| !s.is_empty())
             .unwrap_or("other")
@@ -534,26 +641,45 @@ impl TabSessionRef<'_> {
         let initiator_type = req_id
             .and_then(|id| self.request_methods.initiator_type(id))
             .map(str::to_owned);
+        let loader_id = non_empty_url(event_loader_id).or_else(|| {
+            req_id
+                .and_then(|id| self.request_methods.loader_id(id))
+                .map(str::to_owned)
+        });
+        let mut saw_favicon_candidate = false;
         if !url.is_empty() {
             if status >= 400 {
                 if let Some(id) = req_id {
                     self.request_methods.record_failed_response(id, &url);
                 }
             }
+            if is_browser_favicon_probe_network(
+                &method,
+                &url,
+                status,
+                &resource_type,
+                initiator_type.as_deref(),
+            ) {
+                saw_favicon_candidate = true;
+            }
             self.network.push(NetworkEntry {
                 method,
                 url,
                 status,
+                status_text,
                 resource_type,
                 request_headers: Vec::new(),
                 request_id: non_empty_url(req_id),
                 initiator_type,
+                loader_id,
             });
         }
+        saw_favicon_candidate
     }
 
-    fn ingest(&mut self, events: Vec<CdpEvent>) {
+    fn ingest(&mut self, events: Vec<CdpEvent>) -> bool {
         let start_console_len = self.console.len();
+        let mut saw_favicon_candidate = false;
         for ev in events {
             if ev.session_id.as_deref() != Some(self.session_id) {
                 continue;
@@ -650,10 +776,13 @@ impl TabSessionRef<'_> {
                 "Network.requestWillBeSent" => {
                     let rtype = ev.params["type"].as_str();
                     let req_id = ev.params["requestId"].as_str();
+                    let loader_id = ev.params["loaderId"].as_str();
                     if let Some(redirect) =
                         ev.params.get("redirectResponse").filter(|v| v.is_object())
                     {
-                        self.push_response(req_id, rtype, redirect);
+                        if self.push_response(req_id, rtype, loader_id, redirect) {
+                            saw_favicon_candidate = true;
+                        }
                     }
                     if let Some(req_id) = req_id {
                         if !matches!(rtype.unwrap_or_default(), "WebSocket" | "EventSource") {
@@ -664,6 +793,7 @@ impl TabSessionRef<'_> {
                             ev.params["request"]["method"].as_str(),
                             ev.params["request"]["url"].as_str(),
                             ev.params["initiator"]["type"].as_str(),
+                            loader_id,
                         );
                     }
                 }
@@ -674,17 +804,25 @@ impl TabSessionRef<'_> {
                     }
                 }
                 "Network.responseReceived" => {
-                    self.push_response(
+                    if self.push_response(
                         ev.params["requestId"].as_str(),
                         ev.params["type"].as_str(),
+                        ev.params["loaderId"].as_str(),
                         &ev.params["response"],
-                    );
+                    ) {
+                        saw_favicon_candidate = true;
+                    }
                 }
                 "Network.loadingFailed" => {
                     let req_id_str = ev.params["requestId"].as_str();
                     let initiator_type = req_id_str
                         .and_then(|id| self.request_methods.initiator_type(id))
                         .map(str::to_owned);
+                    let loader_id = non_empty_url(ev.params["loaderId"].as_str()).or_else(|| {
+                        req_id_str
+                            .and_then(|id| self.request_methods.loader_id(id))
+                            .map(str::to_owned)
+                    });
                     let method = req_id_str
                         .and_then(|req_id| {
                             self.in_flight.remove(req_id);
@@ -700,18 +838,30 @@ impl TabSessionRef<'_> {
                         method,
                         url: format!("failed:{err}"),
                         status: 0,
+                        status_text: None,
                         resource_type: rtype,
                         request_headers: Vec::new(),
                         request_id: non_empty_url(req_id_str),
                         initiator_type,
+                        loader_id,
                     });
                 }
                 "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {
+                    let mut changed = false;
                     if let Some(u) = ev.params["frame"]["url"].as_str() {
                         if u != *self.url {
                             *self.url = u.to_owned();
-                            *self.document_seq += 1;
+                            changed = true;
                         }
+                    }
+                    if let Some(lid) = non_empty_url(ev.params["frame"]["loaderId"].as_str()) {
+                        if self.request_methods.current_loader_id.as_deref() != Some(lid.as_str()) {
+                            self.request_methods.current_loader_id = Some(lid);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        *self.document_seq += 1;
                     }
                 }
                 _ => {}
@@ -729,6 +879,7 @@ impl TabSessionRef<'_> {
                 }
             }
         }
+        saw_favicon_candidate
     }
 }
 
@@ -748,7 +899,7 @@ struct HeadlessTab {
 
 impl HeadlessTab {
     fn ingest(&mut self, events: Vec<CdpEvent>) {
-        TabSessionRef {
+        let saw_favicon_candidate = TabSessionRef {
             session_id: &self.session_id,
             url: &mut self.url,
             document_seq: &mut self.document_seq,
@@ -758,6 +909,41 @@ impl HeadlessTab {
             request_methods: &mut self.process.request_methods,
         }
         .ingest(events);
+        if saw_favicon_candidate {
+            self.snapshot_declared_icons_now();
+        }
+    }
+
+    /// Reads declared `<link rel~="icon">` URLs immediately when a candidate `/favicon.ico` 404
+    /// response arrives (without recursing into `drain_cdp`), caching the per-document union keyed
+    /// by the current `loader_id`.
+    fn snapshot_declared_icons_now(&mut self) {
+        let Some(loader_id) = self.process.request_methods.current_loader_id.clone() else {
+            return;
+        };
+        let Ok(res) = self.cdp.send_with_timeout(
+            Some(&self.session_id),
+            "Runtime.evaluate",
+            json!({
+                "expression": DECLARED_ICONS_JS,
+                "returnByValue": true,
+                "awaitPromise": false,
+            }),
+            Duration::from_millis(500),
+        ) else {
+            return;
+        };
+        if let Some(arr) = res["result"]["value"].as_array() {
+            let urls: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            self.process
+                .request_methods
+                .record_declared_icons(&loader_id, urls);
+        }
     }
 
     fn drain_cdp(&mut self) {
@@ -1187,6 +1373,13 @@ impl BrowserBackend for HeadlessChromiumBackend {
         cdp.send(Some(&session_id), "Runtime.enable", json!({}))?;
         cdp.send(Some(&session_id), "Log.enable", json!({}))?;
         cdp.send(Some(&session_id), "Network.enable", json!({}))?;
+        // Observe `<link rel~="icon">` declarations from document start so a `<link>` removed or
+        // `<base>` mutated before collection is still recorded as a declared icon.
+        let _ = cdp.send(
+            Some(&session_id),
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"source": ICON_OBSERVER_INIT_JS}),
+        );
         cdp.send(
             Some(&session_id),
             "Emulation.setDeviceMetricsOverride",
@@ -1232,6 +1425,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
                 url: t.url.clone(),
                 document_id: format!("{tab}#doc{}", t.document_seq),
                 origin: origin_of(&t.url),
+                loader_id: t.process.request_methods.current_loader_id.clone(),
             })
         })
     }
@@ -1264,11 +1458,16 @@ impl BrowserBackend for HeadlessChromiumBackend {
             }
             // Same-document navigations (e.g. `#hash` fragment changes) omit `loaderId` in CDP
             // and never emit `Page.loadEventFired`; skip the full load wait when it is absent.
-            let has_loader_id = nav
+            let nav_loader_id = nav
                 .get("loaderId")
                 .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty());
-            if has_loader_id {
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some(lid) = nav_loader_id.clone() {
+                t.process.request_methods.current_loader_id = Some(lid);
+            }
+            if nav_loader_id.is_some() {
                 let (loaded, events) =
                     t.cdp
                         .wait_for_event(&t.session_id, "Page.loadEventFired", NAV_TIMEOUT);
@@ -1295,6 +1494,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
                 url: t.url.clone(),
                 document_id: format!("{tab}#doc{}", t.document_seq),
                 origin: origin_of(&t.url),
+                loader_id: t.process.request_methods.current_loader_id.clone(),
             })
         })
     }
@@ -1559,6 +1759,32 @@ impl BrowserBackend for HeadlessChromiumBackend {
 
     fn evaluate_json(&self, tab: &str, script: &str) -> Result<Value> {
         self.with_tab(tab, |t| Self::eval_in_tab(t, script, true))
+    }
+
+    fn declared_icon_urls(&self, tab: &str) -> Result<DeclaredIconsSnapshot> {
+        self.with_tab(tab, |t| {
+            t.drain_cdp();
+            let val = Self::eval_in_tab(t, DECLARED_ICONS_JS, false)?;
+            let Some(arr) = val.as_array() else {
+                return Err(CuError::internal(
+                    "declared icon inspection did not return a JSON array",
+                ));
+            };
+            let live: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let loader_id = t.process.request_methods.current_loader_id.clone();
+            let urls = if let Some(ref lid) = loader_id {
+                t.process.request_methods.record_declared_icons(lid, live);
+                t.process.request_methods.declared_icons_for(lid)
+            } else {
+                live
+            };
+            Ok(DeclaredIconsSnapshot { loader_id, urls })
+        })
     }
 
     fn console(&self, tab: &str) -> Result<Vec<ConsoleEntry>> {

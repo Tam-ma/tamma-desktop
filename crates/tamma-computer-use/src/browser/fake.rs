@@ -48,6 +48,10 @@ struct FakeState {
     page_text: Option<String>,
     /// Scripted `link[rel~="icon"]` absolute URLs returned by `evaluate_json`.
     declared_icon_urls: Vec<String>,
+    /// Optional scripted top-level document `loader_id` returned by `document()`.
+    loader_id_override: Option<String>,
+    /// Number of times declared icon inspection ran (used to verify clean collections skip it).
+    declared_icon_evals: u64,
     /// Optional custom console entries (replaces default fixture entries when set).
     console_override: Option<Vec<ConsoleEntry>>,
     /// Optional custom network entries (replaces default fixture entries when set).
@@ -167,6 +171,16 @@ impl FakeBrowserBackend {
         lock(&self.state).declared_icon_urls = urls;
     }
 
+    /// Configures the current document `loader_id` returned by `document()`.
+    pub fn set_loader_id(&self, loader_id: Option<String>) {
+        lock(&self.state).loader_id_override = loader_id;
+    }
+
+    /// Number of times declared icon inspection was evaluated.
+    pub fn declared_icon_eval_count(&self) -> u64 {
+        lock(&self.state).declared_icon_evals
+    }
+
     /// Replaces the default fake console entries (pass `vec![]` for a clean console).
     pub fn set_console(&self, entries: Vec<ConsoleEntry>) {
         lock(&self.state).console_override = Some(entries);
@@ -253,11 +267,12 @@ impl FakeBrowserBackend {
         f(t)
     }
 
-    fn doc(tab_id: &str, t: &Tab) -> DocumentInfo {
+    fn doc(tab_id: &str, t: &Tab, loader_id: Option<String>) -> DocumentInfo {
         DocumentInfo {
             url: t.url.clone(),
             document_id: format!("{tab_id}#doc{}", t.document_seq),
             origin: origin_of(&t.url),
+            loader_id,
         }
     }
 
@@ -352,7 +367,12 @@ impl BrowserBackend for FakeBrowserBackend {
     }
 
     fn document(&self, tab: &str) -> Result<DocumentInfo> {
-        self.with_tab(tab, |t| Ok(Self::doc(tab, t)))
+        let st = lock(&self.state);
+        let t = st
+            .tabs
+            .get(tab)
+            .ok_or_else(|| CuError::not_found("tab is closed"))?;
+        Ok(Self::doc(tab, t, st.loader_id_override.clone()))
     }
 
     fn add_origin_header(&self, _tab: &str, secret: &OriginSecret) -> Result<()> {
@@ -376,13 +396,14 @@ impl BrowserBackend for FakeBrowserBackend {
             }
         }
         st.navigated_urls.push(url.to_owned());
+        let loader_id = st.loader_id_override.clone();
         let t = st
             .tabs
             .get_mut(tab)
             .ok_or_else(|| CuError::not_found("tab is closed"))?;
         t.url = url.to_owned();
         t.document_seq += 1;
-        Ok(Self::doc(tab, t))
+        Ok(Self::doc(tab, t, loader_id))
     }
 
     fn snapshot(&self, tab: &str) -> Result<Vec<DomNode>> {
@@ -480,7 +501,7 @@ impl BrowserBackend for FakeBrowserBackend {
     }
 
     fn evaluate_json(&self, tab: &str, script: &str) -> Result<Value> {
-        let st = lock(&self.state);
+        let mut st = lock(&self.state);
         if !st.tabs.contains_key(tab) {
             return Err(CuError::not_found("tab is closed"));
         }
@@ -488,6 +509,7 @@ impl BrowserBackend for FakeBrowserBackend {
             return Ok(Value::String(st.page_text.clone().unwrap_or_default()));
         }
         if script.contains("link[rel~=\"icon\"") {
+            st.declared_icon_evals += 1;
             return Ok(json!(st.declared_icon_urls));
         }
         if let Some(audit) = &st.visual_audit_json {
@@ -558,6 +580,7 @@ impl BrowserBackend for FakeBrowserBackend {
                 method: "GET".into(),
                 url: format!("{origin}/api/me?access_token=abc123&view=full"),
                 status: 200,
+                status_text: Some("OK".into()),
                 resource_type: "fetch".into(),
                 request_headers: vec![
                     ("Authorization".into(), "Bearer abc123".into()),
@@ -565,24 +588,29 @@ impl BrowserBackend for FakeBrowserBackend {
                 ],
                 request_id: None,
                 initiator_type: None,
+                loader_id: None,
             },
             NetworkEntry {
                 method: "GET".into(),
                 url: format!("{origin}/static/app.js"),
                 status: 200,
+                status_text: Some("OK".into()),
                 resource_type: "script".into(),
                 request_headers: Vec::new(),
                 request_id: None,
                 initiator_type: None,
+                loader_id: None,
             },
             NetworkEntry {
                 method: "POST".into(),
                 url: format!("{origin}/api/fail"),
                 status: 500,
+                status_text: Some("Internal Server Error".into()),
                 resource_type: "fetch".into(),
                 request_headers: vec![("Cookie".into(), "session=1".into())],
                 request_id: None,
                 initiator_type: None,
+                loader_id: None,
             },
         ])
     }
