@@ -356,11 +356,7 @@ struct PendingRequestMeta {
 #[derive(Debug, Clone)]
 struct FailedResponseInfo {
     seq: u64,
-    method: String,
     url: String,
-    status: u16,
-    resource_type: String,
-    initiator_type: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -430,32 +426,18 @@ impl RequestMethodTracker {
         self.compact_order_if_needed();
     }
 
-    fn record_failed_response(
-        &mut self,
-        request_id: &str,
-        method: &str,
-        url: &str,
-        status: u16,
-        resource_type: &str,
-        initiator_type: Option<&str>,
-    ) {
+    fn record_failed_response(&mut self, request_id: &str, url: &str) {
         let url = url.trim();
         if url.is_empty() {
             return;
         }
-        let method = method.trim();
-        let method = if method.is_empty() { "GET" } else { method };
         let seq = self.next_failed_seq;
         self.next_failed_seq = self.next_failed_seq.wrapping_add(1);
         self.recent_failed_responses.insert(
             request_id.to_owned(),
             FailedResponseInfo {
                 seq,
-                method: method.to_owned(),
                 url: url.to_owned(),
-                status,
-                resource_type: resource_type.to_owned(),
-                initiator_type: initiator_type.map(str::to_owned),
             },
         );
         self.failed_order.push_back((seq, request_id.to_owned()));
@@ -488,10 +470,6 @@ impl RequestMethodTracker {
         self.methods
             .get(request_id)
             .and_then(|m| m.initiator_type.as_deref())
-    }
-
-    fn failed_response(&self, request_id: &str) -> Option<&FailedResponseInfo> {
-        self.recent_failed_responses.get(request_id)
     }
 
     fn url(&self, request_id: &str) -> Option<&str> {
@@ -559,14 +537,7 @@ impl TabSessionRef<'_> {
         if !url.is_empty() {
             if status >= 400 {
                 if let Some(id) = req_id {
-                    self.request_methods.record_failed_response(
-                        id,
-                        &method,
-                        &url,
-                        status,
-                        &resource_type,
-                        initiator_type.as_deref(),
-                    );
+                    self.request_methods.record_failed_response(id, &url);
                 }
             }
             self.network.push(NetworkEntry {
@@ -658,26 +629,12 @@ impl TabSessionRef<'_> {
                     let url = non_empty_url(entry["url"].as_str())
                         .or(network_req_url)
                         .or_else(|| first_frame_url(&entry["stackTrace"]));
-                    // Suppress ONLY when exact `networkRequestId` already has full browser-probe
-                    // response metadata (GET, exact `/favicon.ico`, 404, resource_type=other,
-                    // initiator=other) and the console text is an exact known harmless 404 format.
-                    // If metadata has not arrived yet, keep it in `self.console` with `request_id`
-                    // so batch or cross-collection reconciliation can decide once it arrives.
-                    let probe = network_req_id
-                        .as_deref()
-                        .and_then(|id| self.request_methods.failed_response(id))
-                        .map(|f| {
-                            (
-                                f.method.as_str(),
-                                f.url.as_str(),
-                                f.status,
-                                f.resource_type.as_str(),
-                                f.initiator_type.as_deref(),
-                            )
-                        });
-                    let is_favicon_probe =
-                        super::backend::is_sole_favicon_get_404_message(text, probe);
-                    if !text.is_empty() && !is_favicon_probe {
+                    // Always preserve `Log.entryAdded` entries (resolving `url` from
+                    // `networkRequestId` when known and keeping `request_id`). Do NOT drop
+                    // `/favicon.ico` 404s here: Chrome emits identical CDP metadata for its
+                    // automatic probe and for a page-declared `<link rel="icon" href="/favicon.ico">`,
+                    // so suppression requires checking the document's declared icons at collection time.
+                    if !text.is_empty() {
                         self.console.push(ConsoleEntry {
                             level: if level == "error" {
                                 "error".to_owned()
@@ -761,29 +718,15 @@ impl TabSessionRef<'_> {
             }
         }
 
-        // Reconcile any newly-appended console entries from this batch whose `networkRequestId`
-        // arrived before its `Network.requestWillBeSent` / `Network.responseReceived` events.
+        // Backfill missing `url` on any newly-appended console entries from this batch whose
+        // `networkRequestId` arrived before its `Network.requestWillBeSent` / `responseReceived`.
         if self.console.len() > start_console_len {
-            let tail = self.console.split_off(start_console_len);
-            for mut entry in tail {
-                if let Some(req_id) = entry.request_id.as_deref() {
-                    if entry.url.is_none() {
+            for entry in &mut self.console[start_console_len..] {
+                if entry.url.is_none() {
+                    if let Some(req_id) = entry.request_id.as_deref() {
                         entry.url = self.request_methods.url(req_id).map(str::to_owned);
                     }
-                    let probe = self.request_methods.failed_response(req_id).map(|f| {
-                        (
-                            f.method.as_str(),
-                            f.url.as_str(),
-                            f.status,
-                            f.resource_type.as_str(),
-                            f.initiator_type.as_deref(),
-                        )
-                    });
-                    if super::backend::is_sole_favicon_get_404_message(&entry.text, probe) {
-                        continue;
-                    }
                 }
-                self.console.push(entry);
             }
         }
     }

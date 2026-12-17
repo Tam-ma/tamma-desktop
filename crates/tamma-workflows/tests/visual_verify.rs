@@ -2674,6 +2674,184 @@ fn headless_app_fetch_favicon_404_blocks_even_when_auto_favicon_also_404s() {
     );
 }
 
+fn run_headless_favicon_fixture(
+    html: &'static [u8],
+    status_404: &'static str,
+    issue_id: &str,
+) -> (serde_json::Value, Vec<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop.clone();
+    let seen_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_paths_srv = seen_paths.clone();
+    let handle = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    seen_paths_srv.lock().unwrap().push(path.to_owned());
+                    let (status, ct, body): (&str, &str, &[u8]) = if path == "/" {
+                        ("200 OK", "text/html; charset=utf-8", html)
+                    } else {
+                        (status_404, "application/json", b"{\"error\":\"not found\"}")
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/favcheck.txt", "ok\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": issue_id,
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": format!("http://127.0.0.1:{}/", addr.port()),
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+
+    let vv = s["outputs"]["visual_verify"].clone();
+    assert_chrome_ran(&vv);
+    let paths = seen_paths.lock().unwrap().clone();
+    (vv, paths)
+}
+
+#[test]
+fn headless_declared_link_icon_favicon_404_blocks() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    let html = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Declared Icon</title><link rel=\"icon\" href=\"/favicon.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Declared Icon</h1><p>Page explicitly declares /favicon.ico.</p></body></html>";
+    let (vv, paths) = run_headless_favicon_fixture(html, "404 Not Found", "UI-DECLARED-ICON-404");
+    assert!(
+        paths.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should request declared /favicon.ico; seen={paths:?}, vv={vv}"
+    );
+    assert_eq!(
+        vv["passed"], false,
+        "declared <link rel=\"icon\" href=\"/favicon.ico\"> 404 must fail: {vv}"
+    );
+    assert_eq!(vv["blocks_completion"], true, "{vv}");
+    assert!(
+        vv["findings"].as_array().unwrap().iter().any(|f| {
+            f["severity"] == "blocking"
+                && f["message"].as_str().unwrap_or("").contains("/favicon.ico")
+        }),
+        "blocking finding must report declared /favicon.ico 404: {vv}"
+    );
+}
+
+#[test]
+fn headless_script_inserted_link_icon_favicon_404_blocks() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    let html = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Dynamic Icon</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Dynamic Icon</h1><p>Script inserts link[rel=icon].</p><script>const l=document.createElement('link');l.rel='icon';l.href='/favicon.ico';document.head.appendChild(l);</script></body></html>";
+    let (vv, paths) = run_headless_favicon_fixture(html, "404 Not Found", "UI-SCRIPT-ICON-404");
+    assert!(
+        paths.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should request script-inserted /favicon.ico; seen={paths:?}, vv={vv}"
+    );
+    assert_eq!(
+        vv["passed"], false,
+        "script-inserted <link rel=\"icon\" href=\"/favicon.ico\"> 404 must fail: {vv}"
+    );
+    assert_eq!(vv["blocks_completion"], true, "{vv}");
+    assert!(
+        vv["findings"].as_array().unwrap().iter().any(|f| {
+            f["severity"] == "blocking"
+                && f["message"].as_str().unwrap_or("").contains("/favicon.ico")
+        }),
+        "blocking finding must report script-inserted /favicon.ico 404: {vv}"
+    );
+}
+
+#[test]
+fn headless_uppercase_favicon_path_404_blocks() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    let html = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Uppercase Icon</title><link rel=\"icon\" href=\"/FAVICON.ICO\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Uppercase Icon</h1><p>Page declares /FAVICON.ICO.</p></body></html>";
+    let (vv, paths) = run_headless_favicon_fixture(html, "404 Not Found", "UI-UPPERCASE-ICON-404");
+    assert!(
+        paths.iter().any(|p| p == "/FAVICON.ICO"),
+        "Chrome should request /FAVICON.ICO; seen={paths:?}, vv={vv}"
+    );
+    assert_eq!(
+        vv["passed"], false,
+        "/FAVICON.ICO 404 must fail (case-sensitive path): {vv}"
+    );
+    assert_eq!(vv["blocks_completion"], true, "{vv}");
+    assert!(
+        vv["findings"].as_array().unwrap().iter().any(|f| {
+            f["severity"] == "blocking"
+                && f["message"].as_str().unwrap_or("").contains("/FAVICON.ICO")
+        }),
+        "blocking finding must report /FAVICON.ICO 404: {vv}"
+    );
+}
+
+#[test]
+fn headless_auto_favicon_404_with_custom_reason_phrase_produces_no_finding() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    let html = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Custom 404 Reason</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Custom 404 Reason</h1><p>Clean page without icon link; server returns 404 Missing.</p></body></html>";
+    let (vv, paths) = run_headless_favicon_fixture(html, "404 Missing", "UI-FAVICON-404-MISSING");
+    assert!(
+        paths.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should auto-probe /favicon.ico; seen={paths:?}, vv={vv}"
+    );
+    assert_eq!(
+        vv["passed"], true,
+        "automatic /favicon.ico 404 with custom HTTP reason phrase `404 Missing` must pass: {vv}"
+    );
+    assert_eq!(vv["blocks_completion"], false, "{vv}");
+    assert!(
+        vv["findings"].as_array().unwrap().is_empty(),
+        "automatic /favicon.ico 404 (Missing) must produce no findings: {vv}"
+    );
+}
+
 #[test]
 fn auto_detects_ui_asks_at_default_dial_and_respects_disabled_config() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {

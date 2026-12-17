@@ -872,6 +872,36 @@ impl BrowserBroker {
         super::visual_audit::parse_page_audit(val)
     }
 
+    /// Reads all `<link rel="...icon...">` `href` values declared in the current document,
+    /// resolved against `document.baseURI` to absolute URLs (including icons inserted later
+    /// by page scripts).
+    pub fn declared_icon_urls(&self, thread_id: &str, session_id: &str) -> Result<Vec<String>> {
+        const DECLARED_ICONS_SCRIPT: &str = r#"(() => {
+            const out = [];
+            const links = document.querySelectorAll('link[rel~="icon" i]');
+            for (const el of links) {
+                const raw = el.getAttribute('href');
+                if (!raw || !raw.trim()) continue;
+                try {
+                    out.push(new URL(raw.trim(), document.baseURI).href);
+                } catch (_) {}
+            }
+            return out;
+        })()"#;
+        let val = self.evaluate_headless_json(thread_id, session_id, DECLARED_ICONS_SCRIPT)?;
+        let Some(arr) = val.as_array() else {
+            return Err(CuError::internal(
+                "declared icon inspection did not return a JSON array",
+            ));
+        };
+        Ok(arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .map(|s| strip_url_credentials(s.split('#').next().unwrap_or(s)))
+            .collect())
+    }
+
     /// Evaluates a read-only inspection expression inside a headless browser session.
     pub fn evaluate_headless_json(
         &self,

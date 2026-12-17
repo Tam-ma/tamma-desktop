@@ -179,9 +179,9 @@ pub struct ConsoleEntry {
     pub request_id: Option<String>,
 }
 
-/// True ONLY when `url` targets the exact root `/favicon.ico` path with NO query string
-/// and NO fragment — matching the browser's own automatic icon probe (never app fetches such
-/// as `/favicon.ico?app=1`).
+/// True ONLY when `url` targets the exact lowercase root `/favicon.ico` path (case-sensitive!)
+/// with NO query string and NO fragment — matching the browser's own automatic icon probe
+/// (never app fetches such as `/favicon.ico?app=1` or `/FAVICON.ICO`).
 pub fn is_auto_favicon_ico_url(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.contains('?') || trimmed.contains('#') {
@@ -201,7 +201,7 @@ pub fn is_auto_favicon_ico_url(url: &str) -> bool {
         }
         None => trimmed,
     };
-    path.eq_ignore_ascii_case("/favicon.ico")
+    path == "/favicon.ico"
 }
 
 fn trim_token_punctuation(token: &str) -> &str {
@@ -283,17 +283,24 @@ pub fn is_browser_favicon_probe_network(
         && initiator_type.is_some_and(|t| t.eq_ignore_ascii_case("other"))
 }
 
-/// True ONLY when the whole console error message matches a known harmless Chromium
-/// resource-load 404 format verbatim (never mixed/compound messages).
+/// True ONLY when the whole console error message matches Chromium's single network-load 404
+/// message structure (with any single-line HTTP reason phrase such as `(Not Found)`, `(Missing)`,
+/// or `()`, never mixed/compound messages).
 pub fn is_exact_browser_favicon_404_message(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "failed to load resource: the server responded with a status of 404 (not found)"
-            | "failed to load resource: the server responded with a status of 404 ()"
-            | "failed to load resource: the server responded with a status of 404"
-            | "failed to load resource: 404"
-    )
+    if lower == "failed to load resource: 404"
+        || lower == "failed to load resource: the server responded with a status of 404"
+    {
+        return true;
+    }
+    if let Some(rest) =
+        lower.strip_prefix("failed to load resource: the server responded with a status of 404 (")
+    {
+        if let Some(reason) = rest.strip_suffix(')') {
+            return reason.len() <= 128 && !reason.contains(['(', ')', '\r', '\n', ';']);
+        }
+    }
+    false
 }
 
 /// Returns `true` ONLY when BOTH the network metadata positively identifies the browser's own
@@ -651,6 +658,11 @@ mod tests {
         assert!(is_auto_favicon_ico_url("http://localhost:3000/favicon.ico"));
         assert!(is_auto_favicon_ico_url("https://example.org/favicon.ico"));
         assert!(is_auto_favicon_ico_url("/favicon.ico"));
+        // Case-sensitive path matching: `/FAVICON.ICO` is NOT the browser's automatic probe.
+        assert!(!is_auto_favicon_ico_url(
+            "http://localhost:3000/FAVICON.ICO"
+        ));
+        assert!(!is_auto_favicon_ico_url("/FAVICON.ICO"));
         assert!(!is_auto_favicon_ico_url(
             "https://example.org/favicon.ico?v=1"
         ));
@@ -704,8 +716,36 @@ mod tests {
             auto_probe,
         ));
         assert!(is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Missing)",
+            auto_probe,
+        ));
+        assert!(is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 ()",
+            auto_probe,
+        ));
+        assert!(is_sole_favicon_get_404_message(
             "Failed to load resource: 404",
             auto_probe,
+        ));
+        // Trailing text or second error after a reason phrase -> never dropped.
+        assert!(!is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Missing) and TypeError: boom",
+            auto_probe,
+        ));
+        assert!(!is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Not Found); GET /app.js returned HTTP 404",
+            auto_probe,
+        ));
+        // Uppercase `/FAVICON.ICO` -> never dropped.
+        assert!(!is_sole_favicon_get_404_message(
+            "Failed to load resource: the server responded with a status of 404 (Not Found)",
+            Some((
+                "GET",
+                "http://localhost:3000/FAVICON.ICO",
+                404,
+                "other",
+                Some("other"),
+            )),
         ));
         // Missing metadata -> never dropped.
         assert!(!is_sole_favicon_get_404_message(

@@ -46,6 +46,8 @@ struct FakeState {
     visual_audit_json: Option<Value>,
     /// Optional scripted innerText returned by `evaluate_json` when checking `expect_text`.
     page_text: Option<String>,
+    /// Scripted `link[rel~="icon"]` absolute URLs returned by `evaluate_json`.
+    declared_icon_urls: Vec<String>,
     /// Optional custom console entries (replaces default fixture entries when set).
     console_override: Option<Vec<ConsoleEntry>>,
     /// Optional custom network entries (replaces default fixture entries when set).
@@ -158,6 +160,11 @@ impl FakeBrowserBackend {
     /// Configures page body text returned by `evaluate_json` for `expect_text` assertions.
     pub fn set_page_text(&self, text: impl Into<String>) {
         lock(&self.state).page_text = Some(text.into());
+    }
+
+    /// Configures declared `link[rel~="icon"]` URLs returned by `evaluate_json`.
+    pub fn set_declared_icon_urls(&self, urls: Vec<String>) {
+        lock(&self.state).declared_icon_urls = urls;
     }
 
     /// Replaces the default fake console entries (pass `vec![]` for a clean console).
@@ -479,6 +486,9 @@ impl BrowserBackend for FakeBrowserBackend {
         }
         if script.contains("document.body.innerText") {
             return Ok(Value::String(st.page_text.clone().unwrap_or_default()));
+        }
+        if script.contains("link[rel~=\"icon\"") {
+            return Ok(json!(st.declared_icon_urls));
         }
         if let Some(audit) = &st.visual_audit_json {
             return Ok(audit.clone());

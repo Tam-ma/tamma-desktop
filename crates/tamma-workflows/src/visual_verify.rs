@@ -2535,6 +2535,10 @@ struct ConsoleErrorCursor {
     /// favicon response can only remove its own finding and never erase a sibling missing-script
     /// failure, and an explicit favicon-URL 404 waits for its request metadata before deciding.
     pending_404s: Vec<PendingConsole404>,
+    /// Absolute URLs (credentials and fragment stripped) declared by `<link rel~="icon">`
+    /// elements observed in the document at collection time. A `/favicon.ico` 404 matching any
+    /// declared icon is a real broken asset and is never ignored.
+    declared_icon_urls: std::collections::HashSet<String>,
 }
 
 impl ConsoleErrorCursor {
@@ -2544,6 +2548,7 @@ impl ConsoleErrorCursor {
         self.network_unsynced = false;
         self.known_requests.clear();
         self.pending_404s.clear();
+        self.declared_icon_urls.clear();
     }
 }
 
@@ -2682,6 +2687,16 @@ fn collect_console_errors(
         cursor.pending_404s.retain(|u| u.request_id.is_some());
     }
 
+    let declared_icons_checked = match broker.declared_icon_urls(thread_id, session_id) {
+        Ok(urls) => {
+            cursor.declared_icon_urls.extend(urls);
+            true
+        }
+        Err(_) => false,
+    };
+    let declared_icon_urls = cursor.declared_icon_urls.clone();
+    let is_declared_icon = |url: &str| !declared_icons_checked || declared_icon_urls.contains(url);
+
     let mut failed_network: Vec<FailedNetworkEntry> = raw_network
         .iter()
         .filter_map(|n| {
@@ -2722,16 +2737,20 @@ fn collect_console_errors(
                 );
             }
             // Exclude ONLY positively identified browser-initiated automatic GET /favicon.ico
-            // 404 probes (exact path, no query, resource_type=other, initiator=other) from the
-            // status-only correlation pool so they never attach to an unrelated URL-less error.
-            // App fetches (e.g. `fetch('/favicon.ico?app=1')`), POSTs, and 500s stay real failures.
-            if tamma_computer_use::browser::backend::is_browser_favicon_probe_network(
-                &method,
-                raw_url,
-                status,
-                &resource_type,
-                initiator_type.as_deref(),
-            ) {
+            // 404 probes (exact lowercase path, no query, resource_type=other, initiator=other,
+            // AND not declared by a `<link rel~="icon">` in the document) from the status-only
+            // correlation pool so they never attach to an unrelated URL-less error.
+            // Declared icons, app fetches (e.g. `fetch('/favicon.ico?app=1')`), `/FAVICON.ICO`,
+            // POSTs, and 500s stay real failures.
+            if !is_declared_icon(&clean_url)
+                && tamma_computer_use::browser::backend::is_browser_favicon_probe_network(
+                    &method,
+                    raw_url,
+                    status,
+                    &resource_type,
+                    initiator_type.as_deref(),
+                )
+            {
                 return None;
             }
             Some(FailedNetworkEntry {
@@ -2787,7 +2806,11 @@ fn collect_console_errors(
                     r.initiator_type.as_deref(),
                 )
             });
-            if tamma_computer_use::browser::backend::is_sole_favicon_get_404_message(text, probe) {
+            if known_req.is_some_and(|r| !is_declared_icon(&r.url))
+                && tamma_computer_use::browser::backend::is_sole_favicon_get_404_message(
+                    text, probe,
+                )
+            {
                 return None;
             }
 
@@ -2941,10 +2964,12 @@ fn collect_console_errors(
                         net.resource_type.as_str(),
                         net.initiator_type.as_deref(),
                     ));
-                    if tamma_computer_use::browser::backend::is_sole_favicon_get_404_message(
-                        &pending.text,
-                        probe,
-                    ) {
+                    if !is_declared_icon(&net.url)
+                        && tamma_computer_use::browser::backend::is_sole_favicon_get_404_message(
+                            &pending.text,
+                            probe,
+                        )
+                    {
                         out.retain(|f| {
                             !(f.id == pending.finding_id && f.message == pending.pending_message)
                         });

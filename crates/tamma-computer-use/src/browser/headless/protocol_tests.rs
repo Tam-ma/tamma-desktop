@@ -255,6 +255,11 @@ fn console_network_and_document_events_are_scoped_to_the_attached_session() {
             (
                 "error",
                 "Failed to load resource: the server responded with a status of 404 (Not Found)",
+                Some("https://fixture.invalid/favicon.ico")
+            ),
+            (
+                "error",
+                "Failed to load resource: the server responded with a status of 404 (Not Found)",
                 Some("https://fixture.invalid/favicon.ico?v=1#icon")
             ),
             (
@@ -370,13 +375,20 @@ fn log_entry_resolves_url_from_network_request_id_and_drops_favicon_404() {
     let console = backend.console("tab").unwrap();
     drop(backend);
     worker.join().unwrap();
-    assert_eq!(console.len(), 2, "{console:?}");
+    // All three entries resolve their URLs from `networkRequestId` and are retained for
+    // visual_verify so declared `<link rel="icon">` checks decide whether `/favicon.ico` is ignored.
+    assert_eq!(console.len(), 3, "{console:?}");
     assert_eq!(
         console[0].url.as_deref(),
+        Some("https://fixture.invalid/favicon.ico")
+    );
+    assert_eq!(console[0].request_id.as_deref(), Some("fav-1"));
+    assert_eq!(
+        console[1].url.as_deref(),
         Some("https://fixture.invalid/favicon.ico?app=1")
     );
     assert_eq!(
-        console[1].url.as_deref(),
+        console[2].url.as_deref(),
         Some("https://fixture.invalid/missing.js")
     );
 }
@@ -432,10 +444,23 @@ fn log_entry_uses_real_http_status_and_keeps_favicon_500_with_404_in_query() {
         })
         .unwrap();
     let console = backend.console("tab").unwrap();
+    let network = backend.network("tab").unwrap();
     drop(backend);
     worker.join().unwrap();
-    assert_eq!(console.len(), 2, "{console:?}");
-    assert!(console.iter().all(|c| c.text.contains("HTTP 500")));
+    assert_eq!(console.len(), 3, "{console:?}");
+    assert!(console[0].text.contains("HTTP 500"));
+    assert!(console[1].text.contains("HTTP 500"));
+    assert_eq!(console[2].request_id.as_deref(), Some("fav-404"));
+    assert_eq!(
+        console[2].url.as_deref(),
+        Some("http://localhost/favicon.ico")
+    );
+    assert!(network
+        .iter()
+        .any(|n| n.request_id.as_deref() == Some("fav-500") && n.status == 500));
+    assert!(network
+        .iter()
+        .any(|n| n.request_id.as_deref() == Some("fav-404") && n.status == 404));
 }
 
 #[test]
@@ -522,17 +547,22 @@ fn log_entry_preserves_request_id_prevents_old_404_hiding_500_and_keeps_post_and
     drop(backend);
     worker.join().unwrap();
 
-    assert_eq!(console.len(), 5, "{console:?}");
-    assert_eq!(console[0].request_id.as_deref(), Some("fav-later"));
-    assert_eq!(console[0].url, None);
-    assert!(console[1].text.contains("500"), "{console:?}");
-    assert_eq!(console[2].request_id.as_deref(), Some("fav-post"));
+    assert_eq!(console.len(), 6, "{console:?}");
+    assert_eq!(console[0].request_id.as_deref(), Some("fav-ooo"));
     assert_eq!(
-        console[2].url.as_deref(),
+        console[0].url.as_deref(),
         Some("http://localhost/favicon.ico")
     );
-    assert!(console[3].text.contains("/app.js"), "{console:?}");
-    assert_eq!(console[4].request_id.as_deref(), Some("fav-pending-post"));
+    assert_eq!(console[1].request_id.as_deref(), Some("fav-later"));
+    assert_eq!(console[1].url, None);
+    assert!(console[2].text.contains("500"), "{console:?}");
+    assert_eq!(console[3].request_id.as_deref(), Some("fav-post"));
+    assert_eq!(
+        console[3].url.as_deref(),
+        Some("http://localhost/favicon.ico")
+    );
+    assert!(console[4].text.contains("/app.js"), "{console:?}");
+    assert_eq!(console[5].request_id.as_deref(), Some("fav-pending-post"));
     assert!(
         network
             .iter()
