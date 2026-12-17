@@ -843,15 +843,16 @@ pub(crate) fn is_claude_resume_missing_error(text: &str) -> bool {
     false
 }
 
-fn claude_json_had_model_or_tool_work(stdout: &str) -> bool {
-    let Some(line) = stdout
+fn claude_json_last_object(stdout: &str) -> Option<Value> {
+    let line = stdout
         .lines()
         .rev()
-        .find(|l| l.trim_start().starts_with('{'))
-    else {
-        return false;
-    };
-    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        .find(|l| l.trim_start().starts_with('{'))?;
+    serde_json::from_str::<Value>(line).ok()
+}
+
+fn claude_json_had_model_or_tool_work(stdout: &str) -> bool {
+    let Some(v) = claude_json_last_object(stdout) else {
         return false;
     };
     if v.get("num_turns").and_then(Value::as_u64).unwrap_or(0) > 0 {
@@ -860,6 +861,12 @@ fn claude_json_had_model_or_tool_work(stdout: &str) -> bool {
     if v.get("total_cost_usd")
         .and_then(Value::as_f64)
         .is_some_and(|c| c.is_finite() && c > 0.0)
+    {
+        return true;
+    }
+    if v.get("permission_denials")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
     {
         return true;
     }
@@ -875,6 +882,16 @@ fn claude_json_had_model_or_tool_work(stdout: &str) -> bool {
         }
     }
     false
+}
+
+fn claude_json_has_mismatched_session_id(expected: &str, stdout: &str) -> bool {
+    let Some(v) = claude_json_last_object(stdout) else {
+        return false;
+    };
+    v.get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|got| got != expected)
 }
 
 fn claude_json_error_detail(stdout: &str) -> Option<String> {
@@ -931,9 +948,10 @@ pub(crate) fn validate_claude_json_strict_resume(
             )
             .uncertain())
         }
-        Err(e) => {
+        Err(mut e) => {
             let stdout_err = claude_json_error_detail(stdout);
-            if !claude_json_had_model_or_tool_work(stdout)
+            let had_work = claude_json_had_model_or_tool_work(stdout);
+            if !had_work
                 && matches!(
                     e.kind,
                     ErrorKind::Unknown | ErrorKind::Unavailable | ErrorKind::Unsupported
@@ -951,6 +969,13 @@ pub(crate) fn validate_claude_json_strict_resume(
                     .with_code(crate::driver::ReasonCode::SessionNotResumed);
                 err.outcome_uncertain = false;
                 return Err(err);
+            }
+            // Under strict resume, any single-shot error result with evidence of completed model
+            // or tool work (`num_turns > 0`, usage/cost, permission denials) or a mismatched
+            // `session_id` MUST be marked uncertain so the hub never rotates accounts and replays
+            // the full prompt on top of already-applied side effects.
+            if had_work || claude_json_has_mismatched_session_id(expected, stdout) {
+                e.outcome_uncertain = true;
             }
             Err(e)
         }
@@ -2647,6 +2672,38 @@ mod r19_findings {
         assert!(
             err.outcome_uncertain,
             "completed ClaudeJson mismatch must be uncertain: {err:?}"
+        );
+
+        // 6. Round-7 Finding: an error result (`is_error=true`) with evidence of completed model
+        //    or tool work (`num_turns=2`, usage, or mismatched `session_id`) — such as Write
+        //    followed by a weekly quota 429 — MUST be marked uncertain (`outcome_uncertain=true`)
+        //    so a two-account hub never rotates and replays the full prompt.
+        let write_then_quota_stdout = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":2,"session_id":"th-other","result":"You've hit your weekly limit","usage":{"input_tokens":50,"output_tokens":20}}"#;
+        let err = validate_claude_json_strict_resume(
+            "th-prior",
+            write_then_quota_stdout,
+            "",
+            parse_claude_result(write_then_quota_stdout),
+        )
+        .expect_err("Write-then-quota error must fail");
+        assert_eq!(err.kind, ErrorKind::QuotaExhausted, "{err:?}");
+        assert!(
+            err.outcome_uncertain,
+            "error after completed work / mismatched session id must be uncertain: {err:?}"
+        );
+
+        let mismatched_id_err_stdout = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"th-other","result":"You've hit your weekly limit"}"#;
+        let err = validate_claude_json_strict_resume(
+            "th-prior",
+            mismatched_id_err_stdout,
+            "",
+            parse_claude_result(mismatched_id_err_stdout),
+        )
+        .expect_err("mismatched session id on error must fail");
+        assert_eq!(err.kind, ErrorKind::QuotaExhausted, "{err:?}");
+        assert!(
+            err.outcome_uncertain,
+            "error with mismatched session id must be uncertain: {err:?}"
         );
     }
 }

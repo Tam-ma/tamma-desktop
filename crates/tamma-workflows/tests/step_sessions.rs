@@ -806,3 +806,189 @@ fn hub_exact_session_resume_backstop_does_not_replay_after_tool_activity() {
         "must NOT launch a 3rd full-prompt replay after side effects: {requests:#?}"
     );
 }
+
+/// Round-7 Finding (High): legacy `HarnessDriver` (`TurnParser::ClaudeJson`) in a two-account hub
+/// (`a` -> `b`). Account `a` establishes `th-prior`; on strict resume (`--resume=th-prior`),
+/// Claude executes a `Write` (creating `written.txt`) and then hits a weekly-limit 429, emitting
+/// `is_error=true, num_turns=2` and a different `session_id`. The driver MUST mark the error
+/// uncertain so the hub does NOT rotate to account `b` and `HubAgent::turn` does NOT resend a
+/// full-prompt replay.
+#[cfg(unix)]
+#[test]
+fn legacy_claude_json_write_then_quota_in_two_account_hub_stops_uncertain_without_replay() {
+    use std::os::unix::fs::PermissionsExt;
+
+    #[derive(Debug)]
+    struct LegacyClaudeFactory;
+
+    impl tamma_providers::driver::DriverFactory for LegacyClaudeFactory {
+        fn driver(
+            &self,
+            _instance: &tamma_providers::registry::ProviderInstance,
+        ) -> Arc<dyn tamma_providers::driver::ProviderDriver> {
+            Arc::new(tamma_providers::drivers::harness::HarnessDriver::new(
+                tamma_providers::drivers::harness::HarnessSpec::for_driver(
+                    &tamma_providers::ids::DriverKind::ClaudeAgent,
+                ),
+            ))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin_dir = tempfile::tempdir().unwrap();
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let worktree = tamma_core::paths::canonicalize(&worktree).unwrap();
+
+    let log_file = bin_dir.path().join("invocations.log");
+    let make_mock = |acct: &str| {
+        let path = bin_dir.path().join(format!("mock-claude-{acct}.sh"));
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "--version" ]; then
+  printf '2.1.345 (Claude Code)\n'
+  exit 0
+fi
+LOG={log}
+HAS_RESUME=0
+for arg in "$@"; do
+  case "$arg" in
+    --resume=*) HAS_RESUME=1 ;;
+  esac
+done
+printf '%s:%s\n' {acct} "$HAS_RESUME" >> "$LOG"
+if [ "$HAS_RESUME" = "0" ]; then
+  printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"INITIAL_OK","session_id":"th-prior","num_turns":1,"usage":{{"input_tokens":10,"output_tokens":5}}}}'
+  exit 0
+fi
+# Simulate a completed Write tool call before the weekly quota 429 on turn 2.
+printf 'written-by-account-a\n' > written.txt
+printf '%s\n' '{{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":2,"session_id":"th-different","result":"You'\''ve hit your weekly limit","usage":{{"input_tokens":50,"output_tokens":20}}}}'
+exit 1
+"#,
+            log = serde_json::to_string(&log_file.to_string_lossy().into_owned()).unwrap(),
+            acct = serde_json::to_string(acct).unwrap(),
+        );
+        std::fs::write(&path, script).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        tamma_core::paths::canonicalize(&path)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let bin_a = make_mock("a");
+    let bin_b = make_mock("b");
+
+    let mut config = HubConfig::new(dir.path().join("providers"));
+    config.factory = Arc::new(LegacyClaudeFactory);
+    config.clock = Arc::new(SystemClock);
+    config.ambient = AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+    let hub = Arc::new(
+        ProviderHub::open(
+            config,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    hub.register(spec(json!({
+        "instance_id": "a", "driver": "claude", "account": "a@example.com",
+        "account_home": "isolated", "display_name": "Claude A", "models": ["claude-sonnet-4-6"],
+        "config": {"binary": bin_a},
+    })))
+    .unwrap();
+    hub.register(spec(json!({
+        "instance_id": "b", "driver": "claude", "account": "b@example.com",
+        "account_home": "isolated", "display_name": "Claude B", "models": ["claude-sonnet-4-6"],
+        "config": {"binary": bin_b},
+    })))
+    .unwrap();
+    hub.set_chain(spec(json!({"chain": {
+        "id": "implementer", "scope": {"role": "implementer"},
+        "entries": [
+            {"instance_id": "a", "model": "claude-sonnet-4-6"},
+            {"instance_id": "b", "model": "claude-sonnet-4-6"}
+        ],
+    }})))
+    .unwrap();
+
+    let turns = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
+    let agent = HubAgent::new(hub.clone(), turns);
+
+    // Turn 1: account A establishes `th-prior`.
+    let r1 = agent
+        .turn(&DevTurn {
+            work_stage: None,
+            op_id: "red-1".into(),
+            workflow_id: WF.into(),
+            project_id: "proj".into(),
+            cwd: Some(worktree.clone()),
+            kind: Kind::Coding,
+            stage: "red".into(),
+            role: "tester".into(),
+            action: "write-tests".into(),
+            routing_role: "implementer".into(),
+            prompt: "FULL_RED_1".into(),
+            resume_session: None,
+            resume_prompt: None,
+            approval_policy: Default::default(),
+        })
+        .unwrap();
+    assert_eq!(r1.provider_instance_id.as_deref(), Some("a"));
+    assert_eq!(r1.native_thread_id.as_deref(), Some("th-prior"));
+
+    // Turn 2: strict resume on account A writes `written.txt`, then hits weekly quota 429 with
+    // `is_error=true, num_turns=2, session_id="th-different"`. MUST stop as uncertain and NEVER
+    // rotate to account B or resend a full prompt.
+    let err = agent
+        .turn(&DevTurn {
+            work_stage: None,
+            op_id: "red-2".into(),
+            workflow_id: WF.into(),
+            project_id: "proj".into(),
+            cwd: Some(worktree.clone()),
+            kind: Kind::Coding,
+            stage: "red".into(),
+            role: "tester".into(),
+            action: "write-tests".into(),
+            routing_role: "implementer".into(),
+            prompt: "FULL_RED_2_MUST_NOT_REPLAY_ON_B".into(),
+            resume_session: Some(tamma_workflows::devruns::StageSession {
+                stage: "red".into(),
+                provider_instance_id: "a".into(),
+                native_thread_id: "th-prior".into(),
+                model: Some("claude-sonnet-4-6".into()),
+            }),
+            resume_prompt: Some("DELTA_WRITE_THEN_QUOTA".into()),
+            approval_policy: Default::default(),
+        })
+        .expect_err("Write followed by quota exhaustion must fail uncertain, not replay on B");
+
+    assert!(
+        err.outcome_unknown,
+        "Write-then-quota error must surface as outcome_unknown: {err:?}"
+    );
+    assert!(
+        !err.retryable,
+        "Write-then-quota error must be non-retryable: {err:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("written.txt"))
+            .unwrap()
+            .trim(),
+        "written-by-account-a"
+    );
+    let invocations: Vec<String> = std::fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        invocations,
+        vec!["a:0", "a:1"],
+        "must NEVER rotate to account B or send a 3rd full-prompt replay after Write: {invocations:?}"
+    );
+}
