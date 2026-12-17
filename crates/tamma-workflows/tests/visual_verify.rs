@@ -3498,9 +3498,10 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
         );
     }
 
-    // Case 15: Explicit `<link rel="icon" href="/favicon.ico">` introduced by a workflow click
-    // interaction AFTER initial collection suppressed the automatic `/favicon.ico` 404 (with no
-    // retry by Chrome) MUST still block via same-loader probe revalidation.
+    // Case 15: Same-document hash navigation (`/#section`) followed by a click interaction
+    // explicitly declaring `<link rel="icon" href="/favicon.ico">` AFTER initial collection
+    // suppressed the automatic `/favicon.ico` 404 MUST retain the suppressed probe across the
+    // same-loader hash nav and block once the click declares `/favicon.ico`.
     let click_icon_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Click Declares Icon</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}button{padding:8px 16px;background:#111;color:#fff;border:0;font-size:16px}</style></head><body><h1>Click Declares Icon</h1><button id=\"add-icon\" type=\"button\" onclick=\"const el=document.createElement('link');el.rel='icon';el.href='/favicon.ico';document.head.append(el);document.getElementById('status').textContent='Icon Added';\">Add Icon</button><p id=\"status\">Ready</p></body></html>".to_owned();
     let (vv_click, paths_click) = run_custom_full(
         "/",
@@ -3508,6 +3509,7 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
         "UI-CLICK-DECLARES-ICON",
         &[],
         Some(json!([
+            { "kind": "navigate", "target": "/#section", "label": "hash-nav" },
             { "kind": "click", "target": "Add Icon", "expect_text": "Icon Added", "label": "clicked-add-icon" }
         ])),
     );
@@ -3516,14 +3518,104 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
         "Chrome should have requested /favicon.ico; seen={paths_click:?}, vv={vv_click}"
     );
     assert_eq!(
-        vv_click["checks"]["interactions"]["executed_count"], 1,
-        "click interaction should have executed: {vv_click}"
+        vv_click["checks"]["interactions"]["executed_count"], 2,
+        "hash navigate and click interactions should have executed: {vv_click}"
     );
     assert_eq!(
         vv_click["passed"], false,
-        "explicit /favicon.ico added during click interaction after initial 404 must block: {vv_click}"
+        "explicit /favicon.ico added during click after same-document #hash nav must block: {vv_click}"
     );
     assert_eq!(vv_click["blocks_completion"], true, "{vv_click}");
+
+    // Case 16a & 16b: Setting `base.target = '_self'` after `history.replaceState` causes
+    // Chromium's `Document::ProcessBaseElement()` to recompute a relative `<base href="./">`
+    // against the new `document.URL`.
+    // 16a: `/app/` -> `replaceState('/')` -> `base.target = '_self'` -> append & remove `favicon.ico`
+    // requests `/favicon.ico` (404) and MUST block.
+    let base_target_block_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Base Target Recompute Block</title><base id=\"b\" href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Base Target Recompute</h1><p>Mutates base.target after replaceState to /.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/'); document.getElementById('b').target = '_self'; const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, 50); });</script></body></html>".to_owned();
+    let (vv_bt_block, paths_bt_block) = run_custom_at(
+        "/app/",
+        base_target_block_html,
+        "UI-BASE-TARGET-BLOCK",
+        &["/ok.ico", "/app/favicon.ico"],
+    );
+    assert!(
+        paths_bt_block.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should resolve favicon.ico to /favicon.ico after base.target change; seen={paths_bt_block:?}, vv={vv_bt_block}"
+    );
+    assert_eq!(
+        vv_bt_block["passed"], false,
+        "base.target recomputing relative base to / before transient icon must block: {vv_bt_block}"
+    );
+    assert_eq!(vv_bt_block["blocks_completion"], true, "{vv_bt_block}");
+
+    // 16b: `/` -> `replaceState('/app/')` -> `base.target = '_self'` -> append & remove `favicon.ico`
+    // resolves solely to `/app/favicon.ico` (200 OK) and MUST NOT false-positive on automatic `/favicon.ico` 404.
+    let base_target_pass_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Base Target Recompute Pass</title><base id=\"b\" href=\"./\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Base Target Recompute Pass</h1><p>Mutates base.target after replaceState to /app/.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/app/'); document.getElementById('b').target = '_self'; const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, 50); });</script></body></html>".to_owned();
+    let (vv_bt_pass, paths_bt_pass) = run_custom(
+        base_target_pass_html,
+        "UI-BASE-TARGET-PASS",
+        &["/app/favicon.ico"],
+    );
+    assert!(
+        paths_bt_pass.iter().any(|p| p == "/favicon.ico")
+            && paths_bt_pass.iter().any(|p| p == "/app/favicon.ico"),
+        "Chrome should auto-probe /favicon.ico and fetch /app/favicon.ico; seen={paths_bt_pass:?}, vv={vv_bt_pass}"
+    );
+    assert_eq!(
+        vv_bt_pass["passed"], true,
+        "base.target recomputing relative base to /app/ before transient icon must not false-positive: {vv_bt_pass}"
+    );
+    assert_eq!(vv_bt_pass["blocks_completion"], false, "{vv_bt_pass}");
+    assert!(
+        vv_bt_pass["findings"].as_array().unwrap().is_empty(),
+        "expected zero findings for base.target pass case: {vv_bt_pass}"
+    );
+
+    // Case 17a & 17b: Appending a `<base>` element into an already-detached container
+    // (`box.remove(); box.append(document.createElement('base'))`) after `replaceState` MUST NOT
+    // invalidate the connected `<base href="./">`'s frozen base URL in either direction.
+    // 17a: `/` -> `replaceState('/app/')` -> detached base append -> append & remove `favicon.ico`
+    // still resolves to frozen `/` (`/favicon.ico` 404) and MUST block.
+    let detached_base_block_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Detached Base Block</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Detached Base Block</h1><div id=\"box\"></div><p>Appends base to removed container.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/app/'); const box = document.getElementById('box'); box.remove(); box.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, 50); });</script></body></html>".to_owned();
+    let (vv_db_block, paths_db_block) = run_custom(
+        detached_base_block_html,
+        "UI-DETACHED-BASE-BLOCK",
+        &["/ok.ico", "/app/favicon.ico"],
+    );
+    assert!(
+        paths_db_block.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should keep frozen / base despite detached base append; seen={paths_db_block:?}, vv={vv_db_block}"
+    );
+    assert_eq!(
+        vv_db_block["passed"], false,
+        "detached base mutation must not invalidate frozen / base: {vv_db_block}"
+    );
+    assert_eq!(vv_db_block["blocks_completion"], true, "{vv_db_block}");
+
+    // 17b: `/app/` -> `replaceState('/')` -> detached base append -> append & remove `favicon.ico`
+    // still resolves to frozen `/app/` (`/app/favicon.ico` 200 OK) and MUST NOT false-positive.
+    let detached_base_pass_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Detached Base Pass</title><base href=\"./\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Detached Base Pass</h1><div id=\"box\"></div><p>Appends base to removed container.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/'); const box = document.getElementById('box'); box.remove(); box.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, 50); });</script></body></html>".to_owned();
+    let (vv_db_pass, paths_db_pass) = run_custom_at(
+        "/app/",
+        detached_base_pass_html,
+        "UI-DETACHED-BASE-PASS",
+        &["/app/favicon.ico"],
+    );
+    assert!(
+        paths_db_pass.iter().any(|p| p == "/favicon.ico")
+            && paths_db_pass.iter().any(|p| p == "/app/favicon.ico"),
+        "Chrome should auto-probe /favicon.ico and fetch /app/favicon.ico; seen={paths_db_pass:?}, vv={vv_db_pass}"
+    );
+    assert_eq!(
+        vv_db_pass["passed"], true,
+        "detached base mutation must not invalidate frozen /app/ base: {vv_db_pass}"
+    );
+    assert_eq!(vv_db_pass["blocks_completion"], false, "{vv_db_pass}");
+    assert!(
+        vv_db_pass["findings"].as_array().unwrap().is_empty(),
+        "expected zero findings for detached-base pass case: {vv_db_pass}"
+    );
 }
 
 #[test]

@@ -2060,10 +2060,18 @@ impl Workflows {
                                     msg,
                                 ))
                             } else {
-                                console_cursor.reset();
+                                console_cursor.reset_for_navigation();
                                 broker
                                     .navigate(&thread_id, &session.session_id, &nav_url)
-                                    .map(|_| ())
+                                    .map(|doc| {
+                                        if let Some(new_loader) = doc["loader_id"]
+                                            .as_str()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            console_cursor.retain_probes_for_loader(new_loader);
+                                        }
+                                    })
                             }
                         }
                     }
@@ -2561,14 +2569,20 @@ struct ConsoleErrorCursor {
 }
 
 impl ConsoleErrorCursor {
-    fn reset(&mut self) {
+    /// Resets per-buffer console/network cursors across `broker.navigate`, while preserving
+    /// `suppressed_favicon_probes` (and `declared_icons_by_loader`) until a confirmed loader
+    /// change occurs so same-document `#fragment` navigations never lose retained probes.
+    fn reset_for_navigation(&mut self) {
         self.seen_console = 0;
         self.seen_failed_network = 0;
         self.network_unsynced = false;
         self.known_requests.clear();
         self.pending_404s.clear();
-        self.declared_icons_by_loader.clear();
-        self.suppressed_favicon_probes.clear();
+    }
+
+    fn retain_probes_for_loader(&mut self, loader_id: &str) {
+        self.suppressed_favicon_probes
+            .retain(|p| p.loader_id.as_deref() == Some(loader_id));
     }
 
     fn record_suppressed_favicon_probe(

@@ -380,10 +380,6 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                 // This accurately handles transient observer records on detached subtrees as
                 // well as descendants removed from newly-inserted clones before delivery.
                 const parentOf = new MapCtor();
-                const baseHrefMutRemaining = new MapCtor();
-                const recTouchesBase = [];
-                let baseChildListRemaining = 0;
-                let anyBaseMovedInBatch = false;
 
                 const ensureLink = (el) => {
                     setAdd.call(trackedLinks, el);
@@ -403,18 +399,18 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                     }
                 };
 
-                const getParent = (n) => {
-                    if (!mapHas.call(parentOf, n)) {
+                const getParentIn = (pMap, n) => {
+                    if (!mapHas.call(pMap, n)) {
                         mapSet.call(
-                            parentOf,
+                            pMap,
                             n,
                             parentNodeGet ? parentNodeGet.call(n) : n.parentNode
                         );
                     }
-                    return mapGet.call(parentOf, n);
+                    return mapGet.call(pMap, n);
                 };
 
-                const isInDoc = (n) => {
+                const isInDocIn = (pMap, n) => {
                     let cur = n;
                     let steps = 0;
                     while (cur) {
@@ -423,10 +419,13 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                             failed = true;
                             return false;
                         }
-                        cur = getParent(cur);
+                        cur = getParentIn(pMap, cur);
                     }
                     return false;
                 };
+
+                const getParent = (n) => getParentIn(parentOf, n);
+                const isInDoc = (n) => isInDocIn(parentOf, n);
 
                 // Seed live end-of-batch `<link>` and `<base>` elements.
                 const liveLinks = qsa.call(document, 'link');
@@ -442,7 +441,6 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                 // (including detached/transient targets and removed subtrees) and seed final attrs.
                 for (let r = 0; r < records.length; r++) {
                     const rec = records[r];
-                    let touchedBase = false;
                     if (rec.type === 'childList') {
                         const tmpLinks = [];
                         const tmpBases = [];
@@ -452,28 +450,60 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                         for (let i = 0; i < rec.removedNodes.length; i++) {
                             collectElements(rec.removedNodes[i], tmpLinks, tmpBases);
                         }
-                        if (tmpBases.length > 0) {
-                            touchedBase = true;
-                            baseChildListRemaining += 1;
-                            anyBaseMovedInBatch = true;
-                        }
                         for (let i = 0; i < tmpLinks.length; i++) ensureLink(tmpLinks[i]);
                         for (let i = 0; i < tmpBases.length; i++) ensureBase(tmpBases[i]);
                     } else if (rec.type === 'attributes' && isElem(rec.target)) {
                         const tag = tagOf(rec.target);
                         if (tag === 'link') ensureLink(rec.target);
-                        else if (tag === 'base') {
-                            ensureBase(rec.target);
-                            if (rec.attributeName === 'href') {
-                                const prevCount = mapGet.call(baseHrefMutRemaining, rec.target) || 0;
-                                mapSet.call(baseHrefMutRemaining, rec.target, prevCount + 1);
+                        else if (tag === 'base') ensureBase(rec.target);
+                    }
+                }
+
+                // Pass 2 (dry-run connectivity replay): find the earliest record index where any
+                // *connected* `<base>` insertion, removal, `href`, or `target` change occurred,
+                // triggering Chromium's `Document::ProcessBaseElement()`. Mutations on detached
+                // subtrees never trigger base recomputation and are ignored.
+                let firstConnectedBaseRecomputeIdx = records.length;
+                let anyConnectedBaseMovedInBatch = false;
+                if (trackedBases.size > 0) {
+                    const dryParentOf = new MapCtor();
+                    const baseList = arrayFrom(trackedBases);
+                    for (let r = records.length - 1; r >= 0 && !failed; r--) {
+                        const rec = records[r];
+                        if (rec.type === 'attributes' && isElem(rec.target)) {
+                            if (
+                                tagOf(rec.target) === 'base' &&
+                                (rec.attributeName === 'href' || rec.attributeName === 'target') &&
+                                isInDocIn(dryParentOf, rec.target)
+                            ) {
+                                firstConnectedBaseRecomputeIdx = r;
+                            }
+                        } else if (rec.type === 'childList') {
+                            const beforeMask = [];
+                            for (let i = 0; i < baseList.length; i++) {
+                                beforeMask.push(isInDocIn(dryParentOf, baseList[i]));
+                            }
+                            for (let i = 0; i < rec.addedNodes.length; i++) {
+                                const n = rec.addedNodes[i];
+                                if (getParentIn(dryParentOf, n) === rec.target) {
+                                    mapSet.call(dryParentOf, n, null);
+                                }
+                            }
+                            for (let i = 0; i < rec.removedNodes.length; i++) {
+                                mapSet.call(dryParentOf, rec.removedNodes[i], rec.target);
+                            }
+                            for (let i = 0; i < baseList.length; i++) {
+                                if (beforeMask[i] !== isInDocIn(dryParentOf, baseList[i])) {
+                                    firstConnectedBaseRecomputeIdx = r;
+                                    anyConnectedBaseMovedInBatch = true;
+                                    break;
+                                }
                             }
                         }
                     }
-                    recTouchesBase.push(touchedBase);
                 }
 
-                const resolveActiveBases = (isHistoricalStep) => {
+                const resolveActiveBases = (isHistoricalStep, stepIdx) => {
                     const withHref = [];
                     trackedBases.forEach((b) => {
                         if (failed) return;
@@ -489,10 +519,10 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                     }
                     let winner = withHref[0];
                     if (withHref.length > 1) {
-                        if (isHistoricalStep && anyBaseMovedInBatch) {
+                        if (isHistoricalStep && anyConnectedBaseMovedInBatch) {
                             // Historical tree order among multiple `<base>` elements when any
-                            // `<base>` was added, removed, or reordered in this batch cannot be
-                            // reconstructed from final DOM order; fail closed.
+                            // connected `<base>` was added, removed, or reordered in this batch
+                            // cannot be reconstructed from final DOM order; fail closed.
                             failed = true;
                             return [];
                         }
@@ -515,14 +545,10 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                         // verbatim instead of re-resolving relative `<base href>` against `docUrl`.
                         return [liveBase];
                     }
-                    if (
-                        winner === prevWinningBase &&
-                        baseChildListRemaining === 0 &&
-                        (mapGet.call(baseHrefMutRemaining, winner) || 0) === 0
-                    ) {
-                        // Back at the exact pre-batch state of the winning `<base>` element:
-                        // Chromium freezes a relative `<base href>` across `history.replaceState`
-                        // / `pushState` until `<base>` is inserted, removed, or `href`-mutated.
+                    if (stepIdx <= firstConnectedBaseRecomputeIdx && winner === prevWinningBase) {
+                        // No connected `<base>` insertion, removal, `href`, or `target` change has
+                        // happened yet in this batch: Chromium preserves the winning `<base>`'s
+                        // frozen base URL across `history.replaceState` / `pushState`.
                         return [prevKnownBase];
                     }
                     const raw = mapGet.call(baseAttr, winner);
@@ -555,7 +581,7 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                     }
                 };
 
-                const recordActiveLinks = (isHistoricalStep) => {
+                const recordActiveLinks = (isHistoricalStep, stepIdx) => {
                     if (failed) return;
                     const activeIconLinks = [];
                     trackedLinks.forEach((el) => {
@@ -566,7 +592,7 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                         }
                     });
                     if (failed || activeIconLinks.length === 0) return;
-                    const bases = resolveActiveBases(isHistoricalStep);
+                    const bases = resolveActiveBases(isHistoricalStep, stepIdx);
                     if (failed) return;
                     for (let i = 0; i < activeIconLinks.length && !failed; i++) {
                         recordLinkWithBases(activeIconLinks[i], bases);
@@ -574,7 +600,7 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                 };
 
                 // Record the live end-of-batch state.
-                recordActiveLinks(false);
+                recordActiveLinks(false, records.length);
 
                 // Walk records in reverse to reconstruct exact pre-record DOM connectivity and
                 // attribute states at every step.
@@ -587,17 +613,18 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                             if (rec.attributeName === 'rel') st.rel = rec.oldValue;
                             else if (rec.attributeName === 'href') st.href = rec.oldValue;
                             if (hasIconToken(st.rel) && isInDoc(rec.target)) {
-                                const bases = resolveActiveBases(true);
+                                const bases = resolveActiveBases(true, r);
                                 if (!failed) recordLinkWithBases(rec.target, bases);
                             }
-                        } else if (tag === 'base' && rec.attributeName === 'href') {
-                            mapSet.call(baseAttr, rec.target, rec.oldValue);
-                            const prevCount = mapGet.call(baseHrefMutRemaining, rec.target) || 0;
-                            if (prevCount > 0) {
-                                mapSet.call(baseHrefMutRemaining, rec.target, prevCount - 1);
+                        } else if (
+                            tag === 'base' &&
+                            (rec.attributeName === 'href' || rec.attributeName === 'target')
+                        ) {
+                            if (rec.attributeName === 'href') {
+                                mapSet.call(baseAttr, rec.target, rec.oldValue);
                             }
                             if (isInDoc(rec.target)) {
-                                recordActiveLinks(true);
+                                recordActiveLinks(true, r);
                             }
                         }
                     } else if (rec.type === 'childList') {
@@ -610,14 +637,11 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                         for (let i = 0; i < rec.removedNodes.length; i++) {
                             mapSet.call(parentOf, rec.removedNodes[i], rec.target);
                         }
-                        if (recTouchesBase[r] && baseChildListRemaining > 0) {
-                            baseChildListRemaining -= 1;
-                        }
                         if (
-                            (rec.removedNodes.length > 0 || anyBaseMovedInBatch) &&
+                            (rec.removedNodes.length > 0 || anyConnectedBaseMovedInBatch) &&
                             isInDoc(rec.target)
                         ) {
-                            recordActiveLinks(true);
+                            recordActiveLinks(true, r);
                         }
                     }
                 }
@@ -667,7 +691,7 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
             childList: true,
             subtree: true,
             attributes: true,
-            attributeFilter: ['rel', 'href'],
+            attributeFilter: ['rel', 'href', 'target'],
             attributeOldValue: true,
         });
         addEv.call(document, 'DOMContentLoaded', flushAndScan, true);
