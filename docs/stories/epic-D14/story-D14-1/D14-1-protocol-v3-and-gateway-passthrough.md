@@ -34,7 +34,7 @@ So that Brain can drive Full-mode flows end to end behind the `full_v3` capabili
 - `BrainCellEndpoints.cs`: Map signed `/internal/brain/v1/triggers/fire`, `/internal/brain/v1/triggers/pending`, and `/internal/brain/v1/workflows/intervene`.
 
 ### Desktop (`Tam-ma/tamma-desktop`)
-- `crates/tamma-brain-client/src/protocol.rs`: Mirror every v3 DTO, route, capability, and redaction rule (`InterveneRequest.instruction` uses `scrub_answer`; `Debug` never prints `instruction` or `compiled_brief`).
+- `crates/tamma-brain-client/src/protocol.rs`: Mirror every v3 DTO, route, capability, and redaction rule (`InterveneRequest.instruction` uses `scrub_answer`; `Debug` never prints `instruction` or `compiled_brief`). Add optional top-level hygiene fields (`outcome`, `counts`, `rules_added`, `files_untracked`) to Desktop's `StepReceipt` (`protocol.rs:636-678`, populated for standalone `repo-hygiene` / `git-commit-push` receipts only), and normalize `HygieneReceipt.run_id` (`protocol.rs:548-568`) by stripping any leading `"wf-"` prefix before wire serialization so nested `StepReceipt.hygiene` always carries a bare 36-char canonical UUIDv7 matching TammaBrain's `RepoRunId` (`repo_hygiene.rs:219-232`).
 - `crates/tamma-brain-client/src/client.rs:827`: Accept `PROTOCOL_VERSION_V2 | PROTOCOL_VERSION_V3` with `run_context`; validate v3 `StartRunResponse` (`workflow_id`, `decision`, optional `directive`); negotiate v3 + `full_v3` capability behind rollout gate on `Engine::Full` while keeping `Engine::Lite` on v2.
 - `crates/tamma-brain-client/src/driver.rs:671`: Persist `resp.workflow_id` (resolved ID) instead of `req.workflow_id`, and handle `StartRunResponse.decision == Some(Decision::AwaitHuman(_))` cleanly on start.
 
@@ -54,7 +54,7 @@ Follow [Architecture §2](../../../architecture/FULL-MODE-BRAIN-DRIVEN.md#2-prot
 
 - **TammaBrain tests:** `token.rs` unit tests for `PLAINTEXT_VERSION_V5` (`FLAG_EXT_PROTOCOL_V3`, `FLAG_EXT_WAIT_ANSWER_STAYS_LOCAL`) round-trip across waits/children plus backward decode of v1..v4 tokens; `backend.rs` tests for v3 negotiation, resolved `workflow_id` sealing, preflight `AwaitHuman` on start, `directive_hash` sensitivity to v3 fields, and `/v1/triggers/*` + `/v1/workflows/intervene` passthrough; `passthrough.rs` and `schemas.rs` v3 fixtures.
 - **Elsa tests:** `BrainCellWireFormatTests` for every new C# DTO; `BrainCellProtocolVersionTests` verifying `"v3"` passes `BrainCellBridgeService`, `DesktopCyclePolicy.Initial`, `DesktopCodingPolicy.Initial`, `DesktopTriagePolicy.Initial`, and every `IsAtLeastV2` check without downgrading to `"v1"`; endpoint auth filter tests for the 3 new routes.
-- **Desktop tests:** `protocol.rs` scrubbing/redaction/Default tests; `client.rs` validation tests for `run_context` on v2 vs v3; `driver.rs` tests verifying resolved `workflow_id` persistence and preflight `AwaitHuman` handling on start.
+- **Desktop tests:** `protocol.rs` scrubbing/redaction/Default tests, plus round-trip tests verifying `HygieneReceipt` constructed with `"wf-<uuidv7>"` strips `"wf-"` to a bare 36-char UUIDv7 on wire serialization (matching TammaBrain `RepoRunId`) and optional top-level `StepReceipt.{outcome, counts, rules_added, files_untracked}` serialize only when set; `client.rs` validation tests for `run_context` on v2 vs v3; `driver.rs` tests verifying resolved `workflow_id` persistence and preflight `AwaitHuman` handling on start.
 
 ## Dependencies
 

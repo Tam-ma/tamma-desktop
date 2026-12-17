@@ -722,11 +722,24 @@ pub struct StepReceipt {
     pub done_checks: Option<Vec<DoneCheckFact>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub premerge_facts: Option<PreMergeFacts>,
+    /// Optional top-level hygiene fields added to Desktop's `StepReceipt` (`protocol.rs:636-678`,
+    /// mirroring `tamma-brain-protocol` and `BrainCellDtos.cs`), populated **only** for standalone
+    /// `repo-hygiene` / `git-commit-push` receipts (omitted on `new-project` and all other flows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counts: Option<HygieneCounts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_added: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_untracked: Option<u64>,
     /// Nested hygiene receipt for `new-project` hygiene stages (`hygiene_scan`, `hygiene_propose`,
     /// `hygiene_apply`). Top-level hygiene fields remain exclusive to standalone `repo-hygiene` /
     /// `git-commit-push` (`repo_hygiene.rs:314-319`); `new-project` leaves top-level hygiene fields
-    /// unset and sends `hygiene: Some(HygieneReceipt)` validated by `check_nested_hygiene` and
-    /// projected through `DesktopNewProjectPolicy.ReceiptJsonFor` → `RepoGitPolicy.ProjectHygieneReceipt` (§5).
+    /// unset and sends `hygiene: Some(HygieneReceipt)` with `run_id` normalized to a bare 36-char
+    /// UUIDv7 (stripping any `wf-` prefix before serialization to satisfy `RepoRunId`), validated
+    /// by `check_nested_hygiene` and projected through `DesktopNewProjectPolicy.ReceiptJsonFor` →
+    /// `RepoGitPolicy.ProjectHygieneReceipt` (§5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hygiene: Option<HygieneReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1181,9 +1194,11 @@ Because `protocol.rs:420, 577` strips any `notes` string outside the `receipt_re
    - **Nested `StepReceipt.hygiene` validation for `new-project` (`tamma-brain-protocol/src/repo_hygiene.rs:306-336`):** Keep rejecting top-level hygiene fields (`r.outcome`, `r.counts`, `r.rules_added`, `r.files_untracked`) on non-repo workflows (lines 314-319). Add **`check_nested_hygiene(workflow_id, stage_id, r)`** alongside `check_step_receipt`:
      - When `r.hygiene` is `Some(h)`: permit it **only** when `workflow_id == "new-project"` AND `stage_id` maps to a hygiene step (`"hygiene_scan"` → `RepoStepId::HygieneCheck`, `"hygiene_propose"` → `RepoStepId::Propose`, `"hygiene_apply"` → `RepoStepId::Apply`); reject on any other workflow or stage.
      - Enforce `h.workflow_id == RepoWorkflowId::RepoHygiene`, `h.step_id == mapped_step`, `RepoWorkflowId::RepoHygiene.accepts(mapped_step, h.outcome)` (including `RepoOutcome::ProposalChanged` for `RepoStepId::Apply`), all counts `<= MAX_HYGIENE_COUNT`, `deny_unknown_fields`, and absence of top-level hygiene fields.
-2. **Desktop (`crates/tamma-workflows/src/repo_hygiene.rs:469` & `brain_exec.rs`):**
+2. **Desktop (`crates/tamma-brain-client/src/protocol.rs:548-568, 636-678`, `crates/tamma-workflows/src/repo_hygiene.rs:469`, `brain_exec.rs`):**
+   - **Add optional top-level hygiene fields to Desktop's `StepReceipt` (`protocol.rs:636-678`):** Desktop's `StepReceipt` currently has none of `outcome`, `counts`, `rules_added`, or `files_untracked`. Add them as optional (`#[serde(default, skip_serializing_if = "Option::is_none")]`) fields mirroring `tamma-brain-protocol` and `BrainCellDtos.cs`, used **exclusively** for standalone `repo-hygiene` / `git-commit-push` receipts.
+   - **Normalize `HygieneReceipt.run_id` before serialization (`protocol.rs:548-568`):** Desktop's `HygieneReceipt` accepts `wf-<UUIDv7>` locally, whereas TammaBrain's `RepoRunId` (`tamma-brain-protocol/src/repo_hygiene.rs:219-232`) requires a bare 36-char canonical UUIDv7. Strip any leading `"wf-"` prefix (and validate canonical 36-char UUIDv7) in `HygieneReceipt::sanitize()` and via a wire serializer on `HygieneReceipt.run_id` before serialization so nested `StepReceipt.hygiene` always carries a bare UUIDv7 and deserializes cleanly into `RepoHygieneReceipt`.
    - On fingerprint mismatch, return `outcome: "proposal-changed"` with `ReceiptStatus::NeedsRevision`, never `outcome: "failed"`.
-   - On standalone `repo-hygiene` runs, populate top-level hygiene fields as today; on `new-project` hygiene stages (`hygiene_scan`, `hygiene_propose`, `hygiene_apply`), leave top-level hygiene fields unset and populate nested `StepReceipt.hygiene: Some(HygieneReceipt)`.
+   - On standalone `repo-hygiene` runs, populate the new optional top-level hygiene fields (`outcome`, `counts`, `rules_added`, `files_untracked`) and leave `hygiene: None`; on `new-project` hygiene stages (`hygiene_scan`, `hygiene_propose`, `hygiene_apply`), leave top-level hygiene fields `None` and populate nested `StepReceipt.hygiene: Some(HygieneReceipt)` (with normalized bare UUIDv7 `run_id`).
 3. **Brain / Elsa (`BrainCellBridgeService.cs:370`, `RepoGitPolicy.cs:113-177`, `DesktopNewProjectPolicy.cs`):**
    - Factor `RepoGitPolicy.ReceiptJsonFor` (`RepoGitPolicy.cs:113-143`) into a shared **`RepoGitPolicy.ProjectHygieneReceipt(string repoStep, ReceiptStatus status, ActionOutcome? actionOutcome, string? outcome, IDictionary<string, int>? counts, int? rulesAdded, int? filesUntracked)`**:
      - Match `(Apply, "proposal-changed") when status == ReceiptStatus.NeedsRevision => outcome` **before** the `_ when status != ReceiptStatus.Succeeded => "failed"` arm, and serialize `status = "needs_revision"` (not `"failed"` or `"succeeded"`) for `"proposal-changed"`.
