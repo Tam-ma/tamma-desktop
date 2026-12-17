@@ -168,26 +168,29 @@ pub struct DeclaredIconsSnapshot {
     pub urls: Vec<String>,
 }
 
-/// JavaScript expression reading both live `<link rel~="icon">` hrefs and any previously observed
-/// icon declarations captured by the document-start observer (so removing `<link>` or mutating
-/// `<base>` before collection never hides a declared icon).
+/// JavaScript expression reading `<link rel~="icon">` hrefs using native DOM prototype methods
+/// only (evaluated in an isolated world so page scripts or `<form><input name="matches">`
+/// DOM clobbering cannot interfere with or hide declared icons).
 pub const DECLARED_ICONS_JS: &str = r#"(() => {
-    const out = new Set();
-    const seen = window[Symbol.for('__tamma_declared_icons')];
-    if (seen && typeof seen[Symbol.iterator] === 'function') {
-        for (const u of seen) {
-            if (typeof u === 'string' && u.trim()) out.add(u.trim());
-        }
-    }
-    const links = document.querySelectorAll('link[rel~="icon" i]');
-    for (const el of links) {
-        const raw = el.getAttribute('href');
-        if (!raw || !raw.trim()) continue;
+    const out = [];
+    const seen = new Set();
+    const links = Document.prototype.querySelectorAll.call(document, 'link[rel~="icon" i]');
+    for (let i = 0; i < links.length; i++) {
+        const el = links[i];
+        if (!Element.prototype.matches.call(el, 'link[rel~="icon" i]')) continue;
+        const raw = Element.prototype.getAttribute.call(el, 'href');
+        if (!raw) continue;
+        const trimmed = String.prototype.trim.call(raw);
+        if (!trimmed) continue;
         try {
-            out.add(new URL(raw.trim(), document.baseURI).href);
+            const resolved = new URL(trimmed, document.baseURI).href;
+            if (!seen.has(resolved)) {
+                seen.add(resolved);
+                out.push(resolved);
+            }
         } catch (_) {}
     }
-    return Array.from(out);
+    return out;
 })()"#;
 
 /// One accessibility node from a page snapshot.

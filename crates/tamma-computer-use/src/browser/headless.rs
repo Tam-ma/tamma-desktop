@@ -345,52 +345,6 @@ impl Drop for ChromeProcessGuard {
     }
 }
 
-/// Installed on every new document via `Page.addScriptToEvaluateOnNewDocument` so `<link rel~="icon">`
-/// declarations are captured the moment they enter the DOM (before any script removes `<link>` or
-/// mutates `<base>`).
-const ICON_OBSERVER_INIT_JS: &str = r#"(() => {
-    const KEY = Symbol.for('__tamma_declared_icons');
-    const seen = window[KEY] instanceof Set ? window[KEY] : (window[KEY] = new Set());
-    const record = (el) => {
-        if (!el || el.nodeType !== 1) return;
-        if (el.matches && el.matches('link[rel~="icon" i]')) {
-            const raw = el.getAttribute('href');
-            if (raw && raw.trim()) {
-                try { seen.add(new URL(raw.trim(), document.baseURI).href); } catch (_) {}
-            }
-        }
-        if (el.querySelectorAll) {
-            for (const child of el.querySelectorAll('link[rel~="icon" i]')) {
-                const raw = child.getAttribute('href');
-                if (raw && raw.trim()) {
-                    try { seen.add(new URL(raw.trim(), document.baseURI).href); } catch (_) {}
-                }
-            }
-        }
-    };
-    const scan = () => {
-        if (!document || !document.querySelectorAll) return;
-        for (const el of document.querySelectorAll('link[rel~="icon" i]')) record(el);
-    };
-    scan();
-    try {
-        const mo = new MutationObserver((records) => {
-            for (const m of records) {
-                if (m.type === 'attributes') record(m.target);
-                for (const n of m.addedNodes) record(n);
-                for (const n of m.removedNodes) record(n);
-            }
-            scan();
-        });
-        mo.observe(document, {
-            childList: true,
-            subtree: true,
-            attributes: true,
-            attributeFilter: ['rel', 'href'],
-        });
-    } catch (_) {}
-})();"#;
-
 const MAX_TRACKED_ICON_LOADERS: usize = 32;
 
 #[derive(Debug, Clone)]
@@ -416,6 +370,7 @@ struct RequestMethodTracker {
     next_failed_seq: u64,
     recent_failed_responses: HashMap<String, FailedResponseInfo>,
     failed_order: VecDeque<(u64, String)>,
+    top_frame_id: Option<String>,
     current_loader_id: Option<String>,
     declared_icons_by_loader: HashMap<String, HashSet<String>>,
     declared_loader_order: VecDeque<String>,
@@ -848,6 +803,9 @@ impl TabSessionRef<'_> {
                 }
                 "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {
                     let mut changed = false;
+                    if let Some(fid) = non_empty_url(ev.params["frame"]["id"].as_str()) {
+                        self.request_methods.top_frame_id = Some(fid);
+                    }
                     if let Some(u) = ev.params["frame"]["url"].as_str() {
                         if u != *self.url {
                             *self.url = u.to_owned();
@@ -914,32 +872,79 @@ impl HeadlessTab {
         }
     }
 
-    /// Reads declared `<link rel~="icon">` URLs immediately when a candidate `/favicon.ico` 404
-    /// response arrives (without recursing into `drain_cdp`), caching the per-document union keyed
-    /// by the current `loader_id`.
-    fn snapshot_declared_icons_now(&mut self) {
-        let Some(loader_id) = self.process.request_methods.current_loader_id.clone() else {
-            return;
+    /// Evaluates [`DECLARED_ICONS_JS`] in a fresh isolated world for the top-level frame so page
+    /// scripts and DOM-clobbering elements (`<form><input name="matches">`) cannot break or hide
+    /// declared icon inspection, and nothing is ever installed in the page's main world.
+    fn eval_declared_icons_isolated(&mut self, timeout: Duration) -> Result<Vec<String>> {
+        let frame_id = match self.process.request_methods.top_frame_id.clone() {
+            Some(fid) => fid,
+            None => {
+                let tree = self.cdp.send_with_timeout(
+                    Some(&self.session_id),
+                    "Page.getFrameTree",
+                    json!({}),
+                    timeout,
+                )?;
+                let Some(fid) = non_empty_url(tree["frameTree"]["frame"]["id"].as_str()) else {
+                    return Err(CuError::internal("CDP Page.getFrameTree missing frame.id"));
+                };
+                self.process.request_methods.top_frame_id = Some(fid.clone());
+                fid
+            }
         };
-        let Ok(res) = self.cdp.send_with_timeout(
+        let world = self.cdp.send_with_timeout(
+            Some(&self.session_id),
+            "Page.createIsolatedWorld",
+            json!({
+                "frameId": frame_id,
+                "worldName": "tamma-icon-check",
+            }),
+            timeout,
+        )?;
+        let Some(context_id) = world.get("executionContextId").and_then(Value::as_i64) else {
+            return Err(CuError::internal(
+                "CDP Page.createIsolatedWorld missing executionContextId",
+            ));
+        };
+        let res = self.cdp.send_with_timeout(
             Some(&self.session_id),
             "Runtime.evaluate",
             json!({
                 "expression": DECLARED_ICONS_JS,
+                "contextId": context_id,
                 "returnByValue": true,
                 "awaitPromise": false,
             }),
-            Duration::from_millis(500),
-        ) else {
+            timeout,
+        )?;
+        if let Some(exc) = res.get("exceptionDetails") {
+            let msg = exc["exception"]["description"]
+                .as_str()
+                .or_else(|| exc["text"].as_str())
+                .unwrap_or("isolated declared icon evaluation failed");
+            return Err(CuError::internal(format!("headless eval error: {msg}")));
+        }
+        let Some(arr) = res["result"]["value"].as_array() else {
+            return Err(CuError::internal(
+                "declared icon inspection did not return a JSON array",
+            ));
+        };
+        Ok(arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Reads declared `<link rel~="icon">` URLs once in an isolated world when a candidate
+    /// `/favicon.ico` 404 response arrives (without recursing into `drain_cdp`), caching the
+    /// per-document union keyed by the current `loader_id`.
+    fn snapshot_declared_icons_now(&mut self) {
+        let Some(loader_id) = self.process.request_methods.current_loader_id.clone() else {
             return;
         };
-        if let Some(arr) = res["result"]["value"].as_array() {
-            let urls: Vec<String> = arr
-                .iter()
-                .filter_map(|v| v.as_str().map(str::trim))
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
+        if let Ok(urls) = self.eval_declared_icons_isolated(Duration::from_millis(500)) {
             self.process
                 .request_methods
                 .record_declared_icons(&loader_id, urls);
@@ -1373,13 +1378,6 @@ impl BrowserBackend for HeadlessChromiumBackend {
         cdp.send(Some(&session_id), "Runtime.enable", json!({}))?;
         cdp.send(Some(&session_id), "Log.enable", json!({}))?;
         cdp.send(Some(&session_id), "Network.enable", json!({}))?;
-        // Observe `<link rel~="icon">` declarations from document start so a `<link>` removed or
-        // `<base>` mutated before collection is still recorded as a declared icon.
-        let _ = cdp.send(
-            Some(&session_id),
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({"source": ICON_OBSERVER_INIT_JS}),
-        );
         cdp.send(
             Some(&session_id),
             "Emulation.setDeviceMetricsOverride",
@@ -1455,6 +1453,9 @@ impl BrowserBackend for HeadlessChromiumBackend {
                 return Err(CuError::unavailable(format!(
                     "navigation failed: {err_text}"
                 )));
+            }
+            if let Some(fid) = non_empty_url(nav.get("frameId").and_then(Value::as_str)) {
+                t.process.request_methods.top_frame_id = Some(fid);
             }
             // Same-document navigations (e.g. `#hash` fragment changes) omit `loaderId` in CDP
             // and never emit `Page.loadEventFired`; skip the full load wait when it is absent.
@@ -1764,18 +1765,8 @@ impl BrowserBackend for HeadlessChromiumBackend {
     fn declared_icon_urls(&self, tab: &str) -> Result<DeclaredIconsSnapshot> {
         self.with_tab(tab, |t| {
             t.drain_cdp();
-            let val = Self::eval_in_tab(t, DECLARED_ICONS_JS, false)?;
-            let Some(arr) = val.as_array() else {
-                return Err(CuError::internal(
-                    "declared icon inspection did not return a JSON array",
-                ));
-            };
-            let live: Vec<String> = arr
-                .iter()
-                .filter_map(|v| v.as_str().map(str::trim))
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
+            let live = t.eval_declared_icons_isolated(Duration::from_secs(5))?;
+            t.drain_cdp();
             let loader_id = t.process.request_methods.current_loader_id.clone();
             let urls = if let Some(ref lid) = loader_id {
                 t.process.request_methods.record_declared_icons(lid, live);

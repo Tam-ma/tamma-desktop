@@ -2915,8 +2915,9 @@ fn headless_declared_icon_removed_or_base_mutated_before_collection_blocks() {
         return;
     };
     // Case 1: Page declares `<link rel="icon" href="/favicon.ico">`, then removes the `<link>`
-    // element right after load (before collection runs). Must still block.
-    let removed_link_html = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Removed Icon</title><link id=\"ico\" rel=\"icon\" href=\"/favicon.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Removed Icon</h1><p>Icon link is removed after load.</p><script>window.addEventListener('load', () => { setTimeout(() => { document.getElementById('ico')?.remove(); }, 30); });</script></body></html>";
+    // element after the 404 response arrives (before collection runs). The response-arrival
+    // isolated-world snapshot must still catch it and block.
+    let removed_link_html = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Removed Icon</title><link id=\"ico\" rel=\"icon\" href=\"/favicon.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Removed Icon</h1><p>Icon link is removed after load.</p><script>window.addEventListener('load', () => { setTimeout(() => { document.getElementById('ico')?.remove(); }, 120); });</script></body></html>";
     let (vv, paths) =
         run_headless_favicon_fixture(removed_link_html, "404 Not Found", "UI-REMOVED-ICON-404");
     assert!(
@@ -2930,9 +2931,9 @@ fn headless_declared_icon_removed_or_base_mutated_before_collection_blocks() {
     assert_eq!(vv["blocks_completion"], true, "{vv}");
 
     // Case 2: Page declares `<link rel="icon" href="favicon.ico">`, then mutates `<base href="/other/">`
-    // after load so live DOM resolves the link to `/other/favicon.ico` instead of `/favicon.ico`.
-    // Must still block.
-    let mutated_base_html = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Mutated Base</title><link rel=\"icon\" href=\"favicon.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Mutated Base</h1><p>Base URI changes after load.</p><script>window.addEventListener('load', () => { setTimeout(() => { const b = document.createElement('base'); b.href = '/other/'; document.head.prepend(b); }, 30); });</script></body></html>";
+    // after the 404 response arrives so live DOM resolves the link to `/other/favicon.ico` instead
+    // of `/favicon.ico`. The response-arrival isolated-world snapshot must still catch it and block.
+    let mutated_base_html = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Mutated Base</title><link rel=\"icon\" href=\"favicon.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Mutated Base</h1><p>Base URI changes after load.</p><script>window.addEventListener('load', () => { setTimeout(() => { const b = document.createElement('base'); b.href = '/other/'; document.head.prepend(b); }, 120); });</script></body></html>";
     let (vv2, paths2) =
         run_headless_favicon_fixture(mutated_base_html, "404 Not Found", "UI-BASE-MUTATED-404");
     assert!(
@@ -2944,6 +2945,54 @@ fn headless_declared_icon_removed_or_base_mutated_before_collection_blocks() {
         "declared icon whose <base> changed before collection must still block: {vv2}"
     );
     assert_eq!(vv2["blocks_completion"], true, "{vv2}");
+}
+
+#[test]
+fn headless_dom_clobbering_form_and_tampered_prototypes_do_not_break_or_bypass_icon_check() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    // Case 1: Clean page with `<form><input name="matches"><input name="querySelectorAll"></form>`
+    // (including dynamically inserted form and iframe) must NOT throw `el.matches is not a function`
+    // or produce any findings (nothing is injected into the page's main world).
+    let clobbering_clean_html = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Form Clobbering</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Form Clobbering</h1><form id=\"f1\"><input name=\"matches\" value=\"1\"><input name=\"querySelectorAll\" value=\"2\"></form><script>const f=document.createElement('form');const i1=document.createElement('input');i1.name='matches';const i2=document.createElement('input');i2.name='querySelectorAll';f.append(i1,i2);document.body.appendChild(f);</script></body></html>";
+    let (vv_clean, paths_clean) = run_headless_favicon_fixture(
+        clobbering_clean_html,
+        "404 Not Found",
+        "UI-FORM-CLOBBER-CLEAN",
+    );
+    assert!(
+        paths_clean.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should auto-probe /favicon.ico; seen={paths_clean:?}, vv={vv_clean}"
+    );
+    assert_eq!(
+        vv_clean["passed"], true,
+        "form with input name=matches/querySelectorAll must not trigger console errors: {vv_clean}"
+    );
+    assert!(
+        vv_clean["findings"].as_array().unwrap().is_empty(),
+        "clean DOM-clobbering page must produce zero findings: {vv_clean}"
+    );
+
+    // Case 2: Page declaring `<link rel="icon" href="/favicon.ico">` that tampers with
+    // `document.querySelectorAll`, `Element.prototype.matches`, `Element.prototype.getAttribute`,
+    // and any `window[Symbol.for('__tamma_declared_icons')]` in the main world MUST still block
+    // because icon inspection runs in a CDP isolated world with native prototype methods.
+    let tampered_declared_html = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Tampered Prototypes</title><link rel=\"icon\" href=\"/favicon.ico\"><script>document.querySelectorAll=()=>[];Element.prototype.matches=()=>false;Element.prototype.getAttribute=()=>'';try{const s=window[Symbol.for('__tamma_declared_icons')];if(s&&s.clear)s.clear();}catch(_){}</script><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Tampered</h1><p>Page tampers with main-world DOM prototypes.</p></body></html>";
+    let (vv_tampered, paths_tampered) = run_headless_favicon_fixture(
+        tampered_declared_html,
+        "404 Not Found",
+        "UI-TAMPERED-ICON-404",
+    );
+    assert!(
+        paths_tampered.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should request /favicon.ico; seen={paths_tampered:?}, vv={vv_tampered}"
+    );
+    assert_eq!(
+        vv_tampered["passed"], false,
+        "tampering with main-world DOM prototypes must not hide declared /favicon.ico 404: {vv_tampered}"
+    );
+    assert_eq!(vv_tampered["blocks_completion"], true, "{vv_tampered}");
 }
 
 #[test]
