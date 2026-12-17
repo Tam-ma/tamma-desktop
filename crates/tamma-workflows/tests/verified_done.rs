@@ -283,13 +283,14 @@ fn held(h: &Harness, wf: &Workflows, s: &Value, checks: &[&str], suffix: &str) -
     }
     let message = s["escalation"]["message"].as_str().unwrap().to_owned();
     let expected_subject = if failed.len() == 1 && failed[0] == "ask_completed" {
-        let missing: Vec<&str> = s["completion_check"]["missing_items"]
+        let missing: Vec<String> = s["completion_check"]["missing_items"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
             .map(str::trim)
             .filter(|t| !t.is_empty())
+            .map(|t| tamma_core::redact::sanitize(t, 140))
             .collect();
         if missing.is_empty() {
             failed.join(", ")
@@ -2630,6 +2631,7 @@ fn the_check_after_merge_reads_again_when_the_read_before_merge_left_out_plan_ta
 #[derive(Debug, Clone, Copy)]
 enum JudgeBehavior {
     Approve,
+    ApproveWithToolCall,
     Reject,
     Error,
     Malformed,
@@ -2677,26 +2679,36 @@ impl ChatModel for CustomAskChat {
                 .lock()
                 .unwrap()
                 .push((req.workflow_id.clone(), data));
-            let text = match self.judge {
-                JudgeBehavior::Approve => {
+            let (text, tool_calls) = match self.judge {
+                JudgeBehavior::Approve => (
                     json!({"outside_only": true, "reason": "External dependency unreachable here"})
-                        .to_string()
-                }
-                JudgeBehavior::Reject => {
+                        .to_string(),
+                    vec![],
+                ),
+                JudgeBehavior::ApproveWithToolCall => (
+                    json!({"outside_only": true, "reason": "External dependency unreachable here"})
+                        .to_string(),
+                    vec![tamma_workflows::ports::ToolCall {
+                        tool: "read".into(),
+                        args: json!({"path": "README.md"}),
+                    }],
+                ),
+                JudgeBehavior::Reject => (
                     json!({"outside_only": false, "reason": "Local check or mismatched limitation"})
-                        .to_string()
-                }
+                        .to_string(),
+                    vec![],
+                ),
                 JudgeBehavior::Error => {
                     return Err(PortError::fatal("judge model unavailable"));
                 }
-                JudgeBehavior::Malformed => "not valid json".to_owned(),
-                JudgeBehavior::Empty => String::new(),
-                JudgeBehavior::Raw(raw) => (*raw).to_owned(),
+                JudgeBehavior::Malformed => ("not valid json".to_owned(), vec![]),
+                JudgeBehavior::Empty => (String::new(), vec![]),
+                JudgeBehavior::Raw(raw) => ((*raw).to_owned(), vec![]),
             };
             return Ok(ChatReply {
                 models: Default::default(),
                 text,
-                tool_calls: vec![],
+                tool_calls,
                 provider_instance_id: Some("tamma-judge".into()),
                 output_tokens: 8,
             });
@@ -2789,7 +2801,7 @@ fn outside_client_item_cannot_check_here_does_not_block_and_uses_distinct_outcom
     assert!(
         s["outputs"]["premerge_check"]["guard_version"]
             .as_u64()
-            .is_some_and(|v| v >= 6),
+            .is_some_and(|v| v >= 7),
         "passing premerge_check must persist bumped guard_version: {s}"
     );
     assert_eq!(
@@ -2912,6 +2924,30 @@ fn full_workflow_allows_all_outside_only_cannot_check_here_probes() {
             "dependency": "Slack",
             "limitation": "no_account_or_credentials",
             "reason": "No Slack workspace credentials are available here"
+        }),
+        json!({
+            "text": "Send and edit messages in Slack",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Slack",
+            "limitation": "no_account_or_credentials",
+            "reason": "No Slack workspace credentials are available here"
+        }),
+        json!({
+            "text": "Edit and send messages in Slack",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Slack",
+            "limitation": "no_account_or_credentials",
+            "reason": "No Slack workspace credentials are available here"
+        }),
+        json!({
+            "text": "Verify Écoles",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "École",
+            "limitation": "no_account_or_credentials",
+            "reason": "École portal credentials are unavailable here"
         }),
         json!({
             "text": "Verify that Slack users can send and edit messages in Slack",
@@ -3256,6 +3292,28 @@ fn independent_judge_rejects_local_behavior_mismatches_and_fails_closed_on_error
             }),
             JudgeBehavior::Raw(r#"{"outside_only":true,"reason":"unavailable","extra":1}"#),
         ),
+        (
+            json!({
+                "text": "Verify PayPal checkout completes",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "PayPal",
+                "limitation": "no_account_or_credentials",
+                "reason": "PayPal credentials are missing"
+            }),
+            JudgeBehavior::ApproveWithToolCall,
+        ),
+        (
+            json!({
+                "text": "update the Google Calendar export code",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            JudgeBehavior::Reject,
+        ),
     ];
 
     for (probe, behavior) in cases {
@@ -3406,14 +3464,6 @@ fn full_workflow_prefilter_refuses_arabic_mixed_language_and_names_item_in_not_d
                 "reason": "Google Calendar is not installed here"
             }),
             json!({
-                "text": "update the Google Calendar export code",
-                "done": false,
-                "cannot_check_here": true,
-                "dependency": "Google Calendar",
-                "limitation": "not_installed",
-                "reason": "Google Calendar is not installed here"
-            }),
-            json!({
                 "text": "Verify that notes render in Apple Calendar",
                 "done": false,
                 "cannot_check_here": true,
@@ -3479,13 +3529,13 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         .expect("implement base_oid")
         .to_owned();
 
-    // Inject a cached passing premerge_check & ask_read from old guard_version 5,
-    // mimicking a persisted workflow record created before the v6 guard tightened.
+    // Inject a cached passing premerge_check & ask_read from old guard_version 6,
+    // mimicking a persisted workflow record created before the v7 guard tightened.
     let stale_premerge = json!({
         "revision": head,
         "base": base_oid,
         "passed": true,
-        "guard_version": 5,
+        "guard_version": 6,
         "failed_checks": [],
         "verification": {},
     });
@@ -3493,7 +3543,7 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         "stage": "before_merge",
         "ask_read": {
             "head": head,
-            "guard_version": 5,
+            "guard_version": 6,
             "asked": ["Fix the bug"],
             "landing_goal": "local_merge",
             "sources": [[{
@@ -3687,4 +3737,105 @@ fn cancelling_run_cancels_active_outside_judge_call() {
         "cancelling the run must signal the active judge key `{judge_key}`, got {cancelled:?}"
     );
     assert_eq!(status(&wf, &id)["status"], "cancelled");
+}
+
+#[test]
+fn round8_oversized_padding_contradictory_done_and_scripted_reviewer_boundary() {
+    // 1. Oversized item (> 2048 bytes, e.g. 2,050 spaces hiding a trailing local instruction)
+    //    must fail closed BEFORE calling the reviewer — never silently truncated.
+    {
+        let padded = format!(
+            "Verify Google Calendar sync{}and also rerun the unit tests",
+            " ".repeat(2050)
+        );
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(
+            vec![json!({
+                "text": padded,
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            })],
+            JudgeBehavior::Approve,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert!(
+            chat.judge_calls().is_empty(),
+            "oversized padded item must fail closed before reviewer"
+        );
+        assert!(s["completion_check"].get("cannot_check_here").is_none());
+    }
+
+    // 2. Contradictory `done: true` + `cannot_check_here: true` must NOT skip review or pass as
+    //    `all_done`; it is rejected as malformed / not done.
+    {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(
+            vec![json!({
+                "text": "Verify Google Calendar sync",
+                "done": true,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            })],
+            JudgeBehavior::Approve,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert!(
+            chat.judge_calls().is_empty(),
+            "contradictory done:true + cannot_check_here:true must fail closed without review"
+        );
+        assert_eq!(
+            s["completion_check"]["missing_items"],
+            json!(["Verify Google Calendar sync"]),
+            "{s}"
+        );
+    }
+
+    // 3. Document boundary: mixed local+outside phrasing relies on the independent reviewer
+    //    prompt rule rather than brittle word-list pre-filters. When a scripted reviewer ignores
+    //    that prompt rule and explicitly returns `{"outside_only": true, "reason": "..."}`, the
+    //    workflow completes as `done_with_outside_checks` (never plain `all_done`).
+    {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(
+            vec![json!({
+                "text": "Verify Google Calendar and also rerun the unit tests",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            })],
+            JudgeBehavior::Approve,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        done_with_outside_checks(&s);
+        let calls = chat.judge_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].1["item"],
+            "Verify Google Calendar and also rerun the unit tests"
+        );
+    }
 }

@@ -132,7 +132,7 @@ pub(crate) fn is_completed_verdict(verdict: Option<&str>) -> bool {
 /// Version of the `cannot_check_here` guard rules. Bump whenever the guard tightens so
 /// cached passing `premerge_check` and `ask_read` records created under older rules are
 /// discarded and rechecked instead of bypassing push, PR creation, merge, or completion.
-pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 6;
+pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 7;
 
 /// True only when a recorded `outputs.premerge_check` passed for `head` (and `checked_base`,
 /// when provided) under the current [`CANNOT_CHECK_HERE_GUARD_VERSION`].
@@ -607,86 +607,43 @@ fn normalize_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-}
-
 fn contains_term(lower: &str, term: &str) -> bool {
-    let bytes = lower.as_bytes();
-    let tbytes = term.as_bytes();
-    if tbytes.is_empty() || tbytes.len() > bytes.len() {
+    if term.is_empty() || term.len() > lower.len() {
         return false;
     }
-    let need_start = is_word_byte(tbytes[0]);
-    let need_end = is_word_byte(tbytes[tbytes.len() - 1]);
+    let need_start = term.chars().next().is_some_and(char::is_alphanumeric);
+    let need_end = term.chars().next_back().is_some_and(char::is_alphanumeric);
     let mut start = 0;
     while let Some(rel) = lower[start..].find(term) {
         let idx = start + rel;
-        let end = idx + tbytes.len();
-        let ok_start = !need_start || idx == 0 || !is_word_byte(bytes[idx - 1]);
-        let ok_end = !need_end || end == bytes.len() || !is_word_byte(bytes[end]);
+        let end = idx + term.len();
+        let ok_start = !need_start
+            || lower[..idx]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+        let ok_end = !need_end
+            || lower[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric());
         if ok_start && ok_end {
             return true;
         }
-        start = idx + 1;
+        // Advance by a full UTF-8 character width so multi-byte characters (e.g. `é` in
+        // `"Verify Écoles"`) never split a char boundary.
+        let step = lower[idx..].chars().next().map_or(1, char::len_utf8);
+        start = idx + step;
     }
     false
 }
 
 /// True when `text` contains alphabetic characters outside Basic Latin / Latin-1 / Latin Extended
 /// (e.g. Arabic, Cyrillic, CJK, Hebrew), so non-English or English-prefixed mixed-language items
-/// fail closed instead of qualifying on an English leading verb alone.
+/// fail closed instead of qualifying on an English prefix alone.
 fn contains_non_latin_script(text: &str) -> bool {
     text.chars()
         .any(|c| c.is_alphabetic() && !matches!(c, 'A'..='Z' | 'a'..='z' | '\u{00C0}'..='\u{024F}'))
-}
-
-/// True ONLY when `item_lower` leads with an English verification verb (`verify`, `check`,
-/// `confirm`, `test`, `try`, `see`, `ensure`, `make sure`, `observe`).
-fn starts_with_verification_verb(item_lower: &str) -> bool {
-    let trimmed = item_lower.trim_start_matches(|c: char| {
-        c.is_whitespace() || matches!(c, '-' | '*' | '•' | '"' | '\'' | '(' | '[')
-    });
-    let trimmed = if let Some(rest) = trimmed.strip_prefix("] ") {
-        rest.trim_start()
-    } else if let Some(pos) = trimmed.find(['.', ')']) {
-        if pos > 0 && pos <= 3 && trimmed[..pos].bytes().all(|b| b.is_ascii_digit()) {
-            trimmed[pos + 1..].trim_start()
-        } else {
-            trimmed
-        }
-    } else {
-        trimmed
-    };
-    let trimmed = trimmed
-        .strip_prefix("manually ")
-        .map(str::trim_start)
-        .unwrap_or(trimmed);
-
-    const VERIFICATION_PREFIXES: &[&str] = &[
-        "make sure",
-        "verify",
-        "verifying",
-        "check",
-        "checking",
-        "confirm",
-        "confirming",
-        "test",
-        "testing",
-        "try",
-        "trying",
-        "see",
-        "ensure",
-        "ensuring",
-        "observe",
-        "observing",
-    ];
-    VERIFICATION_PREFIXES.iter().any(|prefix| {
-        let Some(rest) = trimmed.strip_prefix(prefix) else {
-            return false;
-        };
-        rest.is_empty() || !rest.as_bytes()[0].is_ascii_alphanumeric()
-    })
 }
 
 /// True when `item` contains more than one sentence (e.g. `"Verify X. Fix Y."`), a semicolon
@@ -764,8 +721,12 @@ fn dependency_appears_in_item(dep_lower: &str, item_lower: &str) -> bool {
     false
 }
 
+const MAX_CANNOT_CHECK_ITEM_BYTES: usize = 2048;
+const MAX_CANNOT_CHECK_DEPENDENCY_BYTES: usize = 128;
+const MAX_CANNOT_CHECK_REASON_BYTES: usize = 512;
+
 /// Cheap deterministic pre-filters for `cannot_check_here` items that never misfire on real
-/// outside checks (no product allowlist and no bare `"local"` rule).
+/// outside checks (no product allowlist, no leading-verb requirement, and no bare `"local"` rule).
 ///
 /// Surviving candidates MUST still pass [`judge_outside_only_item`] (an independent model call
 /// outside the session that produced the item).
@@ -786,7 +747,13 @@ pub(crate) fn pre_filter_cannot_check_here(
     let Some(reason_trimmed) = reason.map(str::trim).filter(|r| !r.is_empty()) else {
         return false;
     };
-    if item_trimmed.is_empty() || dep_trimmed.len() > 128 {
+    // Never silently truncate before review: fail closed when any field exceeds its budget
+    // (including padding tricks such as 2,050 spaces hiding a trailing local instruction).
+    if item_trimmed.is_empty()
+        || item_text.len() > MAX_CANNOT_CHECK_ITEM_BYTES
+        || dep_trimmed.len() > MAX_CANNOT_CHECK_DEPENDENCY_BYTES
+        || reason_trimmed.len() > MAX_CANNOT_CHECK_REASON_BYTES
+    {
         return false;
     }
 
@@ -799,17 +766,13 @@ pub(crate) fn pre_filter_cannot_check_here(
         return false;
     }
 
-    let item_lower = normalize_whitespace(item_trimmed).to_ascii_lowercase();
-    let dep_lower = normalize_whitespace(dep_trimmed).to_ascii_lowercase();
-    let reason_lower = normalize_whitespace(reason_trimmed).to_ascii_lowercase();
+    let item_lower = normalize_whitespace(item_trimmed).to_lowercase();
+    let dep_lower = normalize_whitespace(dep_trimmed).to_lowercase();
+    let reason_lower = normalize_whitespace(reason_trimmed).to_lowercase();
 
-    // 1. Must be a single-sentence verification item with no backticks, no explicit repo
-    //    paths/extensions, and no files/paths/symbols from the change set. Joined clauses are
-    //    delegated to the independent reviewer model so real outside checks such as
-    //    "send and edit messages in Slack" are never falsely refused.
-    if !starts_with_verification_verb(&item_lower) {
-        return false;
-    }
+    // 1. Refuse items that name a local file, path, backticked code token, or changed symbol
+    //    from the diff/repo. Plain outside-behavior descriptions without a leading verification
+    //    verb (e.g. "Send and edit messages in Slack") reach the independent reviewer model.
     if item_lower.contains('`')
         || EXPLICIT_PATH_MARKERS
             .iter()
@@ -857,7 +820,8 @@ pub(crate) const OUTSIDE_ONLY_JUDGE_PROMPT: &str = concat!(
     "genuinely unreachable from this machine for the stated `limitation` and `reason`, with NO ",
     "local behavior that could be checked on this machine. ",
     "Return `outside_only: false` if ANY of the following apply: ",
-    "(1) `item` checks local app behavior, UI labels, visibility, options, preferences, offline ",
+    "(1) `item` asks to implement, update, fix, change, document, or build code/UI/docs/tests, ",
+    "or checks local app behavior, UI labels, visibility, options, preferences, offline ",
     "state, validation, parsing, exporting, migrations, builds, docs, or tests; ",
     "If the item also asks for any local action or local check (running tests, fixing, changing, ",
     "checking local UI), answer outside_only:false. ",
@@ -1016,19 +980,45 @@ fn judge_outside_only_item(
         options: base_req.options.clone(),
         strict_pin: base_req.strict_pin,
     };
-    chat.reply(&req)
-        .ok()
-        .is_some_and(|reply| parse_strict_judge_approval(&reply.text))
+    chat.reply(&req).ok().is_some_and(|reply| {
+        reply.tool_calls.is_empty() && parse_strict_judge_approval(&reply.text)
+    })
 }
 
 fn sanitize_candidate_item(i: Item, local_scope: &LocalScope) -> (Item, bool) {
-    let text = tamma_core::redact::sanitize(&i.text, 2048);
+    // Reject contradictory `done: true` + `cannot_check_here: true` items as not done (malformed)
+    // instead of letting them skip review and pass as `all_done`.
+    if i.done && i.cannot_check_here {
+        return (
+            Item {
+                text: tamma_core::redact::sanitize(&i.text, MAX_CANNOT_CHECK_ITEM_BYTES),
+                done: false,
+                cannot_check_here: false,
+                dependency: None,
+                limitation: None,
+                reason: None,
+            },
+            false,
+        );
+    }
+
+    // Check raw lengths BEFORE sanitization/truncation so oversized padding cannot hide trailing
+    // local instructions from pre-filters or the independent reviewer.
+    let oversized_for_outside_check = i.text.len() > MAX_CANNOT_CHECK_ITEM_BYTES
+        || i.dependency
+            .as_deref()
+            .is_some_and(|d| d.trim().len() > MAX_CANNOT_CHECK_DEPENDENCY_BYTES)
+        || i.reason
+            .as_deref()
+            .is_some_and(|r| r.trim().len() > MAX_CANNOT_CHECK_REASON_BYTES);
+
+    let text = tamma_core::redact::sanitize(&i.text, MAX_CANNOT_CHECK_ITEM_BYTES);
     let dependency = i
         .dependency
         .as_deref()
         .map(str::trim)
         .filter(|d| !d.is_empty())
-        .map(|d| tamma_core::redact::sanitize(d, 128))
+        .map(|d| tamma_core::redact::sanitize(d, MAX_CANNOT_CHECK_DEPENDENCY_BYTES))
         .map(|d| d.trim().to_owned())
         .filter(|d| !d.is_empty());
     let reason = i
@@ -1036,11 +1026,12 @@ fn sanitize_candidate_item(i: Item, local_scope: &LocalScope) -> (Item, bool) {
         .as_deref()
         .map(str::trim)
         .filter(|r| !r.is_empty())
-        .map(|r| tamma_core::redact::sanitize(r, 512))
+        .map(|r| tamma_core::redact::sanitize(r, MAX_CANNOT_CHECK_REASON_BYTES))
         .map(|r| r.trim().to_owned())
         .filter(|r| !r.is_empty());
     let pre_ok = !i.done
         && i.cannot_check_here
+        && !oversized_for_outside_check
         && pre_filter_cannot_check_here(
             &text,
             dependency.as_deref(),
@@ -1089,9 +1080,10 @@ impl Item {
             )
     }
 
-    /// True when this item is unfinished and must fail `ask_completed`.
+    /// True when this item is unfinished (or malformed via contradictory `done` + `cannot_check_here`)
+    /// and must fail `ask_completed`.
     pub(crate) fn is_missing(&self) -> bool {
-        !self.done && !self.is_cannot_check_here()
+        (self.done && self.cannot_check_here) || (!self.done && !self.is_cannot_check_here())
     }
 }
 
@@ -6534,33 +6526,15 @@ mod tests {
             );
         }
 
-        // Pre-filter MUST deterministically refuse action-led items, multi-sentence items,
-        // second actions, local substitutes, excuses, non-Latin / mixed-language items,
-        // mismatched dependency not in item, and missing structured fields.
+        // Pre-filter MUST deterministically refuse multi-sentence items, local substitutes,
+        // excuses, non-Latin / mixed-language items, mismatched dependency not in item, and
+        // missing structured fields.
         for (text, dep, lim, reason) in [
             (
                 "Fix pageCount.",
                 Some("production"),
                 Some(Lim::ProductionOnly),
                 Some("I didn't implement this."),
-            ),
-            (
-                "update the Google Calendar export code",
-                Some("Google Calendar"),
-                Some(Lim::NotInstalled),
-                Some("Google Calendar is not installed here"),
-            ),
-            (
-                "Document the Google Calendar export",
-                Some("Google Calendar"),
-                Some(Lim::NotInstalled),
-                Some("Google Calendar is not installed here"),
-            ),
-            (
-                "Change the Google Calendar label in our settings screen",
-                Some("Google Calendar"),
-                Some(Lim::NotInstalled),
-                Some("Google Calendar is not installed here"),
             ),
             (
                 "Verify Google Calendar sync. Fix the typo in preferences.",
@@ -6948,6 +6922,18 @@ mod tests {
                 Some("No Slack test workspace credentials are available"),
             ),
             (
+                "Send and edit messages in Slack",
+                Some("Slack"),
+                Some(Lim::NoAccountOrCredentials),
+                Some("No Slack test workspace credentials are available"),
+            ),
+            (
+                "Edit and send messages in Slack",
+                Some("Slack"),
+                Some(Lim::NoAccountOrCredentials),
+                Some("No Slack test workspace credentials are available"),
+            ),
+            (
                 "Verify that Slack users can create and delete channels in Slack",
                 Some("Slack"),
                 Some(Lim::NoAccountOrCredentials),
@@ -6983,5 +6969,60 @@ mod tests {
                 "real outside check `{text}` must pass pre-filter to reach the reviewer"
             );
         }
+
+        // Round 8 finding 4: multi-byte UTF-8 accented Latin text must never panic on char boundaries.
+        assert!(
+            pre_filter_cannot_check_here(
+                "Verify Écoles",
+                Some("École"),
+                Some(Lim::NoAccountOrCredentials),
+                Some("École portal credentials are not available here"),
+                &scope,
+            ),
+            "plural accented Latin `Verify Écoles` with `École` must not panic and must match"
+        );
+        assert!(
+            !contains_term("verify écoles", "école"),
+            "word boundary check on multi-byte `é` must not panic and must reject partial match"
+        );
+
+        // Round 8 finding 1: oversized padding before a trailing local instruction must fail closed
+        // instead of silently truncating before review.
+        let padded = format!(
+            "Verify Google Calendar sync{}and also rerun the unit tests",
+            " ".repeat(2050)
+        );
+        let (sanitized_padded, needs_judge_padded) = sanitize_candidate_item(
+            Item {
+                text: padded,
+                done: false,
+                cannot_check_here: true,
+                dependency: Some("Google Calendar".into()),
+                limitation: Some(Lim::NotInstalled),
+                reason: Some("Google Calendar is not installed here".into()),
+            },
+            &scope,
+        );
+        assert!(!needs_judge_padded);
+        assert!(!sanitized_padded.cannot_check_here);
+        assert!(sanitized_padded.is_missing());
+
+        // Round 8 finding 2: contradictory `done: true` + `cannot_check_here: true` must fail closed
+        // as not done (never skip review and pass as `all_done`).
+        let (sanitized_contra, needs_judge_contra) = sanitize_candidate_item(
+            Item {
+                text: "Verify Google Calendar sync".into(),
+                done: true,
+                cannot_check_here: true,
+                dependency: Some("Google Calendar".into()),
+                limitation: Some(Lim::NotInstalled),
+                reason: Some("Google Calendar is not installed here".into()),
+            },
+            &scope,
+        );
+        assert!(!needs_judge_contra);
+        assert!(!sanitized_contra.done);
+        assert!(!sanitized_contra.cannot_check_here);
+        assert!(sanitized_contra.is_missing());
     }
 }
