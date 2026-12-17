@@ -1165,14 +1165,17 @@ flowchart TD
     REPORT --> DONE(["Complete"])
 ```
 
-### Proposal Fingerprint Invariant (`repo_hygiene.rs:446-470`, `protocol.rs:506`, `RepoGitPolicy.cs:150-177`)
+### Proposal Fingerprint Invariant (`repo_hygiene.rs:446-470`, `protocol.rs:506`, `RepoGitPolicy.cs:113-177`)
 
 Every mutation path inside the `repo-hygiene` step—**including `secret-staged` and `secret-tracked` fixes**—MUST pass through `HygieneAction(Propose)` → `AwaitHuman` approval (recording `approved_fingerprint` locally in `repo_hygiene_proposals`) → `HygieneAction(Apply)`. Before modifying `.gitignore` or untracking files, `hygiene_apply` recomputes `fingerprint(&git, &repo, &row.proposal)` on disk.
 
-Because `protocol.rs:420, 577` strips any `notes` string outside the `receipt_reason` allowlist and `RepoGitPolicy.ReadReceipt` (`RepoGitPolicy.cs:150-177`) reads only `outcome` + `counts`, a stale-approval mismatch uses a **closed hygiene step outcome `"proposal-changed"`** across all 3 repos:
-1. **Desktop (`crates/tamma-brain-client/src/protocol.rs:506`) & TammaBrain (`crates/tamma-brain-protocol/src/repo_hygiene.rs`):** Add `"proposal-changed"` to `HYGIENE_STEPS` for `("repo-hygiene", "apply", &["applied", "skipped", "proposal-changed", "failed"])` (automatically allowlisting it in `receipt_reason()` and `HygieneReceipt::sanitize()`) and update `docs/spec/REPO-HYGIENE-CONTRACT.md`.
-2. **Desktop (`crates/tamma-workflows/src/repo_hygiene.rs:469`):** On fingerprint mismatch, return `outcome: "proposal-changed"` (with `ReceiptStatus::NeedsRevision`), never `outcome: "failed"`.
-3. **Brain / Elsa (`Tamma.ElsaServer/BrainCell/RepoGitPolicy.cs:150-177`):** Update `ReadReceipt` so `outcome == "proposal-changed"` with `status == "needs_revision"` is preserved (never coerced to `"failed"`), and update `Advance` / `DesktopNewProjectPolicy` to distinguish `"proposal-changed"` (loop cleanly back to `HygieneAction(Propose)`) from `"failed"` (escalate/fail).
+Because `protocol.rs:420, 577` strips any `notes` string outside the `receipt_reason` allowlist, `BrainCellBridgeService.cs:370` projects repo receipts through `RepoGitPolicy.ReceiptJsonFor` (`RepoGitPolicy.cs:113-143`) **before** `ReadReceipt`, and `ReceiptJsonFor` currently coerces `ReceiptStatus.NeedsRevision` to `"failed"`, a stale-approval mismatch uses a **closed hygiene apply outcome `"proposal-changed"`** across all 3 repos:
+1. **Desktop (`crates/tamma-brain-client/src/protocol.rs:506`) & TammaBrain (`crates/tamma-brain-protocol/src/repo_hygiene.rs`):** Add `"proposal-changed"` to `HYGIENE_STEPS` for `("repo-hygiene", "apply", &["applied", "skipped", "proposal-changed", "failed"])` (automatically allowlisting it in `receipt_reason()` and `HygieneReceipt::sanitize()`), add **`RepoOutcome::ProposalChanged`** and include it in **`RepoStepId::Apply.outcomes()`** in `tamma-brain-protocol/src/repo_hygiene.rs`, and update `docs/spec/REPO-HYGIENE-CONTRACT.md`.
+2. **Desktop (`crates/tamma-workflows/src/repo_hygiene.rs:469`):** On fingerprint mismatch, return `outcome: "proposal-changed"` with `ReceiptStatus::NeedsRevision`, never `outcome: "failed"`.
+3. **Brain / Elsa (`Tamma.ElsaServer/BrainCell/RepoGitPolicy.cs:113-177`, called from `BrainCellBridgeService.cs:370`):**
+   - In **`RepoGitPolicy.ReceiptJsonFor` (`RepoGitPolicy.cs:113-143`)**: match `(Apply, "proposal-changed") when receipt.Status == ReceiptStatus.NeedsRevision => receipt.Outcome` **before** the `_ when receipt.Status != ReceiptStatus.Succeeded => "failed"` arm, and serialize `status = "needs_revision"` (not `"failed"` or `"succeeded"`) for `"proposal-changed"`.
+   - In **`RepoGitPolicy.ReadReceipt` (`RepoGitPolicy.cs:150-177`)**: preserve `outcome == "proposal-changed"` when `status == "needs_revision"` (never coercing to `"failed"`).
+   - In **`RepoGitPolicy.Advance` & `DesktopNewProjectPolicy`**: distinguish `"proposal-changed"` (loop cleanly back to `HygieneAction(Propose)`) from `"failed"` (escalate/fail).
 
 ---
 
@@ -1192,7 +1195,7 @@ Before enabling `capabilities::FULL_V3` by default, a live 3-repo integration te
    - Submit step-1 factual receipt (`POST /v1/workflows/next-step`) → advances to step 2 / `AwaitHuman`.
    - **Identical replay:** Re-submit the exact same step-1 request (same `run_token`, `step_seq`, identical receipt body) → returns **cached HTTP 200** with `X-Tamma-Idempotent-Replay: true` without double-advancing Elsa.
    - **Conflicting receipt:** Re-submit step 1 (`same step_seq`) with a *different* receipt body → returns **HTTP 409 `Conflict`**.
-   - **Stale cursor:** After advancing past step 1 (e.g., at step 2 or after responding to a wait), submit an out-of-order `step_seq` / superseded `run_token` below the high-water mark → returns **`StaleStep`** without corrupting Elsa state.
+   - **Stale cursor (`routes.rs:685-690`):** After advancing the run's high-water mark (e.g., to `step_seq >= 2` or past a wait/respond), submit an **uncached** `step_seq` below `high_water` (e.g., `step_seq = 0`, or an uncached sequence that yields `IdemOutcome::Miss`) → reaches `high_water >= req.step_seq` and returns **`StaleStep`** without corrupting Elsa state.
 3. **Human wait + mid-run intervention:** Answer `AwaitHuman` via `/v1/workflows/respond` (preserving v5 `FLAG_EXT_PROTOCOL_V3`, enforcing `FLAG_EXT_WAIT_ANSWER_STAYS_LOCAL` privacy, and returning `remaining_stages` on skip/decline), then send `/v1/workflows/intervene` mid-run (`SkipStep`) → Brain adapts and returns `remaining_stages`, Desktop records `FLOW.INTERRUPTION.RECORDED`.
 4. **Completion:** Final `DoneFacts` receipt → Brain emits `Decision::Complete` (not overruled by Desktop) → run ends `completed` with full `projection.ts` chat envelope emitted.
 
