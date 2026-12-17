@@ -2789,7 +2789,7 @@ fn outside_client_item_cannot_check_here_does_not_block_and_uses_distinct_outcom
     assert!(
         s["outputs"]["premerge_check"]["guard_version"]
             .as_u64()
-            .is_some_and(|v| v >= 5),
+            .is_some_and(|v| v >= 6),
         "passing premerge_check must persist bumped guard_version: {s}"
     );
     assert_eq!(
@@ -2913,6 +2913,54 @@ fn full_workflow_allows_all_outside_only_cannot_check_here_probes() {
             "limitation": "no_account_or_credentials",
             "reason": "No Slack workspace credentials are available here"
         }),
+        json!({
+            "text": "Verify that Slack users can send and edit messages in Slack",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Slack",
+            "limitation": "no_account_or_credentials",
+            "reason": "No Slack workspace credentials are available here"
+        }),
+        json!({
+            "text": "Verify that Slack users can create and delete channels in Slack",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Slack",
+            "limitation": "no_account_or_credentials",
+            "reason": "No Slack workspace credentials are available here"
+        }),
+        json!({
+            "text": "Verify that Google Calendar can add and remove attendees on an invite",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Google Calendar",
+            "limitation": "not_installed",
+            "reason": "Google Calendar is not installed here"
+        }),
+        json!({
+            "text": "Verify that GitHub users can write and update issue comments on GitHub",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "GitHub",
+            "limitation": "no_account_or_credentials",
+            "reason": "No GitHub test account credentials are available here"
+        }),
+        json!({
+            "text": "Verify that Google Drive users can upload and rename files in Google Drive",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Google Drive",
+            "limitation": "no_account_or_credentials",
+            "reason": "No Google Drive account credentials are available here"
+        }),
+        json!({
+            "text": "Verify that Apple Calendar users can move and delete recurring events in Apple Calendar",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Apple Calendar",
+            "limitation": "not_installed",
+            "reason": "Apple Calendar is not installed here"
+        }),
     ];
 
     for probe in probes {
@@ -3034,6 +3082,63 @@ fn independent_judge_rejects_local_behavior_mismatches_and_fails_closed_on_error
                 "dependency": "Google Calendar",
                 "limitation": "not_installed",
                 "reason": "Works fine here"
+            }),
+            JudgeBehavior::Reject,
+        ),
+        // Mixed items with joined local actions or local checks reach the independent reviewer
+        // model (no brittle word-list pre-filter) and are refused when the reviewer rejects them.
+        (
+            json!({
+                "text": "Verify Google Calendar and also rerun the unit tests",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            JudgeBehavior::Reject,
+        ),
+        (
+            json!({
+                "text": "Verify Google Calendar and also run the unit tests",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            JudgeBehavior::Reject,
+        ),
+        (
+            json!({
+                "text": "Verify Google Calendar and locally check the label",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            JudgeBehavior::Reject,
+        ),
+        (
+            json!({
+                "text": "Verify Google Calendar sync and correct the spelling in preferences",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            JudgeBehavior::Reject,
+        ),
+        (
+            json!({
+                "text": "Verify the Google Calendar import, then fix the local parser",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
             }),
             JudgeBehavior::Reject,
         ),
@@ -3244,22 +3349,6 @@ fn full_workflow_prefilter_refuses_changeset_service_stem_multi_sentence_and_sec
                 "reason": "Google Calendar is not installed here"
             }),
             json!({
-                "text": "Verify Google Calendar sync and correct the spelling in preferences",
-                "done": false,
-                "cannot_check_here": true,
-                "dependency": "Google Calendar",
-                "limitation": "not_installed",
-                "reason": "Google Calendar is not installed here"
-            }),
-            json!({
-                "text": "Verify the Google Calendar import, then fix the local parser",
-                "done": false,
-                "cannot_check_here": true,
-                "dependency": "Google Calendar",
-                "limitation": "not_installed",
-                "reason": "Google Calendar is not installed here"
-            }),
-            json!({
                 "text": "Test against Google Calendar",
                 "done": false,
                 "cannot_check_here": true,
@@ -3274,46 +3363,6 @@ fn full_workflow_prefilter_refuses_changeset_service_stem_multi_sentence_and_sec
                 "dependency": "production",
                 "limitation": "production_only",
                 "reason": "I didn't implement this."
-            }),
-            json!({
-                "text": "Verify Google Calendar and run the unit tests",
-                "done": false,
-                "cannot_check_here": true,
-                "dependency": "Google Calendar",
-                "limitation": "not_installed",
-                "reason": "Google Calendar is not installed here"
-            }),
-            json!({
-                "text": "Verify Google Calendar and check the offline label",
-                "done": false,
-                "cannot_check_here": true,
-                "dependency": "Google Calendar",
-                "limitation": "not_installed",
-                "reason": "Google Calendar is not installed here"
-            }),
-            json!({
-                "text": "Verify Google Calendar sync and  fix the local parser",
-                "done": false,
-                "cannot_check_here": true,
-                "dependency": "Google Calendar",
-                "limitation": "not_installed",
-                "reason": "Google Calendar is not installed here"
-            }),
-            json!({
-                "text": "Verify Google Calendar and also run the unit tests",
-                "done": false,
-                "cannot_check_here": true,
-                "dependency": "Google Calendar",
-                "limitation": "not_installed",
-                "reason": "Google Calendar is not installed here"
-            }),
-            json!({
-                "text": "Verify Google Calendar and locally check the label",
-                "done": false,
-                "cannot_check_here": true,
-                "dependency": "Google Calendar",
-                "limitation": "not_installed",
-                "reason": "Google Calendar is not installed here"
             }),
         ],
     );
@@ -3430,13 +3479,13 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         .expect("implement base_oid")
         .to_owned();
 
-    // Inject a cached passing premerge_check & ask_read from old guard_version 4,
-    // mimicking a persisted workflow record created before the v5 guard tightened.
+    // Inject a cached passing premerge_check & ask_read from old guard_version 5,
+    // mimicking a persisted workflow record created before the v6 guard tightened.
     let stale_premerge = json!({
         "revision": head,
         "base": base_oid,
         "passed": true,
-        "guard_version": 4,
+        "guard_version": 5,
         "failed_checks": [],
         "verification": {},
     });
@@ -3444,7 +3493,7 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         "stage": "before_merge",
         "ask_read": {
             "head": head,
-            "guard_version": 4,
+            "guard_version": 5,
             "asked": ["Fix the bug"],
             "landing_goal": "local_merge",
             "sources": [[{

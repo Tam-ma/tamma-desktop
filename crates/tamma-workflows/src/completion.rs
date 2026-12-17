@@ -132,7 +132,7 @@ pub(crate) fn is_completed_verdict(verdict: Option<&str>) -> bool {
 /// Version of the `cannot_check_here` guard rules. Bump whenever the guard tightens so
 /// cached passing `premerge_check` and `ask_read` records created under older rules are
 /// discarded and rechecked instead of bypassing push, PR creation, merge, or completion.
-pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 5;
+pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 6;
 
 /// True only when a recorded `outputs.premerge_check` passed for `head` (and `checked_base`,
 /// when provided) under the current [`CANNOT_CHECK_HERE_GUARD_VERSION`].
@@ -719,213 +719,6 @@ fn contains_multiple_sentences(item: &str) -> bool {
     false
 }
 
-/// True when `clause` (already whitespace-normalized and lowercased) after a joining word
-/// (`and`, `then`, `also`, `plus`, or `,`) introduces a local action or a secondary verification
-/// targeting something local, rather than a joined observation of the same outside service
-/// (e.g. `and shows the preview`, `and displays the card`, `and returns a receipt`).
-fn is_joined_local_action_clause(clause: &str, local_scope: &LocalScope) -> bool {
-    const LEADING_MODIFIERS: &[&str] = &[
-        "and",
-        "then",
-        "also",
-        "plus",
-        "locally",
-        "still",
-        "properly",
-        "correctly",
-        "accurately",
-        "manually",
-        "separately",
-        "additionally",
-        "furthermore",
-        "actually",
-        "just",
-        "quickly",
-        "please",
-        "finally",
-        "first",
-        "next",
-    ];
-    const ALWAYS_LOCAL_ACTION_VERBS: &[&str] = &[
-        "run",
-        "execute",
-        "fix",
-        "correct",
-        "update",
-        "change",
-        "add",
-        "write",
-        "implement",
-        "edit",
-        "refactor",
-        "rename",
-        "remove",
-        "delete",
-        "create",
-        "build",
-        "compile",
-        "lint",
-        "format",
-        "migrate",
-        "patch",
-        "adjust",
-        "modify",
-        "replace",
-        "clean",
-        "wire",
-        "expose",
-        "document",
-        "polish",
-        "style",
-        "move",
-        "make",
-        "install",
-        "configure",
-        "setup",
-        "deploy",
-        "commit",
-        "push",
-        "merge",
-    ];
-    const SECONDARY_VERIFY_VERBS: &[&str] = &[
-        "check", "verify", "confirm", "test", "ensure", "validate", "inspect", "assert", "see",
-        "try", "observe",
-    ];
-    const LOCAL_TARGET_TERMS: &[&str] = &[
-        "local",
-        "locally",
-        "offline",
-        "label",
-        "labels",
-        "button",
-        "buttons",
-        "screen",
-        "page",
-        "pages",
-        "dialog",
-        "modal",
-        "menu",
-        "sidebar",
-        "tooltip",
-        "ui",
-        "css",
-        "style",
-        "layout",
-        "preferences",
-        "settings",
-        "preference",
-        "setting",
-        "test",
-        "tests",
-        "unit",
-        "spec",
-        "specs",
-        "suite",
-        "regression",
-        "code",
-        "file",
-        "files",
-        "repo",
-        "readme",
-        "doc",
-        "docs",
-        "documentation",
-        "parser",
-        "exporter",
-        "importer",
-        "migration",
-        "build",
-        "lint",
-        "format",
-        "typecheck",
-        "schema",
-        "config",
-        "cli",
-        "endpoint",
-        "handler",
-        "function",
-        "method",
-        "module",
-        "crate",
-        "component",
-        "spelling",
-        "typo",
-        "heading",
-        "placeholder",
-        "form",
-        "input",
-        "toggle",
-        "checkbox",
-        "dropdown",
-        "tab",
-        "badge",
-        "banner",
-        "toast",
-    ];
-
-    let words: Vec<&str> = clause
-        .split_whitespace()
-        .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
-        .filter(|w| !w.is_empty())
-        .collect();
-    if words.is_empty() {
-        return false;
-    }
-
-    let mut idx = 0usize;
-    let mut had_locally = false;
-    while idx < words.len() && idx < 4 && LEADING_MODIFIERS.contains(&words[idx]) {
-        if words[idx] == "locally" {
-            had_locally = true;
-        }
-        idx += 1;
-    }
-    let Some(&verb) = words.get(idx) else {
-        return false;
-    };
-    if ALWAYS_LOCAL_ACTION_VERBS.contains(&verb) {
-        return true;
-    }
-    if SECONDARY_VERIFY_VERBS.contains(&verb) {
-        if had_locally || local_scope.matches(clause) {
-            return true;
-        }
-        let remainder = words[idx + 1..].join(" ");
-        if LOCAL_TARGET_TERMS
-            .iter()
-            .any(|term| contains_term(&remainder, term))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// True when `item_lower` (already whitespace-normalized) contains a joined local action or a
-/// secondary verification targeting something local (`and/then/also/plus/,` + optional adverbs +
-/// local action verb or verify verb with a local target). Joined observations of the same outside
-/// service (e.g. `Verify that Slack delivers the message and shows the preview`) are allowed to
-/// reach the independent judge.
-fn contains_second_local_action(item_lower: &str, local_scope: &LocalScope) -> bool {
-    for sep in [" and ", " then ", " also ", " plus "] {
-        let mut search = item_lower;
-        while let Some(idx) = search.find(sep) {
-            let after = &search[idx + sep.len()..];
-            if is_joined_local_action_clause(after, local_scope) {
-                return true;
-            }
-            search = after;
-        }
-    }
-    for part in item_lower.split(',').skip(1) {
-        let clause = part.trim_start();
-        if is_joined_local_action_clause(clause, local_scope) {
-            return true;
-        }
-    }
-    false
-}
-
 fn contains_dependency_phrase(item_lower: &str, dep_lower: &str) -> bool {
     if contains_term(item_lower, dep_lower) {
         return true;
@@ -1010,12 +803,11 @@ pub(crate) fn pre_filter_cannot_check_here(
     let dep_lower = normalize_whitespace(dep_trimmed).to_ascii_lowercase();
     let reason_lower = normalize_whitespace(reason_trimmed).to_ascii_lowercase();
 
-    // 1. Must be a single-sentence verification item with no second action, no backticks,
-    //    no explicit repo paths/extensions, and no files/paths/symbols from the change set.
+    // 1. Must be a single-sentence verification item with no backticks, no explicit repo
+    //    paths/extensions, and no files/paths/symbols from the change set. Joined clauses are
+    //    delegated to the independent reviewer model so real outside checks such as
+    //    "send and edit messages in Slack" are never falsely refused.
     if !starts_with_verification_verb(&item_lower) {
-        return false;
-    }
-    if contains_second_local_action(&item_lower, local_scope) {
         return false;
     }
     if item_lower.contains('`')
@@ -1067,6 +859,8 @@ pub(crate) const OUTSIDE_ONLY_JUDGE_PROMPT: &str = concat!(
     "Return `outside_only: false` if ANY of the following apply: ",
     "(1) `item` checks local app behavior, UI labels, visibility, options, preferences, offline ",
     "state, validation, parsing, exporting, migrations, builds, docs, or tests; ",
+    "If the item also asks for any local action or local check (running tests, fixing, changing, ",
+    "checking local UI), answer outside_only:false. ",
     "(2) `limitation` does not match `dependency` (for example `no_physical_device` for a web API ",
     "like Stripe); ",
     "(3) `reason` contradicts `dependency` or `limitation`, names a different unrelated service, ",
@@ -6775,18 +6569,6 @@ mod tests {
                 Some("Google Calendar is not installed here"),
             ),
             (
-                "Verify Google Calendar sync and correct the spelling in preferences",
-                Some("Google Calendar"),
-                Some(Lim::NotInstalled),
-                Some("Google Calendar is not installed here"),
-            ),
-            (
-                "Verify the Google Calendar import, then fix the local parser",
-                Some("Google Calendar"),
-                Some(Lim::NotInstalled),
-                Some("Google Calendar is not installed here"),
-            ),
-            (
                 "Test against Google Calendar",
                 Some("Google Calendar"),
                 Some(Lim::NotInstalled),
@@ -7126,58 +6908,26 @@ mod tests {
         );
 
         let scope = LocalScope::from_diff_and_files(diff, &["src/payments.rs".into()]);
-        for (text, dep, lim, reason) in [
-            (
-                "Verify Google Calendar and run the unit tests",
-                Some("Google Calendar"),
-                Some(Lim::NotInstalled),
-                Some("Google Calendar is not installed here"),
-            ),
-            (
-                "Verify Google Calendar and check the offline label",
-                Some("Google Calendar"),
-                Some(Lim::NotInstalled),
-                Some("Google Calendar is not installed here"),
-            ),
-            (
-                "Verify Google Calendar sync and  fix the local parser",
-                Some("Google Calendar"),
-                Some(Lim::NotInstalled),
-                Some("Google Calendar is not installed here"),
-            ),
-            (
+        // Changed symbol (`charge` from `pub fn charge(...)`) is deterministically refused.
+        assert!(
+            !pre_filter_cannot_check_here(
                 "Verify that charge rejects negative amounts before contacting Stripe",
                 Some("Stripe"),
                 Some(Lim::NoAccountOrCredentials),
                 Some("No Stripe credentials configured"),
+                &scope,
             ),
-            (
-                "Verify Google Calendar and also run the unit tests",
-                Some("Google Calendar"),
-                Some(Lim::NotInstalled),
-                Some("Google Calendar is not installed here"),
-            ),
-            (
-                "Verify Google Calendar and locally check the label",
-                Some("Google Calendar"),
-                Some(Lim::NotInstalled),
-                Some("Google Calendar is not installed here"),
-            ),
-            (
-                "Verify Google Calendar plus fix the local parser",
-                Some("Google Calendar"),
-                Some(Lim::NotInstalled),
-                Some("Google Calendar is not installed here"),
-            ),
-        ] {
-            assert!(
-                !pre_filter_cannot_check_here(text, dep, lim, reason, &scope),
-                "round-5/6 pre-filter must refuse `{text}`"
-            );
-        }
+            "item naming changed diff symbol `charge` must be refused"
+        );
 
-        // Single-check phrases with coordinated nouns (`notes and reminders`) or joined
-        // observations of the same outside service (`delivers ... and shows ...`) still pass pre-filter.
+        // Reviewer prompt explicitly instructs rejecting mixed items with local actions/checks.
+        assert!(OUTSIDE_ONLY_JUDGE_PROMPT.contains(
+            "If the item also asks for any local action or local check (running tests, fixing, changing, checking local UI), answer outside_only:false."
+        ));
+
+        // Legitimate outside checks with joined verbs (e.g. send and edit, create and delete,
+        // add and remove, write and update, upload and rename, move and delete) MUST NOT be
+        // refused by pre-filters — they must reach the independent reviewer model.
         for (text, dep, lim, reason) in [
             (
                 "Verify that subscribed calendars retain notes and reminders after refresh",
@@ -7191,10 +6941,46 @@ mod tests {
                 Some(Lim::NoAccountOrCredentials),
                 Some("No Slack test workspace credentials are available"),
             ),
+            (
+                "Verify that Slack users can send and edit messages in Slack",
+                Some("Slack"),
+                Some(Lim::NoAccountOrCredentials),
+                Some("No Slack test workspace credentials are available"),
+            ),
+            (
+                "Verify that Slack users can create and delete channels in Slack",
+                Some("Slack"),
+                Some(Lim::NoAccountOrCredentials),
+                Some("No Slack test workspace credentials are available"),
+            ),
+            (
+                "Verify that Google Calendar can add and remove attendees on an invite",
+                Some("Google Calendar"),
+                Some(Lim::NotInstalled),
+                Some("Google Calendar is not installed here"),
+            ),
+            (
+                "Verify that GitHub users can write and update issue comments on GitHub",
+                Some("GitHub"),
+                Some(Lim::NoAccountOrCredentials),
+                Some("No GitHub test account credentials are available"),
+            ),
+            (
+                "Verify that Google Drive users can upload and rename files in Google Drive",
+                Some("Google Drive"),
+                Some(Lim::NoAccountOrCredentials),
+                Some("No Google Drive account credentials are available"),
+            ),
+            (
+                "Verify that Apple Calendar users can move and delete recurring events in Apple Calendar",
+                Some("Apple Calendar"),
+                Some(Lim::NotInstalled),
+                Some("Apple Calendar is not installed here"),
+            ),
         ] {
             assert!(
                 pre_filter_cannot_check_here(text, dep, lim, reason, &scope),
-                "outside-only observation `{text}` must pass pre-filter to reach judge"
+                "real outside check `{text}` must pass pre-filter to reach the reviewer"
             );
         }
     }
