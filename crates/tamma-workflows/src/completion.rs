@@ -132,7 +132,7 @@ pub(crate) fn is_completed_verdict(verdict: Option<&str>) -> bool {
 /// Version of the `cannot_check_here` guard rules. Bump whenever the guard tightens so
 /// cached passing `premerge_check` and `ask_read` records created under older rules are
 /// discarded and rechecked instead of bypassing push, PR creation, merge, or completion.
-pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 10;
+pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 11;
 
 /// True only when a recorded `outputs.premerge_check` passed for `head` (and `checked_base`,
 /// when provided) under the current [`CANNOT_CHECK_HERE_GUARD_VERSION`].
@@ -267,12 +267,185 @@ pub(crate) struct Item {
     pub malformed: bool,
 }
 
+/// Deserializes any JSON value directly from raw input while rejecting duplicate object keys at
+/// EVERY nesting depth (assessment level, nested objects, and item level) BEFORE constructing a
+/// `serde_json::Value` / `Map` that would silently drop earlier values.
+struct StrictJsonValue(Value);
+
+impl<'de> Deserialize<'de> for StrictJsonValue {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct StrictVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+            type Value = StrictJsonValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Bool(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Number(v.into())))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Number(v.into())))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                Ok(StrictJsonValue(
+                    serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number),
+                ))
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::String(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::String(v)))
+            }
+
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Null))
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Null))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut vec = Vec::new();
+                while let Some(elem) = seq.next_element::<StrictJsonValue>()? {
+                    vec.push(elem.0);
+                }
+                Ok(StrictJsonValue(Value::Array(vec)))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut obj = serde_json::Map::new();
+                while let Some((k, v)) = map.next_entry::<String, StrictJsonValue>()? {
+                    if obj.contains_key(&k) {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate JSON key `{k}`"
+                        )));
+                    }
+                    obj.insert(k, v.0);
+                }
+                Ok(StrictJsonValue(Value::Object(obj)))
+            }
+        }
+
+        deserializer.deserialize_any(StrictVisitor)
+    }
+}
+
+enum CompletionJson {
+    /// Genuinely non-JSON prose (no JSON delimiters, literals, or code fences). Only the #780
+    /// pre-merge path treats this as "no early verdict"; post-merge completion still fails closed.
+    NonJsonProse,
+    /// A JSON-shaped reply that is malformed (truncated, trailing commas, array/scalar top-level,
+    /// array-wrapped object, duplicate keys at any depth, etc.). Always fails closed.
+    Malformed,
+    /// A single valid JSON object with zero duplicate keys at any depth.
+    Object(Value),
+}
+
+fn parse_strict_json_object(slice: &str) -> Option<Value> {
+    match serde_json::from_str::<StrictJsonValue>(slice).ok()?.0 {
+        v @ Value::Object(_) => Some(v),
+        _ => None,
+    }
+}
+
+/// Classifies and extracts a completion JSON object from raw model text, rejecting duplicate keys
+/// at any depth, truncated JSON, trailing commas, top-level arrays/scalars (`[]`, `null`), and
+/// array-wrapped assessments (`[{"sources":...}]`).
+fn extract_completion_json(raw: &str) -> CompletionJson {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return CompletionJson::NonJsonProse;
+    }
+
+    // 1. Optional preamble prose followed by one fenced ```[json] ... ``` block.
+    if let Some(fence_start) = trimmed.find("```") {
+        let after_open = &trimmed[fence_start + 3..];
+        let Some(fence_end_rel) = after_open.find("```") else {
+            return CompletionJson::Malformed;
+        };
+        if !after_open[fence_end_rel + 3..].trim().is_empty() {
+            return CompletionJson::Malformed;
+        }
+        let inner = &after_open[..fence_end_rel];
+        let body = inner
+            .strip_prefix("json")
+            .or_else(|| inner.strip_prefix("JSON"))
+            .unwrap_or(inner)
+            .trim();
+        return match parse_strict_json_object(body) {
+            Some(v) => CompletionJson::Object(v),
+            None => CompletionJson::Malformed,
+        };
+    }
+
+    // 2. Direct JSON values (object, array, null, bool, number, string).
+    if trimmed.starts_with('{') {
+        return match parse_strict_json_object(trimmed) {
+            Some(v) => CompletionJson::Object(v),
+            None => CompletionJson::Malformed,
+        };
+    }
+    if trimmed.starts_with('[') || serde_json::from_str::<Value>(trimmed).is_ok() {
+        return CompletionJson::Malformed;
+    }
+
+    // 3. Embedded JSON after prose: reject array-wrapped, truncated, or trailing-garbage forms.
+    let first_brace = trimmed.find('{');
+    let first_bracket = trimmed.find('[');
+    let has_close = trimmed.contains('}') || trimmed.contains(']');
+    match (first_brace, first_bracket) {
+        (None, None) => {
+            if has_close {
+                CompletionJson::Malformed
+            } else {
+                CompletionJson::NonJsonProse
+            }
+        }
+        (None, Some(_)) => CompletionJson::Malformed,
+        (Some(b), Some(br)) if br < b => CompletionJson::Malformed,
+        (Some(start), _) => {
+            let Some(end) = trimmed.rfind('}') else {
+                return CompletionJson::Malformed;
+            };
+            if end <= start || !trimmed[end + 1..].trim().is_empty() {
+                return CompletionJson::Malformed;
+            }
+            match parse_strict_json_object(&trimmed[start..=end]) {
+                Some(v) => CompletionJson::Object(v),
+                None => CompletionJson::Malformed,
+            }
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for Item {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        let raw = Value::deserialize(deserializer)?;
+        let raw = StrictJsonValue::deserialize(deserializer)?.0;
         let Some(mut map) = raw.as_object().cloned() else {
             return Ok(Self {
                 text: MALFORMED_ITEM_TEXT.to_owned(),
@@ -1361,11 +1534,16 @@ fn read_reply<T: serde::de::DeserializeOwned>(
             tamma_core::redact::sanitize(&e.message, 160)
         )
     })?;
-    Some(reply)
-        .filter(|r| r.tool_calls.is_empty())
-        .and_then(|r| crate::ports::extract_json_object(&r.text))
-        .and_then(|v| serde_json::from_value(v).ok())
-        .ok_or_else(|| "Tamma's completion check reply could not be read.".to_owned())
+    if !reply.tool_calls.is_empty() {
+        return Err("Tamma's completion check reply could not be read.".to_owned());
+    }
+    match extract_completion_json(&reply.text) {
+        CompletionJson::Object(v) => serde_json::from_value(v)
+            .map_err(|_| "Tamma's completion check reply could not be read.".to_owned()),
+        CompletionJson::Malformed | CompletionJson::NonJsonProse => {
+            Err("Tamma's completion check reply could not be read.".to_owned())
+        }
+    }
 }
 
 /// Tamma's items for each request, and the ask's verdict: every item done, or the items still
@@ -3519,10 +3697,22 @@ impl AskInputs {
         let Ok(reply) = chat.reply(&request) else {
             return None;
         };
+        let fail_closed = |cause: &str| {
+            fail_closed_on_malformed_json.then(|| AskRead {
+                check: Check::new(DoneGate::AskCompleted, Err(not_verified(cause, &asked))),
+                reuse: None,
+            })
+        };
         if !reply.tool_calls.is_empty() {
-            return None;
+            return fail_closed("Tamma's completion check reply could not be read.");
         }
-        let raw_json = crate::ports::extract_json_object(&reply.text)?;
+        let raw_json = match extract_completion_json(&reply.text) {
+            CompletionJson::Object(v) => v,
+            CompletionJson::NonJsonProse => return None,
+            CompletionJson::Malformed => {
+                return fail_closed("Tamma's completion check reply could not be read.");
+            }
+        };
         #[derive(Deserialize)]
         struct Assessment {
             sources: Vec<Vec<Item>>,
@@ -3534,16 +3724,7 @@ impl AskInputs {
         let assessment = match serde_json::from_value::<Assessment>(raw_json) {
             Ok(a) => a,
             Err(_) => {
-                return fail_closed_on_malformed_json.then(|| AskRead {
-                    check: Check::new(
-                        DoneGate::AskCompleted,
-                        Err(not_verified(
-                            "Tamma's completion check reply could not be read.",
-                            &asked,
-                        )),
-                    ),
-                    reuse: None,
-                });
+                return fail_closed("Tamma's completion check reply could not be read.");
             }
         };
         let local_scope = LocalScope::collect(Some(git), Some(&self.repo), &diff);
@@ -7527,5 +7708,80 @@ mod tests {
             &summary,
         ));
         assert_eq!(chat.captured.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn round12_extract_completion_json_and_duplicate_key_detection() {
+        // Genuinely non-JSON stub prose keeps #780 fallback classification.
+        for prose in [
+            "Acknowledged: Check before merge",
+            "I could not decide.",
+            "Looks good to me!",
+            "No provider account is configured, so I can't reason about \"Check before merge\" yet.",
+        ] {
+            assert!(
+                matches!(extract_completion_json(prose), CompletionJson::NonJsonProse),
+                "expected NonJsonProse for `{prose}`"
+            );
+        }
+
+        // Valid single JSON objects (bare or fenced with optional preamble) parse cleanly.
+        for valid in [
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true}]],"tasks":[]}"#,
+            "Here is the completion check:\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]],\"tasks\":[]}\n```",
+        ] {
+            assert!(
+                matches!(extract_completion_json(valid), CompletionJson::Object(_)),
+                "expected Object for `{valid}`"
+            );
+        }
+
+        // Malformed JSON shapes, invalid top-level values, array-wrapped assessments, and
+        // duplicate keys at BOTH assessment level and item level must classify as Malformed.
+        for bad in [
+            // Truncated JSON
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true}]"#,
+            // Trailing comma
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true},]],}"#,
+            // Empty / invalid top-level JSON values
+            "[]",
+            "null",
+            "true",
+            "false",
+            "123",
+            r#""just a string""#,
+            // Array-wrapped assessments (bare, fenced, and after prose)
+            r#"[{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true}]],"tasks":[]}]"#,
+            "```json\n[{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]],\"tasks\":[]}]\n```",
+            "Result:\n[{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]],\"tasks\":[]}]",
+            // Unclosed fence
+            "```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]]}",
+            // Duplicate item-level `done`
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":false,"done":true}]],"tasks":[]}"#,
+            // Duplicate item-level `cannot_check_here` with malformed value first + `done: true`
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Verify Slack sync","done":true,"cannot_check_here":"true","cannot_check_here":false,"dependency":"Slack","limitation":"no_account_or_credentials","reason":"No Slack account"}]],"tasks":[]}"#,
+            // Duplicate assessment-level `sources`
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix typo","done":false}]],"sources":[[{"text":"Fix typo","done":true}]],"tasks":[]}"#,
+            // Unicode-escaped duplicate key
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":false,"d\u006fne":true}]],"tasks":[]}"#,
+        ] {
+            assert!(
+                matches!(extract_completion_json(bad), CompletionJson::Malformed),
+                "expected Malformed for `{bad}`"
+            );
+        }
+
+        // Direct Item deserialization from raw JSON also rejects duplicate keys before Value.
+        assert!(
+            serde_json::from_str::<Item>(r#"{"text":"Fix","done":false,"done":true}"#).is_err(),
+            "direct Item deserialization must reject duplicate `done`"
+        );
+        assert!(
+            serde_json::from_str::<Item>(
+                r#"{"text":"Verify Slack sync","done":true,"cannot_check_here":"true","cannot_check_here":false}"#
+            )
+            .is_err(),
+            "direct Item deserialization must reject duplicate `cannot_check_here`"
+        );
     }
 }

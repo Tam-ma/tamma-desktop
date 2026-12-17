@@ -2833,7 +2833,7 @@ fn outside_client_item_cannot_check_here_does_not_block_and_uses_distinct_outcom
     assert!(
         s["outputs"]["premerge_check"]["guard_version"]
             .as_u64()
-            .is_some_and(|v| v >= 10),
+            .is_some_and(|v| v >= 11),
         "passing premerge_check must persist bumped guard_version: {s}"
     );
     assert_eq!(
@@ -3574,13 +3574,13 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         .expect("implement base_oid")
         .to_owned();
 
-    // Inject a cached passing premerge_check & ask_read from old guard_version 9,
-    // mimicking a persisted workflow record created before the v10 guard tightened.
+    // Inject a cached passing premerge_check & ask_read from old guard_version 10,
+    // mimicking a persisted workflow record created before the v11 guard tightened.
     let stale_premerge = json!({
         "revision": head,
         "base": base_oid,
         "passed": true,
-        "guard_version": 9,
+        "guard_version": 10,
         "failed_checks": [],
         "verification": {},
     });
@@ -3588,7 +3588,7 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         "stage": "before_merge",
         "ask_read": {
             "head": head,
-            "guard_version": 9,
+            "guard_version": 10,
             "asked": ["Fix the bug"],
             "landing_goal": "local_merge",
             "sources": [[{
@@ -4236,5 +4236,198 @@ fn round11_malformed_cannot_check_here_flag_never_produces_all_done() {
             "{s}"
         );
         assert_ne!(s["completion_check"]["verdict"], "all_done", "{s}");
+    }
+}
+
+#[test]
+fn round12_premerge_malformed_json_array_wrapped_and_tool_calls_fail_closed() {
+    #[derive(Debug)]
+    struct RawReplyChat {
+        text: &'static str,
+        with_tool_call: bool,
+    }
+    impl ChatModel for RawReplyChat {
+        fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+            if req.prompt.starts_with("Check before merge.") {
+                return Ok(ChatReply {
+                    models: Default::default(),
+                    text: self.text.to_owned(),
+                    tool_calls: if self.with_tool_call {
+                        vec![tamma_workflows::ports::ToolCall {
+                            tool: "fs.read".into(),
+                            args: json!({"path": "src/lib.rs"}),
+                        }]
+                    } else {
+                        vec![]
+                    },
+                    provider_instance_id: Some("tamma-chat".into()),
+                    output_tokens: 8,
+                });
+            }
+            ClaimsDone.reply(req)
+        }
+    }
+
+    // Astra round 12 finding 1: fail closed at pre-merge on JSON-shaped malformed replies
+    // (truncated, trailing commas, `[]`, `null`, scalar top-level), array-wrapped assessments,
+    // and replies containing tool calls.
+    for (label, text, with_tool_call) in [
+        (
+            "truncated JSON",
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true}]"#,
+            false,
+        ),
+        (
+            "trailing comma",
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true},]],}"#,
+            false,
+        ),
+        ("empty array", "[]", false),
+        ("null", "null", false),
+        ("scalar bool", "true", false),
+        (
+            "array-wrapped assessment",
+            r#"[{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true}]],"tasks":[]}]"#,
+            false,
+        ),
+        (
+            "fenced array-wrapped assessment",
+            "```json\n[{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]],\"tasks\":[]}]\n```",
+            false,
+        ),
+        (
+            "reply with tool calls",
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true}]],"tasks":[]}"#,
+            true,
+        ),
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_chat(
+            &h,
+            Arc::new(RawReplyChat {
+                text,
+                with_tool_call,
+            }),
+        );
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        assert_eq!(
+            s["outputs"]["premerge_check"]["passed"], false,
+            "pre-merge must fail closed on {label}: {s}"
+        );
+        assert!(
+            s["outputs"].get("merge").is_none(),
+            "pre-merge must not merge on {label}: {s}"
+        );
+        not_done(&h, &wf, &s, &["ask_completed"]);
+    }
+}
+
+#[test]
+fn round12_duplicate_keys_fail_closed_on_both_premerge_and_postmerge_paths() {
+    #[derive(Debug)]
+    struct DupKeyChat {
+        raw: &'static str,
+        premerge_only_prose: bool,
+    }
+    impl ChatModel for DupKeyChat {
+        fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+            if req.prompt.starts_with("Check before merge.") {
+                if self.premerge_only_prose {
+                    // Exercise the post-merge completion path directly by letting #780 non-JSON
+                    // prose fall through to post-merge completion.
+                    return Ok(ChatReply {
+                        models: Default::default(),
+                        text: "I could not decide.".into(),
+                        tool_calls: vec![],
+                        provider_instance_id: Some("tamma-chat".into()),
+                        output_tokens: 4,
+                    });
+                }
+                return Ok(ChatReply {
+                    models: Default::default(),
+                    text: self.raw.to_owned(),
+                    tool_calls: vec![],
+                    provider_instance_id: Some("tamma-chat".into()),
+                    output_tokens: 12,
+                });
+            }
+            if req.prompt.contains("Evidence:\n") {
+                return Ok(ChatReply {
+                    models: Default::default(),
+                    text: self.raw.to_owned(),
+                    tool_calls: vec![],
+                    provider_instance_id: Some("tamma-chat".into()),
+                    output_tokens: 12,
+                });
+            }
+            ClaimsDone.reply(req)
+        }
+    }
+
+    // Astra round 12 finding 2: duplicate keys at item level and assessment level must fail
+    // closed BEFORE converting to Value on BOTH pre-merge and post-merge completion paths.
+    let cases = [
+        (
+            "duplicate done",
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix typo","done":false,"done":true}]],"tasks":[]}"#,
+        ),
+        (
+            "duplicate cannot_check_here + done:true",
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Verify Slack sync","done":true,"cannot_check_here":"true","cannot_check_here":false,"dependency":"Slack","limitation":"no_account_or_credentials","reason":"No Slack account"}]],"tasks":[]}"#,
+        ),
+        (
+            "duplicate sources",
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix typo","done":false}]],"sources":[[{"text":"Fix typo","done":true}]],"tasks":[]}"#,
+        ),
+    ];
+
+    for (label, raw) in cases {
+        // 1. Pre-merge completion path: fails closed before merge.
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_chat(
+            &h,
+            Arc::new(DupKeyChat {
+                raw,
+                premerge_only_prose: false,
+            }),
+        );
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        assert_eq!(
+            s["outputs"]["premerge_check"]["passed"], false,
+            "pre-merge must fail closed on {label}: {s}"
+        );
+        assert!(
+            s["outputs"].get("merge").is_none(),
+            "pre-merge must not merge on {label}: {s}"
+        );
+        not_done(&h, &wf, &s, &["ask_completed"]);
+
+        // 2. Post-merge completion path: also fails closed and never reaches all_done.
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_chat(
+            &h,
+            Arc::new(DupKeyChat {
+                raw,
+                premerge_only_prose: true,
+            }),
+        );
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert_ne!(
+            s["completion_check"]["verdict"], "all_done",
+            "post-merge must fail closed on {label}: {s}"
+        );
     }
 }
