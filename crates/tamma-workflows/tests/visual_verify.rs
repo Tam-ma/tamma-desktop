@@ -3202,20 +3202,24 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
         "expected zero findings: {vv_base}"
     );
 
-    // Case 3: Large (>20 KiB) inline `data:` icon must not overflow the http(s) cap or cause a
-    // false positive on an automatic `/favicon.ico` 404; meanwhile >128 distinct `http://` icon
-    // URLs must overflow the observer cap and fail closed on a `/favicon.ico` 404.
-    let large_data = format!(
-        "data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\"><!--{}--></svg>",
-        "x".repeat(20_000)
+    // Case 3: Large (>20 KiB) valid inline `data:` icon injected after Chrome's automatic
+    // `/favicon.ico` 404 probe must not overflow the http(s) cap or cause a false positive;
+    // meanwhile >128 distinct `http://` icon URLs must overflow the observer cap and fail closed
+    // on a `/favicon.ico` 404.
+    let large_data_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Large Data Icon</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Large Data Icon</h1><p>Inline SVG data icon.</p><script>window.addEventListener('load', () => { setTimeout(() => { const el = document.createElement('link'); el.rel = 'icon'; el.href = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent('<svg xmlns=\"http://www.w3.org/2000/svg\"><!--' + 'x'.repeat(21000) + '--></svg>'); document.head.append(el); }, 150); });</script></body></html>".to_owned();
+    let (vv_data, paths_data) = run_custom(large_data_html, "UI-LARGE-DATA-ICON", &[]);
+    assert!(
+        paths_data.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should auto-probe /favicon.ico before data: icon injection; seen={paths_data:?}, vv={vv_data}"
     );
-    let large_data_html = format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Large Data Icon</title><link rel=\"icon\" href=\"{large_data}\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Large Data Icon</h1><p>Inline SVG data icon.</p></body></html>"
-    );
-    let (vv_data, _) = run_custom(large_data_html, "UI-LARGE-DATA-ICON", &[]);
     assert_eq!(
         vv_data["passed"], true,
-        "large inline data: icon must not overflow observer cap: {vv_data}"
+        "large valid inline data: icon must not overflow observer cap: {vv_data}"
+    );
+    assert_eq!(vv_data["blocks_completion"], false, "{vv_data}");
+    assert!(
+        vv_data["findings"].as_array().unwrap().is_empty(),
+        "expected zero findings for large valid data: icon: {vv_data}"
     );
 
     let overflow_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Overflow Icons</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Overflow Icons</h1><p>Declares >128 distinct http icons.</p><script>window.addEventListener('load', () => { for (let i = 0; i < 140; i++) { const el = document.createElement('link'); el.rel = 'icon'; el.href = '/ok.ico?n=' + i; document.head.append(el); el.remove(); } });</script></body></html>".to_owned();
@@ -3230,6 +3234,63 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
         "exceeding per-document icon cap must fail closed on /favicon.ico 404: {vv_overflow}"
     );
     assert_eq!(vv_overflow["blocks_completion"], true, "{vv_overflow}");
+
+    // Case 4: Reordering multiple `<base>` elements in the same turn after appending a relative
+    // icon link (`<base id="b" href="/"><base href="/app/">` -> append `favicon.ico` -> move `b`
+    // to end) must fail closed and block the declared `/favicon.ico` 404.
+    let reorder_base_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Reorder Base</title><link rel=\"icon\" href=\"/ok.ico\"><base id=\"b\" href=\"/\"><base href=\"/app/\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Reorder Base</h1><p>Appends relative icon then reorders base elements.</p><script>window.addEventListener('load', () => { setTimeout(() => { const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); document.head.append(document.getElementById('b')); }, 50); });</script></body></html>".to_owned();
+    let (vv_reorder, paths_reorder) = run_custom(
+        reorder_base_html,
+        "UI-REORDER-BASE",
+        &["/ok.ico", "/app/favicon.ico"],
+    );
+    assert!(
+        paths_reorder.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should request /favicon.ico before base reorder; seen={paths_reorder:?}, vv={vv_reorder}"
+    );
+    assert_eq!(
+        vv_reorder["passed"], false,
+        "reordering multiple <base> elements after declaring relative favicon.ico must block: {vv_reorder}"
+    );
+    assert_eq!(vv_reorder["blocks_completion"], true, "{vv_reorder}");
+
+    // Case 5: Appending a relative `favicon.ico` icon and immediately calling
+    // `history.replaceState(null, '', '/app/')` in the same turn must still catch `/favicon.ico`
+    // resolved against the pre-replaceState document URL and block.
+    let replace_state_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>ReplaceState Icon</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>ReplaceState Icon</h1><p>Appends relative icon then calls history.replaceState.</p><script>window.addEventListener('load', () => { setTimeout(() => { const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); history.replaceState(null, '', '/app/'); }, 50); });</script></body></html>".to_owned();
+    let (vv_hist, paths_hist) = run_custom(
+        replace_state_html,
+        "UI-REPLACESTATE-ICON",
+        &["/ok.ico", "/app/favicon.ico"],
+    );
+    assert!(
+        paths_hist.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should request /favicon.ico before replaceState; seen={paths_hist:?}, vv={vv_hist}"
+    );
+    assert_eq!(
+        vv_hist["passed"], false,
+        "history.replaceState after declaring relative favicon.ico must block: {vv_hist}"
+    );
+    assert_eq!(vv_hist["blocks_completion"], true, "{vv_hist}");
+
+    // Case 6: Removing a container element and then appending `<link rel="icon" href="/favicon.ico">`
+    // into that already-detached container (`box.remove(); box.append(icon)`) must NOT falsely
+    // attribute `/favicon.ico` as declared; Chrome's automatic `/favicon.ico` 404 stays suppressed.
+    let detached_append_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Detached Append</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Detached Append</h1><div id=\"box\"></div><p>Appends icon to removed container.</p><script>window.addEventListener('load', () => { setTimeout(() => { const box = document.getElementById('box'); box.remove(); const el = document.createElement('link'); el.rel = 'icon'; el.href = '/favicon.ico'; box.append(el); }, 150); });</script></body></html>".to_owned();
+    let (vv_detached, paths_detached) = run_custom(detached_append_html, "UI-DETACHED-APPEND", &[]);
+    assert!(
+        paths_detached.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should auto-probe /favicon.ico; seen={paths_detached:?}, vv={vv_detached}"
+    );
+    assert_eq!(
+        vv_detached["passed"], true,
+        "appending icon to an already-removed container must not false-positive on automatic /favicon.ico 404: {vv_detached}"
+    );
+    assert_eq!(vv_detached["blocks_completion"], false, "{vv_detached}");
+    assert!(
+        vv_detached["findings"].as_array().unwrap().is_empty(),
+        "expected zero findings for detached-container icon append: {vv_detached}"
+    );
 }
 
 #[test]

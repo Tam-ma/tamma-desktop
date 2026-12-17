@@ -901,7 +901,9 @@ impl TabSessionRef<'_> {
                 "Runtime.executionContextsCleared" => {
                     self.request_methods.clear_icon_worlds();
                 }
-                "Page.domContentEventFired" | "Page.loadEventFired" => {
+                "Page.domContentEventFired"
+                | "Page.loadEventFired"
+                | "Page.navigatedWithinDocument" => {
                     saw_favicon_candidate = true;
                 }
                 "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {

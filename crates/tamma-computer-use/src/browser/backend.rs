@@ -239,6 +239,9 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
         const setHas = Set.prototype.has;
         const setAdd = Set.prototype.add;
         const setDel = Set.prototype.delete;
+        const setClear = Set.prototype.clear;
+        const strIndexOf = String.prototype.indexOf;
+        const strSlice = String.prototype.slice;
         const mapHas = Map.prototype.has;
         const mapGet = Map.prototype.get;
         const mapSet = Map.prototype.set;
@@ -253,6 +256,8 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
         let seenBytes = 0;
         let failed = false;
         let overflowed = false;
+        const knownInDocLinks = new SetCtor();
+        const knownInDocBases = new SetCtor();
 
         const utf8Len = (s) => {
             if (encoder && encode) {
@@ -261,7 +266,24 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
             return s.length * 3;
         };
 
+        const stripFragment = (u) => {
+            if (!u) return '';
+            const hash = strIndexOf.call(u, '#');
+            return hash >= 0 ? strSlice.call(u, 0, hash) : u;
+        };
+
+        const isHttpUrl = (u) => {
+            if (!u) return false;
+            try {
+                const parsed = new URLCtor(u);
+                return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+            } catch (_) {
+                return false;
+            }
+        };
+
         const getDocUrl = () => (docUrlGet ? docUrlGet.call(document) : document.URL);
+        let lastDocUrl = getDocUrl();
         const getBase = () => (baseUriGet ? baseUriGet.call(document) : document.baseURI);
         const isElem = (n) => !!n && (nodeTypeGet ? nodeTypeGet.call(n) : n.nodeType) === 1;
         const tagOf = (n) => toLower.call(tagNameGet.call(n));
@@ -309,6 +331,19 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
             for (let i = 0; i < subBases.length; i++) basesOut.push(subBases[i]);
         };
 
+        const syncKnownLive = () => {
+            setClear.call(knownInDocLinks);
+            const liveLinks = qsa.call(document, 'link');
+            for (let i = 0; i < liveLinks.length; i++) {
+                setAdd.call(knownInDocLinks, liveLinks[i]);
+            }
+            setClear.call(knownInDocBases);
+            const liveBases = qsa.call(document, 'base');
+            for (let i = 0; i < liveBases.length; i++) {
+                setAdd.call(knownInDocBases, liveBases[i]);
+            }
+        };
+
         const scan = () => {
             if (failed) return;
             try {
@@ -320,6 +355,8 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                     if (!hasIconToken(getAttr.call(el, 'rel'))) continue;
                     recordHref(getAttr.call(el, 'href'), base);
                 }
+                syncKnownLive();
+                lastDocUrl = getDocUrl();
             } catch (_) {
                 failed = true;
             }
@@ -329,10 +366,18 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
             if (failed) return;
             try {
                 const docUrl = getDocUrl();
+                const prevDocUrl = lastDocUrl;
+                const docUrlChanged =
+                    isHttpUrl(prevDocUrl) && stripFragment(docUrl) !== stripFragment(prevDocUrl);
                 const linkState = new MapCtor();
                 const baseAttr = new MapCtor();
                 const activeLinks = new SetCtor();
                 const activeBases = new SetCtor();
+                // Track the earliest record index where each node was inserted in this batch so
+                // nodes appended to a detached subtree AFTER removal are never mistaken for
+                // descendants that were in the document.
+                const firstAddedAt = new MapCtor();
+                let anyBaseMovedInBatch = false;
 
                 const ensureLink = (el) => {
                     if (!mapHas.call(linkState, el)) {
@@ -364,20 +409,36 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                     setAdd.call(activeBases, el);
                 }
 
-                // Seed live final attributes for any nodes touched in records (including detached ones).
+                // First pass over records: seed final attributes and record first insertion index.
                 for (let r = 0; r < records.length; r++) {
                     const rec = records[r];
                     if (rec.type === 'childList') {
-                        const tmpLinks = [];
-                        const tmpBases = [];
+                        const tmpAddedLinks = [];
+                        const tmpAddedBases = [];
                         for (let i = 0; i < rec.addedNodes.length; i++) {
-                            collectElements(rec.addedNodes[i], tmpLinks, tmpBases);
+                            collectElements(rec.addedNodes[i], tmpAddedLinks, tmpAddedBases);
                         }
+                        if (tmpAddedBases.length > 0) anyBaseMovedInBatch = true;
+                        for (let i = 0; i < tmpAddedLinks.length; i++) {
+                            ensureLink(tmpAddedLinks[i]);
+                            if (!mapHas.call(firstAddedAt, tmpAddedLinks[i])) {
+                                mapSet.call(firstAddedAt, tmpAddedLinks[i], r);
+                            }
+                        }
+                        for (let i = 0; i < tmpAddedBases.length; i++) {
+                            ensureBase(tmpAddedBases[i]);
+                            if (!mapHas.call(firstAddedAt, tmpAddedBases[i])) {
+                                mapSet.call(firstAddedAt, tmpAddedBases[i], r);
+                            }
+                        }
+                        const tmpRemovedLinks = [];
+                        const tmpRemovedBases = [];
                         for (let i = 0; i < rec.removedNodes.length; i++) {
-                            collectElements(rec.removedNodes[i], tmpLinks, tmpBases);
+                            collectElements(rec.removedNodes[i], tmpRemovedLinks, tmpRemovedBases);
                         }
-                        for (let i = 0; i < tmpLinks.length; i++) ensureLink(tmpLinks[i]);
-                        for (let i = 0; i < tmpBases.length; i++) ensureBase(tmpBases[i]);
+                        if (tmpRemovedBases.length > 0) anyBaseMovedInBatch = true;
+                        for (let i = 0; i < tmpRemovedLinks.length; i++) ensureLink(tmpRemovedLinks[i]);
+                        for (let i = 0; i < tmpRemovedBases.length; i++) ensureBase(tmpRemovedBases[i]);
                     } else if (rec.type === 'attributes' && isElem(rec.target)) {
                         const tag = tagOf(rec.target);
                         if (tag === 'link') ensureLink(rec.target);
@@ -385,7 +446,15 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                     }
                 }
 
-                const resolveActiveBase = () => {
+                const wasInDocBeforeRemoval = (el, knownSet, recIndex) => {
+                    if (setHas.call(knownSet, el)) return true;
+                    if (mapHas.call(firstAddedAt, el) && mapGet.call(firstAddedAt, el) < recIndex) {
+                        return true;
+                    }
+                    return false;
+                };
+
+                const resolveActiveBases = (isHistoricalStep) => {
                     const withHref = [];
                     activeBases.forEach((b) => {
                         const h = mapGet.call(baseAttr, b);
@@ -393,16 +462,23 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                             withHref.push(b);
                         }
                     });
-                    if (withHref.length === 0) return docUrl;
+                    if (withHref.length === 0) {
+                        return docUrlChanged ? [docUrl, prevDocUrl] : [docUrl];
+                    }
                     let winner = withHref[0];
                     if (withHref.length > 1) {
+                        if (isHistoricalStep && anyBaseMovedInBatch) {
+                            // Historical tree order among multiple `<base>` elements when any
+                            // `<base>` was added, removed, or reordered in this batch cannot be
+                            // reconstructed from final DOM order; fail closed.
+                            failed = true;
+                            return [];
+                        }
                         for (let i = 0; i < withHref.length; i++) {
                             const conn = isConnGet ? isConnGet.call(withHref[i]) : withHref[i].isConnected;
                             if (!conn) {
-                                // Historical tree order among multiple `<base>` elements with a
-                                // detached node cannot be established reliably; fail closed.
                                 failed = true;
-                                return docUrl;
+                                return [];
                             }
                         }
                         for (let i = 1; i < withHref.length; i++) {
@@ -413,28 +489,54 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                         }
                     }
                     const raw = mapGet.call(baseAttr, winner);
-                    if (raw === null || raw === undefined) return docUrl;
+                    if (raw === null || raw === undefined) {
+                        return docUrlChanged ? [docUrl, prevDocUrl] : [docUrl];
+                    }
+                    const bases = [];
+                    const trimmed = trim.call(raw);
                     try {
-                        return new URLCtor(trim.call(raw), docUrl).href;
+                        bases.push(new URLCtor(trimmed, docUrl).href);
                     } catch (_) {
-                        return docUrl;
+                        bases.push(docUrl);
+                    }
+                    if (docUrlChanged) {
+                        try {
+                            const alt = new URLCtor(trimmed, prevDocUrl).href;
+                            if (alt !== bases[0]) bases.push(alt);
+                        } catch (_) {
+                            if (prevDocUrl !== bases[0]) bases.push(prevDocUrl);
+                        }
+                    }
+                    return bases;
+                };
+
+                const recordLinkWithBases = (el, bases) => {
+                    const st = mapGet.call(linkState, el);
+                    if (!st || !hasIconToken(st.rel)) return;
+                    for (let i = 0; i < bases.length && !failed; i++) {
+                        recordHref(st.href, bases[i]);
                     }
                 };
 
-                const recordActiveLinks = () => {
+                const recordActiveLinks = (isHistoricalStep) => {
                     if (failed) return;
-                    const base = resolveActiveBase();
+                    let hasIcon = false;
+                    activeLinks.forEach((el) => {
+                        if (!hasIcon) {
+                            const st = mapGet.call(linkState, el);
+                            if (st && hasIconToken(st.rel)) hasIcon = true;
+                        }
+                    });
+                    if (!hasIcon) return;
+                    const bases = resolveActiveBases(isHistoricalStep);
                     if (failed) return;
                     activeLinks.forEach((el) => {
-                        const st = mapGet.call(linkState, el);
-                        if (st && hasIconToken(st.rel)) {
-                            recordHref(st.href, base);
-                        }
+                        recordLinkWithBases(el, bases);
                     });
                 };
 
-                // Record the final state at the end of this mutation batch.
-                recordActiveLinks();
+                // Record the live end-of-batch state.
+                recordActiveLinks(false);
 
                 // Walk records in reverse to reconstruct exact pre-record states at every step.
                 for (let r = records.length - 1; r >= 0 && !failed; r--) {
@@ -446,13 +548,13 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                             if (rec.attributeName === 'rel') st.rel = rec.oldValue;
                             else if (rec.attributeName === 'href') st.href = rec.oldValue;
                             if (setHas.call(activeLinks, rec.target) && hasIconToken(st.rel)) {
-                                const base = resolveActiveBase();
-                                if (!failed) recordHref(st.href, base);
+                                const bases = resolveActiveBases(true);
+                                if (!failed) recordLinkWithBases(rec.target, bases);
                             }
                         } else if (tag === 'base' && rec.attributeName === 'href') {
                             mapSet.call(baseAttr, rec.target, rec.oldValue);
                             if (setHas.call(activeBases, rec.target)) {
-                                recordActiveLinks();
+                                recordActiveLinks(true);
                             }
                         }
                     } else if (rec.type === 'childList') {
@@ -461,10 +563,22 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                         for (let i = 0; i < rec.addedNodes.length; i++) {
                             collectElements(rec.addedNodes[i], addedLinks, addedBases);
                         }
-                        const removedLinks = [];
-                        const removedBases = [];
+                        const rawRemovedLinks = [];
+                        const rawRemovedBases = [];
                         for (let i = 0; i < rec.removedNodes.length; i++) {
-                            collectElements(rec.removedNodes[i], removedLinks, removedBases);
+                            collectElements(rec.removedNodes[i], rawRemovedLinks, rawRemovedBases);
+                        }
+                        const removedLinks = [];
+                        for (let i = 0; i < rawRemovedLinks.length; i++) {
+                            if (wasInDocBeforeRemoval(rawRemovedLinks[i], knownInDocLinks, r)) {
+                                removedLinks.push(rawRemovedLinks[i]);
+                            }
+                        }
+                        const removedBases = [];
+                        for (let i = 0; i < rawRemovedBases.length; i++) {
+                            if (wasInDocBeforeRemoval(rawRemovedBases[i], knownInDocBases, r)) {
+                                removedBases.push(rawRemovedBases[i]);
+                            }
                         }
                         let baseChanged = false;
                         for (let i = 0; i < addedLinks.length; i++) {
@@ -481,20 +595,19 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                             baseChanged = true;
                         }
                         if (baseChanged) {
-                            recordActiveLinks();
+                            recordActiveLinks(true);
                         } else if (removedLinks.length > 0) {
-                            const base = resolveActiveBase();
+                            const bases = resolveActiveBases(true);
                             if (!failed) {
                                 for (let i = 0; i < removedLinks.length; i++) {
-                                    const st = mapGet.call(linkState, removedLinks[i]);
-                                    if (st && hasIconToken(st.rel)) {
-                                        recordHref(st.href, base);
-                                    }
+                                    recordLinkWithBases(removedLinks[i], bases);
                                 }
                             }
                         }
                     }
                 }
+                syncKnownLive();
+                lastDocUrl = docUrl;
             } catch (_) {
                 failed = true;
             }
@@ -509,6 +622,7 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
         });
         addEv.call(document, 'DOMContentLoaded', scan, true);
         addEv.call(window, 'load', scan, true);
+        addEv.call(window, 'popstate', scan, true);
         scan();
 
         globalThis.__tammaReadDeclaredIcons = () => {
