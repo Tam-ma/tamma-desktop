@@ -11,8 +11,12 @@
 
 ## Evidence & Contract Test
 
-- **Measurable result:** All 4 flows attach domain skills to `architect` (zero extra Settings roles per **D-6**); `network-design` validates Mermaid render exit 0 + `pentester` security review; `cloud-architecture` validates numeric RPO/RTO + 6-pillar verdicts; `domain-model` feeds `design-principles(check)`.
-- **Failure cases:** Adding extra architecture roles to Settings (failing `CT-2`), missing RPO/RTO in `cloud-architecture`, invalid Mermaid in `network-design`, or skipping `pentester` review on network/IAM designs fails CI.
+| Job | Measurable result | Failure case |
+|---|---|---|
+| `domain-model` | Glossary, bounded contexts, aggregates, events, context map + `adr` stored under `architect` (skill `domain-architecture`) and read by `design-principles(check)` | Adding an extra Settings role (failing `CT-2`) or skipping review/`adr` |
+| `network-design` | Topology/VPC/firewall/DNS/TLS spec under `architect` (skill `network-architecture`), rendered Mermaid (`diagram.render` exit 0), `pentester` security review, `adr` | Invalid Mermaid syntax or skipping `pentester` review on network/zero-trust design |
+| `cloud-architecture` | Services/IAM/multi-region spec under `architect` (skill `cloud-architecture`), numeric RPO/RTO + monthly cost, 6-pillar review verdicts (`reviewer`, `sre`, `pentester`), `adr` | Missing numeric RPO/RTO, missing cost estimate, or skipping 6-pillar/`pentester` review |
+| `enterprise-architecture` | TOGAF ADM principles, vision, stakeholder map, baseline/target, gap analysis, work packages, migration roadmap, and compliance review under `architect` (skill `enterprise-architecture`) | Omitting gap analysis/migration roadmap or adding extra Settings roles |
 
 ## Dependencies
 

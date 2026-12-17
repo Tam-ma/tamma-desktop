@@ -12,8 +12,13 @@
 
 ## Evidence & Contract Test
 
-- **Measurable result:** `refactor` proves `red_hash_match == true` with all tests green; `design-principles` emits verdict per principle key; `ux-design` verifies every token exists in repo CSS/theme; `solution-design` produces API compat + NFR + threat review + ADR.
-- **Failure cases:** `refactor` editing a locked test file, `ux-design` inventing an unknown design token, `solution-design` assigning threat-model drafting to `pentester` instead of `architect`, or `design-principles` omitting a principle key fails CI.
+| Job | Measurable result | Failure case |
+|---|---|---|
+| `refactor` | `red_hash_match == true` (test files unchanged) + all tests green + mode metric improved | Editing any locked test file or breaking existing behaviour |
+| `ux-design` | Every cited token/component verified in repo styles + all required UI states present | Inventing an unknown design token or omitting empty/loading/error/RTL state |
+| `design-principles` | Structured verdict row emitted for every principle key; `record` persists to conventions store | Omitting a principle key or passing a diff with unresolved major violation |
+| `adr` | Reviewed ADR doc accepted by human and stored with lineage across Lite & Full | Storing an unreviewed ADR or losing lineage parent |
+| `solution-design` | NFRs, API compat verdict, cost, failure modes, threat design (`architect`) + review (`pentester`/`devops`/`sre`) + ADR | Drafting threat model under `pentester` instead of `architect` or skipping API compat check |
 
 ## Dependencies
 

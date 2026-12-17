@@ -10,8 +10,11 @@
 
 ## Evidence & Contract Test
 
-- **Measurable result:** `research` findings carry file:line/URL citations and match current `HEAD`; `spike` captures real stdout/exit code and removes its scratch worktree; `tech-selection` records license/health verdicts and produces an ADR.
-- **Failure cases:** Uncited `research` claim or stale `HEAD` accepted, `spike` attempting `git.push`/`forge.pr.create` or leaking its scratch worktree, or `tech-selection` approving a disallowed license fails CI.
+| Job | Measurable result | Failure case |
+|---|---|---|
+| `research` | Every finding carries file:line or pinned-version doc URL citation + `HEAD` freshness verified | Accepting uncited claim or reusing findings after `HEAD` advanced |
+| `spike` | Captured real command stdout/exit code answering yes/no + scratch worktree deleted on exit | Attempting `git.push`/`forge.pr.create` or leaving scratch worktree behind |
+| `tech-selection` | Candidate matrix with health, changelog breaking changes, license verdict + accepted ADR | Recommending a candidate with disallowed license or missing build-vs-buy trade-off |
 
 ## Dependencies
 

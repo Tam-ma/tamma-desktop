@@ -10,8 +10,11 @@
 
 ## Evidence & Contract Test (`CT-4`, `CT-7`)
 
-- **Measurable result:** `CT-7` runs the exact scenario across **Local, Lite, and Full**: Narration → Stop during active escalation → Escalation resolves → Daemon restart → Delayed follow-up asks *Continue or Leave it* with **zero auto-resume**, plus Refusal insist-never-force check. `CT-4` validates every proof receipt computes numbers from real command fixtures.
-- **Failure cases:** Resuming a Stopped run on escalation resolution or daemon restart, sending any path/secret/unknown field on a proof receipt, or skipping Stop/Refusal narration on Local or Lite fails CI.
+| Deliverable / Job | Measurable result | Failure case |
+|---|---|---|
+| `escalation` lifecycle & Stop guard (`CT-7`) | Across **Local, Lite, and Full**: Narration → Stop during active escalation → `ESCALATION.RESOLVED` (clears `needs-human`) → Daemon restart → Delayed follow-up asks *Continue or Leave it* with **0 auto-resumed turns** | Source run auto-resuming on escalation resolve or after daemon restart |
+| Cross-tier Refusal & Intervene (`CT-7`) | Local, Lite, and Full narrate start/steps, honour mid-run steer/skip, insist once on risky skip then respect choice, and refuse broken pin / secret push unconditionally | Silent run, forced override on user decline, or bypassed local safety invariant |
+| Computed proof receipts (`CT-4`) | Coverage, mutation, benchmark delta, stability, DB count, and tool proofs compute exact numbers from real command output fixtures | Path, secret, free-text, or unknown field crossing the wire |
 
 ## Dependencies
 

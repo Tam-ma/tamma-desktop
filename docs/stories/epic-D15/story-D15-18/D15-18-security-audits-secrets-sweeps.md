@@ -12,8 +12,17 @@
 
 ## Evidence & Contract Test
 
-- **Measurable result:** `threat-model` reports `executed_role: architect` on draft and `executed_role: pentester` on security review; `secret-leak-response` verifies old credential revoked with zero raw secret values on wire (`CT-4`); all allowlisted schedule IDs resolve to registered Elsa workflows.
-- **Failure cases:** `threat-model` drafting under `pentester` or reviewing under `architect`, raw secret value in any receipt/log, or `access-review` mutating permissions directly fails CI.
+| Job | Measurable result | Failure case |
+|---|---|---|
+| `security-audit` | Full-repo SAST, advisory, license, secret-history, and threat-gap report with allowlisted schedule ID resolving in Elsa | Missing scan category or unresolvable schedule ID |
+| `security-scan` | Desktop cell runs SAST/dependency/image scan under `pentester` with structured findings | Failing to block on critical CVE or running under wrong role |
+| `threat-model` | STRIDE draft reports `executed_role: architect` (skill `security-design`) and review reports `executed_role: pentester`; human accepts | Drafting under `pentester` or reviewing under `architect` |
+| `access-review` | Collaborators, deploy keys, tokens, CI secret names, and server accounts inventoried; issue filed per stale grant | Auto-revoking any permission or printing raw secret values |
+| `secret-leak-response` | Private issue opened, `secret-rotation` completed, history-rewrite choice gated, `pentester` verifies old credential dead (`CT-4` zero raw secrets) | Raw secret value in any receipt/log or closing before old credential is verified revoked |
+| `secret-rotation` | Consumers located by secret name only, human/provider rotates, `sre` verifies consumers healthy, old secret retired | Retiring old secret before consumers verify healthy or sending raw secret over wire |
+| `dependency-updates` | Patch/minor PRs opened with tests green (incl. container/CI images); breaking majors routed to `api-migration` | Auto-merging a breaking major or skipping test verification |
+| `regression-management` | Allowlisted schedule sweeps quarantined tests via `flake-hunt` and reports fix/keep counts | Schedule ID missing from Elsa or silently un-quarantining failing tests |
+| `tech-debt-triage` | Repo scan ranks debt items with impact/effort and files prioritized issues | Closing sweep without ranked output or skipping allowlisted schedule registration |
 
 ## Dependencies
 

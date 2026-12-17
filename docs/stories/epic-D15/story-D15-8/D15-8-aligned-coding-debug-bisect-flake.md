@@ -10,8 +10,12 @@
 
 ## Evidence & Contract Test
 
-- **Measurable result:** `coding` emits computed `test_counts`, `red_hash_match`, and `coverage`; `debug` cites real commits/file lines; `bisect` returns exact culprit SHA where repro flips; `flake-hunt` records `failures_before > 0` and `failures_after == 0`.
-- **Failure cases:** Coverage below threshold without returning to `red`, simulated SaaS blame/snippet strings, `bisect` where good/bad bounds don't flip, or `flake-hunt` passing with `failures_after > 0` fails CI.
+| Job | Measurable result | Failure case |
+|---|---|---|
+| `coding` | Computed `test_counts`, `red_hash_match == true`, and `coverage.threshold_met == true`; `executed_role` verified per stage | Diff coverage below bar not returning to `red`, or unapproved red-test edit |
+| `debug` | Real git commits & file lines cited; repro fails on base & passes on fix with zero masking signs | Simulated blame/snippet output or masking fix (`catch`-all / skipped test) |
+| `bisect` | Repro passes on `good`, fails on `bad`, returns exact culprit SHA where repro flips | Accepting bounds where repro does not flip between `good` and `bad` |
+| `flake-hunt` | Computed `stability` reports `failures_before > 0` and `failures_after == 0` over N varied runs | Marking fixed while `failures_after > 0` |
 
 ## Dependencies
 

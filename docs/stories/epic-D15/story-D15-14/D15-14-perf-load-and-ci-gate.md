@@ -10,8 +10,11 @@
 
 ## Evidence & Contract Test
 
-- **Measurable result:** `perf-investigation` emits `perf_delta { before, after, stdev, beyond_noise: true }`; `load-test` records p50/p95/p99, error %, RPS, and saturation point; `perf-regression-gate` verifies CI fails on synthetic slowdown.
-- **Failure cases:** Optimization within noise (`beyond_noise == false`), `load-test` targeting prod-like env without human approval, or disabled CI benchmark job fails closed.
+| Job | Measurable result | Failure case |
+|---|---|---|
+| `perf-investigation` | Computed `perf_delta { before, after, stdev, beyond_noise: true }` + green test suite | Optimization within measurement noise (`beyond_noise == false`) passing |
+| `load-test` | Report records p50/p95/p99, error %, RPS, saturation point (and flat soak trend if enabled) | Running load against prod-like env without human approval |
+| `perf-regression-gate` | CI benchmark job fails on synthetic slowdown > threshold; scheduled `check` confirms active | Disabled CI bench job going unreported or passing synthetic regression |
 
 ## Dependencies
 

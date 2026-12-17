@@ -13,8 +13,17 @@
 
 ## Evidence & Contract Test
 
-- **Measurable result:** Non-prod smoke failure reverts only that non-prod env with zero calls to `emergency-rollback`; prod smoke failure pauses on `emergency-rollback` human approval; `hosting` & `iac-state` emit `tool_proof` confirming empty post-apply plan; `dns-change` & `cert-watch` verify external resolution/cert.
-- **Failure cases:** Staging/QA smoke failure invoking prod `emergency-rollback`, prod rollback executing without human approval, `iac-drift` mutating state, or prod `decommission`/`dns-change`/`access-change` bypassing human approval fails CI.
+| Job | Measurable result | Failure case |
+|---|---|---|
+| `hosting` | Real IaC plan attached to PR, empty post-apply plan (`tool_proof`), QA/UAT/dev/staging/prod + prod-readiness checklist | Applying without attached plan or accepting non-empty post-apply drift |
+| `deployment-pipeline` | Freeze check, change record, optional canary, mandatory smoke; non-prod smoke fail runs env-scoped revert (**0** `emergency-rollback` calls); prod smoke fail pauses on `emergency-rollback` human approval | Staging/QA/dev smoke failure invoking prod `emergency-rollback`, or prod rollback executing without human approval |
+| `iac-drift` | Scheduled read-only drift/parity/GitOps plan files issue on non-empty diff | Mutating infra state during a drift check |
+| `iac-state` | Human-approved locked state op completes with empty post-op plan (`tool_proof`) | Running state surgery without human approval or leaving plan drift |
+| `decommission` | Inventory → drain & archive → human approval → IaC destroy → DNS/secret cleanup → docs | Destroying infra without human approval or leaving orphaned DNS/secrets |
+| `host-maintenance` | Non-prod wave patched & verified before prod wave with zero unscheduled outage | Patching prod before non-prod wave passes health checks |
+| `cert-watch` | Daily TLS expiry check renews or files issue and verifies live cert post-renew | Missing an expiring cert within threshold or failing to verify renewed cert |
+| `dns-change` | Lower TTL → prod human gate → apply → external DNS verify → restore TTL | Applying prod DNS change without human approval or skipping external verify |
+| `access-change` | `pentester` least-privilege check → owner approval → IaC apply → expiry reminder | Applying over-broad IAM grant or bypassing owner approval |
 
 ## Dependencies
 

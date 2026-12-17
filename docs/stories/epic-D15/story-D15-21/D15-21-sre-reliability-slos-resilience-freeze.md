@@ -10,8 +10,17 @@
 
 ## Evidence & Contract Test
 
-- **Measurable result:** `change-freeze` returns `"hold"` to non-urgent `deployment-pipeline` runs and passes only an `escalation`-approved exception; `compliance-evidence` cites real DCB event IDs per control; `capacity-review` resolves allowlisted schedule ID; `toil-automation` records before/after toil hours.
-- **Failure cases:** Non-urgent deploy bypassing active `change-freeze`, `resilience-test` running on prod or without env gate, or `compliance-evidence` fabricating an unanchored control check fails CI.
+| Job | Measurable result | Failure case |
+|---|---|---|
+| `prod-logging-setup` | Dashboards, SLO burn-rate alerts, and retention policy checked and applied | Alerts with missing burn-rate threshold or unverified retention policy |
+| `slo-setup` | Telemetry SLIs measured, PO-agreed SLOs documented, human-approved error-budget policy saved | Publishing SLOs without PO agreement or human error-budget approval |
+| `reliability-review` | Monthly report cites real SLOs, overdue postmortem actions, alert noise, toil, and capacity metrics | Omitting overdue postmortem actions or fabricating SLO numbers |
+| `capacity-review` | Allowlisted schedule resolves in Elsa; metrics, storage growth, autoscale fit, and cloud spend reported | Schedule ID unresolved or missing storage/cost forecast |
+| `toil-automation` | Top toil item automated with computed before/after toil-hours drop | Claiming toil reduction without before/after measurement |
+| `resilience-test` | Non-prod `chaos`/`game-day` executed with env gate and compared against SLOs | Running chaos against prod or bypassing env gate |
+| `oncall-setup` | Rotation, paging escalation, and handover schedule verified and saved | Saving a schedule with uncovered gaps or missing escalation target |
+| `compliance-evidence` | Audit pack cites real DCB event IDs for every control check | Fabricating an unanchored control check without event IDs |
+| `change-freeze` | Active freeze returns `"hold"` to non-urgent `deployment-pipeline` runs; only `escalation`-approved exception passes | Non-urgent deploy bypassing active freeze without an `escalation` exception |
 
 ## Dependencies
 

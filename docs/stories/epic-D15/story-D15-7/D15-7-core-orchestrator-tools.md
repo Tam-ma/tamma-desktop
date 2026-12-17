@@ -10,8 +10,11 @@
 
 ## Evidence & Contract Test
 
-- **Measurable result:** Every registered tool's JSON schema matches its handler args; `log.append`/`log.search` round-trips entries scoped by `projectId`; `docs.fetch` resolves pinned lockfile version; prod actions (`cloud.restart`/`scale`, `secret.request`) trigger gates.
-- **Failure cases:** Cross-project read leak, untyped refusal text without a closed `code`, or ungated prod `cloud.restart` fails CI.
+| Tool Group | Measurable result | Failure case |
+|---|---|---|
+| Schema & scoping | Every tool's JSON schema matches its handler args; `cursor`/`limit`/`next_cursor` consistent; reads scoped to `projectId` | Cross-project read leak, missing arg description, or untyped refusal without closed `code` |
+| Search, docs & logbook | `docs.fetch` resolves pinned lockfile version; `diagram.render` returns real exit code; `log.append`/`log.search` persists per-project entries | Fetching unpinned doc version or leaking logbook across projects |
+| Gated cloud & escalation tools | `cloud.restart`/`cloud.scale`/`secret.request` enforce Action Catalog / Brain gates; `escalation.raise` opens tracked record | Ungated prod restart/scale or one-way escalation without record ID |
 
 ## Dependencies
 

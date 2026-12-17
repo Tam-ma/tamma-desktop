@@ -10,8 +10,10 @@
 
 ## Evidence & Contract Test (`CT-5`)
 
-- **Measurable result:** Simple vs. complex `TaskSignals` route to different flows/variants while every AI turn selects strictly the #1 available model in its canonical role's D13 `ModelRoutingConfig`. Skill turns (`architect` + `network-architecture`) load the skill prompt while using `architect`'s model order.
-- **Failure cases:** Any code path swapping a role's model based on complexity/size or rejecting a registered `skill` fails `CT-5`.
+| Deliverable | Measurable result | Failure case |
+|---|---|---|
+| Skill loading | `(architect, "network-architecture")` loads skill prompt/schema while `run_turn_streaming` → `run_turn_inner` selects from `architect`'s D13 model order | Unregistered `skill` silently ignored or adding extra Settings role |
+| Jev P3 removal (`CT-5`) | Simple vs. complex `TaskSignals` choose distinct flows while both admit strictly the #1 available model in the step role's D13 order | Any code path selecting `small`/`large` model pair by task size/complexity |
 
 ## Dependencies
 

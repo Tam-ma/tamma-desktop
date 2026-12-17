@@ -13,8 +13,14 @@
 
 ## Evidence & Contract Test
 
-- **Measurable result:** `runbook(follow)` logs every step's check output sequentially; `emergency-rollback` records human approval + post-rollback smoke pass; `support-triage` sets severity/SLA/owner and routes sev1/2 to `incident-response`; `shift-handover` records next on-call ack.
-- **Failure cases:** `emergency-rollback` running without human approval or after a newer release went live, `runbook(follow)` advancing past a failed check instead of calling `escalation`, or `shift-handover` closing without acknowledgement fails CI.
+| Job | Measurable result | Failure case |
+|---|---|---|
+| `incident-response` | Severity/roles assigned, redacted telemetry gathered, gated mitigation logged, status updates sent, RCA/postmortem filed | Running an unapproved prod mitigation or leaking raw secrets/PII in telemetry |
+| `emergency-rollback` | Mandatory level-95 human approval + superseded-release recheck + post-rollback `tester` smoke pass | Executing without human approval or rolling back over a newer live release |
+| `postmortem` | Timeline built from DCB events, blameless doc reviewed by panel, follow-up issues created with owners & due dates | Fabricating timeline entries without event IDs or omitting follow-up owners |
+| `support-triage` | Severity, SLA, owner set; reporter ack drafted; sev1/2 routed to `incident-response`, non-sev1/2 to `triage` | Dropping sev1/2 into regular `triage` or closing without SLA/owner |
+| `runbook` | `write` produces `docType=runbook`; `follow` logs each gated step check sequentially; `review`/`rehearse` open fix PR | `follow` advancing past a failed step check instead of calling `escalation` |
+| `shift-handover` | Handover summary compiled from shift log + open incidents/escalations with next on-call acknowledgement | Closing handover without next on-call ack or omitting an open sev1/2 incident |
 
 ## Dependencies
 

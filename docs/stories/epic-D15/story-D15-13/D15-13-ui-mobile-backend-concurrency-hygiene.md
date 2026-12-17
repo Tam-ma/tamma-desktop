@@ -13,14 +13,15 @@
 
 ## Evidence & Contract Test
 
-- **Measurable result per job:**
-  - `ui-test`: pixel diff under threshold + 0 blocking a11y violations + e2e pass count.
-  - `mobile-test`: simulator build exit 0 + per-device pass matrix.
-  - `backend-test`: computed `test_counts` for contract, clean-DB up/down migration, and queue redelivery/idempotency suites (`failed == 0`).
-  - `test-plan`: computed `tool_proof` asserting 100% of accepted AC IDs map to strategy lines (and zero unknown AC IDs); `exploratory` mode enforces tools-off charter-only contract.
-  - `concurrency`: `stability.race_clean == true` (`-race`/TSan) and async cancel/timeout/memory assertions pass.
-  - `api-migration` / `feature-flag`: computed grep/AST check proving `0` old-API or removed-flag references + both flag paths tested.
-- **Failure cases:** Breaking OpenAPI contract or duplicate message processing in `backend-test`; unmapped or fabricated AC ID in `test-plan`; race warning in `concurrency`; leftover old reference in `api-migration`/`feature-flag`; pixel/a11y regression in `ui-test` all fail closed.
+| Job | Measurable result | Failure case |
+|---|---|---|
+| `ui-test` | Pixel diff under threshold + 0 blocking a11y violations + e2e `failed == 0` | Unaccepted pixel regression or blocking a11y violation passing |
+| `mobile-test` | Simulator build exit 0 + per-device pass matrix via `xcode.*`/`device.session.*` | Signing step running without human escalation or broken simulator launch passing |
+| `backend-test` | Computed `test_counts` (`failed == 0`) across contract, clean-DB up/down migration, and queue retry/idempotency suites | Breaking OpenAPI contract, failed down-migration, or duplicate message processing |
+| `concurrency` | `stability.race_clean == true` (`-race`/TSan) + async cancel/timeout/bounded-memory tests green | Race warning or unbounded memory growth under slow consumer |
+| `test-plan` | `tool_proof` verifies 100% of accepted AC IDs map to strategy lines (0 unknown IDs); `exploratory` mode enforces tools-off charter-only | Unmapped AC, fabricated criterion ID, or exploratory charter claiming live observations |
+| `api-migration` | Computed AST/grep check confirms `0` old-API call sites remaining + all batches green | Passing with leftover old-API reference |
+| `feature-flag` | `add`: default off + both on/off test paths green; `remove`: `0` flag refs remaining + tests green | Default-on new flag, single-path test, or leftover dead branch |
 
 ## Dependencies
 

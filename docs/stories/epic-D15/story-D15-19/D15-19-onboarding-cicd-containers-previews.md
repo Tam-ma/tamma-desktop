@@ -10,8 +10,18 @@
 
 ## Evidence & Contract Test (`CT-1b` Full Local Parity: 16/16)
 
-- **Measurable result:** `CT-1b` now asserts **16/16** Local jobs have executable Lite and Full counterparts; `ci-maintenance` & `container-image` report computed before/after timing/size/CVE deltas; `artifact-publish` records signed digest; `preview-env` confirms teardown on PR close.
-- **Failure cases:** Any weekly cron created by `new-project`, `artifact-publish(retention)` deleting a currently deployed digest, `container-image` shipping a root user or unreduced CVEs, or `preview-env` leaking a closed PR's environment fails CI.
+| Job | Measurable result | Failure case |
+|---|---|---|
+| `new-project` | Local probes + hygiene; Lite adds `AGENTS.md` + branching; Full adds `devops` fresh-clone dev-setup & CI check with zero weekly cron | Creating any weekly cron or missing starter setup on Lite/Full |
+| `pipeline-setup` | CI/CD pipeline PR passes live test run on forge | Merging an unverified pipeline config that fails first CI run |
+| `ci-health` | Failed main build triggers `ci-only-debug` / `revert` path and records main coverage trend | Ignoring red main build or fabricating coverage trend |
+| `ci-maintenance` | Computed before/after median CI duration delta shows measurable speedup with green tests | Claiming speedup without measured before/after timings or disabling tests |
+| `toolchain-upgrade` | Runtime/CI image upgrade PR builds and passes full test matrix | Merging upgrade with skipped matrix jobs or broken lockfile |
+| `artifact-publish` | Reproducible build passes `pentester` scan, signs & pushes digest; `retention` prunes only unreferenced old digests | Publishing unsigned/unscanned artifact or deleting a currently deployed digest |
+| `container-image` | `write`/`slim`/`base-update` Dockerfile emits computed image-size and CVE deltas, non-root user | Shipping a root user, unreduced critical CVEs, or missing size/CVE proof |
+| `preview-env` | Per-PR preview deploys, passes smoke, posts URL, and tears down cleanly on PR close | Leaking preview resources after PR close or skipping smoke check |
+
+Also runs **`CT-1b`** confirming **16/16** Local jobs have executable Lite and Full counterparts.
 
 ## Dependencies
 

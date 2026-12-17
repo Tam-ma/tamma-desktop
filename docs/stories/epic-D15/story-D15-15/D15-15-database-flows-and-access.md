@@ -11,8 +11,16 @@
 
 ## Evidence & Contract Test
 
-- **Measurable result:** `db` emits `db_proof` with `dry_run_rows == applied_rows` and valid `backup_age_h`; `db-profile` proves plan cost & ms drop; `restore-drill` records real RTO and tears down scratch DB; `add-logging` proves emitted log test + 0 secrets.
-- **Failure cases:** Row-count mismatch on `db` write aborts commit; missing/stale backup on staging/prod blocks write; `EXPLAIN ANALYZE` attempted on prod fails closed; raw PII returned by `user-data-access` fails redaction check.
+| Job | Measurable result | Failure case |
+|---|---|---|
+| `data-model-design` | Accepted schema + expand/contract migration strategy doc reviewed by `reviewer` + `developer` | Missing rollback/compat plan or skipping schema review |
+| `db` | `db_proof` confirms `backup_age_h < 24` (staging/prod), `dry_run_rows == applied_rows`, up/down round-trip pass | Row-count mismatch committing write, or stale/missing backup on staging/prod |
+| `db-profile` | `perf_delta` confirms plan cost, mean ms, and query-per-request count drop after `db(migration)` | Running `EXPLAIN ANALYZE` on prod or merging index with no cost/latency gain |
+| `db-health` | Numeric readings recorded for pool waits, locks/deadlocks, bloat %, repl lag s, integrity violations, excess grants, backup age; breaches file issues | Silent green when a threshold breaches or skipping `pentester` grant audit |
+| `restore-drill` | Scratch restore succeeds, integrity & row counts within tolerance, real `rto_s` recorded, scratch DB torn down | Leaving scratch DB running or reporting pass with integrity/row-count failure |
+| `add-logging` | Emitted-line test passes (`tester`) + 0 secrets/PII (`pentester`) | Logging raw secret/PII or merging without emitted-line test |
+| `server-access` | Human approval recorded, session opened & closed within time cap, audit summary persisted | Opening shell without approval or exceeding requested duration/scope |
+| `user-data-access` | Human approval recorded + aggregate counts only returned after redaction check | Returning raw user rows/PII or skipping break-glass approval |
 
 ## Dependencies
 

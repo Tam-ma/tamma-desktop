@@ -5,14 +5,17 @@
 ## Behaviour
 
 1. **Full `desktop-triage` (`Tamma.ElsaServer/BrainCell/DesktopTriagePolicy.cs`, `RolePhaseMap.cs`):** Fix to match `TriageItemCycleWorkflow.cs`: `mark`/`split.create`/`labels.write`/`unmark` (`orchestrator` bookkeeping, no LLM); `triage.context` → `developer` (`triage-context-scan`); `ambiguity.*`, `decision.ac`, `decision.draft` → `product_owner`; `decision.review.*` → 4 specialist seats (`developer` [`triage-defect`], `tester` [`triage-defect`], `pentester` [`assess-vulnerability`], `devops` [`diagnose-incident`]), each selecting from its own Settings model list; `split.decompose` → team split per **D-1**.
-2. **Separate review operation from `Role::Reviewer` (`tammad/src/brain_exec.rs:613`):** Add explicit review-operation metadata (`review_vote` / `output_schema`) on `StepDirective` so `DaemonExecutor` extracts `review_approved` votes on any specialist role turn, not only `Role::Reviewer`.
-3. **Update client & gateway triage sanitizers (`tamma-brain-client/src/triage.rs`, `tamma-brain-protocol/src/triage.rs`):** Add `"decision.review.pentester"` (keeping `"decision.review.security"` only as legacy alias) and add `"executed_role"` to `ALLOWED_RECEIPT_FIELDS` so sanitizer preserves `executed_role` on AI turns and omits it on bookkeeping steps.
+2. **Separate review operation from `Role::Reviewer` (`brain_exec.rs:613`):** Add explicit review-operation metadata (`review_vote` / `output_schema`) on `StepDirective` so `DaemonExecutor` extracts `review_approved` votes on any specialist role turn, not only `Role::Reviewer`.
+3. **Update client & gateway triage sanitizers (`tamma-brain-client/src/triage.rs`, `tamma-brain-protocol/src/triage.rs`):** Add `"decision.review.pentester"` (keeping `"decision.review.security"` only as legacy alias) and add `"executed_role"` to `ALLOWED_RECEIPT_FIELDS`.
 4. **Local `adl.triage` (`tamma-workflows/src/engine.rs:679-684`, `role_prompts.rs`):** Run strictly under `"orchestrator"` and remove `"triager"`.
 
 ## Evidence & Contract Test (`CT-3`)
 
-- **Measurable result:** Full triage matrix tests **(a) 3–1 approve** → writes decided `tamma:` labels & unmarks; **(b) 2–2 reject** → routes back to `decision.draft` revise (≤2 rounds, else `tamma:needs-human`); **(c) failed/malformed vote** → returns `needs_revision` and retries without corrupting tally; **(d) final labels** match `TriageLabels` with `tamma:triaging` removed. Every AI step reports `executed_role` matching the actual `ProviderHub` role; bookkeeping steps report `executed_role: None`.
-- **Failure cases:** A specialist review turn whose vote is ignored (regression of `brain_exec.rs:613`), a receipt stripped of `executed_role` by the sanitizer, or any triage stage running as `planner`/`reviewer`/`triager` fails CI.
+| Job / Seam | Measurable result | Failure case |
+|---|---|---|
+| Full `desktop-triage` panel & roles | 3–1 approve writes decided labels; 2–2 reject loops to `decision.draft` revise (≤2 rounds, else `tamma:needs-human`); malformed vote returns `needs_revision` and retries cleanly; each seat's `executed_role` comes from `run_turn_streaming` → `run_turn_inner` admission | Specialist vote ignored (`brain_exec.rs:613` regression), any stage running as `planner`/`reviewer`, or tally corrupted by failed vote |
+| Triage sanitizers | `decision.review.pentester` accepted; `executed_role` preserved on AI turns and omitted (`None`) on bookkeeping steps | Sanitizer stripping `executed_role` or rejecting `pentester` stage |
+| Local `adl.triage` | Runs end-to-end under `orchestrator` (`executed_role: Some(Orchestrator)`) and writes valid `tamma:` labels | Any reference to `"triager"` in engine, prompts, or events |
 
 ## Dependencies
 

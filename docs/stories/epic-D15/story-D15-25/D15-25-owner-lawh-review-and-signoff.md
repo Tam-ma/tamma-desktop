@@ -11,8 +11,11 @@
 
 ## Evidence & Contract Test
 
-- **Measurable result:** `review-status.yaml` maps 1-to-1 to all 119 jobs in `flow-catalog.v1.json`; multi-tier jobs appear in exactly 1 Lawh section containing all tier versions (16 jobs with 3 real traces, 23 with 2 real traces, 80 with 1 real trace = 174 real traces); approving 1 job immediately flips that job's status to `done` independently of the other 118.
-- **Failure cases:** Splitting a multi-tier job into separate tier review items, attaching mocked/synthetic evidence instead of real run traces with valid `executed_role` and terminal end states, or marking Epic D15 closed while any job is `pending` or `changes_requested` fails CI.
+| Deliverable | Measurable result | Failure case |
+|---|---|---|
+| `scripts/flow-review-publish` | Publishes 1-to-1 **119 Lawh sections** (never split per tier): 16 jobs with 3 real traces, 23 with 2, 80 with 1 (174 real traces total) | Splitting a multi-tier job into separate tier review items or attaching synthetic/mocked traces |
+| `review-status.yaml` per-job Done | Approving 1 job in Lawh immediately flips that job's status to `done` (covering all its tier versions) independently of the other 118 | Blocking an individual job's `done` state until all 119 are approved |
+| Epic D15 exit gate | Epic D15 closes only when all 119 jobs record `approved` in Lawh with valid `executed_role` and terminal end states | Marking Epic D15 closed while any job is `pending` or `changes_requested` |
 
 ## Dependencies
 

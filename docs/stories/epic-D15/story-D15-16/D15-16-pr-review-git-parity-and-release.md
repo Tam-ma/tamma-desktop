@@ -8,13 +8,26 @@
 2. **Lite/Full:** `branch-sync` (conflict resolution on Desktop, escalating migrations/CI to human); `branch-cleanup` (branches + local worktrees); `pr-review-feedback`; `revert` & `backport` (human merge gates).
 3. **Full:**
    - `pr-review`: external PR review (panel incl. performance & design-principles + `security-scan`) → submit approve/request-changes on forge (powers `pr-triage-sweep`).
-   - `release`: **split into `prepare`** (blockers → semver → plan → notes/changelog → release PR merged; **zero** tags/releases/deploys) **and `publish`** (gate → tag + platform release → `artifact-publish` → deploy → announce), enabling safe `release-train` coordination.
-   - `hotfix` (branch from prod tag → fix → fast review → patch `release` → deploy → `backport`) & `flag-rollout` (1%→10%→50%→100% with `sre` health & gate per step → `feature-flag(remove)`).
+   - `release`: **split into `prepare`** (blockers → semver → plan → notes/changelog → release PR merged with **auto-deploy suppressed** so merging produces **zero** tags, releases, or deploys) **and `publish`** (human gate → tag + platform release → `artifact-publish` → single `deployment-pipeline` → announce), enabling safe `release-train` coordination.
+   - `hotfix` (branch from prod tag → fix → fast review → patch `release(prepare)` → human gate → `release(publish)` [single deploy, no duplicate post-release deploy] → `backport`) & `flag-rollout` (1%→10%→50%→100% with `sre` health & gate per step → `feature-flag(remove)`).
 
 ## Evidence & Contract Test (`CT-1b` Wave 4 Gate: 15/16 Local Parity)
 
-- **Measurable result:** `CT-1b` advances executable Local → Lite → Full parity to 15/16 Local jobs; `pr-review` posts a typed forge review verdict; `release(prepare)` merges release PR with `tags_created == 0`, `releases_created == 0`, `deploys_started == 0`; `branch-sync` resolves non-migration conflict with green tests.
-- **Failure cases:** `git-commit-push` attempting to push a secret, `branch-sync` auto-resolving a DB migration conflict without a human, `release(prepare)` creating any tag/release/deploy, or `pr-review` approving with a blocking security finding fails CI.
+| Job | Measurable result | Failure case |
+|---|---|---|
+| `git-commit-push` | Model-authored commit pushed on Local/Lite/Full with secret scan pass | Attempting to push a secret or bypassing secret refusal |
+| `repo-hygiene` | Stale/untracked/ignore report applied on Local/Lite/Full; tracked secret hands off to `secret-leak-response` on Full | Silently deleting tracked secret without triggering `secret-leak-response` |
+| `branch-sync` | Non-migration conflict resolved on Desktop with green tests | Auto-resolving a DB migration or CI conflict without human approval |
+| `branch-cleanup` | Merged branches and stale local worktrees pruned cleanly | Deleting an unmerged branch or active worktree without force confirm |
+| `pr-review-feedback` | Review comments addressed, re-tested, pushed, threads replied | Resolving review threads without pushing fixes or running tests |
+| `revert` | Clean revert PR created and merged only after human gate | Merging revert without human approval or leaving broken build |
+| `backport` | Cherry-pick applied to target release branch with human merge gate | Pushing backport directly without tests or human approval |
+| `pr-review` | Typed forge verdict (approve/request-changes) from specialist panel + `security-scan` | Approving a PR with a blocking security or test finding |
+| `release` | `prepare` merges release PR with `tags == 0`, `releases == 0`, `deploys == 0`; approved `publish` runs **exactly 1** deploy | `prepare` triggering an automatic deploy on PR merge, rejection producing any tag/release/deploy, or approval running >1 deploy |
+| `hotfix` | Patch `release(prepare)` → human gate → `release(publish)` (**exactly 1** deploy, zero deploys on reject) → `backport` PR | Running a duplicate `deployment-pipeline` after `release(publish)` or deploying on rejected gate |
+| `flag-rollout` | 1%→10%→50%→100% steps each record `sre` health + human gate → `feature-flag(remove)` | Advancing rollout step on failing health check or skipping gate |
+
+Also advances **`CT-1b`** executable Local → Lite → Full parity to 15/16 Local jobs.
 
 ## Dependencies
 

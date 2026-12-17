@@ -12,10 +12,15 @@
    - **Full:** Uses the Full team mechanics decided in **D-1**.
 5. **`work` (Local/Lite/Full):** Align Local `adl.issue-to-pr`, Lite `issue-to-pr`, and Full `desktop-work` (D14) to the updated sub-flows.
 
-## Evidence & Contract Test (`CT-1b` Wave 2 Gate)
+## Evidence & Contract Test (`CT-1b` Wave 2 Gate: 13/16 Local Parity)
 
-- **Measurable result:** `CT-1b` verifies executable Local → Lite → Full parity for all **13** Wave 0–2 Local jobs (`git-commit-push`, `repo-hygiene` gated at Wave 4 `D15-16`; `new-project` at Wave 5 `D15-19`); `requirements` validates Scope & NFR presence; Lite `split-work` runs strictly within the 9 Lite roles.
-- **Failure cases:** Lite `split-work` referencing `pentester`/`devops`, missing Scope/NFR in `requirements`, or any of the 13 Wave 0–2 Local jobs lacking an executable Lite or Full counterpart fails CI.
+| Job | Measurable result | Failure case |
+|---|---|---|
+| `requirements` | Accepted Requirements doc contains non-empty AC, Scope (in/out/later), and NFRs | Accepting a doc missing Scope or NFRs |
+| `plan` | Ordered task plan passes `design-principles(check)` + every task bound to ≥1 test case | Skipping principles check or leaving a task without test intent |
+| `spec` | Reviewed epic + ordered story files written to repo with AC across Local, Lite, Full | Missing story file or AC mismatch against epic scope |
+| `split-work` | 2–8 ordered children filed with parent & blocked-by links; Lite uses strictly Lite roles | Lite `split-work` referencing `pentester`/`devops`, or filing <2 / >8 children |
+| `work` | Single root run completes end-to-end across Local, Lite, Full; `CT-1b` passes for all 13 Wave 0–2 Local jobs | Two-run Desktop wrapper in Full or any of the 13 Wave 0–2 Local jobs missing executable Lite/Full counterpart |
 
 ## Dependencies
 

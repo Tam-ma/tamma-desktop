@@ -11,8 +11,12 @@
 
 ## Evidence & Contract Test
 
-- **Measurable result:** `test-authoring` returns computed `coverage` + `mutation.killed > 0`; `coverage-audit` raises coverage/mutation score on fixture repo; `golden-update` records per-file approvals; `coverage-policy` verifies CI fails below threshold.
-- **Failure cases:** Assertion-free test failing to kill a seeded mutant, `golden-update` mutating an unapproved snapshot, removing a test without per-test reviewer sign-off, or setting CI threshold without human approval fails CI.
+| Job | Measurable result | Failure case |
+|---|---|---|
+| `test-authoring` | Computed `coverage` rises + `mutation.killed > 0` on seeded bug (Lite/Full) | Assertion-free test that passes against a seeded mutant |
+| `coverage-audit` | Ranked uncovered critical paths covered + surviving mutants killed + per-test approval recorded for any deletion | Removing a test without per-test `reviewer` approval or lowering mutation score |
+| `golden-update` | Every changed snapshot file carries explicit `reviewer` + human approval and test suite passes | Updating an unapproved snapshot file or bypassing `tests_kept` globally |
+| `coverage-policy` | Human-approved threshold stored + CI PR fails on synthetic coverage drop | Writing CI threshold without human approval or CI job passing below bar |
 
 ## Dependencies
 

@@ -5,12 +5,15 @@
 ## Behaviour
 
 1. Add `lite-triage` to `crates/tamma-brain-core/packs/reference/pack-1.2.0.json`: `mark` (`orchestrator`, bookkeeping) → `ambiguity.score`/`ask`/`fold` (`product_owner`) → `decision.ac` (`product_owner`) → `decision.draft` (`product_owner`) → `labels.write`/`unmark` (`orchestrator`, bookkeeping). Strict subset of Full's triage; uses zero Full-only roles (`devops`, `sre`, `pentester`).
-2. Add `lite-triage` receipt allowlist in `tamma-brain-protocol/src/triage.rs`.
+2. Add `lite-triage` receipt allowlist (preserving `executed_role` on AI turns) in `tamma-brain-protocol/src/triage.rs`.
 
 ## Evidence & Contract Test (`CT-3`)
 
-- **Measurable result:** Configures distinct model names per role (`m-orc`, `m-po`, `m-dev`, `m-test`, `m-pen`, `m-devops`) and executes `adl.triage` (Local), `lite-triage` (Lite), and `desktop-triage` (Full). Asserts every AI turn reports `executed_role` AND invokes that role's exact model, while bookkeeping steps report `executed_role: None` and make zero provider calls.
-- **Failure cases:** Any Lite triage step referencing a Full-only role, any mismatch between invoked model and step role, or a bookkeeping step unexpectedly triggering a provider call fails CI.
+| Tier / Job | Measurable result | Failure case |
+|---|---|---|
+| Local `adl.triage` | Runs under `orchestrator`; `executed_role` & admitted model from `run_turn_streaming` → `run_turn_inner` match `m-orc`; bookkeeping steps report `executed_role: None` | Invoking wrong model or referencing `"triager"` |
+| Lite `lite-triage` | Runs clarity/AC/draft under `product_owner` (`m-po`, incl. failover test) and bookkeeping under `orchestrator` (`executed_role: None`) | Referencing any Full-only role (`devops`, `sre`, `pentester`) or skipping `executed_role` |
+| Full `desktop-triage` | Runs `developer` (`m-dev`), `product_owner` (`m-po`), and 4 specialist review seats (`m-dev`, `m-test`, `m-pen`, `m-devops`) via real admission (incl. failover) + Brain-supplied tracker labels | Any seat running on `reviewer` model or mismatching admitted `executed_role` |
 
 ## Dependencies
 
