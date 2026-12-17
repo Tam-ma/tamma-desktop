@@ -2019,5 +2019,79 @@ fn thread_turn_records_requested_and_reported_models_separately() {
     assert_eq!(hist_attempt["requested_model"], requested, "{hist_attempt}");
 }
 
+#[test]
+fn v5_migration_moves_selected_model_to_requested_and_failed_attempt_starts_empty() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let tid = root(&fx, &t, true);
+    let mut o1 = outcome("first ok");
+    o1.model = Some("only-on-first".into());
+    fx.factory.account("claude-work").next_turn(o1);
+    ok(&t, "thread.send", json!({"thread_id": tid, "text": "one"}));
+    ok(&t, "thread.drive", json!({"thread_id": tid}));
+
+    // Next attempt fails without running a model: must NOT inherit `"only-on-first"`.
+    fx.factory
+        .account("claude-work")
+        .fail_next_turn(ProviderError::new(ErrorKind::InvalidRequest, "bad request"));
+    ok(&t, "thread.send", json!({"thread_id": tid, "text": "two"}));
+    ok(&t, "thread.drive", json!({"thread_id": tid}));
+
+    let hist = t
+        .thread_history("payments", None, Some(&tid), false, None, 20)
+        .unwrap();
+    let failed = hist["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["kind"] == "attempt" && it["state"] != "completed")
+        .expect("failed attempt in thread.history");
+    assert!(
+        failed["model_id"].is_null(),
+        "failed attempt must not invent reported model: {failed}"
+    );
+    assert!(
+        failed["reported_model"].is_null(),
+        "failed attempt must not invent reported model: {failed}"
+    );
+
+    // Simulate a legacy v5 DB where `thread_attempts.model_id` stored `"v5-selected-only"`
+    // and `requested_model` was not yet populated; reopening must migrate it to `requested_model`
+    // and leave `model_id` / `reported_model` NULL across repeated opens.
+    drop(t);
+    let db_path = fx.home.join("threads").join("threads.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE meta SET value = '5' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE thread_attempts SET model_id = 'v5-selected-only', requested_model = NULL WHERE state = 'completed'",
+            [],
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        let reopened = fx.threads();
+        let h = reopened
+            .thread_history("payments", None, Some(&tid), false, None, 20)
+            .unwrap();
+        let migrated = h["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it["kind"] == "attempt" && it["state"] == "completed")
+            .expect("migrated attempt");
+        assert!(migrated["model_id"].is_null(), "{migrated}");
+        assert!(migrated["reported_model"].is_null(), "{migrated}");
+        assert_eq!(
+            migrated["requested_model"], "v5-selected-only",
+            "{migrated}"
+        );
+    }
+}
+
 #[path = "unit/panel_receipts.rs"]
 mod panel_receipts;

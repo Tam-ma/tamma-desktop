@@ -389,6 +389,20 @@ pub fn open(path: &Path) -> Result<Connection> {
             ))?;
         }
     }
+    if version < 6 {
+        // Prior to v6, `thread_attempts.model_id` stored the selected/requested model rather than
+        // a provider-reported model. Move those legacy values to `requested_model` and leave
+        // `model_id` NULL so old selections are never presented as provider-reported models.
+        tx.execute_batch(
+            "UPDATE thread_attempts
+               SET requested_model = COALESCE(requested_model, model_id),
+                   model_id = NULL
+             WHERE model_id IS NOT NULL;
+             UPDATE threads
+               SET model_id = NULL
+             WHERE panel_id IS NULL AND model_id IS NOT NULL;",
+        )?;
+    }
     tx.execute(
         "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
          ON CONFLICT (key) DO UPDATE SET value=excluded.value",

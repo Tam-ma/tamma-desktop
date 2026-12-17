@@ -67,8 +67,12 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 export const RANGE_MS: Record<UsageRange, number> = { "24h": DAY, "7d": 7 * DAY, "30d": 30 * DAY, "90d": 90 * DAY };
 
+export type StoredCostSource = "provider_reported" | "model_priced" | "unpriced";
+
 export interface UsageRecord {
   id: string;
+  /** Underlying turn id when a mixed-model turn expands into multiple per-model rows. */
+  turnId?: string;
   /** Turn completion time (ms). */
   at: number;
   provider: string;
@@ -83,6 +87,12 @@ export interface UsageRecord {
   session: string;
   /** Provider-reported USD for a model without known rates (counted as Other). */
   reportedUsd?: number | null;
+  /** Authoritative stored USD computed once by the daemon/harness (null when unpriced). */
+  storedCostUsd?: number | null;
+  /** How `storedCostUsd` was determined. */
+  costSource?: StoredCostSource;
+  /** True when pricing for this record is incomplete (missing rate for part/all of it). */
+  incompletePricing?: boolean;
 }
 
 /** USD per 1M tokens. Cache rates fall back to the input rate when null/undefined. */
@@ -186,6 +196,8 @@ export interface UsageSummary {
   turns: number;
   providers: string[];
   unpricedModels: string[];
+  /** True when at least one contributing model/record lacked a rate and reported cost. */
+  incompletePricing: boolean;
 }
 
 interface Priced {
@@ -195,15 +207,48 @@ interface Priced {
   source: PriceSource;
   split: CostSplit;
   other: number;
+  unpriced: boolean;
+  incomplete: boolean;
 }
 
 function priceAll(records: readonly UsageRecord[], overrides: Readonly<Record<string, PriceOverride>>, book: Readonly<Record<string, ModelPrice>>): Priced[] {
   return records.map((record) => {
     const model = effectiveModel(record.model, overrides);
+    const hasOverride = hasCustomRate(overrides[model]);
+    // Stored per-message/per-model costs from the daemon are the single source of truth; never
+    // re-price tokens unless the viewer explicitly set a custom override for this model or the
+    // record predates stored daemon pricing.
+    if (!hasOverride && (record.costSource !== undefined || record.storedCostUsd !== undefined)) {
+      if (record.costSource === "unpriced" || record.storedCostUsd == null) {
+        return {
+          model,
+          record,
+          price: null,
+          source: "unpriced",
+          split: { standard: 0, premium: 0 },
+          other: 0,
+          unpriced: true,
+          incomplete: true,
+        };
+      }
+      const usd = Math.max(0, record.storedCostUsd);
+      const isReported = record.costSource === "provider_reported";
+      return {
+        model,
+        record,
+        price: null,
+        source: "automatic",
+        split: isReported ? { standard: 0, premium: 0 } : { standard: usd, premium: 0 },
+        other: isReported ? usd : 0,
+        unpriced: false,
+        incomplete: record.incompletePricing === true,
+      };
+    }
     const { price, source } = resolvePrice(model, overrides, book);
     const split = price ? costOf(record, price) : { standard: 0, premium: 0 };
     const other = price ? 0 : Math.max(0, record.reportedUsd ?? 0);
-    return { model, record, price, source, split, other };
+    const unpriced = !price;
+    return { model, record, price, source, split, other, unpriced, incomplete: (unpriced && record.reportedUsd == null) || record.incompletePricing === true };
   });
 }
 
@@ -216,8 +261,10 @@ export function summarize(
   const cost = { standard: 0, premium: 0, other: 0, total: 0 };
   let savings = 0;
   const sessions = new Set<string>();
+  const turnIds = new Set<string>();
   const providers = new Set<string>();
   const unpriced = new Set<string>();
+  let incompletePricing = false;
   for (const p of priceAll(records, overrides, book)) {
     const r = p.record;
     t.input += r.input;
@@ -228,8 +275,10 @@ export function summarize(
     cost.premium += p.split.premium;
     cost.other += p.other;
     if (p.price) savings += (r.cacheRead * Math.max(0, p.price.inputPerM - (p.price.cacheReadPerM ?? p.price.inputPerM))) / 1e6;
-    else unpriced.add(p.model);
+    if (p.unpriced) unpriced.add(p.model);
+    if (p.incomplete) incompletePricing = true;
     sessions.add(`${r.environment}:${r.session}`);
+    turnIds.add(r.turnId ?? r.id);
     providers.add(r.provider);
   }
   t.total = t.input + t.output + t.cacheRead + t.cacheWrite;
@@ -241,9 +290,10 @@ export function summarize(
     cacheSavingsUsd: savings,
     cost,
     sessions: sessions.size,
-    turns: records.length,
+    turns: turnIds.size,
     providers: [...providers].sort(),
     unpricedModels: [...unpriced].sort(),
+    incompletePricing,
   };
 }
 
@@ -302,6 +352,7 @@ export interface ModelRow {
   /** Estimated USD per 1M tokens (null when unpriced). */
   costPerM: number | null;
   source: PriceSource;
+  incompletePricing?: boolean;
 }
 
 export function modelBreakdown(
@@ -309,7 +360,7 @@ export function modelBreakdown(
   overrides: Readonly<Record<string, PriceOverride>> = {},
   book: Readonly<Record<string, ModelPrice>> = {},
 ): ModelRow[] {
-  const rows = new Map<string, ModelRow & { _providers: Set<string>; _from: Set<string> }>();
+  const rows = new Map<string, ModelRow & { _providers: Set<string>; _from: Set<string>; _incomplete: boolean }>();
   for (const p of priceAll(records, overrides, book)) {
     const r = p.record;
     let row = rows.get(p.model);
@@ -331,6 +382,7 @@ export function modelBreakdown(
         source: p.source,
         _providers: new Set(),
         _from: new Set(),
+        _incomplete: false,
       };
       rows.set(p.model, row);
     }
@@ -344,9 +396,11 @@ export function modelBreakdown(
     row.cost += p.split.standard + p.split.premium + p.other;
     row.premium += p.split.premium;
     row.turns += 1;
+    if (p.incomplete) row._incomplete = true;
+    if (row.source === "unpriced" && p.source !== "unpriced") row.source = p.source;
   }
   return [...rows.values()]
-    .map(({ _providers, _from, ...row }) => {
+    .map(({ _providers, _from, _incomplete, ...row }) => {
       const denom = row.input + row.cacheRead;
       return {
         ...row,
@@ -354,6 +408,7 @@ export function modelBreakdown(
         mappedFrom: [..._from].sort(),
         cacheHitRate: denom > 0 ? row.cacheRead / denom : null,
         costPerM: row.source === "unpriced" || row.tokens === 0 ? null : (row.cost / row.tokens) * 1e6,
+        ...(_incomplete ? { incompletePricing: true } : {}),
       };
     })
     .sort((a, b) => b.cost - a.cost || b.tokens - a.tokens || a.model.localeCompare(b.model));

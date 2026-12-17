@@ -69,7 +69,11 @@
       <p class="text-xs text-faint">Sessions · turns</p>
       <p class="text-xl font-semibold tabular-nums">{sum.sessions.toLocaleString()} · {sum.turns.toLocaleString()}</p>
       <p class="mt-2 text-xs text-muted">{sum.providers.length} provider{sum.providers.length === 1 ? "" : "s"} active</p>
-      {#if sum.unpricedModels.length}<p class="text-2xs text-warn" data-testid="unpriced">{sum.unpricedModels.length} unpriced model{sum.unpricedModels.length === 1 ? "" : "s"} — set a custom price</p>{/if}
+      {#if sum.unpricedModels.length}
+        <p class="text-2xs text-warn" data-testid="unpriced">Incomplete pricing: {sum.unpricedModels.length} unpriced model{sum.unpricedModels.length === 1 ? "" : "s"} — set a custom price</p>
+      {:else if sum.incompletePricing}
+        <p class="text-2xs text-warn" data-testid="unpriced">Incomplete pricing — some turns lacked a model rate</p>
+      {/if}
     </section>
   </div>
 

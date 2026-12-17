@@ -1900,3 +1900,128 @@ fn claude_streamed_subagent_model_and_deduped_usage_recorded_without_model_usage
     assert_eq!(sonnet.usage.input_tokens, 200);
     assert_eq!(sonnet.usage.output_tokens, 100);
 }
+
+#[test]
+fn claude_reconciles_partial_model_usage_consumes_streamed_once_across_results_and_uses_assistant_cost(
+) {
+    // 1. Partial `modelUsage` (Sonnet only) reconciles with streamed Haiku assistant message.
+    let (peer, _seen) = mock(|m| {
+        m.recv();
+        m.emit(json!({
+            "type": "assistant", "session_id": "s-partial", "requestId": "r1",
+            "message": {"id": "m1", "model": "claude-sonnet-4-5", "usage": {"output_tokens": 10}, "content": [{"type": "text", "text": "a"}]}
+        }));
+        m.emit(json!({
+            "type": "assistant", "session_id": "s-partial", "parent_tool_use_id": "tu1", "requestId": "r2",
+            "message": {"id": "m2", "model": "claude-haiku-4-5", "usage": {"output_tokens": 1000}, "content": [{"type": "text", "text": "b"}]}
+        }));
+        m.emit(json!({
+            "type": "result", "subtype": "success", "is_error": false, "session_id": "s-partial",
+            "result": "done", "model": "claude-sonnet-4-5",
+            "usage": {"output_tokens": 1010},
+            "modelUsage": {"claude-sonnet-4-5": {"outputTokens": 10}}
+        }));
+        m.wait_eof();
+    });
+    let (_s, exec) = collecting();
+    let wire = StreamJsonWire;
+    let out = drive_session_restricted(
+        peer,
+        &wire,
+        &[wire.user_frame("go")],
+        &exec,
+        limits(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(out.usage.output_tokens, 1010);
+    assert_eq!(out.model_usage.len(), 2, "{:?}", out.model_usage);
+    assert_eq!(
+        out.model_usage
+            .iter()
+            .find(|e| e.model == "claude-sonnet-4-5")
+            .unwrap()
+            .usage
+            .output_tokens,
+        10
+    );
+    assert_eq!(
+        out.model_usage
+            .iter()
+            .find(|e| e.model == "claude-haiku-4-5")
+            .unwrap()
+            .usage
+            .output_tokens,
+        1000
+    );
+
+    // 2. Two results in one turn (10 then 20): drained at first result -> total 30, never 40.
+    let (peer2, _seen2) = mock(|m| {
+        m.recv();
+        m.emit(json!({
+            "type": "assistant", "session_id": "s-two", "requestId": "r1",
+            "message": {"id": "m1", "model": "claude-sonnet-4-5", "usage": {"output_tokens": 10}, "content": [{"type": "text", "text": "one"}]}
+        }));
+        m.emit(json!({
+            "type": "result", "subtype": "success", "is_error": false, "session_id": "s-two",
+            "result": "one", "model": "claude-sonnet-4-5",
+            "usage": {"output_tokens": 10},
+            "modelUsage": {"claude-sonnet-4-5": {"outputTokens": 10}}
+        }));
+        m.emit(json!({
+            "type": "assistant", "session_id": "s-two", "requestId": "r2",
+            "message": {"id": "m2", "model": "claude-sonnet-4-5", "usage": {"output_tokens": 20}, "content": [{"type": "text", "text": "two"}]}
+        }));
+        m.emit(json!({
+            "type": "result", "subtype": "success", "is_error": false, "session_id": "s-two",
+            "result": "two", "model": "claude-sonnet-4-5",
+            "usage": {"output_tokens": 20}
+        }));
+        m.wait_eof();
+    });
+    let (_s, exec) = collecting();
+    let out2 = drive_session_restricted(
+        peer2,
+        &wire,
+        &[wire.user_frame("go")],
+        &exec,
+        limits(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        out2.usage.output_tokens, 30,
+        "must not double-count across results"
+    );
+    assert_eq!(out2.model_usage.len(), 1);
+    assert_eq!(out2.model_usage[0].usage.output_tokens, 30);
+
+    // 3. Assistant-level `costUSD` is captured when `result` omits `total_cost_usd`.
+    let (peer3, _seen3) = mock(|m| {
+        m.recv();
+        m.emit(json!({
+            "type": "assistant", "session_id": "s-cost", "requestId": "r1", "costUSD": 0.42,
+            "message": {"id": "m1", "model": "claude-sonnet-4-5", "usage": {"output_tokens": 10}, "content": [{"type": "text", "text": "hi"}]}
+        }));
+        m.emit(json!({
+            "type": "result", "subtype": "success", "is_error": false, "session_id": "s-cost",
+            "result": "hi", "model": "claude-sonnet-4-5", "usage": {"output_tokens": 10}
+        }));
+        m.wait_eof();
+    });
+    let (_s, exec) = collecting();
+    let out3 = drive_session_restricted(
+        peer3,
+        &wire,
+        &[wire.user_frame("go")],
+        &exec,
+        limits(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(out3.reported_cost_micros, Some(420_000));
+    assert_eq!(out3.model_usage[0].reported_cost_micros, Some(420_000));
+}

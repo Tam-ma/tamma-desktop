@@ -238,7 +238,9 @@ fn claude_resumes_use_estimates_when_a_delta_is_unavailable() {
         None
     );
     let budget = fx.hub.budget_status(None).unwrap();
-    assert_eq!(budget["totals"]["estimated_usd"]["micros"], 40_000);
+    // All five turns without a usable reported delta (including the first turn before custom
+    // prices were set) share the single turn-usage rate ($1/MTok × 10k input = 10_000 micros).
+    assert_eq!(budget["totals"]["estimated_usd"]["micros"], 50_000);
     assert_eq!(budget["totals"]["actual_usd"]["micros"], 100_000);
 }
 
@@ -1368,4 +1370,304 @@ fn mixed_model_harness_usage_prices_each_model_separately_and_skips_synthetic() 
     let rec4 = fx.records().pop().unwrap();
     assert_eq!(rec4.equivalent_cost_micros, None);
     assert_eq!(rec4.trace.cost_source, Some(CostSource::Unpriced));
+}
+
+#[test]
+fn single_cost_feeds_subscription_ledger_and_finish_event() {
+    use tamma_providers::drivers::harness::claude_result_after_with_models;
+
+    let fx = Fixture::new();
+    // Even with a custom price_book covering only the selected model, the ledger MUST consume
+    // the single per-model cost from `turn_usage_record` ($0.005150), never pricing aggregate
+    // tokens with the selected model ($0.015150).
+    fx.hub
+        .budget_set(spec(json!({
+            "prices": {"version": "probe", "models": {
+                "claude-sonnet-4-5": {"input_per_mtok": 3_000_000, "output_per_mtok": 15_000_000}
+            }}
+        })))
+        .unwrap();
+    let mixed = claude_result_after_with_models(
+        &json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "session_id": "s-ledger-mix",
+            "result": "done",
+            "model": "claude-sonnet-4-5",
+            "usage": {"input_tokens": 0, "output_tokens": 1_010, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+            "modelUsage": {
+                "claude-sonnet-4-5": {"inputTokens": 0, "outputTokens": 10, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0},
+                "claude-haiku-4-5": {"inputTokens": 0, "outputTokens": 1_000, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}
+            }
+        }),
+        false,
+        None,
+        Some("claude-sonnet-4-5"),
+    )
+    .unwrap();
+    fx.factory.account("claude-work").next_turn(mixed);
+    let _ = fx
+        .hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-ledger-mix",
+            "role": "developer",
+            "input": "code",
+            "model": {"instance_id": "claude-work", "model": "claude-sonnet-4-5"},
+        })))
+        .unwrap();
+
+    let rec = fx.records().pop().unwrap();
+    assert_eq!(rec.equivalent_cost_micros, Some(5_150));
+
+    let events = fx.events.lock().unwrap().clone();
+    let ledger = events
+        .iter()
+        .rev()
+        .find(|e| e.event_type == tamma_providers::events::COST_RECORDED)
+        .expect("COST.RECORDED event");
+    assert_eq!(ledger.payload["amountMicros"], 5_150, "{ledger:?}");
+    assert_eq!(ledger.payload["amountUsd"], "0.005150", "{ledger:?}");
+
+    let finish = events
+        .iter()
+        .rev()
+        .find(|e| e.event_type == tamma_providers::events::TURN_COMPLETED)
+        .expect("PROVIDER_RUN.FINISH.SUCCEEDED");
+    assert_eq!(finish.payload["costMicros"], 5_150, "{finish:?}");
+    assert_eq!(finish.payload["costSource"], "model_priced", "{finish:?}");
+    assert_eq!(
+        finish.payload["modelUsage"].as_array().unwrap().len(),
+        2,
+        "{finish:?}"
+    );
+}
+
+#[test]
+fn provider_reported_cost_per_model_grouping_incomplete_pricing_and_legacy_normalization() {
+    use tamma_providers::driver::ModelTokenUsage;
+    use tamma_providers::pricing::Pricing;
+    use tamma_providers::turn_usage::{
+        cost_note, price_turn, summarize, CostBasis, CostSource, GroupBy, ModelSource, TokenCount,
+        TotalsFilter, TurnFacts, TurnTokens, UsageSource,
+    };
+
+    let p = Pricing::shipped();
+    let base_facts =
+        |id: &str, model: &str, model_usage: Vec<ModelTokenUsage>, rep: Option<i64>| TurnFacts {
+            turn_id: id.into(),
+            at_ms: 1_795_910_399_000,
+            project_id: Some("p1".into()),
+            run_id: Some("r1".into()),
+            role: "developer".into(),
+            agent_id: "a1".into(),
+            account_id: "claude-work".into(),
+            provider: "claude".into(),
+            billing: "subscription".into(),
+            model: model.into(),
+            model_source: ModelSource::Reported,
+            pricing_model: None,
+            model_usage,
+            multi_model_single_total: false,
+            tokens: TurnTokens {
+                input: TokenCount::reported(0),
+                output: TokenCount::reported(1_010),
+                cache_read: TokenCount::reported(0),
+                cache_write: TokenCount::reported(0),
+                reasoning: TokenCount::NOT_REPORTED,
+            },
+            usage_source: UsageSource::Turn,
+            duration_ms: Some(1_000),
+            provider_reported_cost_micros: rep,
+            single_request: false,
+        };
+
+    let sonnet_10 = ModelTokenUsage {
+        model: "claude-sonnet-4-5".into(),
+        usage: TokenUsage {
+            output_tokens: 10,
+            ..TokenUsage::default()
+        },
+        reported: Some(UsageReported::all()),
+        reported_cost_micros: None,
+    };
+    let haiku_1000 = ModelTokenUsage {
+        model: "claude-haiku-4-5".into(),
+        usage: TokenUsage {
+            output_tokens: 1_000,
+            ..TokenUsage::default()
+        },
+        reported: Some(UsageReported::all()),
+        reported_cost_micros: None,
+    };
+
+    // 1. Mixed turn splits cleanly across contributing models in GroupBy::Model.
+    let mixed = price_turn(
+        &p,
+        base_facts(
+            "t-mixed",
+            "claude-sonnet-4-5",
+            vec![sonnet_10.clone(), haiku_1000.clone()],
+            None,
+        ),
+    );
+    let s_mixed = summarize([&mixed], &TotalsFilter::default(), &[GroupBy::Model]);
+    let rows = &s_mixed.groups[&GroupBy::Model];
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let sonnet_row = rows.iter().find(|r| r.key == "claude-sonnet-4-5").unwrap();
+    let haiku_row = rows.iter().find(|r| r.key == "claude-haiku-4-5").unwrap();
+    assert_eq!(
+        (sonnet_row.tokens.output, sonnet_row.equivalent_cost_micros),
+        (10, 150)
+    );
+    assert_eq!(
+        (haiku_row.tokens.output, haiku_row.equivalent_cost_micros),
+        (1_000, 5_000)
+    );
+    assert_eq!(s_mixed.total.equivalent_cost_micros, 5_150);
+
+    // 2. Provider-reported $0.42 wins over list-price $0.005150 AND on unknown-rate models.
+    let reported_known = price_turn(
+        &p,
+        base_facts(
+            "t-rep-known",
+            "claude-sonnet-4-5",
+            vec![sonnet_10.clone(), haiku_1000.clone()],
+            Some(420_000),
+        ),
+    );
+    assert_eq!(reported_known.equivalent_cost_micros, Some(420_000));
+    assert_eq!(
+        reported_known.trace.cost_source,
+        Some(CostSource::ProviderReported)
+    );
+    let s_rep = summarize(
+        [&reported_known],
+        &TotalsFilter::default(),
+        &[GroupBy::Model],
+    );
+    assert_eq!(s_rep.total.equivalent_cost_micros, 420_000);
+    assert_eq!(
+        s_rep.groups[&GroupBy::Model]
+            .iter()
+            .map(|r| r.equivalent_cost_micros)
+            .sum::<i64>(),
+        420_000
+    );
+
+    let reported_unknown = price_turn(
+        &p,
+        base_facts("t-rep-unk", "custom-unpriced", Vec::new(), Some(420_000)),
+    );
+    assert_eq!(reported_unknown.equivalent_cost_micros, Some(420_000));
+    assert_eq!(
+        reported_unknown.trace.cost_source,
+        Some(CostSource::ProviderReported)
+    );
+    let s_rep_unk = summarize(
+        [&reported_unknown],
+        &TotalsFilter::default(),
+        &[GroupBy::Model],
+    );
+    assert_eq!(s_rep_unk.total.equivalent_cost_micros, 420_000);
+    assert!(s_rep_unk.total.unpriced_models.is_empty());
+
+    // 3. Unpriced helper preserves priced primary, marks incomplete_pricing, and blames only helper.
+    let unpriced_helper = ModelTokenUsage {
+        model: "custom-helper".into(),
+        usage: TokenUsage {
+            output_tokens: 1_000,
+            ..TokenUsage::default()
+        },
+        reported: Some(UsageReported::all()),
+        reported_cost_micros: None,
+    };
+    let partial_priced = price_turn(
+        &p,
+        base_facts(
+            "t-unk-helper",
+            "claude-sonnet-4-5",
+            vec![sonnet_10.clone(), unpriced_helper],
+            None,
+        ),
+    );
+    assert_eq!(partial_priced.equivalent_cost_micros, Some(150));
+    assert_eq!(partial_priced.cost_basis, CostBasis::Estimated);
+    assert!(partial_priced
+        .cost_notes
+        .contains(&cost_note::INCOMPLETE_PRICING.to_owned()));
+    let s_helper = summarize(
+        [&partial_priced],
+        &TotalsFilter::default(),
+        &[GroupBy::Model],
+    );
+    assert_eq!(s_helper.total.equivalent_cost_micros, 150);
+    assert_eq!(s_helper.total.incomplete_pricing_turns, 1);
+    assert_eq!(
+        s_helper.total.unpriced_models,
+        vec!["custom-helper".to_owned()]
+    );
+
+    // 4. Per-entry channel availability stays per message: omitting cache_read on one model does
+    //    NOT borrow `reported` from top-level tokens.
+    let missing_cache_entry = ModelTokenUsage {
+        model: "claude-sonnet-4-5".into(),
+        usage: TokenUsage {
+            output_tokens: 10,
+            ..TokenUsage::default()
+        },
+        reported: Some(UsageReported {
+            input: false,
+            output: true,
+            cache_read: false,
+            cache_write: false,
+        }),
+        reported_cost_micros: None,
+    };
+    let per_entry = price_turn(
+        &p,
+        base_facts(
+            "t-chan",
+            "claude-sonnet-4-5",
+            vec![missing_cache_entry],
+            None,
+        ),
+    );
+    assert_eq!(per_entry.cost_basis, CostBasis::Estimated);
+    assert!(per_entry
+        .cost_notes
+        .contains(&cost_note::TOKENS_MISSING.to_owned()));
+
+    // 5. Legacy records without `model_source` or with `selected`/`catalog`/`account_default`
+    //    deserialize cleanly and group under `"unknown"`.
+    for src in [
+        None,
+        Some("selected"),
+        Some("catalog"),
+        Some("account_default"),
+    ] {
+        let mut raw = json!({
+            "record_version": 1,
+            "turn_id": format!("t-legacy-{}", src.unwrap_or("none")),
+            "at_ms": 1_700_000_000_000i64,
+            "role": "developer",
+            "agent_id": "a",
+            "account_id": "claude-work",
+            "provider": "claude",
+            "billing": "subscription",
+            "model": "selected-only",
+            "tokens": {"input": 10, "output": 10, "cache_read": 0, "cache_write": 0, "reasoning": "not_reported"},
+            "usage_source": "turn",
+            "cost_basis": "estimated",
+            "price_table_version": "test",
+            "unit_prices_per_mtok": {}
+        });
+        if let Some(s) = src {
+            raw["model_source"] = json!(s);
+        }
+        let rec: TurnUsageRecord = serde_json::from_value(raw).unwrap();
+        assert_eq!(rec.effective_model(), "unknown");
+        let s = summarize([&rec], &TotalsFilter::default(), &[GroupBy::Model]);
+        assert_eq!(s.groups[&GroupBy::Model][0].key, "unknown");
+    }
 }

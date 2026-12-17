@@ -322,6 +322,12 @@ pub struct Turn {
     pub fallback_reason: Option<String>,
     pub tokens: Tokens,
     pub cost_usd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_basis: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_source: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete_pricing: bool,
     pub started_at_ms: i64,
     pub ms: i64,
     /// Set for a repair round or a retry: the violation codes or the failure.
@@ -1023,6 +1029,8 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
     }
     let mut chat_turns = 0u32;
     let mut no_duration = 0u32;
+    let mut incomplete_pricing_turns = 0u32;
+    let mut estimated_pricing_turns = 0u32;
     let mut turns: Vec<Turn> = Vec::new();
     let mut turn_intervals: Vec<(i64, i64, Option<String>)> = Vec::new();
     let session_key_of = |e: &Ev<'_>| -> Option<&str> {
@@ -1128,7 +1136,8 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         let sess_key = session_key_of(e);
         // Join this attempt to its own `ACT.SESSION.STARTED`: exact `attemptId` first, then the
         // latest unused session start preceding this cost record, falling back to the latest
-        // preceding session start when multiple retries share a single session start.
+        // preceding session start when multiple retries share a single session start. Never fall
+        // forward to a later attempt's session start.
         let matched_start: Option<(i64, Option<TurnCli>)> = sess_key.and_then(|key| {
             let starts = session_starts.get(key)?;
             let used = used_starts.get_mut(key)?;
@@ -1143,7 +1152,17 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
                         .rfind(|(i, s)| !used[*i] && s.seq < e.seq)
                 })
                 .or_else(|| starts.iter().enumerate().rfind(|(_, s)| s.seq < e.seq))
-                .or_else(|| starts.iter().enumerate().next())
+                .or_else(|| {
+                    // When a legacy `ACT.SESSION.STARTED` is keyed directly by this exact
+                    // attempt's `turn_id` (not a shared `live_turn_id`), allow matching it even if
+                    // replayed/appended out of sequence relative to `COST.TURN.RECORDED`.
+                    (key == turn_id.as_str()).then(|| {
+                        starts
+                            .iter()
+                            .enumerate()
+                            .find(|(i, s)| !used[*i] && s.attempt_id.is_none())
+                    })?
+                })
                 .map(|(i, _)| i)?;
             used[idx] = true;
             Some((starts[idx].ms, starts[idx].cli.clone()))
@@ -1376,7 +1395,35 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             fell_back,
             fallback_reason,
             tokens,
-            cost_usd: str_at(e.p, "equivalent_cost_usd"),
+            cost_usd: {
+                let provider_cost = str_at(e.p, "provider_reported_cost_usd");
+                let equiv_cost = str_at(e.p, "equivalent_cost_usd");
+                provider_cost.or(equiv_cost)
+            },
+            cost_basis: {
+                let basis = str_at(e.p, "cost_basis");
+                if basis.as_deref() == Some("estimated") {
+                    estimated_pricing_turns += 1;
+                }
+                basis
+            },
+            cost_source: str_at(e.p, "costSource").or_else(|| str_at(e.p, "cost_source")),
+            incomplete_pricing: {
+                let has_provider_cost = str_at(e.p, "provider_reported_cost_usd").is_some();
+                let notes_incomplete =
+                    e.p.get("cost_notes")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| {
+                            arr.iter().any(|v| {
+                                matches!(v.as_str(), Some("incomplete_pricing" | "price_unknown"))
+                            })
+                        });
+                let incomplete = !has_provider_cost && notes_incomplete;
+                if incomplete {
+                    incomplete_pricing_turns += 1;
+                }
+                incomplete
+            },
             started_at_ms: t_start,
             ms: duration,
             repair: None,
@@ -1396,6 +1443,22 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         notes.push(Note {
             code: "turn_without_duration",
             detail: format!("{no_duration} turn(s) recorded no duration and count as zero"),
+        });
+    }
+    if incomplete_pricing_turns > 0 {
+        notes.push(Note {
+            code: "incomplete_pricing",
+            detail: format!(
+                "{incomplete_pricing_turns} turn(s) had incomplete pricing (missing rates for one \
+                 or more contributing models)"
+            ),
+        });
+    } else if estimated_pricing_turns > 0 {
+        notes.push(Note {
+            code: "estimated_pricing",
+            detail: format!(
+                "{estimated_pricing_turns} turn(s) used estimated pricing (not a plain list price)"
+            ),
         });
     }
 

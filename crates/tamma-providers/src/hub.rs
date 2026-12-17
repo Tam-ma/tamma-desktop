@@ -9683,17 +9683,17 @@ impl ProviderHub {
                     .claude_turn_cost(d, &outcome, !review && !spec.ephemeral);
         }
         let mut events = Vec::new();
-        // Usage: Tier 2 headers, Tier 3 sample, success clears the transient streak; a
-        // successful bounded recovery trial is verified recovery.
-        let cost_estimate = inner
-            .state
-            .cost
-            .price_book
-            .models
-            .get(&d.selection.model)
-            .and_then(|p| p.cost(&outcome.usage));
+        // Single pricing pass for this turn: `turn_usage_record` computes per-model harness costs
+        // (honoring provider-reported cost -> per-model rates -> unknown), and feeds the ledger,
+        // `COST.TURN.RECORDED`, and `PROVIDER_RUN.FINISH.SUCCEEDED` with that exact same result.
+        let effective_pricing = self.pricing_with_price_book(&inner.state.cost.price_book);
+        let record =
+            self.turn_usage_record_with_pricing(&effective_pricing, spec, d, &inst, &outcome, now);
+        let stored_cost = record.effective_cost_micros();
+        let cost_is_provider_reported =
+            record.trace.cost_source == Some(crate::turn_usage::CostSource::ProviderReported);
         let cash = match inst.billing {
-            Billing::Api => outcome.reported_cost_micros.or(cost_estimate).unwrap_or(0),
+            Billing::Api => stored_cost.unwrap_or(0),
             _ => 0,
         };
         let recovered = {
@@ -9724,7 +9724,7 @@ impl ProviderHub {
                 .state
                 .limit_notices(&inst, recovered.clone(), recovered.is_some(), now);
         let recovered = recovered.is_some();
-        // Cost ledger.
+        // Cost ledger: strictly consumes `record`'s stored cost, never re-pricing aggregate tokens.
         let usage_id = outcome
             .usage_id
             .clone()
@@ -9735,15 +9735,16 @@ impl ProviderHub {
             workflow_id: &spec.workflow_id,
             project_id: spec.project_id.as_deref(),
         };
-        let price_version =
-            Some(inner.state.cost.price_book.version.clone()).filter(|v| !v.is_empty());
+        let price_version = Some(inner.state.cost.price_book.version.clone())
+            .filter(|v| !v.is_empty())
+            .or_else(|| Some(record.price_table_version.clone()));
         let mut ledger = None;
         match inst.billing {
             Billing::Api => {
-                let (bucket, amount) = match (outcome.reported_cost_micros, cost_estimate) {
-                    (Some(a), _) => (Some(Bucket::ActualUsd), a),
-                    (None, Some(e)) => (Some(Bucket::EstimatedUsd), e),
-                    (None, None) => (None, 0),
+                let (bucket, amount) = match stored_cost {
+                    Some(a) if cost_is_provider_reported => (Some(Bucket::ActualUsd), a),
+                    Some(e) => (Some(Bucket::EstimatedUsd), e),
+                    None => (None, 0),
                 };
                 if let Some(b) = bucket {
                     inner.state.cost.record(
@@ -9767,13 +9768,13 @@ impl ProviderHub {
                 }
             }
             Billing::Subscription => {
-                if let Some(v) = cost_estimate.or(outcome.reported_cost_micros) {
+                if let Some(v) = stored_cost {
                     inner.state.cost.record(
                         &attr,
                         &usage_id,
                         Bucket::ImputedSubscriptionValueUsd,
                         v,
-                        if cost_estimate.is_some() {
+                        if !cost_is_provider_reported {
                             price_version.clone()
                         } else {
                             None
@@ -9800,7 +9801,23 @@ impl ProviderHub {
             completed.payload["why_this_model"] = payload["why_this_model"].clone();
             completed.payload["operation_id"] = payload["operation_id"].clone();
         }
-        let record = self.turn_usage_record(spec, d, &inst, &outcome, now);
+        completed.payload["costMicros"] = json!(record.equivalent_cost_micros);
+        if let Some(usd) = &record.equivalent_cost_usd {
+            completed.payload["costUsd"] = json!(usd);
+        }
+        if let Some(cs) = record.trace.cost_source {
+            completed.payload["costSource"] = json!(cs);
+        }
+        completed.payload["costBasis"] = json!(record.cost_basis);
+        if !record.cost_notes.is_empty() {
+            completed.payload["costNotes"] = json!(&record.cost_notes);
+        }
+        if let Some(tb) = record.trace.token_breakdown {
+            completed.payload["tokenBreakdown"] = json!(tb);
+        }
+        if !record.trace.model_usage.is_empty() {
+            completed.payload["modelUsage"] = json!(&record.trace.model_usage);
+        }
         // The three kinds of model, never filled from one another (`crate::model_kinds`).
         // `model` (kept for older readers) and `requestedModel` are what routing chose;
         // `resolvedModel` is what Tamma asked the tool for, with `resolvedModelSource` saying
@@ -9923,10 +9940,49 @@ impl ProviderHub {
         }))
     }
 
+    fn pricing_with_price_book(&self, book: &crate::cost::PriceBook) -> crate::pricing::Pricing {
+        if book.models.is_empty() {
+            return self.pricing.clone();
+        }
+        let mut overrides = self.pricing.overrides().to_vec();
+        for (model, price) in &book.models {
+            let entry = crate::pricing::PriceOverride {
+                model: model.clone(),
+                prices: crate::pricing::UnitPrices {
+                    input: Some(price.input_per_mtok as f64 / 1_000_000.0),
+                    output: Some(price.output_per_mtok as f64 / 1_000_000.0),
+                    cache_read: Some(price.cached_input_per_mtok as f64 / 1_000_000.0),
+                    cache_write: Some(price.input_per_mtok as f64 / 1_000_000.0),
+                },
+            };
+            if let Some(existing) = overrides
+                .iter_mut()
+                .find(|o| o.model.eq_ignore_ascii_case(model))
+            {
+                *existing = entry;
+            } else {
+                overrides.push(entry);
+            }
+        }
+        crate::pricing::Pricing::new(self.pricing.table().clone(), overrides)
+    }
+
     /// The usage and equivalent-cost record for one turn: completed, or failed after it spent
     /// tokens.
     fn turn_usage_record(
         &self,
+        spec: &TurnSpec,
+        d: &Dispatch,
+        inst: &ProviderInstance,
+        outcome: &TurnOutcome,
+        now: i64,
+    ) -> crate::turn_usage::TurnUsageRecord {
+        self.turn_usage_record_with_pricing(&self.pricing, spec, d, inst, outcome, now)
+    }
+
+    fn turn_usage_record_with_pricing(
+        &self,
+        pricing: &crate::pricing::Pricing,
         spec: &TurnSpec,
         d: &Dispatch,
         inst: &ProviderInstance,
@@ -9982,7 +10038,7 @@ impl ProviderHub {
             Billing::Local => "local",
         };
         let mut record = price_turn(
-            &self.pricing,
+            pricing,
             TurnFacts {
                 turn_id: d.fence.attempt_id.clone(),
                 at_ms: now,

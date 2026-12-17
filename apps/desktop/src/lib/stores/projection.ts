@@ -2073,41 +2073,106 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       return;
     }
     case "PROVIDER_RUN.FINISH.SUCCEEDED": {
-      // Live Usage history: one row per completed provider turn.
+      // Live Usage history: per-model harness records when split, else one turn row.
       const usage = p["usage"] && typeof p["usage"] === "object" ? (p["usage"] as Payload) : null;
       const account = str(p, "accountId");
       if (!usage || !account) return;
-      // The model a usage row is grouped by matches daemon `TurnUsageRecord.model`:
-      // - `modelSource === "reported"` → the provider-reported `actualModel`
-      // - `modelSource === "unresolved"` → `"unknown"` (never the requested/launched/catalog model)
-      // - legacy events with older `modelSource` values or without `modelSource` fall back to
-      //   their stored resolved/requested fields.
+      // Only a provider-reported model names the actual model; legacy `selected`, `catalog`,
+      // `account_default`, `unresolved`, or absent `modelSource` all normalize to `"unknown"`
+      // to match daemon totals and CLI timing.
       const modelSource = str(p, "modelSource");
       const actualModel = modelSource === "reported" ? str(p, "actualModel") : undefined;
-      const model =
-        modelSource === "reported"
-          ? (actualModel ?? "unknown")
-          : modelSource === "unresolved"
-            ? "unknown"
-            : (str(p, "actualModel") ?? str(p, "resolvedModel") ?? str(p, "model") ?? "Default model");
-      const cached = num(usage, "cached_input_tokens") ?? 0;
-      const cacheWrite = num(usage, "cache_write_input_tokens") ?? 0;
-      state.usage.push({
-        id: ev.event_id || ev.seq,
-        at: at(ev),
-        provider: account.split(/[:/]/)[0] || account,
-        account,
-        environment: "local",
-        model,
-        // TokenUsage counts cached input separately from input_tokens; reasoning is output.
-        input: num(usage, "input_tokens") ?? 0,
-        output: (num(usage, "output_tokens") ?? 0) + (num(usage, "reasoning_tokens") ?? 0),
-        cacheRead: cached,
-        cacheWrite,
-        speed: "standard",
-        session: str(p, "workflowId") ?? ev.correlation_id,
-        reportedUsd: num(usage, "cost_usd"),
-      });
+      const model = modelSource === "reported" ? (actualModel ?? "unknown") : "unknown";
+      const baseId = ev.event_id || ev.seq;
+      const provider = account.split(/[:/]/)[0] || account;
+      const session = str(p, "workflowId") ?? ev.correlation_id;
+      const costNotes = Array.isArray(p["costNotes"]) ? (p["costNotes"] as unknown[]) : [];
+      const turnIncomplete = costNotes.some((n) => n === "incomplete_pricing" || n === "price_unknown");
+      const rawCostSource = str(p, "costSource");
+      const turnCostSource =
+        rawCostSource === "provider_reported" || rawCostSource === "model_priced" || rawCostSource === "unpriced"
+          ? rawCostSource
+          : undefined;
+      const turnCostMicros = num(p, "costMicros");
+      const turnCostUsdStr = str(p, "costUsd");
+      const parsedTurnCostUsd =
+        turnCostMicros !== null
+          ? turnCostMicros / 1e6
+          : turnCostUsdStr !== null && Number.isFinite(Number(turnCostUsdStr))
+            ? Number(turnCostUsdStr)
+            : undefined;
+      const rawSplits = Array.isArray(p["modelUsage"]) ? (p["modelUsage"] as unknown[]) : [];
+      const validSplits = rawSplits.filter(
+        (entry): entry is Payload => typeof entry === "object" && entry !== null && typeof (entry as Payload)["model"] === "string",
+      );
+      if (validSplits.length > 0) {
+        for (let idx = 0; idx < validSplits.length; idx++) {
+          const entry = validSplits[idx]!;
+          const entryModel = str(entry, "model") ?? "unknown";
+          const entryUsage = entry["usage"] && typeof entry["usage"] === "object" ? (entry["usage"] as Payload) : {};
+          const entryMicros = num(entry, "cost_micros");
+          const entryCostStr = str(entry, "cost_usd");
+          const entryUsd =
+            entryMicros !== null
+              ? entryMicros / 1e6
+              : entryCostStr !== null && Number.isFinite(Number(entryCostStr))
+                ? Number(entryCostStr)
+                : null;
+          const rawEntrySource = str(entry, "cost_source");
+          const entrySource =
+            rawEntrySource === "provider_reported" || rawEntrySource === "model_priced" || rawEntrySource === "unpriced"
+              ? rawEntrySource
+              : entryUsd !== null
+                ? "model_priced"
+                : "unpriced";
+          state.usage.push({
+            id: `${baseId}:${idx}`,
+            turnId: baseId,
+            at: at(ev),
+            provider,
+            account,
+            environment: "local",
+            model: entryModel,
+            input: num(entryUsage, "input_tokens") ?? 0,
+            output: (num(entryUsage, "output_tokens") ?? 0) + (num(entryUsage, "reasoning_tokens") ?? 0),
+            cacheRead: num(entryUsage, "cached_input_tokens") ?? 0,
+            cacheWrite: num(entryUsage, "cache_write_input_tokens") ?? 0,
+            speed: "standard",
+            session,
+            storedCostUsd: entryUsd,
+            costSource: entrySource,
+            ...(entrySource === "unpriced" ? { incompletePricing: true } : {}),
+          });
+        }
+      } else {
+        const cached = num(usage, "cached_input_tokens") ?? 0;
+        const cacheWrite = num(usage, "cache_write_input_tokens") ?? 0;
+        const reportedUsd = num(usage, "cost_usd");
+        state.usage.push({
+          id: baseId,
+          turnId: baseId,
+          at: at(ev),
+          provider,
+          account,
+          environment: "local",
+          model,
+          // TokenUsage counts cached input separately from input_tokens; reasoning is output.
+          input: num(usage, "input_tokens") ?? 0,
+          output: (num(usage, "output_tokens") ?? 0) + (num(usage, "reasoning_tokens") ?? 0),
+          cacheRead: cached,
+          cacheWrite,
+          speed: "standard",
+          session,
+          reportedUsd,
+          ...(turnCostSource !== undefined || parsedTurnCostUsd !== undefined
+            ? {
+                storedCostUsd: parsedTurnCostUsd ?? null,
+                ...(turnCostSource !== undefined ? { costSource: turnCostSource } : {}),
+              }
+            : {}),
+          ...(turnIncomplete ? { incompletePricing: true } : {}),
+        });
+      }
       if (state.usage.length > MAX_USAGE_RECORDS) state.usage.splice(0, state.usage.length - MAX_USAGE_RECORDS);
       if (account !== "TypeSafe/Jev" && ev.correlation_id) {
         const match = [...state.decisionEvaluations]

@@ -2683,3 +2683,95 @@ fn retry_switching_cli_joins_sessions_per_attempt_and_bounds_inferred_intervals(
         "first turn must start at/after workflow start: {first:#?}"
     );
 }
+
+#[test]
+fn unmatched_earlier_attempt_does_not_steal_later_cli_and_cost_reflects_reported_and_incomplete() {
+    let base_ms = parse_ms("2026-12-06T10:00:00.000Z").unwrap();
+    // Attempt 1 (Claude) has NO preceding ACT.SESSION.STARTED, while attempt 2 (Codex) starts
+    // later under the same `live_turn_id`. Attempt 1 MUST stay `cli = None`, never stealing Codex.
+    // Attempt 1 carries provider-reported $0.42 (wins over equivalent_cost_usd $0.005150).
+    // Attempt 2 has incomplete_pricing note.
+    let events = vec![
+        ev(
+            1,
+            "WORKFLOW.RUN.STARTED",
+            0,
+            json!({"workflow_id": "wf-no-steal"}),
+        ),
+        ev(
+            2,
+            "COST.TURN.RECORDED",
+            2,
+            json!({
+                "turn_id": "att-1",
+                "live_turn_id": "live-x",
+                "run_id": "wf-no-steal",
+                "agent_id": "wf-no-steal:implement",
+                "role": "developer",
+                "provider": "claude",
+                "model": "claude-sonnet-4-5",
+                "model_source": "reported",
+                "at_ms": base_ms + 2_000,
+                "duration_ms": 1_000,
+                "tokens": {"input": 0, "output": 10},
+                "equivalent_cost_usd": "0.005150",
+                "provider_reported_cost_usd": "0.420000",
+                "cost_basis": "list_price",
+                "costSource": "provider_reported",
+                "stage_id": "implement",
+            }),
+        ),
+        ev(
+            3,
+            "ACT.SESSION.STARTED",
+            3,
+            json!({"turnId": "live-x", "cli": {"kind": "program", "name": "codex"}}),
+        ),
+        ev(
+            4,
+            "COST.TURN.RECORDED",
+            5,
+            json!({
+                "turn_id": "att-2",
+                "live_turn_id": "live-x",
+                "run_id": "wf-no-steal",
+                "agent_id": "wf-no-steal:implement",
+                "role": "developer",
+                "provider": "codex",
+                "model": "claude-sonnet-4-5",
+                "model_source": "reported",
+                "at_ms": base_ms + 5_000,
+                "duration_ms": 2_000,
+                "tokens": {"input": 0, "output": 1010},
+                "equivalent_cost_usd": "0.000150",
+                "cost_basis": "estimated",
+                "costSource": "model_priced",
+                "cost_notes": ["price_unknown", "incomplete_pricing"],
+                "stage_id": "implement",
+            }),
+        ),
+        ev(
+            5,
+            "WORKFLOW.RUN.COMPLETED",
+            6,
+            json!({"workflow_id": "wf-no-steal", "status": "completed"}),
+        ),
+    ];
+    let t = build("wf-no-steal", &events).unwrap();
+    let a1 = t.turns.iter().find(|x| x.turn_id == "att-1").unwrap();
+    let a2 = t.turns.iter().find(|x| x.turn_id == "att-2").unwrap();
+    assert_eq!(a1.cli, None, "must not steal later Codex CLI: {a1:#?}");
+    assert_eq!(a1.cost_usd.as_deref(), Some("0.420000"));
+    assert!(!a1.incomplete_pricing);
+    assert_eq!(
+        a2.cli.as_ref().and_then(|c| c.name.as_deref()),
+        Some("codex")
+    );
+    assert!(a2.incomplete_pricing);
+    assert_eq!(a2.cost_basis.as_deref(), Some("estimated"));
+    assert!(
+        t.notes.iter().any(|n| n.code == "incomplete_pricing"),
+        "{:#?}",
+        t.notes
+    );
+}

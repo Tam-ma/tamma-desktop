@@ -1923,10 +1923,12 @@ impl Threads {
                 [&row.thread_id],
                 |r| r.get(0),
             )?;
+            // Start each attempt with an empty `model_id` so a failed/suspended attempt with no
+            // provider evidence never inherits an earlier attempt's reported model.
             tx.execute(
                 "INSERT INTO thread_attempts (attempt_id, thread_id, ordinal, generation, message_id, state, provider_instance_id, model_id, started_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?7, ?8)",
-                params![attempt_id, row.thread_id, ordinal, row.generation, message_id, row.provider_instance_id, row.model_id, now()],
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, NULL, ?7)",
+                params![attempt_id, row.thread_id, ordinal, row.generation, message_id, row.provider_instance_id, now()],
             )?;
             tx.execute(
                 "UPDATE thread_messages SET state = 'active', attempt_id = ?2 WHERE message_id = ?1",
@@ -2327,7 +2329,6 @@ impl Threads {
     }
 
     /// Records a provider switch on a thread (`THREAD.PROVIDER.SWITCHED` + a parent notice).
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn provider_switched(
         &self,

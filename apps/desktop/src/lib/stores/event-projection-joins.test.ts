@@ -3,6 +3,7 @@ import { DEFAULT_CONFIG } from "../config/studio";
 import type { StoredEvent } from "../ipc/types";
 import { applyStoredEvents } from "./projection";
 import { initialDaemonState } from "./reducer";
+import { modelBreakdown, summarize, trend } from "../usage/model";
 
 function timeline() {
   const state = initialDaemonState();
@@ -41,10 +42,10 @@ describe("stored event consumers", () => {
     const { state, append } = timeline();
     append("DECISION.EVALUATE.COMPLETED", { point_id: "P3" });
     append("PROVIDER_FAILOVER.SELECT.SUCCEEDED", { selected_model: "selected" });
-    // Before modelSource existed, actualModel held the resolved model from any source.
+    // Before modelSource existed, actualModel held the resolved model from any source; normalize to unknown.
     append("PROVIDER_RUN.FINISH.SUCCEEDED", { accountId: "local:test", model: "selected", actualModel: "account-default",
       usage: {} });
-    expect(state.usage.at(-1)).toMatchObject({ model: "account-default" });
+    expect(state.usage.at(-1)).toMatchObject({ model: "unknown" });
     expect(state.decisionEvaluations[0]?.outcome).toEqual({ selectedModel: "selected" });
   });
 
@@ -60,7 +61,7 @@ describe("stored event consumers", () => {
     append("DECISION.EVALUATE.COMPLETED", { point_id: "P3" });
     append("PROVIDER_RUN.FINISH.SUCCEEDED", { accountId: "local:test", model: "requested",
       resolvedModel: "account-default", modelSource: "account_default", why_this_model: "Available", usage: {} });
-    expect(state.usage.at(-1)).toMatchObject({ model: "account-default" });
+    expect(state.usage.at(-1)).toMatchObject({ model: "unknown" });
     expect(state.decisionEvaluations[0]?.outcome).toEqual({ whyThisModel: "Available" });
   });
 
@@ -311,5 +312,73 @@ describe("replaying project history", () => {
       agent: "tamma",
       status: "done",
     });
+  });
+
+  it("uses stored per-model harness costs for Usage summary, trend, and breakdown without re-pricing", () => {
+    const { state, append } = timeline();
+    append("PROVIDER_RUN.FINISH.SUCCEEDED", {
+      accountId: "claude:work",
+      model: "claude-sonnet-4-5",
+      actualModel: "claude-sonnet-4-5",
+      modelSource: "reported",
+      costMicros: 5150,
+      costUsd: "0.005150",
+      costSource: "model_priced",
+      tokenBreakdown: "per_model",
+      usage: { input_tokens: 0, output_tokens: 1010 },
+      modelUsage: [
+        { model: "claude-sonnet-4-5", usage: { input_tokens: 0, output_tokens: 10 }, cost_micros: 150, cost_usd: "0.000150", cost_source: "model_priced" },
+        { model: "claude-haiku-4-5", usage: { input_tokens: 0, output_tokens: 1000 }, cost_micros: 5000, cost_usd: "0.005000", cost_source: "model_priced" },
+      ],
+    });
+    const now = Date.parse("2026-01-01T00:30:00Z");
+    const sum = summarize(state.usage);
+    expect(sum.turns).toBe(1);
+    expect(sum.tokens.output).toBe(1010);
+    expect(sum.cost.total).toBeCloseTo(0.00515, 6);
+    expect(sum.unpricedModels).toEqual([]);
+    expect(sum.incompletePricing).toBe(false);
+
+    const rows = modelBreakdown(state.usage);
+    expect(rows).toHaveLength(2);
+    expect(rows.find((r) => r.model === "claude-haiku-4-5")?.cost).toBeCloseTo(0.005, 6);
+    expect(rows.find((r) => r.model === "claude-sonnet-4-5")?.cost).toBeCloseTo(0.00015, 6);
+
+    const pts = trend(state.usage, "24h", now);
+    expect(pts.reduce((a, b) => a + b.cost, 0)).toBeCloseTo(0.00515, 6);
+  });
+
+  it("normalizes all legacy non-reported modelSource values to unknown and surfaces incomplete pricing", () => {
+    const { state, append } = timeline();
+    for (const modelSource of [undefined, "selected", "catalog", "account_default", "unresolved"]) {
+      append("PROVIDER_RUN.FINISH.SUCCEEDED", {
+        accountId: "claude:work",
+        model: "opus",
+        resolvedModel: "claude-opus-5-5",
+        ...(modelSource !== undefined ? { modelSource } : {}),
+        usage: { input_tokens: 10, output_tokens: 5 },
+      });
+      expect(state.usage.at(-1)?.model).toBe("unknown");
+    }
+
+    // Mixed turn with an unpriced helper preserves priced primary and flags incompletePricing.
+    const t2 = timeline();
+    t2.append("PROVIDER_RUN.FINISH.SUCCEEDED", {
+      accountId: "claude:work",
+      actualModel: "claude-sonnet-4-5",
+      modelSource: "reported",
+      costMicros: 150,
+      costSource: "model_priced",
+      costNotes: ["price_unknown", "incomplete_pricing"],
+      usage: { input_tokens: 0, output_tokens: 1010 },
+      modelUsage: [
+        { model: "claude-sonnet-4-5", usage: { input_tokens: 0, output_tokens: 10 }, cost_micros: 150, cost_source: "model_priced" },
+        { model: "custom-helper", usage: { input_tokens: 0, output_tokens: 1000 }, cost_micros: null, cost_source: "unpriced" },
+      ],
+    });
+    const s = summarize(t2.state.usage);
+    expect(s.cost.total).toBeCloseTo(0.00015, 6);
+    expect(s.incompletePricing).toBe(true);
+    expect(s.unpricedModels).toEqual(["custom-helper"]);
   });
 });

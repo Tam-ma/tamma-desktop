@@ -335,11 +335,26 @@ pub(crate) struct StreamState {
     /// non-null `parent_tool_use_id`), preserved even when the final result omits `modelUsage`.
     aux_models: Vec<String>,
     /// Per-message usage deduplicated by `messageId:requestId`, taking the max of each token
-    /// channel as Claude Code repeats assistant blocks during streaming.
-    deduped_usage:
-        std::collections::BTreeMap<String, (String, TokenUsage, crate::driver::UsageReported)>,
+    /// channel and reported `costUSD` as Claude Code repeats assistant blocks during streaming.
+    deduped_usage: std::collections::BTreeMap<
+        String,
+        (
+            String,
+            TokenUsage,
+            crate::driver::UsageReported,
+            Option<i64>,
+        ),
+    >,
     /// Assistant message usages that carried neither `message.id` nor `requestId`.
-    unkeyed_usage: Vec<(String, TokenUsage, crate::driver::UsageReported)>,
+    unkeyed_usage: Vec<(
+        String,
+        TokenUsage,
+        crate::driver::UsageReported,
+        Option<i64>,
+    )>,
+    /// `dedupe_key`s already consumed by an earlier `Inbound::Result` frame in this session, so
+    /// repeated blocks or multi-result turns never double-count the same message.
+    consumed_usage_keys: HashSet<String>,
     saw_partial: bool,
     started_tools: HashSet<String>,
     completed_tools: HashSet<String>,
@@ -352,15 +367,19 @@ impl StreamState {
         model: String,
         usage: TokenUsage,
         reported: crate::driver::UsageReported,
+        cost_micros: Option<i64>,
     ) {
-        if !reported.any() && usage.total() == 0 {
+        if !reported.any() && usage.total() == 0 && cost_micros.is_none() {
             return;
         }
         match dedupe_key {
             Some(key) => {
+                if self.consumed_usage_keys.contains(&key) {
+                    return;
+                }
                 self.deduped_usage
                     .entry(key)
-                    .and_modify(|(_, existing, existing_rep)| {
+                    .and_modify(|(_, existing, existing_rep, existing_cost)| {
                         existing.input_tokens = existing.input_tokens.max(usage.input_tokens);
                         existing.output_tokens = existing.output_tokens.max(usage.output_tokens);
                         existing.cached_input_tokens =
@@ -371,10 +390,16 @@ impl StreamState {
                             .cache_write_input_tokens
                             .max(usage.cache_write_input_tokens);
                         *existing_rep = existing_rep.union(reported);
+                        *existing_cost = match (*existing_cost, cost_micros) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (a, b) => a.or(b),
+                        };
                     })
-                    .or_insert((model, usage, reported));
+                    .or_insert((model, usage, reported, cost_micros));
             }
-            None => self.unkeyed_usage.push((model, usage, reported)),
+            None => self
+                .unkeyed_usage
+                .push((model, usage, reported, cost_micros)),
         }
     }
 
@@ -396,11 +421,17 @@ impl StreamState {
         } else {
             None
         };
+        let msg_cost = frame
+            .get("costUSD")
+            .and_then(Value::as_f64)
+            .filter(|c| c.is_finite() && *c >= 0.0)
+            .map(|c| (c * 1_000_000.0).round() as i64);
         self.record_usage_entry(
             base_key.clone(),
             model.to_owned(),
             claude_usage(usage_val),
             claude_usage_reported(usage_val),
+            msg_cost,
         );
         // Advisor calls inside `usage.iterations` run on another model at its own rates.
         if let Some(iterations) = usage_val.get("iterations").and_then(Value::as_array) {
@@ -418,21 +449,45 @@ impl StreamState {
                     self.aux_models.push(adv_model.clone());
                 }
                 let adv_key = base_key.as_ref().map(|k| format!("{k}:advisor:{idx}"));
+                let adv_cost = iter_val
+                    .get("costUSD")
+                    .and_then(Value::as_f64)
+                    .filter(|c| c.is_finite() && *c >= 0.0)
+                    .map(|c| (c * 1_000_000.0).round() as i64);
                 self.record_usage_entry(
                     adv_key,
                     adv_model,
                     claude_usage(iter_val),
                     claude_usage_reported(iter_val),
+                    adv_cost,
                 );
             }
         }
     }
 
-    fn per_model_usage(&self) -> Vec<crate::driver::ModelTokenUsage> {
+    /// Drains all streamed assistant message usages observed since the previous `result` frame,
+    /// marking keyed messages consumed so multi-result turns never double-count them.
+    fn take_per_model_usage(&mut self) -> Vec<crate::driver::ModelTokenUsage> {
         let mut out: Vec<crate::driver::ModelTokenUsage> = Vec::new();
-        for (model, usage, reported) in self.deduped_usage.values().chain(self.unkeyed_usage.iter())
+        for (key, (model, usage, reported, cost_micros)) in std::mem::take(&mut self.deduped_usage)
         {
-            crate::driver::merge_model_usage(&mut out, model, *usage, Some(*reported));
+            self.consumed_usage_keys.insert(key);
+            crate::driver::merge_model_usage_with_cost(
+                &mut out,
+                &model,
+                usage,
+                Some(reported),
+                cost_micros,
+            );
+        }
+        for (model, usage, reported, cost_micros) in std::mem::take(&mut self.unkeyed_usage) {
+            crate::driver::merge_model_usage_with_cost(
+                &mut out,
+                &model,
+                usage,
+                Some(reported),
+                cost_micros,
+            );
         }
         out.sort_by(|a, b| a.model.cmp(&b.model));
         out
@@ -1047,14 +1102,20 @@ fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
     let (primary_model, aux_models) = models.finish();
     let mut model_usage = prev.model_usage;
     for entry in next.model_usage {
-        crate::driver::merge_model_usage(
+        crate::driver::merge_model_usage_with_cost(
             &mut model_usage,
             &entry.model,
             entry.usage,
             entry.reported,
+            entry.reported_cost_micros,
         );
     }
     model_usage.sort_by(|a, b| a.model.cmp(&b.model));
+    let merged_cost = match (prev.reported_cost_micros, next.reported_cost_micros) {
+        (_, Some(n)) => Some(n),
+        (Some(p), None) => Some(p),
+        (None, None) => None,
+    };
     TurnOutcome {
         output,
         native_thread_id: next.native_thread_id.or(prev.native_thread_id),
@@ -1073,7 +1134,7 @@ fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
         },
         // Each result carries its own usage, but the cost is the running session total.
         // https://code.claude.com/docs/en/agent-sdk/cost-tracking#track-costs-in-streaming-input-mode
-        reported_cost_micros: next.reported_cost_micros,
+        reported_cost_micros: merged_cost,
         headers: next.headers,
         usage_id: next.usage_id.or(prev.usage_id),
         model: primary_model,
@@ -1233,6 +1294,10 @@ fn drive_inner(
                     }
                 }
                 Inbound::Result(v) => {
+                    // Drain streamed assistant usage at each result boundary so partial
+                    // `modelUsage` merges with streamed splits and subsequent results never
+                    // double-count earlier messages.
+                    let streamed_usage = st.take_per_model_usage();
                     let streamed_primary = st.primary_model.as_deref().or(st.init_model.as_deref());
                     let parsed = with_rejection(
                         claude_result_after_with_models(
@@ -1242,30 +1307,46 @@ fn drive_inner(
                             launched_model,
                         )
                         .map(|mut o| {
-                            if o.model_usage.is_empty() {
-                                let streamed_usage = st.per_model_usage();
-                                if !streamed_usage.is_empty() {
-                                    let mut sum = TokenUsage::default();
-                                    let mut sum_rep = crate::driver::UsageReported::default();
-                                    for entry in &streamed_usage {
-                                        sum = super::codex::add_usage(sum, entry.usage);
-                                        if let Some(r) = entry.reported {
-                                            sum_rep = sum_rep.union(r);
-                                        }
+                            if !streamed_usage.is_empty() {
+                                crate::driver::reconcile_model_usage(
+                                    &mut o.model_usage,
+                                    &streamed_usage,
+                                );
+                            }
+                            if !o.model_usage.is_empty() {
+                                let mut sum = TokenUsage::default();
+                                let mut sum_rep = crate::driver::UsageReported::default();
+                                let mut all_have_cost = true;
+                                let mut sum_cost: i64 = 0;
+                                for entry in &o.model_usage {
+                                    sum = super::codex::add_usage(sum, entry.usage);
+                                    if let Some(r) = entry.reported {
+                                        sum_rep = sum_rep.union(r);
                                     }
-                                    o.usage.input_tokens =
-                                        o.usage.input_tokens.max(sum.input_tokens);
-                                    o.usage.output_tokens =
-                                        o.usage.output_tokens.max(sum.output_tokens);
-                                    o.usage.cached_input_tokens =
-                                        o.usage.cached_input_tokens.max(sum.cached_input_tokens);
-                                    o.usage.cache_write_input_tokens = o
-                                        .usage
-                                        .cache_write_input_tokens
-                                        .max(sum.cache_write_input_tokens);
-                                    o.usage_reported =
-                                        Some(o.usage_reported.unwrap_or_default().union(sum_rep));
-                                    o.model_usage = streamed_usage;
+                                    if let Some(c) = entry.reported_cost_micros {
+                                        sum_cost = sum_cost.saturating_add(c);
+                                    } else if entry.usage.total() > 0 {
+                                        all_have_cost = false;
+                                    }
+                                }
+                                o.usage.input_tokens = o.usage.input_tokens.max(sum.input_tokens);
+                                o.usage.output_tokens =
+                                    o.usage.output_tokens.max(sum.output_tokens);
+                                o.usage.cached_input_tokens =
+                                    o.usage.cached_input_tokens.max(sum.cached_input_tokens);
+                                o.usage.cache_write_input_tokens = o
+                                    .usage
+                                    .cache_write_input_tokens
+                                    .max(sum.cache_write_input_tokens);
+                                o.usage_reported =
+                                    Some(o.usage_reported.unwrap_or_default().union(sum_rep));
+                                if o.reported_cost_micros.is_none()
+                                    && all_have_cost
+                                    && o.model_usage
+                                        .iter()
+                                        .any(|e| e.reported_cost_micros.is_some())
+                                {
+                                    o.reported_cost_micros = Some(sum_cost);
                                 }
                             }
                             if !st.aux_models.is_empty() {

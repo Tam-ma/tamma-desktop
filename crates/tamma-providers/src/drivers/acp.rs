@@ -458,6 +458,8 @@ struct AcpTurn {
     prompt_reported: crate::driver::UsageReported,
     streamed_reported: crate::driver::UsageReported,
     models: crate::driver::TurnModelTracker,
+    /// Authoritative model reported directly by this turn's `session/prompt` response.
+    prompt_model: Option<String>,
     /// Latest active model advertised by `config_option_update`, persisted back to
     /// `conn.session_models` so subsequent turns reusing the live session don't see a stale model.
     last_config_model: Option<String>,
@@ -1345,9 +1347,15 @@ impl AcpDriver {
                         }
                     }
                     if let Some(m) = current_session_model(&v) {
+                        st.prompt_model = Some(m.clone());
                         st.last_config_model = Some(m.clone());
                         st.models.observe(Some(&m));
-                    } else if let Some(m) = str_at(&v, "model").or_else(|| str_at(&v, "modelId")) {
+                    } else if let Some(m) = str_at(&v, "model")
+                        .or_else(|| str_at(&v, "modelId"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        st.prompt_model = Some(m.to_owned());
                         st.models.observe(Some(m));
                     }
                     if let Some(u) = v.get("usage").filter(|u| has_token_counts(u)) {
@@ -1453,15 +1461,23 @@ impl AcpDriver {
             }
         };
         let outcome = result.map(|()| {
+            // Current-turn prompt evidence beats session config updates, which beat the
+            // cached session model from an earlier turn.
             let authoritative = st
-                .last_config_model
+                .prompt_model
                 .as_deref()
+                .or(st.last_config_model.as_deref())
                 .or(effective_model.as_deref());
             let mut tracker = crate::driver::TurnModelTracker::default();
             tracker.observe(authoritative);
             tracker.merge(st.models.primary.as_deref(), &st.models.aux);
             let (model, aux_models) = tracker.finish();
-            if let Some(latest) = st.last_config_model.as_ref().or(model.as_ref()) {
+            if let Some(latest) = st
+                .last_config_model
+                .as_ref()
+                .or(st.prompt_model.as_ref())
+                .or(model.as_ref())
+            {
                 conn.session_models
                     .insert(st.session_id.clone(), latest.clone());
             }

@@ -943,11 +943,17 @@ pub fn claude_result_after_with_models(
                 Some("cacheReadInputTokens"),
                 Some("cacheCreationInputTokens"),
             );
-            crate::driver::merge_model_usage(
+            let entry_cost = u
+                .get("costUSD")
+                .and_then(Value::as_f64)
+                .filter(|c| c.is_finite() && *c >= 0.0)
+                .map(|c| (c * 1_000_000.0).round() as i64);
+            crate::driver::merge_model_usage_with_cost(
                 &mut model_usage,
                 &norm,
                 entry_usage,
                 Some(entry_reported),
+                entry_cost,
             );
         }
         model_usage.sort_by(|a, b| a.model.cmp(&b.model));

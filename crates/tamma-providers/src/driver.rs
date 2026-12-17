@@ -799,6 +799,9 @@ pub struct ModelTokenUsage {
     pub usage: TokenUsage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported: Option<UsageReported>,
+    /// Per-model cost reported directly by the harness (micro-USD), when provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_cost_micros: Option<i64>,
 }
 
 /// Accumulates a per-model token breakdown into `into`, merging entries for the same model.
@@ -807,6 +810,17 @@ pub fn merge_model_usage(
     model: &str,
     usage: TokenUsage,
     reported: Option<UsageReported>,
+) {
+    merge_model_usage_with_cost(into, model, usage, reported, None);
+}
+
+/// Like [`merge_model_usage`], also accumulating harness-reported per-model cost (micro-USD).
+pub fn merge_model_usage_with_cost(
+    into: &mut Vec<ModelTokenUsage>,
+    model: &str,
+    usage: TokenUsage,
+    reported: Option<UsageReported>,
+    reported_cost_micros: Option<i64>,
 ) {
     let model = model.trim();
     if model.is_empty() {
@@ -837,13 +851,59 @@ pub fn merge_model_usage(
             (Some(a), Some(b)) => Some(a.union(b)),
             (a, b) => a.or(b),
         };
+        existing.reported_cost_micros = match (existing.reported_cost_micros, reported_cost_micros)
+        {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            (a, b) => a.or(b),
+        };
     } else {
         into.push(ModelTokenUsage {
             model: model.to_owned(),
             usage,
             reported,
+            reported_cost_micros,
         });
     }
+}
+
+/// Reconciles overlapping per-model reports for the *same* turn boundary (e.g. Claude `result`
+/// `modelUsage` overlapping with streamed `assistant` message usage): takes the per-channel max
+/// when the same model appears in both and preserves models reported only in `overlay`.
+pub fn reconcile_model_usage(base: &mut Vec<ModelTokenUsage>, overlay: &[ModelTokenUsage]) {
+    for ov in overlay {
+        let model = ov.model.trim();
+        if model.is_empty() {
+            continue;
+        }
+        if let Some(existing) = base.iter_mut().find(|e| e.model == model) {
+            existing.usage.input_tokens = existing.usage.input_tokens.max(ov.usage.input_tokens);
+            existing.usage.output_tokens = existing.usage.output_tokens.max(ov.usage.output_tokens);
+            existing.usage.cached_input_tokens = existing
+                .usage
+                .cached_input_tokens
+                .max(ov.usage.cached_input_tokens);
+            existing.usage.reasoning_tokens = existing
+                .usage
+                .reasoning_tokens
+                .max(ov.usage.reasoning_tokens);
+            existing.usage.cache_write_input_tokens = existing
+                .usage
+                .cache_write_input_tokens
+                .max(ov.usage.cache_write_input_tokens);
+            existing.reported = match (existing.reported, ov.reported) {
+                (Some(a), Some(b)) => Some(a.union(b)),
+                (a, b) => a.or(b),
+            };
+            existing.reported_cost_micros =
+                match (existing.reported_cost_micros, ov.reported_cost_micros) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+        } else {
+            base.push(ov.clone());
+        }
+    }
+    base.sort_by(|a, b| a.model.cmp(&b.model));
 }
 
 /// A completed turn.

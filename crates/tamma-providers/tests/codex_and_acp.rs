@@ -3518,3 +3518,41 @@ echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}'
     drop(rpc_driver);
     launcher.join();
 }
+
+#[test]
+fn acp_current_turn_prompt_model_beats_cached_session_config() {
+    let f = fixture("acpRegistry:kimi-code", json!({}));
+    let bin = f.root.join("kimi-bin");
+    std::fs::write(&bin, "").unwrap();
+    let mut ctx = f.ctx.clone();
+    ctx.instance.config = json!({"binary": bin.to_string_lossy()});
+    let launcher = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-direct"}));
+        for model in ["first", "second", "third"] {
+            let p = a.expect("session/prompt");
+            a.reply(
+                &p,
+                json!({"stopReason": "end_turn", "model": model, "text": model}),
+            );
+        }
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::AcpRegistry("kimi-code".into()), &launcher);
+    let mut native: Option<String> = None;
+    for expected in ["first", "second", "third"] {
+        let mut req = turn("", expected);
+        req.native_thread_id = native.clone();
+        let out = driver.run_turn(&ctx, &req).unwrap();
+        assert_eq!(out.model.as_deref(), Some(expected));
+        assert!(
+            out.aux_models.is_empty(),
+            "{expected}: {:?}",
+            out.aux_models
+        );
+        native = out.native_thread_id;
+    }
+    drop(driver);
+    launcher.join();
+}

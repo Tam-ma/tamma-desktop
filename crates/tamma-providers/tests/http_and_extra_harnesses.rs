@@ -2874,3 +2874,98 @@ fn opencode_ignores_user_message_model_and_records_assistant_model() {
     assert_eq!(out.model.as_deref(), Some("actual-assistant-model"));
     assert!(out.aux_models.is_empty(), "{:?}", out.aux_models);
 }
+
+#[test]
+fn opencode_and_pi_carry_per_model_tokens_and_reported_costs() {
+    // 1. OpenCode multi-step turn with two models and per-step reported cost.
+    let oc_connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({
+            "type": "text", "role": "assistant", "modelID": "claude-sonnet-4-5", "sessionID": "oc-m",
+            "part": {"text": "plan"}
+        }));
+        p.emit(json!({
+            "type": "step_finish", "sessionID": "oc-m",
+            "part": {"reason": "tool-calls", "cost": 0.00015, "tokens": {"input": 0, "output": 10}}
+        }));
+        p.emit(json!({
+            "type": "text", "role": "assistant", "modelID": "claude-haiku-4-5", "sessionID": "oc-m",
+            "part": {"text": "done"}
+        }));
+        p.emit(json!({
+            "type": "step_finish", "sessionID": "oc-m",
+            "part": {"reason": "stop", "cost": 0.005, "tokens": {"input": 0, "output": 1000}}
+        }));
+    });
+    let (_t, oc_ctx) = mk_ctx("opencode", json!({}), None);
+    let (_s, exec) = collecting();
+    let oc_out = harness(ExtraHarness::OpenCode, oc_connector)
+        .run_turn_streaming(&oc_ctx, &req("claude-sonnet-4-5", "hi"), &exec)
+        .unwrap();
+    assert_eq!(oc_out.usage.output_tokens, 1_010);
+    assert_eq!(oc_out.model_usage.len(), 2, "{:?}", oc_out.model_usage);
+    let oc_sonnet = oc_out
+        .model_usage
+        .iter()
+        .find(|e| e.model == "claude-sonnet-4-5")
+        .unwrap();
+    let oc_haiku = oc_out
+        .model_usage
+        .iter()
+        .find(|e| e.model == "claude-haiku-4-5")
+        .unwrap();
+    assert_eq!(oc_sonnet.usage.output_tokens, 10);
+    assert_eq!(oc_sonnet.reported_cost_micros, Some(150));
+    assert_eq!(oc_haiku.usage.output_tokens, 1_000);
+    assert_eq!(oc_haiku.reported_cost_micros, Some(5_000));
+
+    // 2. Pi multi-message turn with two assistant models and per-message cost.
+    let pi_connector = MockConnector::new(|p| {
+        let _prompt = p.recv();
+        p.emit(json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "usage": {"input": 0, "output": 10, "cost": {"total": 0.00015}}
+            }
+        }));
+        p.emit(json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "model": "claude-haiku-4-5",
+                "usage": {"input": 0, "output": 1000, "cost": {"total": 0.005}}
+            }
+        }));
+        p.emit(json!({"type": "agent_end"}));
+        let state = p.recv();
+        p.emit(json!({"type": "response", "id": state["id"], "success": true, "data": {}}));
+        p.wait_eof();
+    });
+    let (_t2, pi_ctx) = mk_ctx("pi", json!({}), None);
+    let (_s2, exec2) = collecting();
+    let pi_out = harness(ExtraHarness::Pi, pi_connector)
+        .run_turn_streaming(&pi_ctx, &req("claude-sonnet-4-5", "hi"), &exec2)
+        .unwrap();
+    assert_eq!(pi_out.usage.output_tokens, 1_010);
+    assert_eq!(pi_out.model_usage.len(), 2, "{:?}", pi_out.model_usage);
+    assert_eq!(
+        pi_out
+            .model_usage
+            .iter()
+            .find(|e| e.model == "claude-sonnet-4-5")
+            .unwrap()
+            .reported_cost_micros,
+        Some(150)
+    );
+    assert_eq!(
+        pi_out
+            .model_usage
+            .iter()
+            .find(|e| e.model == "claude-haiku-4-5")
+            .unwrap()
+            .reported_cost_micros,
+        Some(5_000)
+    );
+}
