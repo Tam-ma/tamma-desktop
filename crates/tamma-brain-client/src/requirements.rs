@@ -7,9 +7,9 @@
 use crate::engine::{Engine, Route};
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
-    ActiveRunsRequest, ActiveRunsResponse, CancelRunRequest, IssueContext, NextStepRequest,
-    NextStepResponse, RespondRequest, RunContext, StartRunRequest, StartRunResponse,
-    PROTOCOL_VERSION_V2,
+    ActiveRunsRequest, ActiveRunsResponse, AnsweredBy, CancelRunRequest, IssueContext,
+    NextStepRequest, NextStepResponse, RespondRequest, RunContext, StartRunRequest,
+    StartRunResponse, PROTOCOL_VERSION_V2,
 };
 use crate::service::BrainService;
 
@@ -94,19 +94,20 @@ impl BrainService {
         self.client()?.next_step(req).await
     }
 
-    /// `POST /v1/workflows/respond` with the person's choice only (the answers stay here).
+    /// `POST /v1/workflows/respond` with the choice and approver only (the answers stay here).
     pub async fn requirements_respond(
         &self,
         run_token: &str,
         wait_id: &str,
         choice: &str,
+        answered_by: Option<AnsweredBy>,
     ) -> BrainResult<NextStepResponse> {
         let req = RespondRequest {
             run_token: run_token.to_owned(),
             wait_id: Some(wait_id.to_owned()),
             choice: Some(choice.to_owned()),
             answer: None,
-            answered_by: None,
+            answered_by,
             resume_state: None,
             client_request_id: Some(format!("{wait_id}:{choice}")),
         };

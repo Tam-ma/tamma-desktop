@@ -705,13 +705,13 @@ async fn requirements_question_is_answered_on_the_wait_that_produced_it() {
 
     let err = s
         .svc
-        .requirements_respond(&asked.run_token, "wrong-wait", "answer")
+        .requirements_respond(&asked.run_token, "wrong-wait", "answer", None)
         .await
         .unwrap_err();
     assert_eq!(err.stable_code(), "BRAIN.STALE_STEP");
     let resumed = s
         .svc
-        .requirements_respond(&asked.run_token, &wait.wait_id, "answer")
+        .requirements_respond(&asked.run_token, &wait.wait_id, "answer", None)
         .await
         .unwrap();
     let Decision::Execute(next) = resumed.decision else {
@@ -754,7 +754,7 @@ async fn approving_requirements_hands_the_same_document_to_the_next_workflow() {
     };
     let approved = s
         .svc
-        .requirements_respond(&written.run_token, &wait.wait_id, "approve")
+        .requirements_respond(&written.run_token, &wait.wait_id, "approve", None)
         .await
         .unwrap();
     let Decision::Complete(done) = approved.decision else {

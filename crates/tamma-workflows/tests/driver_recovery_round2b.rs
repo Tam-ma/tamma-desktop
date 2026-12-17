@@ -258,6 +258,8 @@ fn replaying_a_saved_question_only_increments_the_round_for_a_new_wait() {
         options: vec![],
         questions: vec![],
         action_key: None,
+        assumed: false,
+        assumption_reason: None,
         expires_at_ms: 500,
     });
     for (id, old_wait, expected_round) in [

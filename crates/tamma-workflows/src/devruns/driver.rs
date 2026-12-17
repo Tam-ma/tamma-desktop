@@ -3139,6 +3139,8 @@ impl Workflows {
                 ],
                 questions: Vec::new(),
                 action_key: None,
+                assumed: false,
+                assumption_reason: None,
                 expires_at_ms: None,
             });
             r.updated_at_ms = now_ms;
@@ -6896,6 +6898,8 @@ mod tests {
             ],
             questions: vec![],
             action_key: None,
+            assumed: false,
+            assumption_reason: None,
             expires_at_ms: None,
         }
     }

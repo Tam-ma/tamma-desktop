@@ -240,8 +240,15 @@ impl RequirementsBackend for FakeBrain {
         Ok(self.advance(token, state.advance(receipt, now_ms)))
     }
 
-    fn respond(&self, token: &str, wait_id: &str, choice: &str, _: i64) -> Result<Advance> {
-        self.record(json!({"respond": token, "wait_id": wait_id, "choice": choice}))?;
+    fn respond(
+        &self,
+        token: &str,
+        wait_id: &str,
+        choice: &str,
+        answered_by: Option<&str>,
+        _: i64,
+    ) -> Result<Advance> {
+        self.record(json!({"respond": token, "wait_id": wait_id, "choice": choice, "answered_by": answered_by}))?;
         let state = self.state(token);
         match &state.pending {
             Some(w) if w.wait_id == wait_id => {
@@ -3700,9 +3707,10 @@ fn expired_remote_requirements_persists_local_engine_on_reopen() {
             t: &str,
             w: &str,
             c: &str,
+            by: Option<&str>,
             n: i64,
         ) -> tamma_workflows::Result<tamma_workflows::requirements::Advance> {
-            self.0.respond(t, w, c, n)
+            self.0.respond(t, w, c, by, n)
         }
         fn active(
             &self,
@@ -4683,7 +4691,9 @@ fn the_orchestrator_answers_the_requirements_questions_and_approves_them() {
     wf.set_waker(Arc::new(move |_project: String, message: String| {
         sink.lock().unwrap().push(message);
     }));
-    set_dial(&wf, 100);
+    // Start below the approval level (55) with clean requirements (no assumptions) so the
+    // approval waits and is held for the Orchestrator, then raise the dial before it approves.
+    set_dial(&wf, 50);
     model.push("assess", vague());
     model.push(
         "ask",
@@ -4692,12 +4702,11 @@ fn the_orchestrator_answers_the_requirements_questions_and_approves_them() {
             {"text": "Which format?", "options": ["CSV", "PDF"]},
         ]}),
     );
-    // The writer assumes something: the approval would go to the person.
     model.push(
         "write",
         json!({"issueId": "local", "criteria": [
             {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
-            "summary": "Invoice export.", "outOfScope": [], "assumptions": ["Totals round half up to the cent."]}),
+            "summary": "Invoice export.", "outOfScope": [], "assumptions": []}),
     );
     let (work, run) = start(&wf, "Let people export invoices");
 
@@ -4780,6 +4789,7 @@ fn the_orchestrator_answers_the_requirements_questions_and_approves_them() {
         status_draft.contains("Invoice export.") && status_draft.contains("AC-1"),
         "{status_draft}"
     );
+    set_dial(&wf, 100);
     tamma_says(
         &h,
         "Approving.",
@@ -4904,17 +4914,46 @@ fn the_orchestrator_cannot_approve_requirements_below_their_built_in_level() {
         .shipped_min_autonomy;
     assert!(level > 0 && level <= 100, "{level}");
     set_dial(&wf, level - 1);
-    let (work, run) = held_approval(&h, &model, &wf);
+    let woken: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = woken.clone();
+    wf.set_waker(Arc::new(move |_project: String, message: String| {
+        sink.lock().unwrap().push(message);
+    }));
+    let (work, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    assert_eq!(get(&wf, &run)["held_for"], "orchestrator");
     let refused = approval_refused(&h, &wf, &work, &run);
     assert_ne!(refused["status"], "completed", "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("their settings keep it for them"),
+        "must hit the level policy check: {refused}"
+    );
 
-    // A dial well below it (40) is refused too.
+    // A dial well below it (40) is refused by the policy check too.
     let h = Harness::new();
     let model = Model::new();
     let wf = open(&h, &model, None, 3);
     set_dial(&wf, 40);
-    let (work, run) = held_approval(&h, &model, &wf);
-    approval_refused(&h, &wf, &work, &run);
+    let woken: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = woken.clone();
+    wf.set_waker(Arc::new(move |_project: String, message: String| {
+        sink.lock().unwrap().push(message);
+    }));
+    let (work, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    let refused = approval_refused(&h, &wf, &work, &run);
+    assert!(
+        refused
+            .to_string()
+            .contains("their settings keep it for them"),
+        "must hit the level policy check: {refused}"
+    );
 }
 
 #[test]
@@ -5302,13 +5341,13 @@ fn brain_and_local_approve_at_or_above_level_55_as_orchestrator() {
         );
         if let Some(brain) = &brain {
             assert!(
-                brain
-                    .received
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|m| m.contains("\"respond\"") && m.contains("\"approve\"")),
-                "Brain received the approval respond"
+                brain.received.lock().unwrap().iter().any(|m| {
+                    m.contains("\"respond\"")
+                        && m.contains("\"approve\"")
+                        && m.contains("\"answered_by\":\"orchestrator\"")
+                }),
+                "Brain received the approval respond with answered_by=orchestrator: {:?}",
+                brain.received.lock().unwrap()
             );
         }
         let notes = thread_notes(&h);
@@ -5386,7 +5425,13 @@ fn brain_approve_below_level_55_asks_the_person() {
     let r2 = get(&wf2, &run2);
     assert_eq!(r2["stage"], "approve", "{r2}");
     assert_eq!(r2["held_for"], "orchestrator", "{r2}");
-    approval_refused(&h2, &wf2, &work2, &run2);
+    let refused = approval_refused(&h2, &wf2, &work2, &run2);
+    assert!(
+        refused
+            .to_string()
+            .contains("their settings keep it for them"),
+        "Brain wait must reach the action-level policy check, not fail target lookup: {refused}"
+    );
 }
 
 /// A Brain run whose written requirements state assumptions keeps asking the person even when
@@ -5454,4 +5499,164 @@ fn brain_wait_with_no_action_key_asks_the_person() {
         .unwrap()
         .iter()
         .any(|m| m.contains("\"respond\"")));
+}
+
+/// The orchestrator can answer a held Brain requirements wait when safe and above the level,
+/// and the same safety rules as automated approval block unsafe orchestrator approvals
+/// (assumptions, open points, and missing action key).
+#[test]
+fn orchestrator_can_answer_brain_wait_and_shared_safety_rules_block_unsafe_approvals() {
+    // 1. Clean Brain wait held below 55, then dial raised to 75 -> orchestrator approves.
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    wf.set_waker(Arc::new(|_, _| {}));
+    set_dial(&wf, 54);
+    let (work, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    set_dial(&wf, 75);
+    tamma_says(
+        &h,
+        "Approving.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "approve"}),
+        }],
+    );
+    tamma_says(&h, "Approved.", vec![]);
+    let out = person_says(&wf, "Go ahead");
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_eq!(get(&wf, &run)["status"], "completed");
+    assert_eq!(
+        events(&h, "REQUIREMENTS.RUN.ANSWERED")
+            .last()
+            .unwrap()
+            .payload["answeredBy"],
+        "orchestrator"
+    );
+    assert!(brain.received.lock().unwrap().iter().any(|m| {
+        m.contains("\"respond\"")
+            && m.contains("\"approve\"")
+            && m.contains("\"answered_by\":\"orchestrator\"")
+    }));
+
+    // 2. Assumed document at dial 100 -> orchestrator approval refused by shared safety check.
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    wf.set_waker(Arc::new(|_, _| {}));
+    set_dial(&wf, 100);
+    model.push(
+        "write",
+        json!({"issueId": "local", "criteria": [
+            {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
+            "summary": "Invoice export.", "outOfScope": [], "assumptions": ["Totals round half up to the cent."]}),
+    );
+    let (work, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    assert_eq!(get(&wf, &run)["held_for"], "orchestrator");
+    let refused = approval_refused(&h, &wf, &work, &run);
+    assert!(
+        refused
+            .to_string()
+            .contains("assumptions or leave open points"),
+        "{refused}"
+    );
+
+    // 3. Document with open points at dial 100 -> orchestrator approval refused.
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    wf.set_waker(Arc::new(|_, _| {}));
+    set_dial(&wf, 100);
+    model.push("write", write_with_open_points());
+    let (work, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    assert_eq!(get(&wf, &run)["held_for"], "orchestrator");
+    let refused = approval_refused(&h, &wf, &work, &run);
+    assert!(
+        refused
+            .to_string()
+            .contains("assumptions or leave open points"),
+        "{refused}"
+    );
+
+    // 4. Brain wait with no action key at dial 100 -> orchestrator approval refused.
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    brain.drop_action_key.store(true, Ordering::SeqCst);
+    let wf = open(&h, &model, Some(&brain), 3);
+    wf.set_waker(Arc::new(|_, _| {}));
+    set_dial(&wf, 100);
+    let (work, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    assert_eq!(get(&wf, &run)["held_for"], "orchestrator");
+    let refused = approval_refused(&h, &wf, &work, &run);
+    assert!(refused.to_string().contains("no action key"), "{refused}");
+}
+
+/// When Brain routes `Verdict::Escalate` with no question rounds remaining to `write` on
+/// assumptions, its approve wait carries `assumed: true` and Desktop keeps the approval with
+/// the person even when the written document itself states no assumptions and the dial is >= 55.
+#[test]
+fn brain_escalate_with_no_rounds_left_marks_approve_wait_assumed_and_asks_person() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 1);
+    set_dial(&wf, 75);
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "Which format?", "options": ["CSV", "PDF"]}]}),
+    );
+    let (_, run) = start(&wf, "Let people export invoices");
+    assert_eq!(get(&wf, &run)["stage"], "ask");
+
+    // Round 1 is now spent (`max_rounds = 1`). Next `assess` returns `Verdict::Escalate`,
+    // and `write` returns a document whose text lists no assumptions.
+    model.push(
+        "assess",
+        json!({"score": 0.9, "confidence": 0.9, "rationale": "Request conflicts with itself.",
+               "ambiguities": [{"description": "Conflict.", "severity": "high"}],
+               "escalate": true}),
+    );
+    model.push(
+        "write",
+        json!({"issueId": "local", "criteria": [
+            {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
+            "summary": "Invoice export.", "outOfScope": [], "assumptions": []}),
+    );
+    answer_all(&wf, &run, "CSV");
+
+    let r = get(&wf, &run);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["assumed"], true, "{r}");
+    assert_eq!(r["wait"]["assumed"], true, "{r}");
+    assert!(
+        !brain
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.contains("\"choice\":\"approve\"")),
+        "must not auto-approve an assumed Brain escalate wait"
+    );
 }

@@ -1047,6 +1047,8 @@ impl State {
                 options: w.options.clone(),
                 questions: Vec::new(),
                 action_key: None,
+                assumed: false,
+                assumption_reason: None,
                 expires_at_ms: (w.expires_at_ms > 0).then_some(w.expires_at_ms),
             });
         }
@@ -2132,6 +2134,8 @@ impl State {
             options,
             questions: Vec::new(),
             action_key: None,
+            assumed: false,
+            assumption_reason: None,
             expires_at_ms: 0,
         });
         self
@@ -2347,6 +2351,8 @@ impl State {
             options: missing_tool::options(t),
             questions: Vec::new(),
             action_key: None,
+            assumed: false,
+            assumption_reason: None,
             expires_at_ms: 0,
         });
         self
@@ -2555,6 +2561,8 @@ impl State {
             ],
             questions: Vec::new(),
             action_key: None,
+            assumed: false,
+            assumption_reason: None,
             expires_at_ms,
         });
         self
@@ -2685,6 +2693,8 @@ impl State {
             ],
             questions: Vec::new(),
             action_key: None,
+            assumed: false,
+            assumption_reason: None,
             expires_at_ms: 0,
         });
         self
@@ -2712,6 +2722,8 @@ impl State {
             ],
             questions: Vec::new(),
             action_key: None,
+            assumed: false,
+            assumption_reason: None,
             expires_at_ms: 0,
         });
         self

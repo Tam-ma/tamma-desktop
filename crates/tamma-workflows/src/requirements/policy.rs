@@ -75,6 +75,10 @@ pub struct PendingWait {
     pub questions: Vec<ReqQuestion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_key: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub assumed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumption_reason: Option<String>,
     pub expires_at_ms: i64,
 }
 
@@ -169,6 +173,8 @@ impl State {
                 options: w.options.clone(),
                 questions: w.questions.clone(),
                 action_key: w.action_key.clone(),
+                assumed: w.assumed,
+                assumption_reason: w.assumption_reason.clone(),
                 expires_at_ms: Some(w.expires_at_ms),
             });
         }
@@ -407,6 +413,8 @@ impl State {
             ],
             questions,
             action_key: None,
+            assumed: false,
+            assumption_reason: None,
             expires_at_ms: self.expiry(now_ms),
         });
         self
@@ -426,6 +434,11 @@ impl State {
             ],
             questions: Vec::new(),
             action_key: Some(APPROVE_ACTION_KEY.into()),
+            assumed: self.assumed,
+            assumption_reason: self
+                .assumed
+                .then(|| self.assumption_reason.clone())
+                .flatten(),
             expires_at_ms: self.expiry(now_ms),
         });
         self

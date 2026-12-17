@@ -89,8 +89,8 @@ impl RequirementsBackend for Directory {
     fn cancel(&self, t: &str) -> Result<Advance> {
         self.0.cancel(t)
     }
-    fn respond(&self, t: &str, w: &str, c: &str, n: i64) -> Result<Advance> {
-        self.0.respond(t, w, c, n)
+    fn respond(&self, t: &str, w: &str, c: &str, by: Option<&str>, n: i64) -> Result<Advance> {
+        self.0.respond(t, w, c, by, n)
     }
     fn active(&self, thread: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
         Ok(Some(if thread == Some("present") {
@@ -412,7 +412,7 @@ fn unreadable_local_checkpoints_report_a_store_error_for_every_incoming_operatio
             .next_step(token, 1, "assess", &ReqReceipt::succeeded(), 0)
             .unwrap_err(),
         requirements
-            .respond(token, "wait", "answer", 0)
+            .respond(token, "wait", "answer", None, 0)
             .unwrap_err(),
         requirements.cancel(token).unwrap_err(),
     ] {
