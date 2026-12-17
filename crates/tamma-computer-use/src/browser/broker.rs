@@ -647,11 +647,15 @@ impl BrowserBroker {
         )?;
         // An external grant is scoped to one origin.
         self.check_grant_scope(thread_id, session_id, &doc.origin)?;
-        Ok(json!({
+        let mut out = json!({
             "url": strip_url_credentials(&doc.url),
             "origin": doc.origin,
             "ref_generation": self.session(thread_id, session_id)?.ref_generation,
-        }))
+        });
+        if let Some(loader_id) = doc.loader_id {
+            out["loader_id"] = json!(loader_id);
+        }
+        Ok(out)
     }
 
     fn check_grant_scope(&self, thread_id: &str, session_id: &str, origin: &str) -> Result<()> {

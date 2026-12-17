@@ -183,9 +183,11 @@ pub const MAX_DECLARED_ICONS_BYTES_PER_LOADER: usize = 16 * 1024;
 pub const DECLARED_ICONS_JS: &str = r#"(() => {
     const out = [];
     const seen = new Set();
+    const HTML_NS = 'http://www.w3.org/1999/xhtml';
     const links = Document.prototype.querySelectorAll.call(document, 'link[rel~="icon" i]');
     for (let i = 0; i < links.length; i++) {
         const el = links[i];
+        if (el.namespaceURI !== HTML_NS) continue;
         if (!Element.prototype.matches.call(el, 'link[rel~="icon" i]')) continue;
         const raw = Element.prototype.getAttribute.call(el, 'href');
         if (!raw) continue;
@@ -228,6 +230,9 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
         const baseUriGet = baseUriDesc && baseUriDesc.get;
         const tagNameDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'tagName');
         const tagNameGet = tagNameDesc && tagNameDesc.get;
+        const nsUriDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'namespaceURI');
+        const nsUriGet = nsUriDesc && nsUriDesc.get;
+        const HTML_NS = 'http://www.w3.org/1999/xhtml';
         const nodeTypeDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType');
         const nodeTypeGet = nodeTypeDesc && nodeTypeDesc.get;
         const isConnDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected');
@@ -285,14 +290,20 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
         const getDocUrl = () => (docUrlGet ? docUrlGet.call(document) : document.URL);
         let lastDocUrl = getDocUrl();
         const getBase = () => (baseUriGet ? baseUriGet.call(document) : document.baseURI);
+        const isElem = (n) => !!n && (nodeTypeGet ? nodeTypeGet.call(n) : n.nodeType) === 1;
+        const isHtmlElem = (n) => isElem(n) && (nsUriGet ? nsUriGet.call(n) : n.namespaceURI) === HTML_NS;
+        const tagOf = (n) => toLower.call(tagNameGet.call(n));
+        const isHtmlLink = (n) => isHtmlElem(n) && tagOf(n) === 'link';
+        const isHtmlBase = (n) => isHtmlElem(n) && tagOf(n) === 'base';
         const findLiveWinningBase = () => {
             const bases = qsa.call(document, 'base[href]');
-            return bases.length > 0 ? bases[0] : null;
+            for (let i = 0; i < bases.length; i++) {
+                if (isHtmlBase(bases[i])) return bases[i];
+            }
+            return null;
         };
         let lastKnownBase = getBase();
         let lastWinningBase = findLiveWinningBase();
-        const isElem = (n) => !!n && (nodeTypeGet ? nodeTypeGet.call(n) : n.nodeType) === 1;
-        const tagOf = (n) => toLower.call(tagNameGet.call(n));
 
         const hasIconToken = (rel) => {
             if (!rel) return false;
@@ -328,13 +339,16 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
 
         const collectElements = (node, linksOut, basesOut) => {
             if (!isElem(node)) return;
-            const tag = tagOf(node);
-            if (tag === 'link') linksOut.push(node);
-            else if (tag === 'base') basesOut.push(node);
+            if (isHtmlLink(node)) linksOut.push(node);
+            else if (isHtmlBase(node)) basesOut.push(node);
             const subLinks = elQsa.call(node, 'link');
-            for (let i = 0; i < subLinks.length; i++) linksOut.push(subLinks[i]);
+            for (let i = 0; i < subLinks.length; i++) {
+                if (isHtmlLink(subLinks[i])) linksOut.push(subLinks[i]);
+            }
             const subBases = elQsa.call(node, 'base');
-            for (let i = 0; i < subBases.length; i++) basesOut.push(subBases[i]);
+            for (let i = 0; i < subBases.length; i++) {
+                if (isHtmlBase(subBases[i])) basesOut.push(subBases[i]);
+            }
         };
 
         const scan = () => {
@@ -344,7 +358,7 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                 const links = qsa.call(document, 'link[rel~="icon" i]');
                 for (let i = 0; i < links.length && !failed; i++) {
                     const el = links[i];
-                    if (!isElem(el)) continue;
+                    if (!isHtmlLink(el)) continue;
                     if (!hasIconToken(getAttr.call(el, 'rel'))) continue;
                     recordHref(getAttr.call(el, 'href'), base);
                 }
@@ -427,18 +441,18 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                 const getParent = (n) => getParentIn(parentOf, n);
                 const isInDoc = (n) => isInDocIn(parentOf, n);
 
-                // Seed live end-of-batch `<link>` and `<base>` elements.
+                // Seed live end-of-batch HTML `<link>` and `<base>` elements.
                 const liveLinks = qsa.call(document, 'link');
                 for (let i = 0; i < liveLinks.length; i++) {
-                    ensureLink(liveLinks[i]);
+                    if (isHtmlLink(liveLinks[i])) ensureLink(liveLinks[i]);
                 }
                 const liveBases = qsa.call(document, 'base');
                 for (let i = 0; i < liveBases.length; i++) {
-                    ensureBase(liveBases[i]);
+                    if (isHtmlBase(liveBases[i])) ensureBase(liveBases[i]);
                 }
 
-                // Pass 1 over records: collect every `<link>` and `<base>` touched in this batch
-                // (including detached/transient targets and removed subtrees) and seed final attrs.
+                // Pass 1 over records: collect every HTML `<link>` and `<base>` touched in this
+                // batch (including detached/transient targets and removed subtrees) and seed attrs.
                 for (let r = 0; r < records.length; r++) {
                     const rec = records[r];
                     if (rec.type === 'childList') {
@@ -452,17 +466,16 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                         }
                         for (let i = 0; i < tmpLinks.length; i++) ensureLink(tmpLinks[i]);
                         for (let i = 0; i < tmpBases.length; i++) ensureBase(tmpBases[i]);
-                    } else if (rec.type === 'attributes' && isElem(rec.target)) {
-                        const tag = tagOf(rec.target);
-                        if (tag === 'link') ensureLink(rec.target);
-                        else if (tag === 'base') ensureBase(rec.target);
+                    } else if (rec.type === 'attributes') {
+                        if (isHtmlLink(rec.target)) ensureLink(rec.target);
+                        else if (isHtmlBase(rec.target)) ensureBase(rec.target);
                     }
                 }
 
                 // Pass 2 (dry-run connectivity replay): find the earliest record index where any
-                // *connected* `<base>` insertion, removal, `href`, or `target` change occurred,
-                // triggering Chromium's `Document::ProcessBaseElement()`. Mutations on detached
-                // subtrees never trigger base recomputation and are ignored.
+                // *connected* HTML `<base>` insertion, removal, `href`, or `target` change
+                // occurred, triggering Chromium's `Document::ProcessBaseElement()`. Mutations on
+                // detached subtrees or non-HTML (e.g. SVG) `<base>` elements are ignored.
                 let firstConnectedBaseRecomputeIdx = records.length;
                 let anyConnectedBaseMovedInBatch = false;
                 if (trackedBases.size > 0) {
@@ -470,9 +483,9 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                     const baseList = arrayFrom(trackedBases);
                     for (let r = records.length - 1; r >= 0 && !failed; r--) {
                         const rec = records[r];
-                        if (rec.type === 'attributes' && isElem(rec.target)) {
+                        if (rec.type === 'attributes') {
                             if (
-                                tagOf(rec.target) === 'base' &&
+                                isHtmlBase(rec.target) &&
                                 (rec.attributeName === 'href' || rec.attributeName === 'target') &&
                                 isInDocIn(dryParentOf, rec.target)
                             ) {
@@ -546,9 +559,18 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                         return [liveBase];
                     }
                     if (stepIdx <= firstConnectedBaseRecomputeIdx && winner === prevWinningBase) {
-                        // No connected `<base>` insertion, removal, `href`, or `target` change has
-                        // happened yet in this batch: Chromium preserves the winning `<base>`'s
-                        // frozen base URL across `history.replaceState` / `pushState`.
+                        // No connected document-tree `<base>` mutation happened yet in this batch.
+                        // If `document.baseURI` still changed (e.g. an HTML `<base>` inserted into
+                        // a connected shadow root triggered `ProcessBaseElement()` without firing
+                        // a document-tree MutationRecord), include both `liveBase` and
+                        // `prevKnownBase` so historical icons never fail open.
+                        if (
+                            !hasForcedDocUrl &&
+                            firstConnectedBaseRecomputeIdx === records.length &&
+                            liveBase !== prevKnownBase
+                        ) {
+                            return [liveBase, prevKnownBase];
+                        }
                         return [prevKnownBase];
                     }
                     const raw = mapGet.call(baseAttr, winner);
@@ -606,9 +628,8 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                 // attribute states at every step.
                 for (let r = records.length - 1; r >= 0 && !failed; r--) {
                     const rec = records[r];
-                    if (rec.type === 'attributes' && isElem(rec.target)) {
-                        const tag = tagOf(rec.target);
-                        if (tag === 'link') {
+                    if (rec.type === 'attributes') {
+                        if (isHtmlLink(rec.target)) {
                             const st = ensureLink(rec.target);
                             if (rec.attributeName === 'rel') st.rel = rec.oldValue;
                             else if (rec.attributeName === 'href') st.href = rec.oldValue;
@@ -617,7 +638,7 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                                 if (!failed) recordLinkWithBases(rec.target, bases);
                             }
                         } else if (
-                            tag === 'base' &&
+                            isHtmlBase(rec.target) &&
                             (rec.attributeName === 'href' || rec.attributeName === 'target')
                         ) {
                             if (rec.attributeName === 'href') {
