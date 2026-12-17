@@ -971,13 +971,55 @@ impl AcpDriver {
                     conn,
                     "session/load",
                     json!({"sessionId": id, "cwd": cwd_s, "mcpServers": mcp}),
-                )?;
+                )
+                .map_err(|e| {
+                    if req.require_native_resume
+                        && !matches!(
+                            e.kind,
+                            ErrorKind::AuthExpired
+                                | ErrorKind::RateLimited
+                                | ErrorKind::QuotaExhausted
+                                | ErrorKind::Cancelled
+                        )
+                    {
+                        ProviderError::new(
+                            ErrorKind::Unsupported,
+                            format!("ACP session could not be resumed: {}", e.message),
+                        )
+                        .with_code(crate::driver::ReasonCode::SessionNotResumed)
+                    } else {
+                        e
+                    }
+                })?;
                 // History replayed by the load is not part of this turn.
                 conn.discard_queued(|f| {
                     matches!(f, Frame::Notification { method, params }
                         if method == "session/update" && str_at(params, "sessionId") == Some(id))
                 });
+                if req.require_native_resume
+                    && str_at(&v, "sessionId").is_some_and(|got| !got.is_empty() && got != id)
+                {
+                    return Err(ProviderError::new(
+                        ErrorKind::Unsupported,
+                        "ACP session/load returned a different session id",
+                    )
+                    .with_code(crate::driver::ReasonCode::SessionNotResumed));
+                }
                 (id.to_owned(), v)
+            }
+            Some(_) if req.require_native_resume => {
+                return Err(ProviderError::new(
+                    ErrorKind::Unsupported,
+                    "ACP session could not be resumed (process restarted without loadSession)",
+                )
+                .with_code(crate::driver::ReasonCode::SessionNotResumed));
+            }
+            None if req.require_native_resume => {
+                return Err(ProviderError::new(
+                    ErrorKind::Unsupported,
+                    "native session resume requires a session id",
+                )
+                .with_code(crate::driver::ReasonCode::SessionNotResumed));
             }
             // Without `loadSession` the portable handoff carries the context.
             _ => {
@@ -1453,6 +1495,12 @@ impl AcpDriver {
         }
         if let Some(id) = &req.native_thread_id {
             safe_token("native thread id", id)?;
+        } else if req.require_native_resume {
+            return Err(ProviderError::new(
+                ErrorKind::Unsupported,
+                "native session resume requires a session id",
+            )
+            .with_code(crate::driver::ReasonCode::SessionNotResumed));
         }
         validate_servers(&merge_servers(&ctx.mcp_servers, &req.mcp_servers))?;
         let (mut conn, slot) = self.acquire(ctx, exec)?;

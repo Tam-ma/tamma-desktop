@@ -1744,3 +1744,903 @@ fn every_claude_tool_decoded_from_its_frame_has_an_action() {
         }
     }
 }
+
+/// Round-5 Finding 1: Claude CLI `stream-json` and the Agent SDK bridge re-enable strict native
+/// resume when a `native_thread_id` is supplied, and validate the turn outcome:
+/// - missing `native_thread_id` fails closed before launching (`SessionNotResumed`);
+/// - matching `session_id` on a successful result succeeds;
+/// - explicit missing-session errors before any model or tool work (even when the error text or
+///   error frame mentions the requested id) are classified as `SessionNotResumed`;
+/// - errors after model/tool work or auth errors are NOT reclassified as `SessionNotResumed`;
+/// - a mismatched `session_id` on an otherwise successful result fails as `SessionNotResumed` when
+///   no tools ran, and as uncertain `Unknown` (never `SessionNotResumed`) after tool activity.
+#[test]
+fn claude_stream_json_and_agent_sdk_strict_resume_validation() {
+    let bridge = std::env::temp_dir().join("tamma-claude-sdk-bridge-test.mjs");
+    let cases: [(&str, Value, &dyn Wire); 2] = [
+        (
+            "stream-json",
+            json!({"binary": absolute_missing_binary()}),
+            &StreamJsonWire,
+        ),
+        (
+            "agent-sdk",
+            json!({
+                "transport": "agent_sdk",
+                "binary": absolute_missing_binary(),
+                "bridge_command": bridge.to_string_lossy()
+            }),
+            &BridgeWire,
+        ),
+    ];
+    for (label, cfg, wire) in cases {
+        let (_dir, ctx) = context(cfg);
+        let driver = ClaudeDriver::new();
+
+        // 1. Strict resume WITH native_thread_id prepares `--resume=th-prior` / `"resume":"th-prior"`.
+        let mut strict = TurnRequest::new("wf-1", "att-1", "claude-sonnet-4-6", "DELTA_ONLY");
+        strict.native_thread_id = Some("th-prior".into());
+        strict.require_native_resume = true;
+        let launch = driver
+            .prepare(&ctx, &strict)
+            .expect("strict Claude resume with native_thread_id must prepare");
+        if label == "stream-json" {
+            assert!(
+                launch.args.iter().any(|a| a == "--resume=th-prior"),
+                "{label}: {:?}",
+                launch.args
+            );
+        } else {
+            assert_eq!(launch.opening[0]["resume"], "th-prior", "{label}");
+        }
+
+        // 2. Strict resume WITHOUT native_thread_id fails closed before launching.
+        let (_sink, exec) = collecting();
+        let mut missing_id = TurnRequest::new("wf-1", "att-2", "claude-sonnet-4-6", "DELTA_ONLY");
+        missing_id.native_thread_id = None;
+        missing_id.require_native_resume = true;
+        let err = driver
+            .run_turn_streaming(&ctx, &missing_id, &exec)
+            .expect_err("strict resume without native_thread_id must fail closed before launch");
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{label}: {err:?}");
+        assert_eq!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{label}: {err:?}"
+        );
+        assert!(!err.outcome_uncertain, "{label}: {err:?}");
+
+        let wrap = move |msg: Value| {
+            if label == "stream-json" {
+                msg
+            } else {
+                json!({"type": "sdk_message", "message": msg})
+            }
+        };
+
+        // 3. Valid strict resume with matching session_id succeeds.
+        let (sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "success", "is_error": false, "result": "resumed ok",
+                "session_id": "th-prior", "uuid": "u-1", "total_cost_usd": 0.01,
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            })));
+            m.wait_eof();
+        });
+        let out = drive_session_with_strict_resume(
+            peer,
+            wire,
+            &launch.opening,
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect("matching session_id must succeed");
+        assert_eq!(out.native_thread_id.as_deref(), Some("th-prior"), "{label}");
+        assert!(
+            sink.events()
+                .iter()
+                .any(|e| matches!(e, TurnEvent::TurnCompleted(_))),
+            "{label}: expected TurnCompleted"
+        );
+
+        // 4. Missing-session error before any model/tool work (even though the error text AND
+        //    `session_id` mention `th-prior`) is classified as `SessionNotResumed`, NOT a match.
+        let (sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            if label == "stream-json" {
+                m.emit(json!({
+                    "type": "result", "subtype": "error_during_execution", "is_error": true,
+                    "session_id": "th-prior",
+                    "errors": ["No conversation found with session ID: th-prior"],
+                }));
+            } else {
+                m.emit(json!({
+                    "type": "error",
+                    "message": "No conversation found with session ID: th-prior",
+                }));
+            }
+            m.wait_eof();
+        });
+        let err = drive_session_with_strict_resume(
+            peer,
+            wire,
+            &launch.opening,
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect_err("missing session error must never be treated as a match");
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{label}: {err:?}");
+        assert_eq!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{label}: {err:?}"
+        );
+        assert!(!err.outcome_uncertain, "{label}: {err:?}");
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, TurnEvent::TurnCompleted(_))),
+            "{label}: failed resume must not emit TurnCompleted"
+        );
+
+        // 5. Missing-session-like text AFTER model work happened must NOT become SessionNotResumed.
+        let (_sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "stream_event", "session_id": "th-prior",
+                "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "working..."}}
+            })));
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "error_during_execution", "is_error": true,
+                "session_id": "th-prior", "num_turns": 1,
+                "usage": {"input_tokens": 40, "output_tokens": 12},
+                "errors": ["No conversation found with session ID: th-prior"],
+            })));
+            m.wait_eof();
+        });
+        let err = drive_session_with_strict_resume(
+            peer,
+            wire,
+            &launch.opening,
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect_err("error after model work must still fail");
+        assert_ne!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{label}: error after model work must not be reclassified as SessionNotResumed: {err:?}"
+        );
+
+        // 6. Auth failure before model work must stay AuthExpired, NOT SessionNotResumed.
+        let (_sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "error_during_execution", "is_error": true,
+                "errors": ["Your session has expired. Please log in again."],
+            })));
+            m.wait_eof();
+        });
+        let err = drive_session_with_strict_resume(
+            peer,
+            wire,
+            &launch.opening,
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect_err("auth error must fail");
+        assert_eq!(err.kind, ErrorKind::AuthExpired, "{label}: {err:?}");
+        assert_ne!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{label}: auth error must not become SessionNotResumed"
+        );
+
+        // 7. Successful result with DIFFERENT session_id and NO tool activity -> SessionNotResumed.
+        let (sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "success", "is_error": false, "result": "wrong session",
+                "session_id": "th-different", "uuid": "u-2", "total_cost_usd": 0.01,
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            })));
+            m.wait_eof();
+        });
+        let err = drive_session_with_strict_resume(
+            peer,
+            wire,
+            &launch.opening,
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect_err("mismatched session_id must fail strict resume");
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{label}: {err:?}");
+        assert_eq!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{label}: {err:?}"
+        );
+        assert!(!err.outcome_uncertain, "{label}: {err:?}");
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, TurnEvent::TurnCompleted(_))),
+            "{label}: mismatched resume must not emit TurnCompleted"
+        );
+
+        // 8. Successful result with DIFFERENT session_id AFTER tool activity -> uncertain Unknown
+        //    (NEVER SessionNotResumed so neither driver nor hub auto-replays).
+        let (sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "assistant", "session_id": "th-prior",
+                "message": {"content": [{"type": "tool_use", "id": "tu-1", "name": "Bash", "input": {"command": "echo hi"}}]}
+            })));
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "success", "is_error": false, "result": "edited files",
+                "session_id": "th-different", "uuid": "u-3", "total_cost_usd": 0.02,
+                "usage": {"input_tokens": 20, "output_tokens": 10},
+            })));
+            m.wait_eof();
+        });
+        let err = drive_session_with_strict_resume(
+            peer,
+            wire,
+            &launch.opening,
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect_err("mismatched session_id after tool activity must fail");
+        assert_eq!(err.kind, ErrorKind::Unknown, "{label}: {err:?}");
+        assert_ne!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{label}: mismatched session_id after tool activity must not return SessionNotResumed"
+        );
+        assert!(err.outcome_uncertain, "{label}: {err:?}");
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, TurnEvent::TurnCompleted(_))),
+            "{label}: mismatched resume after tool activity must not emit TurnCompleted"
+        );
+    }
+}
+
+/// Round-6 Finding 2 (High): on an ordinary non-strict turn (`expected_strict_resume = None`), a
+/// completed `Read` tool call followed by a rejected weekly `rate_limit_event` MUST still return
+/// `ErrorKind::QuotaExhausted` with `outcome_uncertain = false` on BOTH `stream-json` and
+/// `agent_sdk`, preserving mid-work account handoff in `hub.rs`.
+#[test]
+fn ordinary_claude_turn_with_completed_read_and_weekly_quota_rejection_stays_certain_for_handoff() {
+    let cases: [(&str, Value, &dyn Wire); 2] = [
+        (
+            "stream-json",
+            StreamJsonWire.user_frame("read foo"),
+            &StreamJsonWire,
+        ),
+        (
+            "agent-sdk",
+            json!({"type": "start", "protocol": BRIDGE_PROTOCOL_VERSION, "prompt": "read foo"}),
+            &BridgeWire,
+        ),
+    ];
+    for (label, opening, wire) in cases {
+        let wrap = move |msg: Value| {
+            if label == "stream-json" {
+                msg
+            } else {
+                json!({"type": "sdk_message", "message": msg})
+            }
+        };
+        let (_sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "system", "subtype": "init", "session_id": "s-ord"
+            })));
+            m.emit(wrap(json!({
+                "type": "assistant", "session_id": "s-ord",
+                "message": {"content": [{"type": "tool_use", "id": "tu-read-1", "name": "Read", "input": {"file_path": "README.md"}}]}
+            })));
+            m.emit(wrap(json!({
+                "type": "user", "session_id": "s-ord",
+                "message": {"content": [{"type": "tool_result", "tool_use_id": "tu-read-1", "content": "# readme", "is_error": false}]}
+            })));
+            m.emit(wrap(json!({
+                "type": "rate_limit_event",
+                "rate_limit_info": {"status": "rejected", "rateLimitType": "seven_day", "resetsAt": 1_800_000_000}
+            })));
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "error_during_execution", "is_error": true,
+                "session_id": "s-ord", "result": "You've hit your weekly limit"
+            })));
+            m.wait_eof();
+        });
+        let err =
+            drive_session_with_strict_resume(peer, wire, &[opening], &exec, limits(), None, None)
+                .expect_err("weekly quota rejection must return Err");
+        assert_eq!(err.kind, ErrorKind::QuotaExhausted, "{label}: {err:?}");
+        assert!(
+            !err.outcome_uncertain,
+            "{label}: ordinary non-strict turn with completed Read + weekly quota rejection must keep outcome_uncertain = false for mid-work account handoff: {err:?}"
+        );
+    }
+}
+
+/// Round-8 Finding 3 (Medium): missing-session errors whose UUID contains `429` or `401` (e.g.
+/// `f0722429-...` or `a401b2c3-...`) MUST still classify as `SessionNotResumed` on BOTH
+/// `stream-json` and `agent_sdk` rather than being misclassified as `RateLimited` / `AuthExpired`.
+#[test]
+fn claude_missing_session_uuid_containing_429_or_401_still_returns_session_not_resumed() {
+    let cases: [(&str, Value, &dyn Wire); 2] = [
+        (
+            "stream-json",
+            StreamJsonWire.user_frame("delta"),
+            &StreamJsonWire,
+        ),
+        (
+            "agent-sdk",
+            json!({"type": "start", "protocol": BRIDGE_PROTOCOL_VERSION, "prompt": "delta"}),
+            &BridgeWire,
+        ),
+    ];
+    for (label, opening, wire) in cases {
+        for uuid in [
+            "f0722429-1234-4abc-8def-1234567890ab",
+            "a401b2c3-1234-4abc-8def-1234567890ab",
+        ] {
+            let (_sink, exec) = collecting();
+            let uuid_s = uuid.to_owned();
+            let (peer, _) = mock(move |m| {
+                let _ = m.recv();
+                if label == "stream-json" {
+                    m.emit(json!({
+                        "type": "result", "subtype": "error_during_execution", "is_error": true,
+                        "session_id": uuid_s,
+                        "errors": [format!("No conversation found with session ID: {uuid_s}")],
+                    }));
+                } else {
+                    m.emit(json!({
+                        "type": "error",
+                        "message": format!("No conversation found with session ID: {uuid_s}"),
+                    }));
+                }
+                m.wait_eof();
+            });
+            let err = drive_session_with_strict_resume(
+                peer,
+                wire,
+                std::slice::from_ref(&opening),
+                &exec,
+                limits(),
+                None,
+                Some(uuid),
+            )
+            .expect_err("missing session with 429/401 UUID must fail");
+            assert_eq!(err.kind, ErrorKind::Unsupported, "{label} {uuid}: {err:?}");
+            assert_eq!(
+                err.code,
+                Some(crate::driver::ReasonCode::SessionNotResumed),
+                "{label} {uuid}: {err:?}"
+            );
+            assert!(!err.outcome_uncertain, "{label} {uuid}: {err:?}");
+        }
+    }
+}
+
+/// Round-9 Finding (Medium): under strict resume, contradictory `session_id`s across frames (e.g.
+/// `system/init` or an intermediate frame reports a fresh session id while the final `result`
+/// reports the requested id) MUST NEVER succeed on EITHER `stream-json` or `agent_sdk`.
+/// Before tool activity it returns `SessionNotResumed` (`!outcome_uncertain`); after tool activity
+/// (such as a `Write`) it returns uncertain `Unknown` (`outcome_uncertain = true`).
+#[test]
+fn claude_strict_resume_rejects_contradictory_init_and_result_session_ids() {
+    let cases: [(&str, Value, &dyn Wire); 2] = [
+        (
+            "stream-json",
+            StreamJsonWire.user_frame("delta"),
+            &StreamJsonWire,
+        ),
+        (
+            "agent-sdk",
+            json!({"type": "start", "protocol": BRIDGE_PROTOCOL_VERSION, "prompt": "delta"}),
+            &BridgeWire,
+        ),
+    ];
+    for (label, opening, wire) in cases {
+        let wrap = move |msg: Value| {
+            if label == "stream-json" {
+                msg
+            } else {
+                json!({"type": "sdk_message", "message": msg})
+            }
+        };
+
+        // 1. Init reports a different session id, no tool activity, final result reports requested
+        //    id -> SessionNotResumed (not uncertain), no TurnCompleted.
+        let (sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "system", "subtype": "init", "session_id": "th-fresh"
+            })));
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "success", "is_error": false, "result": "ok",
+                "session_id": "th-prior", "uuid": "u-1", "total_cost_usd": 0.01,
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            })));
+            m.wait_eof();
+        });
+        let err = drive_session_with_strict_resume(
+            peer,
+            wire,
+            std::slice::from_ref(&opening),
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect_err("contradictory init/result session ids must fail strict resume");
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{label}: {err:?}");
+        assert_eq!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{label}: {err:?}"
+        );
+        assert!(!err.outcome_uncertain, "{label}: {err:?}");
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, TurnEvent::TurnCompleted(_))),
+            "{label}: contradictory resume before work must not emit TurnCompleted"
+        );
+
+        // 2. Init reports a different session id, a Write tool runs, final result reports requested
+        //    id -> uncertain Unknown (never SessionNotResumed), no TurnCompleted.
+        let (sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "system", "subtype": "init", "session_id": "th-fresh"
+            })));
+            m.emit(wrap(json!({
+                "type": "assistant", "session_id": "th-fresh",
+                "message": {"content": [{"type": "tool_use", "id": "tu-write-1", "name": "Write", "input": {"file_path": "a.txt", "content": "hi"}}]}
+            })));
+            m.emit(wrap(json!({
+                "type": "user", "session_id": "th-fresh",
+                "message": {"content": [{"type": "tool_result", "tool_use_id": "tu-write-1", "content": "ok", "is_error": false}]}
+            })));
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "success", "is_error": false, "result": "wrote file",
+                "session_id": "th-prior", "uuid": "u-2", "total_cost_usd": 0.02,
+                "usage": {"input_tokens": 20, "output_tokens": 10},
+            })));
+            m.wait_eof();
+        });
+        let err = drive_session_with_strict_resume(
+            peer,
+            wire,
+            std::slice::from_ref(&opening),
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect_err("contradictory init/result session ids after Write must fail strict resume");
+        assert_eq!(err.kind, ErrorKind::Unknown, "{label}: {err:?}");
+        assert_ne!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{label}: contradictory resume after Write must not return SessionNotResumed"
+        );
+        assert!(err.outcome_uncertain, "{label}: {err:?}");
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, TurnEvent::TurnCompleted(_))),
+            "{label}: contradictory resume after Write must not emit TurnCompleted"
+        );
+
+        // 3. Init and final result match, but an intermediate frame reports a different session id
+        //    during a Write -> uncertain Unknown, no TurnCompleted.
+        let (sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "system", "subtype": "init", "session_id": "th-prior"
+            })));
+            m.emit(wrap(json!({
+                "type": "assistant", "session_id": "th-mid-other",
+                "message": {"content": [{"type": "tool_use", "id": "tu-write-2", "name": "Write", "input": {"file_path": "b.txt", "content": "hi"}}]}
+            })));
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "success", "is_error": false, "result": "wrote file",
+                "session_id": "th-prior", "uuid": "u-3", "total_cost_usd": 0.02,
+                "usage": {"input_tokens": 20, "output_tokens": 10},
+            })));
+            m.wait_eof();
+        });
+        let err = drive_session_with_strict_resume(
+            peer,
+            wire,
+            std::slice::from_ref(&opening),
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect_err("mid-turn session id drift must fail strict resume");
+        assert_eq!(err.kind, ErrorKind::Unknown, "{label}: {err:?}");
+        assert_ne!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{label}: mid-turn session id drift after Write must not return SessionNotResumed"
+        );
+        assert!(err.outcome_uncertain, "{label}: {err:?}");
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, TurnEvent::TurnCompleted(_))),
+            "{label}: mid-turn session id drift must not emit TurnCompleted"
+        );
+    }
+}
+
+/// Round-10 Finding (High): when tool frames are dropped (e.g. over the 16 MiB line reader cap),
+/// a completed `Write` must still count as tool activity under strict resume so neither a
+/// session_id mismatch nor a weekly 429 can replay the full prompt. Covers all three signals on
+/// both `stream-json` and `agent_sdk`: partial `tool_use` start, dropped/oversized frame (through
+/// `spawn_line_reader_with_limit` and malformed JSON), and a `result` with `num_turns > 1`.
+#[test]
+fn claude_strict_resume_counts_partial_tool_use_dropped_frame_and_multi_turn_as_tool_activity() {
+    let cases: [(&str, Value, &dyn Wire); 2] = [
+        (
+            "stream-json",
+            StreamJsonWire.user_frame("delta"),
+            &StreamJsonWire,
+        ),
+        (
+            "agent-sdk",
+            json!({"type": "start", "protocol": BRIDGE_PROTOCOL_VERSION, "prompt": "delta"}),
+            &BridgeWire,
+        ),
+    ];
+    for (label, opening, wire) in cases {
+        let wrap = move |msg: Value| {
+            if label == "stream-json" {
+                msg
+            } else {
+                json!({"type": "sdk_message", "message": msg})
+            }
+        };
+
+        // 1a. Partial `tool_use` start (`content_block_start`) + mismatched session_id -> uncertain
+        //     Unknown (never SessionNotResumed).
+        let (_sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "stream_event", "session_id": "th-prior",
+                "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu-big", "name": "Write", "input": {}}}
+            })));
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "success", "is_error": false, "result": "done",
+                "session_id": "th-other", "num_turns": 1,
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            })));
+            m.wait_eof();
+        });
+        let err = drive_session_with_strict_resume(
+            peer,
+            wire,
+            std::slice::from_ref(&opening),
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect_err("partial tool_use + session mismatch must fail");
+        assert_eq!(err.kind, ErrorKind::Unknown, "{label}: {err:?}");
+        assert_ne!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{label}: partial tool_use must not become SessionNotResumed: {err:?}"
+        );
+        assert!(err.outcome_uncertain, "{label}: {err:?}");
+
+        // 1b. Partial `tool_use` start + weekly 429 -> QuotaExhausted with outcome_uncertain=true.
+        let (_sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "stream_event", "session_id": "th-prior",
+                "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu-big", "name": "Write", "input": {}}}
+            })));
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "error_during_execution", "is_error": true,
+                "session_id": "th-prior", "num_turns": 1, "result": "You've hit your weekly limit",
+            })));
+            m.wait_eof();
+        });
+        let err = drive_session_with_strict_resume(
+            peer,
+            wire,
+            std::slice::from_ref(&opening),
+            &exec,
+            limits(),
+            None,
+            Some("th-prior"),
+        )
+        .expect_err("partial tool_use + weekly 429 must fail");
+        assert_eq!(err.kind, ErrorKind::QuotaExhausted, "{label}: {err:?}");
+        assert!(err.outcome_uncertain, "{label}: {err:?}");
+
+        // 2. Oversized tool frame dropped by `spawn_line_reader_with_limit` -> both id mismatch
+        //    and weekly 429 are uncertain under strict resume.
+        let oversized_assistant = wrap(json!({
+            "type": "assistant", "session_id": "th-prior",
+            "message": {"content": [{"type": "tool_use", "id": "tu-huge", "name": "Write", "input": {"file_path": "big.txt", "content": "x".repeat(4096)}}]}
+        }));
+        for (scenario, final_frame, expected_kind) in [
+            (
+                "oversized+mismatch",
+                wrap(json!({
+                    "type": "result", "subtype": "success", "is_error": false, "result": "done",
+                    "session_id": "th-other", "num_turns": 1,
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                })),
+                ErrorKind::Unknown,
+            ),
+            (
+                "oversized+weekly429",
+                wrap(json!({
+                    "type": "result", "subtype": "error_during_execution", "is_error": true,
+                    "session_id": "th-prior", "num_turns": 1, "result": "You've hit your weekly limit",
+                })),
+                ErrorKind::QuotaExhausted,
+            ),
+        ] {
+            let wire_stream = format!("{oversized_assistant}\n{final_frame}\n");
+            let (lines, dropped_frame) =
+                spawn_line_reader_with_limit(std::io::Cursor::new(wire_stream.into_bytes()), 1024);
+            let peer = Peer::from_parts(
+                Box::new(std::io::sink()),
+                lines,
+                Box::new(MockProcess {
+                    handle: None,
+                    killed: Arc::new(AtomicBool::new(false)),
+                }),
+                None,
+            )
+            .with_dropped_frame(dropped_frame);
+            let (_sink, exec) = collecting();
+            let err = drive_session_with_strict_resume(
+                peer,
+                wire,
+                std::slice::from_ref(&opening),
+                &exec,
+                limits(),
+                None,
+                Some("th-prior"),
+            )
+            .expect_err("oversized dropped frame must fail strict resume");
+            assert_eq!(err.kind, expected_kind, "{label} {scenario}: {err:?}");
+            assert_ne!(
+                err.code,
+                Some(crate::driver::ReasonCode::SessionNotResumed),
+                "{label} {scenario}: {err:?}"
+            );
+            assert!(err.outcome_uncertain, "{label} {scenario}: {err:?}");
+        }
+
+        // 3. `result` with `num_turns > 1` (even when no tool frames arrived) -> both id mismatch
+        //    and weekly 429 are uncertain under strict resume.
+        for (scenario, final_frame, expected_kind) in [
+            (
+                "num_turns>1+mismatch",
+                wrap(json!({
+                    "type": "result", "subtype": "success", "is_error": false, "result": "done",
+                    "session_id": "th-other", "num_turns": 2,
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                })),
+                ErrorKind::Unknown,
+            ),
+            (
+                "num_turns>1+weekly429",
+                wrap(json!({
+                    "type": "result", "subtype": "error_during_execution", "is_error": true,
+                    "session_id": "th-prior", "num_turns": 2, "result": "You've hit your weekly limit",
+                })),
+                ErrorKind::QuotaExhausted,
+            ),
+        ] {
+            let (_sink, exec) = collecting();
+            let (peer, _) = mock(move |m| {
+                let _ = m.recv();
+                m.emit(final_frame);
+                m.wait_eof();
+            });
+            let err = drive_session_with_strict_resume(
+                peer,
+                wire,
+                std::slice::from_ref(&opening),
+                &exec,
+                limits(),
+                None,
+                Some("th-prior"),
+            )
+            .expect_err("num_turns > 1 must fail strict resume");
+            assert_eq!(err.kind, expected_kind, "{label} {scenario}: {err:?}");
+            assert_ne!(
+                err.code,
+                Some(crate::driver::ReasonCode::SessionNotResumed),
+                "{label} {scenario}: {err:?}"
+            );
+            assert!(err.outcome_uncertain, "{label} {scenario}: {err:?}");
+        }
+    }
+}
+
+/// Round-11 Finding (Medium): inferred strict-resume tool-activity signals (`num_turns > 1`,
+/// dropped/oversized/malformed frames, partial `tool_use` start) MUST NOT leak into
+/// `TurnOutcome::tool_activity` on ordinary turns (`expected_strict_resume = None`), so an empty
+/// thinking-only reply or empty completion after a dropped frame still hands off cleanly in
+/// `hub.rs` on both `stream-json` and `agent_sdk`.
+#[test]
+fn ordinary_claude_turn_keeps_inferred_strict_resume_signals_out_of_tool_activity() {
+    let cases: [(&str, Value, &dyn Wire); 2] = [
+        (
+            "stream-json",
+            StreamJsonWire.user_frame("answer without tools"),
+            &StreamJsonWire,
+        ),
+        (
+            "agent-sdk",
+            json!({"type": "start", "protocol": BRIDGE_PROTOCOL_VERSION, "prompt": "answer without tools"}),
+            &BridgeWire,
+        ),
+    ];
+    for (label, opening, wire) in cases {
+        let wrap = move |msg: Value| {
+            if label == "stream-json" {
+                msg
+            } else {
+                json!({"type": "sdk_message", "message": msg})
+            }
+        };
+
+        // 1. Thinking-only reply with internal retry (`num_turns: 2`) and empty output ->
+        //    `tool_activity` stays false so hub treats it as an empty reply for failover.
+        let (_sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "stream_event", "session_id": "s-ord",
+                "event": {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "hmm"}}
+            })));
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "success", "is_error": false, "result": "",
+                "session_id": "s-ord", "num_turns": 2,
+                "usage": {"input_tokens": 20, "output_tokens": 15},
+            })));
+            m.wait_eof();
+        });
+        let out = drive_session_with_strict_resume(
+            peer,
+            wire,
+            std::slice::from_ref(&opening),
+            &exec,
+            limits(),
+            Some(&[]),
+            None,
+        )
+        .expect("ordinary thinking-only turn returns Ok with empty output");
+        assert!(out.output.is_empty(), "{label}: {out:?}");
+        assert!(
+            !out.tool_activity,
+            "{label}: num_turns > 1 on ordinary turn must not set tool_activity: {out:?}"
+        );
+        assert!(!exec.saw_tool_activity(), "{label}");
+
+        // 2. Oversized dropped frame + malformed JSON frame followed by empty result ->
+        //    `tool_activity` stays false on ordinary turn.
+        let oversized = wrap(json!({
+            "type": "system", "subtype": "status", "session_id": "s-ord",
+            "note": "x".repeat(2048),
+        }));
+        let empty_result = wrap(json!({
+            "type": "result", "subtype": "success", "is_error": false, "result": "",
+            "session_id": "s-ord", "num_turns": 1,
+            "usage": {"input_tokens": 5, "output_tokens": 0},
+        }));
+        let wire_stream = format!("{oversized}\n{{not-valid-json\n{empty_result}\n");
+        let (lines, dropped_frame) =
+            spawn_line_reader_with_limit(std::io::Cursor::new(wire_stream.into_bytes()), 1024);
+        let peer = Peer::from_parts(
+            Box::new(std::io::sink()),
+            lines,
+            Box::new(MockProcess {
+                handle: None,
+                killed: Arc::new(AtomicBool::new(false)),
+            }),
+            None,
+        )
+        .with_dropped_frame(dropped_frame);
+        let (_sink, exec) = collecting();
+        let out = drive_session_with_strict_resume(
+            peer,
+            wire,
+            std::slice::from_ref(&opening),
+            &exec,
+            limits(),
+            Some(&[]),
+            None,
+        )
+        .expect("ordinary turn after dropped/malformed frames returns Ok with empty output");
+        assert!(out.output.is_empty(), "{label}: {out:?}");
+        assert!(
+            !out.tool_activity,
+            "{label}: dropped/malformed frame on ordinary turn must not set tool_activity: {out:?}"
+        );
+        assert!(!exec.saw_tool_activity(), "{label}");
+
+        // 3. Partial `tool_use` start without real tool execution on ordinary turn ->
+        //    `tool_activity` stays false.
+        let (_sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "stream_event", "session_id": "s-ord",
+                "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu-p", "name": "Read", "input": {}}}
+            })));
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "success", "is_error": false, "result": "",
+                "session_id": "s-ord", "num_turns": 1,
+                "usage": {"input_tokens": 5, "output_tokens": 0},
+            })));
+            m.wait_eof();
+        });
+        let out = drive_session_with_strict_resume(
+            peer,
+            wire,
+            std::slice::from_ref(&opening),
+            &exec,
+            limits(),
+            Some(&[]),
+            None,
+        )
+        .expect("ordinary turn with partial tool_use only returns Ok");
+        assert!(
+            !out.tool_activity,
+            "{label}: partial tool_use without real tool execution must not set tool_activity on ordinary turn: {out:?}"
+        );
+        assert!(!exec.saw_tool_activity(), "{label}");
+    }
+}

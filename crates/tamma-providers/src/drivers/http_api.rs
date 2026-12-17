@@ -2267,6 +2267,12 @@ impl ProviderDriver for HttpApiDriver {
             Err(ProviderError::unsupported(
                 "HTTP APIs have no native sessions to fork",
             ))
+        } else if req.require_native_resume {
+            Err(ProviderError::new(
+                ErrorKind::Unsupported,
+                "HTTP APIs do not support native session resume",
+            )
+            .with_code(crate::driver::ReasonCode::SessionNotResumed))
         } else {
             self.tool_loop(ctx, req, exec)
         };
@@ -2568,6 +2574,49 @@ mod tests {
         assert_eq!(
             requested_model(&plan("https://x/v1/chat", serde_json::json!({}))),
             None
+        );
+    }
+
+    #[test]
+    fn http_api_require_native_resume_fails_closed_with_session_not_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = crate::profiles::ProfileLayout::new(dir.path().to_path_buf()).unwrap();
+        let mut reg = crate::registry::Registry::default();
+        let instance = reg
+            .create(
+                crate::registry::InstanceSpec {
+                    instance_id: "http-1".into(),
+                    driver: "openaiApi".into(),
+                    ..crate::registry::InstanceSpec::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout
+            .ensure(&instance.instance_id, &instance.driver)
+            .unwrap();
+        let env = crate::launch_env::LaunchEnv::build(&instance, &profile, &[], None);
+        let ctx = DriverContext {
+            instance,
+            profile_root: profile.root,
+            env,
+            cwd: None,
+            mcp_servers: Vec::new(),
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+        };
+        let mut req = TurnRequest::new("wf-1", "att-1", "gpt-5", "DELTA_ONLY");
+        req.native_thread_id = Some("th-prior".into());
+        req.require_native_resume = true;
+        let driver = HttpApiDriver::new(HttpApi::OpenAi);
+        let err = driver
+            .run_turn(&ctx, &req)
+            .expect_err("HTTP APIs cannot natively resume a session");
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{err:?}");
+        assert_eq!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{err:?}"
         );
     }
 }

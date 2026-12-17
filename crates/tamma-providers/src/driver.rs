@@ -84,6 +84,10 @@ pub enum ReasonCode {
     /// On Windows, a message with a line break can't go through the tool's `.cmd` file
     /// ([`crate::detect::MULTILINE_THROUGH_BATCH`]).
     MultilineThroughBatchShim,
+    /// A driver could not resume the requested native session (e.g. an ACP process restarted
+    /// without `loadSession` or `session/load` failed) when the caller required a confirmed
+    /// resume instead of opening a fresh session.
+    SessionNotResumed,
     /// A code from a newer build.
     #[serde(other)]
     Other,
@@ -94,6 +98,7 @@ impl ReasonCode {
         match self {
             ReasonCode::AgySignInUnconfirmed => "agy_sign_in_unconfirmed",
             ReasonCode::MultilineThroughBatchShim => "multiline_through_batch_shim",
+            ReasonCode::SessionNotResumed => "session_not_resumed",
             ReasonCode::Other => "other",
         }
     }
@@ -599,6 +604,11 @@ pub struct TurnRequest {
     /// Branch `native_thread_id` into a new native session instead of appending to it.
     #[serde(default)]
     pub fork_session: bool,
+    /// Fail closed with [`ReasonCode::SessionNotResumed`] before sending any prompt if
+    /// `native_thread_id` cannot be positively resumed (never silently open a fresh session
+    /// with a delta prompt).
+    #[serde(default)]
+    pub require_native_resume: bool,
     /// Tool allowlist: `None` = unrestricted (a normal user turn); `Some(vec![])` = no tools at
     /// all; `Some(names)` = only these tools. A restriction, never a hint: drivers that cannot
     /// enforce it fail the turn closed with [`ErrorKind::Unsupported`] before any effect.
@@ -641,6 +651,7 @@ impl TurnRequest {
             max_output_tokens: None,
             mcp_servers: Vec::new(),
             fork_session: false,
+            require_native_resume: false,
             allowed_tools: None,
             max_turns: None,
             options: None,

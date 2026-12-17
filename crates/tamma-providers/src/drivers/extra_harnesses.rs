@@ -1467,6 +1467,20 @@ impl ExtraHarnessDriver {
                 ctx.instance.driver
             )));
         }
+        // None of OpenCode (`run` / `serve_bridge`), Pi RPC, Cursor CLI stream-json, or Gemini
+        // CLI stream-json confirms resumed session identity before sending the prompt. Refuse
+        // strict resume before launching so the hub falls back to a fresh session with the full
+        // prompt; ordinary turns (`require_native_resume == false`) stay unchanged.
+        if req.require_native_resume {
+            return Err(ProviderError::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "`{}` transport cannot confirm resumed session identity before sending the prompt",
+                    ctx.instance.driver
+                ),
+            )
+            .with_code(crate::driver::ReasonCode::SessionNotResumed));
+        }
         let mut env = Vec::new();
         let mut mcp_file = None;
         let (program, args, opening, codec) = match self.harness {

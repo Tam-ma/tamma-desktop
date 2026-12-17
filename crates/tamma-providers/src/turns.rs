@@ -178,6 +178,8 @@ impl TurnStartSpec {
             review_author_reported_models: Vec::new(),
             start_at: None,
             required_session: None,
+            required_session_model: None,
+            exact_session_resume: false,
             approval_policy: Default::default(),
             cwd: None,
             workflow_id: self.workflow_id.clone(),

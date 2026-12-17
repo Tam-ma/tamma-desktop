@@ -2674,3 +2674,119 @@ fn gemini_reaches_tamma_through_its_session_settings() {
         "removed after the session"
     );
 }
+
+/// Round-4 Finding 1: OpenCode (`run` and `serve_bridge`), Pi RPC, Cursor stream-json CLI, and
+/// Gemini stream-json CLI cannot confirm resumed session identity before sending the prompt, so
+/// ALL FIVE must refuse `require_native_resume = true` with `SessionNotResumed` before launching,
+/// while ordinary turns (`require_native_resume = false`) continue to pass the resume flag/id.
+#[test]
+fn extra_harnesses_refuse_strict_resume_before_launching_on_all_five_transports() {
+    let abs_session = std::env::temp_dir().join("pi-prior-session.jsonl");
+    let abs_bridge = std::env::temp_dir().join("opencode-bridge-test.mjs");
+    let cases = [
+        (
+            "opencode-run",
+            ExtraHarness::OpenCode,
+            "opencode",
+            json!({}),
+            "ses-prior".to_owned(),
+        ),
+        (
+            "opencode-serve-bridge",
+            ExtraHarness::OpenCode,
+            "opencode",
+            json!({
+                "transport": "serve_bridge",
+                "bridge_command": abs_bridge.to_string_lossy()
+            }),
+            "ses-prior".to_owned(),
+        ),
+        (
+            "pi-rpc",
+            ExtraHarness::Pi,
+            "pi",
+            json!({}),
+            abs_session.to_string_lossy().into_owned(),
+        ),
+        (
+            "cursor-stream-json",
+            ExtraHarness::Cursor,
+            "cursor",
+            json!({}),
+            "cur-prior".to_owned(),
+        ),
+        (
+            "gemini-stream-json",
+            ExtraHarness::Gemini,
+            "gemini",
+            json!({}),
+            "gem-prior".to_owned(),
+        ),
+    ];
+
+    for (label, kind, driver_name, cfg, prior_id) in cases {
+        let connector = MockConnector::new(move |_| {
+            unreachable!("strict resume must fail closed before launching {label}");
+        });
+        let (_t, ctx) = mk_ctx(driver_name, cfg.clone(), None);
+        let (_sink, exec) = collecting();
+        let mut strict = req("m", "DELTA_ONLY");
+        strict.native_thread_id = Some(prior_id.clone());
+        strict.require_native_resume = true;
+        let err = harness(kind, connector.clone())
+            .run_turn_streaming(&ctx, &strict, &exec)
+            .expect_err("must refuse strict resume before spawning");
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{label}: {err:?}");
+        assert_eq!(
+            err.code,
+            Some(tamma_providers::driver::ReasonCode::SessionNotResumed),
+            "{label}: {err:?}"
+        );
+        assert!(
+            !err.outcome_uncertain,
+            "{label}: refusal before launch must not be uncertain"
+        );
+        assert!(
+            connector.launches.lock().unwrap().is_empty(),
+            "{label}: must not spawn process when strict resume is refused"
+        );
+
+        // Ordinary turn (`require_native_resume = false`) still launches with the prior session id.
+        let ordinary_connector = match kind {
+            ExtraHarness::OpenCode if label == "opencode-serve-bridge" => MockConnector::new(|p| {
+                let start = p.recv();
+                assert_eq!(start["session"], "ses-prior");
+                p.emit(json!({"type": "message.part.updated", "properties": {"part": {"id": "t", "type": "text", "sessionID": "ses-prior"}, "delta": "ok"}}));
+                p.emit(json!({"type": "session.idle", "properties": {"sessionID": "ses-prior"}}));
+                p.wait_eof();
+            }),
+            ExtraHarness::OpenCode => MockConnector::new(|p| {
+                p.wait_eof();
+                p.emit(json!({"type": "text", "sessionID": "ses-prior", "part": {"id": "p1", "type": "text", "text": "ok"}}));
+                p.emit(json!({"type": "step_finish", "sessionID": "ses-prior", "part": {"type": "step-finish", "tokens": {"input": 1, "output": 1}}}));
+            }),
+            ExtraHarness::Pi => MockConnector::new(|p| {
+                let _prompt = p.recv();
+                p.emit(json!({"type": "agent_end"}));
+                let state = p.recv();
+                p.emit(json!({"type": "response", "id": state["id"], "success": true, "data": {}}));
+                p.wait_eof();
+            }),
+            ExtraHarness::Cursor => MockConnector::new(|p| {
+                p.wait_eof();
+                p.emit(json!({"type": "result", "subtype": "success", "is_error": false, "result": "ok", "session_id": "cur-prior"}));
+            }),
+            ExtraHarness::Gemini => MockConnector::new(|p| {
+                p.wait_eof();
+                p.emit(json!({"type": "result", "status": "success", "session_id": "gem-prior", "stats": {}}));
+            }),
+        };
+        let mut ordinary = req("m", "ORDINARY_TURN");
+        ordinary.native_thread_id = Some(prior_id);
+        ordinary.require_native_resume = false;
+        harness(kind, ordinary_connector.clone())
+            .run_turn_streaming(&ctx, &ordinary, &exec)
+            .unwrap_or_else(|e| panic!("{label}: ordinary turn must still work: {e:?}"));
+        assert_eq!(ordinary_connector.launches.lock().unwrap().len(), 1);
+    }
+}

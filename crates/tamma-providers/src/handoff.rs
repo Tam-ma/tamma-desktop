@@ -570,6 +570,21 @@ impl Lineage {
         })
     }
 
+    /// True when `native_thread_id` belongs to `instance_id` at `generation` and has not diverged.
+    pub fn has_compatible_thread(
+        &self,
+        instance_id: &str,
+        generation: u64,
+        native_thread_id: &str,
+    ) -> bool {
+        self.threads.iter().rev().any(|t| {
+            t.instance_id == instance_id
+                && t.credential_generation == generation
+                && !t.divergent
+                && t.native_thread_id == native_thread_id
+        })
+    }
+
     /// What a fresh-session turn of `stage_id` is handed: the attempts at it that stopped
     /// partway since the lineage's last finished run (none once a run finished after them).
     /// Everything else stays out, as for any fresh session.

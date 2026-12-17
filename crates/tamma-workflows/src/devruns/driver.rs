@@ -3485,6 +3485,27 @@ impl Workflows {
                 prompt.push_str(&note);
             }
         }
+        let (resume_session, resume_prompt) = if kind == Kind::Coding
+            && matches!(
+                stage.as_str(),
+                coding::RED | coding::GREEN | coding::REFACTOR
+            )
+            && facts.root_cause.is_none()
+        {
+            match facts
+                .last_stage_session
+                .as_ref()
+                .filter(|s| s.stage == stage && s.model.is_some())
+            {
+                Some(s) => (
+                    Some(s.clone()),
+                    Some(stages::retry_prompt(kind, &stage, &brief, &inp)),
+                ),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
         let turn = DevTurn {
             op_id,
             workflow_id: work_id,
@@ -3501,6 +3522,8 @@ impl Workflows {
             action,
             routing_role: stages::routing_role(kind, &stage).into(),
             prompt,
+            resume_session,
+            resume_prompt,
             approval_policy,
         };
         let agent = self.cfg.ports.dev_agent.clone().ok_or_else(|| {
@@ -3552,6 +3575,7 @@ impl Workflows {
         let reply = match reply {
             Ok(reply) => reply,
             Err(e) if e.outcome_unknown => {
+                self.clear_last_stage_session(row)?;
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::Conflict,
                     RECONCILE_TURN,
@@ -3559,8 +3583,10 @@ impl Workflows {
                 ));
             }
             // The daemon is stopping: nothing is counted or recorded, and no new turn starts
-            // here; the step runs after the restart.
+            // here; the step runs after the restart. Clear any stored same-stage session so the
+            // retry after restart starts fresh rather than reusing an interrupted turn's session.
             Err(e) if e.reason.as_deref() == Some(crate::ports::DAEMON_STOPPING) => {
+                self.clear_last_stage_session(row)?;
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::Conflict,
                     crate::ports::DAEMON_STOPPING,
@@ -3652,6 +3678,37 @@ impl Workflows {
                 facts.turn_authors.push(author);
             }
         }
+        // Keep the native provider session (with its pinned model) for an immediate retry of this
+        // same editing stage (`red`, `green`, `refactor`). Cross-stage transitions, reviews, and
+        // stopped turns clear it so every new stage starts fresh.
+        facts.last_stage_session = if !stopped
+            && kind == Kind::Coding
+            && matches!(
+                stage.as_str(),
+                coding::RED | coding::GREEN | coding::REFACTOR
+            ) {
+            let model = reply
+                .selected_model
+                .clone()
+                .or_else(|| reply.models.resolved.clone());
+            match (
+                reply.provider_instance_id.as_ref(),
+                reply.native_thread_id.as_ref(),
+                model,
+            ) {
+                (Some(provider_instance_id), Some(native_thread_id), Some(model)) => {
+                    Some(store::StageSession {
+                        stage: stage.clone(),
+                        provider_instance_id: provider_instance_id.clone(),
+                        native_thread_id: native_thread_id.clone(),
+                        model: Some(model),
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         // The values the flows trust: measured here (a stopped turn left nothing to measure).
         match kind {
             _ if stopped => {
@@ -3881,6 +3938,21 @@ impl Workflows {
             .is_some_and(|a| a.is_stopping())
     }
 
+    /// Clears `last_stage_session` for the active step without touching attempt counts.
+    fn clear_last_stage_session(&self, row: &DevRunRow) -> Result<()> {
+        self.tx(|tx| {
+            let r = store::load(tx, &row.run_id)?;
+            if r.status != status::ACTIVE || r.step_seq != row.step_seq {
+                return Ok(());
+            }
+            let mut facts = store::data(tx, &row.run_id)?.facts;
+            if facts.last_stage_session.take().is_some() {
+                store::save_facts(tx, &row.run_id, &facts)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Counts a stopped turn of the row's step. `true`: the step may run again uncounted (a
     /// run that ended, or whose work run ended, is not counted: the next pass stops it).
     fn devrun_turn_interrupted(&self, row: &DevRunRow) -> Result<bool> {
@@ -3890,11 +3962,14 @@ impl Workflows {
                 return Ok(true);
             }
             let mut facts = store::data(tx, &row.run_id)?.facts;
+            // A stopped turn never leaves a same-stage session open for resume on its retry.
+            facts.last_stage_session = None;
             if facts.interrupted_step != row.step_seq {
                 facts.interrupted_step = row.step_seq;
                 facts.interrupted_turns = 0;
             }
             if facts.interrupted_turns >= MAX_INTERRUPTED_TURNS {
+                store::save_facts(tx, &row.run_id, &facts)?;
                 return Ok(false);
             }
             facts.interrupted_turns += 1;
@@ -5963,6 +6038,12 @@ impl Workflows {
                     // Past red/session (accepted, or a revision that adds no tests), nothing is refused.
                     if !matches!(stage_id.as_str(), coding::RED | coding::SESSION) {
                         data.facts.red_refused = None;
+                    }
+                    if moved {
+                        // Moving to a different stage never resumes an earlier stage's session.
+                        if stage_id != row.stage {
+                            data.facts.last_stage_session = None;
+                        }
                     }
                     row.stage = stage_id;
                     row.step_seq = step_seq;

@@ -20,6 +20,7 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tamma_core::process::Cmd;
@@ -93,6 +94,7 @@ pub(crate) trait PeerProcess: Send {
 pub(crate) struct Peer {
     stdin: Option<Box<dyn Write + Send>>,
     lines: mpsc::Receiver<String>,
+    dropped_frame: Arc<AtomicBool>,
     process: Box<dyn PeerProcess>,
     stderr: Option<std::thread::JoinHandle<String>>,
 }
@@ -107,9 +109,19 @@ impl Peer {
         Peer {
             stdin: Some(stdin),
             lines,
+            dropped_frame: Arc::new(AtomicBool::new(false)),
             process,
             stderr,
         }
+    }
+
+    pub(crate) fn with_dropped_frame(mut self, dropped_frame: Arc<AtomicBool>) -> Self {
+        self.dropped_frame = dropped_frame;
+        self
+    }
+
+    fn dropped_frame(&self) -> bool {
+        self.dropped_frame.load(Ordering::Acquire)
     }
 
     /// Writes one JSONL frame. A write failure closes stdin (the peer is gone).
@@ -199,22 +211,33 @@ fn skip_line(reader: &mut impl BufRead) -> bool {
     }
 }
 
-/// Splits a reader into frames on a background thread. Oversized lines are dropped.
-fn spawn_line_reader(r: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+/// Splits a reader into frames on a background thread. Oversized lines are dropped and flagged.
+fn spawn_line_reader(r: impl Read + Send + 'static) -> (mpsc::Receiver<String>, Arc<AtomicBool>) {
+    spawn_line_reader_with_limit(r, MAX_LINE)
+}
+
+fn spawn_line_reader_with_limit(
+    r: impl Read + Send + 'static,
+    max_line: usize,
+) -> (mpsc::Receiver<String>, Arc<AtomicBool>) {
     let (tx, rx) = mpsc::channel();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let dropped_tx = Arc::clone(&dropped);
     std::thread::spawn(move || {
         let mut reader = BufReader::new(r);
         loop {
             let mut buf = Vec::new();
             match (&mut reader)
-                .take(MAX_LINE as u64)
+                .take(max_line as u64)
                 .read_until(b'\n', &mut buf)
             {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
-            if buf.len() >= MAX_LINE && buf.last() != Some(&b'\n') {
-                // Skip the remainder of an oversized frame without buffering it.
+            if buf.len() >= max_line && buf.last() != Some(&b'\n') {
+                // Skip the remainder of an oversized frame without buffering it, and record the
+                // drop so strict-resume validation treats the turn as having unobserved activity.
+                dropped_tx.store(true, Ordering::Release);
                 if !skip_line(&mut reader) {
                     break;
                 }
@@ -225,7 +248,7 @@ fn spawn_line_reader(r: impl Read + Send + 'static) -> mpsc::Receiver<String> {
             }
         }
     });
-    rx
+    (rx, dropped)
 }
 
 fn spawn_stderr_reader(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
@@ -289,16 +312,18 @@ fn spawn_peer(
             "the Claude peer has no stdio pipes",
         ));
     };
+    let (lines, dropped_frame) = spawn_line_reader(stdout);
     Ok(Peer::from_parts(
         Box::new(stdin),
-        spawn_line_reader(stdout),
+        lines,
         Box::new(ChildProcess {
             child,
             pid_guard,
             on_kill,
         }),
         Some(spawn_stderr_reader(stderr)),
-    ))
+    )
+    .with_dropped_frame(dropped_frame))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -325,13 +350,37 @@ pub(crate) enum Inbound {
 #[derive(Debug, Default)]
 pub(crate) struct StreamState {
     session_id: Option<String>,
+    seen_session_ids: Vec<String>,
     saw_partial: bool,
+    saw_partial_tool_use: bool,
+    saw_assistant: bool,
     started_tools: HashSet<String>,
     completed_tools: HashSet<String>,
 }
 
 impl StreamState {
+    fn observe_session_id(&mut self, v: &Value) {
+        if let Some(id) = v
+            .get("session_id")
+            .or_else(|| v.get("sessionId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if !self.seen_session_ids.iter().any(|seen| seen == id) {
+                self.seen_session_ids.push(id.to_owned());
+            }
+        }
+    }
+
+    fn first_mismatched_session(&self, expected: &str) -> Option<&str> {
+        self.seen_session_ids
+            .iter()
+            .map(String::as_str)
+            .find(|id| *id != expected)
+    }
+
     fn note_session(&mut self, v: &Value, out: &mut Vec<Inbound>) {
+        self.observe_session_id(v);
         if self.session_id.is_some() {
             return;
         }
@@ -590,6 +639,7 @@ impl Wire for StreamJsonWire {
 
     fn decode(&self, v: Value, st: &mut StreamState) -> Vec<Inbound> {
         let mut out = Vec::new();
+        st.observe_session_id(&v);
         let Some(kind) = str_at(&v, "type").map(str::to_owned) else {
             if v.get("result").is_some() {
                 out.push(Inbound::Legacy(v));
@@ -608,28 +658,46 @@ impl Wire for StreamJsonWire {
             "stream_event" => {
                 st.note_session(&v, &mut out);
                 let ev = v.get("event").unwrap_or(&Value::Null);
-                if str_at(ev, "type") == Some("content_block_delta") {
-                    let delta = ev.get("delta").unwrap_or(&Value::Null);
-                    match str_at(delta, "type") {
-                        Some("text_delta") => {
-                            st.saw_partial = true;
-                            if let Some(t) = str_at(delta, "text") {
-                                out.push(Inbound::Event(TurnEvent::TextDelta { text: t.into() }));
-                            }
+                match str_at(ev, "type") {
+                    Some("content_block_start") => {
+                        let block = ev.get("content_block").unwrap_or(&Value::Null);
+                        if matches!(
+                            str_at(block, "type"),
+                            Some("tool_use" | "server_tool_use" | "mcp_tool_use")
+                        ) {
+                            st.saw_partial_tool_use = true;
                         }
-                        Some("thinking_delta") => {
-                            st.saw_partial = true;
-                            if let Some(t) = str_at(delta, "thinking") {
-                                out.push(Inbound::Event(TurnEvent::ThinkingDelta {
-                                    text: t.into(),
-                                }));
-                            }
-                        }
-                        _ => {}
                     }
+                    Some("content_block_delta") => {
+                        let delta = ev.get("delta").unwrap_or(&Value::Null);
+                        match str_at(delta, "type") {
+                            Some("text_delta") => {
+                                st.saw_partial = true;
+                                if let Some(t) = str_at(delta, "text") {
+                                    out.push(Inbound::Event(TurnEvent::TextDelta {
+                                        text: t.into(),
+                                    }));
+                                }
+                            }
+                            Some("thinking_delta") => {
+                                st.saw_partial = true;
+                                if let Some(t) = str_at(delta, "thinking") {
+                                    out.push(Inbound::Event(TurnEvent::ThinkingDelta {
+                                        text: t.into(),
+                                    }));
+                                }
+                            }
+                            Some("input_json_delta") => {
+                                st.saw_partial_tool_use = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
                 }
             }
             "assistant" => {
+                st.saw_assistant = true;
                 st.note_session(&v, &mut out);
                 let blocks = v
                     .pointer("/message/content")
@@ -660,6 +728,9 @@ impl Wire for StreamJsonWire {
                                     tool_set: Some(crate::tool_actions::ToolSet::Claude),
                                 }));
                             }
+                        }
+                        Some("server_tool_use" | "mcp_tool_use") => {
+                            st.saw_partial_tool_use = true;
                         }
                         _ => {}
                     }
@@ -839,6 +910,7 @@ impl Wire for BridgeWire {
     }
 
     fn decode(&self, v: Value, st: &mut StreamState) -> Vec<Inbound> {
+        st.observe_session_id(&v);
         match str_at(&v, "type") {
             Some("sdk_message") => match v.get("message") {
                 Some(m) if m.is_object() => StreamJsonWire.decode(m.clone(), st),
@@ -951,20 +1023,152 @@ pub(crate) fn drive_session(
     drive_session_restricted(peer, wire, opening, exec, limits, None)
 }
 
+#[derive(Debug, Default)]
+struct DriveObserved {
+    saw_model_work: bool,
+    saw_tools: bool,
+    inferred_tool_activity: bool,
+    mismatched_session_id: Option<String>,
+    stderr: String,
+}
+
+fn usage_nonzero(u: &crate::driver::TokenUsage) -> bool {
+    u.input_tokens > 0
+        || u.output_tokens > 0
+        || u.cached_input_tokens > 0
+        || u.cache_write_input_tokens > 0
+        || u.reasoning_tokens > 0
+}
+
+fn validate_claude_strict_resume(
+    expected: &str,
+    result: Result<TurnOutcome, ProviderError>,
+    saw_tools: bool,
+    saw_model_work: bool,
+    mismatched_session_id: Option<&str>,
+    stderr: &str,
+) -> Result<TurnOutcome, ProviderError> {
+    match result {
+        Ok(o) => {
+            let mismatch = mismatched_session_id.or_else(|| {
+                (o.native_thread_id.as_deref() != Some(expected))
+                    .then(|| o.native_thread_id.as_deref().unwrap_or("<none>"))
+            });
+            let Some(got) = mismatch else {
+                return Ok(o);
+            };
+            if saw_tools || o.tool_activity {
+                Err(ProviderError::new(
+                    ErrorKind::Unknown,
+                    format!(
+                        "Claude resumed session `{got}` instead of requested `{expected}` after tool activity"
+                    ),
+                )
+                .uncertain())
+            } else {
+                Err(ProviderError::new(
+                    ErrorKind::Unsupported,
+                    format!(
+                        "Claude session could not be resumed: expected `{expected}`, got `{got}`"
+                    ),
+                )
+                .with_code(crate::driver::ReasonCode::SessionNotResumed))
+            }
+        }
+        Err(mut e) => {
+            // Detect explicit pre-work missing-session diagnostics before numeric 429/401
+            // classification so UUIDs containing `429` or `401` still trigger a fresh retry.
+            if !saw_tools
+                && !saw_model_work
+                && e.kind != ErrorKind::Cancelled
+                && (super::harness::is_claude_resume_missing_error(&e.message)
+                    || super::harness::is_claude_resume_missing_error(stderr))
+            {
+                let mut err = ProviderError::new(ErrorKind::Unsupported, e.message)
+                    .with_code(crate::driver::ReasonCode::SessionNotResumed);
+                err.outcome_uncertain = false;
+                return Err(err);
+            }
+            if let Some(got) = mismatched_session_id {
+                if e.kind != ErrorKind::Cancelled {
+                    if saw_tools {
+                        e.outcome_uncertain = true;
+                    } else if !saw_model_work
+                        && !matches!(
+                            e.kind,
+                            ErrorKind::AuthExpired
+                                | ErrorKind::QuotaExhausted
+                                | ErrorKind::RateLimited
+                        )
+                    {
+                        let mut err = ProviderError::new(
+                            ErrorKind::Unsupported,
+                            format!(
+                                "Claude session could not be resumed: expected `{expected}`, got `{got}` ({})",
+                                e.message
+                            ),
+                        )
+                        .with_code(crate::driver::ReasonCode::SessionNotResumed);
+                        err.outcome_uncertain = false;
+                        return Err(err);
+                    }
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
 /// [`drive_session`] with a tool allowlist: approval requests for any tool outside
 /// `allowed_tools` are denied by the driver itself, before the operator's handler is asked.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn drive_session_restricted(
-    mut peer: Peer,
+    peer: Peer,
     wire: &dyn Wire,
     opening: &[Value],
     exec: &TurnExecutionContext,
     limits: SessionLimits,
     allowed_tools: Option<&[String]>,
 ) -> Result<TurnOutcome, ProviderError> {
-    let mut result = drive_inner(&mut peer, wire, opening, exec, limits, allowed_tools);
-    let saw_tools = exec.saw_tool_activity();
+    drive_session_with_strict_resume(peer, wire, opening, exec, limits, allowed_tools, None)
+}
+
+/// [`drive_session_restricted`] with optional strict resume identity verification.
+pub(crate) fn drive_session_with_strict_resume(
+    mut peer: Peer,
+    wire: &dyn Wire,
+    opening: &[Value],
+    exec: &TurnExecutionContext,
+    limits: SessionLimits,
+    allowed_tools: Option<&[String]>,
+    expected_strict_resume: Option<&str>,
+) -> Result<TurnOutcome, ProviderError> {
+    let (mut result, obs) = drive_inner(
+        &mut peer,
+        wire,
+        opening,
+        exec,
+        limits,
+        allowed_tools,
+        expected_strict_resume,
+    );
+    let saw_tools = exec.saw_tool_activity() || obs.saw_tools;
+    let strict_saw_tools = saw_tools || obs.inferred_tool_activity;
+    if let Some(expected) = expected_strict_resume {
+        result = validate_claude_strict_resume(
+            expected,
+            result,
+            strict_saw_tools,
+            obs.saw_model_work,
+            obs.mismatched_session_id.as_deref(),
+            &obs.stderr,
+        );
+    }
     match &mut result {
         Ok(o) => {
+            // Keep inferred strict-resume signals (dropped/malformed frames, partial tool_use,
+            // num_turns > 1) out of `TurnOutcome::tool_activity` on ordinary turns so empty
+            // completions still trigger empty-reply failover in `hub.rs`.
             o.tool_activity |= saw_tools;
             // The returned outcome carries the session total for the hub to settle.
             exec.sink.on_event(TurnEvent::TurnCompleted(TurnOutcome {
@@ -972,7 +1176,16 @@ pub(crate) fn drive_session_restricted(
                 ..o.clone()
             }));
         }
-        Err(e) => exec.sink.on_event(TurnEvent::TurnFailed(e.clone())),
+        Err(e) => {
+            // Only apply strict-resume tool uncertainty under `expected_strict_resume`; ordinary
+            // non-strict turns preserve their error certainty (e.g. a completed `Read` followed by
+            // a weekly quota rejection stays `QuotaExhausted` with `outcome_uncertain = false` so
+            // mid-work account handoff works as before).
+            if expected_strict_resume.is_some() && strict_saw_tools {
+                e.outcome_uncertain = true;
+            }
+            exec.sink.on_event(TurnEvent::TurnFailed(e.clone()));
+        }
     }
     result
 }
@@ -984,7 +1197,8 @@ fn drive_inner(
     exec: &TurnExecutionContext,
     limits: SessionLimits,
     allowed_tools: Option<&[String]>,
-) -> Result<TurnOutcome, ProviderError> {
+    expected_strict_resume: Option<&str>,
+) -> (Result<TurnOutcome, ProviderError>, DriveObserved) {
     let started = Instant::now();
     for frame in opening {
         if !peer.send(frame) {
@@ -998,7 +1212,16 @@ fn drive_inner(
             if e.kind == ErrorKind::Unknown {
                 e.kind = ErrorKind::Unavailable;
             }
-            return Err(e);
+            return (
+                Err(e),
+                DriveObserved {
+                    saw_model_work: false,
+                    saw_tools: false,
+                    inferred_tool_activity: false,
+                    mismatched_session_id: None,
+                    stderr,
+                },
+            );
         }
     }
     let mut st = StreamState::default();
@@ -1011,6 +1234,11 @@ fn drive_inner(
     let mut interrupt_seq = 0_u64;
     // A `rate_limit_event` that said `rejected`: the plan ran out during this turn.
     let mut rejection: Option<LimitRejection> = None;
+    let mut saw_approval_requested = false;
+    let mut saw_approval_allowed = false;
+    let mut saw_result_turns = false;
+    let mut saw_multi_turn_result = false;
+    let mut saw_dropped_frame = false;
 
     'frames: loop {
         let now = Instant::now();
@@ -1022,12 +1250,52 @@ fn drive_inner(
         if let Some(at) = interrupted_at {
             if now.duration_since(at) >= limits.cancel_grace {
                 peer.process.kill();
-                return Err(cancelled());
+                return (
+                    Err(cancelled()),
+                    DriveObserved {
+                        saw_model_work: st.saw_partial
+                            || st.saw_partial_tool_use
+                            || st.saw_assistant
+                            || saw_approval_requested
+                            || saw_result_turns
+                            || usage_nonzero(&spent),
+                        saw_tools: !st.started_tools.is_empty()
+                            || !st.completed_tools.is_empty()
+                            || saw_approval_allowed,
+                        inferred_tool_activity: st.saw_partial_tool_use
+                            || saw_dropped_frame
+                            || peer.dropped_frame()
+                            || saw_multi_turn_result,
+                        mismatched_session_id: expected_strict_resume
+                            .and_then(|exp| st.first_mismatched_session(exp).map(str::to_owned)),
+                        stderr: peer.take_stderr(),
+                    },
+                );
             }
         }
         if exec.working_time(now, started) >= limits.turn_timeout {
             peer.process.kill();
-            return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+            return (
+                Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()),
+                DriveObserved {
+                    saw_model_work: st.saw_partial
+                        || st.saw_partial_tool_use
+                        || st.saw_assistant
+                        || saw_approval_requested
+                        || saw_result_turns
+                        || usage_nonzero(&spent),
+                    saw_tools: !st.started_tools.is_empty()
+                        || !st.completed_tools.is_empty()
+                        || saw_approval_allowed,
+                    inferred_tool_activity: st.saw_partial_tool_use
+                        || saw_dropped_frame
+                        || peer.dropped_frame()
+                        || saw_multi_turn_result,
+                    mismatched_session_id: expected_strict_resume
+                        .and_then(|exp| st.first_mismatched_session(exp).map(str::to_owned)),
+                    stderr: peer.take_stderr(),
+                },
+            );
         }
         if outcome.is_none() && interrupted_at.is_none() && peer.stdin_open() {
             while let Some(text) = exec.try_steer() {
@@ -1044,6 +1312,7 @@ fn drive_inner(
             continue;
         }
         let Ok(frame) = serde_json::from_str::<Value>(trimmed) else {
+            saw_dropped_frame = true;
             continue;
         };
         for inbound in wire.decode(frame, &mut st) {
@@ -1055,15 +1324,25 @@ fn drive_inner(
                     exec.sink.on_event(e)
                 }
                 Inbound::Approval(req) => {
+                    saw_approval_requested = true;
                     exec.sink
                         .on_event(TurnEvent::ApprovalRequested(req.clone()));
+                    let session_mismatched = expected_strict_resume
+                        .is_some_and(|exp| st.first_mismatched_session(exp).is_some());
                     let decision = if interrupted_at.is_some() {
                         ApprovalDecision::deny("the turn is being cancelled")
+                    } else if session_mismatched {
+                        ApprovalDecision::deny(
+                            "strict session resume matched a different session id",
+                        )
                     } else if allowed_tools.is_some_and(|t| !t.contains(&req.tool_name)) {
                         ApprovalDecision::deny("the tool is not in this turn's allowlist")
                     } else {
                         exec.decide(&req)
                     };
+                    if decision.is_allow() {
+                        saw_approval_allowed = true;
+                    }
                     peer.send(&wire.approval_frame(&req, &decision));
                 }
                 Inbound::UnsupportedControl { request_id } => {
@@ -1072,6 +1351,13 @@ fn drive_inner(
                     }
                 }
                 Inbound::Result(v) => {
+                    let turns = v.get("num_turns").and_then(Value::as_u64).unwrap_or(0);
+                    if turns > 0 {
+                        saw_result_turns = true;
+                    }
+                    if turns > 1 {
+                        saw_multi_turn_result = true;
+                    }
                     let parsed = with_rejection(
                         claude_result_after(&v, rejection.is_some()),
                         rejection.as_ref(),
@@ -1110,32 +1396,62 @@ fn drive_inner(
         peer.process.kill();
     }
     let stderr = peer.take_stderr();
-    if interrupted_at.is_some() {
-        return Err(cancelled());
-    }
-    match (outcome, legacy) {
-        (Some(r), _) => r,
-        (None, Some(v)) => {
-            let r = with_rejection(
-                claude_result_after(&v, rejection.is_some()),
-                rejection.as_ref(),
-            );
-            if let Ok(o) = &r {
-                exec.sink.on_event(TurnEvent::UsageUpdated(o.usage));
+    let result = if interrupted_at.is_some() {
+        Err(cancelled())
+    } else {
+        match (outcome, legacy) {
+            (Some(r), _) => r,
+            (None, Some(v)) => {
+                let turns = v.get("num_turns").and_then(Value::as_u64).unwrap_or(0);
+                if turns > 0 {
+                    saw_result_turns = true;
+                }
+                if turns > 1 {
+                    saw_multi_turn_result = true;
+                }
+                let r = with_rejection(
+                    claude_result_after(&v, rejection.is_some()),
+                    rejection.as_ref(),
+                );
+                if let Ok(o) = &r {
+                    spent = super::codex::add_usage(spent, o.usage);
+                    exec.sink.on_event(TurnEvent::UsageUpdated(o.usage));
+                } else if let Some(u) = v.get("usage").map(claude_usage) {
+                    spent = super::codex::add_usage(spent, u);
+                }
+                r
             }
-            r
+            (None, None) if !stderr.trim().is_empty() => {
+                let mut e = classify_text(&stderr);
+                e.outcome_uncertain = e.kind == ErrorKind::Unknown;
+                Err(e)
+            }
+            (None, None) => Err(ProviderError::new(
+                ErrorKind::Unknown,
+                "the Claude session ended without a result",
+            )
+            .uncertain()),
         }
-        (None, None) if !stderr.trim().is_empty() => {
-            let mut e = classify_text(&stderr);
-            e.outcome_uncertain = e.kind == ErrorKind::Unknown;
-            Err(e)
-        }
-        (None, None) => Err(ProviderError::new(
-            ErrorKind::Unknown,
-            "the Claude session ended without a result",
-        )
-        .uncertain()),
-    }
+    };
+    let obs = DriveObserved {
+        saw_model_work: st.saw_partial
+            || st.saw_partial_tool_use
+            || st.saw_assistant
+            || saw_approval_requested
+            || saw_result_turns
+            || usage_nonzero(&spent),
+        saw_tools: !st.started_tools.is_empty()
+            || !st.completed_tools.is_empty()
+            || saw_approval_allowed,
+        inferred_tool_activity: st.saw_partial_tool_use
+            || saw_dropped_frame
+            || peer.dropped_frame()
+            || saw_multi_turn_result,
+        mismatched_session_id: expected_strict_resume
+            .and_then(|exp| st.first_mismatched_session(exp).map(str::to_owned)),
+        stderr,
+    };
+    (result, obs)
 }
 
 fn cancelled() -> ProviderError {
@@ -1308,6 +1624,13 @@ impl ClaudeDriver {
             return Err(ProviderError::unsupported(
                 "forking requires a native session to fork from",
             ));
+        }
+        if req.require_native_resume && (resume.is_none() || req.fork_session) {
+            return Err(ProviderError::new(
+                ErrorKind::Unsupported,
+                "strict session resume requires a non-forked native session id",
+            )
+            .with_code(crate::driver::ReasonCode::SessionNotResumed));
         }
         crate::driver::validate_restrictions(req.allowed_tools.as_deref(), req.max_turns)?;
         let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
@@ -1907,13 +2230,18 @@ impl ProviderDriver for ClaudeDriver {
             )),
             _ => None,
         };
-        let result = drive_session_restricted(
+        let expected_strict_resume = req
+            .require_native_resume
+            .then_some(req.native_thread_id.as_deref())
+            .flatten();
+        let result = drive_session_with_strict_resume(
             peer,
             Self::wire(launch.transport),
             &launch.opening,
             exec,
             self.limits,
             req.allowed_tools.as_deref(),
+            expected_strict_resume,
         );
         if let Some(guard) = &launcher_guard {
             guard.terminate_active_pgids();
