@@ -346,7 +346,6 @@ impl Drop for ChromeProcessGuard {
 }
 
 const MAX_TRACKED_ICON_LOADERS: usize = 32;
-const MAX_TRACKED_ICON_REQUESTS: usize = 128;
 
 #[derive(Debug, Clone)]
 struct PendingRequestMeta {
@@ -382,12 +381,6 @@ struct RequestMethodTracker {
     uncertain_without_loader: bool,
     snapshotted_icon_loaders: HashSet<String>,
     declared_loader_order: VecDeque<String>,
-    /// Per-request declared-icon snapshots keyed by `(loader_id, request_id)` captured at the
-    /// moment each candidate `/favicon.ico` 404 response was ingested (`None` = unknown/failed,
-    /// fail closed). Prevents later post-response mutations (e.g. `history.replaceState` before
-    /// appending a relative icon) from retroactively polluting an earlier automatic probe.
-    declared_icons_by_request: HashMap<(String, String), Option<Vec<String>>>,
-    declared_request_order: VecDeque<(String, String)>,
     /// Active isolated-world `executionContextId` for [`DECLARED_ICONS_WORLD_NAME`] per `frameId`.
     icon_worlds_by_frame: HashMap<String, i64>,
 }
@@ -608,43 +601,6 @@ impl RequestMethodTracker {
             .unwrap_or_default()
     }
 
-    fn record_declared_icons_for_request(
-        &mut self,
-        loader_id: &str,
-        request_id: &str,
-        urls: Option<Vec<String>>,
-    ) {
-        if loader_id.is_empty() || request_id.is_empty() {
-            return;
-        }
-        let key = (loader_id.to_owned(), request_id.to_owned());
-        if let Some(existing) = self.declared_icons_by_request.get_mut(&key) {
-            if urls.is_none() {
-                *existing = None;
-            }
-            return;
-        }
-        self.declared_request_order.push_back(key.clone());
-        self.declared_icons_by_request.insert(key, urls);
-        while self.declared_request_order.len() > MAX_TRACKED_ICON_REQUESTS {
-            let Some(oldest) = self.declared_request_order.pop_front() else {
-                break;
-            };
-            self.declared_icons_by_request.remove(&oldest);
-        }
-    }
-
-    fn declared_icons_by_request_for_loader(
-        &self,
-        loader_id: &str,
-    ) -> HashMap<String, Option<Vec<String>>> {
-        self.declared_icons_by_request
-            .iter()
-            .filter(|((lid, _), _)| lid == loader_id)
-            .map(|((_, req_id), urls)| (req_id.clone(), urls.clone()))
-            .collect()
-    }
-
     fn url(&self, request_id: &str) -> Option<&str> {
         self.recent_failed_responses
             .get(request_id)
@@ -692,12 +648,6 @@ struct TabSessionRef<'a> {
     request_methods: &'a mut RequestMethodTracker,
 }
 
-#[derive(Debug, Default)]
-struct IngestIconTrigger {
-    should_snapshot: bool,
-    candidate_requests: Vec<(String, Option<String>)>,
-}
-
 impl TabSessionRef<'_> {
     fn push_response(
         &mut self,
@@ -705,8 +655,7 @@ impl TabSessionRef<'_> {
         rtype: Option<&str>,
         event_loader_id: Option<&str>,
         resp: &Value,
-        icon_trigger: &mut IngestIconTrigger,
-    ) {
+    ) -> bool {
         let url = resp["url"].as_str().unwrap_or_default().to_owned();
         let status = resp["status"].as_u64().unwrap_or(0) as u16;
         let status_text = resp
@@ -729,7 +678,7 @@ impl TabSessionRef<'_> {
                 .and_then(|id| self.request_methods.loader_id(id))
                 .map(str::to_owned)
         });
-        let req_id_owned = non_empty_url(req_id);
+        let mut saw_favicon_candidate = false;
         if !url.is_empty() {
             if status >= 400 {
                 if let Some(id) = req_id {
@@ -745,12 +694,7 @@ impl TabSessionRef<'_> {
             ) && (loader_id.is_none()
                 || loader_id.as_deref() == self.request_methods.current_loader_id.as_deref())
             {
-                icon_trigger.should_snapshot = true;
-                if let Some(rid) = req_id_owned.clone() {
-                    icon_trigger
-                        .candidate_requests
-                        .push((rid, loader_id.clone()));
-                }
+                saw_favicon_candidate = true;
             }
             self.network.push(NetworkEntry {
                 method,
@@ -759,16 +703,17 @@ impl TabSessionRef<'_> {
                 status_text,
                 resource_type,
                 request_headers: Vec::new(),
-                request_id: req_id_owned,
+                request_id: non_empty_url(req_id),
                 initiator_type,
                 loader_id,
             });
         }
+        saw_favicon_candidate
     }
 
-    fn ingest(&mut self, events: Vec<CdpEvent>) -> IngestIconTrigger {
+    fn ingest(&mut self, events: Vec<CdpEvent>) -> bool {
         let start_console_len = self.console.len();
-        let mut icon_trigger = IngestIconTrigger::default();
+        let mut saw_favicon_candidate = false;
         for ev in events {
             if ev.session_id.as_deref() != Some(self.session_id) {
                 continue;
@@ -869,7 +814,9 @@ impl TabSessionRef<'_> {
                     if let Some(redirect) =
                         ev.params.get("redirectResponse").filter(|v| v.is_object())
                     {
-                        self.push_response(req_id, rtype, loader_id, redirect, &mut icon_trigger);
+                        if self.push_response(req_id, rtype, loader_id, redirect) {
+                            saw_favicon_candidate = true;
+                        }
                     }
                     if let Some(req_id) = req_id {
                         if !matches!(rtype.unwrap_or_default(), "WebSocket" | "EventSource") {
@@ -891,13 +838,14 @@ impl TabSessionRef<'_> {
                     }
                 }
                 "Network.responseReceived" => {
-                    self.push_response(
+                    if self.push_response(
                         ev.params["requestId"].as_str(),
                         ev.params["type"].as_str(),
                         ev.params["loaderId"].as_str(),
                         &ev.params["response"],
-                        &mut icon_trigger,
-                    );
+                    ) {
+                        saw_favicon_candidate = true;
+                    }
                 }
                 "Network.loadingFailed" => {
                     let req_id_str = ev.params["requestId"].as_str();
@@ -956,7 +904,7 @@ impl TabSessionRef<'_> {
                 "Page.domContentEventFired"
                 | "Page.loadEventFired"
                 | "Page.navigatedWithinDocument" => {
-                    icon_trigger.should_snapshot = true;
+                    saw_favicon_candidate = true;
                 }
                 "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {
                     let mut changed = false;
@@ -995,7 +943,7 @@ impl TabSessionRef<'_> {
                 }
             }
         }
-        icon_trigger
+        saw_favicon_candidate
     }
 }
 
@@ -1018,7 +966,7 @@ struct HeadlessTab {
 
 impl HeadlessTab {
     fn ingest(&mut self, events: Vec<CdpEvent>) {
-        let icon_trigger = TabSessionRef {
+        let should_snapshot_icons = TabSessionRef {
             session_id: &self.session_id,
             url: &mut self.url,
             document_seq: &mut self.document_seq,
@@ -1028,8 +976,8 @@ impl HeadlessTab {
             request_methods: &mut self.process.request_methods,
         }
         .ingest(events);
-        if icon_trigger.should_snapshot && self.observer_installed {
-            self.snapshot_declared_icons_now(&icon_trigger.candidate_requests);
+        if should_snapshot_icons && self.observer_installed {
+            self.snapshot_declared_icons_now();
         }
     }
 
@@ -1130,48 +1078,20 @@ impl HeadlessTab {
     /// candidate `/favicon.ico` 404 arrives (without recursing into `drain_cdp`), caching the
     /// per-document union keyed by `loader_id`. Any eval error or timeout marks the loader as
     /// unknown so collection fails closed instead of treating the failure as "no declared icon".
-    fn snapshot_declared_icons_now(&mut self, candidate_requests: &[(String, Option<String>)]) {
+    fn snapshot_declared_icons_now(&mut self) {
         let loader_id = self.process.request_methods.current_loader_id.clone();
         match self.eval_declared_icons_isolated(Duration::from_secs(2)) {
             Ok(urls) => {
-                if let Some(lid) = loader_id.as_deref() {
+                if let Some(lid) = loader_id {
                     self.process
                         .request_methods
-                        .record_declared_icons(lid, urls);
-                    let unknown = self
-                        .process
-                        .request_methods
-                        .is_declared_icons_unknown(Some(lid));
-                    let snapshot_urls = if unknown {
-                        None
-                    } else {
-                        Some(self.process.request_methods.declared_icons_for(lid))
-                    };
-                    for (req_id, req_loader) in candidate_requests {
-                        let value = if req_loader.as_deref() == Some(lid) {
-                            snapshot_urls.clone()
-                        } else {
-                            None
-                        };
-                        if let Some(rlid) = req_loader.as_deref() {
-                            self.process
-                                .request_methods
-                                .record_declared_icons_for_request(rlid, req_id, value);
-                        }
-                    }
+                        .record_declared_icons(&lid, urls);
                 }
             }
             Err(_) => {
                 self.process
                     .request_methods
                     .mark_declared_icons_unknown(loader_id.as_deref());
-                for (req_id, req_loader) in candidate_requests {
-                    if let Some(rlid) = req_loader.as_deref() {
-                        self.process
-                            .request_methods
-                            .record_declared_icons_for_request(rlid, req_id, None);
-                    }
-                }
             }
         }
     }
@@ -1719,7 +1639,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
                     }
                 }
                 if t.observer_installed && !t.process.request_methods.has_snapshotted_loader(lid) {
-                    t.snapshot_declared_icons_now(&[]);
+                    t.snapshot_declared_icons_now();
                 }
             }
             Self::wait_for_settle(t, Duration::from_millis(1500));
@@ -2059,18 +1979,9 @@ impl BrowserBackend for HeadlessChromiumBackend {
             } else {
                 live
             };
-            let by_request_id = loader_after
-                .as_deref()
-                .map(|lid| {
-                    t.process
-                        .request_methods
-                        .declared_icons_by_request_for_loader(lid)
-                })
-                .unwrap_or_default();
             Ok(DeclaredIconsSnapshot {
                 loader_id: loader_after,
                 urls,
-                by_request_id,
             })
         })
     }

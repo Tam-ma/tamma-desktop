@@ -3081,7 +3081,10 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
         0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
     ];
 
-    let run_custom = |html: String, issue_id: &str, ok_paths: &'static [&'static str]| {
+    let run_custom_at = |start_path: &'static str,
+                         html: String,
+                         issue_id: &str,
+                         ok_paths: &'static [&'static str]| {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -3107,7 +3110,7 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
                             .nth(1)
                             .unwrap_or("/");
                         seen_paths_srv.lock().unwrap().push(path.to_owned());
-                        let (status, ct, body): (&str, &str, &[u8]) = if path == "/" {
+                        let (status, ct, body): (&str, &str, &[u8]) = if path == start_path {
                             ("200 OK", "text/html; charset=utf-8", &html_bytes)
                         } else if ok_paths.contains(&path) {
                             ("200 OK", "image/png", tiny_png)
@@ -3144,7 +3147,7 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
                     "project_id": "web-app",
                     "repo_path": repo.to_string_lossy(),
                     "test_command": ["cargo", "test"],
-                    "preview_url": format!("http://127.0.0.1:{}/", addr.port()),
+                    "preview_url": format!("http://127.0.0.1:{}{}", addr.port(), start_path),
                     "visual_verify": "enabled",
                 }),
                 "local:test",
@@ -3156,6 +3159,9 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
         assert_chrome_ran(&vv);
         let paths = seen_paths.lock().unwrap().clone();
         (vv, paths)
+    };
+    let run_custom = |html: String, issue_id: &str, ok_paths: &'static [&'static str]| {
+        run_custom_at("/", html, issue_id, ok_paths)
     };
 
     // Case 1: Start with valid `/ok.ico`. After load, append `<link rel="icon" href="/favicon.ico">`,
@@ -3311,9 +3317,11 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
     assert_eq!(vv_clone["blocks_completion"], true, "{vv_clone}");
 
     // Case 8: Calling `history.replaceState(null, '', '/app/')` BEFORE appending a relative
-    // `<link rel="icon" href="favicon.ico">` (`/app/favicon.ico` returns 200 OK) must NOT
-    // retroactively attribute the earlier automatic `/favicon.ico` 404 probe to the new icon.
-    let replace_state_before_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>ReplaceState Before Icon</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>ReplaceState Before Icon</h1><p>Calls replaceState before appending relative icon.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/app/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); }, 150); });</script></body></html>".to_owned();
+    // `<link rel="icon" href="favicon.ico">` (`/app/favicon.ico` returns 200 OK) — even at a
+    // short 15 ms delay right after load — must NOT attribute the automatic `/favicon.ico` 404
+    // probe to the new icon (`window.navigation` advances `lastDocUrl` synchronously before
+    // `append(el)` runs).
+    let replace_state_before_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>ReplaceState Before Icon</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>ReplaceState Before Icon</h1><p>Calls replaceState before appending relative icon.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/app/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); }, 15); });</script></body></html>".to_owned();
     let (vv_rs_before, paths_rs_before) = run_custom(
         replace_state_before_html,
         "UI-REPLACESTATE-BEFORE-ICON",
@@ -3371,6 +3379,41 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
         vv_non_icon["findings"].as_array().unwrap().is_empty(),
         "expected zero findings for non-icon base reorder: {vv_non_icon}"
     );
+
+    // Case 11: Late explicit `<link rel="icon" href="/favicon.ico">` appended 150 ms after load
+    // (after Chrome's initial `/favicon.ico` 404, with no retry by Chrome) MUST still block.
+    let late_explicit_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Late Explicit Icon</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Late Explicit Icon</h1><p>Appends explicit /favicon.ico 150 ms after load.</p><script>window.addEventListener('load', () => { setTimeout(() => { const el = document.createElement('link'); el.rel = 'icon'; el.href = '/favicon.ico'; document.head.append(el); }, 150); });</script></body></html>".to_owned();
+    let (vv_late, paths_late) = run_custom(late_explicit_html, "UI-LATE-EXPLICIT-ICON", &[]);
+    assert!(
+        paths_late.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should have requested /favicon.ico; seen={paths_late:?}, vv={vv_late}"
+    );
+    assert_eq!(
+        vv_late["passed"], false,
+        "late explicit /favicon.ico declaration after initial 404 must block: {vv_late}"
+    );
+    assert_eq!(vv_late["blocks_completion"], true, "{vv_late}");
+
+    // Case 12: Round-trip intermediate `history.replaceState` in a single turn: starting at
+    // `/app/` with valid `/ok.ico`, switching to `/`, appending relative `favicon.ico`, spinning
+    // synchronously, then returning to `/app/` in one turn must record `/favicon.ico` via
+    // `window.navigation`'s synchronous `navigate` flush and block.
+    let roundtrip_hist_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Roundtrip ReplaceState</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Roundtrip ReplaceState</h1><p>Round-trips replaceState /app/ -> / -> /app/ in one turn.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} history.replaceState(null, '', '/app/'); }, 50); });</script></body></html>".to_owned();
+    let (vv_rt, paths_rt) = run_custom_at(
+        "/app/",
+        roundtrip_hist_html,
+        "UI-ROUNDTRIP-REPLACESTATE",
+        &["/ok.ico", "/app/favicon.ico"],
+    );
+    assert!(
+        paths_rt.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should request /favicon.ico during intermediate / state; seen={paths_rt:?}, vv={vv_rt}"
+    );
+    assert_eq!(
+        vv_rt["passed"], false,
+        "round-trip replaceState /app/ -> / -> /app/ with relative favicon.ico must block: {vv_rt}"
+    );
+    assert_eq!(vv_rt["blocks_completion"], true, "{vv_rt}");
 }
 
 #[test]

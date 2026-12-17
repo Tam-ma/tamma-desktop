@@ -2,7 +2,6 @@
 //! Desktop user-session broker implements these backends and the daemon brokers admission.
 //! Backends report unsupported operations honestly instead of approximating them.
 
-use std::collections::HashMap;
 use std::fmt::Debug;
 
 use serde::{Deserialize, Serialize};
@@ -167,12 +166,6 @@ pub struct DeclaredIconsSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loader_id: Option<String>,
     pub urls: Vec<String>,
-    /// Optional per-request snapshots captured when each candidate `/favicon.ico` 404 response
-    /// arrived (`Some(urls)` = observer succeeded up to that request; `None` = unknown/failed,
-    /// fail closed). Prevents later post-response mutations (e.g. `history.replaceState` before
-    /// appending a relative icon) from retroactively attributing an earlier automatic probe.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub by_request_id: HashMap<String, Option<Vec<String>>>,
 }
 
 /// Isolated CDP world name used for declared `<link rel~="icon">` observation and readback.
@@ -255,7 +248,9 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
         const arrayFrom = Array.from;
         const MO = MutationObserver;
         const moObserve = MutationObserver.prototype.observe;
+        const moTakeRecords = MutationObserver.prototype.takeRecords;
         const addEv = EventTarget.prototype.addEventListener;
+        const navObj = typeof navigation !== 'undefined' && navigation ? navigation : null;
         const encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
         const encode = encoder ? TextEncoder.prototype.encode : null;
 
@@ -353,8 +348,8 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
             }
         };
 
-        const observer = new MO((records) => {
-            if (failed) return;
+        const processRecords = (records) => {
+            if (failed || !records || records.length === 0) return;
             try {
                 const docUrl = getDocUrl();
                 const prevDocUrl = lastDocUrl;
@@ -578,7 +573,24 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
             } catch (_) {
                 failed = true;
             }
-        });
+        };
+
+        const observer = new MO(processRecords);
+
+        const flushPending = () => {
+            if (failed) return;
+            try {
+                const taken = moTakeRecords.call(observer);
+                if (taken.length > 0) processRecords(taken);
+            } catch (_) {
+                failed = true;
+            }
+        };
+
+        const flushAndScan = () => {
+            flushPending();
+            scan();
+        };
 
         moObserve.call(observer, document, {
             childList: true,
@@ -587,13 +599,22 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
             attributeFilter: ['rel', 'href'],
             attributeOldValue: true,
         });
-        addEv.call(document, 'DOMContentLoaded', scan, true);
-        addEv.call(window, 'load', scan, true);
-        addEv.call(window, 'popstate', scan, true);
+        addEv.call(document, 'DOMContentLoaded', flushAndScan, true);
+        addEv.call(window, 'load', flushAndScan, true);
+        addEv.call(window, 'popstate', flushAndScan, true);
+        if (navObj) {
+            // `window.navigation` fires `navigate` synchronously BEFORE `history.replaceState`
+            // / `pushState` updates `document.URL`, and `currententrychange` synchronously right
+            // AFTER. Flushing pending DOM records on `navigate` preserves exact pre-navigation
+            // URL resolution even across multiple same-turn history changes, while `flushAndScan`
+            // on `currententrychange` advances `lastDocUrl` before any subsequent mutations.
+            addEv.call(navObj, 'navigate', flushPending, true);
+            addEv.call(navObj, 'currententrychange', flushAndScan, true);
+        }
         scan();
 
         globalThis.__tammaReadDeclaredIcons = () => {
-            scan();
+            flushAndScan();
             if (failed) {
                 return { ok: false, overflowed, urls: [] };
             }
@@ -976,11 +997,7 @@ pub trait BrowserBackend: Send + Sync + Debug {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .collect();
-        Ok(DeclaredIconsSnapshot {
-            loader_id,
-            urls,
-            by_request_id: HashMap::new(),
-        })
+        Ok(DeclaredIconsSnapshot { loader_id, urls })
     }
     fn console(&self, _tab: &str) -> Result<Vec<ConsoleEntry>> {
         unsupported(self.kind(), PreviewOp::Console)

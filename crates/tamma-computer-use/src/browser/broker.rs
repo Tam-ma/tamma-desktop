@@ -892,19 +892,13 @@ impl BrowserBroker {
                         "headless page evaluation is only permitted on headless browser sessions",
                     ));
                 }
-                fn normalize_urls(urls: Vec<String>) -> Vec<String> {
-                    urls.into_iter()
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| strip_url_credentials(s.split('#').next().unwrap_or(&s)))
-                        .collect()
-                }
                 let mut snap = b.declared_icon_urls(&s.tab)?;
-                snap.urls = normalize_urls(snap.urls);
-                snap.by_request_id = snap
-                    .by_request_id
+                snap.urls = snap
+                    .urls
                     .into_iter()
-                    .map(|(req_id, maybe_urls)| (req_id, maybe_urls.map(normalize_urls)))
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| strip_url_credentials(s.split('#').next().unwrap_or(&s)))
                     .collect();
                 Ok(snap)
             },
