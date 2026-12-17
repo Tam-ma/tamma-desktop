@@ -82,6 +82,7 @@ fn fixture_with_image(
         console: vec![],
         network: vec![],
         in_flight: HashSet::new(),
+        observer_installed: false,
     };
     lock(&backend.state).tabs.insert("tab".into(), tab);
     (backend, worker)
@@ -172,8 +173,17 @@ fn console_network_and_document_events_are_scoped_to_the_attached_session() {
             json!({"exceptionDetails":{"text":"script failed","stackTrace":{"callFrames":[{"url":"https://fixture.invalid/stack.js"}]}}}),
         ),
         event(
+            "Network.requestWillBeSent",
+            json!({"requestId":"fav-auto","type":"Other","initiator":{"type":"other"},"request":{"method":"GET","url":"https://fixture.invalid/favicon.ico"}}),
+        ),
+        event(
+            "Network.responseReceived",
+            json!({"requestId":"fav-auto","type":"Other","response":{"url":"https://fixture.invalid/favicon.ico","status":404}}),
+        ),
+        event("Network.loadingFinished", json!({"requestId":"fav-auto"})),
+        event(
             "Log.entryAdded",
-            json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","url":"https://fixture.invalid/favicon.ico"}}),
+            json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","url":"https://fixture.invalid/favicon.ico","networkRequestId":"fav-auto"}}),
         ),
         event(
             "Log.entryAdded",
@@ -246,18 +256,36 @@ fn console_network_and_document_events_are_scoped_to_the_attached_session() {
             (
                 "error",
                 "Failed to load resource: the server responded with a status of 404 (Not Found)",
+                Some("https://fixture.invalid/favicon.ico")
+            ),
+            (
+                "error",
+                "Failed to load resource: the server responded with a status of 404 (Not Found)",
+                Some("https://fixture.invalid/favicon.ico?v=1#icon")
+            ),
+            (
+                "error",
+                "Failed to load resource: the server responded with a status of 404 (Not Found)",
                 Some("https://fixture.invalid/missing.js")
             ),
             ("warning", "slow request", None)
         ]
     );
     let network = backend.network("tab").unwrap();
-    assert_eq!(network.len(), 2);
+    assert_eq!(network.len(), 3);
     assert_eq!(
-        (network[0].status, network[0].resource_type.as_str()),
+        (
+            network[0].status,
+            network[0].resource_type.as_str(),
+            network[0].initiator_type.as_deref()
+        ),
+        (404, "other", Some("other"))
+    );
+    assert_eq!(
+        (network[1].status, network[1].resource_type.as_str()),
         (201, "document")
     );
-    assert_eq!(network[1].url, "failed:missing");
+    assert_eq!(network[2].url, "failed:missing");
     assert_eq!(backend.document("tab").unwrap().document_id, "tab#doc1");
     drop(backend);
     assert_eq!(
@@ -284,6 +312,265 @@ fn response_log_preserves_the_method_of_its_request() {
     drop(backend);
     worker.join().unwrap();
     assert_eq!(log[0].method, "POST");
+}
+
+#[test]
+fn log_entry_resolves_url_from_network_request_id_and_drops_favicon_404() {
+    let (backend, worker) = tab_fixture();
+    let event = |method: &str, params: Value| CdpEvent {
+        method: method.into(),
+        session_id: Some("session".into()),
+        params,
+    };
+    backend
+        .with_tab("tab", |t| {
+            t.ingest(vec![
+                event(
+                    "Network.requestWillBeSent",
+                    json!({"requestId":"fav-1","type":"Other","initiator":{"type":"other"},"request":{"method":"GET","url":"https://fixture.invalid/favicon.ico"}}),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({"requestId":"fav-1","type":"Other","response":{"url":"https://fixture.invalid/favicon.ico","status":404}}),
+                ),
+                event("Network.loadingFinished", json!({"requestId":"fav-1"})),
+                // Even when Log.entryAdded omits `url` after loadingFinished, `networkRequestId`
+                // resolves to the browser-initiated GET /favicon.ico 404 probe and is suppressed.
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","networkRequestId":"fav-1"}}),
+                ),
+                // App fetch to `/favicon.ico?app=1` (query + Fetch + script initiator) is NOT
+                // the browser's automatic icon probe and MUST be kept.
+                event(
+                    "Network.requestWillBeSent",
+                    json!({"requestId":"fav-fetch","type":"Fetch","initiator":{"type":"script"},"request":{"method":"GET","url":"https://fixture.invalid/favicon.ico?app=1"}}),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({"requestId":"fav-fetch","type":"Fetch","response":{"url":"https://fixture.invalid/favicon.ico?app=1","status":404}}),
+                ),
+                event("Network.loadingFinished", json!({"requestId":"fav-fetch"})),
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","networkRequestId":"fav-fetch"}}),
+                ),
+                // Non-favicon 404 whose `url` is omitted resolves via `networkRequestId` and is kept.
+                event(
+                    "Network.requestWillBeSent",
+                    json!({"requestId":"app-1","type":"Script","initiator":{"type":"parser"},"request":{"method":"GET","url":"https://fixture.invalid/missing.js"}}),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({"requestId":"app-1","type":"Script","response":{"url":"https://fixture.invalid/missing.js","status":404}}),
+                ),
+                event("Network.loadingFinished", json!({"requestId":"app-1"})),
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","networkRequestId":"app-1"}}),
+                ),
+            ]);
+            Ok(())
+        })
+        .unwrap();
+    let console = backend.console("tab").unwrap();
+    drop(backend);
+    worker.join().unwrap();
+    // All three entries resolve their URLs from `networkRequestId` and are retained for
+    // visual_verify so declared `<link rel="icon">` checks decide whether `/favicon.ico` is ignored.
+    assert_eq!(console.len(), 3, "{console:?}");
+    assert_eq!(
+        console[0].url.as_deref(),
+        Some("https://fixture.invalid/favicon.ico")
+    );
+    assert_eq!(console[0].request_id.as_deref(), Some("fav-1"));
+    assert_eq!(
+        console[1].url.as_deref(),
+        Some("https://fixture.invalid/favicon.ico?app=1")
+    );
+    assert_eq!(
+        console[2].url.as_deref(),
+        Some("https://fixture.invalid/missing.js")
+    );
+}
+
+#[test]
+fn log_entry_uses_real_http_status_and_keeps_favicon_500_with_404_in_query() {
+    let (backend, worker) = tab_fixture();
+    let event = |method: &str, params: Value| CdpEvent {
+        method: method.into(),
+        session_id: Some("session".into()),
+        params,
+    };
+    backend
+        .with_tab("tab", |t| {
+            t.ingest(vec![
+                // Real HTTP 500 for /favicon.ico?v=4041 must NOT be suppressed even though the
+                // query string contains "404".
+                event(
+                    "Network.requestWillBeSent",
+                    json!({"requestId":"fav-500","type":"Other","initiator":{"type":"other"},"request":{"method":"GET","url":"http://localhost/favicon.ico?v=4041"}}),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({"requestId":"fav-500","type":"Other","response":{"url":"http://localhost/favicon.ico?v=4041","status":500}}),
+                ),
+                event("Network.loadingFinished", json!({"requestId":"fav-500"})),
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"GET http://localhost/favicon.ico?v=4041 returned HTTP 500","networkRequestId":"fav-500"}}),
+                ),
+                // Even without a Network.responseReceived event, query digits `?v=4041` must not
+                // disguise an HTTP 500 as a 404.
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"GET http://localhost/favicon.ico?v=4041 returned HTTP 500","url":"http://localhost/favicon.ico?v=4041"}}),
+                ),
+                // A genuine browser-initiated GET /favicon.ico (no query) returning 404 IS suppressed.
+                event(
+                    "Network.requestWillBeSent",
+                    json!({"requestId":"fav-404","type":"Other","initiator":{"type":"other"},"request":{"method":"GET","url":"http://localhost/favicon.ico"}}),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({"requestId":"fav-404","type":"Other","response":{"url":"http://localhost/favicon.ico","status":404}}),
+                ),
+                event("Network.loadingFinished", json!({"requestId":"fav-404"})),
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","networkRequestId":"fav-404"}}),
+                ),
+            ]);
+            Ok(())
+        })
+        .unwrap();
+    let console = backend.console("tab").unwrap();
+    let network = backend.network("tab").unwrap();
+    drop(backend);
+    worker.join().unwrap();
+    assert_eq!(console.len(), 3, "{console:?}");
+    assert!(console[0].text.contains("HTTP 500"));
+    assert!(console[1].text.contains("HTTP 500"));
+    assert_eq!(console[2].request_id.as_deref(), Some("fav-404"));
+    assert_eq!(
+        console[2].url.as_deref(),
+        Some("http://localhost/favicon.ico")
+    );
+    assert!(network
+        .iter()
+        .any(|n| n.request_id.as_deref() == Some("fav-500") && n.status == 500));
+    assert!(network
+        .iter()
+        .any(|n| n.request_id.as_deref() == Some("fav-404") && n.status == 404));
+}
+
+#[test]
+fn log_entry_preserves_request_id_prevents_old_404_hiding_500_and_keeps_post_and_mixed() {
+    let (backend, worker) = tab_fixture();
+    let event = |method: &str, params: Value| CdpEvent {
+        method: method.into(),
+        session_id: Some("session".into()),
+        params,
+    };
+    backend
+        .with_tab("tab", |t| {
+            // 1. Out-of-order in the same ingest batch: Log.entryAdded arrives BEFORE
+            //    Network.requestWillBeSent / Network.responseReceived for browser-initiated
+            //    GET /favicon.ico 404 -> dropped.
+            t.ingest(vec![
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","networkRequestId":"fav-ooo"}}),
+                ),
+                event(
+                    "Network.requestWillBeSent",
+                    json!({"requestId":"fav-ooo","type":"Other","initiator":{"type":"other"},"request":{"method":"GET","url":"http://localhost/favicon.ico"}}),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({"requestId":"fav-ooo","type":"Other","response":{"url":"http://localhost/favicon.ico","status":404}}),
+                ),
+            ]);
+
+            // 2. Across separate ingest batches: Log.entryAdded with unknown networkRequestId
+            //    retains `request_id` so visual_verify can reconcile when Network arrives later.
+            t.ingest(vec![event(
+                "Log.entryAdded",
+                json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","networkRequestId":"fav-later"}}),
+            )]);
+
+            // 3. Prior /favicon.ico 404 MUST NOT suppress a later /favicon.ico HTTP 500 whose
+            //    console entry arrives BEFORE its Network.responseReceived(500).
+            t.ingest(vec![
+                event(
+                    "Network.requestWillBeSent",
+                    json!({"requestId":"fav-500-new","type":"Other","initiator":{"type":"other"},"request":{"method":"GET","url":"http://localhost/favicon.ico"}}),
+                ),
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 500 (Internal Server Error)","url":"http://localhost/favicon.ico","networkRequestId":"fav-500-new"}}),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({"requestId":"fav-500-new","type":"Other","response":{"url":"http://localhost/favicon.ico","status":500}}),
+                ),
+            ]);
+
+            // 4. POST /favicon.ico 404, explicit favicon URL without network metadata yet, and
+            //    mixed-failure messages MUST NOT be suppressed.
+            t.ingest(vec![
+                event(
+                    "Network.requestWillBeSent",
+                    json!({"requestId":"fav-post","type":"Fetch","initiator":{"type":"script"},"request":{"method":"POST","url":"http://localhost/favicon.ico"}}),
+                ),
+                event(
+                    "Network.responseReceived",
+                    json!({"requestId":"fav-post","type":"Fetch","response":{"url":"http://localhost/favicon.ico","status":404}}),
+                ),
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","networkRequestId":"fav-post"}}),
+                ),
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"GET /favicon.ico returned HTTP 404; GET /app.js returned HTTP 404"}}),
+                ),
+                event(
+                    "Log.entryAdded",
+                    json!({"entry":{"level":"error","text":"Failed to load resource: the server responded with a status of 404 (Not Found)","url":"http://localhost/favicon.ico","networkRequestId":"fav-pending-post"}}),
+                ),
+            ]);
+            Ok(())
+        })
+        .unwrap();
+    let console = backend.console("tab").unwrap();
+    let network = backend.network("tab").unwrap();
+    drop(backend);
+    worker.join().unwrap();
+
+    assert_eq!(console.len(), 6, "{console:?}");
+    assert_eq!(console[0].request_id.as_deref(), Some("fav-ooo"));
+    assert_eq!(
+        console[0].url.as_deref(),
+        Some("http://localhost/favicon.ico")
+    );
+    assert_eq!(console[1].request_id.as_deref(), Some("fav-later"));
+    assert_eq!(console[1].url, None);
+    assert!(console[2].text.contains("500"), "{console:?}");
+    assert_eq!(console[3].request_id.as_deref(), Some("fav-post"));
+    assert_eq!(
+        console[3].url.as_deref(),
+        Some("http://localhost/favicon.ico")
+    );
+    assert!(console[4].text.contains("/app.js"), "{console:?}");
+    assert_eq!(console[5].request_id.as_deref(), Some("fav-pending-post"));
+    assert!(
+        network
+            .iter()
+            .any(|n| n.request_id.as_deref() == Some("fav-ooo")
+                && n.initiator_type.as_deref() == Some("other")),
+        "network entries must retain request_id and initiator_type: {network:?}"
+    );
 }
 
 #[test]
@@ -315,5 +602,196 @@ fn attaching_a_new_target_requires_both_cdp_identifiers() {
             .unwrap_err()
             .message
             .contains(reason));
+    }
+}
+
+fn observer_tab_fixture(
+    eval_responses: Vec<Value>,
+) -> (HeadlessChromiumBackend, std::thread::JoinHandle<Vec<Value>>) {
+    let (cdp, mut peer) = TestPeer::pair();
+    let worker = std::thread::spawn(move || {
+        let mut calls = Vec::new();
+        let mut eval_iter = eval_responses.into_iter();
+        let mut nav_seq = 0usize;
+        while let Some(request) = peer.command() {
+            let method = request["method"].as_str().unwrap();
+            let params = &request["params"];
+            let result = match method {
+                "Page.navigate" => {
+                    nav_seq += 1;
+                    let lid = format!("loader-{nav_seq}");
+                    let cid = 100 + nav_seq as i64;
+                    peer.send(&json!({
+                        "method": "Page.frameNavigated",
+                        "sessionId": "session",
+                        "params": {"frame": {"id": "frame-1", "url": params["url"], "loaderId": lid}}
+                    }));
+                    peer.send(&json!({
+                        "method": "Runtime.executionContextCreated",
+                        "sessionId": "session",
+                        "params": {"context": {
+                            "id": cid,
+                            "name": DECLARED_ICONS_WORLD_NAME,
+                            "auxData": {"isDefault": false, "frameId": "frame-1"}
+                        }}
+                    }));
+                    peer.send(&json!({
+                        "method": "Page.loadEventFired",
+                        "sessionId": "session",
+                        "params": {}
+                    }));
+                    json!({"frameId": "frame-1", "loaderId": lid})
+                }
+                "Runtime.evaluate" => {
+                    let expr = params["expression"].as_str().unwrap();
+                    if expr == DECLARED_ICONS_READ_JS {
+                        eval_iter.next().unwrap_or_else(
+                            || json!({"result": {"value": {"ok": true, "urls": []}}}),
+                        )
+                    } else if expr == "window.location.href" {
+                        json!({"result": {"value": Value::Null}})
+                    } else {
+                        json!({"result": {"value": true}})
+                    }
+                }
+                _ => json!({}),
+            };
+            peer.send(&json!({"id": request["id"], "result": result}));
+            let done = method == "Browser.close";
+            calls.push(request);
+            if done {
+                break;
+            }
+        }
+        calls
+    });
+    let backend = HeadlessChromiumBackend::with_binary(None);
+    let exe = std::env::current_exe().unwrap();
+    let (process, _its_pipe) = ChromeProcessGuard::spawn(&exe, &["--list".to_owned()]).unwrap();
+    let tab = HeadlessTab {
+        process,
+        cdp,
+        session_id: "session".into(),
+        target_id: "target".into(),
+        url: "about:blank".into(),
+        document_seq: 0,
+        viewport: DEFAULT_VIEWPORT,
+        console: vec![],
+        network: vec![],
+        in_flight: HashSet::new(),
+        observer_installed: true,
+    };
+    lock(&backend.state).tabs.insert("tab".into(), tab);
+    (backend, worker)
+}
+
+#[test]
+fn load_event_snapshots_declared_icons_and_preserves_them_after_dom_mutation() {
+    let (backend, worker) = observer_tab_fixture(vec![
+        // 1st read on Page.loadEventFired observes declared /favicon.ico.
+        json!({"result": {"value": {"ok": true, "urls": ["http://127.0.0.1:8080/favicon.ico"]}}}),
+        // 2nd read at collection time returns empty (simulating DOM removal/base mutation).
+        json!({"result": {"value": {"ok": true, "urls": []}}}),
+    ]);
+    backend.navigate("tab", "http://127.0.0.1:8080/").unwrap();
+    let snap = backend.declared_icon_urls("tab").unwrap();
+    assert_eq!(snap.loader_id.as_deref(), Some("loader-1"));
+    assert_eq!(snap.urls, vec!["http://127.0.0.1:8080/favicon.ico"]);
+    drop(backend);
+    worker.join().unwrap();
+}
+
+#[test]
+fn load_event_eval_error_or_missing_observer_marks_loader_unknown_and_fails_closed() {
+    for first_reply in [
+        // JS exception during load-event snapshot
+        json!({"exceptionDetails": {"text": "isolated eval failed"}}),
+        // Missing pre-document observer
+        json!({"result": {"value": {"ok": false, "missing_observer": true, "urls": []}}}),
+        // Observer internal error
+        json!({"result": {"value": {"ok": false, "urls": []}}}),
+    ] {
+        let (backend, worker) = observer_tab_fixture(vec![
+            first_reply,
+            // Even if a later collection-time read would return empty, loader-1 must stay unknown.
+            json!({"result": {"value": {"ok": true, "urls": []}}}),
+            // A subsequent navigation to loader-2 starts clean and succeeds.
+            json!({"result": {"value": {"ok": true, "urls": []}}}),
+            json!({"result": {"value": {"ok": true, "urls": []}}}),
+        ]);
+        backend.navigate("tab", "http://127.0.0.1:8080/").unwrap();
+        let err = backend
+            .declared_icon_urls("tab")
+            .expect_err("earlier eval failure must fail closed rather than report no icons");
+        assert!(
+            err.message.contains("unknown"),
+            "unexpected error for loader-1: {err}"
+        );
+
+        // Navigating to a new document (loader-2) must not stay poisoned by loader-1's failure.
+        backend
+            .navigate("tab", "http://127.0.0.1:8080/next")
+            .unwrap();
+        let snap2 = backend.declared_icon_urls("tab").unwrap();
+        assert_eq!(snap2.loader_id.as_deref(), Some("loader-2"));
+        assert!(snap2.urls.is_empty());
+
+        drop(backend);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn declared_icon_history_cap_overflow_marks_loader_unknown_and_fails_closed() {
+    // 1. JS observer reporting overflow fails closed on declared_icon_urls.
+    {
+        let (backend, worker) = observer_tab_fixture(vec![
+            json!({"result": {"value": {"ok": false, "overflowed": true, "urls": []}}}),
+            json!({"result": {"value": {"ok": true, "urls": []}}}),
+        ]);
+        backend.navigate("tab", "http://127.0.0.1:8080/").unwrap();
+        let err = backend
+            .declared_icon_urls("tab")
+            .expect_err("observer overflow must fail closed");
+        assert!(err.message.contains("unknown"), "{err}");
+        drop(backend);
+        worker.join().unwrap();
+    }
+
+    // 2. Rust-side per-loader count cap (> MAX_DECLARED_ICONS_PER_LOADER) fails closed.
+    {
+        let many_urls: Vec<String> = (0..=MAX_DECLARED_ICONS_PER_LOADER)
+            .map(|i| format!("http://127.0.0.1:8080/i{i}.ico"))
+            .collect();
+        let (backend, worker) = observer_tab_fixture(vec![
+            json!({"result": {"value": {"ok": true, "urls": many_urls}}}),
+            json!({"result": {"value": {"ok": true, "urls": []}}}),
+        ]);
+        backend.navigate("tab", "http://127.0.0.1:8080/").unwrap();
+        let err = backend
+            .declared_icon_urls("tab")
+            .expect_err("count cap overflow must fail closed");
+        assert!(err.message.contains("unknown"), "{err}");
+        drop(backend);
+        worker.join().unwrap();
+    }
+
+    // 3. Rust-side per-loader byte cap (> MAX_DECLARED_ICONS_BYTES_PER_LOADER) fails closed.
+    {
+        let huge = format!(
+            "http://127.0.0.1:8080/{}.ico",
+            "a".repeat(MAX_DECLARED_ICONS_BYTES_PER_LOADER + 1)
+        );
+        let (backend, worker) = observer_tab_fixture(vec![
+            json!({"result": {"value": {"ok": true, "urls": [huge]}}}),
+            json!({"result": {"value": {"ok": true, "urls": []}}}),
+        ]);
+        backend.navigate("tab", "http://127.0.0.1:8080/").unwrap();
+        let err = backend
+            .declared_icon_urls("tab")
+            .expect_err("byte cap overflow must fail closed");
+        assert!(err.message.contains("unknown"), "{err}");
+        drop(backend);
+        worker.join().unwrap();
     }
 }
