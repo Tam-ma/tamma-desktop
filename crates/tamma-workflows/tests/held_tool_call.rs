@@ -420,10 +420,11 @@ impl tamma_providers::driver::ApprovalHandler for EscalatingHeldHandler {
         &self,
         _req: &tamma_providers::driver::ApprovalRequest,
         gate: &tamma_providers::driver::ApprovalGate,
+        deadline: Instant,
     ) -> Option<(tamma_providers::driver::ApprovalDecision, bool)> {
         match self
             .wf
-            .lookup_held_tool_decision(gate.decision_key())
+            .lookup_held_tool_decision_until(gate.decision_key(), deadline)
             .ok()?
         {
             Some(HeldToolDecision::Allow { .. }) => {
@@ -781,10 +782,11 @@ impl tamma_providers::driver::ApprovalHandler for DelayedPostClaimHandler {
         &self,
         _req: &tamma_providers::driver::ApprovalRequest,
         gate: &tamma_providers::driver::ApprovalGate,
+        deadline: Instant,
     ) -> Option<(tamma_providers::driver::ApprovalDecision, bool)> {
         match self
             .wf
-            .lookup_held_tool_decision(gate.decision_key())
+            .lookup_held_tool_decision_until(gate.decision_key(), deadline)
             .ok()?
         {
             Some(HeldToolDecision::Allow { .. }) => {
@@ -1223,10 +1225,11 @@ fn held_tool_call_worker_send_failure_recovers_durable_decision_in_bounded_time(
             &self,
             _req: &tamma_providers::driver::ApprovalRequest,
             gate: &tamma_providers::driver::ApprovalGate,
+            deadline: Instant,
         ) -> Option<(tamma_providers::driver::ApprovalDecision, bool)> {
             match self
                 .wf
-                .lookup_held_tool_decision(gate.decision_key())
+                .lookup_held_tool_decision_until(gate.decision_key(), deadline)
                 .ok()?
             {
                 Some(HeldToolDecision::Allow { .. }) => {
@@ -1312,4 +1315,436 @@ fn held_tool_call_worker_send_failure_recovers_durable_decision_in_bounded_time(
             "stalled-worker recovery must be bounded (took {wall:?})"
         );
     }
+}
+
+/// R5-P1: A slow SQLite COMMIT (e.g. commit hook / fsync stall) past the 100 ms rules deadline
+/// MUST NEVER return an automatic `AllowOnce`, MUST record post-commit `decisionMs` and
+/// `deadlineExceeded: true`, MUST mark the indexed `held_tool_decisions` record `'expired'` so
+/// durable recovery never turns it into `Proceed`, and MUST bound the caller's wait when
+/// `approval_timeout` is short.
+#[test]
+fn held_tool_call_slow_commit_past_deadline_never_auto_approves_and_bounds_caller() {
+    struct DeadlineAutoHandler {
+        wf: Arc<tamma_workflows::service::Workflows>,
+        row: Option<WorkflowRow>,
+    }
+    impl tamma_providers::driver::ApprovalHandler for DeadlineAutoHandler {
+        fn decide(
+            &self,
+            _req: &tamma_providers::driver::ApprovalRequest,
+        ) -> tamma_providers::driver::ApprovalDecision {
+            tamma_providers::driver::ApprovalDecision::deny("unused")
+        }
+
+        fn decide_outside_allowlist_with_gate_ctx(
+            &self,
+            _req: &tamma_providers::driver::ApprovalRequest,
+            violation: &tamma_providers::tool_allowlist::AllowlistViolation,
+            gate: &tamma_providers::driver::ApprovalGate,
+            gate_ctx: &tamma_providers::tool_allowlist::AllowlistGateContext,
+        ) -> (tamma_providers::driver::ApprovalDecision, bool) {
+            let call = HeldToolCall {
+                step: "plan",
+                tool_call: &violation.tool_name,
+                action_key: "fs.read",
+                level: Some(0), // normally auto-approved!
+                hard_refusal: None,
+                role_denied: None,
+                title: "Read file?",
+                card: None,
+                started_at: Some(gate_ctx.started_at),
+                deadline: Some(gate_ctx.deadline),
+                decision_key: Some(gate.decision_key()),
+            };
+            match self.wf.authorize_held_tool_call_with_commit(
+                self.row.as_ref(),
+                &call,
+                || gate.is_timed_out(),
+                || gate.try_claim_worker(),
+            ) {
+                Ok(HeldToolDecision::Allow { .. }) => {
+                    (tamma_providers::driver::ApprovalDecision::AllowOnce, false)
+                }
+                Ok(HeldToolDecision::Deny { reason, .. }) => (
+                    tamma_providers::driver::ApprovalDecision::deny(reason),
+                    false,
+                ),
+                Err(e) => (
+                    tamma_providers::driver::ApprovalDecision::deny(format!("{e}")),
+                    false,
+                ),
+            }
+        }
+
+        fn recover_committed_decision(
+            &self,
+            _req: &tamma_providers::driver::ApprovalRequest,
+            gate: &tamma_providers::driver::ApprovalGate,
+            deadline: Instant,
+        ) -> Option<(tamma_providers::driver::ApprovalDecision, bool)> {
+            match self
+                .wf
+                .lookup_held_tool_decision_until(gate.decision_key(), deadline)
+                .ok()?
+            {
+                Some(HeldToolDecision::Allow { .. }) => {
+                    Some((tamma_providers::driver::ApprovalDecision::AllowOnce, false))
+                }
+                Some(HeldToolDecision::Deny { reason, .. }) => Some((
+                    tamma_providers::driver::ApprovalDecision::deny(reason),
+                    false,
+                )),
+                None => None,
+            }
+        }
+    }
+
+    let req = tamma_providers::driver::ApprovalRequest {
+        request_id: "r-slow-commit".into(),
+        tool_name: "Read".into(),
+        input: json!({"file_path": "notes.txt"}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
+    };
+    let violation = tamma_providers::tool_allowlist::AllowlistViolation {
+        tool_name: "Read".into(),
+        category: tamma_providers::tool_allowlist::ToolCategory::Read,
+        allowed_tools: vec![],
+    };
+
+    // Case A: Phase 1 provisional commit stalls 225 ms with generous 5 s approval timeout.
+    // Must NEVER return AllowOnce; zero Proceed audit rows; decisionMs >= 225; deadlineExceeded=true.
+    {
+        let h = Harness::new();
+        let wf = Arc::new(h.open());
+        wf.governance_dial_set(json!({"value": 75}), "local:test")
+            .unwrap();
+        wf.push_commit_delay_for_tests(std::time::Duration::from_millis(225));
+        let exec = tamma_providers::driver::TurnExecutionContext::default()
+            .with_approval_timeout(std::time::Duration::from_secs(5))
+            .with_approvals(Arc::new(DeadlineAutoHandler {
+                wf: Arc::clone(&wf),
+                row: None,
+            }));
+        let decision = exec.decide_outside_allowlist(&req, &violation);
+        assert!(
+            !decision.is_allow(),
+            "225 ms slow commit past 100 ms deadline MUST NOT auto-approve: {decision:?}"
+        );
+        wf.flush();
+        let audits: Vec<_> = h
+            .events_of(DECISION_MADE_EVENT)
+            .into_iter()
+            .filter(|e| e["outsideAllowlist"] == true)
+            .collect();
+        assert!(
+            audits.iter().all(|a| a["outcome"] != "proceed"),
+            "no Proceed row may be committed when Phase 1 commit crossed 100 ms: {audits:?}"
+        );
+        assert_eq!(audits.len(), 1, "{audits:?}");
+        assert_eq!(audits[0]["outcome"], "escalate");
+        assert_eq!(audits[0]["deadlineExceeded"], true);
+        let ms = audits[0]["decisionMs"].as_u64().unwrap();
+        assert!(
+            ms >= 200,
+            "post-commit decisionMs must reflect the 225 ms commit delay, got {ms}"
+        );
+    }
+
+    // Case B: Phase 1 provisional commit stalls 1,250 ms with 75 ms approval timeout + 50 ms grace.
+    // Caller must return Deny promptly (bounded, well under 1,250 ms) without blocking on writer.
+    {
+        let h = Harness::new();
+        let wf = Arc::new(h.open());
+        wf.governance_dial_set(json!({"value": 75}), "local:test")
+            .unwrap();
+        wf.push_commit_delay_for_tests(std::time::Duration::from_millis(1250));
+        let exec = tamma_providers::driver::TurnExecutionContext::default()
+            .with_approval_timeout(std::time::Duration::from_millis(75))
+            .with_worker_commit_grace(std::time::Duration::from_millis(50))
+            .with_approvals(Arc::new(DeadlineAutoHandler {
+                wf: Arc::clone(&wf),
+                row: None,
+            }));
+        let t0 = Instant::now();
+        let decision = exec.decide_outside_allowlist(&req, &violation);
+        let wall = t0.elapsed();
+        assert!(
+            !decision.is_allow(),
+            "1,250 ms stalled commit with 75 ms timeout MUST deny: {decision:?}"
+        );
+        assert!(
+            wall < std::time::Duration::from_millis(450),
+            "caller must return in bounded time, not wait 1,250 ms for stalled commit (took {wall:?})"
+        );
+    }
+
+    // Case C: Phase 1 fast (0 ms), Phase 2 finalization commit stalls 225 ms.
+    // Must STILL NEVER return AllowOnce; durable state must be marked expired (never Proceed).
+    {
+        let h = Harness::new();
+        let wf = Arc::new(h.open());
+        wf.governance_dial_set(json!({"value": 75}), "local:test")
+            .unwrap();
+        wf.push_commit_delay_for_tests(std::time::Duration::ZERO);
+        wf.push_commit_delay_for_tests(std::time::Duration::from_millis(225));
+        let exec = tamma_providers::driver::TurnExecutionContext::default()
+            .with_approval_timeout(std::time::Duration::from_secs(5))
+            .with_approvals(Arc::new(DeadlineAutoHandler {
+                wf: Arc::clone(&wf),
+                row: None,
+            }));
+        let decision = exec.decide_outside_allowlist(&req, &violation);
+        assert!(
+            !decision.is_allow(),
+            "225 ms slow Phase 2 commit past 100 ms deadline MUST NOT auto-approve: {decision:?}"
+        );
+        wf.flush();
+        let audits: Vec<_> = h
+            .events_of(DECISION_MADE_EVENT)
+            .into_iter()
+            .filter(|e| e["outsideAllowlist"] == true)
+            .collect();
+        let last = audits.last().expect("escalated audit event");
+        assert_eq!(last["outcome"], "escalate");
+        assert_eq!(last["deadlineExceeded"], true);
+        assert!(
+            last["decisionMs"].as_u64().unwrap() >= 200,
+            "post-commit decisionMs must reflect Phase 2 commit stall: {last:?}"
+        );
+    }
+}
+
+/// R5-P1: Durable recovery runs on a dedicated WAL read-only connection with O(1) indexed lookup
+/// under ONE absolute caller deadline — even when the writer holds `self.conn` for 1,250 ms,
+/// recovery completes within budget and NEVER turns a `'provisional'` row into `Proceed`.
+#[test]
+fn held_tool_call_bounded_recovery_never_blocks_on_writer_lock_or_turns_provisional_into_proceed() {
+    struct WriterHoldingHandler {
+        wf: Arc<tamma_workflows::service::Workflows>,
+    }
+    impl tamma_providers::driver::ApprovalHandler for WriterHoldingHandler {
+        fn decide(
+            &self,
+            _req: &tamma_providers::driver::ApprovalRequest,
+        ) -> tamma_providers::driver::ApprovalDecision {
+            tamma_providers::driver::ApprovalDecision::deny("unused")
+        }
+
+        fn decide_outside_allowlist(
+            &self,
+            _req: &tamma_providers::driver::ApprovalRequest,
+            _violation: &tamma_providers::tool_allowlist::AllowlistViolation,
+            gate: &tamma_providers::driver::ApprovalGate,
+        ) -> (tamma_providers::driver::ApprovalDecision, bool) {
+            // Claim WORKER_WON so the caller enters the bounded recovery path, then trigger a
+            // 1,250 ms writer-held transaction committing ONLY a non-terminal state (provisional).
+            assert!(gate.try_claim_worker());
+            let started = Instant::now();
+            let call = HeldToolCall {
+                step: "plan",
+                tool_call: "Read",
+                action_key: "fs.read",
+                level: Some(0),
+                hard_refusal: None,
+                role_denied: None,
+                title: "Read file?",
+                card: None,
+                started_at: Some(started),
+                deadline: Some(started + std::time::Duration::from_millis(100)),
+                decision_key: Some(gate.decision_key()),
+            };
+            let _ = self
+                .wf
+                .authorize_held_tool_call_with_commit(None, &call, || false, || true);
+            (
+                tamma_providers::driver::ApprovalDecision::deny("late"),
+                false,
+            )
+        }
+
+        fn recover_committed_decision(
+            &self,
+            _req: &tamma_providers::driver::ApprovalRequest,
+            gate: &tamma_providers::driver::ApprovalGate,
+            deadline: Instant,
+        ) -> Option<(tamma_providers::driver::ApprovalDecision, bool)> {
+            match self
+                .wf
+                .lookup_held_tool_decision_until(gate.decision_key(), deadline)
+                .ok()?
+            {
+                Some(HeldToolDecision::Allow { .. }) => {
+                    Some((tamma_providers::driver::ApprovalDecision::AllowOnce, false))
+                }
+                Some(HeldToolDecision::Deny { reason, .. }) => Some((
+                    tamma_providers::driver::ApprovalDecision::deny(reason),
+                    false,
+                )),
+                None => None,
+            }
+        }
+    }
+
+    let h = Harness::new();
+    let wf = Arc::new(h.open());
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    wf.push_commit_delay_for_tests(std::time::Duration::from_millis(1250));
+
+    let exec = tamma_providers::driver::TurnExecutionContext::default()
+        .with_approval_timeout(std::time::Duration::from_millis(75))
+        .with_worker_commit_grace(std::time::Duration::from_millis(50))
+        .with_approvals(Arc::new(WriterHoldingHandler {
+            wf: Arc::clone(&wf),
+        }));
+    let req = tamma_providers::driver::ApprovalRequest {
+        request_id: "r-bounded-rec".into(),
+        tool_name: "Read".into(),
+        input: json!({"file_path": "notes.txt"}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
+    };
+    let violation = tamma_providers::tool_allowlist::AllowlistViolation {
+        tool_name: "Read".into(),
+        category: tamma_providers::tool_allowlist::ToolCategory::Read,
+        allowed_tools: vec![],
+    };
+
+    let t0 = Instant::now();
+    let decision = exec.decide_outside_allowlist(&req, &violation);
+    let wall = t0.elapsed();
+    assert!(
+        !decision.is_allow(),
+        "provisional decision under held writer lock must NEVER recover as AllowOnce: {decision:?}"
+    );
+    assert!(
+        wall < std::time::Duration::from_millis(550),
+        "75 ms timeout + 50 ms grace + 250 ms recovery budget must NOT block 1,250 ms on writer lock (took {wall:?})"
+    );
+}
+
+/// R5-P2: When an automated decision rolls back / expires past 100 ms AFTER the caller already
+/// timed out, the forced escalation retry MUST check cancellation on entry and before publishing
+/// so ZERO late tasks or open bookmarks are created.
+#[test]
+fn held_tool_call_rollback_escalation_does_not_publish_task_after_timeout() {
+    struct InboxRollbackHandler {
+        wf: Arc<tamma_workflows::service::Workflows>,
+        row: WorkflowRow,
+    }
+    impl tamma_providers::driver::ApprovalHandler for InboxRollbackHandler {
+        fn decide(
+            &self,
+            _req: &tamma_providers::driver::ApprovalRequest,
+        ) -> tamma_providers::driver::ApprovalDecision {
+            tamma_providers::driver::ApprovalDecision::deny("unused")
+        }
+
+        fn decide_outside_allowlist_with_gate_ctx(
+            &self,
+            _req: &tamma_providers::driver::ApprovalRequest,
+            violation: &tamma_providers::tool_allowlist::AllowlistViolation,
+            gate: &tamma_providers::driver::ApprovalGate,
+            gate_ctx: &tamma_providers::tool_allowlist::AllowlistGateContext,
+        ) -> (tamma_providers::driver::ApprovalDecision, bool) {
+            let call = HeldToolCall {
+                step: "plan",
+                tool_call: &violation.tool_name,
+                action_key: "fs.read",
+                level: Some(0), // normally auto-approved, falls back to escalation on expiry
+                hard_refusal: None,
+                role_denied: None,
+                title: "Read file?",
+                card: None,
+                started_at: Some(gate_ctx.started_at),
+                deadline: Some(gate_ctx.deadline),
+                decision_key: Some(gate.decision_key()),
+            };
+            match self.wf.authorize_held_tool_call_with_commit(
+                Some(&self.row),
+                &call,
+                || gate.is_timed_out(),
+                || gate.try_claim_worker(),
+            ) {
+                Ok(HeldToolDecision::Allow { .. }) => {
+                    (tamma_providers::driver::ApprovalDecision::AllowOnce, false)
+                }
+                Ok(HeldToolDecision::Deny { reason, .. }) => (
+                    tamma_providers::driver::ApprovalDecision::deny(reason),
+                    false,
+                ),
+                Err(e) => (
+                    tamma_providers::driver::ApprovalDecision::deny(format!("{e}")),
+                    false,
+                ),
+            }
+        }
+    }
+
+    let h = Harness::new();
+    let wf = Arc::new(h.open());
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let row = start_running_workflow(&h, &wf);
+    // Delay Phase 1 commit 350 ms (> 100 ms rules deadline AND > 80 ms caller approval timeout).
+    wf.push_commit_delay_for_tests(std::time::Duration::from_millis(350));
+
+    let exec = tamma_providers::driver::TurnExecutionContext::default()
+        .with_approval_timeout(std::time::Duration::from_millis(80))
+        .with_approvals(Arc::new(InboxRollbackHandler {
+            wf: Arc::clone(&wf),
+            row: row.clone(),
+        }));
+    let req = tamma_providers::driver::ApprovalRequest {
+        request_id: "r-rollback-no-task".into(),
+        tool_name: "Read".into(),
+        input: json!({"file_path": "notes.txt"}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
+    };
+    let violation = tamma_providers::tool_allowlist::AllowlistViolation {
+        tool_name: "Read".into(),
+        category: tamma_providers::tool_allowlist::ToolCategory::Read,
+        allowed_tools: vec![],
+    };
+
+    let decision = exec.decide_outside_allowlist(&req, &violation);
+    assert!(
+        !decision.is_allow(),
+        "timed-out rollback must return Deny: {decision:?}"
+    );
+    // Wait until the background worker finishes after the 350 ms commit delay, then verify ZERO
+    // escalation tasks or action bookmarks were published behind the timed-out caller.
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    wf.flush();
+    let inbox = wf
+        .task_inbox(json!({"workflow_id": row.workflow_id}))
+        .unwrap();
+    let tasks: Vec<_> = inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["action_key"] == "fs.read")
+        .collect();
+    assert!(
+        tasks.is_empty(),
+        "rollback escalation after timeout must NOT publish any task: {tasks:?}"
+    );
+    let bms = wf
+        .workflow_bookmarks(json!({"workflow_id": row.workflow_id}))
+        .unwrap();
+    let action_bms: Vec<_> = bms["bookmarks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|bm| bm["gate"] == "action")
+        .collect();
+    assert!(
+        action_bms.is_empty(),
+        "rollback escalation after timeout must NOT open any action bookmark: {action_bms:?}"
+    );
 }

@@ -2444,9 +2444,13 @@ impl tamma_providers::driver::ApprovalHandler for BrainStepApprovals {
         &self,
         request: &ApprovalRequest,
         gate: &tamma_providers::driver::ApprovalGate,
+        deadline: std::time::Instant,
     ) -> Option<(ApprovalDecision, bool)> {
         let w = self.workflows.upgrade()?;
-        match w.lookup_held_tool_decision(gate.decision_key()).ok()? {
+        match w
+            .lookup_held_tool_decision_until(gate.decision_key(), deadline)
+            .ok()?
+        {
             Some(tamma_workflows::engine::HeldToolDecision::Allow { .. }) => {
                 let decision = match tamma_providers::shell_git_guard::check_request(
                     self.scope.as_deref(),

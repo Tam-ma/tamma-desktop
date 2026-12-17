@@ -12569,8 +12569,7 @@ fn walk_single_root_for_sensitive_files(
         for entry in entries.flatten() {
             local_entries += 1;
             let over_count = prior_entries.saturating_add(local_entries) > entry_cap;
-            let timed_out =
-                (local_entries & 255) == 0 && std::time::Instant::now() >= walk_deadline;
+            let timed_out = (local_entries & 63) == 0 && std::time::Instant::now() >= walk_deadline;
             if over_count || timed_out {
                 outcome = TreeWalkOutcome::OverBudget;
                 break 'bfs;

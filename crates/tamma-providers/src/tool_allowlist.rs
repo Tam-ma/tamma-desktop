@@ -308,8 +308,9 @@ fn classify_by_tool(set: Option<ToolSet>, name: &str, input: &serde_json::Value)
 pub const GATE_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Maximum recursive-walk budget allowed on a single allowlist gate pass so classification,
-/// matcher walks, git checks, and audit persistence complete within [`GATE_BUDGET`].
-pub const GATE_WALK_CAP: std::time::Duration = std::time::Duration::from_millis(25);
+/// matcher walks, git checks, and audit persistence complete within [`GATE_BUDGET`] even on
+/// slower Windows filesystems.
+pub const GATE_WALK_CAP: std::time::Duration = std::time::Duration::from_millis(15);
 
 /// Shared timing and pre-classification state threaded from [`decide`] entry into the approval
 /// handler so classification runs at most once under a single 100 ms deadline.
@@ -331,11 +332,11 @@ impl AllowlistGateContext {
         }
     }
 
-    /// Absolute walk deadline derived from [`Self::deadline`] (reserving 45 ms headroom for
+    /// Absolute walk deadline derived from [`Self::deadline`] (reserving 65 ms headroom for
     /// git checks, rules evaluation, and SQLite audit commit).
     pub fn walk_deadline(&self) -> std::time::Instant {
         self.deadline
-            .checked_sub(std::time::Duration::from_millis(45))
+            .checked_sub(std::time::Duration::from_millis(65))
             .unwrap_or(self.started_at)
     }
 

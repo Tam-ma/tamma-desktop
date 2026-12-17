@@ -225,10 +225,13 @@ async fn lite_plan_directive_selects_codex_only_account_end_to_end() {
                     seen_tools: Arc::clone(&seen_tools),
                 }),
                 clock: Arc::new(tamma_providers::clock::SystemClock),
-                ambient: AmbientEnv::Fixed(vec![(
-                    "HOME".into(),
-                    dir.path().to_string_lossy().into_owned(),
-                )]),
+                ambient: AmbientEnv::Fixed(vec![
+                    ("HOME".into(), dir.path().to_string_lossy().into_owned()),
+                    (
+                        "USERPROFILE".into(),
+                        dir.path().to_string_lossy().into_owned(),
+                    ),
+                ]),
                 default_mcp_servers: Vec::new(),
                 secrets: None,
                 env_secrets: Arc::new(tamma_providers::env_secrets::NoKeychain),
@@ -955,7 +958,11 @@ async fn driver_to_decision_on_15k_file_repo_stays_under_100ms_from_gate_entry()
         let mut samples = Vec::with_capacity(ROUNDS);
         for _ in 0..ROUNDS {
             let t0 = Instant::now();
-            let _dec = tool_allowlist::decide(&exec, Some(&read_only), Some(&repo_root), req);
+            let dec = tool_allowlist::decide(&exec, Some(&read_only), Some(&repo_root), req);
+            assert!(
+                !dec.is_allow(),
+                "15k-file [{label}] must fail closed / deny rather than auto-approve: {dec:?}"
+            );
             samples.push(t0.elapsed().as_secs_f64() * 1000.0);
         }
         samples.sort_by(|a, b| a.total_cmp(b));

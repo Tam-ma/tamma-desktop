@@ -2543,6 +2543,35 @@ fn acp_custom_launch_config_disables_enforcement_and_fails_closed() {
                     "symlink inside ~/.kimi-code/bin pointing to unrelated /usr/bin/true must NOT claim enforcement"
                 );
             }
+
+            // Case F (R5-P1): Redirecting the entire install directory (`~/.kimi-code/bin` or
+            // `~/.kimi-code`) via a parent-dir symlink into a workspace folder MUST NOT make a
+            // workspace binary trusted!
+            {
+                let f_f = fixture("acpRegistry:kimi-code", json!({}), AccountHome::Isolated);
+                let repo_bin = f_f.work.join("repo-bin");
+                let repo_kimi = repo_bin.join("kimi");
+                write_native_stub(&repo_kimi);
+
+                let kimi_bin_dir = f_f._tmp.path().join(".kimi-code").join("bin");
+                std::fs::remove_dir_all(&kimi_bin_dir).unwrap();
+                std::os::unix::fs::symlink(&repo_bin, &kimi_bin_dir).unwrap();
+                assert!(
+                    !drv.capabilities(&f_f.ctx).enforces_tool_allowlist,
+                    "redirected ~/.kimi-code/bin -> workspace/repo-bin must NOT claim enforcement"
+                );
+
+                // Also test redirecting `~/.kimi-code` itself.
+                let kimi_root_dir = f_f._tmp.path().join(".kimi-code");
+                std::fs::remove_dir_all(&kimi_root_dir).unwrap();
+                let fake_kimi_root = f_f.work.join("fake-kimi-root");
+                write_native_stub(&fake_kimi_root.join("bin").join("kimi"));
+                std::os::unix::fs::symlink(&fake_kimi_root, &kimi_root_dir).unwrap();
+                assert!(
+                    !drv.capabilities(&f_f.ctx).enforces_tool_allowlist,
+                    "redirected ~/.kimi-code -> workspace/fake-kimi-root must NOT claim enforcement"
+                );
+            }
         }
 
         // Case E (R4-P1): Unresolved Antigravity default (no `agy`/`antigravity-acp` found on PATH)
@@ -3008,6 +3037,99 @@ fn opencode_serve_bridge_reused_server_requires_confirmed_ask_policy_and_fails_c
         assert!(
             !saw_reply.load(std::sync::atomic::Ordering::SeqCst),
             "must never answer a permission prompt belonging to a different session"
+        );
+    }
+
+    // 8) R5-P0: Conflicting session IDs in the same frame (outer `old-A` + nested `other-B` on
+    //    confirmation, OR outer `old-A` + nested `other-C` on `permission.asked`) MUST fail
+    //    closed before sending any prompt or approval reply!
+    {
+        // 8a) Confirmation frame carries outer `old-A` and nested `properties.sessionID = other-B`.
+        let saw_prompt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_prompt_c = saw_prompt.clone();
+        let connector = Arc::new(OpenCodeConnector {
+            launches: Arc::new(Mutex::new(Vec::new())),
+            script: Mutex::new(Some(script(move |a| {
+                let _start = a.recv();
+                a.emit(json!({"type": "session.created", "sessionID": "old-A"}));
+                a.emit(json!({
+                    "type": "permission.policy",
+                    "sessionID": "old-A",
+                    "properties": {
+                        "sessionID": "other-B",
+                        "effective": { "*": "ask" }
+                    }
+                }));
+                if a.try_recv(Duration::from_millis(120))
+                    .is_some_and(|f| f["type"] == "prompt" || f.get("text").is_some())
+                {
+                    saw_prompt_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }))),
+        });
+        let driver = ExtraHarnessDriver::new(ExtraHarness::OpenCode)
+            .with_connector(connector)
+            .with_limits(SessionLimits {
+                turn_timeout: WAIT,
+                cancel_grace: Duration::from_millis(500),
+                exit_grace: Duration::from_millis(500),
+            });
+        let err = driver.run_turn_streaming(&f.ctx, &req, &exec).expect_err(
+            "conflicting outer/nested sessionID on policy confirmation must fail closed",
+        );
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+        assert!(
+            !saw_prompt.load(std::sync::atomic::Ordering::SeqCst),
+            "prompt must NEVER be sent when confirmation has conflicting session IDs"
+        );
+
+        // 8b) Valid confirmation for `old-A`, then `permission.asked` carries outer `old-A` and
+        //     nested `properties.sessionID = other-C`.
+        let saw_reply = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_reply_c = saw_reply.clone();
+        let connector2 = Arc::new(OpenCodeConnector {
+            launches: Arc::new(Mutex::new(Vec::new())),
+            script: Mutex::new(Some(script(move |a| {
+                let _start = a.recv();
+                a.emit(json!({"type": "session.created", "sessionID": "old-A"}));
+                a.emit(json!({
+                    "type": "permission.policy",
+                    "sessionID": "old-A",
+                    "effective": { "*": "ask" }
+                }));
+                let prompt = a.recv();
+                assert_eq!(prompt["type"], "prompt");
+                a.emit(json!({
+                    "type": "permission.asked",
+                    "sessionID": "old-A",
+                    "properties": {
+                        "id": "request-C",
+                        "sessionID": "other-C",
+                        "permission": "read",
+                        "patterns": ["src/lib.rs"]
+                    }
+                }));
+                if a.try_recv(Duration::from_millis(120))
+                    .is_some_and(|f| f["type"] == "permission.reply")
+                {
+                    saw_reply_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }))),
+        });
+        let driver2 = ExtraHarnessDriver::new(ExtraHarness::OpenCode)
+            .with_connector(connector2)
+            .with_limits(SessionLimits {
+                turn_timeout: WAIT,
+                cancel_grace: Duration::from_millis(500),
+                exit_grace: Duration::from_millis(500),
+            });
+        let err2 = driver2
+            .run_turn_streaming(&f.ctx, &req, &exec)
+            .expect_err("conflicting outer/nested sessionID on permission.asked must fail closed");
+        assert_eq!(err2.kind, ErrorKind::Unsupported);
+        assert!(
+            !saw_reply.load(std::sync::atomic::Ordering::SeqCst),
+            "permission.reply must NEVER be sent when permission.asked has conflicting session IDs"
         );
     }
 }

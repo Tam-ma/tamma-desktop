@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 18;
+pub const SCHEMA_VERSION: i64 = 19;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -720,6 +720,24 @@ fn migrate_18(tx: &rusqlite::Transaction<'_>, now: &str) -> Result<()> {
     Ok(())
 }
 
+/// Schema 19: indexed durable state table for held out-of-allowlist tool decisions so bounded
+/// recovery reads O(1) by `decision_key` on a separate read connection and never confuses an
+/// uncommitted or expired provisional decision with `proceed`.
+fn migrate_19(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS held_tool_decisions (
+             decision_key TEXT PRIMARY KEY,
+             state TEXT NOT NULL CHECK (state IN ('provisional', 'proceed', 'refuse', 'expired', 'escalated')),
+             decider TEXT NOT NULL,
+             reason TEXT,
+             decision_ms INTEGER NOT NULL,
+             deadline_exceeded INTEGER NOT NULL DEFAULT 0,
+             updated_at TEXT NOT NULL
+         );",
+    )?;
+    Ok(())
+}
+
 const MIGRATIONS: &[(i64, Migration)] = &[
     (1, migrate_1),
     (2, migrate_2),
@@ -739,6 +757,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (16, migrate_16),
     (17, migrate_17),
     (18, migrate_18),
+    (19, migrate_19),
 ];
 
 /// Opens (creating if needed) and migrates the database.
@@ -759,7 +778,7 @@ pub fn open(path: &Path, now: &str) -> Result<Connection> {
     )?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "synchronous", "FULL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     let version = stored_version(&conn)?;
     refuse_newer(version)?;
@@ -777,6 +796,17 @@ pub fn open(path: &Path, now: &str) -> Result<Connection> {
         }
         tx.commit()?;
     }
+    Ok(conn)
+}
+
+/// Opens a separate read-only WAL connection for bounded O(1) recovery lookups that must never
+/// contend with the writer connection's mutex during a stalled commit.
+pub fn open_readonly(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(25))?;
     Ok(conn)
 }
 

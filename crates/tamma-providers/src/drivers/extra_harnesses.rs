@@ -544,6 +544,47 @@ impl OpenCodeCodec {
     }
 }
 
+/// Recursively collects every distinct non-empty `sessionID` / `sessionId` / `session_id` value
+/// appearing anywhere in an OpenCode JSON frame. Returns `Err` on malformed (empty or non-string)
+/// session id fields so restricted turns never act on conflicting or spoofed envelopes.
+fn collect_frame_session_ids(v: &Value) -> Result<Vec<String>, String> {
+    fn walk(v: &Value, out: &mut Vec<String>) -> Result<(), String> {
+        match v {
+            Value::Object(map) => {
+                for (k, val) in map {
+                    if matches!(k.as_str(), "sessionID" | "sessionId" | "session_id") {
+                        match val {
+                            Value::String(s) if !s.is_empty() => {
+                                if !out.iter().any(|existing| existing == s) {
+                                    out.push(s.clone());
+                                }
+                            }
+                            Value::Null => {}
+                            _ => {
+                                return Err(format!(
+                                    "malformed `{k}` value in OpenCode frame: {val}"
+                                ));
+                            }
+                        }
+                    } else {
+                        walk(val, out)?;
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, out)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(v, &mut out)?;
+    Ok(out)
+}
+
 impl Codec for OpenCodeCodec {
     fn interactive(&self) -> bool {
         self.interactive
@@ -557,12 +598,31 @@ impl Codec for OpenCodeCodec {
         let mut out = Vec::new();
         let kind = s_at(&v, "/type").unwrap_or_default().to_owned();
         let props = v.get("properties").cloned().unwrap_or(Value::Null);
-        let frame_session = s_at(&v, "/sessionID")
-            .or_else(|| s_at(&props, "/sessionID"))
-            .or_else(|| s_at(&v, "/part/sessionID"))
-            .or_else(|| s_at(&props, "/part/sessionID"))
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let frame_session = if self.require_permission_policy {
+            let sids = match collect_frame_session_ids(&v) {
+                Ok(sids) => sids,
+                Err(msg) => {
+                    out.push(Inbound::Done(Err(ProviderError::unsupported(format!(
+                        "OpenCode serve_bridge sent `{kind}` with {msg}; failing closed"
+                    )))));
+                    return out;
+                }
+            };
+            if sids.len() > 1 {
+                out.push(Inbound::Done(Err(ProviderError::unsupported(format!(
+                    "OpenCode serve_bridge sent `{kind}` with conflicting sessionIDs {sids:?}; failing closed"
+                )))));
+                return out;
+            }
+            sids.into_iter().next()
+        } else {
+            s_at(&v, "/sessionID")
+                .or_else(|| s_at(&props, "/sessionID"))
+                .or_else(|| s_at(&v, "/part/sessionID"))
+                .or_else(|| s_at(&props, "/part/sessionID"))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
         if self.require_permission_policy {
             let bound = self
                 .session

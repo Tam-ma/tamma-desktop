@@ -1360,12 +1360,14 @@ pub trait ApprovalHandler: Send + Sync {
     /// inside its commit transaction, yet did not deliver its return value over the in-memory
     /// channel within `worker_commit_grace` (e.g. thread panic, drop, or post-commit stall).
     ///
-    /// Workflow-backed handlers read the committed terminal `DECISION.AUDIT.MADE` row keyed by
-    /// `gate.decision_key()` so caller and durable audit log agree without blocking indefinitely.
+    /// Workflow-backed handlers read the committed terminal decision keyed by
+    /// `gate.decision_key()` on a dedicated read connection bounded by `deadline`, so caller and
+    /// durable audit log agree without ever blocking past `deadline`.
     fn recover_committed_decision(
         &self,
         _req: &ApprovalRequest,
         _gate: &ApprovalGate,
+        _deadline: Instant,
     ) -> Option<(ApprovalDecision, bool)> {
         None
     }
@@ -2127,34 +2129,44 @@ impl TurnExecutionContext {
         });
         let (decision, may_change) = match rx.recv_timeout(self.approval_timeout) {
             Ok(res) => res,
-            Err(_) => {
+            Err(recv_err) => {
                 if gate.try_claim_timeout() {
                     // Caller won the atomic terminal transition: the worker can never commit
-                    // `Proceed`. Wait briefly so it observes timeout and closes its bookmark.
-                    let _ = rx.recv_timeout(Duration::from_millis(250));
+                    // `Proceed`. Wait briefly (bounded by min(approval_timeout, 60 ms)) when the
+                    // channel is still connected so a fast worker observes timeout and closes its
+                    // bookmark without holding the caller for an unbounded interval.
+                    if matches!(recv_err, mpsc::RecvTimeoutError::Timeout) {
+                        let cleanup_wait = self.approval_timeout.min(Duration::from_millis(60));
+                        let _ = rx.recv_timeout(cleanup_wait);
+                    }
                     drop(handle);
                     (ApprovalDecision::deny("approval timed out"), false)
                 } else {
-                    // Worker already claimed `WORKER_WON` inside its commit transaction. Wait up
-                    // to `worker_commit_grace` for its direct channel hand-off (which arrives
-                    // immediately before outbox event delivery); if the worker panicked, dropped
-                    // the channel, or stalled, recover the durable committed decision in bounded
-                    // time so the caller NEVER blocks indefinitely while keeping single-winner.
+                    // Worker already claimed `WORKER_WON`. Coordinate the remaining wait and
+                    // durable SQLite recovery under ONE absolute deadline so recovery (including
+                    // lock acquisition and query) is strictly bounded and never blocks on a
+                    // stalled writer connection.
+                    let grace_deadline = Instant::now() + self.worker_commit_grace;
+                    let recover_deadline = grace_deadline + Duration::from_millis(250);
                     let res = match rx.recv_timeout(self.worker_commit_grace) {
                         Ok(res) => res,
                         Err(_) => {
-                            let recover_deadline = Instant::now() + Duration::from_millis(250);
                             let mut recovered = None;
                             loop {
-                                if let Some(found) = handler.recover_committed_decision(req, &gate)
+                                if let Some(found) =
+                                    handler.recover_committed_decision(req, &gate, recover_deadline)
                                 {
                                     recovered = Some(found);
                                     break;
                                 }
-                                if Instant::now() >= recover_deadline {
+                                let now = Instant::now();
+                                if now >= recover_deadline {
                                     break;
                                 }
-                                std::thread::sleep(Duration::from_millis(15));
+                                let sleep_for = recover_deadline
+                                    .saturating_duration_since(now)
+                                    .min(Duration::from_millis(15));
+                                std::thread::sleep(sleep_for);
                             }
                             recovered.unwrap_or_else(|| {
                                 (

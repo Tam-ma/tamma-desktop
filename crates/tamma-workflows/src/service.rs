@@ -286,12 +286,19 @@ pub(crate) type WakeTargets = (Option<String>, Option<String>);
 /// The database and its ordered outbox share a lifetime, including for background writes.
 pub(crate) struct WorkflowStore {
     conn: Mutex<Connection>,
+    /// Dedicated read-only WAL connection so bounded durable recovery lookups never block on
+    /// `conn` while a committing worker holds the write mutex.
+    read_conn: Mutex<Connection>,
     sink: EventSink,
     flush_lock: Mutex<()>,
     /// Coalescing flags for off-path background outbox flushing (used on the approval commit path
     /// so a slow/blocked event sink can never stall returning a committed decision to the caller).
     flush_requested: std::sync::atomic::AtomicBool,
     flush_active: std::sync::atomic::AtomicBool,
+    /// Test-only (`test-fixtures`): optional delay injected around `tx.commit()` while holding
+    /// `conn` to deterministically test slow SQLite commits and bounded recovery.
+    #[cfg(feature = "test-fixtures")]
+    commit_delay_for_tests: Mutex<std::collections::VecDeque<Duration>>,
 }
 
 /// Outcome of a transaction body that can explicitly roll back without treating rollback as a
@@ -429,16 +436,21 @@ impl Workflows {
         std::fs::create_dir_all(&cfg.dir)
             .map_err(|e| WorkflowError::internal(format!("creating workflow dir: {e}")))?;
         let now = rfc3339_ms(cfg.clock.now_ms());
-        let conn = crate::db::open(&cfg.dir.join("workflows.sqlite"), &now)?;
+        let db_path = cfg.dir.join("workflows.sqlite");
+        let conn = crate::db::open(&db_path, &now)?;
+        let read_conn = crate::db::open_readonly(&db_path)?;
         crate::orc::begin_boot(&conn)?;
         crate::policy::drop_custom_levels(&conn, &now)?;
         let svc = Workflows(Arc::new(WorkflowState {
             store: Arc::new(WorkflowStore {
                 conn: Mutex::new(conn),
+                read_conn: Mutex::new(read_conn),
                 sink,
                 flush_lock: Mutex::new(()),
                 flush_requested: std::sync::atomic::AtomicBool::new(false),
                 flush_active: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "test-fixtures")]
+                commit_delay_for_tests: Mutex::new(std::collections::VecDeque::new()),
             }),
             cfg,
             driving: Mutex::new(HashMap::new()),
@@ -907,6 +919,23 @@ impl Workflows {
         Ok(outcome)
     }
 
+    /// Runs a read-only query on the dedicated WAL `read_conn`, bounding lock acquisition by
+    /// `deadline` so recovery NEVER waits on a stalled writer holding `self.store.conn`.
+    pub(crate) fn read_bounded<T>(
+        &self,
+        deadline: std::time::Instant,
+        f: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<Option<T>> {
+        self.store.read_bounded(deadline, f)
+    }
+
+    /// Test-only: queues a synthetic delay applied during the next `tx_commit_or_rollback_no_flush`
+    /// commit (while holding the write connection mutex) to simulate slow SQLite commits.
+    #[cfg(feature = "test-fixtures")]
+    pub fn push_commit_delay_for_tests(&self, delay: Duration) {
+        lock(&self.store.commit_delay_for_tests).push_back(delay);
+    }
+
     /// Delivers committed outbox events to the sink in commit order. Returns how many were
     /// delivered; stops at the first sink failure (retried on the next flush).
     pub fn flush(&self) -> usize {
@@ -935,12 +964,37 @@ impl WorkflowStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match f(&tx)? {
             TxOutcome::Commit(out) => {
+                #[cfg(feature = "test-fixtures")]
+                let injected_delay = lock(&self.commit_delay_for_tests).pop_front();
                 tx.commit()?;
+                #[cfg(feature = "test-fixtures")]
+                if let Some(d) = injected_delay {
+                    std::thread::sleep(d);
+                }
                 Ok(TxOutcome::Commit(out))
             }
             TxOutcome::Rollback(out) => {
                 tx.rollback()?;
                 Ok(TxOutcome::Rollback(out))
+            }
+        }
+    }
+
+    pub(crate) fn read_bounded<T>(
+        &self,
+        deadline: std::time::Instant,
+        f: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<Option<T>> {
+        loop {
+            match self.read_conn.try_lock() {
+                Ok(conn) => return f(&conn).map(Some),
+                Err(std::sync::TryLockError::Poisoned(p)) => return f(&p.into_inner()).map(Some),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
             }
         }
     }

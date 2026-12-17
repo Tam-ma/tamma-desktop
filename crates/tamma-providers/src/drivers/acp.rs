@@ -676,23 +676,22 @@ fn is_native_or_official_executable(canon: &Path, allow_npm_pkg: Option<&str>) -
     false
 }
 
-/// Returns `true` only if `path` resides in a standard system or user-home installation directory
-/// (never `/tmp`, project workdirs, or arbitrary folders).
+/// Returns `true` only if `path` resides directly under a fixed standard system or user-home
+/// installation root (never `/tmp`, project workdirs, or symlink-redirected install dirs).
+///
+/// Trusted roots are fixed independently of symlinks inside `HOME` or system dirs: we NEVER
+/// canonicalize the trusted subdirectory itself, so symlinking `~/.kimi-code/bin` (or
+/// `~/.kimi-code`) to a workspace folder can never make that workspace trusted.
 fn is_in_trusted_install_dir(path: &Path, home: Option<&Path>) -> bool {
-    if !path.is_absolute() {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         return false;
     }
     let Some(parent) = path.parent() else {
         return false;
-    };
-    let check_under = |base: &Path| {
-        if parent.starts_with(base) {
-            return true;
-        }
-        if let (Ok(cp), Ok(cb)) = (parent.canonicalize(), base.canonicalize()) {
-            return cp.starts_with(cb);
-        }
-        false
     };
     #[cfg(unix)]
     {
@@ -706,7 +705,10 @@ fn is_in_trusted_install_dir(path: &Path, home: Option<&Path>) -> bool {
             "/nix/store",
             "/Applications",
         ];
-        if SYSTEM_PREFIXES.iter().any(|p| check_under(Path::new(p))) {
+        if SYSTEM_PREFIXES
+            .iter()
+            .any(|p| parent.starts_with(Path::new(p)))
+        {
             return true;
         }
     }
@@ -714,13 +716,28 @@ fn is_in_trusted_install_dir(path: &Path, home: Option<&Path>) -> bool {
     {
         for var in ["ProgramFiles", "ProgramFiles(x86)"] {
             if let Ok(base) = std::env::var(var) {
-                if check_under(Path::new(&base)) {
+                let raw_base = PathBuf::from(&base);
+                if parent.starts_with(&raw_base) {
                     return true;
+                }
+                if let Ok(canon_base) = raw_base.canonicalize() {
+                    if parent.starts_with(&canon_base) {
+                        return true;
+                    }
                 }
             }
         }
     }
     if let Some(h) = home {
+        if !h.is_absolute()
+            || h.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return false;
+        }
+        // Only canonicalize the `HOME` base itself (to normalize OS aliases like `/var` ->
+        // `/private/var` or Windows `\\?\`), NEVER any trusted install subdirectory under `HOME`.
+        let canon_home = h.canonicalize().ok();
         const HOME_SUBDIRS: &[&str] = &[
             ".kimi-code/bin",
             ".local/bin",
@@ -740,8 +757,15 @@ fn is_in_trusted_install_dir(path: &Path, home: Option<&Path>) -> bool {
             "AppData/Roaming/npm",
             "scoop/shims",
         ];
-        if HOME_SUBDIRS.iter().any(|sub| check_under(&h.join(sub))) {
-            return true;
+        for sub in HOME_SUBDIRS {
+            if parent.starts_with(h.join(sub)) {
+                return true;
+            }
+            if let Some(ch) = canon_home.as_ref() {
+                if parent.starts_with(ch.join(sub)) {
+                    return true;
+                }
+            }
         }
     }
     false

@@ -7349,55 +7349,66 @@ impl Workflows {
         self.read(|c| load_workflow(c, workflow_id))
     }
 
-    /// Reads a durably committed terminal held-tool decision (`outcome` in `"proceed"` |
-    /// `"refuse"`) from the workflow outbox by its per-gate `decision_key`, without touching
-    /// the event sink or outbox flush lock.
-    pub fn lookup_held_tool_decision(
+    /// Reads a durably committed terminal held-tool decision (`state` in `"proceed"` | `"refuse"` |
+    /// `"expired"`) from the indexed `held_tool_decisions` table using the dedicated read-only WAL
+    /// connection, strictly bounded by `deadline` (never blocking on the writer connection mutex
+    /// and never turning a `'provisional'` or `'escalated'` row into `Proceed`).
+    pub fn lookup_held_tool_decision_until(
         &self,
         decision_key: &str,
+        deadline: std::time::Instant,
     ) -> Result<Option<HeldToolDecision>> {
         if decision_key.is_empty() {
             return Ok(None);
         }
-        self.read(|c| {
-            let mut stmt = c.prepare_cached(
-                "SELECT payload FROM outbox WHERE event_type = ?1 ORDER BY id DESC",
-            )?;
-            let mut rows = stmt.query([crate::decision::DECISION_MADE_EVENT])?;
-            while let Some(row) = rows.next()? {
-                let raw: String = row.get(0)?;
-                let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-                    continue;
-                };
-                if val["outsideAllowlist"] != true
-                    || val["decisionKey"].as_str() != Some(decision_key)
-                {
-                    continue;
-                }
-                let decision_ms = val["decisionMs"].as_u64().unwrap_or(0);
-                let decider = match val["decider"].as_str() {
-                    Some("user") => "user",
-                    _ => "rules",
-                };
-                match val["outcome"].as_str() {
-                    Some("proceed") => {
-                        return Ok(Some(HeldToolDecision::Allow {
-                            decider,
-                            decision_ms,
-                        }));
-                    }
-                    Some("refuse") => {
-                        return Ok(Some(HeldToolDecision::Deny {
-                            decider,
-                            reason: "Denied by durable orchestrator decision.".to_owned(),
-                            decision_ms,
-                        }));
-                    }
-                    _ => {}
-                }
+        let found = self.read_bounded(deadline, |c| {
+            use rusqlite::OptionalExtension;
+            let row: Option<(String, String, Option<String>, i64)> = c
+                .prepare_cached(
+                    "SELECT state, decider, reason, decision_ms
+                     FROM held_tool_decisions
+                     WHERE decision_key = ?1",
+                )?
+                .query_row([decision_key], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .optional()?;
+            let Some((state, decider_raw, reason, ms_raw)) = row else {
+                return Ok(None);
+            };
+            let decision_ms = u64::try_from(ms_raw).unwrap_or(0);
+            let decider = match decider_raw.as_str() {
+                "user" => "user",
+                _ => "rules",
+            };
+            match state.as_str() {
+                "proceed" => Ok(Some(HeldToolDecision::Allow {
+                    decider,
+                    decision_ms,
+                })),
+                "refuse" | "expired" => Ok(Some(HeldToolDecision::Deny {
+                    decider,
+                    reason: reason
+                        .unwrap_or_else(|| "Denied by durable orchestrator decision.".to_owned()),
+                    decision_ms,
+                })),
+                // Provisional and escalated states are non-terminal: durable recovery MUST NEVER
+                // turn an unfinalized or expired provisional decision into Proceed.
+                _ => Ok(None),
             }
-            Ok(None)
-        })
+        })?;
+        Ok(found.flatten())
+    }
+
+    /// Convenience wrapper around [`Self::lookup_held_tool_decision_until`] with a 250 ms bound.
+    pub fn lookup_held_tool_decision(
+        &self,
+        decision_key: &str,
+    ) -> Result<Option<HeldToolDecision>> {
+        self.lookup_held_tool_decision_until(
+            decision_key,
+            std::time::Instant::now() + std::time::Duration::from_millis(250),
+        )
     }
 
     /// Decides a pre-execution tool call held outside a step's `allowed_tools` allowlist using
@@ -7461,6 +7472,41 @@ impl Workflows {
             Ok(())
         }
 
+        #[allow(clippy::too_many_arguments)]
+        fn upsert_held_tool_decision(
+            tx: &rusqlite::Transaction<'_>,
+            decision_key: &str,
+            state: &str,
+            decider: &str,
+            reason: Option<&str>,
+            decision_ms: u64,
+            deadline_exceeded: bool,
+            now: &str,
+        ) -> Result<()> {
+            tx.prepare_cached(
+                "INSERT INTO held_tool_decisions
+                     (decision_key, state, decider, reason, decision_ms, deadline_exceeded, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(decision_key) DO UPDATE SET
+                     state = excluded.state,
+                     decider = excluded.decider,
+                     reason = excluded.reason,
+                     decision_ms = excluded.decision_ms,
+                     deadline_exceeded = excluded.deadline_exceeded,
+                     updated_at = excluded.updated_at",
+            )?
+            .execute(params![
+                decision_key,
+                state,
+                decider,
+                reason,
+                i64::try_from(decision_ms).unwrap_or(i64::MAX),
+                i64::from(deadline_exceeded),
+                now,
+            ])?;
+            Ok(())
+        }
+
         let started = call.started_at.unwrap_or_else(std::time::Instant::now);
         if cancelled() {
             return Ok(HeldToolDecision::Deny {
@@ -7472,6 +7518,11 @@ impl Workflows {
 
         let now = self.now();
         let stage_id = new_id();
+        let decision_key_owned = call
+            .decision_key
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(new_id);
         let project_id = workflow
             .map(|wf| wf.project_id.as_str())
             .filter(|p| !p.is_empty())
@@ -7482,10 +7533,10 @@ impl Workflows {
             .unwrap_or("standalone")
             .to_owned();
 
-        // Single atomic transaction: evaluate rules, emit `DECISION.AUDIT.MADE`, verify the
-        // 100 ms deadline AFTER audit prep & write, stamp commit-time `decisionMs`, and
-        // roll back any automated `Proceed` that crossed the deadline so it escalates/denies.
+        // Atomic rules evaluation + provisional-to-terminal state transitions so the 100 ms
+        // deadline remains authoritative THROUGH `tx.commit()` and final hand-off.
         enum RulesStep {
+            ProvisionalAuto(Box<crate::decision::AuditEvent>),
             Allow(u64),
             Deny {
                 reason: String,
@@ -7505,6 +7556,11 @@ impl Workflows {
         let run_rules_tx =
             |forced_deadline_exceeded: bool| -> Result<TxOutcome<RulesStep, RulesRollback>> {
                 self.tx_commit_or_rollback_deferred_flush(|tx| {
+                    if cancelled() {
+                        return Ok(TxOutcome::Rollback(RulesRollback::CancelledOrTimedOut(
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        )));
+                    }
                     if let Some(wf) = workflow {
                         let current = load_workflow(tx, &wf.workflow_id)?;
                         if current.status != "running" || current.generation != wf.generation {
@@ -7557,10 +7613,6 @@ impl Workflows {
                         DecisionModule::with_rules(resolved.dial).decide_with_audit(&decision_req);
                     let deadline_exceeded = forced_deadline_exceeded
                         || call.deadline.is_some_and(|d| std::time::Instant::now() > d);
-                    // Effective rules decision: hard refusals, role denials, and policy `Denied`
-                    // always win; if the 100 ms deadline expired before committing, NEVER
-                    // auto-approve — downgrade `Automated` to `Human` (escalate to inbox if present,
-                    // else fail closed).
                     let effective_decision =
                         if call.hard_refusal.is_some() || call.role_denied.is_some() {
                             Decision::Denied
@@ -7600,6 +7652,40 @@ impl Workflows {
 
                     let initial_decision_ms =
                         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+                    // Phase 1 for deadline-bounded automated rules decisions: commit a
+                    // `'provisional'` row ONLY (never `'proceed'` and never claiming
+                    // `ApprovalGate` yet). After `tx.commit()` returns, the outer code measures
+                    // real post-commit elapsed time and either finalizes `'proceed'` (<= 100 ms)
+                    // or marks `'expired'` and escalates/denies.
+                    if call.hard_refusal.is_none()
+                        && call.role_denied.is_none()
+                        && effective_decision == Decision::Automated
+                        && call.deadline.is_some()
+                    {
+                        upsert_held_tool_decision(
+                            tx,
+                            &decision_key_owned,
+                            "provisional",
+                            "rules",
+                            None,
+                            initial_decision_ms,
+                            false,
+                            &now,
+                        )?;
+                        if call.deadline.is_some_and(|d| std::time::Instant::now() > d) {
+                            return Ok(TxOutcome::Rollback(RulesRollback::DeadlineExpired));
+                        }
+                        if cancelled() {
+                            return Ok(TxOutcome::Rollback(RulesRollback::CancelledOrTimedOut(
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            )));
+                        }
+                        return Ok(TxOutcome::Commit(RulesStep::ProvisionalAuto(Box::new(
+                            audit,
+                        ))));
+                    }
+
                     let mut extra = vec![
                         ("step", json!(call.step)),
                         ("toolCall", json!(call.tool_call)),
@@ -7612,15 +7698,11 @@ impl Workflows {
                         audit.outcome,
                         DecisionOutcome::Proceed | DecisionOutcome::Refuse
                     ) {
-                        if let Some(k) = call.decision_key {
-                            extra.push(("decisionKey", json!(k)));
-                        }
+                        extra.push(("decisionKey", json!(&decision_key_owned)));
                     }
 
                     let event_key = emit_decision_audit_with_extra_keyed(tx, &audit, &extra)?;
 
-                    // Measure commit-time `decisionMs` AFTER audit prep and insert, and enforce the
-                    // 100 ms deadline over the whole terminal transaction.
                     let mut commit_decision_ms =
                         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -7628,20 +7710,21 @@ impl Workflows {
                         && call.role_denied.is_none()
                         && effective_decision == Decision::Automated
                     {
-                        if call.deadline.is_some_and(|d| std::time::Instant::now() > d) {
-                            return Ok(TxOutcome::Rollback(RulesRollback::DeadlineExpired));
-                        }
                         if commit_decision_ms != initial_decision_ms {
                             update_outbox_decision_ms(tx, event_key, commit_decision_ms)?;
                             commit_decision_ms =
                                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                         }
-                        if call.deadline.is_some_and(|d| std::time::Instant::now() > d) {
-                            return Ok(TxOutcome::Rollback(RulesRollback::DeadlineExpired));
-                        }
-                        // Coordinate automated approvals through the exact same atomic terminal claim
-                        // as escalated approvals right before `tx.commit()` so a timed-out caller and
-                        // the durable audit log can NEVER disagree.
+                        upsert_held_tool_decision(
+                            tx,
+                            &decision_key_owned,
+                            "proceed",
+                            "rules",
+                            None,
+                            commit_decision_ms,
+                            false,
+                            &now,
+                        )?;
                         if cancelled() || !try_claim_commit() {
                             return Ok(TxOutcome::Rollback(RulesRollback::CancelledOrTimedOut(
                                 commit_decision_ms,
@@ -7654,6 +7737,16 @@ impl Workflows {
                         if commit_decision_ms != initial_decision_ms {
                             update_outbox_decision_ms(tx, event_key, commit_decision_ms)?;
                         }
+                        upsert_held_tool_decision(
+                            tx,
+                            &decision_key_owned,
+                            "refuse",
+                            "rules",
+                            Some(reason),
+                            commit_decision_ms,
+                            deadline_exceeded,
+                            &now,
+                        )?;
                         return Ok(TxOutcome::Commit(RulesStep::Deny {
                             reason: reason.to_owned(),
                             decision_ms: commit_decision_ms,
@@ -7666,12 +7759,23 @@ impl Workflows {
                             if commit_decision_ms != initial_decision_ms {
                                 update_outbox_decision_ms(tx, event_key, commit_decision_ms)?;
                             }
-                            Ok(TxOutcome::Commit(RulesStep::Deny {
-                                reason: format!(
-                                    "Orchestrator denied '{}' ({}): disabled by project policy. \
+                            let reason = format!(
+                                "Orchestrator denied '{}' ({}): disabled by project policy. \
                                  Continue without using it.",
-                                    call.tool_call, call.action_key,
-                                ),
+                                call.tool_call, call.action_key,
+                            );
+                            upsert_held_tool_decision(
+                                tx,
+                                &decision_key_owned,
+                                "refuse",
+                                "rules",
+                                Some(&reason),
+                                commit_decision_ms,
+                                deadline_exceeded,
+                                &now,
+                            )?;
+                            Ok(TxOutcome::Commit(RulesStep::Deny {
+                                reason,
                                 decision_ms: commit_decision_ms,
                             }))
                         }
@@ -7682,27 +7786,48 @@ impl Workflows {
                                 }
                                 let reason = if deadline_exceeded {
                                     format!(
-                                    "Orchestrator denied '{}' ({}): rules decision exceeded 100 ms \
-                                     deadline ({commit_decision_ms} ms) and no workflow inbox is \
-                                     attached to ask the person. Continue without using it.",
-                                    call.tool_call, call.action_key,
-                                )
+                                        "Orchestrator denied '{}' ({}): rules decision exceeded 100 ms \
+                                         deadline ({commit_decision_ms} ms) and no workflow inbox is \
+                                         attached to ask the person. Continue without using it.",
+                                        call.tool_call, call.action_key,
+                                    )
                                 } else {
                                     format!(
                                         "Orchestrator denied '{}' ({}): action level {} exceeds \
-                                     automation dial {} and no workflow inbox is attached to ask \
-                                     the person. Continue without using it.",
+                                         automation dial {} and no workflow inbox is attached to ask \
+                                         the person. Continue without using it.",
                                         call.tool_call,
                                         call.action_key,
                                         resolved.min_autonomy,
                                         resolved.dial,
                                     )
                                 };
+                                upsert_held_tool_decision(
+                                    tx,
+                                    &decision_key_owned,
+                                    if deadline_exceeded {
+                                        "expired"
+                                    } else {
+                                        "refuse"
+                                    },
+                                    "rules",
+                                    Some(&reason),
+                                    commit_decision_ms,
+                                    deadline_exceeded,
+                                    &now,
+                                )?;
                                 return Ok(TxOutcome::Commit(RulesStep::Deny {
                                     reason,
                                     decision_ms: commit_decision_ms,
                                 }));
                             };
+                            // Re-check cancellation right before publishing a bookmark or task so
+                            // a timed-out caller NEVER gets a late escalation task opened.
+                            if cancelled() {
+                                return Ok(TxOutcome::Rollback(
+                                    RulesRollback::CancelledOrTimedOut(commit_decision_ms),
+                                ));
+                            }
                             let revision = format!("g{}", wf.generation);
                             let gate = Gate {
                                 workflow_id: &wf.workflow_id,
@@ -7766,6 +7891,11 @@ impl Workflows {
                                 update_outbox_decision_ms(tx, event_key, final_decision_ms)?;
                             }
                             if bm.is_open() {
+                                if cancelled() {
+                                    return Ok(TxOutcome::Rollback(
+                                        RulesRollback::CancelledOrTimedOut(final_decision_ms),
+                                    ));
+                                }
                                 create_task(
                                     tx,
                                     &bm.bookmark_id,
@@ -7783,6 +7913,20 @@ impl Workflows {
                                     },
                                     &now,
                                 )?;
+                                upsert_held_tool_decision(
+                                    tx,
+                                    &decision_key_owned,
+                                    if deadline_exceeded {
+                                        "expired"
+                                    } else {
+                                        "escalated"
+                                    },
+                                    "rules",
+                                    None,
+                                    final_decision_ms,
+                                    deadline_exceeded,
+                                    &now,
+                                )?;
                                 Ok(TxOutcome::Commit(RulesStep::Wait {
                                     bookmark_id: bm.bookmark_id,
                                     decision_ms: final_decision_ms,
@@ -7797,13 +7941,34 @@ impl Workflows {
                                         RulesRollback::CancelledOrTimedOut(final_decision_ms),
                                     ));
                                 }
+                                upsert_held_tool_decision(
+                                    tx,
+                                    &decision_key_owned,
+                                    "proceed",
+                                    "user",
+                                    None,
+                                    final_decision_ms,
+                                    false,
+                                    &now,
+                                )?;
                                 Ok(TxOutcome::Commit(RulesStep::Allow(final_decision_ms)))
                             } else {
+                                let reason = format!(
+                                    "Denied for '{}' ({}). Continue without using it.",
+                                    call.tool_call, call.action_key,
+                                );
+                                upsert_held_tool_decision(
+                                    tx,
+                                    &decision_key_owned,
+                                    "refuse",
+                                    "user",
+                                    Some(&reason),
+                                    final_decision_ms,
+                                    deadline_exceeded,
+                                    &now,
+                                )?;
                                 Ok(TxOutcome::Commit(RulesStep::Deny {
-                                    reason: format!(
-                                        "Denied for '{}' ({}). Continue without using it.",
-                                        call.tool_call, call.action_key,
-                                    ),
+                                    reason,
                                     decision_ms: final_decision_ms,
                                 }))
                             }
@@ -7812,21 +7977,167 @@ impl Workflows {
                 })
             };
 
-        let step_result = match run_rules_tx(false)? {
-            TxOutcome::Commit(step) => step,
-            TxOutcome::Rollback(RulesRollback::DeadlineExpired) => match run_rules_tx(true)? {
-                TxOutcome::Commit(step) => step,
+        let mark_expired_best_effort = |reason: &str, decision_ms: u64, deadline_exceeded: bool| {
+            let _ = self.tx_commit_or_rollback_deferred_flush(|tx| {
+                upsert_held_tool_decision(
+                    tx,
+                    &decision_key_owned,
+                    "expired",
+                    "rules",
+                    Some(reason),
+                    decision_ms,
+                    deadline_exceeded,
+                    &now,
+                )?;
+                Ok(TxOutcome::<(), ()>::Commit(()))
+            });
+        };
+
+        let run_escalation_fallback = || -> Result<RulesStep> {
+            if cancelled() {
+                let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                mark_expired_best_effort("approval timed out or step cancelled", ms, true);
+                return Ok(RulesStep::Deny {
+                    reason: "approval timed out or step cancelled".to_owned(),
+                    decision_ms: ms,
+                });
+            }
+            match run_rules_tx(true)? {
+                TxOutcome::Commit(step) => Ok(step),
                 TxOutcome::Rollback(RulesRollback::CancelledOrTimedOut(decision_ms)) => {
-                    RulesStep::Deny {
+                    mark_expired_best_effort(
+                        "approval timed out or step cancelled",
+                        decision_ms,
+                        true,
+                    );
+                    Ok(RulesStep::Deny {
                         reason: "approval timed out or step cancelled".to_owned(),
                         decision_ms,
+                    })
+                }
+                TxOutcome::Rollback(RulesRollback::DeadlineExpired) => {
+                    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    mark_expired_best_effort(
+                        "Orchestrator denied call after rules deadline expired.",
+                        ms,
+                        true,
+                    );
+                    Ok(RulesStep::Deny {
+                        reason: "Orchestrator denied call after rules deadline expired.".to_owned(),
+                        decision_ms: ms,
+                    })
+                }
+            }
+        };
+
+        let step_result = match run_rules_tx(false)? {
+            TxOutcome::Commit(RulesStep::ProvisionalAuto(audit)) => {
+                // Phase 1 (`provisional`) has committed. Re-check cancellation and the 100 ms
+                // deadline AFTER `tx.commit()`! If the commit itself pushed past the deadline,
+                // NEVER write `Proceed` and NEVER return `AllowOnce`.
+                let after_p1_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if cancelled() {
+                    mark_expired_best_effort(
+                        "approval timed out or step cancelled",
+                        after_p1_ms,
+                        false,
+                    );
+                    RulesStep::Deny {
+                        reason: "approval timed out or step cancelled".to_owned(),
+                        decision_ms: after_p1_ms,
+                    }
+                } else if call.deadline.is_some_and(|d| std::time::Instant::now() > d) {
+                    run_escalation_fallback()?
+                } else {
+                    // Phase 2: still within the 100 ms deadline — finalize `proceed` + audit row.
+                    let phase2 = self.tx_commit_or_rollback_deferred_flush(|tx| {
+                        if cancelled() {
+                            return Ok(TxOutcome::Rollback(RulesRollback::CancelledOrTimedOut(
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            )));
+                        }
+                        if call.deadline.is_some_and(|d| std::time::Instant::now() > d) {
+                            return Ok(TxOutcome::Rollback(RulesRollback::DeadlineExpired));
+                        }
+                        let pre_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        let extra = [
+                            ("step", json!(call.step)),
+                            ("toolCall", json!(call.tool_call)),
+                            ("actionKey", json!(call.action_key)),
+                            ("decisionMs", json!(pre_ms)),
+                            ("outsideAllowlist", json!(true)),
+                            ("deadlineExceeded", json!(false)),
+                            ("decisionKey", json!(&decision_key_owned)),
+                        ];
+                        let event_key = emit_decision_audit_with_extra_keyed(tx, &audit, &extra)?;
+                        let post_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        if call.deadline.is_some_and(|d| std::time::Instant::now() > d) {
+                            return Ok(TxOutcome::Rollback(RulesRollback::DeadlineExpired));
+                        }
+                        if post_ms != pre_ms {
+                            update_outbox_decision_ms(tx, event_key, post_ms)?;
+                        }
+                        upsert_held_tool_decision(
+                            tx,
+                            &decision_key_owned,
+                            "proceed",
+                            "rules",
+                            None,
+                            post_ms,
+                            false,
+                            &now,
+                        )?;
+                        if call.deadline.is_some_and(|d| std::time::Instant::now() > d) {
+                            return Ok(TxOutcome::Rollback(RulesRollback::DeadlineExpired));
+                        }
+                        if cancelled() {
+                            return Ok(TxOutcome::Rollback(RulesRollback::CancelledOrTimedOut(
+                                post_ms,
+                            )));
+                        }
+                        Ok(TxOutcome::Commit(post_ms))
+                    })?;
+                    match phase2 {
+                        TxOutcome::Commit(_p2_ms) => {
+                            let final_ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            if call.deadline.is_some_and(|d| std::time::Instant::now() > d) {
+                                run_escalation_fallback()?
+                            } else if cancelled() || !try_claim_commit() {
+                                mark_expired_best_effort(
+                                    "approval timed out or step cancelled",
+                                    final_ms,
+                                    false,
+                                );
+                                RulesStep::Deny {
+                                    reason: "approval timed out or step cancelled".to_owned(),
+                                    decision_ms: final_ms,
+                                }
+                            } else {
+                                RulesStep::Allow(final_ms)
+                            }
+                        }
+                        TxOutcome::Rollback(RulesRollback::DeadlineExpired) => {
+                            run_escalation_fallback()?
+                        }
+                        TxOutcome::Rollback(RulesRollback::CancelledOrTimedOut(decision_ms)) => {
+                            mark_expired_best_effort(
+                                "approval timed out or step cancelled",
+                                decision_ms,
+                                false,
+                            );
+                            RulesStep::Deny {
+                                reason: "approval timed out or step cancelled".to_owned(),
+                                decision_ms,
+                            }
+                        }
                     }
                 }
-                TxOutcome::Rollback(RulesRollback::DeadlineExpired) => RulesStep::Deny {
-                    reason: "Orchestrator denied call after rules deadline expired.".to_owned(),
-                    decision_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                },
-            },
+            }
+            TxOutcome::Commit(step) => step,
+            TxOutcome::Rollback(RulesRollback::DeadlineExpired) => run_escalation_fallback()?,
             TxOutcome::Rollback(RulesRollback::CancelledOrTimedOut(decision_ms)) => {
                 RulesStep::Deny {
                     reason: "approval timed out or step cancelled".to_owned(),
@@ -7836,6 +8147,7 @@ impl Workflows {
         };
 
         match step_result {
+            RulesStep::ProvisionalAuto(_) => unreachable!("resolved above"),
             RulesStep::Allow(decision_ms) => Ok(HeldToolDecision::Allow {
                 decider: "rules",
                 decision_ms,
@@ -7957,17 +8269,33 @@ impl Workflows {
                     } else {
                         ChoiceId::deny()
                     });
-                    let mut extra = vec![
+                    let extra = [
                         ("step", json!(call.step)),
                         ("toolCall", json!(call.tool_call)),
                         ("actionKey", json!(call.action_key)),
                         ("decisionMs", json!(decision_ms)),
                         ("outsideAllowlist", json!(true)),
+                        ("decisionKey", json!(&decision_key_owned)),
                     ];
-                    if let Some(k) = call.decision_key {
-                        extra.push(("decisionKey", json!(k)));
-                    }
                     emit_decision_audit_with_extra_keyed(tx, &audit, &extra)?;
+                    let deny_reason = format!(
+                        "Denied by the person for '{}' ({}). Continue without using it.",
+                        call.tool_call, call.action_key,
+                    );
+                    upsert_held_tool_decision(
+                        tx,
+                        &decision_key_owned,
+                        if want_accept { "proceed" } else { "refuse" },
+                        "user",
+                        if want_accept {
+                            None
+                        } else {
+                            Some(&deny_reason)
+                        },
+                        decision_ms,
+                        false,
+                        &now,
+                    )?;
                     // Claim atomic winner INSIDE the transaction right before `tx.commit()`; if
                     // the caller already timed out, roll back so `Proceed` is never committed.
                     if cancelled() || !try_claim_commit() {
@@ -7976,10 +8304,7 @@ impl Workflows {
                     if want_accept {
                         Ok(TxOutcome::Commit(Terminal::Allow))
                     } else {
-                        Ok(TxOutcome::Commit(Terminal::Deny(format!(
-                            "Denied by the person for '{}' ({}). Continue without using it.",
-                            call.tool_call, call.action_key,
-                        ))))
+                        Ok(TxOutcome::Commit(Terminal::Deny(deny_reason)))
                     }
                 })? {
                     TxOutcome::Commit(t) | TxOutcome::Rollback(t) => t,
