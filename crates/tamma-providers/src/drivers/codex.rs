@@ -1664,11 +1664,19 @@ impl CodexDriver {
             .or_else(|| str_at(&v, "threadId"))
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                ProviderError::new(
-                    ErrorKind::Unknown,
-                    format!("{method} returned no thread id"),
-                )
-                .uncertain()
+                if method == "thread/resume" && req.require_native_resume {
+                    ProviderError::new(
+                        ErrorKind::Unsupported,
+                        format!("{method} returned no thread id"),
+                    )
+                    .with_code(crate::driver::ReasonCode::SessionNotResumed)
+                } else {
+                    ProviderError::new(
+                        ErrorKind::Unknown,
+                        format!("{method} returned no thread id"),
+                    )
+                    .uncertain()
+                }
             })?;
         if method == "thread/resume"
             && req.require_native_resume

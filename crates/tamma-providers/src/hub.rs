@@ -9342,6 +9342,28 @@ impl ProviderHub {
             }
             match result {
                 Ok(outcome) => {
+                    // Hub-level backstop for strict same-stage resume: if a driver returned a
+                    // missing or different session id than requested, NEVER settle success —
+                    // reject as `SessionNotResumed` so the caller falls back to a fresh session
+                    // with the full prompt. Ordinary turns are untouched.
+                    if spec.exact_session_resume {
+                        let expected = spec.required_session.as_ref().map(|(_, s)| s.as_str());
+                        if expected.is_none() || outcome.native_thread_id.as_deref() != expected {
+                            if tool_activity {
+                                inner.state.cost.mark_uncertain(&dispatch.fence.attempt_id);
+                            } else {
+                                inner.state.cost.release(&dispatch.fence.attempt_id);
+                            }
+                            self.save(inner)?;
+                            return Err(HubError::conflict(
+                                "The coding session could not be resumed: returned session id did not match the requested session",
+                            )
+                            .with_data(json!({
+                                "reason": "report_session_unavailable",
+                                "code": "session_not_resumed"
+                            })));
+                        }
+                    }
                     self.note_tamma_tools(
                         inner,
                         &dispatch,

@@ -1744,3 +1744,64 @@ fn every_claude_tool_decoded_from_its_frame_has_an_action() {
         }
     }
 }
+
+/// Round-4 Finding 1: neither Claude CLI `stream-json` nor the Agent SDK bridge can confirm
+/// session identity before sending the prompt, so BOTH must refuse `require_native_resume = true`
+/// with `SessionNotResumed` before launching anything, while ordinary turns (`require_native_resume
+/// = false`) keep passing `--resume` / `resume`.
+#[test]
+fn claude_stream_json_and_agent_sdk_refuse_strict_resume_before_launching() {
+    let bridge = std::env::temp_dir().join("tamma-claude-sdk-bridge-test.mjs");
+    let cases = [
+        ("stream-json", json!({"binary": absolute_missing_binary()})),
+        (
+            "agent-sdk",
+            json!({
+                "transport": "agent_sdk",
+                "binary": absolute_missing_binary(),
+                "bridge_command": bridge.to_string_lossy()
+            }),
+        ),
+    ];
+    for (label, cfg) in cases {
+        let (_dir, ctx) = context(cfg);
+        let driver = ClaudeDriver::new();
+        let (_sink, exec) = collecting();
+
+        let mut strict = TurnRequest::new("wf-1", "att-1", "claude-sonnet-4-6", "DELTA_ONLY");
+        strict.native_thread_id = Some("th-prior".into());
+        strict.require_native_resume = true;
+        // Because `binary` is missing, any attempt to spawn would return `NotInstalled`; getting
+        // `Unsupported` + `SessionNotResumed` proves it failed closed before launching.
+        let err = driver
+            .run_turn_streaming(&ctx, &strict, &exec)
+            .expect_err("Claude transport must refuse strict resume");
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{label}: {err:?}");
+        assert_eq!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{label}: {err:?}"
+        );
+        assert!(
+            !err.outcome_uncertain,
+            "{label}: strict resume refusal before launch must not be uncertain"
+        );
+
+        // Ordinary non-strict turn with native_thread_id still prepares `--resume` / `resume`.
+        let mut ordinary = TurnRequest::new("wf-1", "att-2", "claude-sonnet-4-6", "FOLLOW_UP");
+        ordinary.native_thread_id = Some("th-prior".into());
+        ordinary.require_native_resume = false;
+        let launch = driver
+            .prepare(&ctx, &ordinary)
+            .expect("ordinary Claude resume turn must stay supported");
+        if label == "stream-json" {
+            assert!(
+                launch.args.iter().any(|a| a == "--resume=th-prior"),
+                "{:?}",
+                launch.args
+            );
+        } else {
+            assert_eq!(launch.opening[0]["resume"], "th-prior");
+        }
+    }
+}

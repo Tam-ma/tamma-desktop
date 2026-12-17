@@ -1309,10 +1309,14 @@ impl ClaudeDriver {
                 "forking requires a native session to fork from",
             ));
         }
-        if req.require_native_resume && resume.is_none() {
+        // Neither Claude CLI `stream-json` (`--resume=<id>`) nor the Agent SDK bridge confirms
+        // session identity before sending the prompt: a missing/expired session id can silently
+        // create or switch to another session. Refuse strict resume before launching so the hub
+        // falls back to a fresh session with the full prompt; ordinary turns are unchanged.
+        if req.require_native_resume {
             return Err(ProviderError::new(
                 ErrorKind::Unsupported,
-                "native session resume requires a session id",
+                "Claude transport cannot confirm resumed session identity before sending the prompt",
             )
             .with_code(crate::driver::ReasonCode::SessionNotResumed));
         }

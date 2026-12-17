@@ -560,3 +560,133 @@ fn same_stage_dev_retry_resumes_native_session_with_delta_prompt_and_falls_back_
         requests[7].input
     );
 }
+
+/// Round-4 Finding 1 (hub-level backstop): even if a driver ignores `require_native_resume` and
+/// returns `Ok(TurnOutcome)` with a DIFFERENT `native_thread_id` under `exact_session_resume`,
+/// the hub MUST NOT settle success — it rejects with `report_session_unavailable` /
+/// `session_not_resumed` so `HubAgent` falls back to a fresh session with the FULL prompt.
+/// Ordinary non-strict turns remain untouched.
+#[test]
+fn hub_exact_session_resume_backstop_rejects_mismatched_session_id_and_falls_back_to_full_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = ScriptedFactory::new();
+    let mut config = HubConfig::new(dir.path().join("providers"));
+    config.factory = factory.clone();
+    config.clock = Arc::new(SystemClock);
+    config.ambient = AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+    let hub = Arc::new(
+        ProviderHub::open(
+            config,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    hub.register(spec(json!({
+        "instance_id": "a", "driver": "claude", "account": "a@example.com",
+        "account_home": "isolated", "display_name": "Tool", "models": ["m"],
+    })))
+    .unwrap();
+    hub.set_chain(spec(json!({"chain": {
+        "id": "implementer", "scope": {"role": "implementer"},
+        "entries": [{"instance_id": "a", "model": "m"}],
+    }})))
+    .unwrap();
+    let turns = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
+    let agent = HubAgent::new(hub.clone(), turns);
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let worktree = tamma_core::paths::canonicalize(&worktree).unwrap();
+
+    // Turn 1: initial RED establishes session `prior`.
+    let r1 = agent
+        .turn(&DevTurn {
+            work_stage: None,
+            op_id: "red-1".into(),
+            workflow_id: WF.into(),
+            project_id: "proj".into(),
+            cwd: Some(worktree.clone()),
+            kind: Kind::Coding,
+            stage: "red".into(),
+            role: "tester".into(),
+            action: "write-tests".into(),
+            routing_role: "implementer".into(),
+            prompt: "FULL_RED_1".into(),
+            resume_session: None,
+            resume_prompt: None,
+            approval_policy: Default::default(),
+        })
+        .unwrap();
+    let prior = r1.native_thread_id.expect("red-1 session id");
+    let account = r1.provider_instance_id.expect("red-1 account");
+    let model = r1.selected_model.unwrap_or_else(|| "m".into());
+
+    // Script the driver to return a DIFFERENT native_thread_id on the strict resume attempt,
+    // mimicking a driver that silently opened a new session despite `require_native_resume = true`.
+    let wrong_outcome = tamma_providers::driver::TurnOutcome {
+        output: "BOGUS_DELTA_REPLY".into(),
+        native_thread_id: Some("th-different-session".into()),
+        usage: Default::default(),
+        reported_cost_micros: None,
+        headers: Vec::new(),
+        usage_id: None,
+        model: Some("m".into()),
+        usage_reported: None,
+        usage_from_session_log: false,
+        single_request: false,
+        tool_activity: false,
+    };
+    factory.account("a").next_turn(wrong_outcome);
+
+    // Turn 2: Hub backstop MUST reject the mismatched session id and HubAgent MUST fall back to
+    // a fresh turn with the FULL prompt.
+    let r2 = agent
+        .turn(&DevTurn {
+            work_stage: None,
+            op_id: "red-2".into(),
+            workflow_id: WF.into(),
+            project_id: "proj".into(),
+            cwd: Some(worktree),
+            kind: Kind::Coding,
+            stage: "red".into(),
+            role: "tester".into(),
+            action: "write-tests".into(),
+            routing_role: "implementer".into(),
+            prompt: "FULL_RED_2_AFTER_BACKSTOP".into(),
+            resume_session: Some(tamma_workflows::devruns::StageSession {
+                stage: "red".into(),
+                provider_instance_id: account,
+                native_thread_id: prior.clone(),
+                model: Some(model),
+            }),
+            resume_prompt: Some("DELTA_MUST_NOT_SETTLE_ON_WRONG_SESSION".into()),
+            approval_policy: Default::default(),
+        })
+        .unwrap();
+
+    assert_ne!(
+        r2.raw, "BOGUS_DELTA_REPLY",
+        "hub backstop must reject mismatched session id instead of settling success"
+    );
+    let requests = factory.account("a").requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "expected red-1, rejected strict resume, and fresh fallback: {requests:#?}"
+    );
+    assert_eq!(
+        requests[1].native_thread_id.as_deref(),
+        Some(prior.as_str())
+    );
+    assert!(requests[1].require_native_resume);
+    assert!(requests[2].native_thread_id.is_none());
+    assert!(!requests[2].require_native_resume);
+    assert!(
+        requests[2].input.contains("FULL_RED_2_AFTER_BACKSTOP")
+            && !requests[2]
+                .input
+                .contains("DELTA_MUST_NOT_SETTLE_ON_WRONG_SESSION"),
+        "{}",
+        requests[2].input
+    );
+}

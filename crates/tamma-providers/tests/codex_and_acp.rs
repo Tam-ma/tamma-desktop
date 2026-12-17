@@ -3494,3 +3494,39 @@ fn acp_require_native_resume_without_thread_id_fails_closed_without_session_new(
     drop(driver);
     launcher.join();
 }
+
+#[test]
+fn codex_thread_resume_empty_thread_object_returns_session_not_resumed() {
+    // Round-4 Finding 2: strict `thread/resume` returning `{"thread":{}}` (no thread id) MUST
+    // stop before `turn/start` and return `ErrorKind::Unsupported` + `ReasonCode::SessionNotResumed`
+    // with `outcome_uncertain = false`, NOT `ErrorKind::Unknown` / `outcome_uncertain = true`.
+    let f = fixture("codex", json!({}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        let resume = a.expect("thread/resume");
+        assert_eq!(resume["params"]["threadId"], "th-prior");
+        a.reply(&resume, json!({"thread": {}}));
+        // Must NEVER receive `turn/start`.
+        a.wait_eof();
+    })]);
+    let driver = codex(&launcher);
+    let (_sink, exec) = collecting();
+    let mut req = turn("gpt-6.2-astra", "DELTA_ONLY_PROMPT");
+    req.native_thread_id = Some("th-prior".into());
+    req.require_native_resume = true;
+    let err = driver
+        .run_turn_streaming(&f.ctx, &req, &exec)
+        .expect_err("empty thread object on strict resume must return SessionNotResumed");
+    assert_eq!(err.kind, ErrorKind::Unsupported, "{err:?}");
+    assert_eq!(
+        err.code,
+        Some(tamma_providers::driver::ReasonCode::SessionNotResumed),
+        "{err:?}"
+    );
+    assert!(
+        !err.outcome_uncertain,
+        "strict resume missing thread id before turn/start must not be outcome_uncertain: {err:?}"
+    );
+    drop(driver);
+    launcher.join();
+}

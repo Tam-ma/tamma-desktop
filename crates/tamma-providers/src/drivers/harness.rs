@@ -1047,6 +1047,13 @@ impl HarnessDriver {
             .map_or_else(|| req.input.clone(), |h| h.framed_prompt(&req.input));
         Ok(match self.spec.parser {
             TurnParser::ClaudeJson => {
+                if req.require_native_resume {
+                    return Err(ProviderError::new(
+                        ErrorKind::Unsupported,
+                        "Claude JSON harness transport cannot confirm resumed session identity before sending the prompt",
+                    )
+                    .with_code(crate::driver::ReasonCode::SessionNotResumed));
+                }
                 let mut a: Vec<String> = vec![
                     "-p".into(),
                     "--output-format=json".into(),
@@ -1054,12 +1061,6 @@ impl HarnessDriver {
                 ];
                 if let Some(t) = &req.native_thread_id {
                     a.push(format!("--resume={}", safe_token("native thread id", t)?));
-                } else if req.require_native_resume {
-                    return Err(ProviderError::new(
-                        ErrorKind::Unsupported,
-                        "native session resume requires a session id",
-                    )
-                    .with_code(crate::driver::ReasonCode::SessionNotResumed));
                 }
                 a.extend(["--".into(), prompt]);
                 a
@@ -2361,15 +2362,30 @@ mod r19_findings {
             "{err:?}"
         );
 
-        // ClaudeJson passes `--resume=<id>` when present, and fails closed if id is missing.
+        // ClaudeJson cannot confirm session identity before sending the prompt, so strict
+        // `require_native_resume = true` MUST fail closed with `SessionNotResumed` even when a
+        // `native_thread_id` is supplied, while ordinary turns keep passing `--resume=<id>`.
         let claude_driver = HarnessDriver::new(HarnessSpec::for_driver(&DriverKind::ClaudeAgent));
-        let args = claude_driver
+        let err = claude_driver
             .turn_args(&req)
-            .expect("ClaudeJson supports --resume=<id>");
+            .expect_err("ClaudeJson cannot confirm strict native resume before sending the prompt");
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{err:?}");
+        assert_eq!(
+            err.code,
+            Some(crate::driver::ReasonCode::SessionNotResumed),
+            "{err:?}"
+        );
+
+        let mut ordinary = req;
+        ordinary.require_native_resume = false;
+        let args = claude_driver
+            .turn_args(&ordinary)
+            .expect("ordinary ClaudeJson resume turn stays supported");
         assert!(args.iter().any(|a| a == "--resume=th-prior"), "{args:?}");
 
-        let mut missing_id = req;
+        let mut missing_id = ordinary;
         missing_id.native_thread_id = None;
+        missing_id.require_native_resume = true;
         let err = claude_driver
             .turn_args(&missing_id)
             .expect_err("require_native_resume without native_thread_id must fail closed");

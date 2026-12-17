@@ -1467,10 +1467,17 @@ impl ExtraHarnessDriver {
                 ctx.instance.driver
             )));
         }
-        if req.require_native_resume && req.native_thread_id.is_none() {
+        // None of OpenCode (`run` / `serve_bridge`), Pi RPC, Cursor CLI stream-json, or Gemini
+        // CLI stream-json confirms resumed session identity before sending the prompt. Refuse
+        // strict resume before launching so the hub falls back to a fresh session with the full
+        // prompt; ordinary turns (`require_native_resume == false`) stay unchanged.
+        if req.require_native_resume {
             return Err(ProviderError::new(
                 ErrorKind::Unsupported,
-                "native session resume requires a session id",
+                format!(
+                    "`{}` transport cannot confirm resumed session identity before sending the prompt",
+                    ctx.instance.driver
+                ),
             )
             .with_code(crate::driver::ReasonCode::SessionNotResumed));
         }
