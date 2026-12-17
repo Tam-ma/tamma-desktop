@@ -70,15 +70,15 @@ At runtime, failover tries every eligible account for the first model (native ac
 ### 2.7 Warnings
 
 1. **Unserved model in a role:** Shown inline on the model row ("No enabled account offers Opus 5.5") and skipped at runtime.
-2. **Role with zero serving accounts:** Shown clearly on the role card; runs for that role suspend with an actionable message until fixed.
+2. **Role with zero serving accounts:** Shown clearly on the role card. A configured role whose models currently have no serving account is distinct from an unconfigured role: runs suspend with an actionable message naming the unserved models (preserving the role's switching policy and rules) instead of asking to set up roles from scratch.
 3. **Discovery failure:** Shown on the account card and summarized as a non-blocking banner on Roles.
 4. **One-time migration notice:** Shown after upgrading from flat chains, linking to Roles and Accounts.
 
 ## 3. Acceptance Criteria
 
-1. **Discovery (P0):** Every supported driver (including Cursor and Gemini) has fixture-tested discovery outcomes (valid, empty, auth error, malformed). Discovery runs on add, login, startup, and schedule, and records failures loudly without silent empty lists.
+1. **Discovery (P0):** Every live-discovery driver has fixture tests covering valid, empty, auth-error, and malformed output. Built-in drivers (Claude Code) and explicitly unsupported drivers (Cursor CLI, Gemini CLI) have fixture tests confirming their documented `builtin` / `unsupported` outcomes (never silent empty lists). Discovery runs on add, login, startup, and schedule, and records failures loudly.
 2. **Canonical identity:** Different provider IDs for the same model map to one canonical model without merging distinct priced models or colliding local models with hosted models.
-3. **Pure resolver & failover:** Derived chains place native accounts before third-party providers (ordered by provider, then account). Runtime failover tries every remaining account for the current model — including across per-model quotas — before moving to the next model.
+3. **Pure resolver & failover:** Derived chains place native accounts before third-party providers (ordered by provider, then account). Runtime failover tries every remaining account for the current model — including across per-model quotas and recovered same-company siblings — before moving to the next model.
 4. **Pre-fill & updates:** Fresh setups pre-fill only from active, signed-in accounts' verified catalogs (plus Claude's explicit built-in list). Adding, removing, disabling, or refreshing a provider updates computed chains and warnings immediately.
 5. **Reviewer independence:** Independence compares the canonical model and model vendor, so Claude Opus and Antigravity Opus are treated as the same model (`fresh_session`), never cross-provider.
 6. **Migration:** Existing saved flat chains (primary and secondary), switching policies, and role/entry restrictions migrate cleanly once on startup; all flat-ranking writers use the new model-routing API.

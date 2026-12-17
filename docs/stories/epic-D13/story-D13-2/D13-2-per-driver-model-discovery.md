@@ -27,12 +27,12 @@ So that routing reflects what each account truly offers.
   - `HttpApi` (`openrouter`, `anthropicApi`, `openaiApi`, `ollama`, `lmstudio` — `drivers/http_api.rs:2207`): return parse error when HTTP 200 omits `data`/`models` array; return empty error when array is empty.
   - `Pi` (`drivers/extra_harnesses.rs:1619`): add fixture tests for `pi --list-models`.
   - `Cursor` & `Gemini` (`drivers/extra_harnesses.rs:1623`): record explicit `CatalogSource::Unsupported` with clear reason (never a silent empty `Live` catalog).
-- **Prioritize large catalogs before capping (`hub.rs:10178` `MAX_CATALOG_MODELS = 500`):** keep role-referenced, custom/default, and shipped-table models before applying the 500-entry cap.
+- **Prioritize large catalogs before capping (`hub.rs:10178` `MAX_CATALOG_MODELS = 500`):** keep models referenced by existing `ChainConfig.chains`, `default_model`, `custom_models`, and shipped `pricing/prices.json` / `roles/suggestions.json` before applying the 500-entry cap (zero dependency on PR B).
 
 ## Acceptance Criteria
 
 1. **D13-2.AC1 · Verified vs suggested separation.** Failed discovery never populates `verified_models` with `known_models` guesses. `custom_models` and `default_model` never mutate `verified_models`. Sign-out or credential rotation clears prior-generation `verified_models`.
-2. **D13-2.AC2 · No silent empty lists across all drivers.** Every driver (including Cursor and Gemini) has explicit, tested outcomes: `Live`, `Builtin` (Claude), `Unsupported` (Cursor, Gemini), or `Failed`/`CachedStale` with `discovery_error` and `discovery_failure_kind`.
+2. **D13-2.AC2 · Explicit testable outcomes across all drivers.** Live-discovery drivers (Codex, Antigravity, OpenCode, ACP Kimi/GLM, OpenRouter, Anthropic/OpenAI API, Pi, Ollama, LM Studio) have fixture tests for valid, empty, auth-error, and malformed responses. Built-in (Claude) and explicitly unsupported drivers (Cursor, Gemini) have fixture tests confirming `Builtin` / `Unsupported` outcomes (never silent empty `Live` lists).
 3. **D13-2.AC3 · Stale retention on transient failure.** If an account had `Live` `verified_models` and a later refresh fails transiently, `verified_models` is kept, `catalog_source` becomes `CachedStale`, and `discovery_error` is recorded.
 4. **D13-2.AC4 · OpenRouter frontier models survive the 500-model cap.** Given a 700-model OpenRouter response where `anthropic/claude-opus-5-5` and `google/gemini-4-neon` appear after index 500, both are preserved.
 5. **D13-2.AC5 · Secret & path safety.** Raw stderr, tokens, emails, and machine paths never appear in `discovery_error` or logs.
@@ -40,5 +40,6 @@ So that routing reflects what each account truly offers.
 ## Tests
 
 - Fixture-driven tests in `crates/tamma-providers/tests/discovery_fixtures.rs` covering every driver:
-  - Claude (`Builtin`), Codex (multi-page / empty / malformed / auth), Antigravity (`agy models` Opus+Neon + ACP `session/new` + failure), OpenCode (valid / header-only / empty / exit-1), ACP Kimi & GLM (`session/new` + `config_option_update` + empty), OpenRouter / Anthropic API / OpenAI API / Ollama / LM Studio (valid / missing key / empty / 401 / 700-model cap), Pi (valid / empty / malformed), Cursor & Gemini (`Unsupported` recorded loudly).
+  - Live-discovery fixtures: Codex (multi-page / empty / malformed / auth), Antigravity (`agy models` Opus+Neon + ACP `session/new` + failure), OpenCode (valid / header-only / empty / exit-1 / auth), ACP Kimi & GLM (`session/new` + `config_option_update` + empty / auth / malformed), OpenRouter / Anthropic API / OpenAI API / Ollama / LM Studio (valid / missing key / empty / 401 / 700-model cap), Pi (valid / empty / malformed).
+  - Non-live fixtures: Claude (`Builtin`), Cursor & Gemini (`Unsupported` recorded loudly).
 - Hub tests verifying `verified_models` separation, credential rotation invalidation, and `CachedStale` retention.
