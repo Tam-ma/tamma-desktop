@@ -1047,6 +1047,8 @@ fn drive(
     opening: &[Value],
     exec: &TurnExecutionContext,
     limits: SessionLimits,
+    allowed_tools: Option<&[String]>,
+    cwd: Option<&Path>,
 ) -> Result<TurnOutcome, ProviderError> {
     let started = Instant::now();
     for frame in opening {
@@ -1137,7 +1139,7 @@ fn drive(
                             "this transport cannot answer approvals; the harness applies its own non-interactive policy",
                         )
                     } else {
-                        exec.decide(&req)
+                        crate::tool_allowlist::decide(exec, allowed_tools, cwd, &req)
                     };
                     if let Some(f) = codec.approval_frame(&req, &decision) {
                         peer.send(&f);
@@ -1476,11 +1478,27 @@ impl ExtraHarnessDriver {
                     .as_deref()
                     .map(|t| safe_token("native thread id", t))
                     .transpose()?;
+                let transport = opencode_transport(config)?;
+                let mut overlay = Map::new();
                 if !servers.is_empty() {
-                    let overlay = opencode_mcp_config(&servers, &thread_slug(&req.workflow_id));
-                    env.push(("OPENCODE_CONFIG_CONTENT".to_owned(), overlay.to_string()));
+                    if let Value::Object(mcp_obj) =
+                        opencode_mcp_config(&servers, &thread_slug(&req.workflow_id))
+                    {
+                        overlay.extend(mcp_obj);
+                    }
                 }
-                match opencode_transport(config)? {
+                if req.allowed_tools.is_some() && transport == OpenCodeTransport::ServeBridge {
+                    // Ask Tamma before executing any tool so the shared allowlist / orchestrator
+                    // gate decides every call pre-execution.
+                    overlay.insert("permission".into(), json!({ "*": "ask" }));
+                }
+                if !overlay.is_empty() {
+                    env.push((
+                        "OPENCODE_CONFIG_CONTENT".to_owned(),
+                        Value::Object(overlay).to_string(),
+                    ));
+                }
+                match transport {
                     OpenCodeTransport::Run => {
                         let mut a: Vec<String> = vec!["run".into(), "--format=json".into()];
                         if let Some(model) = model {
@@ -1674,16 +1692,19 @@ impl ProviderDriver for ExtraHarnessDriver {
         c.handoff_injection = true;
         c.cancellation = true;
         c.native_resume = true;
-        c.notes
-            .push("no per-turn tool allowlist / turn budget: restricted turns fail closed".into());
         match self.harness {
             ExtraHarness::OpenCode => match opencode_transport(&ctx.instance.config) {
-                Ok(OpenCodeTransport::Run) => c.notes.push(
-                    "transport: opencode run --format json (approvals follow OpenCode's non-interactive policy)".into(),
-                ),
-                Ok(OpenCodeTransport::ServeBridge) => c
-                    .notes
-                    .push("transport: opencode serve bridge (approvals reply `once`)".into()),
+                Ok(OpenCodeTransport::Run) => {
+                    c.notes.push(
+                        "transport: opencode run --format json (approvals follow OpenCode's non-interactive policy; tool-restricted turns fail closed)".into(),
+                    );
+                }
+                Ok(OpenCodeTransport::ServeBridge) => {
+                    c.enforces_tool_allowlist = true;
+                    c.notes.push(
+                        "transport: opencode serve bridge (approvals reply `once`; tool allowlist enforced via permission.asked)".into(),
+                    );
+                }
                 Err(e) => {
                     c.structured_turns = false;
                     c.streaming = false;
@@ -1693,18 +1714,18 @@ impl ProviderDriver for ExtraHarnessDriver {
             ExtraHarness::Pi => {
                 c.native_fork = true;
                 c.notes
-                    .push("transport: pi --mode rpc (session files back resume and fork)".into());
+                    .push("transport: pi --mode rpc (session files back resume and fork; built-in writes do not gate through confirm, so tool-restricted turns fail closed)".into());
                 if absolute_config_path(&ctx.instance.config, "mcp_extension").is_none() {
                     c.notes
                         .push("MCP injection: Tamma's built-in Pi bridge extension".into());
                 }
             }
             ExtraHarness::Cursor => c.notes.push(
-                "transport: cursor-agent stream-json (cancellation stops the process)".into(),
+                "transport: cursor-agent stream-json (cancellation stops the process; no approval channel, tool-restricted turns fail closed)".into(),
             ),
             ExtraHarness::Gemini => c
                 .notes
-                .push("transport: gemini stream-json (cancellation stops the process)".into()),
+                .push("transport: gemini stream-json (cancellation stops the process; no approval channel, tool-restricted turns fail closed)".into()),
         }
         c
     }
@@ -1747,10 +1768,10 @@ impl ProviderDriver for ExtraHarnessDriver {
                 .run_turn_streaming(ctx, req, exec);
         }
         let result = (|| {
-            // None of OpenCode (`run` / `serve`), Pi RPC, Cursor CLI or Gemini CLI exposes a
-            // per-turn tool allowlist plus agentic step budget through the transports Tamma
-            // drives, so a restricted turn fails closed before anything is spawned.
-            req.reject_restricted(self.harness.label())?;
+            crate::driver::validate_restrictions(req.allowed_tools.as_deref(), req.max_turns)?;
+            if !self.capabilities(ctx).enforces_tool_allowlist {
+                req.reject_restricted(self.harness.label())?;
+            }
             if exec.cancel.is_cancelled() {
                 return Err(ProviderError::new(
                     ErrorKind::Cancelled,
@@ -1763,7 +1784,15 @@ impl ProviderDriver for ExtraHarnessDriver {
                 exec.record_agent_pid(pid);
             }
             let mut codec = prepared.codec.build();
-            let r = drive(peer, codec.as_mut(), &prepared.opening, exec, self.limits);
+            let r = drive(
+                peer,
+                codec.as_mut(),
+                &prepared.opening,
+                exec,
+                self.limits,
+                req.allowed_tools.as_deref(),
+                Some(&prepared.launch.cwd),
+            );
             // The per-session MCP config lives exactly as long as the session.
             drop(prepared.mcp_file);
             r

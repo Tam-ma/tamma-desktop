@@ -192,12 +192,22 @@ fn saved_accounts_drive_launch_restrictions_and_context_continuity() {
         assert_eq!(caps.native_resume, resume, "{wire}");
         assert_eq!(caps.handoff_injection, family != Unknown, "{wire}");
         assert!(caps.satisfies(None, None));
-        let restricted = protocol == Http || kind == DriverKind::ClaudeAgent;
-        assert_eq!(caps.satisfies(Some(&[]), None), restricted, "{wire}");
-        assert_eq!(caps.satisfies(None, Some(1)), restricted, "{wire}");
+        assert!(
+            caps.satisfies(None, Some(1)),
+            "{wire}: max_turns never excludes"
+        );
+        let enforces_named = matches!(
+            kind,
+            DriverKind::ClaudeAgent
+                | DriverKind::Codex
+                | DriverKind::Antigravity
+                | DriverKind::AcpRegistry(_)
+        );
+        let enforces_empty = protocol == Http || enforces_named;
+        assert_eq!(caps.satisfies(Some(&[]), None), enforces_empty, "{wire}");
         assert_eq!(
             caps.satisfies(Some(&["Read".into()]), Some(1)),
-            kind == DriverKind::ClaudeAgent,
+            enforces_named,
             "{wire}"
         );
 
@@ -506,10 +516,27 @@ fn check_cli_methods(kind: &DriverKind, driver: &dyn ProviderDriver, ctx: &Drive
     }
     req.max_turns = Some(1);
     let result = driver.run_turn(ctx, &req);
-    if kind == &DriverKind::ClaudeAgent {
-        assert_eq!(result.unwrap().output, "fixture reply");
+    if kind.is_known() {
+        assert_eq!(result.unwrap().output, "fixture reply", "{kind}");
     } else {
         assert_eq!(result.unwrap_err().kind, ErrorKind::Unsupported, "{kind}");
+    }
+    req.allowed_tools = Some(vec!["Read".into()]);
+    let restricted_result = driver.run_turn(ctx, &req);
+    if matches!(
+        kind,
+        DriverKind::ClaudeAgent
+            | DriverKind::Codex
+            | DriverKind::Antigravity
+            | DriverKind::AcpRegistry(_)
+    ) {
+        assert_eq!(restricted_result.unwrap().output, "fixture reply", "{kind}");
+    } else {
+        assert_eq!(
+            restricted_result.unwrap_err().kind,
+            ErrorKind::Unsupported,
+            "{kind}"
+        );
     }
     check_session_methods(kind, driver, ctx);
     if matches!(

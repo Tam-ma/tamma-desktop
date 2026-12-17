@@ -7287,6 +7287,460 @@ impl Workflows {
             Ok(())
         })
     }
+}
+
+/// Metadata for a pre-execution tool call held outside a step's `allowed_tools` allowlist
+/// and decided by the orchestrator's rules engine (< 100 ms, no model call).
+#[derive(Debug, Clone)]
+pub struct HeldToolCall<'a> {
+    /// Step name / stage id (e.g. `"plan"`, `"review"`, `"design"`).
+    pub step: &'a str,
+    /// Canonical tool call name (safe label, never raw untrusted arguments; e.g. `"Edit"`, `"Bash"`).
+    pub tool_call: &'a str,
+    /// Action key mapped from the tool call (e.g. `"tool:file_write"`, `"shell.run.local"`).
+    pub action_key: &'a str,
+    /// Concrete classified level when narrower than the catalog default.
+    pub level: Option<u8>,
+    /// Explicit refusal reason when local security bounds already deny the call (e.g. secret
+    /// files, outside worktree, blocked sites): still audited with `decider: "rules"` and
+    /// `decisionMs`, and denied immediately without escalating.
+    pub hard_refusal: Option<&'a str>,
+    /// Optional role-permission check failure reason when the step's role may not exercise this
+    /// action.
+    pub role_denied: Option<&'a str>,
+    /// Human-readable card title if escalated to the person.
+    pub title: &'a str,
+    /// Optional rich card summary (redacted shared + local) if escalated to the person.
+    pub card: Option<CardSummary<'a>>,
+}
+
+/// Outcome of the orchestrator's rules-only decision on a held tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeldToolDecision {
+    /// Allowed (immediately by rules within the automation dial, or after person accepted).
+    Allow {
+        decider: &'static str,
+        decision_ms: u64,
+    },
+    /// Denied (immediately by rules/policy/bounds, or after person declined/cancelled).
+    Deny {
+        decider: &'static str,
+        reason: String,
+        decision_ms: u64,
+    },
+}
+
+impl Workflows {
+    /// Loads one persisted workflow row by id.
+    pub fn workflow_row(&self, workflow_id: &str) -> Result<WorkflowRow> {
+        self.read(|c| load_workflow(c, workflow_id))
+    }
+
+    /// Decides a pre-execution tool call held outside a step's `allowed_tools` allowlist using
+    /// the orchestrator's rules engine only (no model call, targeting < 100 ms).
+    ///
+    /// - Evaluates `crate::policy::decide` / `crate::policy::decide_at_level` against the
+    ///   action key's effective level and the current automation dial, plus any hard local
+    ///   bounds or role refusal.
+    /// - Emits a `DECISION.AUDIT.MADE` event naming `step`, `toolCall`, `actionKey`,
+    ///   `decider` (`"rules"`, and `"human"` after escalation), and `decisionMs`.
+    /// - Returns `Allow` or `Deny` immediately when settled by rules. Only `Decision::Human`
+    ///   (level above dial or always-human floor) opens the existing action approval gate and
+    ///   waits for the person's response.
+    pub fn authorize_held_tool_call(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        call: &HeldToolCall<'_>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<HeldToolDecision> {
+        use crate::decision::{
+            action_entry_from_catalog, emit_decision_audit_with_extra, AbstractContext, ActionRef,
+            ChoiceId, ChoiceSet, DeciderKind, DecisionKind, DecisionModule, DecisionOutcome,
+            DecisionReason, DecisionRequest, LocalContext, ReasonCode, ALWAYS_HUMAN,
+        };
+        use crate::governance::shipped_catalog;
+
+        let started = std::time::Instant::now();
+        if cancelled() {
+            return Ok(HeldToolDecision::Deny {
+                decider: "rules",
+                reason: "the step was cancelled".to_owned(),
+                decision_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            });
+        }
+
+        let now = self.now();
+        let stage_id = new_id();
+        let project_id = workflow
+            .map(|wf| wf.project_id.as_str())
+            .filter(|p| !p.is_empty())
+            .unwrap_or(crate::orc::DEFAULT_PROJECT)
+            .to_owned();
+        let run_id = workflow
+            .map(|wf| wf.workflow_id.as_str())
+            .unwrap_or("standalone")
+            .to_owned();
+
+        // Single atomic transaction: evaluate rules, measure `decisionMs`, record
+        // `DECISION.AUDIT.MADE`, and (only when escalating) open the existing action gate.
+        enum RulesStep {
+            Allow(u64),
+            Deny {
+                reason: String,
+                decision_ms: u64,
+            },
+            Wait {
+                bookmark_id: String,
+                decision_ms: u64,
+            },
+        }
+
+        let step_result = self.tx(|tx| {
+            if let Some(wf) = workflow {
+                let current = load_workflow(tx, &wf.workflow_id)?;
+                if current.status != "running" || current.generation != wf.generation {
+                    return Ok(RulesStep::Deny {
+                        reason: "This run is no longer active.".to_owned(),
+                        decision_ms: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    });
+                }
+            }
+
+            let resolved = match call.level {
+                None => crate::policy::decide(tx, call.action_key)?,
+                Some(lvl) => crate::policy::decide_at_level(tx, call.action_key, lvl)?,
+            };
+            let policy = crate::policy::load_policy(tx)?;
+            let (mut entry, category, traits) = action_entry_from_catalog(
+                shipped_catalog(),
+                &policy,
+                call.action_key,
+                resolved.dial,
+            );
+            if call.level.is_some() {
+                entry.level = Some(resolved.min_autonomy);
+            }
+            if call.hard_refusal.is_some() || call.role_denied.is_some() {
+                entry.refused = true;
+                entry.force_reason = Some(DecisionReason::new(ReasonCode::PolicyDisabled));
+            }
+            let effective_level = entry.level.unwrap_or(ALWAYS_HUMAN);
+            let mut abstract_view = AbstractContext::new(&entry.action_id, category, effective_level);
+            abstract_view.traits = traits;
+            abstract_view.stage = Some(tamma_decide::StageKind::classify(call.step));
+            let decision_req = DecisionRequest {
+                project_id: project_id.clone(),
+                run_id: run_id.clone(),
+                kind: DecisionKind::ToolApproval,
+                action: ActionRef::from_entry(entry),
+                concrete: LocalContext {
+                    subject_id: Some(call.step.to_owned()),
+                    baseline_choice: Some(ChoiceId::allow_once()),
+                    baseline_reason: Some(DecisionReason::within_dial(resolved.dial)),
+                    ..Default::default()
+                },
+                abstract_view,
+                choices: ChoiceSet::for_kind(DecisionKind::ToolApproval),
+            };
+            let (_decision, mut audit) =
+                DecisionModule::with_rules(resolved.dial).decide_with_audit(&decision_req);
+            if call.hard_refusal.is_some() || call.role_denied.is_some() {
+                audit.decider = DeciderKind::Rules;
+                audit.escalate = false;
+                audit.outcome = DecisionOutcome::Refuse;
+                audit.choice = Some(ChoiceId::deny());
+            } else {
+                match resolved.decision {
+                    Decision::Automated => {
+                        audit.decider = DeciderKind::Rules;
+                        audit.escalate = false;
+                        audit.outcome = DecisionOutcome::Proceed;
+                        audit.choice = Some(ChoiceId::allow_once());
+                    }
+                    Decision::Denied => {
+                        audit.decider = DeciderKind::Rules;
+                        audit.escalate = false;
+                        audit.outcome = DecisionOutcome::Refuse;
+                        audit.choice = Some(ChoiceId::deny());
+                    }
+                    Decision::Human => {
+                        audit.decider = DeciderKind::Rules;
+                        audit.escalate = true;
+                        audit.outcome = DecisionOutcome::Escalate;
+                        audit.choice = None;
+                    }
+                }
+            }
+
+            let decision_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            emit_decision_audit_with_extra(
+                tx,
+                &audit,
+                &[
+                    ("step", json!(call.step)),
+                    ("toolCall", json!(call.tool_call)),
+                    ("actionKey", json!(call.action_key)),
+                    ("decisionMs", json!(decision_ms)),
+                    ("outsideAllowlist", json!(true)),
+                ],
+            )?;
+
+            if let Some(reason) = call.hard_refusal.or(call.role_denied) {
+                return Ok(RulesStep::Deny {
+                    reason: reason.to_owned(),
+                    decision_ms,
+                });
+            }
+
+            match resolved.decision {
+                Decision::Automated => Ok(RulesStep::Allow(decision_ms)),
+                Decision::Denied => Ok(RulesStep::Deny {
+                    reason: format!(
+                        "Orchestrator denied '{}' ({}): disabled by project policy. \
+                         Continue without using it.",
+                        call.tool_call, call.action_key,
+                    ),
+                    decision_ms,
+                }),
+                Decision::Human => {
+                    let Some(wf) = workflow else {
+                        return Ok(RulesStep::Deny {
+                            reason: format!(
+                                "Orchestrator denied '{}' ({}): action level {} exceeds automation \
+                                 dial {} and no workflow inbox is attached to ask the person. \
+                                 Continue without using it.",
+                                call.tool_call, call.action_key, resolved.min_autonomy, resolved.dial,
+                            ),
+                            decision_ms,
+                        });
+                    };
+                    let revision = format!("g{}", wf.generation);
+                    let gate = Gate {
+                        workflow_id: &wf.workflow_id,
+                        generation: wf.generation,
+                        gate: "action",
+                        subject_id: &stage_id,
+                        subject_revision: &revision,
+                        attempt: 0,
+                    };
+                    let mut subject_val = json!({
+                        "kind": "action",
+                        "id": stage_id,
+                        "action_key": call.action_key,
+                        "step": call.step,
+                        "tool_call": call.tool_call,
+                        "outside_allowlist": true,
+                    });
+                    if let Some(card) = &call.card {
+                        subject_val[crate::tasks::LOCAL_SUMMARY] = json!(card.local);
+                        if let Some(cmd) = card.command_shared.filter(|s| !s.is_empty()) {
+                            subject_val["command"] = json!(cmd);
+                        }
+                        if card.command_shared_truncated > 0 {
+                            subject_val["command_truncated"] = json!(card.command_shared_truncated);
+                        }
+                        if let Some(cmd) = card.command_local.filter(|s| !s.is_empty()) {
+                            subject_val[crate::tasks::LOCAL_COMMAND] = json!(cmd);
+                        }
+                        if card.command_local_truncated > 0 {
+                            subject_val[crate::tasks::LOCAL_COMMAND_TRUNCATED] =
+                                json!(card.command_local_truncated);
+                        }
+                    }
+                    let summary_text = call
+                        .card
+                        .as_ref()
+                        .map(|c| c.shared.to_owned())
+                        .unwrap_or_else(|| {
+                            format!(
+                                "Step '{}' requested '{}' ({}) outside its allowed tools.",
+                                call.step, call.tool_call, call.action_key,
+                            )
+                        });
+                    let (bm, _fresh) = open_bookmark(
+                        tx,
+                        &gate,
+                        &json!({
+                            "action_key": call.action_key,
+                            "stage_id": stage_id,
+                            "step": call.step,
+                            "tool_call": call.tool_call,
+                            "outside_allowlist": true,
+                        }),
+                        "action-approval/v1",
+                        &now,
+                    )?;
+                    if bm.is_open() {
+                        create_task(
+                            tx,
+                            &bm.bookmark_id,
+                            &NewTask {
+                                kind: "action",
+                                workflow_id: wf.workflow_id.clone(),
+                                issue_id: wf.issue_id.clone(),
+                                project_id: wf.project_id.clone(),
+                                title: call.title.to_owned(),
+                                summary: summary_text,
+                                subject: subject_val,
+                                action_key: call.action_key.to_owned(),
+                                reason: "Your approval is required.".into(),
+                                always_escalate: resolved.always_escalate,
+                            },
+                            &now,
+                        )?;
+                        Ok(RulesStep::Wait {
+                            bookmark_id: bm.bookmark_id,
+                            decision_ms,
+                        })
+                    } else if bm
+                        .response
+                        .as_ref()
+                        .is_some_and(|r| r["decision"] == "accept")
+                    {
+                        Ok(RulesStep::Allow(decision_ms))
+                    } else {
+                        Ok(RulesStep::Deny {
+                            reason: format!(
+                                "Denied for '{}' ({}). Continue without using it.",
+                                call.tool_call, call.action_key,
+                            ),
+                            decision_ms,
+                        })
+                    }
+                }
+            }
+        })?;
+
+        match step_result {
+            RulesStep::Allow(decision_ms) => Ok(HeldToolDecision::Allow {
+                decider: "rules",
+                decision_ms,
+            }),
+            RulesStep::Deny {
+                reason,
+                decision_ms,
+            } => Ok(HeldToolDecision::Deny {
+                decider: "rules",
+                reason,
+                decision_ms,
+            }),
+            RulesStep::Wait {
+                bookmark_id,
+                decision_ms,
+            } => loop {
+                if cancelled() {
+                    return Ok(HeldToolDecision::Deny {
+                        decider: "user",
+                        reason: "the step was cancelled while waiting for approval".to_owned(),
+                        decision_ms,
+                    });
+                }
+                let bookmark = self.read(|c| get_bookmark(c, &bookmark_id))?;
+                match bookmark {
+                    Some(b) if b.is_open() => {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    Some(b) => {
+                        let accepted = b.response.is_some_and(|r| r["decision"] == "accept")
+                            && self.read(|c| {
+                                let d = match call.level {
+                                    None => crate::policy::decide(c, call.action_key)?,
+                                    Some(lvl) => {
+                                        crate::policy::decide_at_level(c, call.action_key, lvl)?
+                                    }
+                                };
+                                Ok(d.decision != Decision::Denied)
+                            })?;
+                        // Record the person's final decision event on the escalated call.
+                        let _ = self.tx(|tx| {
+                            let resolved = match call.level {
+                                None => crate::policy::decide(tx, call.action_key)?,
+                                Some(lvl) => {
+                                    crate::policy::decide_at_level(tx, call.action_key, lvl)?
+                                }
+                            };
+                            let policy = crate::policy::load_policy(tx)?;
+                            let (mut entry, category, traits) = action_entry_from_catalog(
+                                shipped_catalog(),
+                                &policy,
+                                call.action_key,
+                                resolved.dial,
+                            );
+                            if call.level.is_some() {
+                                entry.level = Some(resolved.min_autonomy);
+                            }
+                            let effective_level = entry.level.unwrap_or(ALWAYS_HUMAN);
+                            let mut abstract_view =
+                                AbstractContext::new(&entry.action_id, category, effective_level);
+                            abstract_view.traits = traits;
+                            abstract_view.stage =
+                                Some(tamma_decide::StageKind::classify(call.step));
+                            let req = DecisionRequest {
+                                project_id: project_id.clone(),
+                                run_id: run_id.clone(),
+                                kind: DecisionKind::ToolApproval,
+                                action: ActionRef::from_entry(entry),
+                                concrete: LocalContext {
+                                    subject_id: Some(call.step.to_owned()),
+                                    ..Default::default()
+                                },
+                                abstract_view,
+                                choices: ChoiceSet::for_kind(DecisionKind::ToolApproval),
+                            };
+                            let (_d, mut audit) =
+                                DecisionModule::with_rules(resolved.dial).decide_with_audit(&req);
+                            audit.decider = DeciderKind::User;
+                            audit.escalate = false;
+                            audit.outcome = if accepted {
+                                DecisionOutcome::Proceed
+                            } else {
+                                DecisionOutcome::Refuse
+                            };
+                            audit.choice = Some(if accepted {
+                                ChoiceId::allow_once()
+                            } else {
+                                ChoiceId::deny()
+                            });
+                            emit_decision_audit_with_extra(
+                                tx,
+                                &audit,
+                                &[
+                                    ("step", json!(call.step)),
+                                    ("toolCall", json!(call.tool_call)),
+                                    ("actionKey", json!(call.action_key)),
+                                    ("decisionMs", json!(decision_ms)),
+                                    ("outsideAllowlist", json!(true)),
+                                ],
+                            )
+                        });
+                        if accepted {
+                            return Ok(HeldToolDecision::Allow {
+                                decider: "user",
+                                decision_ms,
+                            });
+                        } else {
+                            return Ok(HeldToolDecision::Deny {
+                                decider: "user",
+                                reason: format!(
+                                    "Denied by the person for '{}' ({}). Continue without using it.",
+                                    call.tool_call, call.action_key,
+                                ),
+                                decision_ms,
+                            });
+                        }
+                    }
+                    None => {
+                        return Ok(HeldToolDecision::Deny {
+                            decider: "user",
+                            reason: "Approval request was closed.".to_owned(),
+                            decision_ms,
+                        });
+                    }
+                }
+            },
+        }
+    }
 
     /// Authorize one cloud-directed operation against the current local policy. A standalone
     /// run has no task inbox and therefore cannot execute an operation that needs a person.

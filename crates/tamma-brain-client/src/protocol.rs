@@ -370,7 +370,9 @@ pub enum ExactCall {
         role: Role,
         tier: ModelTier,
         allowed_tools: Vec<String>,
-        max_turns: u16,
+        /// Optional native turn budget (`None` = no limit). Omitted on the wire when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_turns: Option<u16>,
     },
     VerifyGate {
         gate_id: String,
@@ -1944,5 +1946,39 @@ mod tests {
         crate::client::validate_start(&req).unwrap();
         req.client_request_id = Some("run-123.follow-up.9".into());
         assert!(crate::client::validate_start(&req).is_err());
+    }
+
+    #[test]
+    fn provider_turn_max_turns_is_optional_on_the_wire() {
+        // Missing `max_turns` deserializes as `None` (no limit) and stays omitted on serialize.
+        let without: ExactCall = serde_json::from_value(json!({
+            "type": "provider_turn",
+            "role": "planner",
+            "tier": "frontier",
+            "allowed_tools": ["read", "grep", "glob"],
+        }))
+        .unwrap();
+        assert_eq!(
+            without,
+            ExactCall::ProviderTurn {
+                role: Role::Planner,
+                tier: ModelTier::Frontier,
+                allowed_tools: vec!["read".into(), "grep".into(), "glob".into()],
+                max_turns: None,
+            }
+        );
+        let wire = serde_json::to_value(&without).unwrap();
+        assert!(wire.get("max_turns").is_none(), "{wire}");
+
+        // Explicit `max_turns` round-trips intact.
+        let with: ExactCall = serde_json::from_value(json!({
+            "type": "provider_turn",
+            "role": "planner",
+            "tier": "frontier",
+            "allowed_tools": ["read"],
+            "max_turns": 12,
+        }))
+        .unwrap();
+        assert_eq!(serde_json::to_value(&with).unwrap()["max_turns"], 12);
     }
 }

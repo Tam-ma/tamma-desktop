@@ -1342,9 +1342,12 @@ fn session_gate_denies_tools_outside_the_allowlist_without_asking() {
         m.emit(can_use_tool("r1", "Bash"));
         let a = m.recv();
         assert_eq!(a["response"]["response"]["behavior"], "deny");
-        assert_eq!(
-            a["response"]["response"]["message"],
-            "the tool is not in this turn's allowlist"
+        let msg = a["response"]["response"]["message"]
+            .as_str()
+            .expect("denial carries reason");
+        assert!(
+            msg.contains("Bash") && msg.contains("not in this step's allowed tools"),
+            "unexpected denial reason: {msg}"
         );
         m.emit(can_use_tool("r2", "Read"));
         let b = m.recv();

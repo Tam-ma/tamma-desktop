@@ -25,8 +25,10 @@
 //! `function` tools); each call the model makes is first decided by the turn's approvals as
 //! `mcp__tamma__<tool>`, exactly as a harness's call is, then run by the `tamma` server, and
 //! its result goes back to the model. The person's added MCP servers are reached only through
-//! `tamma`'s `tamma_mcp_*` tools. The loop is bounded by the turn's `max_turns` (or
-//! [`MAX_TOOL_ROUNDS`]); the last request offers no tools, so the model must answer.
+//! `tamma`'s `tamma_mcp_*` tools. When the turn carries an explicit `max_turns`, the loop is
+//! bounded by it (the last request offers no tools, so the model must answer); when `max_turns`
+//! is unset, the loop runs without a hidden round cap until the model answers or the turn is
+//! cancelled.
 //!
 //! The driver contract is blocking, so each call runs its own single-threaded Tokio runtime on a
 //! scoped worker thread (safe to call from inside or outside an existing runtime).
@@ -1678,8 +1680,6 @@ async fn stream_turn(
 // Tamma's own tool loop.
 // ---------------------------------------------------------------------------------------------
 
-/// The most model requests one turn makes when the turn names no `max_turns`.
-pub const MAX_TOOL_ROUNDS: u16 = 24;
 /// The most tool calls one model reply may ask for.
 const MAX_CALLS_PER_REPLY: usize = 16;
 /// The longest tool result handed back to the model.
@@ -1940,8 +1940,8 @@ impl HttpApiDriver {
         let first = self.plan(ctx, req)?;
         let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
         validate_servers(&servers)?;
-        let budget = req.max_turns.unwrap_or(MAX_TOOL_ROUNDS).max(1);
-        let tools_allowed = req.allowed_tools.is_none() && budget > 1;
+        let budget = req.max_turns.map(|n| u64::from(n.max(1)));
+        let tools_allowed = req.allowed_tools.is_none() && budget.is_none_or(|b| b > 1);
         let mut host = if tools_allowed {
             self.tools.open(ctx, &servers)?
         } else {
@@ -1963,12 +1963,16 @@ impl HttpApiDriver {
         let mut reported = crate::driver::UsageReported::default();
         let mut tool_activity = false;
         let mut plan = Some(first);
-        for round in 0..budget {
+        let mut round: u64 = 0;
+        loop {
+            if exec.cancel.is_cancelled() {
+                return Err(cancelled_error(tool_activity));
+            }
             let mut this = match plan.take() {
                 Some(p) => p,
                 None => self.plan(ctx, req)?,
             };
-            let last = round + 1 >= budget;
+            let last = budget.is_some_and(|b| round + 1 >= b);
             convo.apply(
                 &mut this.body,
                 (!catalog.is_empty() && !last).then_some(&offered),
@@ -2018,6 +2022,10 @@ impl HttpApiDriver {
                 results.push(run_tool(exec, tools.as_mut(), &catalog, call));
             }
             convo.push_round(&outcome.output, &calls, &results);
+            round += 1;
+            if budget.is_some_and(|b| round >= b) {
+                break;
+            }
         }
         Err(ProviderError::new(
             ErrorKind::Unknown,

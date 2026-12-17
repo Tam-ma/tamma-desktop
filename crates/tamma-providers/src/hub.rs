@@ -9490,6 +9490,11 @@ impl ProviderHub {
                 };
                 HubError::invalid(e.message).with_data(json!({ "reason": reason }))
             })?;
+        // `max_turns` alone never excludes any account or driver: drivers that enforce it
+        // natively apply it, and others run without a turn cap.
+        if spec.allowed_tools.is_none() {
+            return Ok(None);
+        }
         let strict = spec.strict_pin && spec.model.is_some();
         let (instances, candidate_ids) = {
             let inner = self.lock();

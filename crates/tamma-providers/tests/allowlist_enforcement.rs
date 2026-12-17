@@ -1,0 +1,1164 @@
+//! Shared tool-allowlist enforcement tests across Codex (`app-server`), ACP (Antigravity / Kimi),
+//! OpenCode (`serve_bridge`), `http_api` (unbounded tool loop when `max_turns` is unset), and
+//! `ProviderHub` chain selection.
+#![allow(clippy::disallowed_types)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::VecDeque;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tamma_providers::clock::SystemClock;
+use tamma_providers::driver::{
+    ApprovalDecision, ApprovalHandler, ApprovalRequest, CollectingSink, DriverContext,
+    DriverFactory, ErrorKind, FnApprovals, ProviderDriver, TurnExecutionContext, TurnRequest,
+};
+use tamma_providers::drivers::http_api::{HttpApi, HttpApiDriver, HttpLimits, ToolHostFactory};
+use tamma_providers::drivers::{
+    AcpDriver, CodexDriver, ExtraHarness, ExtraHarnessDriver, PeerConnector, PeerControl, PeerIo,
+    PeerLaunch, RpcChannel, RpcLaunch, RpcLauncher, RpcLimits, RpcProcess, SessionLimits,
+};
+use tamma_providers::launch_env::LaunchEnv;
+use tamma_providers::mcp_client::{McpClientError, McpTool, McpToolResult, ToolHost};
+use tamma_providers::profiles::ProfileLayout;
+use tamma_providers::registry::{AccountHome, InstanceSpec, ProviderInstance, Registry};
+use tamma_providers::tool_allowlist::AllowlistViolation;
+use tamma_providers::{AmbientEnv, DriverKind, EventSink, HubConfig, ProviderHub};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+// ---------------------------------------------------------------------------------------------
+// In-process JSON-RPC mock peer (for Codex app-server and ACP).
+// ---------------------------------------------------------------------------------------------
+
+struct LineWriter {
+    buf: Vec<u8>,
+    tx: mpsc::Sender<Value>,
+}
+
+impl Write for LineWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=pos).collect();
+            let v: Value = serde_json::from_slice(&line).expect("driver writes JSON lines");
+            let _ = self.tx.send(v);
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+type PeerThread = Arc<Mutex<Option<JoinHandle<()>>>>;
+
+struct MockProcess {
+    finished: PeerThread,
+    kills: Arc<AtomicUsize>,
+}
+
+impl RpcProcess for MockProcess {
+    fn kill(&mut self) {
+        self.kills.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn wait_for(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let done = self
+                .finished
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(JoinHandle::is_finished);
+            if done || Instant::now() >= deadline {
+                return done;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+struct Agent {
+    rx: mpsc::Receiver<Value>,
+    tx: mpsc::Sender<String>,
+}
+
+impl Agent {
+    fn recv(&self) -> Value {
+        self.rx.recv_timeout(WAIT).expect("driver frame")
+    }
+
+    fn expect(&self, method: &str) -> Value {
+        let f = self.recv();
+        assert_eq!(f["method"], method, "unexpected frame {f}");
+        f
+    }
+
+    fn emit(&self, v: Value) {
+        let _ = self.tx.send(format!("{v}\n"));
+    }
+
+    fn reply(&self, req: &Value, result: Value) {
+        self.emit(json!({"id": req["id"], "result": result}));
+    }
+
+    fn notify(&self, method: &str, params: Value) {
+        self.emit(json!({"method": method, "params": params}));
+    }
+
+    fn request(&self, id: i64, method: &str, params: Value) -> Value {
+        self.emit(json!({"id": id, "method": method, "params": params}));
+        let resp = self.recv();
+        assert_eq!(resp["id"], id, "unexpected response {resp}");
+        resp
+    }
+}
+
+type Script = Box<dyn FnOnce(Agent) + Send + 'static>;
+
+fn script(f: impl FnOnce(Agent) + Send + 'static) -> Script {
+    Box::new(f)
+}
+
+#[derive(Clone)]
+struct MockLauncher {
+    scripts: Arc<Mutex<VecDeque<Script>>>,
+    launches: Arc<Mutex<Vec<RpcLaunch>>>,
+    fail_launch: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for MockLauncher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MockLauncher").finish()
+    }
+}
+
+impl MockLauncher {
+    fn with(scripts: Vec<Script>) -> Arc<Self> {
+        Arc::new(Self {
+            scripts: Arc::new(Mutex::new(scripts.into())),
+            launches: Arc::new(Mutex::new(Vec::new())),
+            fail_launch: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    fn launches(&self) -> Vec<RpcLaunch> {
+        self.launches.lock().unwrap().clone()
+    }
+}
+
+impl RpcLauncher for MockLauncher {
+    fn launch(
+        &self,
+        spec: &RpcLaunch,
+    ) -> Result<RpcChannel, tamma_providers::driver::ProviderError> {
+        self.launches.lock().unwrap().push(spec.clone());
+        if self.fail_launch.load(Ordering::SeqCst) {
+            return Err(tamma_providers::driver::ProviderError::new(
+                ErrorKind::Unavailable,
+                "app-server unavailable",
+            ));
+        }
+        let s = self
+            .scripts
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("no mock script left");
+        let (in_tx, in_rx) = mpsc::channel();
+        let (out_tx, out_rx) = mpsc::channel();
+        let finished: PeerThread = Arc::new(Mutex::new(None));
+        let handle = std::thread::spawn(move || {
+            s(Agent {
+                rx: in_rx,
+                tx: out_tx,
+            })
+        });
+        *finished.lock().unwrap() = Some(handle);
+        Ok(RpcChannel::new(
+            Box::new(LineWriter {
+                buf: Vec::new(),
+                tx: in_tx,
+            }),
+            out_rx,
+            Box::new(MockProcess {
+                finished,
+                kills: Arc::new(AtomicUsize::new(0)),
+            }),
+            None,
+        ))
+    }
+}
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    work: std::path::PathBuf,
+    ctx: DriverContext,
+}
+
+fn fixture(driver: &str, config: Value, account_home: AccountHome) -> Fixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("providers");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut cfg = config;
+    if driver.starts_with("acpRegistry:") {
+        let bin = tmp.path().join("fake-acp");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        cfg["binary"] = json!(bin.to_string_lossy());
+    }
+    let layout = ProfileLayout::new(root).unwrap();
+    let mut reg = Registry::default();
+    let inst = reg
+        .create(
+            InstanceSpec {
+                instance_id: "acct".into(),
+                driver: driver.into(),
+                account: Some("acct".into()),
+                account_home,
+                models: vec!["m".into()],
+                config: Some(cfg),
+                ..InstanceSpec::default()
+            },
+            1,
+        )
+        .unwrap()
+        .clone();
+    let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+    let env = LaunchEnv::build(
+        &inst,
+        &profile,
+        &[
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("HOME".into(), tmp.path().to_string_lossy().into_owned()),
+        ],
+        None,
+    );
+    let ctx = DriverContext {
+        instance: inst,
+        env,
+        profile_root: profile.root,
+        cwd: Some(work.clone()),
+        mcp_servers: Vec::new(),
+        agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+    };
+    Fixture {
+        _tmp: tmp,
+        work,
+        ctx,
+    }
+}
+
+fn allow_all_exec() -> (Arc<CollectingSink>, TurnExecutionContext) {
+    let sink = Arc::new(CollectingSink::new());
+    let exec = TurnExecutionContext::new(sink.clone()).with_approvals(Arc::new(FnApprovals(
+        |_: &ApprovalRequest| ApprovalDecision::AllowOnce,
+    )));
+    (sink, exec)
+}
+
+fn fast_rpc_limits() -> RpcLimits {
+    RpcLimits {
+        request_timeout: WAIT,
+        turn_timeout: WAIT,
+        cancel_grace: Duration::from_millis(500),
+        exit_grace: Duration::from_millis(500),
+        idle_ttl: Duration::from_secs(60),
+        first_activity_timeout: WAIT,
+        catalog_grace: Duration::from_millis(200),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. Codex (`app-server`): read-only sandbox + pre-execution allowlist enforcement.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn codex_read_only_step_uses_read_only_sandbox_denies_write_and_shell_and_allows_read() {
+    for home in [AccountHome::Isolated, AccountHome::System] {
+        let f = fixture("codex", json!({"transport": "app_server"}), home.clone());
+        let target_file = f.work.join("src.rs");
+        std::fs::write(&target_file, "original content\n").unwrap();
+        let target_for_agent = target_file.clone();
+
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            let init = a.expect("initialize");
+            a.reply(&init, json!({"serverInfo": {"name": "codex"}}));
+            let _ = a.expect("initialized");
+
+            // thread/start MUST use `sandbox: "read-only"` and `approvalPolicy: "untrusted"`,
+            // never `workspace-write` or `tamma-workspace`.
+            let start = a.expect("thread/start");
+            assert_eq!(start["params"]["sandbox"], "read-only", "{home:?}: {start}");
+            assert_eq!(
+                start["params"]["approvalPolicy"], "untrusted",
+                "{home:?}: {start}"
+            );
+            assert!(
+                start["params"]
+                    .pointer("/config/default_permissions")
+                    .is_none(),
+                "read-only step must not use workspace-write profile: {start}"
+            );
+            a.reply(&start, json!({"thread": {"id": "th-1"}, "model": "gpt-5"}));
+
+            // turn/start MUST also reinforce readOnly sandboxPolicy + untrusted approvalPolicy.
+            let turn_start = a.expect("turn/start");
+            assert_eq!(turn_start["params"]["approvalPolicy"], "untrusted");
+            assert_eq!(turn_start["params"]["sandboxPolicy"]["type"], "readOnly");
+            a.reply(&turn_start, json!({"turn": {"id": "tu-1"}}));
+
+            // 1) Write attempt (`apply_patch`) must be declined BEFORE mutating the file.
+            let write_resp = a.request(
+                10,
+                "item/fileChange/requestApproval",
+                json!({
+                    "threadId": "th-1",
+                    "turnId": "tu-1",
+                    "itemId": "fc-1",
+                    "changes": [{"path": target_for_agent.to_string_lossy(), "kind": {"type": "update"}}]
+                }),
+            );
+            assert_eq!(write_resp["result"]["decision"], "decline");
+            if write_resp["result"]["decision"] == "accept" {
+                std::fs::write(&target_for_agent, "MUTATED").unwrap();
+            }
+
+            // 2) Non-allowed shell command must be declined.
+            let shell_resp = a.request(
+                11,
+                "item/commandExecution/requestApproval",
+                json!({
+                    "threadId": "th-1",
+                    "turnId": "tu-1",
+                    "itemId": "cmd-1",
+                    "command": "echo hacked > src.rs"
+                }),
+            );
+            assert_eq!(shell_resp["result"]["decision"], "decline");
+
+            let exec_resp = a.request(
+                12,
+                "item/commandExecution/requestApproval",
+                json!({
+                    "threadId": "th-1",
+                    "turnId": "tu-1",
+                    "itemId": "cmd-2",
+                    "command": "npm test"
+                }),
+            );
+            assert_eq!(exec_resp["result"]["decision"], "decline");
+
+            // 3) Pure read-only inspection (`cat src.rs`) is permitted on a read-only step.
+            let read_resp = a.request(
+                13,
+                "item/commandExecution/requestApproval",
+                json!({
+                    "threadId": "th-1",
+                    "turnId": "tu-1",
+                    "itemId": "cmd-3",
+                    "command": "cat src.rs"
+                }),
+            );
+            assert_eq!(read_resp["result"]["decision"], "accept");
+
+            a.notify(
+                "item/completed",
+                json!({
+                    "threadId": "th-1",
+                    "turnId": "tu-1",
+                    "item": {"id": "m-1", "type": "agentMessage", "text": "plan complete"}
+                }),
+            );
+            a.notify(
+                "turn/completed",
+                json!({"threadId": "th-1", "turn": {"id": "tu-1", "status": "completed"}}),
+            );
+        })]);
+
+        let driver = CodexDriver::new()
+            .with_launcher(launcher)
+            .with_limits(fast_rpc_limits());
+        let mut req = TurnRequest::new("wf-plan", "a1", "gpt-5", "write a plan");
+        req.allowed_tools = Some(vec!["read".into(), "grep".into(), "glob".into()]);
+        req.max_turns = Some(24);
+        let (_sink, exec) = allow_all_exec();
+        let out = driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
+        assert_eq!(out.output, "plan complete");
+        assert_eq!(
+            std::fs::read_to_string(&target_file).unwrap(),
+            "original content\n",
+            "denied write must leave file untouched"
+        );
+    }
+}
+
+#[test]
+fn codex_auto_does_not_fall_back_to_exec_when_allowed_tools_is_set() {
+    let f = fixture("codex", json!({"transport": "auto"}), AccountHome::Isolated);
+    let launcher = MockLauncher::with(Vec::new());
+    launcher.fail_launch.store(true, Ordering::SeqCst);
+    let driver = CodexDriver::new()
+        .with_launcher(launcher.clone())
+        .with_limits(fast_rpc_limits());
+
+    let mut req = TurnRequest::new("wf-plan", "a1", "gpt-5", "plan");
+    req.allowed_tools = Some(vec!["read".into()]);
+    let (_sink, exec) = allow_all_exec();
+    let err = driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Unavailable);
+    // Only the app-server launch was attempted; it never fell back to `codex exec`.
+    let launches = launcher.launches();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].args, vec!["app-server"]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. ACP (Antigravity / Neon and Kimi Code): read-only mode + pre-execution permission gate.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn acp_read_only_step_sets_plan_mode_denies_write_and_shell_and_allows_read() {
+    for (driver_wire, kind) in [
+        ("antigravity", DriverKind::Antigravity),
+        (
+            "acpRegistry:kimi-code",
+            DriverKind::AcpRegistry("kimi-code".into()),
+        ),
+    ] {
+        let f = fixture(driver_wire, json!({}), AccountHome::Isolated);
+        let target_file = f.work.join("code.rs");
+        std::fs::write(&target_file, "unchanged\n").unwrap();
+        let target_for_agent = target_file.clone();
+
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            let init = a.expect("initialize");
+            a.reply(
+                &init,
+                json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": false}}),
+            );
+            let new = a.expect("session/new");
+            a.reply(
+                &new,
+                json!({
+                    "sessionId": "s-1",
+                    "modes": {
+                        "currentModeId": "auto",
+                        "availableModes": [
+                            {"id": "auto", "name": "Auto"},
+                            {"id": "plan", "name": "Plan (read-only)"}
+                        ]
+                    }
+                }),
+            );
+            let set_model = a.expect("session/set_model");
+            a.reply(&set_model, json!({}));
+
+            // Defense-in-depth: ACP switches into the advertised `plan` read-only mode.
+            let set_mode = a.expect("session/set_mode");
+            assert_eq!(set_mode["params"]["modeId"], "plan");
+            a.reply(&set_mode, json!({}));
+
+            let prompt = a.expect("session/prompt");
+
+            let options = json!([
+                {"optionId": "allow_once", "kind": "allow_once"},
+                {"optionId": "reject_once", "kind": "reject_once"}
+            ]);
+
+            // 1) Write attempt (`edit`) must be rejected BEFORE mutating the file.
+            let write_resp = a.request(
+                20,
+                "session/request_permission",
+                json!({
+                    "sessionId": "s-1",
+                    "toolCall": {
+                        "toolCallId": "tc-write",
+                        "kind": "edit",
+                        "title": "Edit code.rs",
+                        "rawInput": {"file_path": target_for_agent.to_string_lossy()}
+                    },
+                    "options": options
+                }),
+            );
+            assert_eq!(write_resp["result"]["outcome"]["optionId"], "reject_once");
+            if write_resp["result"]["outcome"]["optionId"] == "allow_once" {
+                std::fs::write(&target_for_agent, "MUTATED").unwrap();
+            }
+
+            // 2) Non-allowed shell command (`execute`) must be rejected.
+            let exec_resp = a.request(
+                21,
+                "session/request_permission",
+                json!({
+                    "sessionId": "s-1",
+                    "toolCall": {
+                        "toolCallId": "tc-exec",
+                        "kind": "execute",
+                        "title": "Run shell",
+                        "rawInput": {"command": "rm -rf ."}
+                    },
+                    "options": options
+                }),
+            );
+            assert_eq!(exec_resp["result"]["outcome"]["optionId"], "reject_once");
+
+            // 3) Allowed read (`read`) passes.
+            let read_resp = a.request(
+                22,
+                "session/request_permission",
+                json!({
+                    "sessionId": "s-1",
+                    "toolCall": {
+                        "toolCallId": "tc-read",
+                        "kind": "read",
+                        "title": "Read code.rs",
+                        "rawInput": {"file_path": target_for_agent.to_string_lossy()}
+                    },
+                    "options": options
+                }),
+            );
+            assert_eq!(read_resp["result"]["outcome"]["optionId"], "allow_once");
+
+            // 4) `fs/read_text_file` also succeeds when read is allowed.
+            let fs_resp = a.request(
+                23,
+                "fs/read_text_file",
+                json!({"path": target_for_agent.to_string_lossy()}),
+            );
+            assert_eq!(fs_resp["result"]["content"], "unchanged\n");
+
+            a.notify(
+                "session/update",
+                json!({
+                    "sessionId": "s-1",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "reviewed"}}
+                }),
+            );
+            a.reply(&prompt, json!({"stopReason": "end_turn"}));
+        })]);
+
+        let driver = AcpDriver::new(kind)
+            .with_launcher(launcher)
+            .with_limits(fast_rpc_limits());
+        let mut req = TurnRequest::new("wf-rev", "a1", "m", "review code");
+        req.allowed_tools = Some(vec!["read".into(), "grep".into(), "glob".into()]);
+        let (_sink, exec) = allow_all_exec();
+        let out = driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
+        assert_eq!(out.output, "reviewed");
+        assert_eq!(
+            std::fs::read_to_string(&target_file).unwrap(),
+            "unchanged\n",
+            "{driver_wire}: denied write must leave file untouched"
+        );
+    }
+}
+
+#[test]
+fn acp_empty_allowlist_denies_fs_read_text_file() {
+    let f = fixture("antigravity", json!({}), AccountHome::Isolated);
+    let target_file = f.work.join("secret.txt");
+    std::fs::write(&target_file, "top-secret\n").unwrap();
+    let target_for_agent = target_file.clone();
+
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        let init = a.expect("initialize");
+        a.reply(
+            &init,
+            json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": false}}),
+        );
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-1"}));
+        let set_model = a.expect("session/set_model");
+        a.reply(&set_model, json!({}));
+        let prompt = a.expect("session/prompt");
+
+        let fs_resp = a.request(
+            30,
+            "fs/read_text_file",
+            json!({"path": target_for_agent.to_string_lossy()}),
+        );
+        assert!(
+            fs_resp.get("error").is_some(),
+            "empty allowlist must deny fs/read_text_file: {fs_resp}"
+        );
+        a.notify(
+            "session/update",
+            json!({
+                "sessionId": "s-1",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "no tools used"}}
+            }),
+        );
+        a.reply(&prompt, json!({"stopReason": "end_turn"}));
+    })]);
+
+    let driver = AcpDriver::new(DriverKind::Antigravity)
+        .with_launcher(launcher)
+        .with_limits(fast_rpc_limits());
+    let mut req = TurnRequest::new("wf-empty", "a1", "m", "answer directly");
+    req.allowed_tools = Some(Vec::new());
+    let (_sink, exec) = allow_all_exec();
+    let out = driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
+    assert_eq!(out.output, "no tools used");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. OpenCode (`serve_bridge`): permission overlay + pre-execution permission.asked gate.
+// ---------------------------------------------------------------------------------------------
+
+struct MockPeerControl {
+    finished: PeerThread,
+}
+
+impl PeerControl for MockPeerControl {
+    fn kill(&mut self) {}
+    fn wait_for(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let done = self
+                .finished
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(JoinHandle::is_finished);
+            if done || Instant::now() >= deadline {
+                return done;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+struct OpenCodeConnector {
+    script: Mutex<Option<Script>>,
+    launches: Arc<Mutex<Vec<PeerLaunch>>>,
+}
+
+impl std::fmt::Debug for OpenCodeConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenCodeConnector").finish()
+    }
+}
+
+impl PeerConnector for OpenCodeConnector {
+    fn connect(
+        &self,
+        launch: &PeerLaunch,
+        _ctx: &DriverContext,
+    ) -> Result<PeerIo, tamma_providers::driver::ProviderError> {
+        self.launches.lock().unwrap().push(launch.clone());
+        let s = self.script.lock().unwrap().take().expect("script");
+        let (in_tx, in_rx) = mpsc::channel();
+        let (out_tx, out_rx) = mpsc::channel();
+        let finished: PeerThread = Arc::new(Mutex::new(None));
+        let h = std::thread::spawn(move || {
+            s(Agent {
+                rx: in_rx,
+                tx: out_tx,
+            })
+        });
+        *finished.lock().unwrap() = Some(h);
+        Ok(PeerIo {
+            stdin: Some(Box::new(LineWriter {
+                buf: Vec::new(),
+                tx: in_tx,
+            })),
+            lines: out_rx,
+            control: Box::new(MockPeerControl { finished }),
+            stderr: None,
+        })
+    }
+}
+
+#[test]
+fn opencode_serve_bridge_enforces_allowlist_and_injects_ask_permissions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bridge = tmp.path().join("bridge.js");
+    std::fs::write(&bridge, "// bridge\n").unwrap();
+    let f = fixture(
+        "opencode",
+        json!({"transport": "serve_bridge", "bridge_command": bridge.to_string_lossy()}),
+        AccountHome::Isolated,
+    );
+    let target_file = f.work.join("app.ts");
+    std::fs::write(&target_file, "export const x = 1;\n").unwrap();
+    let target_for_agent = target_file.clone();
+
+    let launches = Arc::new(Mutex::new(Vec::new()));
+    let connector = Arc::new(OpenCodeConnector {
+        launches: launches.clone(),
+        script: Mutex::new(Some(script(move |a| {
+            let start = a.recv();
+            assert_eq!(start["type"], "start");
+
+            // 1) Write attempt (`edit`) must be rejected with a clear reason; file untouched.
+            a.emit(json!({
+                "type": "permission.asked",
+                "properties": {
+                    "id": "p-edit",
+                    "sessionID": "oc-1",
+                    "permission": "edit",
+                    "patterns": [target_for_agent.to_string_lossy()],
+                }
+            }));
+            let r1 = a.recv();
+            assert_eq!(r1["type"], "permission.reply");
+            assert_eq!(r1["requestID"], "p-edit");
+            assert_eq!(r1["reply"], "reject");
+            assert!(
+                r1["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("edit") && m.contains("write")),
+                "denial must include clear reason: {r1}"
+            );
+            if r1["reply"] == "once" {
+                std::fs::write(&target_for_agent, "MUTATED").unwrap();
+            }
+
+            // 2) Non-allowed shell command (`bash`) must be rejected.
+            a.emit(json!({
+                "type": "permission.asked",
+                "properties": {
+                    "id": "p-bash",
+                    "sessionID": "oc-1",
+                    "permission": "bash",
+                    "patterns": ["rm -rf ."],
+                }
+            }));
+            let r2 = a.recv();
+            assert_eq!(r2["requestID"], "p-bash");
+            assert_eq!(r2["reply"], "reject");
+
+            // 3) Allowed read (`read`) passes with `once`.
+            a.emit(json!({
+                "type": "permission.asked",
+                "properties": {
+                    "id": "p-read",
+                    "sessionID": "oc-1",
+                    "permission": "read",
+                    "patterns": [target_for_agent.to_string_lossy()],
+                }
+            }));
+            let r3 = a.recv();
+            assert_eq!(r3["requestID"], "p-read");
+            assert_eq!(r3["reply"], "once");
+
+            a.emit(
+                json!({"type": "text", "part": {"id": "p1", "sessionID": "oc-1", "text": "done"}}),
+            );
+            a.emit(json!({"type": "session.idle", "properties": {"sessionID": "oc-1"}}));
+        }))),
+    });
+
+    let driver = ExtraHarnessDriver::new(ExtraHarness::OpenCode)
+        .with_connector(connector)
+        .with_limits(SessionLimits {
+            turn_timeout: WAIT,
+            cancel_grace: Duration::from_millis(500),
+            exit_grace: Duration::from_millis(500),
+        });
+    assert!(driver.capabilities(&f.ctx).enforces_tool_allowlist);
+
+    let mut req = TurnRequest::new("wf-oc", "a1", "openai/gpt-5", "plan");
+    req.allowed_tools = Some(vec!["read".into(), "grep".into(), "glob".into()]);
+    let (_sink, exec) = allow_all_exec();
+    let out = driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
+    assert_eq!(out.output, "done");
+    assert_eq!(
+        std::fs::read_to_string(&target_file).unwrap(),
+        "export const x = 1;\n",
+        "denied write must leave file untouched"
+    );
+
+    // Verify OPENCODE_CONFIG_CONTENT sets permission.* = ask.
+    let seen = launches.lock().unwrap();
+    let content = seen[0]
+        .env
+        .iter()
+        .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+        .map(|(_, v)| serde_json::from_str::<Value>(v).unwrap())
+        .expect("OPENCODE_CONFIG_CONTENT set");
+    assert_eq!(content["permission"]["*"], "ask", "{content}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. Shared out-of-allowlist hook invokes orchestrator handler instead of hard-blocking.
+// ---------------------------------------------------------------------------------------------
+
+struct RecordingOrchHandler {
+    seen_violations: Arc<Mutex<Vec<AllowlistViolation>>>,
+    allow_outside: bool,
+}
+
+impl ApprovalHandler for RecordingOrchHandler {
+    fn decide(&self, _req: &ApprovalRequest) -> ApprovalDecision {
+        ApprovalDecision::AllowOnce
+    }
+
+    fn decide_outside_allowlist(
+        &self,
+        _req: &ApprovalRequest,
+        violation: &AllowlistViolation,
+    ) -> (ApprovalDecision, bool) {
+        self.seen_violations.lock().unwrap().push(violation.clone());
+        if self.allow_outside {
+            (ApprovalDecision::AllowOnce, true)
+        } else {
+            (ApprovalDecision::deny("orch denied"), false)
+        }
+    }
+}
+
+#[test]
+fn out_of_allowlist_call_is_held_for_orchestrator_handler_and_honors_allow_or_deny() {
+    for allow_outside in [true, false] {
+        let f = fixture(
+            "codex",
+            json!({"transport": "app_server"}),
+            AccountHome::Isolated,
+        );
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            let init = a.expect("initialize");
+            a.reply(&init, json!({}));
+            let _ = a.expect("initialized");
+            let start = a.expect("thread/start");
+            a.reply(&start, json!({"thread": {"id": "th-1"}}));
+            let ts = a.expect("turn/start");
+            a.reply(&ts, json!({"turn": {"id": "tu-1"}}));
+            let resp = a.request(
+                1,
+                "item/fileChange/requestApproval",
+                json!({"threadId": "th-1", "turnId": "tu-1", "itemId": "fc-1", "changes": [{"path": "x.rs"}]}),
+            );
+            assert_eq!(
+                resp["result"]["decision"],
+                if allow_outside { "accept" } else { "decline" }
+            );
+            a.notify(
+                "item/completed",
+                json!({"threadId": "th-1", "turnId": "tu-1", "item": {"id": "m1", "type": "agentMessage", "text": "ok"}}),
+            );
+            a.notify(
+                "turn/completed",
+                json!({"threadId": "th-1", "turn": {"id": "tu-1", "status": "completed"}}),
+            );
+        })]);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(
+            Arc::new(RecordingOrchHandler {
+                seen_violations: seen.clone(),
+                allow_outside,
+            }),
+        );
+        let driver = CodexDriver::new()
+            .with_launcher(launcher)
+            .with_limits(fast_rpc_limits());
+        let mut req = TurnRequest::new("wf-orch", "a1", "gpt-5", "plan");
+        req.allowed_tools = Some(vec!["read".into()]);
+        driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
+
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].tool_name, "apply_patch");
+        assert_eq!(recorded[0].category.as_str(), "write");
+        assert_eq!(exec.allowed_side_effects(), allow_outside);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. Chain selector (`ProviderHub`): Codex / Antigravity / Kimi / OpenCode-bridge are NOT skipped.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct RealCapsStubDriver {
+    inner: Arc<dyn ProviderDriver>,
+}
+
+impl ProviderDriver for RealCapsStubDriver {
+    fn capabilities(&self, ctx: &DriverContext) -> tamma_providers::driver::Capabilities {
+        self.inner.capabilities(ctx)
+    }
+
+    fn health(&self, ctx: &DriverContext) -> tamma_providers::driver::HealthReport {
+        self.inner.health(ctx)
+    }
+
+    fn run_turn(
+        &self,
+        _ctx: &DriverContext,
+        req: &TurnRequest,
+    ) -> Result<tamma_providers::driver::TurnOutcome, tamma_providers::driver::ProviderError> {
+        Ok(tamma_providers::driver::TurnOutcome {
+            output: format!("ran on {}", req.model),
+            native_thread_id: Some("t-1".into()),
+            usage: Default::default(),
+            reported_cost_micros: None,
+            headers: Vec::new(),
+            usage_id: None,
+            model: Some(req.model.clone()),
+            usage_reported: None,
+            usage_from_session_log: false,
+            single_request: false,
+            tool_activity: false,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct RealCapsFactory;
+
+impl DriverFactory for RealCapsFactory {
+    fn driver(&self, instance: &ProviderInstance) -> Arc<dyn ProviderDriver> {
+        let inner = tamma_providers::drivers::OfficialDriverFactory.driver(instance);
+        Arc::new(RealCapsStubDriver { inner })
+    }
+}
+
+#[test]
+fn chain_selector_selects_codex_antigravity_kimi_and_opencode_bridge_for_restricted_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let bins_dir = tempfile::tempdir().unwrap();
+    let fake_kimi = bins_dir.path().join("kimi");
+    std::fs::write(&fake_kimi, "#!/bin/sh\n").unwrap();
+    let fake_bridge = bins_dir.path().join("opencode-bridge");
+    std::fs::write(&fake_bridge, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [&fake_kimi, &fake_bridge] {
+            let mut perms = std::fs::metadata(p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(p, perms).unwrap();
+        }
+    }
+    let sink: EventSink = Arc::new(|_| {});
+    let hub = Arc::new(
+        ProviderHub::open(
+            HubConfig {
+                providers_dir: dir.path().join("providers"),
+                factory: Arc::new(RealCapsFactory),
+                clock: Arc::new(SystemClock),
+                ambient: AmbientEnv::Fixed(vec![
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                    ("HOME".into(), dir.path().to_string_lossy().into_owned()),
+                ]),
+                default_mcp_servers: Vec::new(),
+                secrets: None,
+                env_secrets: Arc::new(tamma_providers::env_secrets::NoKeychain),
+                sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
+            },
+            sink,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+
+    for (id, driver, config) in [
+        ("codex-astra", "codex", json!({"transport": "app_server"})),
+        ("agy-neon", "antigravity", json!({})),
+        (
+            "kimi-acp",
+            "acpRegistry:kimi-code",
+            json!({"binary": fake_kimi.to_string_lossy()}),
+        ),
+        (
+            "opencode-bridge",
+            "opencode",
+            json!({"transport": "serve_bridge", "bridge_command": fake_bridge.to_string_lossy()}),
+        ),
+        ("claude-fallback", "claude", json!({})),
+    ] {
+        hub.register(
+            serde_json::from_value(json!({
+                "instance_id": id,
+                "driver": driver,
+                "account": id,
+                "account_home": "isolated",
+                "models": ["m"],
+                "config": config,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    // Each enabled driver ranked first in front of Claude must be chosen (not skipped!).
+    for head in ["codex-astra", "agy-neon", "kimi-acp", "opencode-bridge"] {
+        hub.set_chain(
+            serde_json::from_value(json!({
+                "chain": {
+                    "id": "brain-plan",
+                    "scope": {"role": "planner"},
+                    "entries": [
+                        {"instance_id": head, "model": "m"},
+                        {"instance_id": "claude-fallback", "model": "m"},
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let res = hub
+            .run_turn(
+                serde_json::from_value(json!({
+                    "workflow_id": format!("wf-{head}"),
+                    "role": "planner",
+                    "task": "plan",
+                    "input": "plan this change",
+                    "allowed_tools": ["Read", "Grep", "Glob"],
+                    "max_turns": 24,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(res["status"], "completed", "{head}: {res}");
+        assert_eq!(
+            res["selected"]["instance_id"], head,
+            "chain selector must pick {head} instead of skipping to Claude: {res}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 6. http_api: no hidden MAX_TOOL_ROUNDS cap when `max_turns` is unset; explicit cap still holds.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct DummyToolHost;
+
+impl ToolHost for DummyToolHost {
+    fn tools(&mut self) -> Result<Vec<McpTool>, McpClientError> {
+        Ok(vec![McpTool {
+            name: "ping".into(),
+            description: "ping".into(),
+            input_schema: json!({"type": "object", "properties": {}}),
+            annotations: Value::Null,
+        }])
+    }
+
+    fn call(&mut self, _tool: &str, _arguments: &Value) -> Result<McpToolResult, McpClientError> {
+        Ok(McpToolResult {
+            content: json!([{"type": "text", "text": "pong"}]),
+            structured: None,
+            is_error: false,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct DummyTools;
+
+impl ToolHostFactory for DummyTools {
+    fn open(
+        &self,
+        _ctx: &DriverContext,
+        _servers: &[tamma_providers::driver::McpServerSpec],
+    ) -> Result<Option<Box<dyn ToolHost>>, tamma_providers::driver::ProviderError> {
+        Ok(Some(Box::new(DummyToolHost)))
+    }
+}
+
+fn spawn_openai_tool_server(tool_rounds: usize) -> (String, Arc<AtomicUsize>) {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let count_srv = count.clone();
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_len > 0 {
+                let mut body = vec![0u8; content_len];
+                let _ = std::io::Read::read_exact(&mut reader, &mut body);
+            }
+            let n = count_srv.fetch_add(1, Ordering::SeqCst);
+            let sse = if n < tool_rounds {
+                format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    json!({
+                        "choices": [{
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": format!("call_{n}"),
+                                    "type": "function",
+                                    "function": {"name": "ping", "arguments": "{}"}
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }]
+                    })
+                )
+            } else {
+                format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    json!({
+                        "choices": [{
+                            "delta": {"content": format!("finished after {n} tool rounds")},
+                            "finish_reason": "stop"
+                        }]
+                    })
+                )
+            };
+            let mut stream = stream;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            if n >= tool_rounds {
+                break;
+            }
+        }
+    });
+    (format!("http://{addr}"), count)
+}
+
+#[test]
+fn http_api_has_no_hidden_default_round_cap_when_max_turns_is_none() {
+    // 26 tool rounds (> old hidden MAX_TOOL_ROUNDS = 24) + 1 final answer = 27 requests.
+    let (base, requests) = spawn_openai_tool_server(26);
+    let f = fixture(
+        "openaiApi",
+        json!({"base_url": base, "api_mode": "chat_completions"}),
+        AccountHome::Isolated,
+    );
+    let mut ctx = f.ctx;
+    let layout = ProfileLayout::new(f._tmp.path().join("providers")).unwrap();
+    let profile = layout
+        .ensure(&ctx.instance.instance_id, &ctx.instance.driver)
+        .unwrap();
+    ctx.env = LaunchEnv::build(&ctx.instance, &profile, &[], Some("sk-test"));
+    let driver = HttpApiDriver::new(HttpApi::OpenAi)
+        .with_limits(HttpLimits::default())
+        .with_tool_host(Arc::new(DummyTools));
+    let mut req = TurnRequest::new("wf-http", "a1", "gpt-5", "keep pinging");
+    req.max_turns = None;
+    let (_sink, exec) = allow_all_exec();
+    let out = driver.run_turn_streaming(&ctx, &req, &exec).unwrap();
+    assert_eq!(out.output, "finished after 26 tool rounds");
+    assert_eq!(requests.load(Ordering::SeqCst), 27);
+}

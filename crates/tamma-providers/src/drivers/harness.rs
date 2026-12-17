@@ -1858,7 +1858,7 @@ mod tests {
         let caps = h.capabilities(&ctx);
         assert!(!caps.enforces_tool_allowlist && !caps.enforces_max_turns);
         let mut req = TurnRequest::new("wf", "a", "m", "x");
-        req.max_turns = Some(2);
+        req.allowed_tools = Some(vec!["read".into()]);
         assert_eq!(
             h.run_turn(&ctx, &req).unwrap_err().kind,
             ErrorKind::Unsupported

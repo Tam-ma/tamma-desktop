@@ -28,7 +28,7 @@ fn plan_directive() -> StepDirective {
             role: Role::Planner,
             tier: ModelTier::Frontier,
             allowed_tools: tools(&["read", "grep", "glob"]),
-            max_turns: 24,
+            max_turns: Some(24),
         }],
         max_retries: 2,
         directive_hash: "0".repeat(64),
@@ -103,4 +103,39 @@ fn the_full_brains_tool_names_map_to_the_same_permissions_as_the_lite_ones() {
             "{name}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn brain_step_without_max_turns_forwards_none_so_no_turn_cap_is_passed() {
+    let w = world().await;
+    w.account
+        .next_turn_from(|_| reply(r#"{"tasks":["Sort the list"]}"#.to_owned()));
+    let exec = w.executor("acme/gridcalc#113");
+    let mut directive = plan_directive();
+    directive.exact_calls = vec![ExactCall::ProviderTurn {
+        role: Role::Planner,
+        tier: ModelTier::Frontier,
+        allowed_tools: tools(&["read", "grep", "glob"]),
+        max_turns: None,
+    }];
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let ctx = StepContext {
+        run_id: "run-no-max-turns",
+        depth: 0,
+        directive: &directive,
+        cancel: &cancel,
+    };
+    let call = directive.exact_calls[0].clone();
+    let outcome = tokio::task::block_in_place(|| exec.execute(&ctx, &call));
+    assert_eq!(
+        (outcome.status, outcome.note.as_deref()),
+        (CallStatus::Succeeded, None),
+    );
+    let requests = w.account.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].max_turns, None);
+    assert_eq!(
+        requests[0].allowed_tools.as_deref(),
+        Some(&tools(&["Read", "Grep", "Glob"])[..])
+    );
 }

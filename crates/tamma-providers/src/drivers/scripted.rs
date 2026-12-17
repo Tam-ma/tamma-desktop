@@ -676,9 +676,10 @@ impl ScriptedDriver {
             let mut s = self.account.lock();
             s.requests.push(req.clone());
             check_restrictions(&s.capabilities, req)?;
-            // A tool call costs one model turn and the final answer another.
+            // A tool call costs one model turn and the final answer another (enforced only when
+            // the scripted account declares native `enforces_max_turns`).
             let needed = if script.approval_tool.is_some() { 2 } else { 1 };
-            if req.max_turns.is_some_and(|m| m < needed) {
+            if s.capabilities.enforces_max_turns && req.max_turns.is_some_and(|m| m < needed) {
                 return Err(ProviderError::new(
                     ErrorKind::Unknown,
                     "scripted: the turn budget ran out (max turns reached)",
@@ -726,11 +727,12 @@ impl ScriptedDriver {
                 tool_set: script.tool_set,
             };
             sink.on_event(TurnEvent::ApprovalRequested(approval.clone()));
-            let decision = if req.tool_permitted(tool) {
-                exec.decide(&approval)
-            } else {
-                crate::driver::ApprovalDecision::deny("the tool is not in this turn's allowlist")
-            };
+            let decision = crate::tool_allowlist::decide(
+                exec,
+                req.allowed_tools.as_deref(),
+                ctx.cwd.as_deref(),
+                &approval,
+            );
             self.account.lock().decisions.push(decision.clone());
             let (out, is_error) = match &decision {
                 crate::driver::ApprovalDecision::Deny { reason } => {

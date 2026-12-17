@@ -1126,7 +1126,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             role: Role::Planner,
             tier: ModelTier::Balanced,
             allowed_tools: vec!["read".into()],
-            max_turns: 3,
+            max_turns: Some(3),
         }]
     } else if full {
         vec![
@@ -1134,7 +1134,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
                 role: Role::Planner,
                 tier: ModelTier::Balanced,
                 allowed_tools: vec!["read".into()],
-                max_turns: 4,
+                max_turns: Some(4),
             },
             ExactCall::VerifyGate {
                 gate_id: "g1".into(),
@@ -1154,14 +1154,14 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             role: Role::Implementer,
             tier: ModelTier::Balanced,
             allowed_tools: vec![],
-            max_turns: 2,
+            max_turns: Some(2),
         }]
     } else if workflow == "provider_turn.v1" {
         vec![ExactCall::ProviderTurn {
             role: Role::Planner,
             tier: ModelTier::Balanced,
             allowed_tools: vec!["read".into()],
-            max_turns: 3,
+            max_turns: Some(3),
         }]
     } else {
         Vec::new()
@@ -1422,7 +1422,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                                     "edit_file".into(),
                                     "run_tests".into(),
                                 ],
-                                max_turns: 40,
+                                max_turns: Some(40),
                             },
                             ExactCall::GitAction {
                                 action_key: "commit".into(),
@@ -1609,7 +1609,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                             role: Role::Implementer,
                             tier: ModelTier::Fast,
                             allowed_tools: vec![],
-                            max_turns: 2,
+                            max_turns: Some(2),
                         }],
                     ),
                 });

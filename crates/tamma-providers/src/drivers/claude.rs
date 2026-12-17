@@ -1059,10 +1059,8 @@ fn drive_inner(
                         .on_event(TurnEvent::ApprovalRequested(req.clone()));
                     let decision = if interrupted_at.is_some() {
                         ApprovalDecision::deny("the turn is being cancelled")
-                    } else if allowed_tools.is_some_and(|t| !t.contains(&req.tool_name)) {
-                        ApprovalDecision::deny("the tool is not in this turn's allowlist")
                     } else {
-                        exec.decide(&req)
+                        crate::tool_allowlist::decide(exec, allowed_tools, None, &req)
                     };
                     peer.send(&wire.approval_frame(&req, &decision));
                 }

@@ -82,6 +82,8 @@ pub trait RpcProcess: Send {
 /// The sandbox Codex uses on a person's own Codex folder (normal sign-in or a chosen folder), for
 /// a Codex without permission profiles.
 pub(crate) const SHARED_FOLDER_SANDBOX: &str = "workspace-write";
+/// The native read-only sandbox Codex uses for non-writing restricted steps (defense in depth).
+pub(crate) const READ_ONLY_SANDBOX: &str = "read-only";
 
 /// The permission profile Tamma selects on a person's own Codex folder: Codex's `:workspace`
 /// (writes only inside the project) plus network, so the agent can start the app on a local port
@@ -1554,15 +1556,32 @@ impl CodexDriver {
         servers: &[McpServerSpec],
         options: Option<&TurnOptions>,
         no_native_agents: bool,
+        allowed_tools: Option<&[String]>,
     ) -> Value {
-        let mut p = json!({ "model": (!model.is_empty()).then_some(model), "approvalPolicy": Self::approval_policy(&ctx.instance) });
+        let read_only =
+            allowed_tools.is_some_and(|tools| !crate::tool_allowlist::allows_write(tools));
+        // Restricted turns always use `"untrusted"` approvalPolicy so Codex asks Tamma before
+        // running untrusted commands or file edits, regardless of `config.approval_policy`.
+        let approval_policy = if allowed_tools.is_some() {
+            "untrusted".to_owned()
+        } else {
+            Self::approval_policy(&ctx.instance)
+        };
+        let mut p = json!({
+            "model": (!model.is_empty()).then_some(model),
+            "approvalPolicy": approval_policy,
+        });
         if let Some(cwd) = &ctx.cwd {
             p["cwd"] = json!(cwd.to_string_lossy());
         }
         let mut config = codex_mcp_config(servers);
-        // On the person's own Codex folder, its `config.toml` must not loosen the sandbox (for
-        // example to `danger-full-access`): Tamma says which permission profile applies.
-        if ctx.instance.account_home != crate::registry::AccountHome::Isolated {
+        if read_only {
+            // Native read-only sandbox (defense in depth): never start a read-only step with
+            // `workspace-write` or the shared-folder `:workspace` profile.
+            p["sandbox"] = json!(READ_ONLY_SANDBOX);
+        } else if ctx.instance.account_home != crate::registry::AccountHome::Isolated {
+            // On the person's own Codex folder, its `config.toml` must not loosen the sandbox (for
+            // example to `danger-full-access`): Tamma says which permission profile applies.
             config.extend(shared_folder_profile());
         }
         if let Some(level) = options.and_then(|o| o.reasoning_effort.as_deref()) {
@@ -1607,6 +1626,7 @@ impl CodexDriver {
             servers,
             req.options.as_ref(),
             req.no_native_agents,
+            req.allowed_tools.as_deref(),
         );
         let method = match req.native_thread_id.as_deref() {
             Some(id) => {
@@ -1695,6 +1715,15 @@ impl CodexDriver {
         });
         if let Some(cwd) = &ctx.cwd {
             turn_params["cwd"] = json!(cwd);
+        }
+        if let Some(tools) = req.allowed_tools.as_deref() {
+            turn_params["approvalPolicy"] = json!("untrusted");
+            if !crate::tool_allowlist::allows_write(tools) {
+                turn_params["sandboxPolicy"] = json!({
+                    "type": "readOnly",
+                    "networkAccess": false,
+                });
+            }
         }
         let turn = match conn.call(
             "turn/start",
@@ -1800,7 +1829,17 @@ impl CodexDriver {
                     if !st.foreign(&params) {
                         st.saw_activity = true;
                     }
-                    self.answer_request(conn, &st, &id, &method, &params, interrupted_at, exec);
+                    self.answer_request(
+                        conn,
+                        &st,
+                        &id,
+                        &method,
+                        &params,
+                        interrupted_at,
+                        exec,
+                        req.allowed_tools.as_deref(),
+                        ctx.cwd.as_deref(),
+                    );
                 }
                 // Responses to steer / interrupt requests carry nothing the turn needs.
                 Frame::Response { .. } => {}
@@ -1833,6 +1872,8 @@ impl CodexDriver {
         params: &Value,
         interrupted_at: Option<Instant>,
         exec: &TurnExecutionContext,
+        allowed_tools: Option<&[String]>,
+        cwd: Option<&Path>,
     ) {
         match method {
             m if approval_tool(m).is_some() => {
@@ -1865,7 +1906,7 @@ impl CodexDriver {
                 let decision = if interrupted_at.is_some() || st.foreign(params) {
                     ApprovalDecision::deny("the turn is being cancelled")
                 } else {
-                    exec.decide(&req)
+                    crate::tool_allowlist::decide(exec, allowed_tools, cwd, &req)
                 };
                 conn.respond(id, json!({"decision": codex_decision(&decision)}));
             }
@@ -1911,7 +1952,9 @@ impl CodexDriver {
             let mut conn = match self.acquire(ctx, &exec.cancel)? {
                 Acquire::Ready(c) => c,
                 Acquire::NoAppServer(_)
-                    if transport == CodexTransport::Auto && !req.fork_session =>
+                    if transport == CodexTransport::Auto
+                        && !req.fork_session
+                        && req.allowed_tools.is_none() =>
                 {
                     return self.run_exec(ctx, req, exec);
                 }
@@ -2224,7 +2267,7 @@ impl ProviderDriver for CodexDriver {
     }
 
     fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
-        let mut caps = match CodexTransport::from_config(&ctx.instance.config) {
+        match CodexTransport::from_config(&ctx.instance.config) {
             Ok(CodexTransport::Exec) => {
                 let mut c = Capabilities::none(Protocol::CliStructured);
                 c.structured_turns = true;
@@ -2232,7 +2275,7 @@ impl ProviderDriver for CodexDriver {
                 c.handoff_injection = true;
                 c.cancellation = true;
                 c.notes.push(
-                    "transport: codex exec --json (native resume/fork/rollback need app-server)"
+                    "transport: codex exec --json (no approval channel: tool-restricted turns fail closed)"
                         .into(),
                 );
                 c
@@ -2248,11 +2291,17 @@ impl ProviderDriver for CodexDriver {
                 c.cancellation = true;
                 c.usage_probe = true;
                 c.model_discovery = true;
+                c.enforces_tool_allowlist = true;
                 c.notes.push(if t == CodexTransport::Auto {
-                    "transport: persistent codex app-server (exec fallback when unavailable)".into()
+                    "transport: persistent codex app-server (exec fallback when unavailable and unrestricted)"
+                        .into()
                 } else {
                     "transport: persistent codex app-server".into()
                 });
+                c.notes.push(
+                    "tool allowlist enforced via app-server approvals and read-only sandbox on non-write steps"
+                        .into(),
+                );
                 c
             }
             Err(e) => {
@@ -2260,10 +2309,7 @@ impl ProviderDriver for CodexDriver {
                 c.notes.push(e.message);
                 c
             }
-        };
-        caps.notes
-            .push("no native tool allowlist / turn budget: restricted turns fail closed".into());
-        caps
+        }
     }
 
     fn health(&self, ctx: &DriverContext) -> HealthReport {
@@ -2342,10 +2388,9 @@ impl ProviderDriver for CodexDriver {
         req: &TurnRequest,
         exec: &TurnExecutionContext,
     ) -> Result<TurnOutcome, ProviderError> {
-        // Codex runs its own tools (shell, apply_patch, reads inside the sandbox) and exposes no
-        // tool allowlist or agentic step budget on `app-server` or `exec`: approval policies
-        // only gate some effects, so a restricted turn fails closed before anything starts.
-        if let Err(e) = req.reject_restricted("the Codex driver") {
+        if let Err(e) =
+            crate::driver::validate_restrictions(req.allowed_tools.as_deref(), req.max_turns)
+        {
             return finish_turn(exec, Err(e));
         }
         if exec.cancel.is_cancelled() {
@@ -2358,7 +2403,10 @@ impl ProviderDriver for CodexDriver {
             );
         }
         let result = CodexTransport::from_config(&ctx.instance.config).and_then(|t| match t {
-            CodexTransport::Exec => self.run_exec(ctx, req, exec),
+            CodexTransport::Exec => {
+                req.reject_restricted("the Codex exec transport")?;
+                self.run_exec(ctx, req, exec)
+            }
             t => self.run_app_server(ctx, req, exec, t),
         });
         finish_turn(exec, result)
@@ -2467,7 +2515,7 @@ mod shared_folder_tests {
             AccountHome::Custom("/home/dev/.codex-work".into()),
         ] {
             let (_tmp, ctx) = ctx(home.clone());
-            let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
+            let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false, None);
             let config = &p["config"];
             assert_eq!(
                 config["default_permissions"], SHARED_FOLDER_PROFILE,
@@ -2482,7 +2530,7 @@ mod shared_folder_tests {
         }
         // A separate sign-in keeps the settings Tamma gave it.
         let (_tmp, ctx) = ctx(AccountHome::Isolated);
-        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false, None);
         assert!(
             p.get("sandbox").is_none() && p.get("config").is_none(),
             "{p}"
@@ -2492,7 +2540,7 @@ mod shared_folder_tests {
     #[test]
     fn a_codex_without_permission_profiles_gets_the_plain_sandbox() {
         let (_tmp, ctx) = ctx(AccountHome::System);
-        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, true);
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, true, None);
         assert!(uses_shared_folder_profile(&p));
         let legacy = legacy_sandbox(p);
         assert_eq!(legacy["sandbox"], SHARED_FOLDER_SANDBOX, "{legacy}");
@@ -2508,17 +2556,17 @@ mod shared_folder_tests {
         // Other settings stay.
         assert_eq!(legacy["config"]["features.multi_agent"], false, "{legacy}");
         // With nothing else set, no empty `config` is sent.
-        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false, None);
         assert!(legacy_sandbox(p).get("config").is_none());
     }
 
     #[test]
     fn an_orchestrator_turn_turns_codex_sub_agents_off() {
         let (_tmp, ctx) = ctx(AccountHome::Isolated);
-        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, true);
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, true, None);
         assert_eq!(p["config"]["features.multi_agent"], false, "{p}");
         assert_eq!(p["config"]["features.multi_agent_v2"], false, "{p}");
-        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false, None);
         assert!(p.get("config").is_none(), "{p}");
     }
 

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
-use tamma_providers::driver::{ApprovalDecision, ApprovalRequest, FnApprovals};
+use tamma_providers::driver::{ApprovalDecision, ApprovalRequest};
 use tamma_workflows::{engine::WorkflowRow, Workflows};
 
 use serde_json::{json, Value};
@@ -280,7 +280,7 @@ impl DaemonExecutor {
         ctx: &StepContext<'_>,
         role: Role,
         allowed_tools: &[String],
-        max_turns: u16,
+        max_turns: Option<u16>,
         delivery: &mut Delivery,
         extra_input: Option<&str>,
     ) -> CallOutcome {
@@ -493,7 +493,7 @@ Return a JSON object with:
             fresh_session: false,
             mcp_servers: Vec::new(),
             allowed_tools: Some(permissions.tools),
-            max_turns: Some(max_turns),
+            max_turns,
             model: None,
             options: None,
             long_task: false,
@@ -531,55 +531,15 @@ Return a JSON object with:
         let confined_turn = turn_sandbox.clone();
         let execution = tamma_providers::driver::TurnExecutionContext::default()
             .with_sandbox_controller(turn_sandbox)
-            .with_approvals(Arc::new(FnApprovals(move |request: &ApprovalRequest| {
-                let turn_confinement = confined_turn.confinement();
-                let (sandbox_verified, confinement) = match turn_confinement {
-                    tamma_providers::sandbox::TurnConfinement::Verified => {
-                        (true, CheckConfinement::Sandboxed)
-                    }
-                    tamma_providers::sandbox::TurnConfinement::Failed => {
-                        (false, CheckConfinement::SandboxFailed)
-                    }
-                    tamma_providers::sandbox::TurnConfinement::Pending
-                    | tamma_providers::sandbox::TurnConfinement::Unsandboxed => {
-                        (false, CheckConfinement::Unsandboxed)
-                    }
-                };
-                let live_dial = workflows
-                    .upgrade()
-                    .map(|wf| wf.effective_dial())
-                    .unwrap_or(policy.dial);
-                let turn_policy =
-                    if sandbox_verified == policy.sandbox_verified && live_dial == policy.dial {
-                        std::borrow::Cow::Borrowed(&policy)
-                    } else {
-                        std::borrow::Cow::Owned(tamma_providers::approvals::ReadPolicy {
-                            dial: live_dial,
-                            sandbox_verified,
-                            ..policy.clone()
-                        })
-                    };
-                if turn_confinement == tamma_providers::sandbox::TurnConfinement::Pending {
-                    if let Some(deny) = pending_sandbox_handshake_deny(
-                        &turn_policy,
-                        scope.as_deref(),
-                        &cancel,
-                        request,
-                        &confined_turn,
-                    ) {
-                        return deny;
-                    }
-                }
-                decide_tool_call(
-                    &workflows,
-                    workflow.as_ref(),
-                    &turn_policy,
-                    scope.as_deref(),
-                    &cancel,
-                    request,
-                    confinement,
-                )
-            })))
+            .with_approvals(Arc::new(BrainStepApprovals {
+                step: d.stage_id.clone(),
+                workflows,
+                workflow,
+                policy,
+                scope,
+                cancel,
+                confined_turn,
+            }))
             .with_control(tamma_providers::driver::TurnControl::from_token(
                 ctx.cancel.clone(),
             ));
@@ -1913,11 +1873,10 @@ fn run_check_confined(
     }
 }
 
-/// The reason a ProviderTurn is malformed, if any. `allowed_tools` (empty = no tools) and
-/// `max_turns` are restrictions, never hints: they are validated here and then enforced by
-/// the hub's routing (only enforcing drivers) — never dropped.
-fn turn_restriction_gap(allowed_tools: &[String], max_turns: u16) -> Option<&'static str> {
-    if max_turns == 0 {
+/// The reason a ProviderTurn is malformed, if any. `allowed_tools` (empty = no tools) is a
+/// hard allowlist restriction; `max_turns` is optional (`None` = no limit, `Some(0)` invalid).
+fn turn_restriction_gap(allowed_tools: &[String], max_turns: Option<u16>) -> Option<&'static str> {
+    if max_turns == Some(0) {
         return Some("provider_turn.invalid_turn_budget");
     }
     if allowed_tools.len() > MAX_ALLOWED_TOOLS || !allowed_tools.iter().all(|t| valid_tool_name(t))
@@ -2292,6 +2251,251 @@ fn pending_sandbox_handshake_deny(
     Some(ApprovalDecision::deny(
         "Sandbox not confirmed yet for this turn: run `pwd` first to confirm confinement, then retry.",
     ))
+}
+
+/// Approval handler for one Brain step: in-allowlist calls go through [`decide_tool_call`];
+/// out-of-allowlist calls are held pre-execution and routed through the orchestrator's rules-only
+/// decider ([`Workflows::authorize_held_tool_call`], < 100 ms, no model call).
+struct BrainStepApprovals {
+    step: String,
+    workflows: Weak<Workflows>,
+    workflow: Option<WorkflowRow>,
+    policy: tamma_providers::approvals::ReadPolicy,
+    scope: Option<PathBuf>,
+    cancel: tokio_util::sync::CancellationToken,
+    confined_turn: Arc<tamma_providers::sandbox::TurnSandboxController>,
+}
+
+impl BrainStepApprovals {
+    fn live_context(
+        &self,
+        request: &ApprovalRequest,
+    ) -> Result<
+        (
+            std::borrow::Cow<'_, tamma_providers::approvals::ReadPolicy>,
+            CheckConfinement,
+        ),
+        ApprovalDecision,
+    > {
+        let turn_confinement = self.confined_turn.confinement();
+        let (sandbox_verified, confinement) = match turn_confinement {
+            tamma_providers::sandbox::TurnConfinement::Verified => {
+                (true, CheckConfinement::Sandboxed)
+            }
+            tamma_providers::sandbox::TurnConfinement::Failed => {
+                (false, CheckConfinement::SandboxFailed)
+            }
+            tamma_providers::sandbox::TurnConfinement::Pending
+            | tamma_providers::sandbox::TurnConfinement::Unsandboxed => {
+                (false, CheckConfinement::Unsandboxed)
+            }
+        };
+        let live_dial = self
+            .workflows
+            .upgrade()
+            .map(|wf| wf.effective_dial())
+            .unwrap_or(self.policy.dial);
+        let turn_policy =
+            if sandbox_verified == self.policy.sandbox_verified && live_dial == self.policy.dial {
+                std::borrow::Cow::Borrowed(&self.policy)
+            } else {
+                std::borrow::Cow::Owned(tamma_providers::approvals::ReadPolicy {
+                    dial: live_dial,
+                    sandbox_verified,
+                    ..self.policy.clone()
+                })
+            };
+        if turn_confinement == tamma_providers::sandbox::TurnConfinement::Pending {
+            if let Some(deny) = pending_sandbox_handshake_deny(
+                &turn_policy,
+                self.scope.as_deref(),
+                &self.cancel,
+                request,
+                &self.confined_turn,
+            ) {
+                return Err(deny);
+            }
+        }
+        Ok((turn_policy, confinement))
+    }
+}
+
+impl tamma_providers::driver::ApprovalHandler for BrainStepApprovals {
+    fn decide(&self, request: &ApprovalRequest) -> ApprovalDecision {
+        let (turn_policy, confinement) = match self.live_context(request) {
+            Ok(v) => v,
+            Err(deny) => return deny,
+        };
+        decide_tool_call(
+            &self.workflows,
+            self.workflow.as_ref(),
+            &turn_policy,
+            self.scope.as_deref(),
+            &self.cancel,
+            request,
+            confinement,
+        )
+    }
+
+    fn decide_outside_allowlist(
+        &self,
+        request: &ApprovalRequest,
+        violation: &tamma_providers::tool_allowlist::AllowlistViolation,
+    ) -> (ApprovalDecision, bool) {
+        let (turn_policy, confinement) = match self.live_context(request) {
+            Ok(v) => v,
+            Err(deny) => return (deny, false),
+        };
+        let decision = decide_outside_allowlist_call(
+            &self.step,
+            &self.workflows,
+            self.workflow.as_ref(),
+            &turn_policy,
+            self.scope.as_deref(),
+            &self.cancel,
+            request,
+            violation,
+            confinement,
+        );
+        let may_change = decision.is_allow() && !tamma_providers::driver::reads_files_only(request);
+        (decision, may_change)
+    }
+}
+
+/// Decides a tool call held outside a Brain step's `allowed_tools` allowlist by asking the
+/// orchestrator's fast rules engine (< 100 ms, no model call).
+#[allow(clippy::too_many_arguments)]
+fn decide_outside_allowlist_call(
+    step: &str,
+    workflows: &Weak<Workflows>,
+    workflow: Option<&WorkflowRow>,
+    policy: &tamma_providers::approvals::ReadPolicy,
+    scope: Option<&std::path::Path>,
+    cancel: &tokio_util::sync::CancellationToken,
+    request: &ApprovalRequest,
+    violation: &tamma_providers::tool_allowlist::AllowlistViolation,
+    confinement: CheckConfinement,
+) -> ApprovalDecision {
+    use tamma_workflows::engine::{HeldToolCall, HeldToolDecision};
+
+    if policy.sleep_refused(request) {
+        return ApprovalDecision::deny(tamma_providers::turns::WORKFLOW_SLEEP_REFUSAL);
+    }
+    if cancel.is_cancelled() {
+        return ApprovalDecision::deny("the step was cancelled");
+    }
+    let Some(w) = workflows.upgrade() else {
+        return ApprovalDecision::deny(violation.denial_message());
+    };
+
+    // Classify the action key & level as an in-worktree call so read-only steps map an edit
+    // inside the worktree to `tool:file_write` (level 25) instead of blindly treating it as
+    // out-of-scope; paths outside the worktree, secrets, and environment floors still refuse.
+    let classify_policy = if policy.worktree_edits {
+        std::borrow::Cow::Borrowed(policy)
+    } else {
+        std::borrow::Cow::Owned(tamma_providers::approvals::ReadPolicy {
+            worktree_edits: true,
+            ..policy.clone()
+        })
+    };
+    let canonical = tamma_providers::tool_actions::canonical(request);
+    let mut summary = None;
+    let mut hard_refusal: Option<String> = None;
+    let (action, level, title) = match canonical.tool_name.as_str() {
+        "Bash" | "shell" if shell_without_command(request) => {
+            hard_refusal = Some(refusal_reason(&classify_policy, scope, request));
+            (
+                "shell.run".to_owned(),
+                Some(tamma_decide::decision::ALWAYS_HUMAN),
+                "Run this project command?",
+            )
+        }
+        "Bash" | "shell" => match shell_gate(&classify_policy, scope, request, confinement) {
+            Some((action, lvl)) => {
+                summary = Some(shell_card_summary_from_value(
+                    &canonical.input["command"],
+                    &action,
+                    &classify_policy.commands,
+                ));
+                (action, Some(lvl), "Run this project command?")
+            }
+            None => {
+                let classified = classify_policy.classify_decision("", "", scope, request);
+                let winning =
+                    tamma_decide::decision::DecisionModule::with_rules(classify_policy.dial)
+                        .preview(&classified);
+                hard_refusal = Some(refusal_reason(&classify_policy, scope, request));
+                (
+                    winning.action_id,
+                    Some(winning.level),
+                    "Run this project command?",
+                )
+            }
+        },
+        tool => match bounded_classification(&classify_policy, scope, request) {
+            Some(classified) => match tool {
+                "Write" | "Edit" | "MultiEdit" | "apply_patch" => (
+                    "tool:file_write".to_owned(),
+                    None,
+                    "Apply this edit in the project worktree?",
+                ),
+                "Read" | "Grep" | "Glob" => {
+                    ("tool:file_read".to_owned(), None, "Read this project file?")
+                }
+                t if t.starts_with("mcp__") => (
+                    "effect:mcp.tool.invoke".to_owned(),
+                    None,
+                    "Allow this MCP tool call?",
+                ),
+                _ => {
+                    let winning =
+                        tamma_decide::decision::DecisionModule::with_rules(classify_policy.dial)
+                            .preview(&classified);
+                    (
+                        winning.action_id,
+                        Some(winning.level),
+                        "Allow this step's tool call?",
+                    )
+                }
+            },
+            None => {
+                let classified = classify_policy.classify_decision("", "", scope, request);
+                let winning =
+                    tamma_decide::decision::DecisionModule::with_rules(classify_policy.dial)
+                        .preview(&classified);
+                hard_refusal = Some(refusal_reason(&classify_policy, scope, request));
+                (
+                    winning.action_id,
+                    Some(winning.level),
+                    "Allow this step's tool call?",
+                )
+            }
+        },
+    };
+
+    let held = HeldToolCall {
+        step,
+        tool_call: &violation.tool_name,
+        action_key: &action,
+        level,
+        hard_refusal: hard_refusal.as_deref(),
+        role_denied: None,
+        title,
+        card: summary.as_ref().map(|c| c.as_summary()),
+    };
+    match w.authorize_held_tool_call(workflow, &held, || cancel.is_cancelled()) {
+        Ok(HeldToolDecision::Allow { .. }) => {
+            match tamma_providers::shell_git_guard::check_request(scope, request) {
+                Ok(()) => ApprovalDecision::AllowOnce,
+                Err(blocked) => ApprovalDecision::deny(blocked.message()),
+            }
+        }
+        Ok(HeldToolDecision::Deny { reason, .. }) => {
+            tamma_providers::shell_git_guard::steer(ApprovalDecision::deny(reason), request)
+        }
+        Err(_) => ApprovalDecision::deny(violation.denial_message()),
+    }
 }
 
 /// One tool call of a Tamma AI step: refused outside its bounds, then put to the run's
@@ -3291,24 +3495,26 @@ mod tests {
     fn provider_turn_restrictions_fail_closed() {
         let read = vec!["read".to_owned()];
         assert_eq!(
-            turn_restriction_gap(&read, 0),
+            turn_restriction_gap(&read, Some(0)),
             Some("provider_turn.invalid_turn_budget")
         );
         assert_eq!(
-            turn_restriction_gap(&[String::new()], 2),
+            turn_restriction_gap(&[String::new()], Some(2)),
             Some("provider_turn.invalid_tool_allowlist")
         );
         assert_eq!(
-            turn_restriction_gap(&["Bash(rm -rf /)".to_owned()], 2),
+            turn_restriction_gap(&["Bash(rm -rf /)".to_owned()], Some(2)),
             Some("provider_turn.invalid_tool_allowlist")
         );
         assert_eq!(
-            turn_restriction_gap(&vec!["read".to_owned(); 65], 2),
+            turn_restriction_gap(&vec!["read".to_owned(); 65], Some(2)),
             Some("provider_turn.invalid_tool_allowlist")
         );
-        // Well-formed restrictions pass on to the hub, which enforces them by routing.
-        assert_eq!(turn_restriction_gap(&read, 4), None);
-        assert_eq!(turn_restriction_gap(&[], 1), None);
+        // Well-formed restrictions pass on to the hub, including omitted `max_turns` (`None`).
+        assert_eq!(turn_restriction_gap(&read, None), None);
+        assert_eq!(turn_restriction_gap(&read, Some(4)), None);
+        assert_eq!(turn_restriction_gap(&[], None), None);
+        assert_eq!(turn_restriction_gap(&[], Some(1)), None);
     }
 
     /// Tabby v0.1.48 round 2: a reviewer step given a write tool may edit the worktree, so the

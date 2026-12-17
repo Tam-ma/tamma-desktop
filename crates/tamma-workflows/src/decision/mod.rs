@@ -46,7 +46,23 @@ use crate::governance::{
 /// The payload carries only abstract decision fields, the closed `reasonCode` / template,
 /// and the plain `action_label` — never concrete text from [`LocalContext`].
 pub fn emit_decision_audit(tx: &Connection, audit: &AuditEvent) -> Result<()> {
-    ev(DECISION_MADE_EVENT, audit.to_payload())
+    emit_decision_audit_with_extra(tx, audit, &[])
+}
+
+/// Like [`emit_decision_audit`], attaching extra closed metadata fields (such as `step`,
+/// `toolCall`, `actionKey`, `decisionMs`) to the `DECISION.AUDIT.MADE` payload.
+pub fn emit_decision_audit_with_extra(
+    tx: &Connection,
+    audit: &AuditEvent,
+    extra: &[(&str, serde_json::Value)],
+) -> Result<()> {
+    let mut payload = audit.to_payload();
+    if let Some(obj) = payload.as_object_mut() {
+        for (k, v) in extra {
+            obj.insert((*k).to_owned(), v.clone());
+        }
+    }
+    ev(DECISION_MADE_EVENT, payload)
         .tag("projectId", &audit.project_id)
         .tag("workflowId", &audit.run_id)
         .tag("decisionId", &audit.audit_id)

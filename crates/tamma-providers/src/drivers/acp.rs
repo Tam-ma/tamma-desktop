@@ -1035,6 +1035,26 @@ impl AcpDriver {
                 }
             }
         }
+        // Native read-only defense in depth: if the session advertises a read-only/plan mode and
+        // the turn's allowlist permits no writes, switch into it before prompting.
+        if req
+            .allowed_tools
+            .as_deref()
+            .is_some_and(|tools| !crate::tool_allowlist::allows_write(tools))
+        {
+            if let Some(mode_id) = advertised_read_only_mode(&opened) {
+                let current = opened
+                    .pointer("/modes/currentModeId")
+                    .and_then(Value::as_str);
+                if current != Some(mode_id.as_str()) {
+                    let _ = call(
+                        conn,
+                        "session/set_mode",
+                        json!({"sessionId": session_id, "modeId": mode_id}),
+                    );
+                }
+            }
+        }
         Ok((session_id, effective_model))
     }
 
@@ -1049,6 +1069,7 @@ impl AcpDriver {
         params: &Value,
         cancelling: bool,
         exec: &TurnExecutionContext,
+        allowed_tools: Option<&[String]>,
     ) {
         match method {
             "session/request_permission" => {
@@ -1077,7 +1098,7 @@ impl AcpDriver {
                 let decision = if cancelling || foreign {
                     ApprovalDecision::deny("the turn is being cancelled")
                 } else {
-                    exec.decide(&req)
+                    crate::tool_allowlist::decide(exec, allowed_tools, Some(cwd), &req)
                 };
                 if !cancelling && !foreign {
                     if let ApprovalDecision::Deny { reason } = &decision {
@@ -1097,6 +1118,36 @@ impl AcpDriver {
                 let path = str_at(params, "path").unwrap_or_default();
                 let line = params.get("line").and_then(Value::as_u64);
                 let limit = params.get("limit").and_then(Value::as_u64);
+                if let Some(allowed) = allowed_tools {
+                    let read_req = ApprovalRequest {
+                        request_id: match id {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        },
+                        tool_name: "read: fs/read_text_file".into(),
+                        input: json!({ "path": path }),
+                        tool_use_id: None,
+                        suggestions: None,
+                        tool_set: Some(crate::tool_actions::ToolSet::Acp),
+                    };
+                    if !crate::tool_allowlist::permits(
+                        allowed,
+                        &read_req.tool_name,
+                        &crate::tool_allowlist::ToolCategory::Read,
+                    ) {
+                        let violation = crate::tool_allowlist::AllowlistViolation {
+                            tool_name: "read".into(),
+                            category: crate::tool_allowlist::ToolCategory::Read,
+                            allowed_tools: allowed.to_vec(),
+                        };
+                        if let ApprovalDecision::Deny { reason } =
+                            exec.decide_outside_allowlist(&read_req, &violation)
+                        {
+                            conn.respond_error(id, INVALID_PARAMS, &reason);
+                            return;
+                        }
+                    }
+                }
                 match read_text_file_confined(cwd, path, line, limit) {
                     Ok(content) => {
                         conn.respond(id, json!({ "content": content }));
@@ -1288,6 +1339,7 @@ impl AcpDriver {
                     &params,
                     cancelled_at.is_some(),
                     exec,
+                    req.allowed_tools.as_deref(),
                 ),
                 Frame::Response { id, result } if id == prompt_id => {
                     let v = match result {
@@ -1686,6 +1738,24 @@ fn account_models(ctx: &DriverContext) -> Vec<String> {
     models
 }
 
+/// A native read-only / plan mode id advertised by `session/new` or `session/load`
+/// (`modes.availableModes`), if the agent offers one.
+fn advertised_read_only_mode(opened: &Value) -> Option<String> {
+    let modes = opened
+        .pointer("/modes/availableModes")
+        .and_then(Value::as_array)?;
+    for preferred in ["read-only", "read_only", "readonly", "plan"] {
+        if let Some(id) = modes
+            .iter()
+            .filter_map(|m| m.get("id").and_then(Value::as_str))
+            .find(|id| id.eq_ignore_ascii_case(preferred))
+        {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
 /// The currently active model reported by a `session/new` or `session/load` reply, checking both
 /// the legacy `models.currentModelId` shape and the newer `configOptions` select entry.
 fn current_session_model(opened: &Value) -> Option<String> {
@@ -1757,8 +1827,11 @@ impl ProviderDriver for AcpDriver {
         c.native_fork = false;
         c.native_rollback = false;
         c.cancellation = true;
-        c.notes
-            .push("ACP permission requests are agent-chosen: restricted turns fail closed".into());
+        c.enforces_tool_allowlist = true;
+        c.notes.push(
+            "tool allowlist enforced via ACP session/request_permission (plus read-only mode when advertised)"
+                .into(),
+        );
         c.notes
             .push("transport: persistent ACP stdio (JSON-RPC 2.0)".into());
         c.notes
@@ -1766,6 +1839,7 @@ impl ProviderDriver for AcpDriver {
         if let Err(e) = self.program(ctx) {
             c.structured_turns = false;
             c.streaming = false;
+            c.enforces_tool_allowlist = false;
             c.notes.push(e.message);
         }
         c
@@ -1944,11 +2018,9 @@ impl ProviderDriver for AcpDriver {
         req: &TurnRequest,
         exec: &TurnExecutionContext,
     ) -> Result<TurnOutcome, ProviderError> {
-        // ACP agents decide on their own which tool calls need `session/request_permission`
-        // (reads and other "safe" tools commonly run without asking) and ACP has no agentic
-        // step budget, so a permission callback cannot genuinely enforce an allowlist or a
-        // turn budget: restricted turns fail closed before any process or session starts.
-        if let Err(e) = req.reject_restricted("the ACP driver") {
+        if let Err(e) =
+            crate::driver::validate_restrictions(req.allowed_tools.as_deref(), req.max_turns)
+        {
             return finish_turn(exec, Err(e));
         }
         if exec.cancel.is_cancelled() {

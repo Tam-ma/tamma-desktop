@@ -312,15 +312,18 @@ impl Capabilities {
     }
 
     /// Whether this driver can genuinely enforce the given turn restrictions.
-    pub fn satisfies(&self, allowed_tools: Option<&[String]>, max_turns: Option<u16>) -> bool {
-        let tools_ok = match allowed_tools {
+    ///
+    /// Only `allowed_tools` participates in account selection: `max_turns` never excludes a
+    /// driver or account (drivers that enforce `max_turns` natively apply it when present;
+    /// others run with no turn limit).
+    pub fn satisfies(&self, allowed_tools: Option<&[String]>, _max_turns: Option<u16>) -> bool {
+        match allowed_tools {
             None => true,
             Some(tools) => {
                 self.enforces_tool_allowlist
                     && (tools.is_empty() || !self.tool_allowlist_empty_only)
             }
-        };
-        tools_ok && (max_turns.is_none() || self.enforces_max_turns)
+        }
     }
 }
 
@@ -649,17 +652,19 @@ impl TurnRequest {
         }
     }
 
-    /// Whether this turn carries a tool allowlist or a turn budget.
+    /// Whether this turn carries a tool allowlist restriction (`max_turns` alone does not
+    /// restrict which drivers may run the turn: drivers without a native turn cap run with no
+    /// turn limit).
     pub fn is_restricted(&self) -> bool {
-        self.allowed_tools.is_some() || self.max_turns.is_some()
+        self.allowed_tools.is_some()
     }
 
-    /// Fails a restricted turn closed for a driver/transport that cannot enforce restrictions.
-    /// Call it before spawning, connecting or sending anything.
+    /// Fails a tool-restricted turn closed for a driver/transport that cannot enforce a tool
+    /// allowlist. Call it before spawning, connecting or sending anything.
     pub fn reject_restricted(&self, transport: &str) -> Result<(), ProviderError> {
         if self.is_restricted() {
             return Err(ProviderError::unsupported(format!(
-                "{transport} cannot enforce a tool allowlist or turn budget; the restricted turn was not started"
+                "{transport} cannot enforce a tool allowlist; the restricted turn was not started"
             )));
         }
         Ok(())
@@ -1227,6 +1232,19 @@ pub trait ApprovalHandler: Send + Sync {
         let decision = self.decide(req);
         let may_change = decision.is_allow() && !reads_files_only(req);
         (decision, may_change)
+    }
+
+    /// Decides a tool call that fell outside the turn's `allowed_tools` allowlist.
+    ///
+    /// Fails closed by default with a clear denial reason so the model can carry on.
+    /// Orchestrator-backed handlers override this to consult the rules engine (< 100 ms,
+    /// no model call) to allow, deny, or escalate to the person.
+    fn decide_outside_allowlist(
+        &self,
+        _req: &ApprovalRequest,
+        violation: &crate::tool_allowlist::AllowlistViolation,
+    ) -> (ApprovalDecision, bool) {
+        (ApprovalDecision::deny(violation.denial_message()), false)
     }
 }
 
@@ -1882,6 +1900,32 @@ impl TurnExecutionContext {
         let owned = req.clone();
         std::thread::spawn(move || {
             let _ = tx.send(handler.decide_judged(&owned));
+        });
+        let (decision, may_change) = rx
+            .recv_timeout(self.approval_timeout)
+            .unwrap_or_else(|_| (ApprovalDecision::deny("approval timed out"), false));
+        if decision.is_allow() && may_change {
+            self.side_effects_allowed.store(true, Ordering::Relaxed);
+        }
+        decision
+    }
+
+    /// Decides an approval request that fell outside the turn's `allowed_tools` allowlist,
+    /// bounded by `approval_timeout`. Fails closed when no handler is attached or when the
+    /// handler does not override [`ApprovalHandler::decide_outside_allowlist`].
+    pub fn decide_outside_allowlist(
+        &self,
+        req: &ApprovalRequest,
+        violation: &crate::tool_allowlist::AllowlistViolation,
+    ) -> ApprovalDecision {
+        let Some(handler) = self.approvals.clone() else {
+            return ApprovalDecision::deny(violation.denial_message());
+        };
+        let (tx, rx) = mpsc::channel();
+        let owned_req = req.clone();
+        let owned_violation = violation.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(handler.decide_outside_allowlist(&owned_req, &owned_violation));
         });
         let (decision, may_change) = rx
             .recv_timeout(self.approval_timeout)
