@@ -1,0 +1,65 @@
+# Epic D14: Full Mode Brain-Driven Flows
+
+**Status:** drafted (pending Lawh approval on open owner choices; D13 is owned by PR #855)  
+**Owner:** orchestration (`tamma-brain-client`, `tammad`, `tamma-workflows`, `tamma-decide`, `apps/desktop`, `tamma-brain-protocol`, `tamma-brain-core`, `tamma-brain-server`, `Tamma.ElsaServer`)  
+**Companion docs:** [Product Specification](../../spec/FULL-MODE-BRAIN-DRIVEN.md) · [Architecture](../../architecture/FULL-MODE-BRAIN-DRIVEN.md) · [Repo Hygiene Contract](../../spec/REPO-HYGIENE-CONTRACT.md)
+
+---
+
+## 1. Overview
+
+In Full mode (`Engine::Full`), all workflow control moves to Brain (Elsa Desktop cells via the TammaBrain gateway). Desktop becomes a fact-measuring, directive-executing, chat-narrating runtime that enforces execution-safety limits (sandbox confinement, secret-push refusal) and reports refusals as structured receipt facts—with zero hardcoded flow decisions, triggers, schedules, recovery loops, or `always_escalate` test-command traps.
+
+This epic addresses all **49 findings** from `.claude/scratch/full-mode/hardcoded-audit-2026-12-17.md` (**44 `moved`**, **3 `kept-as-fact`**, **2 `needs-owner-decision`**) and implements the four owner rules decided on 2026-12-17:
+1. Nothing about the flow is hardcoded in Desktop in Full mode (including recovery, workflow retries, and completion/delivery verdicts).
+2. Adding a project triggers the Orchestrator, which runs Brain's branching `new-project` workflow (`repo-hygiene` is a step inside it; scheduling lives in Brain's `DesktopCellScheduleService`).
+3. The Orchestrator narrates every flow in chat (start + each step using the canonical chat envelope), with **Stop**, mid-run **Intervene**, Brain-driven **Insist, never force**, and durable recording + follow-up (never auto-resume) for stopped, cancelled, or skipped work.
+4. Test-command selection (ask only when missing, ambiguous, or pin broken) is separated from `test.run` (level 30) authorization inside verified confinement, with `always_escalate: true` removed.
+
+Activation is gated behind the `capabilities::FULL_V3` flag (`BrainCellOptions.EnableFullV3` server-side) until both the Desktop executor and Elsa policies pass the end-to-end 3-repo integration test.
+
+---
+
+## 2. Build Order & Story Index
+
+```mermaid
+flowchart LR
+    D14_1["D14-1: Protocol v3 Plumbing & Gateway"] --> D14_2["D14-2: Brain Flow Routing & Unified Work"]
+    D14_1 --> D14_3["D14-3: Narration, Stop, Intervene & Events"]
+    D14_2 --> D14_4["D14-4: Test-Command Selection, Level 30 & Preflight"]
+    D14_3 --> D14_4
+    D14_3 --> D14_5["D14-5: Brain new-project, Triggers & Cell Scheduler"]
+    D14_4 --> D14_5
+    D14_2 --> D14_6["D14-6: Typed Steps, Facts & Brain Verdicts"]
+    D14_4 --> D14_6
+    D14_5 --> D14_7["D14-7: Retries, Timeouts, Concurrency, Dial & 3-Repo E2E"]
+    D14_6 --> D14_7
+```
+
+| Story | Title | Audit Rows Covered | Repos Touched | Priority | Status | Est. Effort |
+|---|---|---|---|---|---|---|
+| **D14-1** | [Protocol v3 Plumbing, Token Claims & Gateway Mapping](story-D14-1/D14-1-protocol-v3-and-gateway-passthrough.md) | Foundation (all) | `tamma-brain`, `tamma` (Elsa), `tamma-desktop` | P0 | drafted | 5–7 days |
+| **D14-2** | [Brain Flow Routing & Unified Work Lifecycle](story-D14-2/D14-2-brain-flow-routing-and-unified-lifecycle.md) | 1, 2, 3, 4, 18, 20, 48, 49 | `tamma-brain`, `tamma` (Elsa), `tamma-desktop` | P0 | drafted | 5–8 days |
+| **D14-3** | [Orchestrator Narration, Stop, Intervene, Insist & Interruption Events](story-D14-3/D14-3-orchestrator-narration-stop-intervene-and-insist.md) | 25, 47 (+ Rule 3) | `tamma-brain`, `tamma` (Elsa), `tamma-desktop` | P0 | drafted | 6–9 days |
+| **D14-4** | [Test-Command Selection, Level-30 Confinement & Preflight Gates](story-D14-4/D14-4-test-command-action-levels-and-preflight-gates.md) | 5, 6, 7, 8, 9, 17, 19, 37, 40, 41 (+ Rule 4) | `tamma` (Elsa), `tamma-desktop` | P0 | drafted | 5–7 days |
+| **D14-5** | [Brain `new-project` Workflow, Trigger API & Desktop-Cell Scheduler](story-D14-5/D14-5-brain-driven-new-project-flow-and-triggers.md) | 21, 22, 23, 43 (+ Rule 2) | `tamma-brain`, `tamma` (Elsa), `tamma-desktop` | P0 | drafted | 6–9 days |
+| **D14-6** | [Typed Step Execution, Fact Receipts & Brain Completion/Delivery Verdicts](story-D14-6/D14-6-typed-step-execution-checks-and-delivery-facts.md) | 10, 11, 12, 13, 14, 32, 33, 34, 35, 36, 39, 42, 44, 46 | `tamma` (Elsa), `tamma-desktop` | P0 | drafted | 7–10 days |
+| **D14-7** | [Brain-Driven Retries, Timeouts, Concurrency, Dial & 3-Repo E2E](story-D14-7/D14-7-brain-driven-retries-timeouts-and-concurrency.md) | 15, 16, 24, 26, 27, 28, 29, 30, 31, 38, 45 | `tamma-brain`, `tamma` (Elsa), `tamma-desktop` | P0 | drafted | 6–8 days |
+
+---
+
+## 3. Cross-Repo Verification Strategy
+
+- **Wire, token & schema contract tests (`tamma-brain` + `tamma-desktop` + `Tamma.ElsaServer`):** Byte-for-byte JSON round-trips, `FLAG_PROTOCOL_V3` persistence across waits and children, `directive_hash` reconstruction, resolved `workflow_id` sealing, and negative privacy tests.
+- **Pure policy unit tests (`Tamma.ElsaServer`):** Deterministic state-transition tests for `DesktopWorkPolicy`, `DesktopNewProjectPolicy`, `BrainCellWorkflowRouter`, `BrainCellTriggerService`, `DesktopCellScheduleService`, and fact-based gate/review/completion evaluators.
+- **Desktop runtime & UI projection tests (`tammad` + `tamma-workflows` + `apps/desktop`):** Real execution-path `verify_gate` + `shell_gate` + `check_pin::at_commit` test at dial 75; `projection.ts` tests for narration envelope, `tamma_ai.waiting` linking, and multi-run targeting; interruption-event recording and never-auto-resume tests; changed-proposal fingerprint mismatch tests.
+- **Real 3-repo integration test (D14-7):** Live Desktop `RemoteRunDriver` + `tamma-brain-server` + `Tamma.ElsaServer` Desktop cell executing: routed start (`auto`) → receipt → `AwaitHuman` wait → stale-receipt rejection → `/v1/workflows/intervene` → completion.
+- **Backward-compatibility tests:** Verify `Engine::Lite` and Local-only mode pass unchanged while `FULL_V3` is gated and after activation.
+
+---
+
+## 4. Open Owner Choices Blocking Finalization
+
+Only two genuine choices remain for Lawh approval ([Architecture §7](../../architecture/FULL-MODE-BRAIN-DRIVEN.md#7-open-owner-choices-for-lawh-approval-before-code)):
+- **Rows 15–16 (D14-7):** Brain decides ask-or-run per step (Option 1, matches Rule 1) vs. Desktop's local autonomy dial as a tighten-only safety floor (Option 2).
+- **Row 22 (D14-5):** Auto-enable weekly `repo-hygiene` schedule in `DesktopCellScheduleService` and narrate vs. ask during `new-project`.

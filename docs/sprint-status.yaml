@@ -134,3 +134,13 @@ development_status:
   D12-6-approval-hints-tighten-only: drafted                 # run/ask/refuse hints; may only move run→ask [P2]
   D12-7-review-and-failure-triage: drafted                   # blocking vs nit, retry vs ask vs stop, notify or not [P2]
   D12-8-docs-consent-and-settings: drafted                   # hidden-unless-flagged settings, consent, explanations, guide [P2]
+
+  # ── Epic D14: Full Mode Brain-Driven Flows (D13 reserved by PR #855) ──
+  epic-D14: in-planning
+  D14-1-protocol-v3-and-gateway-passthrough: drafted         # Protocol v3 DTOs, token claims, directive mapping, preflight Decision, gateway & Elsa plumbing [P0]
+  D14-2-brain-flow-routing-and-unified-lifecycle: drafted    # Brain auto routing with resolved workflow_id, unified desktop-work, phase receipt & privacy rules [P0]
+  D14-3-orchestrator-narration-stop-intervene-and-insist: drafted # Chat narration envelope, multi-run targeting, Stop/Intervene, Brain-driven insist, stop/skip events & follow-up [P0]
+  D14-4-test-command-action-levels-and-preflight-gates: drafted   # Separate selection vs authorization (test.run 30 with pinned confinement), Brain preflight gates [P0]
+  D14-5-brain-driven-new-project-flow-and-triggers: drafted  # Brain new-project workflow, TriggerDecision (Queued/Deferred), DesktopCellScheduleService, fingerprinted hygiene apply [P0]
+  D14-6-typed-step-execution-checks-and-delivery-facts: drafted   # StepKind dispatch, closed ReviewVerdict + CheckResultFact + DoneCheckFact + PreMergeFacts, Brain completion/delivery verdicts [P0]
+  D14-7-brain-driven-retries-timeouts-and-concurrency: drafted    # Brain retries/timeouts/recovery/concurrency, transport-only Desktop retry, autonomy choice, full_v3 gate & 3-repo e2e [P0]

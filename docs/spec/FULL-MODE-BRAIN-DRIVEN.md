@@ -3,7 +3,7 @@
 **Status:** Draft (pending owner decisions in Lawh)  
 **Date:** 2026-12-17  
 **Repos:** `Tam-ma/tamma-desktop` (Desktop), `Tam-ma/tamma` (`apps/tamma-elsa`, Brain/Elsa), `Tam-ma/tamma-brain` (Brain gateway & protocol)  
-**Companion docs:** [Architecture](../architecture/FULL-MODE-BRAIN-DRIVEN.md) · [Epic D13 Stories](../stories/epic-D13/README.md) · [Repo Hygiene Contract](REPO-HYGIENE-CONTRACT.md)
+**Companion docs:** [Architecture](../architecture/FULL-MODE-BRAIN-DRIVEN.md) · [Epic D14 Stories](../stories/epic-D14/README.md) · [Repo Hygiene Contract](REPO-HYGIENE-CONTRACT.md)
 
 ---
 
@@ -13,10 +13,10 @@ In **Full mode** (`Engine::Full`, paid seats using the Elsa-backed Brain), Tamma
 
 This specification defines the user-visible behavior once all flow control moves to Brain under four owner rules decided on 2026-12-17:
 
-1. **Zero hardcoded flow logic in Desktop (Full mode).** Which flow runs, triggers, gates, step order, retries, timeouts, and whether to ask the user all come from Brain. Desktop executes directives locally and reports structured facts in receipts.
+1. **Zero hardcoded flow logic in Desktop (Full mode).** Which flow runs, triggers, gates, step order, retries, timeouts, recovery, completion/delivery verdicts, and whether to ask the user all come from Brain. Desktop executes directives locally, enforces local execution-safety invariants (sandbox confinement, secret-push refusal), and reports structured facts and refusals in receipts.
 2. **Project onboarding is a Brain flow (`new-project`).** Adding a project notifies the Orchestrator, which starts Brain's `new-project` flow. The flow branches on project type and runs structured checks (git repository, remote, `AGENTS.md` / agent instructions, test/lint discovery, and `repo-hygiene` as one step of the flow). Desktop has no hardcoded trigger or schedule.
-3. **The Orchestrator narrates every flow in chat, with Stop, Intervene, and Insist-Never-Force.** Every flow announces when it starts and what each step is doing. The user can stop or intervene at any time. For important steps (such as leaked secrets or high-risk actions), the Orchestrator explains why and may insist, but never forces.
-4. **Test-command asks follow Action Catalog levels.** The test-command card does not hardcode `always_escalate`. Running tests (`test.run`) is level 30, which runs automatically at the default autonomy dial of 75. Tamma asks only when no test command is found, when the choice is ambiguous, when the user's dial is below 30, or when a previously pinned command changed on disk.
+3. **The Orchestrator narrates every flow in chat, with Stop, Intervene, Insist-Never-Force, and Interruption Follow-Up.** Every flow announces when it starts and what each step is doing. The user can stop or intervene at any time. For important steps (such as leaked secrets or high-risk actions), Brain explains why and may insist, but never forces. When the user stops, cancels, or skips a flow or step, Tamma records it as an event and later asks whether to continue or leave it—never resuming on its own.
+4. **Test-command asks separate command selection from action authorization.** The test-command card does not hardcode `always_escalate`. Command selection asks only when no test command is found or the choice is ambiguous; action authorization follows Action Catalog levels (`test.run` is level 30, which runs on its own at default dial 75 once safely discovered and pinned inside confinement).
 
 ---
 
@@ -37,22 +37,23 @@ Example (work request):
 Example (new project):
 > **Starting New project check** for `acme-api`. I'll inspect the repository setup, git remote, agent instructions, test commands, and repository hygiene. You can stop or steer me at any time.
 
-### 2.2 Per-Step Narration
+### 2.2 Per-Step Narration & Concurrent Runs
 
 As Brain advances through steps, the Orchestrator posts concise, plain-English step updates:
 - **Step start:** What is happening right now (e.g., *"Checking repository setup and build files..."*, *"Running tests with `cargo test`..."*, *"Reviewing the changes..."*).
 - **Step outcome:** Compact factual result (e.g., *"Tests passed (42 checks)."*, *"Found 2 hygiene gaps: `.env.local` is untracked and missing from `.gitignore`."*).
 - **Retries or loops:** When Brain retries a step or routes back for repair, the Orchestrator says why in one sentence (e.g., *"Tests failed on 1 check; starting a repair pass."*).
-- **Waiting for the user:** When Brain pauses on `AwaitHuman`, the Orchestrator presents the question or approval clearly in main chat (using Brain's prompt and options) rather than a generic *"Waiting for input"* notice.
+- **Waiting for the user:** When Brain pauses on `AwaitHuman`, the Orchestrator presents the question or approval clearly in main chat (linked directly to the waiting run so replying inline answers that exact wait) rather than a generic *"Waiting for input"* notice.
+- **Multiple active runs:** When more than one flow is active in the same project, each narration message labels which run it belongs to (e.g., `[New project check]` vs `[Issue #42]`), and answering a wait or typing a stop/intervention targets the right run—asking which run the user meant if ambiguous.
 
 Narration rules:
-- **Plain English only:** No internal workflow slugs (`desktop-issue-cycle`), no Elsa bookmark IDs, no JSON dumps, and no copy-guard banned terms.
+- **Plain English only:** No internal workflow slugs (`desktop-work`), no Elsa bookmark IDs, no JSON dumps, and no copy-guard banned terms.
 - **No spam:** Routine polling never posts chat messages; only state transitions (flow start, step start/finish, retry/branch, human wait, intervention, flow end) emit narration.
-- **Mobile & CLI parity:** Narration is persisted as structured `ORC.MESSAGE.APPENDED` events in `tammad`, so Desktop, Mobile, and CLI show the exact same live narrative.
+- **Mobile & CLI parity:** Narration is persisted using the existing `ORC.MESSAGE.APPENDED` chat envelope (`projectId`, `text`, `author`, `messageId`, `runId`), so Desktop, Mobile, and CLI render the exact same live narrative.
 
 ---
 
-## 3. User Control: Stop and Intervene at Any Time
+## 3. User Control: Stop, Intervene, and Interruption Follow-Up
 
 The user is always in charge of an active flow. Both controls are available in chat, in the Desktop run header/controls, and via CLI/Mobile.
 
@@ -61,13 +62,11 @@ The user is always in charge of an active flow. Both controls are available in c
 The user can stop any running or paused flow at any time (clicking **Stop**, typing *"stop"* / *"cancel this"*, or running `tamma workflow cancel`).
 
 What happens:
-1. Desktop immediately aborts any in-flight local execution (AI provider turn, shell test/lint command, or local probe).
+1. Desktop immediately cancels the run's execution token and signals active local execution (AI provider turn, shell test/lint command, or local probe) to stop cleanly.
 2. Desktop sends `POST /v1/workflows/cancel` to Brain so the server-side Elsa workflow instance (and any spawned child runs) terminates cleanly.
-3. The Orchestrator posts a clear closing message summarizing:
-   - Which step was stopped.
-   - What work was already completed and preserved locally (e.g., branch/worktree kept intact).
-   - Confirmation that no further steps (and no push/PR/merge) will run.
-4. Brain does **not** restart or retry a user-stopped flow.
+3. Desktop records a durable interruption event (§3.3) capturing what was stopped and what remained undone.
+4. The Orchestrator posts a clear closing message summarizing which step was stopped, what work was preserved locally (e.g., branch/worktree kept intact), and confirmation that no further steps (and no push/PR/merge) will run.
+5. Neither Desktop nor Brain ever auto-restarts or auto-resumes a user-stopped flow.
 
 ### 3.2 Intervene
 
@@ -77,7 +76,25 @@ What happens:
 1. The Orchestrator acknowledges the intervention immediately in chat (*"Got it — passing your instruction to the active flow..."*).
 2. Desktop forwards the user's scrubbed instruction to Brain (`POST /v1/workflows/intervene`) and signals the active local step to pause at its next safe boundary (or interrupt immediately if the user explicitly redirects the current step).
 3. Brain evaluates the intervention inside the running Elsa workflow and returns the updated next directive (adjusting the current step, skipping a step, replanning, or transitioning to a different flow).
-4. The Orchestrator narrates the new direction (e.g., *"Skipping agent instructions setup and moving straight to repository hygiene."*) and continues without discarding prior progress.
+4. If the intervention skips a step, Desktop records a durable skip event (§3.3).
+5. The Orchestrator narrates the new direction (e.g., *"Skipping agent instructions setup and moving straight to repository hygiene."*) and continues without discarding prior progress.
+
+### 3.3 Recording Stopped, Cancelled, and Skipped Work (Follow-Up, Never Auto-Resume)
+
+Whenever the user **stops**, **cancels**, or **skips** a flow or an individual step (via Stop, chat cancel, mid-run Intervene skip, or declining an optional / `insist` step), Tamma records a structured event capturing:
+- **Who** made the decision (the user / principal).
+- **Which flow and step** were stopped, cancelled, or skipped.
+- **When** it happened.
+- **The reason**, if the user gave one (omitted when none was given).
+- **What was left undone** (remaining steps and any preserved local state, such as an unpushed branch or unresolved hygiene gaps).
+
+Later—for example, on the **next chat message** in that project or before the **next flow starts**—the Orchestrator checks for open unresolved interruption events and asks the user in plain English whether to **continue** or **leave it**:
+> Earlier you stopped **New project check** before **Repository hygiene** (reason: *"in a hurry before standup"*). Remaining: repository hygiene scan and weekly schedule setup. Would you like to **continue where it left off**, or **leave it undone**?
+
+Rules for follow-up:
+- **Never resumes on its own.** Tamma must never automatically restart or resume a stopped, cancelled, or skipped flow or step without explicit user confirmation.
+- **Respects "leave it".** If the user chooses to leave it undone, Tamma marks the interruption resolved and stops asking about it (while keeping the historical record in the audit log).
+- **No nagging.** If the user ignores the reminder to ask an unrelated question, the Orchestrator does not repeat the reminder on every message in the same session.
 
 ---
 
@@ -85,17 +102,17 @@ What happens:
 
 Some steps protect the user from serious mistakes—such as committing or keeping a tracked secret, leaving credentials unignored, shipping without verified tests, or taking an irreversible git action.
 
-For steps Brain marks as **important (`insist`)**:
+For important steps where Brain wants to insist:
 
-1. **Explain why first.** Before asking, the Orchestrator explains the concrete risk in plain English and highlights the recommended safe action.
+1. **Explain why first.** Brain supplies the plain-English explanation of the concrete risk and recommends the safe action.
    > **Important: Possible secret tracked in git.** I found 1 secret file already tracked in this repository. Leaving it tracked means credentials can be pushed or exposed in history and should be rotated. **Recommended:** untrack it and add it to `.gitignore` now.
-2. **Insist once if declined.** If the user clicks **Skip / Decline** on an `insist` prompt, the Orchestrator does not silently comply on the first click—it pushes back **once**, clearly restating the consequence and asking for explicit confirmation:
+2. **Brain decides whether to insist.** If the user declines, Desktop sends the decline to Brain (Desktop never hardcodes a local pushback count). Brain decides whether to send a follow-up `AwaitHuman` prompt explaining the concrete consequence and asking for explicit confirmation:
    > Skipping this leaves the tracked secret in your repository, where a future commit or push could expose it. Are you sure you want to skip fixing this for now?
    > - **Fix it now (Recommended)**
    > - **Yes, skip anyway**
-3. **Never force.** If the user confirms they want to skip/decline after the pushback, the Orchestrator respects their decision immediately, records their explicit acknowledgement, and moves on to the next step. It never loops forever, never overrides the user's choice, and never nags again for the same step in that run.
+3. **Never force.** Once the user confirms they want to skip/decline, Brain respects their choice immediately, records the acknowledgement, and moves on to the next step (while Desktop records the skipped step per §3.3). Brain never overrides the user's decision or traps them in a loop.
 
-**Boundary with hard privacy/secret transmission rules:** "Never force" governs actions on the user's workspace and workflow choices. Tamma still never transmits source code, file paths, or secrets to Brain, and `git-commit-push` still refuses to execute a `push` containing a detected secret file (per [REPO-HYGIENE-CONTRACT.md](REPO-HYGIENE-CONTRACT.md)). In that case, Tamma explains why it will not push the secret itself and hands control back to the user so they can fix it or manage git manually.
+**Boundary with hard execution-safety invariants:** "Never force" governs workflow choices on the user's workspace. Desktop still enforces local execution-safety invariants: it never transmits source code, file paths, or secrets to Brain, never bypasses sandbox confinement, and `git-commit-push` refuses to push a commit range containing a detected secret file (per [REPO-HYGIENE-CONTRACT.md](REPO-HYGIENE-CONTRACT.md)), reporting the refusal as a receipt fact (`blocked-secret`) so Brain and the Orchestrator explain why and hand control back to the user.
 
 ---
 
@@ -116,60 +133,64 @@ Adding a project to Tamma Desktop no longer kicks off a hardcoded local `repo-hy
 | **Git repository, no remote** | Narrates local-only git status and explains that PRs/pushes require a remote later (non-blocking info or optional prompt). Continues with instructions, test discovery, and `repo-hygiene`. | *"Git is initialized on `main`, with no remote configured yet. I'll work locally until you add a remote."* |
 | **Git repository with remote** | Verifies default branch and clean working context; proceeds through instructions, test discovery, and `repo-hygiene`. | *"Found git repository with remote configured (default branch `main`)."* |
 | **Agent instructions** (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`, etc.) | If present: narrates that instructions were found and will be respected. If absent: offers to generate a starter `AGENTS.md` from project manifests (user can accept or skip). | *"No `AGENTS.md` or agent instructions file found. Want me to draft one based on your project structure, or skip?"* |
-| **Project type: Code / Monorepo** | Runs test & lint command discovery following §6 (Action Catalog levels). | Auto-selects unambiguous manifest command at dial ≥ 30 with narration, or asks if missing/ambiguous. |
+| **Project type: Code / Monorepo** | Runs test & lint command selection following §6. | Auto-selects an unambiguous base-pinned manifest command with narration, or asks if missing/ambiguous. |
 | **Project type: Docs-only / Config-only** | Skips test-command setup entirely; narrates why. | *"This looks like a docs-only repository, so I'm skipping test-command setup."* |
-| **Repository hygiene (`repo-hygiene` step)** | Runs inside `new-project` for git projects: scans for staged/tracked secrets, generated artifacts, and local files missing from `.gitignore`. Uses **Insist, never force** (§4) if secrets are detected. | *"Running repository hygiene check..."* → reports clean, proposes `.gitignore`/untrack fixes, or insists on addressing tracked/staged secrets. |
-| **Recurring hygiene schedule** | Managed by Brain (not Desktop). Registered/activated by Brain policy (or user opt-in — see Open Decisions in Architecture doc) and automatically paused if the project is removed. | *"Setup complete. Weekly hygiene checks are scheduled"* (or *"enable weekly checks?"* per owner choice). |
+| **Repository hygiene (`repo-hygiene` step)** | Runs inside `new-project` for git projects: scans for staged/tracked secrets, generated artifacts, and local files missing from `.gitignore`. Any fix—including secret fixes—generates a fingerprinted proposal, asks via **Insist, never force** (§4) when secrets are detected, and applies only if the approved fingerprint still matches on disk. | *"Running repository hygiene check..."* → reports clean, proposes `.gitignore`/untrack fixes, or insists on addressing tracked/staged secrets. |
+| **Recurring hygiene schedule** | Managed by Brain's Desktop-cell scheduler (not Desktop). Registered/activated by Brain policy (or user opt-in — see Open Choices in Architecture §7) and automatically paused if the project is removed. | *"Setup complete. Weekly hygiene checks are scheduled"* (or *"enable weekly checks?"* per owner choice). |
 
 ### 5.2 Re-running or Removing a Project
 
 - **Opening a project** fires a `project_opened` trigger to Brain; Brain decides whether any check is due (no hardcoded 10-minute cooldown in Desktop).
-- **Removing a project** fires a `project_removed` trigger to Brain; Brain pauses/deletes any server-owned schedules for that project.
+- **Removing a project** fires a `project_removed` trigger to Brain; Brain disables any server-owned schedules and cancels unclaimed pending fires for that project.
 - **Manual check** (e.g., user says *"Run a project check"* or *"Check repo hygiene"*) starts Brain's flow directly through the Orchestrator with full narration.
 
 ---
 
-## 6. Test-Command Confirmation Rules (Action Levels)
+## 6. Test-Command Rules: Command Selection vs. Action Authorization
 
-The test-command confirmation flow no longer hardcodes `always_escalate: true` and no longer blocks every Full-mode or standalone Brain run with a mandatory card.
+The test-command flow separates two distinct questions that were previously tangled behind a hardcoded `always_escalate: true`:
 
-### 6.1 Rule Matrix
+### 6.1 Command Selection (Brain's Flow Decision)
 
-`test.run` is **level 30** in Tamma's Action Catalog. Default autonomy dial is **75**.
+Which command checks this project?
+- **Confirmed command on record & pin intact:** Brain selects it with no selection prompt.
+- **Single unambiguous manifest command discovered at the pinned base commit & pin intact** (e.g., `Cargo.toml` → `cargo test`, `package.json` → `npm test`): Brain selects it automatically with narration (*"Using `cargo test` from `Cargo.toml` — say stop or change anytime"*). **No selection card is shown.**
+- **No test command found** in manifests, **ambiguous candidates** (multiple distinct test commands/runners with no single primary), or **pin broken** (manifest/script changed since base commit): Brain emits `AwaitHuman` asking the user to pick, type, or skip a test command.
+- **Docs-only / non-code project:** Brain skips test-command selection entirely.
 
-| Discovery State | Autonomy Dial | Behavior |
-|---|---|---|
-| Confirmed test command already recorded & pin intact | Any dial ≥ 30 | Runs automatically; narrated in chat. |
-| Unconfirmed, **single unambiguous** command found in project manifest (e.g., `Cargo.toml` → `cargo test`, `package.json` → `npm test`), pin intact | **≥ 30** (incl. default 75) | **Runs automatically** without a blocking card; Orchestrator narrates which command is used and lets the user stop or change it. |
-| Unconfirmed, **single unambiguous** command found in manifest | **< 30** (e.g., dial 25) | Asks the user to confirm before running (respects local dial). |
-| **No test command found** in manifests | Any dial | Brain emits `AwaitHuman` asking the user to enter a test command or decline/skip. |
-| **Ambiguous candidates** (e.g., multiple test scripts or workspace runners with no clear single default) | Any dial | Brain emits `AwaitHuman` listing the discovered choices so the user picks one. |
-| Previously confirmed/pinned command **changed on disk** since base commit | Any dial | Asks the user (security pin guard: an agent-edited test script never auto-runs). |
-| Docs-only / non-code project | Any dial | Brain skips test-command requirement entirely. |
+### 6.2 Action Authorization & Confinement (`test.run` Level 30)
 
-Lint commands follow the exact same rule: an unambiguous manifest-discovered lint command runs automatically at dial ≥ 30 (with narration); ambiguous or missing lint commands follow Brain's policy without blocking unrelated work.
+May Tamma execute the selected test command without asking?
+- `test.run` is **level 30** in the Action Catalog (default autonomy dial is **75**).
+- A **safely discovered, base-commit-pinned manifest command** (read from tracked manifests at `resolved_base_oid`—never from agent-edited working-tree files, symlinks, or repo overrides—and matching a known test runner) is eligible for `test.run` (level 30) **only while confinement holds** (verified sandbox, or on an unsandboxed host only while the worktree matches the base commit).
+- **At dial ≥ 30 (including default 75):** An eligible `test.run` runs automatically with narration—no confirmation card, no `always_escalate: true`.
+- **At dial < 30 (e.g., dial 25):** Authorization asks the user per the autonomy policy (see Open Choice #1).
+- **If confinement fails or the pin breaks:** The command is **not** eligible for level 30; it falls back to `shell.run.local` (level 85) and asks the user—confinement is never bypassed.
+
+Lint commands follow the exact same separation: unambiguous base-pinned manifest lint commands are eligible for level 30 inside confinement; missing or ambiguous lint commands follow Brain's policy without blocking unrelated work.
 
 ---
 
 ## 7. Acceptance Criteria
 
-1. **AC-1 · Zero hardcoded flow routing in Full mode.** Starting work from chat, an issue, or CLI in Full mode never selects a playbook by local keyword matching, never restricts Brain to 3 hardcoded `tamma-ai.*` names, and never chains two separate Brain runs locally to run requirements before work.
-2. **AC-2 · Live narration for every flow.** Every Full-mode flow posts a plain-English start message and step-by-step updates in the project's main chat (visible in Desktop, CLI, and Mobile). No flow runs silently.
-3. **AC-3 · Stop works at any step.** Triggering Stop during a running or paused step aborts local execution within 2 seconds, cancels the Brain run (`POST /v1/workflows/cancel`), narrates the clean stop, and never auto-restarts.
+1. **AC-1 · Zero hardcoded flow routing in Full mode.** Starting work from chat, an issue, or CLI in Full mode never selects a playbook by local keyword matching, never restricts Brain to hardcoded `tamma-ai.*` names, and never chains two separate Brain runs locally to run requirements before work.
+2. **AC-2 · Live narration for every flow.** Every Full-mode flow posts a plain-English start message and step-by-step updates in the project's main chat using the canonical chat envelope (`projectId`, `author`, `text`, `runId`, and `tamma_ai.waiting` for wait answers), with clear run disambiguation when multiple runs are active. No flow runs silently.
+3. **AC-3 · Stop works at any step.** Triggering Stop during a running or paused step cancels the run's execution token, cleanly tears down active local execution, cancels the Brain run (`POST /v1/workflows/cancel`), narrates the clean stop, and never auto-restarts.
 4. **AC-4 · Intervene steers active runs.** Sending an intervention while a flow is active reaches Brain (`POST /v1/workflows/intervene`), adjusts or skips/replans the flow without discarding prior state, and narrates the change in chat.
-5. **AC-5 · Insist, never force.** When Brain marks a wait as `insist` (e.g., tracked/staged secret), the Orchestrator explains why, pushes back exactly once if the user declines, and accepts a confirmed decline with recorded acknowledgement without looping or forcing.
-6. **AC-6 · `new-project` flow on project add.** Adding a project triggers the Orchestrator, which fires `project_added` to Brain and runs `new-project`. All branches (empty, non-git, git without remote, git with remote, code/monorepo, docs-only) execute correctly with `repo-hygiene` as a step and zero Desktop-created schedules.
-7. **AC-7 · Action-level test command.** `test_command.rs` has no `always_escalate: true`. At dial 75, an unambiguous manifest-discovered test command runs without a confirmation card and is narrated in chat. When no command is found or candidates are ambiguous, Brain asks the user via `AwaitHuman`.
-8. **AC-8 · Brain-owned retries, timeouts, and waits.** Desktop honours `StepDirective.max_retries`, `timeout_ms`, `poll_interval_ms`, and `AwaitHumanDirective.expires_at_ms` from Brain, and obeys the owner-approved recovery cap on lost instances (no infinite restart loop).
+5. **AC-5 · Insist, never force (Brain-driven).** When a user declines an important wait, Desktop reports the decline to Brain; Brain decides whether to insist by sending a follow-up `AwaitHuman` prompt explaining the risk, and advances cleanly once the user confirms they want to skip—never forcing or hardcoding a pushback counter in Desktop.
+6. **AC-6 · `new-project` flow on project add.** Adding a project triggers the Orchestrator, which fires `project_added` to Brain and runs `new-project`. All branches (empty, non-git, git without remote, git with remote, code/monorepo, docs-only) execute correctly with `repo-hygiene` (including fingerprinted proposal approval before applying secret or gap fixes) as a step and zero Desktop-created schedules.
+7. **AC-7 · Separated test-command selection and level-30 authorization.** `test_command.rs` has no `always_escalate: true`. At dial 75, an unambiguous base-commit-pinned manifest test command executes automatically inside confinement as `test.run` (level 30) with narration and no confirmation card. Missing commands, ambiguous candidates, broken pins, failed confinement, or dial < 30 ask appropriately.
+8. **AC-8 · Brain-owned retries, timeouts, recovery, and completion/delivery verdicts.** Desktop honours `StepDirective.max_retries`, `timeout_ms`, `poll_interval_ms`, and `AwaitHumanDirective.expires_at_ms` from Brain; Desktop performs transport-only HTTP retries when Brain is unreachable and never auto-restarts lost/failed runs on its own; Brain makes all completion, review, verification, and delivery verdicts from Desktop's reported facts.
 9. **AC-9 · Privacy boundary intact.** No source code, file paths, file names, raw diffs, or secret values are added to any wire request or receipt sent to Brain. All new fact structures use closed enums, booleans, counts, or SHA-256 digests.
 10. **AC-10 · No regression to Lite or Local modes.** Free seats (`Engine::Lite`), paid seats explicitly selecting Lite, and offline Local-only workflows continue working without breaking changes.
+11. **AC-11 · Stopped, cancelled, and skipped work is recorded and followed up without auto-resuming.** Stopping, cancelling, or skipping any flow or step records an event with actor, flow/step, timestamp, optional reason, and what was left undone. At a later chat turn or next flow start, the Orchestrator checks open events and asks the user whether to continue or leave it—never resuming automatically, and stopping follow-up once the user chooses to leave it.
 
 ---
 
 ## 8. Out of Scope
 
-- **Tamma AI Lite (`Engine::Lite` / `tamma-brain-lite`):** Continues using its static reference pack over v1/v2 protocol. Protocol v3 is negotiated via header/capabilities so Lite is unaffected.
+- **Tamma AI Lite (`Engine::Lite` / `tamma-brain-lite`):** Continues using its static reference pack (`issue-to-pr`, `bugfix-fast`) over v1/v2 protocol. Protocol v3 is negotiated via header and capability flag (`full_v3`) so Lite is unaffected.
 - **Offline / Local-only mode (Basic Local Orc):** Unsubscribed or offline users continue running local workflows (`adl.issue-to-pr`, local `repo-hygiene`) when Brain is disabled.
-- **SaaS-only server workflows (`CellPool::Saas`):** Server-side GitHub Actions / SaaS tenant workflows are outside this spec except where they share `BrainCellDtos.cs` or `TenantScheduledTriggerService`.
+- **SaaS-only server workflows (`CellPool::Saas`):** Server-side GitHub Actions / SaaS tenant workflows are outside this spec except where they share `BrainCellDtos.cs`.
 - **New Mobile UI chrome:** Mobile displays chat narration and `AwaitHuman` prompts through the existing `tammad` event stream; custom mobile-only flow editors are out of scope.
 - **Relaxing the zero-code privacy boundary:** Source code, repo paths, and secrets remain strictly on-device.
