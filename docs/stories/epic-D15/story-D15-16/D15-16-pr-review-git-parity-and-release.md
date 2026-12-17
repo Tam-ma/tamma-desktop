@@ -1,39 +1,20 @@
-# Story D15-16: PR Review, Git Parity & Release/Ship Flows
+# Story D15-16: PR Review, Git Parity & Two-Phase Release/Ship Flows
 
-**Wave:** 4 (Review, Ship, Security & Support) · **Priority:** P1 · **Repos:** `tamma-brain`, `tamma`, `tamma-desktop`
+**Wave:** 4 · **Priority:** P1 · **Repos:** `tamma-brain`, `tamma`, `tamma-desktop`
 
-## User Story
+## Behaviour
 
-As an **engineer reviewing code, managing branches, and shipping releases**,  
-I want git/PR parity across tiers plus flows for external PR review, reverts, backports, hotfixes, releases, and feature-flag rollouts,  
-So that shipping and review work end-to-end without manual git gymnastics or platform gaps.
+1. **Local/Lite/Full:** `git-commit-push` (model-written message, partial hunks, Lite pack, unconditional secret-push refusal); `repo-hygiene` (Lite pack; Full hands tracked secret to `secret-leak-response`).
+2. **Lite/Full:** `branch-sync` (conflict resolution on Desktop, escalating migrations/CI to human); `branch-cleanup` (branches + local worktrees); `pr-review-feedback`; `revert` & `backport` (human merge gates).
+3. **Full:**
+   - `pr-review`: external PR review (panel incl. performance & design-principles + `security-scan`) → submit approve/request-changes on forge (powers `pr-triage-sweep`).
+   - `release`: **split into `prepare`** (blockers → semver → plan → notes/changelog → release PR merged; **zero** tags/releases/deploys) **and `publish`** (gate → tag + platform release → `artifact-publish` → deploy → announce), enabling safe `release-train` coordination.
+   - `hotfix` (branch from prod tag → fix → fast review → patch `release` → deploy → `backport`) & `flag-rollout` (1%→10%→50%→100% with `sre` health & gate per step → `feature-flag(remove)`).
 
-## Scope
+## Evidence & Contract Test (`CT-1b` Wave 4 Gate: 15/16 Local Parity)
 
-- **Local · Lite · Full:**
-  - `git-commit-push`: add model-written commit message (`developer`), partial-hunk staging, Lite pack entry; keep hard pre-commit secret guard.
-  - `repo-hygiene`: add Lite pack entry; on `secret-tracked-rotate` in Full, hand off to `secret-leak-response`.
-- **Lite · Full:**
-  - `branch-sync`: bring SaaS `branch-sync` to Lite/Full Desktop with conflict resolution (`developer`, escalating migrations/CI config to human instead of aborting).
-  - `branch-cleanup`: unify SaaS `branch-cleanup` + Desktop worktree pruning under one job.
-  - `pr-review-feedback`: classify review threads (`reviewer`) → fix (`developer`) → verify/panel → reply & re-request (`orchestrator`).
-  - `revert` & `backport`: culprit SHA (or `bisect`) → revert/cherry-pick → conflict fix → PR → CI → human merge gate.
-- **Full:**
-  - `pr-review`: external PR review (growing `code-review-panel` + Story 41-17A `diff-review` + allowlisted `pr-triage-sweep` schedule) with performance & design-principles lenses + `security-scan` → **submit** approve/request-changes on the forge.
-  - `hotfix`: branch from prod tag → fix → fast review (`reviewer`, `pentester`) → patch `release` → `deployment-pipeline` → `backport` to main.
-  - `release`: bring SaaS `release` to Desktop cell + wire `artifact-publish` and release announcement (`tech_writer`).
-  - `flag-rollout`: 1% → 10% → 50% → 100% ramp (`devops`) with `sre` health check and gate per step → `feature-flag(remove)`.
-
-## Acceptance Criteria
-
-1. `pr-review` reviews external PRs Tamma did not author and submits an explicit approve or request-changes review on the forge (plus powers `pr-triage-sweep`).
-2. `branch-sync` resolves non-migration conflicts cleanly on Desktop and escalates migrations/CI config to a person.
-3. `git-commit-push` writes a structured commit message and supports partial hunks while keeping secret-push refusal unconditional.
-4. `hotfix`, `revert`, `backport`, `release`, and `flag-rollout` enforce human approval gates before prod/merge effects.
-
-## Contract Test
-
-- **`wave4_review_git_ship_contract` (all 3 repos):** Verifies `CT-1` nesting for `git-commit-push` & `repo-hygiene` (Local/Lite/Full) and `branch-sync`/`pr-review-feedback`/`revert`/`backport` (Lite/Full); asserts `pr-review` submits a typed forge verdict and checks `executed_role` across all 11 flows.
+- **Measurable result:** `CT-1b` advances executable Local → Lite → Full parity to 15/16 Local jobs; `pr-review` posts a typed forge review verdict; `release(prepare)` merges release PR with `tags_created == 0`, `releases_created == 0`, `deploys_started == 0`; `branch-sync` resolves non-migration conflict with green tests.
+- **Failure cases:** `git-commit-push` attempting to push a secret, `branch-sync` auto-resolving a DB migration conflict without a human, `release(prepare)` creating any tag/release/deploy, or `pr-review` approving with a blocking security finding fails CI.
 
 ## Dependencies
 

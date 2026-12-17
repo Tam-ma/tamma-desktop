@@ -1,38 +1,19 @@
 # Story D15-10: Solution Design, Design Principles, Refactor & UX Design
 
-**Wave:** 2 (Owner's First Four) · **Priority:** P0 · **Repos:** `tamma-brain`, `tamma`, `tamma-desktop`
+**Wave:** 2 · **Priority:** P0 · **Repos:** `tamma-brain`, `tamma`, `tamma-desktop`
 
-## User Story
+## Behaviour
 
-As an **engineer designing systems and keeping code clean**,  
-I want structured flows for solution design, SOLID/KISS/YAGNI/DRY design principles, behaviour-preserving refactors, ADRs, and UX design,  
-So that architectural quality and UI craft are checked step by step instead of left to ad-hoc prompts.
+1. **`refactor` (Local/Lite/Full):** Behaviour-preserving refactor with test files SHA-locked (`plan-refactor` → `characterization` → `apply-steps` → `prove-tests-unchanged` → `review`); Lite/Full add SOLID/KISS/YAGNI/DRY & pattern modes.
+2. **`ux-design` (Local/Lite/Full):** Promote Desktop's `ux_design` stage to a standalone root (`user-flow` → token-grounded `ui-spec` + states → optional budgeted `mockup` → `a11y-audit` → `review`).
+3. **`design-principles` (Lite `record`/`check`; Full adds scheduled `audit`):** Per-principle pass/fail table (SRP, OCP, LSP, ISP, DIP, KISS, YAGNI, DRY, pattern misuse, coupling, layering, immutability, error strategy, naming, domain boundaries).
+4. **`adr` (Lite/Full):** Wire existing startable SaaS `adr-authoring` into Lite pack and Full Desktop cell.
+5. **`solution-design` (Full — grows `design-proposal`):** NFRs, components, API contract & backward-compat check, data, topology, cost, failure modes & threat design (`architect`, skill `solution-architecture`), security & ops review (`pentester`, `devops`, `sre`, `reviewer`), ADR.
 
-## Scope
+## Evidence & Contract Test
 
-- **`refactor` (Local `adl.refactor`, Lite `lite-refactor`, Full `refactor`):**
-  - `plan-refactor` (`architect`) → `characterization-tests` (`tester`) → `apply-steps` (`developer`) → `prove-tests-unchanged` (`tester`, red-hash lock) → `review` (`reviewer`).
-  - Lite/Full add principle modes: `split-responsibility`, `extract-interface`, `replace-conditional`, `split-interface`, `simplify` (KISS/YAGNI), `deduplicate`, `apply-pattern`, `remove-pattern`, `reduce-complexity`, `add-test-seams`.
-- **`ux-design` (Local `adl.ux-design`, Lite `lite-ux-design`, Full `ux-design`):**
-  - Promote Desktop's `ux_design` stage into a standalone root across all 3 tiers (`user-flow` → `ui-spec-tokens-states` → optional budgeted `mockup` → `a11y-audit` → `review` with `ux_designer` + `reviewer` + `product_owner`).
-- **`design-principles` (Lite `record`/`check`; Full adds scheduled `audit`):**
-  - `record`: `infer` (`architect`, skill `design-principles`) → human confirm → store.
-  - `check` (callable from `plan` and `pr-review`): per-principle pass/fail table covering SRP, OCP, LSP, ISP, DIP, KISS, YAGNI, DRY, pattern misuse, coupling, layering, immutability, error strategy, naming, domain boundaries.
-  - `audit` (Full schedule): detect codebase drift → file debt issues.
-- **`adr` (Lite & Full):** Wire standalone root & final step of design flows (growing SaaS `adr-authoring`).
-- **`solution-design` (Full — grows SaaS `design-proposal`):**
-  - `nfrs` (`product_owner`, `architect`) → `components-apis-compat` (`architect`, skill `solution-architecture`) → `data-topology-cost` (`architect`, `devops`, `sre`) → `failures-threats` (`architect`, `pentester`) → `diagram` (`architect`) → `review-panel` (`reviewer`, `devops`, `sre`, `pentester`) → `adr`.
-
-## Acceptance Criteria
-
-1. `design-principles` produces a structured verdict row per principle (SRP/OCP/LSP/ISP/DIP/KISS/YAGNI/DRY/patterns/layering/domain) and can send back a plan or diff on major violations.
-2. `refactor` proves existing tests remain unchanged and green across every mode.
-3. `solution-design` checks API backward compatibility, NFRs, cost, failure modes, and threat model before writing an ADR.
-4. `ux-design` grounds every component/token in real repo styles and checks all UI states (empty/loading/error/RTL).
-
-## Contract Test
-
-- **`wave2_design_principles_refactor_ux_contract` (all 3 repos):** Asserts `design-principles` verdict schema covers every principle key; asserts `refactor` fails if test-file SHA changes; asserts `solution-design` attaches `skill: "solution-architecture"` to `architect` (no extra Settings role); asserts `ux-design` exists on Local/Lite/Full with `executed_role` verified.
+- **Measurable result:** `refactor` proves `red_hash_match == true` with all tests green; `design-principles` emits verdict per principle key; `ux-design` verifies every token exists in repo CSS/theme; `solution-design` produces API compat + NFR + threat review + ADR.
+- **Failure cases:** `refactor` editing a locked test file, `ux-design` inventing an unknown design token, `solution-design` assigning threat-model drafting to `pentester` instead of `architect`, or `design-principles` omitting a principle key fails CI.
 
 ## Dependencies
 

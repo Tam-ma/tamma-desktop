@@ -1,32 +1,17 @@
-# Story D15-23: Documentation Maintenance, Diagrams, Onboarding & Meeting Actions
+# Story D15-23: Documentation Maintenance, Diagrams, Onboarding & Meetings
 
-**Wave:** 6 (Architecture Depth, Docs, Scrum & PM) · **Priority:** P2 · **Repos:** `tamma-brain`, `tamma`, `tamma-desktop`
+**Wave:** 6 · **Priority:** P2 · **Repos:** `tamma-brain`, `tamma`, `tamma-desktop`
 
-## User Story
+## Behaviour
 
-As a **team keeping docs accurate and onboarding new engineers**,  
-I want `docs-task`, `diagram-update`, and `meeting-actions` on Lite/Full plus scheduled `docs-drift-scan`, `onboarding`, and real-gated `mentorship` on Full,  
-So that documentation stays synced with code, diagrams render cleanly, and meeting actions turn into tracked issues.
+1. **`docs-task` (Lite/Full):** Extend existing SaaS `docs-task` (`DocsWork.cs:32-37` already has `user-guide`, `api`, `runbook`, `impact`) with `readme`, `contributing`, `migration-guide`, `architecture`, and `code-comments`; add Lite pack & Full Desktop cell.
+2. **`diagram-update` & `meeting-actions` (Lite/Full):** Mermaid draft (`architect`) → `diagram.render` exit 0 → review → commit (`diagram-update`); extract actions (`product_owner`, `tech_writer`) → mandatory human confirm → create linked issues (`meeting-actions`).
+3. **`docs-drift-scan`, `onboarding`, `mentorship` (Full):** Scheduled merge-vs-doc drift scan filing issues or starting `docs-task` (`docs-drift-scan`); dev setup check + `CONTRIBUTING` refresh + good-first issues + `mentorship` (`onboarding`); remove simulated coverage fallback in `QualityGateCheckActivity.cs:137,247,314` (`mentorship`).
 
-## Scope
+## Evidence & Contract Test
 
-- **`docs-task` (Lite & Full — extends SaaS `docs-task`):** Add `docType` values `readme`, `contributing`, `migration-guide`, `architecture`, `code-comments`, and `runbook` alongside `user-guide`, `api`, and `impact`; bring to Lite pack and Full Desktop cell.
-- **`diagram-update` (Lite & Full):** Draft Mermaid sequence/component/data-flow diagram (`architect`) → render validation check (`orchestrator` via `diagram.render`) → review (`reviewer`) → commit.
-- **`meeting-actions` (Lite & Full):** Extract action items from raw notes (`product_owner`, `tech_writer`) → human confirms list → create linked issues with owners (`orchestrator`).
-- **`docs-drift-scan` (Full, scheduled):** Collect merges since last scan (`orchestrator`) → review each affected doc (`tech_writer`, `researcher`) → file issues or trigger `docs-task`.
-- **`onboarding` (Full):** Verify dev setup (`developer`) → refresh `CONTRIBUTING` via `docs-task(contributing)` (`tech_writer`) → pick good-first issues (`product_owner`) → start `mentorship`.
-- **`mentorship` (Full — fixes SaaS `mentorship`):** Remove simulated coverage-gate fallback (`QualityGateCheckActivity.cs:137,247,314`) so mentorship uses real computed gates; wire starter from `onboarding`.
-
-## Acceptance Criteria
-
-1. `diagram-update` fails closed if Mermaid syntax does not render cleanly (`tool_proof.passed == true` required).
-2. `meeting-actions` never creates tracker issues until a human confirms the extracted list.
-3. `mentorship` has zero simulated quality-gate fallbacks.
-4. `docs-task`, `diagram-update`, and `meeting-actions` work on both Lite (using only the 9 Lite roles) and Full.
-
-## Contract Test
-
-- **`wave6_docs_diagrams_onboarding_contract` (all 3 repos):** Tests `diagram-update` failing on invalid Mermaid, verifies `meeting-actions` human gate, verifies `mentorship` fails loudly instead of fabricating coverage on error, and validates `executed_role` and Lite/Full tier roles (`CT-2`).
+- **Measurable result:** `diagram-update` passes `tool_proof` from real Mermaid renderer; `meeting-actions` creates issues strictly matching human-confirmed items; `docs-task`, `diagram-update`, `meeting-actions` use only the 9 Lite roles on Lite; `mentorship` records real gate output.
+- **Failure cases:** Invalid Mermaid syntax passing `diagram-update`, `meeting-actions` creating unconfirmed issues, or `mentorship` returning simulated coverage on tool failure fails CI.
 
 ## Dependencies
 

@@ -1,33 +1,18 @@
 # Story D15-15: Database Operations, Profiling, Health, Restore Drills & Access
 
-**Wave:** 3 (Testing Breadth, Performance & Databases) · **Priority:** P1 · **Repos:** `tamma-brain`, `tamma`, `tamma-desktop`
+**Wave:** 3 · **Priority:** P1 · **Repos:** `tamma-brain`, `tamma`, `tamma-desktop`
 
-## User Story
+## Behaviour
 
-As an **engineer managing database schemas, slow queries, backups, and gated production access**,  
-I want safe, proof-checked DB flows reachable from Full Brain (and schema design on Lite/Full) with `database` skills,  
-So that migrations, backfills, query tuning, restore drills, and break-glass access follow strict safety gates.
+1. **`data-model-design` (Lite/Full):** Schema + expand/contract migration strategy (`architect`, skill `database`) → `schema-review` (`reviewer`, `developer`) → human accept → feeds `db`.
+2. **`db` (Full — Desktop cell + starters):** Existing `read`/`data-fix`/`migration` + new `rollback`, `backfill` (batched/resumable), and `seed` kinds; enforces backup <24h on staging/prod and `dry_run_rows == applied_rows`.
+3. **`db-profile`, `db-health`, `restore-drill` (Full):** Slow queries + `EXPLAIN` (ANALYZE off-prod) + N+1 → `db(migration)` + plan cost/ms delta (`db-profile`); scheduled pool/locks/bloat/replication/integrity/grants/backups (`db-health`); scratch backup restore + row counts + measured RTO (`restore-drill`).
+4. **`add-logging`, `server-access`, `user-data-access` (Full):** Wire starters from `debug`/orchestrator, enforce human gates, `pentester` secret/PII audit, and counts-only enforcement.
 
-## Scope
+## Evidence & Contract Test
 
-- **`data-model-design` (Lite & Full):** `design-schema` (`architect`, skill `database`) → `migration-strategy` (expand/contract, `architect`) → `schema-review` (`reviewer`, `developer`) → human accept → feeds `db`.
-- **`db` (Full — bring SaaS `db` to Desktop cell + wire starters):**
-  - Existing kinds (`read`, `data-fix`, `migration`) + new kinds: `rollback` (run down step with backup + approval), `backfill` (batched, resumable with lock-time check), and `seed` (clean DB seed script).
-  - Enforce real backup-age verification (<24h on staging/prod) and `dry_run_rows == applied_rows` computed proof.
-- **`db-profile` (Full):** Pull slow queries (`sre`) → `EXPLAIN` (ANALYZE off-prod) & N+1 detection (`developer`) → index/rewrite via `db(migration)` → prove plan cost & ms drop (`tester`).
-- **`db-health` (Full, scheduled):** Connection pool waits, locks/deadlocks, bloat/vacuum, replication lag (`sre`), data integrity (`developer`), DB grants (`pentester`), backup existence (`sre`) → file issues.
-- **`restore-drill` (Full, scheduled — merges `backup-restore-drill`):** Restore latest backup (DB or data store) to scratch env (`sre`) → verify integrity & row counts (`tester`) → measure RTO (`orchestrator`) → teardown.
-- **`add-logging`, `server-access`, `user-data-access` (Full):** Wire starters from `debug` & orchestrator; bring to Desktop cell with mandatory human gates, secret/PII audit (`pentester`), and counts-only enforcement.
-
-## Acceptance Criteria
-
-1. Every DB write/apply on staging/prod checks backup freshness and requires `dry_run_rows == applied_rows` before committing.
-2. `db-profile` proves query plan cost and latency improved; `restore-drill` measures real RTO and tears down the scratch DB.
-3. `add-logging`, `server-access`, and `user-data-access` are startable from Brain/Desktop with audited session close and zero PII leakage.
-
-## Contract Test
-
-- **`wave3_database_and_access_contract` (all 3 repos):** Tests `db` count-mismatch abort, `rollback`/`backfill` gates, `db_proof` receipt privacy (`CT-4`), `skill: "database"` attachment (no extra Settings role per **D-4**), and `executed_role` across all 8 flows.
+- **Measurable result:** `db` emits `db_proof` with `dry_run_rows == applied_rows` and valid `backup_age_h`; `db-profile` proves plan cost & ms drop; `restore-drill` records real RTO and tears down scratch DB; `add-logging` proves emitted log test + 0 secrets.
+- **Failure cases:** Row-count mismatch on `db` write aborts commit; missing/stale backup on staging/prod blocks write; `EXPLAIN ANALYZE` attempted on prod fails closed; raw PII returned by `user-data-access` fails redaction check.
 
 ## Dependencies
 

@@ -1,35 +1,17 @@
 # Story D15-21: SRE Reliability, SLOs, Capacity, Resilience, Compliance & Freezes
 
-**Wave:** 5 (DevOps, SRE & Infrastructure) · **Priority:** P1 · **Repos:** `tamma`, `tamma-brain`, `tamma-desktop`
+**Wave:** 5 · **Priority:** P1 · **Repos:** `tamma`, `tamma-brain`, `tamma-desktop`
 
-## User Story
+## Behaviour
 
-As an **SRE keeping production reliable and auditable**,  
-I want dedicated Full flows for production logging, SLIs/SLOs/error budgets, monthly reliability reviews, capacity/cost reviews, chaos/game-day resilience tests, toil automation, on-call setup, compliance evidence packs, and change freezes,  
-So that reliability is measured against real targets and audit evidence comes straight from DCB events.
+1. **`prod-logging-setup` & `slo-setup` (Full):** Checked dashboards, SLO burn-rate alerts, and retention policy (`prod-logging-setup`); telemetry SLIs, PO-agreed SLOs, and human-approved error-budget policy (`slo-setup`).
+2. **`reliability-review`, `capacity-review`, `toil-automation` (Full):** Monthly service review of SLOs, overdue postmortem actions, alert noise, toil, and capacity (`reliability-review`); metrics, storage growth, autoscale fit, and cloud spend fulfilling allowlisted `capacity-review`; automate top toil item and prove toil-hours drop (`toil-automation`).
+3. **`resilience-test`, `oncall-setup`, `compliance-evidence`, `change-freeze` (Full):** Non-prod `chaos`/`game-day` compared against SLOs (`resilience-test`); rotation/paging/handover schedule (`oncall-setup`); audit pack compiled strictly from DCB events (`compliance-evidence`); calendar freeze holding non-urgent deploy/infra gates with `escalation` exceptions (`change-freeze`).
 
-## Scope
+## Evidence & Contract Test
 
-- **`prod-logging-setup` (Full — extends SaaS `prod-logging-setup`):** Make dashboards, alert rules, and retention policy checked outputs; connect to SLO burn-rate alerts once `slo-setup` exists; bring to Desktop cell.
-- **`slo-setup` (Full):** Define user-facing SLIs from telemetry (`sre`) → agree SLOs with `product_owner` → burn-rate alerts & golden-signal dashboard (`sre`, `devops`) → error-budget policy approved by human.
-- **`reliability-review` (Full, monthly per service):** Collect SLO & error-budget status, incidents & overdue postmortem actions, alert noise, toil hours, and capacity (`sre`) → rank & file issues (`orchestrator`).
-- **`capacity-review` (Full — fulfills allowlisted `capacity-review` schedule):** Read metrics, storage growth, autoscale fit, and cloud spend vs. budget (`sre`, `devops`) → file shortfall and rightsizing issues.
-- **`resilience-test` (Full):** Modes `chaos` / `game-day` (load is `load-test`): pick scenario (`sre`) → non-prod env gate (human) → inject/run → compare recovery with SLOs (`sre`) → debrief & file issues.
-- **`toil-automation` (Full):** Take top toil item from `reliability-review` (`sre`) → design & ship automation PR (`devops`/`developer`, `tester`) → measure toil-hours drop (`sre`).
-- **`oncall-setup` (Full):** Team & hours (`sre`, human) → rotation, overrides, paging wiring (`sre`) → schedule handover feeding `shift-handover` (`orchestrator`) → test page.
-- **`compliance-evidence` (Full):** Map controls (`pentester`) → query DCB events for approvals, scans, gates, access reviews, and restore drills (`orchestrator`) → compile evidence pack (`tech_writer`) → file gaps.
-- **`change-freeze` (Full):** Open calendar freeze (`orchestrator`) so deployment/infra gates answer "hold" for non-urgent changes → route urgent exceptions through `escalation` → close freeze cleanly.
-
-## Acceptance Criteria
-
-1. `capacity-review` fulfills the allowlisted schedule ID with real storage, autoscale, and cost findings.
-2. `change-freeze` blocks non-urgent `deployment-pipeline` / `hosting` mutations while allowing `escalation`-approved exceptions.
-3. `compliance-evidence` derives every evidence item directly from recorded DCB events (never fabricated prose).
-4. `resilience-test` enforces a non-prod gate and compares recovery metrics against declared SLOs.
-
-## Contract Test
-
-- **`wave5_sre_reliability_compliance_contract` (all 3 repos):** Tests `change-freeze` hold + exception path, verifies `compliance-evidence` cites real DCB event IDs, verifies `sre`/`devops`/`pentester` `executed_role`, and checks `CT-6` Studio editability.
+- **Measurable result:** `change-freeze` returns `"hold"` to non-urgent `deployment-pipeline` runs and passes only an `escalation`-approved exception; `compliance-evidence` cites real DCB event IDs per control; `capacity-review` resolves allowlisted schedule ID; `toil-automation` records before/after toil hours.
+- **Failure cases:** Non-urgent deploy bypassing active `change-freeze`, `resilience-test` running on prod or without env gate, or `compliance-evidence` fabricating an unanchored control check fails CI.
 
 ## Dependencies
 

@@ -1,31 +1,37 @@
 # Story D15-24: Scrum Ceremonies & Project Management Suite
 
-**Wave:** 6 (Architecture Depth, Docs, Scrum & PM) · **Priority:** P2 · **Repos:** `tamma`, `tamma-brain`, `tamma-desktop`
+**Wave:** 6 · **Priority:** P2 · **Repos:** `tamma`, `tamma-brain`, `tamma-desktop`
 
-## User Story
+## Behaviour
 
-As a **product team running sprints and multi-epic projects**,  
-I want the complete Scrum and project-management flows backed by real tracker velocity, burndown, DoR/DoD checklists, sprint goals, risk registers, and multi-repo release trains,  
-So that ceremonies and plans are driven by live project data instead of prompt-only stubs.
+1. **Tracker data layer (`Tam-ma/tamma`):** Add `goal` to `SprintPlan`/iterations, DoR & DoD checklists, daily remaining-work snapshots (burndown), and velocity computed from closed iterations (`EstimateScale.cs`).
+2. **8 Scrum flows (Full, `scrum` skill per **D-2**):** `backlog-prioritization`, `backlog-refinement`, `sprint-planning`, `daily-scrum` (grows Story 41-7 `standup-synthesis`), `sprint-review`, `retrospective`, `sprint-close`, `sprint-change`.
+3. **8 PM flows (Full, `project-management` skill per **D-3**):** `roadmap-planning`, `status-report`, `project-charter`, `project-plan`, `risk-review`, `scope-change`, `release-train` (runs `release(prepare)` per repo in dependency order → **joint human go/no-go gate** → runs `release(publish)` only if approved), `project-close`.
 
-## Scope
+## Evidence & Contract Test (`CT-1b` Full 16 < 39 < 119 Gate)
 
-- **Scrum data-layer extensions (`Tam-ma/tamma`):** Add `goal` field to `SprintPlan` / iterations, DoR & DoD config checklists, daily iteration snapshot storage (for burndown), and velocity calculation from closed iteration estimates (`EstimateScale.cs`).
-- **Scrum flows (Full — 8 flows, attaching `scrum` skill per **D-2**):**
-  - `backlog-prioritization` (wire triggers & bridge), `backlog-refinement` (story/AC/split/multi-role estimate/DoR/dupe-stale cleanup), `sprint-planning` (velocity → open iteration → sprint goal → plan → team review → PO accept → commit), `daily-scrum` (grows Story 41-7 `standup-synthesis` with burndown snapshot, stale/blocked check, impediments & blocker diagnosis), `sprint-review` (done items, acceptance, demos, feedback → backlog), `retrospective` (loads prior `retro-action` status → facilitate → narrative → new `retro-action` issues), `sprint-close` (DoD check → carry-over → velocity → trigger review & retro), `sprint-change` (mid-sprint add/drop or cancel → goal impact → PO decision).
-- **Project Management flows (Full — 8 flows, attaching `project-management` skill per **D-3**):**
-  - `roadmap-planning`, `status-report` (weekly RAG report per `team | stakeholder` audience with progress/risks/spend), `project-charter` (scope + stakeholder map), `project-plan` (epics, milestones with dates, cross-item dependency check), `risk-review` (living risk register from plans, incidents, threat models), `scope-change` (impact analysis → PO decision → re-plan or reject), `release-train` (multi-repo `release` children in dependency order + joint go/no-go + announce), `project-close` (verify closed/moved → retro → lessons learned → archive).
+Every one of the 16 jobs asserts a concrete measurable result and failure case:
 
-## Acceptance Criteria
+| Job | Measurable result | Failure case |
+|---|---|---|
+| `backlog-prioritization` | Every backlog item receives unique rank applied to tracker | Missing item or unaccepted ordering applied |
+| `backlog-refinement` | Marked-ready items pass DoR checklist + multi-role estimate | Marking an item ready with missing AC or estimate |
+| `sprint-planning` | Committed points ≤ computed velocity + non-empty `goal` + PO accept | Committing over capacity or empty sprint goal |
+| `daily-scrum` | Burndown snapshot persisted + 100% digest citations anchored to event IDs | Unanchored claim (`CITATION_UNANCHORED`) or missing snapshot |
+| `sprint-review` | Every done item verified accepted + feedback items filed | Including unaccepted item as done |
+| `retrospective` | Every prior `retro-action` issue status reported + new actions labelled | Omitting prior retro action follow-up |
+| `sprint-close` | DoD verified, carry-over counts equal unfinished items, velocity recorded | Dropping unfinished item without carry-over record |
+| `sprint-change` | Goal impact recorded + PO decision gates item move or cancel | Mutating active sprint without PO approval |
+| `roadmap-planning` | Milestones linked to goals/epics + panel review + human accept | Publishing unreviewed/unaccepted roadmap |
+| `status-report` | RAG status (`red`/`amber`/`green`) computed from variance/risks/spend | Missing RAG reason or wrong audience fields |
+| `project-charter` | Scope, non-goals, success measures, stakeholder map + human accept | Missing non-goals or stakeholder map |
+| `project-plan` | Acyclic dependency graph (`DependencyGraphCheck`) + dated milestones applied | Circular dependency accepted into tracker |
+| `risk-review` | Every risk carries likelihood, impact, owner, mitigation | Unowned risk or missing mitigation |
+| `scope-change` | Impact doc + PO decision gates `plan` re-run or recorded rejection | Re-planning without PO decision |
+| `release-train` | All repos `release(prepare)` succeed → joint human go/no-go → `release(publish)` in order | **Go/no-go rejected → asserts `tags == 0`, `releases == 0`, `deploys == 0` across all repos** |
+| `project-close` | Zero open/unmoved items + final retro + lessons-learned doc + archived | Archiving while open items remain unmoved |
 
-1. `sprint-planning` reads real velocity from closed iterations and writes a `SprintPlan` with a required `goal` field.
-2. `daily-scrum` records daily remaining-work snapshots for burndown and cites real event/tracker IDs (never unanchored claims).
-3. `retrospective` loads and reports the status of every `retro-action` issue filed in the previous sprint.
-4. `release-train` executes per-repo `release` children in dependency order and blocks release until the joint human go/no-go gate passes.
-
-## Contract Test
-
-- **`wave6_scrum_and_pm_contract` (all 3 repos):** Tests Scrum velocity/burndown/DoR/DoD/retro-action carry-forward, tests `release-train` dependency ordering and go/no-go gate, verifies `scrum`/`project-management` skill attachment (per **D-2**, **D-3**), and asserts `executed_role` and `CT-6` Studio editability across all 16 flows.
+Also runs **`CT-1b`** asserting full executable counts **`Local (16) < Lite (39) < Full (119)`** and **`CT-2`** exact role equality (`8 / 9 / 12`).
 
 ## Dependencies
 

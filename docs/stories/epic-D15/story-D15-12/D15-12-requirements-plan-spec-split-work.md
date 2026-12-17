@@ -1,36 +1,22 @@
-# Story D15-12: Requirements, Plan, Spec, Split-Work & Work Alignment (Completing Local ⊂ Lite)
+# Story D15-12: Requirements, Plan, Spec, Lite/Full Split-Work & Work Alignment
 
-**Wave:** 2 (Owner's First Four) · **Priority:** P0 · **Repos:** `tamma-brain`, `tamma`, `tamma-desktop`
+**Wave:** 2 · **Priority:** P0 · **Repos:** `tamma-brain`, `tamma`, `tamma-desktop`
 
-## User Story
+## Behaviour
 
-As a **Tamma user on any tier**,  
-I want `work`, `requirements`, `plan`, `spec`, and `split-work` aligned across Local, Lite, and Full with zero missing Local counterparts in Lite,  
-So that upgrading from Local → Lite → Full adds power without losing any core flow.
+1. **`requirements` (Local/Lite/Full):** Add required Scope (in/out/later) and NFR sections; add `lite-requirements` to Lite pack.
+2. **`plan` (Local/Lite/Full):** Add `design-principles` check (`architect`) and `test-spec` binding (`tester`); add `lite-plan` and Full Desktop cell root.
+3. **`spec` (Local/Lite/Full):** Bring Desktop `adl.spec` (PR #825) to Lite (`lite-spec` with `tech_writer` polish) and Full (`spec`).
+4. **`split-work` (Lite/Full):**
+   - **Lite:** Runs with a **Lite-only team** drawn strictly from the 9 Lite roles (`developer` drafts 2–8 ordered children; `product_owner` and `tester` review & vote; majority accepts, `product_owner` breaks ties; `orchestrator` creates children). Zero Full-only roles (`pentester`, `devops`, `sre`).
+   - **Full:** Uses the Full team mechanics decided in **D-1**.
+5. **`work` (Local/Lite/Full):** Align Local `adl.issue-to-pr`, Lite `issue-to-pr`, and Full `desktop-work` (D14) to the updated sub-flows.
 
-## Scope
+## Evidence & Contract Test (`CT-1b` Wave 2 Gate)
 
-- **`requirements` (Local `adl.requirements`, Lite `lite-requirements`, Full `desktop-requirements`):**
-  - Add explicit **Scope (in/out/later)** and **NFR** sections; add `lite-requirements` to Lite pack.
-- **`plan` (Local `adl.plan`, Lite `lite-plan`, Full `plan`):**
-  - Add `design-principles` check stage (`architect`) and `test-spec` binding (`tester`); promote to Full cell root and add `lite-plan` to Lite pack.
-- **`spec` (Local `adl.spec`, Lite `lite-spec`, Full `spec`):**
-  - Bring Desktop's `adl.spec` (PR #825: research → epic → stories → files → PR) to Lite (adding `tech_writer` polish) and Full (adding Brain review panel & lineage).
-- **`split-work` (Lite & Full):**
-  - Unify SaaS `triage-split` + `issue-decomposition` + `create-issues` under one job using the team split mechanics decided in **D-1**.
-- **`work` (Local `adl.issue-to-pr`, Lite `issue-to-pr`, Full `desktop-work`):**
-  - Align with D14 `desktop-work` and wire to the updated `requirements`, `plan`, `coding`/`debug`, `ux-design`, and review stages.
-
-## Acceptance Criteria
-
-1. Every one of the **16 Local jobs** now has a live, tested counterpart in Lite (`pack-1.2.0.json`) and Full (`Tamma.ElsaServer`).
-2. `requirements` validates presence of Scope and NFR sections; `plan` runs the design-principles check before task creation.
-3. `spec` runs identically in purpose on Local, Lite, and Full.
-
-## Contract Test
-
-- **`wave2_local_lite_full_parity_contract` (all 3 repos):** Runs `CT-1` across all 16 Local jobs, asserting every Local job resolves to an executable Lite playbook and Full Elsa workflow, and asserting `local_count < lite_count < full_count` with `executed_role` verified per step.
+- **Measurable result:** `CT-1b` verifies executable Local → Lite → Full parity for all **13** Wave 0–2 Local jobs (`git-commit-push`, `repo-hygiene` gated at Wave 4 `D15-16`; `new-project` at Wave 5 `D15-19`); `requirements` validates Scope & NFR presence; Lite `split-work` runs strictly within the 9 Lite roles.
+- **Failure cases:** Lite `split-work` referencing `pentester`/`devops`, missing Scope/NFR in `requirements`, or any of the 13 Wave 0–2 Local jobs lacking an executable Lite or Full counterpart fails CI.
 
 ## Dependencies
 
-- [D15-8](../story-D15-8/D15-8-aligned-coding-debug-bisect-flake.md), [D15-9](../story-D15-9/D15-9-test-authoring-coverage-golden.md), [D15-10](../story-D15-10/D15-10-solution-design-principles-refactor-ux.md), [D15-11](../story-D15-11/D15-11-research-spike-tech-selection.md) · D14-2
+- [D15-8](../story-D15-8/D15-8-aligned-coding-debug-bisect-flake.md)–[D15-11](../story-D15-11/D15-11-research-spike-tech-selection.md) · D14-2 ([PR #856](https://github.com/Tam-ma/tamma-desktop/pull/856)) · Lawh decision **D-1** (Full only)

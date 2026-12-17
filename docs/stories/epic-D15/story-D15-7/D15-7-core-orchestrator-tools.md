@@ -1,36 +1,17 @@
-# Story D15-7: Core Orchestrator Tools Parity (Git, PR, CI, Search, Logbook, Cloud)
+# Story D15-7: Core Orchestrator Tools Parity
 
-**Wave:** 1 (Shared Base) · **Priority:** P1 · **Repos:** `tamma`, `tamma-desktop`
+**Wave:** 1 · **Priority:** P1 · **Repos:** `tamma`, `tamma-desktop`
 
-## User Story
+## Behaviour
 
-As a **user talking to the orchestrator on Desktop or SaaS**,  
-I want single-read and safe single-action tools for git, PRs, CI, duplicate search, code owners, pinned docs, diagrams, logbooks, escalations, and cloud checks,  
-So that quick lookups run in one tool call instead of spinning up a full workflow.
+1. Unify Desktop tool definitions to one handler schema (`COMPLETENESS.md` B1–B10: uniform naming, `cursor`/`limit`/`next_cursor` paging, project-scoped reads, closed refusal `code` list, remove dead `mcp.invoke`).
+2. Expose single-read / safe-action tools: `git.status/diff/log/history/stash`, `worktree.list/remove`, `checkpoint.restore`, `stack.restack`, `pr.read/label/comment`, `ci.status/logs/rerun`, `issue.search`/`find_duplicates`, `code.owners`, `docs.fetch` (lockfile-pinned), `diagram.render`, `alert.ack`, `log.append/search` (per-project on-call logbook), `escalation.raise/resolve`, `cloud.read/restart/scale`, `secret.request`, `cert.status`, `dns.lookup`, and one-shot text tools (`summarize-thread`, `explain-technical`, `review-prose`, `record-decision`).
+3. Add comment, ask, hand-off, schedule, git-history, search, and escalation tools to the SaaS orchestrator.
 
-## Scope
+## Evidence & Contract Test
 
-- **`Tam-ma/tamma-desktop` (`crates/tamma-workflows/src/tools.rs`, `orc.rs`, `tammad`):**
-  - Unify tool descriptions from one handler schema (`COMPLETENESS.md` B1–B10: single naming convention, `cursor`/`limit`/`next_cursor` paging, project scoping, fixed refusal `code` list, remove dead `mcp.invoke`).
-  - Expose existing RPCs & add missing orchestrator tools:
-    - Git/worktree: `git.status`, `git.diff`, `git.log`/`git.history`, `git.stash`, `worktree.list`, `worktree.remove`, `checkpoint.restore`, `stack.restack`
-    - Forge/CI: `pr.read`, `pr.label`, `pr.comment`, `ci.status`, `ci.logs`, `ci.rerun`
-    - Search/docs: `issue.search`/`issue.find_duplicates`, `code.owners`, `docs.fetch` (lockfile-pinned version), `diagram.render`
-    - Support/ops: `alert.ack`, `log.append`, `log.search`, `escalation.raise`, `escalation.resolve`
-    - Cloud/infra (action-level gated): `cloud.read`, `cloud.restart`, `cloud.scale`, `secret.request`, `cert.status`, `dns.lookup`
-    - One-shot text: `summarize-thread`, `explain-technical`, `review-prose`, `record-decision`
-- **`Tam-ma/tamma` (`Tamma.Api/Services/Orchestrator/Tools/`):**
-  - Add comment, ask, hand-off, schedule, git history, search, and escalation tools to the SaaS orchestrator for parity with Desktop.
-
-## Acceptance Criteria
-
-1. Every tool has one schema source, project-scoped reads, uniform cursor paging, and a closed refusal `code` on non-completed results.
-2. Prod-mutating tools (`cloud.restart`, `cloud.scale`, `secret.request`) go through Action Catalog / Brain ask-or-run gates.
-3. On-call logbook (`log.append`/`log.search`) persists timestamped entries scoped per project.
-
-## Contract Test
-
-- **`orchestrator_tools_schema_and_scope_contract` (`tamma-desktop` + `tamma`):** Validates every registered tool's argument JSON schema matches its handler, cross-project reads are rejected, refusal codes belong to the closed enum, and prod actions gate properly.
+- **Measurable result:** Every registered tool's JSON schema matches its handler args; `log.append`/`log.search` round-trips entries scoped by `projectId`; `docs.fetch` resolves pinned lockfile version; prod actions (`cloud.restart`/`scale`, `secret.request`) trigger gates.
+- **Failure cases:** Cross-project read leak, untyped refusal text without a closed `code`, or ungated prod `cloud.restart` fails CI.
 
 ## Dependencies
 
