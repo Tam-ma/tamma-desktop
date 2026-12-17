@@ -1000,12 +1000,11 @@ fn validate_claude_strict_resume(
             }
         }
         Err(e) => {
+            // Detect explicit pre-work missing-session diagnostics before numeric 429/401
+            // classification so UUIDs containing `429` or `401` still trigger a fresh retry.
             if !saw_tools
                 && !saw_model_work
-                && matches!(
-                    e.kind,
-                    ErrorKind::Unknown | ErrorKind::Unavailable | ErrorKind::Unsupported
-                )
+                && e.kind != ErrorKind::Cancelled
                 && (super::harness::is_claude_resume_missing_error(&e.message)
                     || super::harness::is_claude_resume_missing_error(stderr))
             {

@@ -796,6 +796,10 @@ fn hub_exact_session_resume_backstop_does_not_replay_after_tool_activity() {
         "expected uncertain mismatch reason: {err:?}"
     );
     assert!(
+        err.outcome_unknown,
+        "session_mismatch_uncertain must surface as outcome_unknown=true so driver.rs stops for reconciliation: {err:?}"
+    );
+    assert!(
         !err.retryable,
         "mismatched session id after tool activity must be non-retryable: {err:?}"
     );
@@ -990,5 +994,176 @@ exit 1
         invocations,
         vec!["a:0", "a:1"],
         "must NEVER rotate to account B or send a 3rd full-prompt replay after Write: {invocations:?}"
+    );
+}
+
+/// Round-8 Finding 2 (High): on a valid legacy `ClaudeJson` resume where the very first request is
+/// rejected with weekly quota exhaustion (`num_turns=1`, matching `session_id`, zero current-turn
+/// usage tokens, carried-over `total_cost_usd`, no tools/denials), the error stays certain so a
+/// two-account hub hands off cleanly to account B with a fresh full prompt.
+#[cfg(unix)]
+#[test]
+fn legacy_claude_json_first_request_weekly_quota_on_valid_resume_hands_off_to_account_b() {
+    use std::os::unix::fs::PermissionsExt;
+
+    #[derive(Debug)]
+    struct LegacyClaudeFactory;
+
+    impl tamma_providers::driver::DriverFactory for LegacyClaudeFactory {
+        fn driver(
+            &self,
+            _instance: &tamma_providers::registry::ProviderInstance,
+        ) -> Arc<dyn tamma_providers::driver::ProviderDriver> {
+            Arc::new(tamma_providers::drivers::harness::HarnessDriver::new(
+                tamma_providers::drivers::harness::HarnessSpec::for_driver(
+                    &tamma_providers::ids::DriverKind::ClaudeAgent,
+                ),
+            ))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin_dir = tempfile::tempdir().unwrap();
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let worktree = tamma_core::paths::canonicalize(&worktree).unwrap();
+
+    let log_file = bin_dir.path().join("invocations.log");
+    let make_mock = |acct: &str| {
+        let path = bin_dir.path().join(format!("mock-claude-{acct}.sh"));
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "--version" ]; then
+  printf '2.1.345 (Claude Code)\n'
+  exit 0
+fi
+LOG={log}
+HAS_RESUME=0
+for arg in "$@"; do
+  case "$arg" in
+    --resume=*) HAS_RESUME=1 ;;
+  esac
+done
+printf '%s:%s\n' {acct} "$HAS_RESUME" >> "$LOG"
+if [ {acct} = "a" ] && [ "$HAS_RESUME" = "1" ]; then
+  # Real Claude Code 2.1.345 first-request weekly 429 on a valid resume:
+  # matching session_id, num_turns=1, zero current-turn tokens, carried-over total_cost_usd.
+  printf '%s\n' '{{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"session_id":"th-prior","total_cost_usd":0.42,"result":"You'\''ve hit your weekly limit","usage":{{"input_tokens":0,"output_tokens":0}}}}'
+  exit 1
+fi
+if [ {acct} = "b" ]; then
+  printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"HANDED_OFF_TO_B","session_id":"th-b-fresh","num_turns":1,"usage":{{"input_tokens":12,"output_tokens":6}}}}'
+  exit 0
+fi
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"INITIAL_OK","session_id":"th-prior","num_turns":1,"usage":{{"input_tokens":10,"output_tokens":5}}}}'
+exit 0
+"#,
+            log = serde_json::to_string(&log_file.to_string_lossy().into_owned()).unwrap(),
+            acct = serde_json::to_string(acct).unwrap(),
+        );
+        std::fs::write(&path, script).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        tamma_core::paths::canonicalize(&path)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let bin_a = make_mock("a");
+    let bin_b = make_mock("b");
+
+    let mut config = HubConfig::new(dir.path().join("providers"));
+    config.factory = Arc::new(LegacyClaudeFactory);
+    config.clock = Arc::new(SystemClock);
+    config.ambient = AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+    let hub = Arc::new(
+        ProviderHub::open(
+            config,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    hub.register(spec(json!({
+        "instance_id": "a", "driver": "claude", "account": "a@example.com",
+        "account_home": "isolated", "display_name": "Claude A", "models": ["claude-sonnet-4-6"],
+        "config": {"binary": bin_a},
+    })))
+    .unwrap();
+    hub.register(spec(json!({
+        "instance_id": "b", "driver": "claude", "account": "b@example.com",
+        "account_home": "isolated", "display_name": "Claude B", "models": ["claude-sonnet-4-6"],
+        "config": {"binary": bin_b},
+    })))
+    .unwrap();
+    hub.set_chain(spec(json!({"chain": {
+        "id": "implementer", "scope": {"role": "implementer"},
+        "entries": [
+            {"instance_id": "a", "model": "claude-sonnet-4-6"},
+            {"instance_id": "b", "model": "claude-sonnet-4-6"}
+        ],
+    }})))
+    .unwrap();
+
+    let turns = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
+    let agent = HubAgent::new(hub.clone(), turns);
+
+    let r1 = agent
+        .turn(&DevTurn {
+            work_stage: None,
+            op_id: "red-1".into(),
+            workflow_id: WF.into(),
+            project_id: "proj".into(),
+            cwd: Some(worktree.clone()),
+            kind: Kind::Coding,
+            stage: "red".into(),
+            role: "tester".into(),
+            action: "write-tests".into(),
+            routing_role: "implementer".into(),
+            prompt: "FULL_RED_1".into(),
+            resume_session: None,
+            resume_prompt: None,
+            approval_policy: Default::default(),
+        })
+        .unwrap();
+    assert_eq!(r1.provider_instance_id.as_deref(), Some("a"));
+
+    let r2 = agent
+        .turn(&DevTurn {
+            work_stage: None,
+            op_id: "red-2".into(),
+            workflow_id: WF.into(),
+            project_id: "proj".into(),
+            cwd: Some(worktree),
+            kind: Kind::Coding,
+            stage: "red".into(),
+            role: "tester".into(),
+            action: "write-tests".into(),
+            routing_role: "implementer".into(),
+            prompt: "FULL_RED_2_FRESH_ON_B".into(),
+            resume_session: Some(tamma_workflows::devruns::StageSession {
+                stage: "red".into(),
+                provider_instance_id: "a".into(),
+                native_thread_id: "th-prior".into(),
+                model: Some("claude-sonnet-4-6".into()),
+            }),
+            resume_prompt: Some("DELTA_ON_A".into()),
+            approval_policy: Default::default(),
+        })
+        .expect("clean first-request weekly quota on matching session must hand off to account B");
+
+    assert_eq!(r2.provider_instance_id.as_deref(), Some("b"));
+    assert_eq!(r2.raw, "HANDED_OFF_TO_B");
+    let invocations: Vec<String> = std::fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        invocations,
+        vec!["a:0", "a:1", "b:0"],
+        "expected initial on A, rejected strict resume on A, and fresh full prompt on B: {invocations:?}"
     );
 }

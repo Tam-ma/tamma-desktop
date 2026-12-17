@@ -3530,3 +3530,45 @@ fn codex_thread_resume_empty_thread_object_returns_session_not_resumed() {
     drop(driver);
     launcher.join();
 }
+
+#[test]
+fn acp_session_load_preserves_auth_and_quota_errors_under_strict_resume() {
+    // Round-8 Finding 4: when `session/load` fails with an auth or quota RPC error under
+    // `require_native_resume = true`, ACP must keep the real classification (`AuthExpired` /
+    // `QuotaExhausted`) rather than turning it into `SessionNotResumed`.
+    for (rpc_code, rpc_msg, expected_kind) in [
+        (-32000, "Authentication required", ErrorKind::AuthExpired),
+        (
+            -32603,
+            "Resource exhausted: daily quota exceeded",
+            ErrorKind::QuotaExhausted,
+        ),
+        (-32603, "429 Too Many Requests", ErrorKind::RateLimited),
+    ] {
+        let f = fixture("antigravity", json!({}));
+        let msg = rpc_msg.to_owned();
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            acp_handshake(&a, json!({"loadSession": true}));
+            let load = a.expect("session/load");
+            assert_eq!(load["params"]["sessionId"], "acp-prior");
+            a.fail(&load, rpc_code, &msg);
+            a.wait_eof();
+        })]);
+        let driver = acp(DriverKind::Antigravity, &launcher);
+        let (_sink, exec) = collecting();
+        let mut req = turn("gemini-3-flash", "DELTA_ONLY_PROMPT");
+        req.native_thread_id = Some("acp-prior".into());
+        req.require_native_resume = true;
+        let err = driver
+            .run_turn_streaming(&f.ctx, &req, &exec)
+            .expect_err("auth/quota error on session/load must fail");
+        assert_eq!(err.kind, expected_kind, "{rpc_msg}: {err:?}");
+        assert_ne!(
+            err.code,
+            Some(tamma_providers::driver::ReasonCode::SessionNotResumed),
+            "auth/quota error on session/load must not become SessionNotResumed: {err:?}"
+        );
+        drop(driver);
+        launcher.join();
+    }
+}

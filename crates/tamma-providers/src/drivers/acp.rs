@@ -973,7 +973,15 @@ impl AcpDriver {
                     json!({"sessionId": id, "cwd": cwd_s, "mcpServers": mcp}),
                 )
                 .map_err(|e| {
-                    if req.require_native_resume {
+                    if req.require_native_resume
+                        && !matches!(
+                            e.kind,
+                            ErrorKind::AuthExpired
+                                | ErrorKind::RateLimited
+                                | ErrorKind::QuotaExhausted
+                                | ErrorKind::Cancelled
+                        )
+                    {
                         ProviderError::new(
                             ErrorKind::Unsupported,
                             format!("ACP session could not be resumed: {}", e.message),

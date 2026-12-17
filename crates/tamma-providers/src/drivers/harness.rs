@@ -659,6 +659,10 @@ pub fn classify_text(text: &str) -> ProviderError {
     } else if hit_your_limit {
         // Claude Code: "You've hit your limit · resets 5am", "You've hit your weekly limit".
         ErrorKind::QuotaExhausted
+    } else if is_claude_resume_missing_error(text) {
+        // Explicit missing-session diagnostics (whose UUID may contain `429` or `401`) must never
+        // be misclassified as rate-limit or auth errors by the numeric fallback below.
+        ErrorKind::Unknown
     } else if t.contains("429")
         || t.contains("529")
         || t.contains("overloaded")
@@ -800,6 +804,12 @@ pub(crate) fn is_claude_resume_missing_error(text: &str) -> bool {
         "credential",
         "unauthorized",
         "authentication",
+        "rate limit",
+        "weekly limit",
+        "usage limit",
+        "quota",
+        "too many requests",
+        "overloaded",
     ]
     .iter()
     .any(|auth| lc.contains(auth))
@@ -851,17 +861,16 @@ fn claude_json_last_object(stdout: &str) -> Option<Value> {
     serde_json::from_str::<Value>(line).ok()
 }
 
-fn claude_json_had_model_or_tool_work(stdout: &str) -> bool {
+/// Whether a single-shot `--output-format=json` error object shows evidence of current-turn
+/// model or tool work. Real Claude Code 2.1.345 reports `num_turns: 1` (the rejected first
+/// request itself) and carries `total_cost_usd` forward from the prior resumed turn on a
+/// first-request 401/429, so `num_turns == 1` with zero current-turn usage tokens and no
+/// `permission_denials` is NOT current-turn work.
+fn claude_json_error_has_current_turn_work(stdout: &str) -> bool {
     let Some(v) = claude_json_last_object(stdout) else {
         return false;
     };
-    if v.get("num_turns").and_then(Value::as_u64).unwrap_or(0) > 0 {
-        return true;
-    }
-    if v.get("total_cost_usd")
-        .and_then(Value::as_f64)
-        .is_some_and(|c| c.is_finite() && c > 0.0)
-    {
+    if v.get("num_turns").and_then(Value::as_u64).unwrap_or(0) > 1 {
         return true;
     }
     if v.get("permission_denials")
@@ -884,14 +893,44 @@ fn claude_json_had_model_or_tool_work(stdout: &str) -> bool {
     false
 }
 
-fn claude_json_has_mismatched_session_id(expected: &str, stdout: &str) -> bool {
+/// Whether `stdout` is a clean first-request API rejection on the exact requested session with
+/// zero current-turn work (`session_id == expected`, `num_turns <= 1`, zero current-turn tokens,
+/// no permission denials, and a known rejection `ErrorKind`).
+fn claude_json_is_clean_first_request_rejection(
+    expected: &str,
+    stdout: &str,
+    err: &ProviderError,
+) -> bool {
+    if !matches!(
+        err.kind,
+        ErrorKind::AuthExpired
+            | ErrorKind::QuotaExhausted
+            | ErrorKind::RateLimited
+            | ErrorKind::ModelUnavailable
+    ) {
+        return false;
+    }
     let Some(v) = claude_json_last_object(stdout) else {
         return false;
     };
-    v.get("session_id")
+    if !v.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
+        return false;
+    }
+    let session_matches = v
+        .get("session_id")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .is_some_and(|got| got != expected)
+        .is_some_and(|got| got == expected);
+    if !session_matches || claude_json_error_has_current_turn_work(stdout) {
+        return false;
+    }
+    match v.get("num_turns").and_then(Value::as_u64) {
+        Some(0) => true,
+        Some(1) => v.get("usage").is_some_and(|u| {
+            let reported = claude_usage_reported(u);
+            reported.input && reported.output
+        }),
+        _ => false,
+    }
 }
 
 fn claude_json_error_detail(stdout: &str) -> Option<String> {
@@ -950,12 +989,11 @@ pub(crate) fn validate_claude_json_strict_resume(
         }
         Err(mut e) => {
             let stdout_err = claude_json_error_detail(stdout);
-            let had_work = claude_json_had_model_or_tool_work(stdout);
+            let had_work = claude_json_error_has_current_turn_work(stdout);
+            // Detect explicit pre-work missing-session diagnostics before numeric 429/401
+            // classification so UUIDs containing `429` or `401` still trigger a fresh retry.
             if !had_work
-                && matches!(
-                    e.kind,
-                    ErrorKind::Unknown | ErrorKind::Unavailable | ErrorKind::Unsupported
-                )
+                && e.kind != ErrorKind::Cancelled
                 && (is_claude_resume_missing_error(&e.message)
                     || is_claude_resume_missing_error(stderr)
                     || stdout_err
@@ -970,11 +1008,14 @@ pub(crate) fn validate_claude_json_strict_resume(
                 err.outcome_uncertain = false;
                 return Err(err);
             }
-            // Under strict resume, any single-shot error result with evidence of completed model
-            // or tool work (`num_turns > 0`, usage/cost, permission denials) or a mismatched
-            // `session_id` MUST be marked uncertain so the hub never rotates accounts and replays
-            // the full prompt on top of already-applied side effects.
-            if had_work || claude_json_has_mismatched_session_id(expected, stdout) {
+            // A first-request rejection on the exact requested session with zero current-turn work
+            // stays certain (401 stays AuthExpired; weekly 429 hands off cleanly to the next
+            // account). Real work, session id mismatch, or ambiguity stays uncertain.
+            if claude_json_is_clean_first_request_rejection(expected, stdout, &e) {
+                e.outcome_uncertain = false;
+                return Err(e);
+            }
+            if e.kind != ErrorKind::Cancelled {
                 e.outcome_uncertain = true;
             }
             Err(e)
@@ -2705,5 +2746,87 @@ mod r19_findings {
             err.outcome_uncertain,
             "error with mismatched session id must be uncertain: {err:?}"
         );
+
+        // 7. Round-8 Finding 2: real Claude Code 2.1.345 first-request 401 and weekly 429 on a
+        //    valid resume report `num_turns=1`, matching `session_id`, zero current-turn usage
+        //    tokens, and carried-over `total_cost_usd` from the previous turn. Both MUST remain
+        //    certain (`outcome_uncertain = false`) so 401 stays AuthExpired and weekly 429 hands
+        //    off cleanly to the next account; missing session_id (ambiguous) stays uncertain.
+        let first_req_401 = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"session_id":"th-prior","total_cost_usd":0.42,"result":"401 Unauthorized: invalid API key","usage":{"input_tokens":0,"output_tokens":0}}"#;
+        let err = validate_claude_json_strict_resume(
+            "th-prior",
+            first_req_401,
+            "",
+            parse_claude_result(first_req_401),
+        )
+        .expect_err("first-request 401 must fail");
+        assert_eq!(err.kind, ErrorKind::AuthExpired, "{err:?}");
+        assert!(
+            !err.outcome_uncertain,
+            "clean first-request 401 on matching session must stay certain: {err:?}"
+        );
+
+        let first_req_429 = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"session_id":"th-prior","total_cost_usd":0.42,"result":"You've hit your weekly limit","usage":{"input_tokens":0,"output_tokens":0}}"#;
+        let err = validate_claude_json_strict_resume(
+            "th-prior",
+            first_req_429,
+            "",
+            parse_claude_result(first_req_429),
+        )
+        .expect_err("first-request weekly quota must fail");
+        assert_eq!(err.kind, ErrorKind::QuotaExhausted, "{err:?}");
+        assert!(
+            !err.outcome_uncertain,
+            "clean first-request weekly quota on matching session must stay certain: {err:?}"
+        );
+
+        let ambiguous_no_sid = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"result":"You've hit your weekly limit","usage":{"input_tokens":0,"output_tokens":0}}"#;
+        let err = validate_claude_json_strict_resume(
+            "th-prior",
+            ambiguous_no_sid,
+            "",
+            parse_claude_result(ambiguous_no_sid),
+        )
+        .expect_err("ambiguous error without session_id must fail");
+        assert!(
+            err.outcome_uncertain,
+            "rejection without matching session_id is ambiguous and must be uncertain: {err:?}"
+        );
+
+        let ambiguous_no_usage = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"session_id":"th-prior","result":"You've hit your weekly limit"}"#;
+        let err = validate_claude_json_strict_resume(
+            "th-prior",
+            ambiguous_no_usage,
+            "",
+            parse_claude_result(ambiguous_no_usage),
+        )
+        .expect_err("ambiguous num_turns=1 error without usage must fail");
+        assert!(
+            err.outcome_uncertain,
+            "num_turns=1 rejection without usage telemetry is ambiguous and must be uncertain: {err:?}"
+        );
+
+        // 8. Round-8 Finding 3: a missing-session error whose UUID contains `429` or `401` MUST
+        //    still be classified as `SessionNotResumed` (not `RateLimited` or `AuthExpired`).
+        for uuid in [
+            "f0722429-1234-4abc-8def-1234567890ab",
+            "a401b2c3-1234-4abc-8def-1234567890ab",
+        ] {
+            let stdout = format!(
+                r#"{{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"{uuid}","errors":["No conversation found with session ID: {uuid}"]}}"#
+            );
+            let err =
+                validate_claude_json_strict_resume(uuid, &stdout, "", parse_claude_result(&stdout))
+                    .expect_err(
+                        "missing session with 429/401 in UUID must fail as SessionNotResumed",
+                    );
+            assert_eq!(err.kind, ErrorKind::Unsupported, "{uuid}: {err:?}");
+            assert_eq!(
+                err.code,
+                Some(crate::driver::ReasonCode::SessionNotResumed),
+                "{uuid}: {err:?}"
+            );
+            assert!(!err.outcome_uncertain, "{uuid}: {err:?}");
+        }
     }
 }

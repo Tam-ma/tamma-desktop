@@ -2089,3 +2089,64 @@ fn ordinary_claude_turn_with_completed_read_and_weekly_quota_rejection_stays_cer
         );
     }
 }
+
+/// Round-8 Finding 3 (Medium): missing-session errors whose UUID contains `429` or `401` (e.g.
+/// `f0722429-...` or `a401b2c3-...`) MUST still classify as `SessionNotResumed` on BOTH
+/// `stream-json` and `agent_sdk` rather than being misclassified as `RateLimited` / `AuthExpired`.
+#[test]
+fn claude_missing_session_uuid_containing_429_or_401_still_returns_session_not_resumed() {
+    let cases: [(&str, Value, &dyn Wire); 2] = [
+        (
+            "stream-json",
+            StreamJsonWire.user_frame("delta"),
+            &StreamJsonWire,
+        ),
+        (
+            "agent-sdk",
+            json!({"type": "start", "protocol": BRIDGE_PROTOCOL_VERSION, "prompt": "delta"}),
+            &BridgeWire,
+        ),
+    ];
+    for (label, opening, wire) in cases {
+        for uuid in [
+            "f0722429-1234-4abc-8def-1234567890ab",
+            "a401b2c3-1234-4abc-8def-1234567890ab",
+        ] {
+            let (_sink, exec) = collecting();
+            let uuid_s = uuid.to_owned();
+            let (peer, _) = mock(move |m| {
+                let _ = m.recv();
+                if label == "stream-json" {
+                    m.emit(json!({
+                        "type": "result", "subtype": "error_during_execution", "is_error": true,
+                        "session_id": uuid_s,
+                        "errors": [format!("No conversation found with session ID: {uuid_s}")],
+                    }));
+                } else {
+                    m.emit(json!({
+                        "type": "error",
+                        "message": format!("No conversation found with session ID: {uuid_s}"),
+                    }));
+                }
+                m.wait_eof();
+            });
+            let err = drive_session_with_strict_resume(
+                peer,
+                wire,
+                std::slice::from_ref(&opening),
+                &exec,
+                limits(),
+                None,
+                Some(uuid),
+            )
+            .expect_err("missing session with 429/401 UUID must fail");
+            assert_eq!(err.kind, ErrorKind::Unsupported, "{label} {uuid}: {err:?}");
+            assert_eq!(
+                err.code,
+                Some(crate::driver::ReasonCode::SessionNotResumed),
+                "{label} {uuid}: {err:?}"
+            );
+            assert!(!err.outcome_uncertain, "{label} {uuid}: {err:?}");
+        }
+    }
+}

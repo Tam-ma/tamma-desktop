@@ -893,6 +893,7 @@ fn run_provider_turn(
             PortError {
                 reason,
                 retryable: !uncertain,
+                outcome_unknown: uncertain,
                 ..PortError::retryable(e.message)
             }
         })
