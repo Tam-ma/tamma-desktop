@@ -47,6 +47,18 @@
           }
         ]
       }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "trail hook --agent codex 2>/dev/null || true",
+            "timeout": 10,
+            "statusMessage": "Checking the trail"
+          }
+        ]
+      }
     ]
   }
 }

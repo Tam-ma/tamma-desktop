@@ -2,17 +2,18 @@
 
 ## The agent trail
 
-This repository keeps what coding-agent sessions learned in its trail, so the next session
-starts from it (https://github.com/Hamza-Labs-Core/agent-trail). The settings are in `.trail.toml`.
+**MANDATORY — BEFORE CHANGING ANYTHING:** Run `trail recall "<words about your task>"` at the
+start of every session, and run it again whenever your work moves into a new area. Do not edit
+files or propose changes before checking the trail's lessons.
 
-**At the start of a session, and whenever the work moves into a new area**, ask the trail
-what it knows instead of reading `docs/trail/current.md` whole (on a large trail that costs tens of
-thousands of tokens):
+This repository keeps what coding-agent sessions learned in its trail (`.trail.toml`,
+https://github.com/Hamza-Labs-Core/agent-trail). Don't read `docs/trail/current.md` whole (on a large trail that costs tens
+of thousands of tokens); query it with `trail recall` instead:
 
 ```bash
-trail recall                              # what the lessons cover
+trail recall                                  # what the lessons cover
 trail recall "<a few words about the task>"   # the lessons that bear on it, best first
-trail recall --all "<words>"              # every event, not only the summary
+trail recall --all "<words>"                  # every event, not only the summary
 ```
 
 It ranks the newest snapshot's lessons and the events since it, and prints only the best
