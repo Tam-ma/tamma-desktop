@@ -12,10 +12,12 @@ updated: "2026-11-26"
 documents:
   spec:
     - docs/spec/PRODUCT-SPEC.md
+    - docs/spec/MODEL-ROUTING.md
   architecture:
     - docs/architecture/SYSTEM-DESIGN.md
     - docs/architecture/EVENT-SOURCING-AND-WORKFLOWS.md
     - docs/architecture/MULTI-ACCOUNT-PROVIDERS-AND-FAILOVER.md
+    - docs/architecture/MODEL-ROUTING.md
     - docs/architecture/MOBILE-REMOTE-AND-E2EE-RELAY.md
     - docs/architecture/SOURCE-CONTROL-AND-FULL-CONNECTORS.md
     - docs/architecture/ORCHESTRATOR-THREADS-AND-CONFIG-SYSTEM.md
@@ -134,3 +136,12 @@ development_status:
   D12-6-approval-hints-tighten-only: drafted                 # run/ask/refuse hints; may only move run→ask [P2]
   D12-7-review-and-failure-triage: drafted                   # blocking vs nit, retry vs ask vs stop, notify or not [P2]
   D12-8-docs-consent-and-settings: drafted                   # hidden-unless-flagged settings, consent, explanations, guide [P2]
+
+  # ── Epic D13: Model-First Routing & Reliable Model Discovery ──
+  epic-D13: in-planning
+  D13-1-canonical-model-identity: drafted                    # CanonicalModelId (vendor/family/version) + variant separation & mapping table [P0]
+  D13-2-per-driver-model-discovery: drafted                  # Reliable discovery per driver (claude/codex/agy/opencode/acp/openrouter) + fixtures [P0]
+  D13-3-scheduled-refresh-and-failure-visibility: drafted    # Background TTL+backoff refresh scheduler, failure events & loud UI badges [P0]
+  D13-4-model-routing-resolver-and-prefill: drafted          # 3-list ModelRoutingConfig, pure ProviderChain resolver, pre-fill & auto-update [P0]
+  D13-5-chain-migration-and-hub-ipc: drafted                 # One-time legacy chain migration, Hub wiring, RPCs & DCB events [P0]
+  D13-6-desktop-settings-ui: drafted                         # Svelte Settings UI for role model order, company account order & third-party order [P0]
