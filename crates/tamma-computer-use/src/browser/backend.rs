@@ -187,7 +187,7 @@ pub const DECLARED_ICONS_JS: &str = r#"(() => {
     const links = Document.prototype.querySelectorAll.call(document, 'link[rel~="icon" i]');
     for (let i = 0; i < links.length; i++) {
         const el = links[i];
-        if (el.namespaceURI !== HTML_NS) continue;
+        if (el.namespaceURI !== HTML_NS || el.localName !== 'link') continue;
         if (!Element.prototype.matches.call(el, 'link[rel~="icon" i]')) continue;
         const raw = Element.prototype.getAttribute.call(el, 'href');
         if (!raw) continue;
@@ -228,10 +228,19 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
         const docUrlGet = docUrlDesc && docUrlDesc.get;
         const baseUriDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'baseURI');
         const baseUriGet = baseUriDesc && baseUriDesc.get;
-        const tagNameDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'tagName');
-        const tagNameGet = tagNameDesc && tagNameDesc.get;
+        const localNameDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'localName');
+        const localNameGet = localNameDesc && localNameDesc.get;
         const nsUriDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'namespaceURI');
         const nsUriGet = nsUriDesc && nsUriDesc.get;
+        const shadowRootDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot');
+        const shadowRootGet = shadowRootDesc && shadowRootDesc.get;
+        const srHostDesc =
+            typeof ShadowRoot === 'function'
+                ? Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'host')
+                : null;
+        const srHostGet = srHostDesc && srHostDesc.get;
+        const srQsa =
+            typeof ShadowRoot === 'function' ? ShadowRoot.prototype.querySelectorAll : null;
         const HTML_NS = 'http://www.w3.org/1999/xhtml';
         const nodeTypeDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType');
         const nodeTypeGet = nodeTypeDesc && nodeTypeDesc.get;
@@ -260,6 +269,7 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
         const encode = encoder ? TextEncoder.prototype.encode : null;
 
         const seen = new SetCtor();
+        const observedShadowRoots = new SetCtor();
         let seenBytes = 0;
         let failed = false;
         let overflowed = false;
@@ -292,9 +302,16 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
         const getBase = () => (baseUriGet ? baseUriGet.call(document) : document.baseURI);
         const isElem = (n) => !!n && (nodeTypeGet ? nodeTypeGet.call(n) : n.nodeType) === 1;
         const isHtmlElem = (n) => isElem(n) && (nsUriGet ? nsUriGet.call(n) : n.namespaceURI) === HTML_NS;
-        const tagOf = (n) => toLower.call(tagNameGet.call(n));
-        const isHtmlLink = (n) => isHtmlElem(n) && tagOf(n) === 'link';
-        const isHtmlBase = (n) => isHtmlElem(n) && tagOf(n) === 'base';
+        const localOf = (n) => toLower.call(localNameGet ? localNameGet.call(n) : n.localName);
+        const isHtmlLink = (n) => isHtmlElem(n) && localOf(n) === 'link';
+        const isHtmlBase = (n) => isHtmlElem(n) && localOf(n) === 'base';
+        const obsOpts = {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['rel', 'href', 'target'],
+            attributeOldValue: true,
+        };
         const findLiveWinningBase = () => {
             const bases = qsa.call(document, 'base[href]');
             for (let i = 0; i < bases.length; i++) {
@@ -351,9 +368,51 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
             }
         };
 
+        let observer = null;
+        // Discovers and observes any open ShadowRoots reachable from `root`. Returns true if any
+        // newly-discovered (previously unobserved) open ShadowRoot currently contains an HTML
+        // `<base>` element (which may have recomputed `document.baseURI` unobserved during the
+        // current batch).
+        const observeOpenShadowRoots = (root) => {
+            if (!shadowRootGet || !srQsa) return false;
+            let sawUnobservedShadowBase = false;
+            const queue = [root];
+            let visited = 0;
+            while (queue.length > 0 && visited < 4096) {
+                const container = queue.pop();
+                let elems;
+                if (container === document) {
+                    elems = qsa.call(document, '*');
+                } else {
+                    elems = srQsa.call(container, '*');
+                }
+                for (let i = 0; i < elems.length && visited < 4096; i++) {
+                    visited += 1;
+                    const sr = shadowRootGet.call(elems[i]);
+                    if (!sr) continue;
+                    if (!setHas.call(observedShadowRoots, sr)) {
+                        setAdd.call(observedShadowRoots, sr);
+                        if (observer) {
+                            moObserve.call(observer, sr, obsOpts);
+                        }
+                        const srBases = srQsa.call(sr, 'base');
+                        for (let j = 0; j < srBases.length; j++) {
+                            if (isHtmlBase(srBases[j])) {
+                                sawUnobservedShadowBase = true;
+                                break;
+                            }
+                        }
+                    }
+                    queue.push(sr);
+                }
+            }
+            return sawUnobservedShadowBase;
+        };
+
         const scan = () => {
             if (failed) return;
             try {
+                observeOpenShadowRoots(document);
                 const base = getBase();
                 const links = qsa.call(document, 'link[rel~="icon" i]');
                 for (let i = 0; i < links.length && !failed; i++) {
@@ -373,6 +432,7 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
         const processRecords = (records, forcedDocUrl) => {
             if (failed || !records || records.length === 0) return;
             try {
+                const sawUnobservedShadowBase = observeOpenShadowRoots(document);
                 const hasForcedDocUrl =
                     typeof forcedDocUrl === 'string' && forcedDocUrl.length > 0;
                 const docUrl = hasForcedDocUrl ? forcedDocUrl : getDocUrl();
@@ -424,6 +484,8 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                     return mapGet.call(pMap, n);
                 };
 
+                // Light-DOM connectivity (strictly in `document`, never crossing a ShadowRoot):
+                // used for winning `<base href>` selection and document `<link rel~="icon">`.
                 const isInDocIn = (pMap, n) => {
                     let cur = n;
                     let steps = 0;
@@ -434,6 +496,34 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                             return false;
                         }
                         cur = getParentIn(pMap, cur);
+                    }
+                    return false;
+                };
+
+                // Full connected-tree connectivity (crossing open ShadowRoot hosts): used for
+                // Chromium's `Document::ProcessBaseElement()` trigger detection, since inserting
+                // an HTML `<base>` into a connected shadow root recomputes the document's frozen
+                // base URL.
+                const isConnectedIn = (pMap, n) => {
+                    let cur = n;
+                    let steps = 0;
+                    while (cur) {
+                        if (cur === document) return true;
+                        if (++steps > 4096) {
+                            failed = true;
+                            return false;
+                        }
+                        const parent = getParentIn(pMap, cur);
+                        if (parent) {
+                            cur = parent;
+                        } else if (
+                            srHostGet &&
+                            (nodeTypeGet ? nodeTypeGet.call(cur) : cur.nodeType) === 11
+                        ) {
+                            cur = srHostGet.call(cur);
+                        } else {
+                            return false;
+                        }
                     }
                     return false;
                 };
@@ -473,9 +563,10 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                 }
 
                 // Pass 2 (dry-run connectivity replay): find the earliest record index where any
-                // *connected* HTML `<base>` insertion, removal, `href`, or `target` change
-                // occurred, triggering Chromium's `Document::ProcessBaseElement()`. Mutations on
-                // detached subtrees or non-HTML (e.g. SVG) `<base>` elements are ignored.
+                // *connected* HTML `<base>` (including inside an observed connected ShadowRoot)
+                // had an insertion, removal, `href`, or `target` change, triggering Chromium's
+                // `Document::ProcessBaseElement()`. Mutations on detached subtrees or non-HTML
+                // (e.g. SVG) `<base>` elements are ignored.
                 let firstConnectedBaseRecomputeIdx = records.length;
                 let anyConnectedBaseMovedInBatch = false;
                 if (trackedBases.size > 0) {
@@ -487,14 +578,16 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                             if (
                                 isHtmlBase(rec.target) &&
                                 (rec.attributeName === 'href' || rec.attributeName === 'target') &&
-                                isInDocIn(dryParentOf, rec.target)
+                                isConnectedIn(dryParentOf, rec.target)
                             ) {
                                 firstConnectedBaseRecomputeIdx = r;
                             }
                         } else if (rec.type === 'childList') {
-                            const beforeMask = [];
+                            const beforeConn = [];
+                            const beforeLight = [];
                             for (let i = 0; i < baseList.length; i++) {
-                                beforeMask.push(isInDocIn(dryParentOf, baseList[i]));
+                                beforeConn.push(isConnectedIn(dryParentOf, baseList[i]));
+                                beforeLight.push(isInDocIn(dryParentOf, baseList[i]));
                             }
                             for (let i = 0; i < rec.addedNodes.length; i++) {
                                 const n = rec.addedNodes[i];
@@ -506,15 +599,23 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                                 mapSet.call(dryParentOf, rec.removedNodes[i], rec.target);
                             }
                             for (let i = 0; i < baseList.length; i++) {
-                                if (beforeMask[i] !== isInDocIn(dryParentOf, baseList[i])) {
+                                const afterConn = isConnectedIn(dryParentOf, baseList[i]);
+                                const afterLight = isInDocIn(dryParentOf, baseList[i]);
+                                if (beforeConn[i] !== afterConn) {
                                     firstConnectedBaseRecomputeIdx = r;
+                                }
+                                if (beforeLight[i] !== afterLight) {
                                     anyConnectedBaseMovedInBatch = true;
-                                    break;
                                 }
                             }
                         }
                     }
                 }
+
+                const unobservedShadowBaseRecompute =
+                    sawUnobservedShadowBase ||
+                    (firstConnectedBaseRecomputeIdx === records.length &&
+                        liveBase !== prevKnownBase);
 
                 const resolveActiveBases = (isHistoricalStep, stepIdx) => {
                     const withHref = [];
@@ -533,9 +634,9 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                     let winner = withHref[0];
                     if (withHref.length > 1) {
                         if (isHistoricalStep && anyConnectedBaseMovedInBatch) {
-                            // Historical tree order among multiple `<base>` elements when any
-                            // connected `<base>` was added, removed, or reordered in this batch
-                            // cannot be reconstructed from final DOM order; fail closed.
+                            // Historical tree order among multiple light-DOM `<base>` elements
+                            // when any connected light-DOM `<base>` was added, removed, or
+                            // reordered in this batch cannot be reconstructed; fail closed.
                             failed = true;
                             return [];
                         }
@@ -559,17 +660,28 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                         return [liveBase];
                     }
                     if (stepIdx <= firstConnectedBaseRecomputeIdx && winner === prevWinningBase) {
-                        // No connected document-tree `<base>` mutation happened yet in this batch.
-                        // If `document.baseURI` still changed (e.g. an HTML `<base>` inserted into
-                        // a connected shadow root triggered `ProcessBaseElement()` without firing
-                        // a document-tree MutationRecord), include both `liveBase` and
-                        // `prevKnownBase` so historical icons never fail open.
-                        if (
-                            !hasForcedDocUrl &&
-                            firstConnectedBaseRecomputeIdx === records.length &&
-                            liveBase !== prevKnownBase
-                        ) {
-                            return [liveBase, prevKnownBase];
+                        // No observed connected `<base>` mutation happened yet in this batch.
+                        // If an unobserved shadow-root `<base>` recomputed `document.baseURI`
+                        // during this batch (including mixed batches with a later `base.target`
+                        // change or inside a `navigate` listener), include both the recomputed
+                        // base and `prevKnownBase` so historical icons never fail open.
+                        if (unobservedShadowBaseRecompute) {
+                            const outBases = [prevKnownBase];
+                            const rawH = mapGet.call(baseAttr, winner);
+                            if (rawH !== null && rawH !== undefined) {
+                                try {
+                                    const recomp = new URLCtor(trim.call(rawH), docUrl).href;
+                                    if (recomp !== prevKnownBase) outBases.push(recomp);
+                                } catch (_) {}
+                            }
+                            if (
+                                !hasForcedDocUrl &&
+                                liveBase !== prevKnownBase &&
+                                outBases.indexOf(liveBase) < 0
+                            ) {
+                                outBases.push(liveBase);
+                            }
+                            return outBases;
                         }
                         return [prevKnownBase];
                     }
@@ -659,8 +771,10 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                             mapSet.call(parentOf, rec.removedNodes[i], rec.target);
                         }
                         if (
-                            (rec.removedNodes.length > 0 || anyConnectedBaseMovedInBatch) &&
-                            isInDoc(rec.target)
+                            (rec.removedNodes.length > 0 ||
+                                anyConnectedBaseMovedInBatch ||
+                                r === firstConnectedBaseRecomputeIdx) &&
+                            isConnectedIn(parentOf, rec.target)
                         ) {
                             recordActiveLinks(true, r);
                         }
@@ -676,7 +790,7 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
             }
         };
 
-        const observer = new MO(processRecords);
+        observer = new MO(processRecords);
 
         const flushPending = () => {
             if (failed) return;
@@ -708,13 +822,7 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
             }
         };
 
-        moObserve.call(observer, document, {
-            childList: true,
-            subtree: true,
-            attributes: true,
-            attributeFilter: ['rel', 'href', 'target'],
-            attributeOldValue: true,
-        });
+        moObserve.call(observer, document, obsOpts);
         addEv.call(document, 'DOMContentLoaded', flushAndScan, true);
         addEv.call(window, 'load', flushAndScan, true);
         addEv.call(window, 'popstate', flushAndScan, true);

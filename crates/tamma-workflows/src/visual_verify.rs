@@ -2821,6 +2821,15 @@ fn collect_console_errors(
         })
         .collect();
 
+    // Prune previously suppressed probes whenever the tab has moved to a different document
+    // loader (including click-driven link/button/script navigations, not only explicit
+    // `broker.navigate` interactions) before deciding whether to inspect declared icons.
+    if !cursor.suppressed_favicon_probes.is_empty() {
+        if let Ok(Some(live_loader)) = broker.current_loader_id(thread_id, session_id) {
+            cursor.retain_probes_for_loader(&live_loader);
+        }
+    }
+
     let is_probe_net = |method: &str, url: &str, status: u16, rtype: &str, init: Option<&str>| {
         tamma_computer_use::browser::backend::is_browser_favicon_probe_network(
             method, url, status, rtype, init,

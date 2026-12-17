@@ -3791,6 +3791,123 @@ fn headless_cross_doc_nav_svg_base_and_shadow_base_regressions() {
         "shadow-root HTML <base> recomputing frozen base to / must block real /favicon.ico 404: {vv_shadow}"
     );
     assert_eq!(vv_shadow["blocks_completion"], true, "{vv_shadow}");
+
+    // Regression 4: Prefixed HTML-namespace `<p:link rel="icon" href="/favicon.ico">` created
+    // via `document.createElementNS('http://www.w3.org/1999/xhtml', 'p:link')` has `localName === 'link'`
+    // (while `tagName === 'P:LINK'`), requests `/favicon.ico` (404), and MUST block.
+    let prefixed_link_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Prefixed HTML Link</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Prefixed HTML Link</h1><p>Inserts prefixed HTML p:link icon.</p><script>window.addEventListener('load', () => { setTimeout(() => { const el = document.createElementNS('http://www.w3.org/1999/xhtml', 'p:link'); el.setAttribute('rel', 'icon'); el.setAttribute('href', '/favicon.ico'); document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, 50); });</script></body></html>".to_owned();
+    let (vv_prefixed, paths_prefixed) = run_site(
+        "/",
+        vec![("/", prefixed_link_html)],
+        "UI-PREFIXED-HTML-LINK",
+        &["/ok.ico"],
+        None,
+    );
+    assert!(
+        paths_prefixed.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should request /favicon.ico for HTML-namespace p:link; seen={paths_prefixed:?}, vv={vv_prefixed}"
+    );
+    assert_eq!(
+        vv_prefixed["passed"], false,
+        "HTML-namespace prefixed p:link declaring /favicon.ico must block: {vv_prefixed}"
+    );
+    assert_eq!(vv_prefixed["blocks_completion"], true, "{vv_prefixed}");
+
+    // Regression 5a: Shadow-root `<base>` recomputation in a mixed batch with a LATER
+    // `base.target = '_self'` after removing the transient icon MUST still block.
+    let shadow_mixed_target_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shadow Mixed Target</title><base id=\"b\" href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Shadow Mixed Target</h1><div id=\"host\"></div><p>Shadow base + transient icon + later base.target.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/'); const sr = document.getElementById('host').attachShadow({ mode: 'open' }); sr.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); document.getElementById('b').target = '_self'; }, 50); });</script></body></html>".to_owned();
+    let (vv_sm_target, paths_sm_target) = run_site(
+        "/app/",
+        vec![("/app/", shadow_mixed_target_html)],
+        "UI-SHADOW-MIXED-TARGET",
+        &["/ok.ico", "/app/favicon.ico"],
+        None,
+    );
+    assert!(
+        paths_sm_target.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should request /favicon.ico in shadow+target mixed batch; seen={paths_sm_target:?}, vv={vv_sm_target}"
+    );
+    assert_eq!(
+        vv_sm_target["passed"], false,
+        "shadow base recompute followed by later base.target must block real /favicon.ico 404: {vv_sm_target}"
+    );
+    assert_eq!(vv_sm_target["blocks_completion"], true, "{vv_sm_target}");
+
+    // Regression 5b: Shadow-root `<base>` recomputation inside a page `navigate` listener
+    // followed by a transient relative icon MUST still block.
+    let shadow_in_nav_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shadow In Navigate</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Shadow In Navigate</h1><div id=\"host\"></div><p>Shadow base inside navigate listener.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/'); if (window.navigation) { window.navigation.addEventListener('navigate', () => { const host = document.getElementById('host'); const sr = host.shadowRoot || host.attachShadow({ mode: 'open' }); sr.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, { once: true }); } history.replaceState(null, '', '/other/'); }, 50); });</script></body></html>".to_owned();
+    let (vv_sm_nav, paths_sm_nav) = run_site(
+        "/app/",
+        vec![("/app/", shadow_in_nav_html)],
+        "UI-SHADOW-IN-NAV",
+        &["/ok.ico", "/app/favicon.ico", "/other/favicon.ico"],
+        None,
+    );
+    assert!(
+        paths_sm_nav.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should request /favicon.ico from shadow base in navigate listener; seen={paths_sm_nav:?}, vv={vv_sm_nav}"
+    );
+    assert_eq!(
+        vv_sm_nav["passed"], false,
+        "shadow base recompute inside navigate listener must block real /favicon.ico 404: {vv_sm_nav}"
+    );
+    assert_eq!(vv_sm_nav["blocks_completion"], true, "{vv_sm_nav}");
+
+    // Regression 6: Reverse shadow-root recomputation with a separate 30 ms timer (`/` ->
+    // `replaceState('/app/')` -> attach open shadow root + append `<base>` -> 30 ms later
+    // append & remove relative `favicon.ico` which resolves to `/app/favicon.ico` 200 OK) MUST
+    // NOT false-positive on Chrome's earlier automatic `/favicon.ico` 404.
+    let shadow_rev_timer_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shadow Reverse Timer</title><base href=\"./\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Shadow Reverse Timer</h1><div id=\"host\"></div><p>Reverse shadow base then 30ms later transient icon.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/app/'); const sr = document.getElementById('host').attachShadow({ mode: 'open' }); sr.append(document.createElement('base')); setTimeout(() => { const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, 30); }, 50); });</script></body></html>".to_owned();
+    let (vv_srev, paths_srev) = run_site(
+        "/",
+        vec![("/", shadow_rev_timer_html)],
+        "UI-SHADOW-REV-TIMER",
+        &["/app/favicon.ico"],
+        None,
+    );
+    assert!(
+        paths_srev.iter().any(|p| p == "/favicon.ico")
+            && paths_srev.iter().any(|p| p == "/app/favicon.ico"),
+        "Chrome should auto-probe /favicon.ico and fetch /app/favicon.ico; seen={paths_srev:?}, vv={vv_srev}"
+    );
+    assert_eq!(
+        vv_srev["passed"], true,
+        "reverse shadow base recompute with 30ms timer must not false-positive on auto /favicon.ico 404: {vv_srev}"
+    );
+    assert_eq!(vv_srev["blocks_completion"], false, "{vv_srev}");
+    assert!(
+        vv_srev["findings"].as_array().unwrap().is_empty(),
+        "expected zero findings for reverse shadow base with timer: {vv_srev}"
+    );
+
+    // Regression 7: Click-driven cross-document navigation (`<a href="/page2">Go Page 2</a>`)
+    // from `/` (automatic `/favicon.ico` 404 suppressed) to `/page2` (valid `/ok.ico` + ambiguous
+    // multi-`<base>` reorder) MUST prune page 1's suppressed probe via `broker.current_loader_id`
+    // and pass with zero findings.
+    let click_nav_p1_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Click Nav Page 1</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}a{color:#0044cc}</style></head><body><h1>Click Nav Page 1</h1><a href=\"/page2\">Go Page 2</a></body></html>".to_owned();
+    let click_nav_p2_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Click Nav Page 2</title><link rel=\"icon\" href=\"/ok.ico\"><base id=\"b1\" href=\"/\"><base href=\"/app/\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Click Page 2 Loaded</h1><p>Reorders bases with valid icon.</p><script>window.addEventListener('load', () => { setTimeout(() => { const el = document.createElement('link'); el.rel = 'icon'; el.href = '/ok.ico'; document.head.append(el); document.head.append(document.getElementById('b1')); }, 20); });</script></body></html>".to_owned();
+    let (vv_cnav, paths_cnav) = run_site(
+        "/",
+        vec![("/", click_nav_p1_html), ("/page2", click_nav_p2_html)],
+        "UI-CLICK-NAV-PRUNE-PROBE",
+        &["/ok.ico"],
+        Some(json!([
+            { "kind": "click", "target": "Go Page 2", "expect_text": "Click Page 2 Loaded", "label": "clicked-go-page2" }
+        ])),
+    );
+    assert!(
+        paths_cnav.iter().any(|p| p == "/favicon.ico") && paths_cnav.iter().any(|p| p == "/page2"),
+        "Chrome should auto-probe /favicon.ico on page 1 and navigate via click to /page2; seen={paths_cnav:?}, vv={vv_cnav}"
+    );
+    assert_eq!(
+        vv_cnav["passed"], true,
+        "click-driven cross-document navigation must prune page 1's suppressed probe: {vv_cnav}"
+    );
+    assert_eq!(vv_cnav["blocks_completion"], false, "{vv_cnav}");
+    assert!(
+        vv_cnav["findings"].as_array().unwrap().is_empty(),
+        "expected zero findings after click-driven navigation: {vv_cnav}"
+    );
 }
 
 #[test]

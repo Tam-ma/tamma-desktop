@@ -876,6 +876,18 @@ impl BrowserBroker {
         super::visual_audit::parse_page_audit(val)
     }
 
+    /// Returns the current top-level document's CDP `loader_id` (if available) after draining
+    /// pending backend events, without evaluating JavaScript in the page.
+    pub fn current_loader_id(&self, thread_id: &str, session_id: &str) -> Result<Option<String>> {
+        self.run(
+            thread_id,
+            session_id,
+            PreviewOp::Snapshot,
+            json!({}),
+            |b, s| Ok(b.document(&s.tab)?.loader_id),
+        )
+    }
+
     /// Reads all `<link rel="...icon...">` `href` values declared in the current document (plus
     /// any declarations observed when an icon response arrived or before `<link>` removal / `<base>`
     /// mutation), tied to the current document's loader identity.

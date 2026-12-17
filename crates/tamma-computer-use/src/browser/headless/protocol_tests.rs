@@ -83,6 +83,7 @@ fn fixture_with_image(
         network: vec![],
         in_flight: HashSet::new(),
         observer_installed: false,
+        dom_tracking_enabled: false,
     };
     lock(&backend.state).tabs.insert("tab".into(), tab);
     (backend, worker)
@@ -680,6 +681,7 @@ fn observer_tab_fixture(
         network: vec![],
         in_flight: HashSet::new(),
         observer_installed: true,
+        dom_tracking_enabled: false,
     };
     lock(&backend.state).tabs.insert("tab".into(), tab);
     (backend, worker)
