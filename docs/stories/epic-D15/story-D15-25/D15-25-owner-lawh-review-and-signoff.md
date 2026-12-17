@@ -4,7 +4,7 @@
 
 ## Behaviour
 
-1. **One Lawh review item per job (`scripts/flow-review-publish`):** Reads `schemas/flow-catalog.v1.json` + captured real run traces and publishes **119 Lawh page sections**—strictly one section per job (never split per tier). Multi-tier jobs display Local, Lite, and Full **side by side**, showing steps, role (`+ skill`) per step, triggers, gates, ending outcomes, what each higher tier adds, and **a real run trace for every tier version**, with **Approve** / **Request changes** controls.
+1. **One Lawh review item per job (`scripts/flow-review-publish`):** Reads `schemas/flow-catalog.v1.json` + captured real run traces and publishes **119 Lawh page sections**—strictly one section per job (never split per tier). Multi-tier jobs display Local, Lite, and Full **side by side**, showing steps, role (`+ skill`) per step, triggers, gates, **action keys & shipped levels** (*"part of reviewing flows and roles for all tiers, actions need to be considered for these flows and roles"*), ending outcomes, what each higher tier adds, and **a real run trace for every tier version**, with **Approve** / **Request changes** controls.
 2. **Per-job Done vs. Epic Exit (`docs/stories/epic-D15/review-status.yaml`):**
    - **Per-job Done:** An individual job counts as **done** the moment its own Lawh item is approved (covering all of its tier versions).
    - **Epic D15 Exit:** Epic D15 closes once all 119 jobs record `approved` in Lawh.
