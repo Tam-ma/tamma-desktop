@@ -3945,6 +3945,33 @@ fn headless_cross_doc_nav_svg_base_and_shadow_base_regressions() {
         "expected zero findings for 33 MiB hidden attribute page: {vv_huge}"
     );
 
+    // Regression 6e: `<base id="b" href="/app/">`, transient relative `favicon.ico` (resolved
+    // against `/app/` -> `/app/favicon.ico` 200 OK), then `b.href = '/'` in the same turn MUST
+    // NOT apply the later `liveBase` (`/`) to the earlier transient icon when `recomp === prevKnownBase`,
+    // so Chrome's automatic `/favicon.ico` 404 passes with zero findings.
+    let later_base_href_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Later Base Href Change</title><base id=\"b\" href=\"/app/\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Later Base Href</h1><p>Transient relative icon before base.href = /.</p><script>window.addEventListener('load', () => { setTimeout(() => { const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); document.getElementById('b').setAttribute('href', '/'); }, 150); });</script></body></html>".to_owned();
+    let (vv_later_base, paths_later_base) = run_site(
+        "/",
+        vec![("/", later_base_href_html)],
+        "UI-LATER-BASE-HREF-CHANGE",
+        &["/app/favicon.ico"],
+        None,
+    );
+    assert!(
+        paths_later_base.iter().any(|p| p == "/favicon.ico")
+            && paths_later_base.iter().any(|p| p == "/app/favicon.ico"),
+        "Chrome should auto-probe /favicon.ico and fetch /app/favicon.ico; seen={paths_later_base:?}, vv={vv_later_base}"
+    );
+    assert_eq!(
+        vv_later_base["passed"], true,
+        "later base.href = '/' must not retroactively apply to earlier transient relative icon: {vv_later_base}"
+    );
+    assert_eq!(vv_later_base["blocks_completion"], false, "{vv_later_base}");
+    assert!(
+        vv_later_base["findings"].as_array().unwrap().is_empty(),
+        "expected zero findings when base.href changes after transient icon: {vv_later_base}"
+    );
+
     // Regression 7: Click-driven cross-document navigation (`<a href="/page2">Go Page 2</a>`)
     // from `/` (automatic `/favicon.ico` 404 suppressed) to `/page2` (valid `/ok.ico` + ambiguous
     // multi-`<base>` reorder) MUST prune page 1's suppressed probe via `broker.current_loader_id`

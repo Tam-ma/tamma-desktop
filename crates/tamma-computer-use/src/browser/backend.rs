@@ -588,15 +588,17 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                         if (rawH !== null && rawH !== undefined) {
                             try {
                                 const recomp = new URLCtor(trim.call(rawH), docUrl).href;
-                                if (recomp !== prevKnownBase) outBases.push(recomp);
+                                if (recomp !== prevKnownBase) {
+                                    outBases.push(recomp);
+                                    if (
+                                        !hasForcedDocUrl &&
+                                        liveBase !== prevKnownBase &&
+                                        liveBase !== recomp
+                                    ) {
+                                        outBases.push(liveBase);
+                                    }
+                                }
                             } catch (_) {}
-                        }
-                        if (
-                            !hasForcedDocUrl &&
-                            liveBase !== prevKnownBase &&
-                            (outBases.length < 2 || outBases[1] !== liveBase)
-                        ) {
-                            outBases.push(liveBase);
                         }
                         return outBases;
                     }
