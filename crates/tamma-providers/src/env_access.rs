@@ -3596,4 +3596,174 @@ mod tests {
             }
         });
     }
+
+    /// Regression test: a coding agent (Codex) running in a worktree inside Tamma's state root
+    /// writes test files via shell heredocs wrapped in `/bin/zsh -lc ...` whose bodies contain
+    /// relative imports (`../src/app.js`, `../test-support/http.js`). Heredoc DATA is not a path
+    /// the command reads or writes; only the redirect target is.
+    #[test]
+    fn data_heredoc_relative_paths_in_state_root_worktree_are_not_governance_change() {
+        use crate::approvals::ReadPolicy;
+        let state = LazyLock::force(&STATE);
+        let worktree = state.join("worktrees/hash123/wf-heredoc-repro");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        let inner = concat!(
+            "mkdir -p test-support\n",
+            "cat > test-support/http.js <<'EOF'\n",
+            "import { createApp } from '../src/app.js';\n",
+            "EOF\n",
+            "cat > test/london.test.js <<'EOF'\n",
+            "import { serve } from '../test-support/http.js';\n",
+            "EOF",
+        );
+        let zsh_str = format!("/bin/zsh -lc \"{inner}\"");
+        let tee_inner = concat!(
+            "tee test-support/http.js <<EOF\n",
+            "import { createApp } from '../src/app.js';\n",
+            "EOF",
+        );
+        let tee_zsh = format!("/bin/zsh -lc \"{tee_inner}\"");
+        let js_with_node_and_policy = concat!(
+            "mkdir -p test\n",
+            "cat > test/london.test.js <<'EOF'\n",
+            "import test from 'node:test';\n",
+            "import { createApp } from '../src/app.js';\n",
+            "const config = { policy: 'strict', approve: true };\n",
+            "const url = `http://127.0.0.1:${port}`;\n",
+            "EOF",
+        );
+
+        let cases = [
+            (
+                "zsh -lc string",
+                req("shell", json!({ "command": zsh_str })),
+            ),
+            (
+                "zsh -lc argv",
+                req("shell", json!({ "command": ["/bin/zsh", "-lc", inner] })),
+            ),
+            (
+                "zsh -lc argv with node:test, policy, template literal",
+                req(
+                    "shell",
+                    json!({ "command": ["/bin/zsh", "-lc", js_with_node_and_policy] }),
+                ),
+            ),
+            (
+                "direct cat heredoc",
+                req("Bash", json!({ "command": inner })),
+            ),
+            (
+                "zsh -lc tee heredoc",
+                req("shell", json!({ "command": tee_zsh })),
+            ),
+            (
+                "direct tee heredoc",
+                req("Bash", json!({ "command": tee_inner })),
+            ),
+        ];
+
+        for (label, r) in &cases {
+            for sandbox in [false, true] {
+                let entry = floor_entry(Some(&worktree), r, &[], None, sandbox, None, None, false);
+                assert!(
+                    entry
+                        .as_ref()
+                        .is_none_or(|e| e.action_id != "governance.change" && !e.refused),
+                    "{label} (sandbox={sandbox}) must not hit state-root governance.change: {entry:?}"
+                );
+            }
+            for sandbox in [false, true] {
+                let policy = ReadPolicy {
+                    dial: 75,
+                    worktree_edits: true,
+                    sandbox_verified: sandbox,
+                    ..ReadPolicy::default()
+                };
+                assert!(
+                    !policy.refused(Some(&worktree), r),
+                    "{label} (sandbox={sandbox}) must not be refused"
+                );
+                assert!(
+                    policy.allows(Some(&worktree), r),
+                    "{label} (sandbox={sandbox}) must be allowed at dial 75"
+                );
+                let dec = policy.classify_decision("p", "r", Some(&worktree), r);
+                assert!(
+                    dec.action
+                        .all_entries()
+                        .all(|e| e.action_id != "governance.change"),
+                    "{label} (sandbox={sandbox}) must not classify as governance.change: {:?}",
+                    dec.action
+                );
+            }
+        }
+
+        // Real reads/writes outside the worktree (into the enclosing state root) MUST stay refused.
+        for bad in [
+            "echo hi > ../escape.txt",
+            "/bin/zsh -lc \"echo hi > ../escape.txt\"",
+            "cat ../../secret",
+            "/bin/zsh -lc \"cat ../../secret\"",
+            "cp x ../y",
+            "/bin/zsh -lc \"cp x ../y\"",
+            "cat > ../escape.txt <<'EOF'\nhi\nEOF",
+            "/bin/zsh -lc \"cat > ../escape.txt <<'EOF'\nhi\nEOF\"",
+            "bash -c 'cat > a.js <<EOF\n../x\nEOF\ncat \"$1\"' _ ../secret",
+        ] {
+            let r = req("shell", json!({ "command": bad }));
+            let entry = floor_entry(Some(&worktree), &r, &[], None, true, None, None, false);
+            assert!(
+                entry.as_ref().is_some_and(|e| e.refused),
+                "escape command must stay refused: {bad} -> {entry:?}"
+            );
+        }
+
+        // An interpreter heredoc (`python3 - <<'PY'`) is code, not a data heredoc: unchanged.
+        let py = "python3 - <<'PY'\nprint('hello')\nPY";
+        let py_req = req("Bash", json!({ "command": py }));
+        let py_unsandboxed = floor_entry(
+            Some(&worktree),
+            &py_req,
+            &[],
+            None,
+            false,
+            None,
+            None,
+            false,
+        );
+        assert!(
+            py_unsandboxed.as_ref().is_some_and(is_unresolved),
+            "unsandboxed python heredoc stays unresolved/Ask: {py_unsandboxed:?}"
+        );
+        let py_sandboxed =
+            floor_entry(Some(&worktree), &py_req, &[], None, true, None, None, false);
+        assert!(
+            py_sandboxed.is_none(),
+            "sandboxed python heredoc stays Clear: {py_sandboxed:?}"
+        );
+        for py_escape in [
+            "/bin/zsh -lc \"python3 - <<'PY'\nopen('../secret')\nPY\"",
+            "/bin/zsh -lc \"cat > test-support/http.js <<'EOF'\nimport '../src/app.js'\nEOF\npython3 - <<'PY'\nopen('../secret')\nPY\"",
+        ] {
+            let py_escape_req = req("shell", json!({ "command": py_escape }));
+            let py_escape_entry = floor_entry(
+                Some(&worktree),
+                &py_escape_req,
+                &[],
+                None,
+                true,
+                None,
+                None,
+                false,
+            );
+            assert!(
+                py_escape_entry
+                    .as_ref()
+                    .is_some_and(|e| e.refused && e.action_id == "governance.change"),
+                "python heredoc wrapped in zsh -lc keeps today's treatment: {py_escape} -> {py_escape_entry:?}"
+            );
+        }
+    }
 }

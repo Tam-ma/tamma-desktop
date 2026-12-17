@@ -6211,18 +6211,113 @@ pub struct DataHeredocs {
     pub bodies: Vec<String>,
 }
 
+/// If `toks` is a single bare POSIX shell `-c` invocation (`bash -c '…'`, `/bin/zsh -lc "…"`)
+/// with no redirections, operators, or trailing positional operands (`$0`, `$1`, …), returns the
+/// leading shell + option words and the decoded literal script.
+fn bare_shell_c_script(toks: &[Tok]) -> Option<(Vec<&str>, String)> {
+    let mut slice = toks;
+    while matches!(slice.first(), Some(Tok::Newline)) {
+        slice = &slice[1..];
+    }
+    while matches!(slice.last(), Some(Tok::Newline)) {
+        slice = &slice[..slice.len() - 1];
+    }
+    if slice.len() < 3 {
+        return None;
+    }
+    let words: Vec<&str> = slice
+        .iter()
+        .map(|t| match t {
+            Tok::Word(w) => Some(w.as_str()),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    if words[0].contains("$'") {
+        return None;
+    }
+    let program = literal(words[0])?;
+    let base = program.rsplit('/').next().unwrap_or(&program);
+    if !matches!(base, "bash" | "sh" | "zsh" | "dash") {
+        return None;
+    }
+    let args = &words[1..];
+    let mut i = 0;
+    while i < args.len() {
+        let a = literal(args[i])?;
+        if !a.starts_with('-') || a == "-" || a == "--" {
+            return None;
+        }
+        let flags = &a[1..];
+        if !flags.bytes().all(|b| b"celxuv".contains(&b)) {
+            return None;
+        }
+        if flags.contains('c') {
+            let rest = args.get(i + 1..)?;
+            let script_idx = c_script_operand(rest.iter().map(|arg| literal(arg)))?;
+            // Keep trailing positional operands (`bash -c 'cat "$1"' _ ../secret`) intact.
+            if script_idx + 1 != rest.len() {
+                return None;
+            }
+            let script = literal(rest[script_idx])?;
+            let prefix = words[..1 + i + 1 + script_idx].to_vec();
+            return Some((prefix, script));
+        }
+        i += 1;
+    }
+    None
+}
+
 /// The script with each heredoc that is only data ([`data_heredoc`]) taken out: its `<<WORD`
 /// and its body with the end line. The other shell readers (#315's floor, the governance check,
 /// #315's backslash check) read this text, so a body that is written to a file is never read
 /// as commands, while a heredoc a program runs stays where they see it. `None` when this pass
 /// does not read the script: the caller then reads the text as written, failing closed.
+///
+/// When the whole command is a single bare POSIX shell `-c` wrapper (`/bin/zsh -lc "…"`) whose
+/// inner script contains data heredocs, those data heredocs are stripped from the inner script as
+/// well: unwrapped when no code heredocs remain, or re-wrapped in the original shell prefix when
+/// a non-data heredoc (such as `python3 - <<'PY'`) remains so code heredocs keep their existing
+/// treatment.
 pub(crate) fn without_data_heredocs(command: &str) -> Option<DataHeredocs> {
+    without_data_heredocs_depth(command, 0).map(|(data, _)| data)
+}
+
+fn without_data_heredocs_depth(command: &str, depth: usize) -> Option<(DataHeredocs, bool)> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
     let command = &*join_continuations(command);
     let toks = lex_checked(command).ok()?;
     well_formed(&toks)?;
-    flatten_toks(&toks, None, None)?;
+    if depth == 0 {
+        flatten_toks(&toks, None, None)?;
+    }
+    if let Some((prefix, script)) = bare_shell_c_script(&toks) {
+        let (inner, has_remaining_heredoc) = without_data_heredocs_depth(&script, depth + 1)?;
+        if inner.bodies.is_empty() {
+            return Some((
+                DataHeredocs {
+                    text: command.to_owned(),
+                    bodies: Vec::new(),
+                },
+                has_remaining_heredoc,
+            ));
+        }
+        if has_remaining_heredoc {
+            let text = format!("{} {}", prefix.join(" "), quote(&inner.text));
+            return Some((
+                DataHeredocs {
+                    text,
+                    bodies: inner.bodies,
+                },
+                true,
+            ));
+        }
+        return Some((inner, false));
+    }
     let mut cuts: Vec<(usize, usize, bool)> = Vec::new();
     let mut bodies = Vec::new();
+    let mut has_remaining_heredoc = false;
     let top = top_level(&toks);
     for (h, t) in toks.iter().enumerate() {
         if let Tok::Heredoc { op, span, body, .. } = t {
@@ -6230,6 +6325,8 @@ pub(crate) fn without_data_heredocs(command: &str) -> Option<DataHeredocs> {
                 cuts.push((op.0, op.1, true));
                 cuts.push((span.0, span.1, false));
                 bodies.push(body.clone());
+            } else {
+                has_remaining_heredoc = true;
             }
         }
     }
@@ -6247,7 +6344,7 @@ pub(crate) fn without_data_heredocs(command: &str) -> Option<DataHeredocs> {
         at = to;
     }
     out.push_str(command.get(at..)?);
-    Some(DataHeredocs { text: out, bodies })
+    Some((DataHeredocs { text: out, bodies }, has_remaining_heredoc))
 }
 
 /// One simple command of a plain list ([`plain_list`]).
@@ -6586,6 +6683,49 @@ mod tests {
                 .unwrap(),
             ("cat > \"$T/p.mjs\"  \nnode p".to_owned(), 1)
         );
+        // Bare POSIX shell `-c` / `-lc` wrapper (Codex): data heredocs inside are stripped too.
+        let wrapped = concat!(
+            "/bin/zsh -lc \"mkdir -p test-support\n",
+            "cat > test-support/http.js <<'EOF'\n",
+            "import { createApp } from '../src/app.js';\n",
+            "EOF\n",
+            "cat > test/london.test.js <<'EOF'\n",
+            "import { serve } from '../test-support/http.js';\n",
+            "EOF\"",
+        );
+        let d = without_data_heredocs(wrapped).unwrap();
+        assert_eq!(
+            d.text,
+            "mkdir -p test-support\ncat > test-support/http.js  \ncat > test/london.test.js  \n"
+        );
+        assert_eq!(
+            d.bodies,
+            vec![
+                "import { createApp } from '../src/app.js';\n".to_owned(),
+                "import { serve } from '../test-support/http.js';\n".to_owned(),
+            ]
+        );
+        // Mixed data heredoc + code heredoc inside `-lc`: strip data heredoc, keep shell wrapper
+        // around the remaining code heredoc so interpreter heredocs keep their treatment.
+        let mixed = concat!(
+            "/bin/zsh -lc \"cat > test-support/http.js <<'EOF'\n",
+            "import { createApp } from '../src/app.js';\n",
+            "EOF\n",
+            "python3 - <<'PY'\n",
+            "open('../secret')\n",
+            "PY\"",
+        );
+        let d = without_data_heredocs(mixed).unwrap();
+        assert_eq!(d.bodies.len(), 1);
+        assert!(d.text.starts_with("/bin/zsh -lc "), "{}", d.text);
+        assert!(!d.text.contains("../src/app.js"), "{}", d.text);
+        assert!(d.text.contains("open('../secret')"), "{}", d.text);
+        // Code heredoc alone inside `-lc` stays untouched.
+        let py_only = "/bin/zsh -lc \"python3 - <<'PY'\nopen('../secret')\nPY\"";
+        assert_eq!(data(py_only).unwrap(), (py_only.to_owned(), 0));
+        // Trailing positional args (`_ ../secret`) must never be dropped.
+        let trailing = "bash -c 'cat > a.js <<EOF\n../x\nEOF\ncat \"$1\"' _ ../secret";
+        assert_eq!(data(trailing).unwrap(), (trailing.to_owned(), 0));
     }
 
     /// A heredoc a program reads, or one the shell expands, stays where the readers see it.
