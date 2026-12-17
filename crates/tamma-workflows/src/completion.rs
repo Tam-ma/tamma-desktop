@@ -132,7 +132,7 @@ pub(crate) fn is_completed_verdict(verdict: Option<&str>) -> bool {
 /// Version of the `cannot_check_here` guard rules. Bump whenever the guard tightens so
 /// cached passing `premerge_check` and `ask_read` records created under older rules are
 /// discarded and rechecked instead of bypassing push, PR creation, merge, or completion.
-pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 7;
+pub(crate) const CANNOT_CHECK_HERE_GUARD_VERSION: u32 = 8;
 
 /// True only when a recorded `outputs.premerge_check` passed for `head` (and `checked_base`,
 /// when provided) under the current [`CANNOT_CHECK_HERE_GUARD_VERSION`].
@@ -738,21 +738,30 @@ pub(crate) fn pre_filter_cannot_check_here(
     local_scope: &LocalScope,
 ) -> bool {
     let item_trimmed = item_text.trim();
-    let Some(dep_trimmed) = dependency.map(str::trim).filter(|d| !d.is_empty()) else {
+    let Some(dep_raw) = dependency else {
         return false;
     };
+    let dep_trimmed = dep_raw.trim();
+    if dep_trimmed.is_empty() {
+        return false;
+    }
     let Some(_limitation) = limitation else {
         return false;
     };
-    let Some(reason_trimmed) = reason.map(str::trim).filter(|r| !r.is_empty()) else {
+    let Some(reason_raw) = reason else {
         return false;
     };
-    // Never silently truncate before review: fail closed when any field exceeds its budget
-    // (including padding tricks such as 2,050 spaces hiding a trailing local instruction).
+    let reason_trimmed = reason_raw.trim();
+    if reason_trimmed.is_empty() {
+        return false;
+    }
+    // Never silently truncate before review: fail closed when any raw field (before trimming)
+    // exceeds its budget (including padding tricks such as `"Slack" + 124 spaces`, a 513-byte
+    // padded reason, or 2,050 spaces hiding a trailing local instruction).
     if item_trimmed.is_empty()
         || item_text.len() > MAX_CANNOT_CHECK_ITEM_BYTES
-        || dep_trimmed.len() > MAX_CANNOT_CHECK_DEPENDENCY_BYTES
-        || reason_trimmed.len() > MAX_CANNOT_CHECK_REASON_BYTES
+        || dep_raw.len() > MAX_CANNOT_CHECK_DEPENDENCY_BYTES
+        || reason_raw.len() > MAX_CANNOT_CHECK_REASON_BYTES
     {
         return false;
     }
@@ -830,7 +839,9 @@ pub(crate) const OUTSIDE_ONLY_JUDGE_PROMPT: &str = concat!(
     "(3) `reason` contradicts `dependency` or `limitation`, names a different unrelated service, ",
     "says it works here, or is an excuse rather than machine unreachability; ",
     "(4) there is any doubt at all. ",
-    "Return ONLY JSON {\"outside_only\":true|false,\"reason\":\"short explanation\"}. Data:\n"
+    "List every local action or local check you see in `item` in `local_actions` (use `[]` ONLY ",
+    "when there are none). ",
+    "Return ONLY JSON {\"outside_only\":true|false,\"local_actions\":[...],\"reason\":\"short explanation\"}. Data:\n"
 );
 
 fn summarize_diff_for_judge(diff: &str) -> String {
@@ -873,13 +884,15 @@ fn summarize_diff_for_judge(diff: &str) -> String {
 
 /// Strictly parses an independent judge reply. Accepts ONLY a reply whose entire content is a
 /// single JSON object (optionally wrapped in one exact Markdown code fence with zero prose
-/// outside it) matching `StrictJudgeVerdict` (`outside_only: bool`, `reason: String`, no duplicate
-/// keys, no unknown fields) with `outside_only == true` and a non-empty `reason`.
+/// outside it) matching `StrictJudgeVerdict` (`outside_only: bool`, `local_actions: Vec<String>`,
+/// `reason: String`, no duplicate keys, no unknown fields, no missing fields) with
+/// `outside_only == true`, `local_actions.is_empty()`, and a non-empty `reason`.
 fn parse_strict_judge_approval(raw: &str) -> bool {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct StrictJudgeVerdict {
         outside_only: bool,
+        local_actions: Vec<String>,
         reason: String,
     }
 
@@ -905,7 +918,7 @@ fn parse_strict_judge_approval(raw: &str) -> bool {
     let Ok(verdict) = serde_json::from_str::<StrictJudgeVerdict>(body) else {
         return false;
     };
-    verdict.outside_only && !verdict.reason.trim().is_empty()
+    verdict.outside_only && verdict.local_actions.is_empty() && !verdict.reason.trim().is_empty()
 }
 
 /// Runs one short independent model call (in its own session key registered under the parent
@@ -1002,47 +1015,53 @@ fn sanitize_candidate_item(i: Item, local_scope: &LocalScope) -> (Item, bool) {
         );
     }
 
-    // Check raw lengths BEFORE sanitization/truncation so oversized padding cannot hide trailing
-    // local instructions from pre-filters or the independent reviewer.
-    let oversized_for_outside_check = i.text.len() > MAX_CANNOT_CHECK_ITEM_BYTES
+    // Check raw lengths BEFORE trimming AND check redacted lengths BEFORE any truncation so
+    // neither whitespace padding nor redaction expansion (e.g. `token=x` -> `token=[REDACTED]`)
+    // can silently cut trailing local instructions before review.
+    let raw_oversized = i.text.len() > MAX_CANNOT_CHECK_ITEM_BYTES
         || i.dependency
             .as_deref()
-            .is_some_and(|d| d.trim().len() > MAX_CANNOT_CHECK_DEPENDENCY_BYTES)
+            .is_some_and(|d| d.len() > MAX_CANNOT_CHECK_DEPENDENCY_BYTES)
         || i.reason
             .as_deref()
-            .is_some_and(|r| r.trim().len() > MAX_CANNOT_CHECK_REASON_BYTES);
+            .is_some_and(|r| r.len() > MAX_CANNOT_CHECK_REASON_BYTES);
 
-    let text = tamma_core::redact::sanitize(&i.text, MAX_CANNOT_CHECK_ITEM_BYTES);
-    let dependency = i
-        .dependency
-        .as_deref()
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-        .map(|d| tamma_core::redact::sanitize(d, MAX_CANNOT_CHECK_DEPENDENCY_BYTES))
-        .map(|d| d.trim().to_owned())
-        .filter(|d| !d.is_empty());
-    let reason = i
-        .reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
-        .map(|r| tamma_core::redact::sanitize(r, MAX_CANNOT_CHECK_REASON_BYTES))
-        .map(|r| r.trim().to_owned())
-        .filter(|r| !r.is_empty());
+    let redacted_text = tamma_core::redact::redact(&i.text);
+    let redacted_dep = i.dependency.as_deref().map(tamma_core::redact::redact);
+    let redacted_reason = i.reason.as_deref().map(tamma_core::redact::redact);
+    let redacted_oversized = redacted_text.len() > MAX_CANNOT_CHECK_ITEM_BYTES
+        || redacted_dep
+            .as_deref()
+            .is_some_and(|d| d.len() > MAX_CANNOT_CHECK_DEPENDENCY_BYTES)
+        || redacted_reason
+            .as_deref()
+            .is_some_and(|r| r.len() > MAX_CANNOT_CHECK_REASON_BYTES);
+
     let pre_ok = !i.done
         && i.cannot_check_here
-        && !oversized_for_outside_check
+        && !raw_oversized
+        && !redacted_oversized
         && pre_filter_cannot_check_here(
-            &text,
-            dependency.as_deref(),
+            &redacted_text,
+            redacted_dep.as_deref(),
             i.limitation,
-            reason.as_deref(),
+            redacted_reason.as_deref(),
             local_scope,
         );
     if pre_ok {
+        let dependency = redacted_dep
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .map(str::to_owned);
+        let reason = redacted_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned);
         (
             Item {
-                text,
+                text: redacted_text,
                 done: false,
                 cannot_check_here: true,
                 dependency,
@@ -1052,6 +1071,9 @@ fn sanitize_candidate_item(i: Item, local_scope: &LocalScope) -> (Item, bool) {
             true,
         )
     } else {
+        let text =
+            tamma_core::redact::truncate_to_budget(&redacted_text, MAX_CANNOT_CHECK_ITEM_BYTES)
+                .into_owned();
         (
             Item {
                 text,
@@ -6817,27 +6839,32 @@ mod tests {
 
     #[test]
     fn strict_judge_parser_rejects_arrays_embedded_prose_and_non_string_reasons() {
-        // Valid strict replies: single JSON object with outside_only=true and non-empty string reason.
+        // Valid strict replies: single JSON object with outside_only=true, empty local_actions,
+        // and non-empty string reason.
         assert!(parse_strict_judge_approval(
-            r#"{"outside_only":true,"reason":"Requires real external service"}"#
+            r#"{"outside_only":true,"local_actions":[],"reason":"Requires real external service"}"#
         ));
         assert!(parse_strict_judge_approval(
-            "```json\n{\"outside_only\": true, \"reason\": \"External account needed\"}\n```"
+            "```json\n{\"outside_only\": true, \"local_actions\": [], \"reason\": \"External account needed\"}\n```"
         ));
 
-        // Malformed / prose / non-object / missing or non-string reason replies MUST fail closed.
+        // Malformed / prose / non-object / missing or non-empty local_actions / missing or
+        // non-string reason / duplicate or extra keys MUST fail closed.
         for bad in [
+            r#"[{"outside_only":true,"local_actions":[],"reason":"ok"}]"#,
             r#"[{"outside_only":true}]"#,
-            r#"[{"outside_only":true,"reason":"ok"}]"#,
-            r#"I cannot approve this. Example: {"outside_only":true,"reason":"x"}"#,
-            r#"{"outside_only":true,"reason":"x"} trailing text"#,
-            r#"{"outside_only":true,"reason":false}"#,
-            r#"{"outside_only":true}"#,
-            r#"{"outside_only":true,"reason":""}"#,
-            r#"{"outside_only":true,"reason":"   "}"#,
-            r#"{"outside_only":false,"reason":"Local behavior"}"#,
-            r#"{"outside_only":false,"outside_only":true,"reason":"unavailable"}"#,
-            r#"{"outside_only":true,"reason":"unavailable","extra":1}"#,
+            r#"I cannot approve this. Example: {"outside_only":true,"local_actions":[],"reason":"x"}"#,
+            r#"{"outside_only":true,"local_actions":[],"reason":"x"} trailing text"#,
+            r#"{"outside_only":true,"local_actions":[],"reason":false}"#,
+            r#"{"outside_only":true,"local_actions":[]}"#,
+            r#"{"outside_only":true,"local_actions":[],"reason":""}"#,
+            r#"{"outside_only":true,"local_actions":[],"reason":"   "}"#,
+            r#"{"outside_only":false,"local_actions":[],"reason":"Local behavior"}"#,
+            r#"{"outside_only":true,"reason":"missing local_actions field"}"#,
+            r#"{"outside_only":true,"local_actions":["rerun the unit tests"],"reason":"mixed"}"#,
+            r#"{"outside_only":true,"local_actions":null,"reason":"null local_actions"}"#,
+            r#"{"outside_only":false,"outside_only":true,"local_actions":[],"reason":"unavailable"}"#,
+            r#"{"outside_only":true,"local_actions":[],"reason":"unavailable","extra":1}"#,
             "",
             "not json",
         ] {
@@ -7024,5 +7051,59 @@ mod tests {
         assert!(!sanitized_contra.done);
         assert!(!sanitized_contra.cannot_check_here);
         assert!(sanitized_contra.is_missing());
+
+        // Round 9 finding 1: redaction expansion (`token=x` -> `token=[REDACTED]`) pushing the
+        // item over 2,048 bytes must fail closed before any truncation.
+        let redaction_overflow = format!(
+            "Verify Slack sync with token=x{}and run tests",
+            " ".repeat(2005)
+        );
+        assert!(redaction_overflow.len() <= MAX_CANNOT_CHECK_ITEM_BYTES);
+        let (sanitized_redact, needs_judge_redact) = sanitize_candidate_item(
+            Item {
+                text: redaction_overflow,
+                done: false,
+                cannot_check_here: true,
+                dependency: Some("Slack".into()),
+                limitation: Some(Lim::NoAccountOrCredentials),
+                reason: Some("No Slack workspace credentials".into()),
+            },
+            &scope,
+        );
+        assert!(!needs_judge_redact);
+        assert!(!sanitized_redact.cannot_check_here);
+        assert!(sanitized_redact.is_missing());
+
+        // Round 9 finding 3: raw dependency (>128 bytes with padding) and raw reason (>512 bytes
+        // with padding) must fail closed BEFORE trimming.
+        let padded_dep = format!("Slack{}", " ".repeat(124));
+        assert!(padded_dep.len() > MAX_CANNOT_CHECK_DEPENDENCY_BYTES);
+        let (_, needs_judge_dep) = sanitize_candidate_item(
+            Item {
+                text: "Verify Slack sync".into(),
+                done: false,
+                cannot_check_here: true,
+                dependency: Some(padded_dep),
+                limitation: Some(Lim::NoAccountOrCredentials),
+                reason: Some("No Slack credentials".into()),
+            },
+            &scope,
+        );
+        assert!(!needs_judge_dep);
+
+        let padded_reason = format!("No Slack credentials{}", " ".repeat(493));
+        assert_eq!(padded_reason.len(), 513);
+        let (_, needs_judge_reason) = sanitize_candidate_item(
+            Item {
+                text: "Verify Slack sync".into(),
+                done: false,
+                cannot_check_here: true,
+                dependency: Some("Slack".into()),
+                limitation: Some(Lim::NoAccountOrCredentials),
+                reason: Some(padded_reason),
+            },
+            &scope,
+        );
+        assert!(!needs_judge_reason);
     }
 }

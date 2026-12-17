@@ -2631,6 +2631,8 @@ fn the_check_after_merge_reads_again_when_the_read_before_merge_left_out_plan_ta
 #[derive(Debug, Clone, Copy)]
 enum JudgeBehavior {
     Approve,
+    ApproveWithLocalActions,
+    ApproveMissingLocalActions,
     ApproveWithToolCall,
     Reject,
     Error,
@@ -2681,21 +2683,50 @@ impl ChatModel for CustomAskChat {
                 .push((req.workflow_id.clone(), data));
             let (text, tool_calls) = match self.judge {
                 JudgeBehavior::Approve => (
-                    json!({"outside_only": true, "reason": "External dependency unreachable here"})
-                        .to_string(),
+                    json!({
+                        "outside_only": true,
+                        "local_actions": [],
+                        "reason": "External dependency unreachable here"
+                    })
+                    .to_string(),
+                    vec![],
+                ),
+                JudgeBehavior::ApproveWithLocalActions => (
+                    json!({
+                        "outside_only": true,
+                        "local_actions": ["rerun the unit tests"],
+                        "reason": "Google Calendar is not installed here"
+                    })
+                    .to_string(),
+                    vec![],
+                ),
+                JudgeBehavior::ApproveMissingLocalActions => (
+                    json!({
+                        "outside_only": true,
+                        "reason": "External dependency unreachable here"
+                    })
+                    .to_string(),
                     vec![],
                 ),
                 JudgeBehavior::ApproveWithToolCall => (
-                    json!({"outside_only": true, "reason": "External dependency unreachable here"})
-                        .to_string(),
+                    json!({
+                        "outside_only": true,
+                        "local_actions": [],
+                        "reason": "External dependency unreachable here"
+                    })
+                    .to_string(),
                     vec![tamma_workflows::ports::ToolCall {
                         tool: "read".into(),
                         args: json!({"path": "README.md"}),
                     }],
                 ),
                 JudgeBehavior::Reject => (
-                    json!({"outside_only": false, "reason": "Local check or mismatched limitation"})
-                        .to_string(),
+                    json!({
+                        "outside_only": false,
+                        "local_actions": ["local behavior or check"],
+                        "reason": "Local check or mismatched limitation"
+                    })
+                    .to_string(),
                     vec![],
                 ),
                 JudgeBehavior::Error => {
@@ -2801,7 +2832,7 @@ fn outside_client_item_cannot_check_here_does_not_block_and_uses_distinct_outcom
     assert!(
         s["outputs"]["premerge_check"]["guard_version"]
             .as_u64()
-            .is_some_and(|v| v >= 7),
+            .is_some_and(|v| v >= 8),
         "passing premerge_check must persist bumped guard_version: {s}"
     );
     assert_eq!(
@@ -3278,7 +3309,7 @@ fn independent_judge_rejects_local_behavior_mismatches_and_fails_closed_on_error
                 "reason": "PayPal credentials are missing"
             }),
             JudgeBehavior::Raw(
-                r#"{"outside_only":false,"outside_only":true,"reason":"unavailable"}"#,
+                r#"{"outside_only":false,"outside_only":true,"local_actions":[],"reason":"unavailable"}"#,
             ),
         ),
         (
@@ -3290,7 +3321,20 @@ fn independent_judge_rejects_local_behavior_mismatches_and_fails_closed_on_error
                 "limitation": "no_account_or_credentials",
                 "reason": "PayPal credentials are missing"
             }),
-            JudgeBehavior::Raw(r#"{"outside_only":true,"reason":"unavailable","extra":1}"#),
+            JudgeBehavior::Raw(
+                r#"{"outside_only":true,"local_actions":[],"reason":"unavailable","extra":1}"#,
+            ),
+        ),
+        (
+            json!({
+                "text": "Verify PayPal checkout completes",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "PayPal",
+                "limitation": "no_account_or_credentials",
+                "reason": "PayPal credentials are missing"
+            }),
+            JudgeBehavior::ApproveMissingLocalActions,
         ),
         (
             json!({
@@ -3529,13 +3573,13 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         .expect("implement base_oid")
         .to_owned();
 
-    // Inject a cached passing premerge_check & ask_read from old guard_version 6,
-    // mimicking a persisted workflow record created before the v7 guard tightened.
+    // Inject a cached passing premerge_check & ask_read from old guard_version 7,
+    // mimicking a persisted workflow record created before the v8 guard tightened.
     let stale_premerge = json!({
         "revision": head,
         "base": base_oid,
         "passed": true,
-        "guard_version": 6,
+        "guard_version": 7,
         "failed_checks": [],
         "verification": {},
     });
@@ -3543,7 +3587,7 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         "stage": "before_merge",
         "ask_read": {
             "head": head,
-            "guard_version": 6,
+            "guard_version": 7,
             "asked": ["Fix the bug"],
             "landing_goal": "local_merge",
             "sources": [[{
@@ -3807,10 +3851,106 @@ fn round8_oversized_padding_contradictory_done_and_scripted_reviewer_boundary() 
         );
     }
 
-    // 3. Document boundary: mixed local+outside phrasing relies on the independent reviewer
-    //    prompt rule rather than brittle word-list pre-filters. When a scripted reviewer ignores
-    //    that prompt rule and explicitly returns `{"outside_only": true, "reason": "..."}`, the
-    //    workflow completes as `done_with_outside_checks` (never plain `all_done`).
+    // 3. Round 9 finding 1: redaction expansion (`token=x` -> `token=[REDACTED]`) pushing an
+    //    item over 2,048 bytes must fail closed BEFORE reviewer — never send truncated text.
+    {
+        let redaction_overflow = format!(
+            "Verify Slack sync with token=x{}and run tests",
+            " ".repeat(2005)
+        );
+        assert!(redaction_overflow.len() <= 2048);
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(
+            vec![json!({
+                "text": redaction_overflow,
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Slack",
+                "limitation": "no_account_or_credentials",
+                "reason": "No Slack workspace credentials"
+            })],
+            JudgeBehavior::Approve,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert!(
+            chat.judge_calls().is_empty(),
+            "post-redaction oversized item must fail closed before reviewer"
+        );
+    }
+
+    // 4. Round 9 finding 3: raw dependency (>128 bytes with trailing spaces) and raw reason
+    //    (>512 bytes with trailing spaces) must fail closed BEFORE trimming.
+    for probe in [
+        json!({
+            "text": "Verify Slack sync",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": format!("Slack{}", " ".repeat(124)),
+            "limitation": "no_account_or_credentials",
+            "reason": "No Slack workspace credentials"
+        }),
+        json!({
+            "text": "Verify Slack sync",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Slack",
+            "limitation": "no_account_or_credentials",
+            "reason": format!("No Slack workspace credentials{}", " ".repeat(483))
+        }),
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(vec![probe], JudgeBehavior::Approve));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert!(
+            chat.judge_calls().is_empty(),
+            "raw-oversized dependency/reason must fail closed before trimming"
+        );
+    }
+
+    // 5. Round 9 finding 2: structured `local_actions` field — a scripted reviewer returning
+    //    `outside_only: true` with a non-empty `local_actions` list MUST be refused.
+    {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(
+            vec![json!({
+                "text": "Verify Google Calendar and also rerun the unit tests",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            })],
+            JudgeBehavior::ApproveWithLocalActions,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert!(
+            !chat.judge_calls().is_empty(),
+            "independent reviewer must have been consulted"
+        );
+        assert!(s["completion_check"].get("cannot_check_here").is_none());
+    }
+
+    // 6. Document remaining trust boundary: a reviewer that lies by returning BOTH
+    //    `outside_only: true` AND `local_actions: []` on a mixed item is not caught by
+    //    static keyword heuristics (and still uses `done_with_outside_checks`, never `all_done`).
     {
         let (h, repo) = Harness::new().with_git();
         let chat = Arc::new(CustomAskChat::new(
