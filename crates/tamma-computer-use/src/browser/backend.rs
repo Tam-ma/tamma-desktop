@@ -168,6 +168,9 @@ pub struct DeclaredIconsSnapshot {
     pub urls: Vec<String>,
 }
 
+/// Isolated CDP world name used for declared `<link rel~="icon">` observation and readback.
+pub const DECLARED_ICONS_WORLD_NAME: &str = "tamma-icon-check";
+
 /// JavaScript expression reading `<link rel~="icon">` hrefs using native DOM prototype methods
 /// only (evaluated in an isolated world so page scripts or `<form><input name="matches">`
 /// DOM clobbering cannot interfere with or hide declared icons).
@@ -191,6 +194,206 @@ pub const DECLARED_ICONS_JS: &str = r#"(() => {
         } catch (_) {}
     }
     return out;
+})()"#;
+
+/// Pre-document isolated-world observer installed via `Page.addScriptToEvaluateOnNewDocument`
+/// in [`DECLARED_ICONS_WORLD_NAME`]. Captures every `<link rel~="icon">` URL as soon as it is
+/// parsed or added/mutated in the DOM (before scripts can remove the `<link>` or mutate `<base>`),
+/// using only isolated-world native prototypes so main-world scripts and DOM clobbering cannot
+/// interfere. Any internal failure marks the observer `failed` so readback fails closed.
+pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
+    try {
+        if (window !== window.top) return;
+        const qsa = Document.prototype.querySelectorAll;
+        const elQsa = Element.prototype.querySelectorAll;
+        const matches = Element.prototype.matches;
+        const getAttr = Element.prototype.getAttribute;
+        const trim = String.prototype.trim;
+        const toLower = String.prototype.toLowerCase;
+        const split = String.prototype.split;
+        const baseUriDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'baseURI');
+        const baseUriGet = baseUriDesc && baseUriDesc.get;
+        const tagNameDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'tagName');
+        const tagNameGet = tagNameDesc && tagNameDesc.get;
+        const nodeTypeDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType');
+        const nodeTypeGet = nodeTypeDesc && nodeTypeDesc.get;
+        const URLCtor = URL;
+        const SetCtor = Set;
+        const setAdd = Set.prototype.add;
+        const arrayFrom = Array.from;
+        const MO = MutationObserver;
+        const moObserve = MutationObserver.prototype.observe;
+        const addEv = EventTarget.prototype.addEventListener;
+
+        const seen = new SetCtor();
+        let failed = false;
+        const getBase = () => (baseUriGet ? baseUriGet.call(document) : document.baseURI);
+        let lastBase = getBase();
+
+        const recordHref = (raw, base) => {
+            if (!raw) return;
+            const trimmed = trim.call(raw);
+            if (!trimmed) return;
+            try {
+                const resolved = new URLCtor(trimmed, base).href;
+                setAdd.call(seen, resolved);
+            } catch (_) {}
+        };
+
+        const hasIconToken = (rel) => {
+            if (!rel) return false;
+            const parts = split.call(toLower.call(rel), /\s+/);
+            for (let i = 0; i < parts.length; i++) {
+                if (parts[i] === 'icon') return true;
+            }
+            return false;
+        };
+
+        const isElem = (n) => !!n && (nodeTypeGet ? nodeTypeGet.call(n) : n.nodeType) === 1;
+        const isBaseElem = (n) => isElem(n) && toLower.call(tagNameGet.call(n)) === 'base';
+        const hasBaseInSubtree = (n) => {
+            if (!isElem(n)) return false;
+            if (isBaseElem(n)) return true;
+            return elQsa.call(n, 'base').length > 0;
+        };
+
+        const inspectLink = (el, base) => {
+            if (!isElem(el)) return;
+            if (!matches.call(el, 'link[rel~="icon" i]')) return;
+            recordHref(getAttr.call(el, 'href'), base);
+        };
+
+        const inspectSubtree = (node, base) => {
+            if (!isElem(node)) return;
+            inspectLink(node, base);
+            const list = elQsa.call(node, 'link[rel~="icon" i]');
+            for (let i = 0; i < list.length; i++) {
+                inspectLink(list[i], base);
+            }
+        };
+
+        const scanWithBase = (base) => {
+            if (!base) return;
+            const links = qsa.call(document, 'link[rel~="icon" i]');
+            for (let i = 0; i < links.length; i++) {
+                inspectLink(links[i], base);
+            }
+        };
+
+        const scan = () => {
+            try {
+                const base = getBase();
+                scanWithBase(base);
+                lastBase = base;
+            } catch (_) {
+                failed = true;
+            }
+        };
+
+        const observer = new MO((records) => {
+            try {
+                const curBase = getBase();
+                let baseChangedInBatch = false;
+                for (let r = 0; r < records.length; r++) {
+                    const rec = records[r];
+                    if (rec.type === 'childList') {
+                        const added = rec.addedNodes;
+                        for (let i = 0; i < added.length; i++) {
+                            const node = added[i];
+                            if (hasBaseInSubtree(node)) {
+                                baseChangedInBatch = true;
+                            }
+                            inspectSubtree(node, curBase);
+                            if (!baseChangedInBatch && curBase !== lastBase) {
+                                inspectSubtree(node, lastBase);
+                            }
+                        }
+                        const removed = rec.removedNodes;
+                        for (let i = 0; i < removed.length; i++) {
+                            const node = removed[i];
+                            if (hasBaseInSubtree(node)) {
+                                baseChangedInBatch = true;
+                                if (isBaseElem(node)) {
+                                    const oldHref = getAttr.call(node, 'href');
+                                    if (oldHref) {
+                                        try {
+                                            scanWithBase(new URLCtor(trim.call(oldHref), lastBase).href);
+                                        } catch (_) {}
+                                    }
+                                }
+                            }
+                            inspectSubtree(node, curBase);
+                            if (curBase !== lastBase) {
+                                inspectSubtree(node, lastBase);
+                            }
+                        }
+                    } else if (rec.type === 'attributes' && isElem(rec.target)) {
+                        const tag = toLower.call(tagNameGet.call(rec.target));
+                        if (tag === 'base') {
+                            baseChangedInBatch = true;
+                            if (rec.attributeName === 'href' && rec.oldValue) {
+                                try {
+                                    scanWithBase(new URLCtor(trim.call(rec.oldValue), lastBase).href);
+                                } catch (_) {}
+                            }
+                        } else if (tag === 'link') {
+                            inspectLink(rec.target, curBase);
+                            if (!baseChangedInBatch && curBase !== lastBase) {
+                                inspectLink(rec.target, lastBase);
+                            }
+                            if (
+                                rec.attributeName === 'href' &&
+                                rec.oldValue &&
+                                matches.call(rec.target, 'link[rel~="icon" i]')
+                            ) {
+                                recordHref(rec.oldValue, curBase);
+                                if (curBase !== lastBase) {
+                                    recordHref(rec.oldValue, lastBase);
+                                }
+                            } else if (rec.attributeName === 'rel' && hasIconToken(rec.oldValue)) {
+                                const href = getAttr.call(rec.target, 'href');
+                                recordHref(href, curBase);
+                                if (curBase !== lastBase) {
+                                    recordHref(href, lastBase);
+                                }
+                            }
+                        }
+                    }
+                }
+                scan();
+            } catch (_) {
+                failed = true;
+            }
+        });
+
+        moObserve.call(observer, document, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['rel', 'href'],
+            attributeOldValue: true,
+        });
+        addEv.call(document, 'DOMContentLoaded', scan, true);
+        addEv.call(window, 'load', scan, true);
+        scan();
+
+        globalThis.__tammaReadDeclaredIcons = () => {
+            scan();
+            return { ok: !failed, urls: arrayFrom(seen) };
+        };
+    } catch (_) {
+        globalThis.__tammaReadDeclaredIcons = () => ({ ok: false, urls: [] });
+    }
+})();"#;
+
+/// JavaScript expression evaluated in [`DECLARED_ICONS_WORLD_NAME`] to read the accumulated
+/// declared `<link rel~="icon">` URLs from [`DECLARED_ICONS_OBSERVER_JS`]. Fails closed
+/// (`ok: false`) if the pre-document observer is missing or encountered an error.
+pub const DECLARED_ICONS_READ_JS: &str = r#"(() => {
+    if (typeof globalThis.__tammaReadDeclaredIcons === 'function') {
+        return globalThis.__tammaReadDeclaredIcons();
+    }
+    return { ok: false, missing_observer: true, urls: [] };
 })()"#;
 
 /// One accessibility node from a page snapshot.

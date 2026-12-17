@@ -52,6 +52,8 @@ struct FakeState {
     loader_id_override: Option<String>,
     /// Number of times declared icon inspection ran (used to verify clean collections skip it).
     declared_icon_evals: u64,
+    /// When true, declared-icon inspection returns an error (simulates eval error / timeout).
+    fail_declared_icons: bool,
     /// Optional custom console entries (replaces default fixture entries when set).
     console_override: Option<Vec<ConsoleEntry>>,
     /// Optional custom network entries (replaces default fixture entries when set).
@@ -174,6 +176,11 @@ impl FakeBrowserBackend {
     /// Configures the current document `loader_id` returned by `document()`.
     pub fn set_loader_id(&self, loader_id: Option<String>) {
         lock(&self.state).loader_id_override = loader_id;
+    }
+
+    /// Configures whether declared-icon inspection fails (simulating eval error / timeout).
+    pub fn set_fail_declared_icons(&self, fail: bool) {
+        lock(&self.state).fail_declared_icons = fail;
     }
 
     /// Number of times declared icon inspection was evaluated.
@@ -510,6 +517,9 @@ impl BrowserBackend for FakeBrowserBackend {
         }
         if script.contains("link[rel~=\"icon\"") {
             st.declared_icon_evals += 1;
+            if st.fail_declared_icons {
+                return Err(CuError::unavailable("declared icon eval timed out"));
+            }
             return Ok(json!(st.declared_icon_urls));
         }
         if let Some(audit) = &st.visual_audit_json {

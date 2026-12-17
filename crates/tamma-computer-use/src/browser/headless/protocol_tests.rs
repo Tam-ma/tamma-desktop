@@ -82,6 +82,7 @@ fn fixture_with_image(
         console: vec![],
         network: vec![],
         in_flight: HashSet::new(),
+        observer_installed: false,
     };
     lock(&backend.state).tabs.insert("tab".into(), tab);
     (backend, worker)
@@ -601,5 +602,141 @@ fn attaching_a_new_target_requires_both_cdp_identifiers() {
             .unwrap_err()
             .message
             .contains(reason));
+    }
+}
+
+fn observer_tab_fixture(
+    eval_responses: Vec<Value>,
+) -> (HeadlessChromiumBackend, std::thread::JoinHandle<Vec<Value>>) {
+    let (cdp, mut peer) = TestPeer::pair();
+    let worker = std::thread::spawn(move || {
+        let mut calls = Vec::new();
+        let mut eval_iter = eval_responses.into_iter();
+        let mut nav_seq = 0usize;
+        while let Some(request) = peer.command() {
+            let method = request["method"].as_str().unwrap();
+            let params = &request["params"];
+            let result = match method {
+                "Page.navigate" => {
+                    nav_seq += 1;
+                    let lid = format!("loader-{nav_seq}");
+                    let cid = 100 + nav_seq as i64;
+                    peer.send(&json!({
+                        "method": "Page.frameNavigated",
+                        "sessionId": "session",
+                        "params": {"frame": {"id": "frame-1", "url": params["url"], "loaderId": lid}}
+                    }));
+                    peer.send(&json!({
+                        "method": "Runtime.executionContextCreated",
+                        "sessionId": "session",
+                        "params": {"context": {
+                            "id": cid,
+                            "name": DECLARED_ICONS_WORLD_NAME,
+                            "auxData": {"isDefault": false, "frameId": "frame-1"}
+                        }}
+                    }));
+                    peer.send(&json!({
+                        "method": "Page.loadEventFired",
+                        "sessionId": "session",
+                        "params": {}
+                    }));
+                    json!({"frameId": "frame-1", "loaderId": lid})
+                }
+                "Runtime.evaluate" => {
+                    let expr = params["expression"].as_str().unwrap();
+                    if expr == DECLARED_ICONS_READ_JS {
+                        eval_iter.next().unwrap_or_else(
+                            || json!({"result": {"value": {"ok": true, "urls": []}}}),
+                        )
+                    } else if expr == "window.location.href" {
+                        json!({"result": {"value": Value::Null}})
+                    } else {
+                        json!({"result": {"value": true}})
+                    }
+                }
+                _ => json!({}),
+            };
+            peer.send(&json!({"id": request["id"], "result": result}));
+            let done = method == "Browser.close";
+            calls.push(request);
+            if done {
+                break;
+            }
+        }
+        calls
+    });
+    let backend = HeadlessChromiumBackend::with_binary(None);
+    let exe = std::env::current_exe().unwrap();
+    let (process, _its_pipe) = ChromeProcessGuard::spawn(&exe, &["--list".to_owned()]).unwrap();
+    let tab = HeadlessTab {
+        process,
+        cdp,
+        session_id: "session".into(),
+        target_id: "target".into(),
+        url: "about:blank".into(),
+        document_seq: 0,
+        viewport: DEFAULT_VIEWPORT,
+        console: vec![],
+        network: vec![],
+        in_flight: HashSet::new(),
+        observer_installed: true,
+    };
+    lock(&backend.state).tabs.insert("tab".into(), tab);
+    (backend, worker)
+}
+
+#[test]
+fn load_event_snapshots_declared_icons_and_preserves_them_after_dom_mutation() {
+    let (backend, worker) = observer_tab_fixture(vec![
+        // 1st read on Page.loadEventFired observes declared /favicon.ico.
+        json!({"result": {"value": {"ok": true, "urls": ["http://127.0.0.1:8080/favicon.ico"]}}}),
+        // 2nd read at collection time returns empty (simulating DOM removal/base mutation).
+        json!({"result": {"value": {"ok": true, "urls": []}}}),
+    ]);
+    backend.navigate("tab", "http://127.0.0.1:8080/").unwrap();
+    let snap = backend.declared_icon_urls("tab").unwrap();
+    assert_eq!(snap.loader_id.as_deref(), Some("loader-1"));
+    assert_eq!(snap.urls, vec!["http://127.0.0.1:8080/favicon.ico"]);
+    drop(backend);
+    worker.join().unwrap();
+}
+
+#[test]
+fn load_event_eval_error_or_missing_observer_marks_loader_unknown_and_fails_closed() {
+    for first_reply in [
+        // JS exception during load-event snapshot
+        json!({"exceptionDetails": {"text": "isolated eval failed"}}),
+        // Missing pre-document observer
+        json!({"result": {"value": {"ok": false, "missing_observer": true, "urls": []}}}),
+        // Observer internal error
+        json!({"result": {"value": {"ok": false, "urls": []}}}),
+    ] {
+        let (backend, worker) = observer_tab_fixture(vec![
+            first_reply,
+            // Even if a later collection-time read would return empty, loader-1 must stay unknown.
+            json!({"result": {"value": {"ok": true, "urls": []}}}),
+            // A subsequent navigation to loader-2 starts clean and succeeds.
+            json!({"result": {"value": {"ok": true, "urls": []}}}),
+            json!({"result": {"value": {"ok": true, "urls": []}}}),
+        ]);
+        backend.navigate("tab", "http://127.0.0.1:8080/").unwrap();
+        let err = backend
+            .declared_icon_urls("tab")
+            .expect_err("earlier eval failure must fail closed rather than report no icons");
+        assert!(
+            err.message.contains("unknown"),
+            "unexpected error for loader-1: {err}"
+        );
+
+        // Navigating to a new document (loader-2) must not stay poisoned by loader-1's failure.
+        backend
+            .navigate("tab", "http://127.0.0.1:8080/next")
+            .unwrap();
+        let snap2 = backend.declared_icon_urls("tab").unwrap();
+        assert_eq!(snap2.loader_id.as_deref(), Some("loader-2"));
+        assert!(snap2.urls.is_empty());
+
+        drop(backend);
+        worker.join().unwrap();
     }
 }

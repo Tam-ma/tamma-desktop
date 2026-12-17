@@ -6409,5 +6409,67 @@ mod rev580r6 {
                 "{findings:?}"
             );
         }
+
+        // 3. When declared-icon inspection fails (eval error or timeout -> unknown),
+        //    collect_console_errors must fail closed and block on the /favicon.ico 404.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+            fake.set_loader_id(Some("loader-1".into()));
+            fake.set_declared_icon_urls(vec![]);
+            fake.set_fail_declared_icons(true);
+            let mut cfg = RuntimeConfig::new(tmp.path().join("native-r5-err"));
+            let mut backends = Backends::platform_default();
+            backends.browser = vec![Arc::new(fake.clone())];
+            cfg.backends = backends;
+            cfg.clock = Arc::new(ManualClock::new(0));
+            let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+            let session = rt
+                .browser
+                .open_headless_session("t-r5-err", Some("http://127.0.0.1:4173/".into()))
+                .unwrap();
+
+            let mut cursor = ConsoleErrorCursor::default();
+            let mut findings = Vec::new();
+            fake.set_console(vec![ConsoleEntry {
+                level: "error".into(),
+                text:
+                    "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                        .into(),
+                url: Some("http://127.0.0.1:4173/favicon.ico".into()),
+                request_id: Some("fav-eval-err".into()),
+            }]);
+            fake.set_network(vec![NetworkEntry {
+                method: "GET".into(),
+                url: "http://127.0.0.1:4173/favicon.ico".into(),
+                status: 404,
+                status_text: Some("Not Found".into()),
+                resource_type: "other".into(),
+                request_headers: Vec::new(),
+                request_id: Some("fav-eval-err".into()),
+                initiator_type: Some("other".into()),
+                loader_id: Some("loader-1".into()),
+            }]);
+            assert_eq!(
+                collect_console_errors(
+                    &rt.browser,
+                    "t-r5-err",
+                    &session.session_id,
+                    "initial",
+                    &mut cursor,
+                    &mut findings,
+                ),
+                1,
+                "eval error / timeout on declared-icon check must fail closed and block: {findings:?}"
+            );
+            assert_eq!(fake.declared_icon_eval_count(), 1);
+            assert_eq!(findings.len(), 1);
+            assert!(
+                findings[0]
+                    .message
+                    .contains("GET http://127.0.0.1:4173/favicon.ico"),
+                "{findings:?}"
+            );
+        }
     }
 }

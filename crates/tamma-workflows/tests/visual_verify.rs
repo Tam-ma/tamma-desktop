@@ -2948,6 +2948,127 @@ fn headless_declared_icon_removed_or_base_mutated_before_collection_blocks() {
 }
 
 #[test]
+fn headless_sync_head_base_mutation_blocks_and_prior_base_does_not_false_positive() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    // Case 1: Page mutates `<base href="/other/">` synchronously inside the `load` listener
+    // (0 ms delay — before `Page.loadEventFired` or any `/favicon.ico` 404 can be observed over
+    // CDP). The pre-document isolated-world observer must have already captured `/favicon.ico`
+    // at parse / DOMContentLoaded time and block.
+    let sync_mutated_base_html = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Sync Mutated Base</title><link rel=\"icon\" href=\"favicon.ico\"><script>window.addEventListener('load', () => { const b = document.createElement('base'); b.href = '/other/'; document.head.prepend(b); });</script><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Sync Mutated Base</h1><p>Base mutated synchronously on load.</p></body></html>";
+    let (vv_sync, paths_sync) = run_headless_favicon_fixture(
+        sync_mutated_base_html,
+        "404 Not Found",
+        "UI-SYNC-BASE-MUTATED-404",
+    );
+    assert!(
+        paths_sync
+            .iter()
+            .any(|p| p == "/favicon.ico" || p == "/other/favicon.ico"),
+        "Chrome should request the icon; seen={paths_sync:?}, vv={vv_sync}"
+    );
+    assert_eq!(
+        vv_sync["passed"], false,
+        "synchronously mutated <base> on load after declared icon must block: {vv_sync}"
+    );
+    assert_eq!(vv_sync["blocks_completion"], true, "{vv_sync}");
+
+    // Case 2: Page declares `<base href="/app/">` BEFORE `<link rel="icon" href="favicon.ico">`.
+    // The declared icon is `/app/favicon.ico` (served 200 OK below), NOT `/favicon.ico`; any
+    // automatic `/favicon.ico` 404 probe must NOT false-positive.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop.clone();
+    let handle = std::thread::spawn(move || {
+        let html: &[u8] = b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Base Before Icon</title><base href=\"/app/\"><link rel=\"icon\" href=\"favicon.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Base Before Icon</h1><p>Declared icon lives under /app/favicon.ico.</p></body></html>";
+        // Minimal 1x1 transparent PNG.
+        let tiny_png: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        while !stop_flag.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    let (status, ct, body): (&str, &str, &[u8]) = if path == "/" {
+                        ("200 OK", "text/html; charset=utf-8", html)
+                    } else if path == "/app/favicon.ico" {
+                        ("200 OK", "image/png", tiny_png)
+                    } else {
+                        ("404 Not Found", "text/plain; charset=utf-8", b"not found")
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/baseicon.txt", "ok\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "UI-BASE-BEFORE-ICON",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": format!("http://127.0.0.1:{}/", addr.port()),
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+
+    let vv_prior = s["outputs"]["visual_verify"].clone();
+    assert_chrome_ran(&vv_prior);
+
+    assert_eq!(
+        vv_prior["passed"], true,
+        "<base href=\"/app/\"> before <link rel=\"icon\" href=\"favicon.ico\"> must not false-positive: {vv_prior}"
+    );
+    assert_eq!(vv_prior["blocks_completion"], false, "{vv_prior}");
+    assert!(
+        vv_prior["findings"].as_array().unwrap().is_empty(),
+        "expected zero findings when /app/favicon.ico returns 200: {vv_prior}"
+    );
+}
+
+#[test]
 fn headless_dom_clobbering_form_and_tampered_prototypes_do_not_break_or_bypass_icon_check() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
