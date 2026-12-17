@@ -3256,8 +3256,11 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
 
     // Case 5: Appending a relative `favicon.ico` icon and immediately calling
     // `history.replaceState(null, '', '/app/')` in the same turn must still catch `/favicon.ico`
-    // resolved against the pre-replaceState document URL and block.
-    let replace_state_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>ReplaceState Icon</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>ReplaceState Icon</h1><p>Appends relative icon then calls history.replaceState.</p><script>window.addEventListener('load', () => { setTimeout(() => { const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); history.replaceState(null, '', '/app/'); }, 50); });</script></body></html>".to_owned();
+    // resolved against the pre-replaceState document URL and block. A brief synchronous spin
+    // keeps both calls in the same JS turn (no MutationObserver microtask between them) while
+    // giving Chrome's browser process time to dispatch the `/favicon.ico` fetch before the
+    // post-replaceState update cancels it.
+    let replace_state_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>ReplaceState Icon</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>ReplaceState Icon</h1><p>Appends relative icon then calls history.replaceState.</p><script>window.addEventListener('load', () => { setTimeout(() => { const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} history.replaceState(null, '', '/app/'); }, 50); });</script></body></html>".to_owned();
     let (vv_hist, paths_hist) = run_custom(
         replace_state_html,
         "UI-REPLACESTATE-ICON",
@@ -3290,6 +3293,83 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
     assert!(
         vv_detached["findings"].as_array().unwrap().is_empty(),
         "expected zero findings for detached-container icon append: {vv_detached}"
+    );
+
+    // Case 7: Cloning `<head>`, appending `<link rel="icon" href="/favicon.ico">` to the clone,
+    // replacing `<head>` with the clone, and immediately removing the icon in the same turn must
+    // reconstruct the icon's connected state via `parentOf` reverse-playback and block.
+    let clone_head_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Clone Head Icon</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Clone Head Icon</h1><p>Clones head with icon, replaces head, removes icon.</p><script>window.addEventListener('load', () => { setTimeout(() => { const clone = document.head.cloneNode(true); const el = document.createElement('link'); el.rel = 'icon'; el.href = '/favicon.ico'; clone.append(el); document.head.replaceWith(clone); el.remove(); }, 50); });</script></body></html>".to_owned();
+    let (vv_clone, paths_clone) = run_custom(clone_head_html, "UI-CLONE-HEAD-ICON", &["/ok.ico"]);
+    assert!(
+        paths_clone.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should request /favicon.ico from cloned head; seen={paths_clone:?}, vv={vv_clone}"
+    );
+    assert_eq!(
+        vv_clone["passed"], false,
+        "replacing head with clone containing /favicon.ico then removing icon must block: {vv_clone}"
+    );
+    assert_eq!(vv_clone["blocks_completion"], true, "{vv_clone}");
+
+    // Case 8: Calling `history.replaceState(null, '', '/app/')` BEFORE appending a relative
+    // `<link rel="icon" href="favicon.ico">` (`/app/favicon.ico` returns 200 OK) must NOT
+    // retroactively attribute the earlier automatic `/favicon.ico` 404 probe to the new icon.
+    let replace_state_before_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>ReplaceState Before Icon</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>ReplaceState Before Icon</h1><p>Calls replaceState before appending relative icon.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/app/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); }, 150); });</script></body></html>".to_owned();
+    let (vv_rs_before, paths_rs_before) = run_custom(
+        replace_state_before_html,
+        "UI-REPLACESTATE-BEFORE-ICON",
+        &["/app/favicon.ico"],
+    );
+    assert!(
+        paths_rs_before.iter().any(|p| p == "/favicon.ico")
+            && paths_rs_before.iter().any(|p| p == "/app/favicon.ico"),
+        "Chrome should auto-probe /favicon.ico and fetch /app/favicon.ico; seen={paths_rs_before:?}, vv={vv_rs_before}"
+    );
+    assert_eq!(
+        vv_rs_before["passed"], true,
+        "replaceState('/app/') before appending relative favicon.ico must not false-positive on earlier auto /favicon.ico 404: {vv_rs_before}"
+    );
+    assert_eq!(vv_rs_before["blocks_completion"], false, "{vv_rs_before}");
+    assert!(
+        vv_rs_before["findings"].as_array().unwrap().is_empty(),
+        "expected zero findings for replaceState-before-icon: {vv_rs_before}"
+    );
+
+    // Case 9: Transient-observer mutations on detached containers (`body.append(box); box.remove();
+    // box.append(icon)` and `box2.remove(); box2.append(icon2); icon2.remove()`) must NOT falsely
+    // attribute `/favicon.ico` as declared.
+    let transient_detached_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Transient Detached</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Transient Detached</h1><div id=\"box2\"></div><p>Transient mutations on detached boxes.</p><script>window.addEventListener('load', () => { setTimeout(() => { const box = document.createElement('div'); document.body.append(box); box.remove(); const el1 = document.createElement('link'); el1.rel = 'icon'; el1.href = '/favicon.ico'; box.append(el1); const box2 = document.getElementById('box2'); box2.remove(); const el2 = document.createElement('link'); el2.rel = 'icon'; el2.href = '/favicon.ico'; box2.append(el2); el2.remove(); }, 150); });</script></body></html>".to_owned();
+    let (vv_trans, paths_trans) = run_custom(transient_detached_html, "UI-TRANSIENT-DETACHED", &[]);
+    assert!(
+        paths_trans.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should auto-probe /favicon.ico; seen={paths_trans:?}, vv={vv_trans}"
+    );
+    assert_eq!(
+        vv_trans["passed"], true,
+        "transient detached-subtree icon append/remove must not false-positive on automatic /favicon.ico 404: {vv_trans}"
+    );
+    assert_eq!(vv_trans["blocks_completion"], false, "{vv_trans}");
+    assert!(
+        vv_trans["findings"].as_array().unwrap().is_empty(),
+        "expected zero findings for transient detached-subtree mutations: {vv_trans}"
+    );
+
+    // Case 10: Removing a non-icon `<link rel="alternate">` during a multiple-`<base>` reorder
+    // with no icon links present must NOT fail closed on Chrome's automatic `/favicon.ico` 404.
+    let non_icon_reorder_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Non-Icon Base Reorder</title><base id=\"b1\" href=\"/\"><base href=\"/app/\"><link id=\"alt\" rel=\"alternate\" href=\"/feed.xml\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Non-Icon Base Reorder</h1><p>Reorders bases and removes rel=alternate.</p><script>window.addEventListener('load', () => { setTimeout(() => { document.head.append(document.getElementById('b1')); document.getElementById('alt').remove(); }, 150); });</script></body></html>".to_owned();
+    let (vv_non_icon, paths_non_icon) =
+        run_custom(non_icon_reorder_html, "UI-NON-ICON-BASE-REORDER", &[]);
+    assert!(
+        paths_non_icon.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should auto-probe /favicon.ico; seen={paths_non_icon:?}, vv={vv_non_icon}"
+    );
+    assert_eq!(
+        vv_non_icon["passed"], true,
+        "removing non-icon rel=alternate during base reorder must not false-positive on automatic /favicon.ico 404: {vv_non_icon}"
+    );
+    assert_eq!(vv_non_icon["blocks_completion"], false, "{vv_non_icon}");
+    assert!(
+        vv_non_icon["findings"].as_array().unwrap().is_empty(),
+        "expected zero findings for non-icon base reorder: {vv_non_icon}"
     );
 }
 

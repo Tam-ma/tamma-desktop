@@ -2543,6 +2543,12 @@ struct ConsoleErrorCursor {
     /// a document that is no longer current — is a real broken asset and is never ignored.
     declared_icons_by_loader:
         std::collections::HashMap<Option<String>, std::collections::HashSet<String>>,
+    /// Per-request snapshots `(loader_id, request_id) -> Option<HashSet<String>>` captured when
+    /// each candidate `/favicon.ico` 404 arrived (`None` = unknown/failed, fail closed).
+    declared_icons_by_request: std::collections::HashMap<
+        (Option<String>, String),
+        Option<std::collections::HashSet<String>>,
+    >,
 }
 
 impl ConsoleErrorCursor {
@@ -2553,6 +2559,7 @@ impl ConsoleErrorCursor {
         self.known_requests.clear();
         self.pending_404s.clear();
         self.declared_icons_by_loader.clear();
+        self.declared_icons_by_request.clear();
     }
 }
 
@@ -2818,6 +2825,20 @@ fn collect_console_errors(
                     .entry(snap.loader_id.clone())
                     .or_default()
                     .extend(snap.urls);
+                for (req_id, maybe_urls) in snap.by_request_id {
+                    let key = (snap.loader_id.clone(), req_id);
+                    match maybe_urls {
+                        None => {
+                            cursor.declared_icons_by_request.insert(key, None);
+                        }
+                        Some(urls) => {
+                            cursor
+                                .declared_icons_by_request
+                                .entry(key)
+                                .or_insert_with(|| Some(urls.into_iter().collect()));
+                        }
+                    }
+                }
                 (true, snap.loader_id)
             }
             Err(_) => (false, None),
@@ -2825,21 +2846,33 @@ fn collect_console_errors(
     } else {
         (false, None)
     };
-    let is_declared_or_stale_doc = |url: &str, req_loader_id: Option<&str>| -> bool {
-        if !declared_icons_checked {
-            return true;
-        }
-        // Tie each icon 404 to the document (`loader_id`) that requested it: if that document
-        // is no longer current at collection (e.g. navigated away), fail closed and block.
-        if req_loader_id != current_loader_id.as_deref() {
-            return true;
-        }
-        let key = req_loader_id.map(str::to_owned);
-        cursor
-            .declared_icons_by_loader
-            .get(&key)
-            .is_some_and(|urls| urls.contains(url))
-    };
+    let is_declared_or_stale_doc =
+        |url: &str, req_id: Option<&str>, req_loader_id: Option<&str>| -> bool {
+            if !declared_icons_checked {
+                return true;
+            }
+            // Tie each icon 404 to the document (`loader_id`) that requested it: if that document
+            // is no longer current at collection (e.g. navigated away), fail closed and block.
+            if req_loader_id != current_loader_id.as_deref() {
+                return true;
+            }
+            let key = req_loader_id.map(str::to_owned);
+            if let Some(rid) = req_id {
+                if let Some(req_snap) = cursor
+                    .declared_icons_by_request
+                    .get(&(key.clone(), rid.to_owned()))
+                {
+                    return match req_snap {
+                        None => true,
+                        Some(urls) => urls.contains(url),
+                    };
+                }
+            }
+            cursor
+                .declared_icons_by_loader
+                .get(&key)
+                .is_some_and(|urls| urls.contains(url))
+        };
 
     let mut failed_network: Vec<FailedNetworkEntry> = raw_parsed_network
         .into_iter()
@@ -2850,15 +2883,17 @@ fn collect_console_errors(
             // status-only correlation pool so they never attach to an unrelated URL-less error.
             // Declared icons, stale-document icons, app fetches, `/FAVICON.ICO`, POSTs, and 500s
             // stay real failures.
-            if !is_declared_or_stale_doc(&n.clean_url, n.loader_id.as_deref())
-                && is_probe_net(
-                    &n.method,
-                    &n.raw_url,
-                    n.status,
-                    &n.resource_type,
-                    n.initiator_type.as_deref(),
-                )
-            {
+            if !is_declared_or_stale_doc(
+                &n.clean_url,
+                n.request_id.as_deref(),
+                n.loader_id.as_deref(),
+            ) && is_probe_net(
+                &n.method,
+                &n.raw_url,
+                n.status,
+                &n.resource_type,
+                n.initiator_type.as_deref(),
+            ) {
                 return None;
             }
             Some(FailedNetworkEntry {
@@ -2913,11 +2948,11 @@ fn collect_console_errors(
                 resource_type: r.resource_type.as_str(),
                 initiator_type: r.initiator_type.as_deref(),
             });
-            if known_req.is_some_and(|r| !is_declared_or_stale_doc(&r.url, r.loader_id.as_deref()))
-                && tamma_computer_use::browser::backend::is_sole_favicon_get_404_message(
-                    text, probe,
-                )
-            {
+            if known_req.is_some_and(|r| {
+                !is_declared_or_stale_doc(&r.url, request_id.as_deref(), r.loader_id.as_deref())
+            }) && tamma_computer_use::browser::backend::is_sole_favicon_get_404_message(
+                text, probe,
+            ) {
                 return None;
             }
 
@@ -3072,12 +3107,14 @@ fn collect_console_errors(
                         resource_type: net.resource_type.as_str(),
                         initiator_type: net.initiator_type.as_deref(),
                     });
-                    if !is_declared_or_stale_doc(&net.url, net.loader_id.as_deref())
-                        && tamma_computer_use::browser::backend::is_sole_favicon_get_404_message(
-                            &pending.text,
-                            probe,
-                        )
-                    {
+                    if !is_declared_or_stale_doc(
+                        &net.url,
+                        Some(req_id.as_str()),
+                        net.loader_id.as_deref(),
+                    ) && tamma_computer_use::browser::backend::is_sole_favicon_get_404_message(
+                        &pending.text,
+                        probe,
+                    ) {
                         out.retain(|f| {
                             !(f.id == pending.finding_id && f.message == pending.pending_message)
                         });
