@@ -16,14 +16,14 @@ We replace hand-edited flat global role chains with `ModelRoutingConfig`, which 
 
 A pure resolver derives the flat `ProviderChain` (plus warnings and per-model breakdowns) from these three lists and each account's **verified** model catalog.
 
-**Runtime changes required:** Deriving a flat `ProviderChain` alone is not enough. Six targeted runtime updates are required in `tamma-providers` and `tammad`:
-- **`hub.rs` (`preferred()` at lines 3019–3064, `too_small` at lines 3444–3458, and `advance` at lines 3510–3524):** Keep same-company subscription grouping, `ContextTooSmall` sibling suppression, and recovered-sibling advancement **within each canonical model slice**, never across models.
-- **`hub/model_size.rs` (lines 187–198):** Enforce role model-order precedence when Jev P3 model sizing applies, so it never silently swaps to an unranked model.
-- **`chains.rs` (`tier_of` at lines 290–297 and `upsert` at lines 372–380):** Match `ModelTier.models` by canonical model slug in addition to exact wire ID so equivalent wire IDs (`claude-opus-5-5`, `claude-opus-5-5-high`, `opencode/claude-opus-5-5`) classify in the same compatible tier.
-- **`hub.rs` (`StateOracle::context_needed` at lines 1439, 3310) & `roles.rs:656`:** Do not treat auto-derived `(account, model)` pairs as explicitly hand-picked pairs that bypass context-window checks or weak-model standing.
-- **`roles.rs` (`class_of` at lines 606–619 and `reviewer_order` at lines 801–841):** Judge reviewer independence by canonical model and model vendor (not `driver.vendor()`), and do not synthesize unranked models from `account.models`.
-- **`hub.rs` turn dispatch & `drivers/extra_harnesses.rs` (OpenCode):** Pass per-role effort through existing `TurnOptions.reasoning_effort` (Claude `--effort`, Codex `model_reasoning_effort`, OpenAI API `reasoning_effort`), wire OpenCode `--variant` / ServeBridge `variant`, and select matching suffixed wire IDs on Antigravity (`-low`/`-medium`/`-high`) with deterministic fallback when a provider does not support the requested level.
-- **`tammad/src/ipc/governance.rs` (lines 324–328 and 565–579):** Gate new mutating routing RPCs as Desktop-session-only, and add a strict server-generated `accept_suggested: true` unattended-setup exception for `tamma unattended ranking --accept-suggested`.
+**Runtime changes required:** Deriving a flat `ProviderChain` alone is not enough. Seven targeted runtime updates are required in `tamma-providers` and `tammad`:
+- **`chains.rs` (`ChainEntry`) & `hub.rs` (`resolve_turn_chain_standing` at `:3130`, pins at `:3255`):** Carry `canonical_model` and `effort` directly **on each `ChainEntry`** (deriving `canonical_model` on pinned/legacy entries) rather than parallel position-indexed vectors, so reordering and pin insertion never misalign metadata.
+- **`hub.rs` (`preferred()` at `:3019–3064`, `too_small` at `:3444–3458`, `advance` at `:3510–3524`):** Keep same-company subscription grouping, `ContextTooSmall` sibling suppression, and recovered-sibling advancement **within each canonical model slice**, never across models.
+- **`hub/model_size.rs` (`:187–198`):** Enforce role model-order precedence when Jev P3 model sizing applies, so it never silently swaps to an unranked model.
+- **`chains.rs` (`tier_of` at `:290–297`, `upsert` at `:372–380`, `studio_policy` at `:618`) & `hub.rs` (`:9437`):** Match `ModelTier.models` by canonical model slug across equivalent wire IDs, and read global role restrictions from durable `role_policies` so scoped chains never lose global allow/deny rules when a global role is unserved.
+- **`hub.rs` (`StateOracle::context_needed` at `:1439, 3310`) & `roles.rs:656`:** Do not treat auto-derived `(account, model)` pairs as explicitly hand-picked pairs that bypass context-window checks or weak-model standing.
+- **`roles.rs` (`class_of` at `:606–619`, `reviewer_order` at `:801–841`):** Judge reviewer independence by canonical model and model vendor (not `driver.vendor()`), and do not synthesize unranked models from `account.models`.
+- **`hub.rs` per-attempt effort resolution (before `chains::evaluate` and before `check_turn_options` at `:8776`) & `tammad/src/ipc/governance.rs` (`:324–328`, `:565–579`):** Resolve effective effort per attempt before eligibility/quota/option checks (updating Antigravity wire IDs for per-turn overrides), use only verified per-model effort capabilities, gate mutating routing RPCs as Desktop-only, and enforce the strict `accept_suggested: true` + required `expected_revision` unattended exception.
 
 ```text
   Verified per-account catalogs (refreshed on add / login / startup / 5m schedule)
@@ -97,7 +97,7 @@ Signature: `parse_model(raw_id: &str, account: &ProviderInstance, pricing: &Pric
 4. **Strip provider routing prefix:** split on last `/` (e.g. `opencode/claude-opus-5-5` → prefix `opencode`, `base = "claude-opus-5-5"`; `openrouter/anthropic/claude-opus-5-5` → vendor hint `anthropic`, `base = "claude-opus-5-5"`).
 5. **Exact-ID / alias match FIRST (before stripping ANY suffix):**
    Look up `base` directly in `pricing.table().models` (exact `model` or `aliases`, matching `pricing.rs:281` `lookup_base`).
-   - If matched, STOP stripping. Distinct priced models like `gpt-5.1-codex` vs `gpt-5.1-codex-max` (`prices.json:71–72`), `codex-mini-latest`, and `kimi-k3.1-pro-highspeed` are never merged.
+   - If matched, STOP stripping. Distinct priced models like `gpt-5.1-codex` vs `gpt-5.1-codex-max` (`prices.json:71–72`), `gpt-5-chat-latest` (`prices.json:63`), and `kimi-k3.1-pro-highspeed` (`prices.json:173`) are never merged.
 6. **Date / `-latest` stripping + re-lookup:**
    If step 5 missed, strip trailing `-YYYYMMDD`, `-YYYY-MM-DD`, or `-latest` into `variant.release_date` and re-check the table.
 7. **Effort suffix stripping + re-lookup:**
@@ -134,8 +134,8 @@ Signature: `select_provider_variant(candidates: &[ParsedModel], requested_effort
 
 When one account offers multiple wire IDs for the same canonical model (for example, Antigravity lists `claude-opus-5-5-low`, `claude-opus-5-5-medium`, `claude-opus-5-5-high`, or Claude Code lists `opus` and `claude-opus-5-5`):
 1. If `requested_effort` is `Some(req)` and any candidate encodes an effort suffix (e.g., Antigravity):
-   - Pick the exact matching effort variant first.
-   - Otherwise pick the nearest supported effort variant on the scale `minimal < low < medium < high < xhigh < max`, preferring stepping **down** over stepping **up** on ties (for example, requesting `xhigh` or `max` picks `-high`; requesting `minimal` when only `-low/-medium/-high` exist picks `-low`).
+   - Pick the **highest supported level at or below `req`** on the ordered scale `minimal < low < medium < high < xhigh < max` (so exact match wins when present; `xhigh` or `max` picks `-high`).
+   - If no supported level is at or below `req` (for example, requesting `minimal` when only `-low/-medium/-high` exist), pick the **lowest supported level** (`-low`) and log the fallback.
 2. Otherwise prefer an exact non-dated, non-effort full ID (`claude-opus-5-5`) over a short alias (`opus`).
 3. If the provider only exposes effort-suffixed IDs and `requested_effort` is `None`, pick deterministically: `medium` → `high` → `low` → `xhigh` → `minimal` → first listed.
 4. If only dated snapshots exist, pick the newest date.
@@ -247,8 +247,9 @@ pub struct RoleModelEntry {
     pub deny_roles: Vec<String>,
 }
 
-/// Preserved per-(role, account, canonical_model) metadata from legacy flat chains when two
-/// accounts serving the same canonical model had different tiers or role/task_type filters.
+/// Preserved per-(role, account, wire_model) metadata from legacy flat chains when two
+/// accounts or two effort variants on the same account (e.g. Antigravity Opus Low vs High)
+/// had different tiers or role/task_type filters.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LegacyEntryOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -273,12 +274,13 @@ pub struct ModelRoutingConfig {
     #[serde(default)]
     pub role_models: BTreeMap<String, Vec<RoleModelEntry>>,
     /// Durable per-role SwitchPolicy (including role_models allow/deny rules), stored independently of
-    /// materialized ChainConfig.chains so an unserved role never loses its policy or rules.
+    /// materialized ChainConfig.chains so an unserved role never loses its policy or rules AND scoped
+    /// chains always read global role restrictions even when the global role is unserved.
     /// Updated atomically alongside ChainConfig on `provider.routing.switching.set`.
     #[serde(default)]
     pub role_policies: BTreeMap<String, SwitchPolicy>,
-    /// Migrated account-specific entry overrides, keyed by `"{work_role}|{folded_instance_id}|{canonical_model}"`.
-    /// Applied to the matching derived ChainEntry without duplicating canonical models in `role_models`.
+    /// Migrated account/variant-specific entry overrides, keyed by `"{work_role}|{folded_instance_id}|{wire_model}"`
+    /// (with conservative conflict merge when two variants collapse to one derived entry; see §7.1 & §10 #9).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub legacy_entry_overrides: BTreeMap<String, LegacyEntryOverride>,
     /// Roles explicitly edited/accepted by the user (never auto-modified on later refreshes).
@@ -307,16 +309,20 @@ pub struct ModelRoutingConfig {
 
 ## 5. Pure Resolver & Runtime Failover Design
 
-### 5.1 Pure Resolver (`crates/tamma-providers/src/model_routing.rs`)
+### 5.1 Pure Resolver (`crates/tamma-providers/src/model_routing.rs`) & Metadata on `ChainEntry`
+
+**Metadata stays ON `ChainEntry`, never in parallel position-indexed vectors:**
+`hub.rs:3130` reorders `chain.entries` (`fallback_order` / `reviewer_order`) and `hub.rs:3255` inserts a pinned `ChainEntry` at index `0`. Storing `canonical_model` or `effort` in parallel position-indexed vectors would misalign metadata whenever entries move. Instead, extend `ChainEntry` directly with optional fields:
+- `#[serde(default, skip_serializing_if = "Option::is_none")] pub canonical_model: Option<String>`
+- `#[serde(default, skip_serializing_if = "Option::is_none")] pub effort: Option<ReasoningEffort>`
+
+Any entry created without `canonical_model` (pins inserted at `hub.rs:3255`, legacy scoped chains) computes its canonical slug on the fly via `canonical_model::parse_model(&entry.model, inst, pricing)`.
 
 ```rust
 pub struct ResolvedRoleChain {
     /// None when zero entries are served (never writes an invalid 0-entry ProviderChain).
+    /// Each ChainEntry carries its own `canonical_model` and `effort`.
     pub chain: Option<ProviderChain>,
-    /// Parallel canonical slug per entry in `chain`, consumed by runtime model-first failover.
-    pub entry_canonical_models: Vec<String>,
-    /// Parallel requested effort per entry in `chain`, consumed by turn dispatch effort mapping.
-    pub entry_efforts: Vec<Option<ReasoningEffort>>,
     /// Read-only per-model account breakdown for Settings → Roles.
     pub model_accounts: Vec<ModelAccountBreakdown>,
     /// Visible warnings (unserved models, chain truncated at 64, role has zero serving accounts).
@@ -328,13 +334,14 @@ Resolution steps for one `WorkRole`:
 1. Build `CatalogIndex` over all live (`state != Removed`), enabled, active accounts:
    - Include `verified_models` (`Live` or `CachedStale`), `Builtin` (signed-in Claude Code), and explicit `custom_models`/`default_model`. Never include `Failed`/`Unsupported` fallback guesses or unauthenticated accounts (`InstanceState::AuthRequired`).
 2. For each unique `RoleModelEntry` in `routing.role_models[role]` (deduplicated by `canonical_model` so duplicate `(instance_id, model)` pairs can never violate `chains.rs:353–358`):
-   - **Step A (Native company accounts):** Walk `provider_accounts[native_vendor]` (plus any enabled native accounts not yet listed, sorted by `created_at_ms`, `instance_id`). For each account serving `canonical_model`, emit `ChainEntry` applying any `legacy_entry_overrides["{role}|{folded_id}|{canonical_model}"]` over the entry's `tier`, `allow_roles`, and `deny_roles`. Record `instance_id` in `seen_for_model`.
-   - **Step B (Third-party providers, by provider then account):** Walk `third_party_providers` (plus any unlisted third-party-eligible provider key). For each provider key `P`, walk `provider_accounts[P]` (plus any unlisted enabled accounts of `P`). Skip accounts already in `seen_for_model`. For each account serving `canonical_model`, emit `ChainEntry` with the same override/entry metadata merge.
+   - **Step A (Native company accounts):** Walk `provider_accounts[native_vendor]` (plus any enabled native accounts not yet listed, sorted by `created_at_ms`, `instance_id`). For each account serving `canonical_model`, pick its wire ID via `select_provider_variant(candidates, entry.effort)`, emit `ChainEntry` carrying `canonical_model = Some(entry.canonical_model)`, `effort = entry.effort`, and merging any `legacy_entry_overrides["{role}|{folded_id}|{wire_model}"]` over `entry.tier`, `entry.allow_roles`, and `entry.deny_roles`. Record `instance_id` in `seen_for_model`.
+   - **Step B (Third-party providers, by provider then account):** Walk `third_party_providers` (plus any unlisted third-party-eligible provider key). For each provider key `P`, walk `provider_accounts[P]` (plus any unlisted enabled accounts of `P`). Skip accounts already in `seen_for_model`. Emit `ChainEntry` with the same variant selection, `canonical_model`, `effort`, and override merge.
    - **Step C (Unserved model):** If neither step emitted an entry, omit from `entries` and push `RoutingWarning::ModelUnserved { role, canonical_model, reason }` (`NoProviderOffers` | `AllServingAccountsDisabled` | `AuthRequired` | `DiscoveryFailed`).
 3. **Compatible tier matching across equivalent wire IDs (`chains.rs:290–297`, `chains.rs:372–380`):**
    Update `ChainConfig::tier_of` and `ChainConfig::upsert` tier validation so `ModelTier.models` matches entries by **canonical model slug** as well as exact wire ID. That way a tier listing `"claude-opus-5-5"` accepts and classifies `claude-opus-5-5`, `claude-opus-5-5-high`, and `opencode/claude-opus-5-5` identically.
-4. **Respect `chains.rs:335` bounds (1–64 entries) & durable unserved state:**
+4. **Respect `chains.rs:335` bounds (1–64 entries), durable unserved state & scoped global restrictions (`chains.rs:618`, `hub.rs:9437`):**
    - If `entries.is_empty()`: return `chain: None` + `RoutingWarning::RoleUnserved { role }`. Remove any stale materialized chain from `ChainConfig.chains`, **while keeping `routing.role_models[role]` and `routing.role_policies[role]` intact**.
+   - **Global role restrictions for scoped chains:** Update BOTH `chains::evaluate` (`chains.rs:618`, reading `studio_policy`) AND `ProviderHub::turn_candidates` (`hub.rs:9437`) to read global `role_models` allow/deny rules from durable `routing.role_policies[work_role]` (falling back to `chains.get("desktop-{role}")` only before migration). Removing an unserved global chain from `ChainConfig.chains` can therefore NEVER drop global allow/deny restrictions on project-scoped overrides.
    - If `entries.len() > 64`: truncate to the first 64 entries and emit `RoutingWarning::ChainTruncated { role, total_entries, kept: 64 }`.
 5. Attach `routing.role_policies[role]` (defaulting to `ChainConfig.default_policy`) to the derived `ProviderChain`.
 
@@ -371,7 +378,7 @@ Four runtime paths must respect canonical-model slices on derived chains:
 
 1. **`HubState::preferred()` (`hub.rs:3019–3064`):**
    - Today `preferred()` groups all runnable subscription candidates by `inst.driver.vendor()` across the **entire** chain, so Antigravity's Neon (Google, position 5) can jump ahead of OpenCode's Opus (position 4) when Antigravity's Opus (position 3) hits quota or threshold.
-   - **Fix:** Partition candidates by `entry_canonical_models[d.position]` in role order. Run same-company subscription grouping **inside each canonical-model slice only**, exhausting all runnable/eligible accounts for model #1 (`Opus 5.5`) before evaluating any candidate for model #2 (`Gemini 4 Neon`).
+   - **Fix:** Partition candidates by each entry's `ChainEntry.canonical_model` (never a separate position-indexed vector) in role order. Run same-company subscription grouping **inside each canonical-model slice only**, exhausting all runnable/eligible accounts for model #1 (`Opus 5.5`) before evaluating any candidate for model #2 (`Gemini 4 Neon`).
 2. **`ContextTooSmall` sibling suppression (`hub.rs:3444–3458` & `tests/weak_model_fallback.rs:819`):**
    - Today `too_small` (`hub.rs:3448–3458`) becomes `false` whenever ANY other eligible model on `cur.instance_id` fits the prompt, causing `chains.rs:698–705` to exclude a larger-context sibling subscription for model #1 (`ActiveSubscriptionHasQuota`) in favor of model #2 on the current account (enforced today by `tests/weak_model_fallback.rs:819`).
    - **Fix:** On derived model-routing chains, scope the `!plain.iter().any(...)` check in `hub.rs:3452–3458` to entries sharing the **same canonical model** as `cur.position`. A larger-context sibling for model #1 (`claude-2` Opus) then takes the turn instead of downgrading to model #2 (`claude-1` Sonnet). Update `tests/weak_model_fallback.rs:819` (keeping legacy flat-chain coverage or updating to scoped override) and add a derived-chain regression test.
@@ -396,31 +403,35 @@ Four runtime paths must respect canonical-model slices on derived chains:
   - Unknown/empty author model → at most **`FreshSession`**.
 - In `roles::reviewer_order` (`roles.rs:801–841`), when routing via `ModelRoutingConfig`, order only the entries in the derived Reviewer chain and **never** synthesize unranked models from `account.models`.
 
-### 5.6 Effort Mapping Per Provider & Fallback
+### 5.6 Per-Attempt Effort Resolution, Provider Mapping & Fallback
 
-Each `RoleModelEntry` may carry `effort: Option<ReasoningEffort>`. Precedence at turn dispatch:
-1. Explicit per-turn user override (`TurnSpec.options.reasoning_effort`) wins for that single turn.
-2. Otherwise the selected derived entry's `RoleModelEntry.effort` applies.
-3. Otherwise existing `default_role_turn_options` (`hub.rs:970`) or the provider's own default applies.
+Each `ChainEntry` carries `effort: Option<ReasoningEffort>` (populated from `RoleModelEntry.effort`).
 
-#### Per-Provider Effort Mapping
+#### Per-Attempt Resolution BEFORE Eligibility, Quota & Option Checks
 
-| Provider / Driver | Supported Levels | Native Wire Mechanism |
+Effective effort is resolved **per attempt BEFORE `chains::evaluate` AND BEFORE `check_turn_options` (`hub.rs:8776`)**:
+1. **Precedence:** Explicit per-turn `TurnSpec.options.reasoning_effort` > `entry.effort` (from `RoleModelEntry`) > `default_role_turn_options` (`hub.rs:970`) > provider default.
+2. **Pre-evaluation wire-ID resolution (Antigravity & suffixed-ID providers):** Inside `resolve_turn_chain_standing` (before `chains::evaluate` runs), if a turn supplies a per-turn effort override (for example, `Low` on a `High` role), re-resolve each Antigravity entry's `entry.model` wire ID from that account's verified catalog using `select_provider_variant(candidates, effective_effort)` so `chains::evaluate` checks eligibility, model availability, context window, and per-model quota against `claude-opus-5-5-low` (not `-high`)!
+3. **Pre-validation option fallback (`hub.rs:8776`):** For flag-based providers, map the effective effort through the fallback rule below against `driver::model_options(driver, config, selected.model)` **before** `check_turn_options` (`hub.rs:8776`) runs, so an unsupported role or fallback effort is stepped down or omitted cleanly instead of failing with `HubError::invalid`.
+
+#### Per-Provider Effort Mapping (Verified Capabilities Only)
+
+| Provider / Driver | Verified Supported Levels | Native Wire Mechanism |
 |---|---|---|
-| **Antigravity (`antigravity`)** | Levels present in the account's verified suffixed wire IDs (e.g., `-low`, `-medium`, `-high`) | Selected directly as the wire model ID via `select_provider_variant` (e.g., `claude-opus-5-5-high`, `gemini-4-neon-medium`). No separate effort flag sent. |
-| **Claude (`claudeAgent`)** | `low`, `medium`, `high`, `xhigh`, `max` (`drivers/claude.rs:1576`, `stream_json` only) | `TurnOptions.reasoning_effort` → `--effort=<level>` (`drivers/claude.rs:1331`). (`agent_sdk` transport has no effort flag → falls back to default.) |
+| **Antigravity (`antigravity`)** | Only levels present in that account's verified suffixed wire IDs (e.g., `-low`, `-medium`, `-high`) | Selected directly as `entry.model` via `select_provider_variant` BEFORE `chains::evaluate` (e.g., `claude-opus-5-5-high`, `claude-opus-5-5-low`, `gemini-4-neon-medium`). No separate effort flag sent. |
+| **Claude (`claudeAgent`)** | `low`, `medium`, `high`, `xhigh`, `max` (`drivers/claude.rs:1576`, `stream_json` transport only) | `TurnOptions.reasoning_effort` → `--effort=<level>` (`drivers/claude.rs:1331`). (`agent_sdk` advertises none → omit flag.) |
 | **Codex (`codex`)** | `minimal`, `low`, `medium`, `high` (`gpt-5`/`gpt-6`/`codex`); `low`, `medium`, `high` (`o1`/`o3`/`o4`) (`drivers/codex.rs:2196`) | `TurnOptions.reasoning_effort` → `model_reasoning_effort` (`codex.rs:1569` on `app-server`, `--config=model_reasoning_effort=<level>` at `codex.rs:1986` on `exec`). |
-| **OpenCode (`opencode`)** | `minimal`, `low`, `medium`, `high`, `max` (registered in `driver::model_options`) | `--variant=<level>` on `OpenCodeTransport::Run` (`extra_harnesses.rs:1485`) and `"variant": level` in `ServeBridge` start frame (`extra_harnesses.rs:1508`). |
-| **OpenAI API (`openaiApi`)** | `minimal`, `low`, `medium`, `high` (`drivers/http_api.rs:2089`) | `TurnOptions.reasoning_effort` → `reasoning.effort` / `reasoning_effort` (`http_api.rs:455`). |
-| **Other drivers (`openrouter`, `anthropicApi`, `acpRegistry:*`, `pi`, `cursor`, `gemini`, `ollama`, `lmstudio`)** | Only if `driver::model_options` advertises `reasoning_effort`; otherwise none. | Falls back to provider default without failing the turn. |
+| **OpenAI API (`openaiApi`)** | `low`, `medium`, `high` ONLY (`drivers/http_api.rs:2097`, reasoning models only) | `TurnOptions.reasoning_effort` → `reasoning.effort` / `reasoning_effort` (`http_api.rs:455`). |
+| **OpenCode (`opencode`)** | **Verified per-model variant support only** (none advertised today because `opencode models` reports no per-model variants; `--variant` is wired at `extra_harnesses.rs:1485, 1508` and emitted **only** when per-model variant support is explicitly verified) | Omit `--variant` whenever per-model variant support is not verified; pass `--variant=<level>` (or bridge `"variant"`) only when verified for that model. |
+| **Other drivers (`openrouter`, `anthropicApi`, `acpRegistry:*`, `pi`, `cursor`, `gemini`, `ollama`, `lmstudio`)** | Only if `driver::model_options` advertises verified `reasoning_effort` choices for that model; otherwise none. | Omit effort flag and use provider default without failing the turn. |
 
-#### Deterministic Fallback When an Effort Level Is Unsupported
+#### Deterministic Fallback Rule (Owner Decision)
 
 Never fail a turn or skip an eligible account because it does not offer the exact requested effort:
-1. **Exact match:** Use `requested` if supported by the account's wire IDs (Antigravity) or `driver::model_options`.
-2. **Nearest supported level (step down before stepping up on ties):** Rank supported levels on `minimal (0) < low (1) < medium (2) < high (3) < xhigh (4) < max (5)`. Pick the supported level minimizing `|supported - requested|`, breaking ties toward the **lower** level (e.g., `max` or `xhigh` on Antigravity/Codex steps down to `high`; `minimal` on Claude steps up to `low`).
-3. **No effort support on the provider/model:** Omit the effort flag (or select the default bare/medium wire ID) and run on the provider's default.
-4. **Observability:** Record `requestedEffort` and `resolvedEffort` (or `default` when omitted) in `PROVIDER_RUN.ROLE.RESOLVED` so users and tests can see exact vs stepped-down effort without exposing secrets.
+1. **Highest supported level at or below the request:** On the ordered scale `minimal (0) < low (1) < medium (2) < high (3) < xhigh (4) < max (5)`, pick the highest supported level `s` such that `s <= requested` (exact match wins; e.g., requesting `max` or `xhigh` on Codex or Antigravity selects `high`; requesting `high` when only `[low, max]` exist selects `low`).
+2. **Lowest supported level when none is at or below the request (logged):** If every supported level is strictly above `requested` (for example, requesting `minimal` on Claude or OpenAI API whose lowest level is `low`), pick the **lowest supported level** (`low`) and log the step-up (`tracing::info!` + `PROVIDER_RUN.ROLE.RESOLVED`).
+3. **No verified effort support on the provider/model:** Omit the effort flag (or keep the default wire ID) and run on the provider's default (logged).
+4. **Observability:** Record `requestedEffort` and `resolvedEffort` (or `default` when omitted) in `PROVIDER_RUN.ROLE.RESOLVED`.
 
 ---
 
@@ -454,13 +465,14 @@ When `!state.routing.migrated` and `!state.chains.chains.is_empty()`:
 
 1. **Inspect primary AND secondary chains:** Walk all global saved chains across every `WorkRole` and all of its `routing_roles` (`implementer`/`debugger`/`repairer`/`devops`, `architect`/`planner`, `reviewer`/`security`, `researcher`/`analyst`/`triager`).
 2. **Derive `provider_accounts` and `third_party_providers`:** Record first-seen native accounts per company and first-seen third-party providers (plus per-provider accounts) across chains in priority order (`chat → developer → architect → reviewer → tester → lead → writer → ux_designer`), appending remaining live accounts.
-3. **Derive `role_models` & preserve entry restrictions/tiers:**
-   - For each `WorkRole`, deduplicate entries by `canonical_model` (preserving first-seen order) into `role_models[work_role]` so no duplicate canonical model ever generates duplicate `(instance_id, model)` pairs (`chains.rs:353–358`). Resolve empty `model: ""` via `account.default_model` or first verified/built-in model (empty legacy entries with no default/verified/built-in catalog — such as Cursor or Gemini CLI — follow the owner's Lawh decision in §10).
+3. **Derive `role_models`, migrate unambiguous effort & preserve variant/account restrictions:**
+   - For each `WorkRole`, deduplicate entries by `canonical_model` (preserving first-seen order) into `role_models[work_role]` so no duplicate canonical model ever generates duplicate `(instance_id, model)` pairs (`chains.rs:353–358`). Resolve empty `model: ""` via `account.default_model` or first verified/built-in model (empty legacy entries with no default/verified/built-in catalog — such as Cursor or Gemini CLI — follow the owner's Lawh decision in §10 #10).
+   - **Migrate unambiguous effort suffixes:** If all migrated entries for `(work_role, canonical_model)` that carry an effort suffix agree on one level (for example, Antigravity `claude-opus-5-5-high`), set `RoleModelEntry.effort = Some(High)`. If multiple conflicting effort variants existed on the same account (e.g., Antigravity `claude-opus-5-5-low` and `claude-opus-5-5-high`), pick the first-seen effort for `RoleModelEntry.effort` and record the conflict in `migration_notice`.
    - **Preserve `ChainEntry.allow_roles`, `ChainEntry.deny_roles` (including `task_type` filters, `chains.rs:683`), and explicit `ChainEntry.tier` verbatim:**
      - If every migrated entry for `(work_role, canonical_model)` shares the same `tier` / `allow_roles` / `deny_roles`, store them on `RoleModelEntry`.
-     - If different accounts serving the same `canonical_model` had different restrictions or tiers, store each account's metadata in `routing.legacy_entry_overrides["{work_role}|{folded_instance_id}|{canonical_model}"]` so nothing is lost and no duplicate entries are emitted!
+     - If different accounts OR different effort variants on the same account (`claude-opus-5-5-low` vs `claude-opus-5-5-high`) had different restrictions or tiers, store each variant's metadata in `routing.legacy_entry_overrides["{work_role}|{folded_instance_id}|{wire_model}"]`! When two variants on the same account collapse to one derived entry and their restrictions conflict, apply a conservative conflict merge (union `deny_roles`, intersect `allow_roles`) and flag in `migration_notice` (see Lawh choice §10 #9).
    - Copy each role's `SwitchPolicy` (including `role_models` allow/deny) into durable `routing.role_policies[role]`.
-   - When secondary routing roles differ from the primary role, handle according to the Lawh decision (§10) and record adjusted roles in `migration_notice`.
+   - When secondary routing roles differ from the primary role, handle according to the Lawh decision (§10 #7) and record adjusted roles in `migration_notice`.
 4. **Preserve project/task/phase chains:** Any chain with `scope.project.is_some()`, `scope.task_type.is_some()`, or `scope.phase.is_some()` remains untouched in `ChainConfig.chains` and keeps winning via `ChainScope::specificity()`.
 5. **Mark customized & save atomically:** Add migrated roles to `customized_roles`, set `migrated = true`, save atomically, and emit `PROVIDER_FAILOVER.MODEL_ROUTING.MIGRATED`.
 
@@ -491,8 +503,9 @@ When `!state.routing.migrated` and `!state.chains.chains.is_empty()`:
   ```rust
   only_keys(raw, &["accept_suggested", "expected_revision"])
       && field("accept_suggested") == Some(&Value::Bool(true))
+      && field("expected_revision").and_then(Value::as_u64).is_some()
   ```
-  The daemon itself generates the pre-filled model orders from verified signed-in accounts on the server side. Unattended callers can NEVER supply `role_models`, `tier`, `allow_roles`, `deny_roles`, or `role_policies`, preventing restriction smuggling.
+  Additionally, the `RoutingSetSpec` deserialization struct requires `expected_revision: u64` (non-optional) on `provider.routing.set` so missing revisions are rejected at deserialization too (because `only_keys` only checks allowed keys, not required keys). The daemon generates pre-filled model orders server-side; unattended callers can NEVER supply `role_models`, `tier`, `allow_roles`, `deny_roles`, or `role_policies`.
 
 ### 8.2 DCB Events (`crates/tamma-providers/src/events.rs`)
 
@@ -534,6 +547,6 @@ Keep the existing two pages under **Settings → AI accounts**:
 5. **Legacy chain migration UX:** Automatic one-time migration on startup with a dismissible notice for any adjustments [Recommended] vs. silent migration unless unmappable vs. manual opt-in "Upgrade" button.
 6. **Model-sizing (TypeSafe Jev P3) precedence vs role model order:** Allow Jev P3 `small`/`large` sizing only when the target canonical model is also in the role's model list [Recommended] vs. disable Jev P3 overrides whenever the user has customized the role's model order vs. let Jev P3 freely pick its configured `small`/`large` pair ahead of role order.
 7. **Unreconcilable secondary routing-role chains during migration (e.g., `security` differing from `reviewer`, or `planner` from `architect`):** Unify into the primary work-role model order and list adjusted secondary roles in the dismissible migration notice [Recommended] vs. keep differing secondary chains as read-only legacy overrides until the user saves that work role vs. append unique secondary-role models to the end of the work-role list.
-8. **Whether automatic pre-fill lets runs execute without explicit user acceptance:** Keep first-run confirmation (`ROLES.NEEDS_RANKING` / "Accept suggested order") until the user accepts or saves in Settings [Recommended] vs. let runs execute immediately on pre-filled lists from verified signed-in accounts with a one-time info banner.
-9. **Account-specific restrictions inside one canonical model that cannot be expressed cleanly in the model-only UI:** Preserve them in hidden `legacy_entry_overrides` per `(role, account, canonical_model)` until the user edits that role (with a migration notice) [Recommended] vs. union/tighten to the strictest restriction across all accounts serving that model vs. drop per-account restrictions on migration with an explicit warning.
+8. **Whether automatic pre-fill lets runs execute without explicit user acceptance (and readiness condition for unaccepted pre-fill):** Keep first-run confirmation — `role_readiness` returns `Unconfigured` (`ROLES.NEEDS_RANKING`) for unaccepted pre-filled roles until the user accepts or saves in Settings [Recommended] vs. let `role_readiness` return `Ready` immediately on verified pre-filled lists from signed-in accounts with a one-time info banner.
+9. **Account-specific and same-account variant restrictions inside one canonical model that cannot be expressed cleanly in the model-only UI (e.g., `claude-1` vs `claude-2` Opus, or Antigravity `claude-opus-5-5-low` vs `claude-opus-5-5-high` with conflicting restrictions):** Preserve variant-keyed `legacy_entry_overrides` (`{role}|{account}|{wire_model}`) and apply conservative conflict merge (union `deny_roles`, intersect `allow_roles`) whenever two variants collapse to one entry, flagged in the migration notice [Recommended] vs. tighten all accounts/variants of that canonical model to the strictest restriction across the role vs. drop conflicting per-account/per-variant restrictions on migration with an explicit warning.
 10. **Legacy entries with an empty `model: ""` and no `default_model`, verified catalog, or built-in catalog (e.g., Cursor or Gemini CLI saved with `model: ""`):** Drop the unmappable entry from `role_models` and flag it in the dismissible migration notice (prompting the user to set a default/custom model) [Recommended] vs. keep a synthetic `<driver>:default` placeholder entry so the account keeps running until edited vs. pause migration for that role and leave its legacy flat chain active until the user resolves it.
