@@ -85,9 +85,57 @@ fn the_full_brains_tool_names_map_to_the_same_permissions_as_the_lite_ones() {
     )
     .unwrap();
     assert_eq!(full.actions, lite.actions);
+    assert_eq!(lite.tools, ["Read", "Grep", "Glob", "Edit", "Bash"]);
     // Read-only steps stay read-only: no write, no shell, no implement approval.
     let plan = TurnPermissions::for_call(Role::Planner, &tools(&["read", "grep", "glob"])).unwrap();
+    let lite_plan =
+        TurnPermissions::for_call(Role::Planner, &tools(&["read_file", "search"])).unwrap();
     assert_eq!(plan.tools, ["Read", "Grep", "Glob"]);
+    assert_eq!(lite_plan.tools, ["Read", "Grep", "Glob"]);
+    assert!(tamma_providers::tool_allowlist::allows_full_read_set(
+        &lite_plan.tools
+    ));
+    // End-to-end Lite directive -> Codex capability selection check:
+    // A Codex-only account (using real `CodexDriver::capabilities`) MUST satisfy Lite's
+    // transformed `["read_file", "search"]` -> `["Read", "Grep", "Glob"]` plan directive.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout =
+            tamma_providers::profiles::ProfileLayout::new(tmp.path().join("providers")).unwrap();
+        let mut reg = tamma_providers::registry::Registry::default();
+        let inst = reg
+            .create(
+                tamma_providers::registry::InstanceSpec {
+                    instance_id: "codex-only".into(),
+                    driver: "codex".into(),
+                    account: Some("codex-only".into()),
+                    account_home: tamma_providers::registry::AccountHome::Isolated,
+                    models: vec!["gpt-5".into()],
+                    config: Some(json!({"transport": "app_server"})),
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let env = tamma_providers::launch_env::LaunchEnv::build(&inst, &profile, &[], None);
+        let ctx = tamma_providers::driver::DriverContext {
+            instance: inst,
+            env,
+            profile_root: profile.root,
+            cwd: None,
+            mcp_servers: Vec::new(),
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+        };
+        use tamma_providers::driver::ProviderDriver;
+        let caps = tamma_providers::drivers::CodexDriver::new().capabilities(&ctx);
+        assert!(
+            caps.satisfies(Some(&lite_plan.tools), None),
+            "Lite `[\"read_file\", \"search\"]` transformed to {:?} must satisfy Codex",
+            lite_plan.tools
+        );
+    }
     assert!(!plan.write && !plan.shell);
     assert_eq!(
         plan.actions,
@@ -103,6 +151,149 @@ fn the_full_brains_tool_names_map_to_the_same_permissions_as_the_lite_ones() {
             "{name}"
         );
     }
+}
+
+/// R4-P1: End-to-end Lite `plan` directive (`allowed_tools: ["read_file", "search"]`) through
+/// `DaemonExecutor` into a Codex-only `ProviderHub` using real `CodexDriver::capabilities`:
+/// Lite `search` expands to both `Grep` and `Glob` so Codex is selected rather than skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lite_plan_directive_selects_codex_only_account_end_to_end() {
+    use tamma_providers::driver::{
+        DriverContext, DriverFactory, HealthReport, ProviderDriver, ProviderError, TurnOutcome,
+        TurnRequest,
+    };
+    use tamma_providers::hub::{AmbientEnv, HubConfig, ProviderHub};
+    use tamma_providers::registry::ProviderInstance;
+
+    #[derive(Debug)]
+    struct CodexCapsStub {
+        inner: Arc<dyn ProviderDriver>,
+        seen_tools: Arc<std::sync::Mutex<Vec<Option<Vec<String>>>>>,
+    }
+    impl ProviderDriver for CodexCapsStub {
+        fn capabilities(&self, ctx: &DriverContext) -> tamma_providers::driver::Capabilities {
+            self.inner.capabilities(ctx)
+        }
+        fn health(&self, ctx: &DriverContext) -> HealthReport {
+            self.inner.health(ctx)
+        }
+        fn run_turn(
+            &self,
+            ctx: &DriverContext,
+            req: &TurnRequest,
+        ) -> Result<TurnOutcome, ProviderError> {
+            self.run_turn_streaming(
+                ctx,
+                req,
+                &tamma_providers::driver::TurnExecutionContext::default(),
+            )
+        }
+        fn run_turn_streaming(
+            &self,
+            _ctx: &DriverContext,
+            req: &TurnRequest,
+            _exec: &tamma_providers::driver::TurnExecutionContext,
+        ) -> Result<TurnOutcome, ProviderError> {
+            self.seen_tools
+                .lock()
+                .unwrap()
+                .push(req.allowed_tools.clone());
+            Ok(reply(r#"{"tasks":["Lite plan via Codex"]}"#.to_owned()))
+        }
+    }
+    #[derive(Debug)]
+    struct CodexCapsFactory {
+        seen_tools: Arc<std::sync::Mutex<Vec<Option<Vec<String>>>>>,
+    }
+    impl DriverFactory for CodexCapsFactory {
+        fn driver(&self, instance: &ProviderInstance) -> Arc<dyn ProviderDriver> {
+            Arc::new(CodexCapsStub {
+                inner: tamma_providers::drivers::OfficialDriverFactory.driver(instance),
+                seen_tools: Arc::clone(&self.seen_tools),
+            })
+        }
+    }
+
+    let w = world().await;
+    let dir = tempfile::tempdir().unwrap();
+    let seen_tools = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hub = Arc::new(
+        ProviderHub::open(
+            HubConfig {
+                providers_dir: dir.path().join("providers"),
+                factory: Arc::new(CodexCapsFactory {
+                    seen_tools: Arc::clone(&seen_tools),
+                }),
+                clock: Arc::new(tamma_providers::clock::SystemClock),
+                ambient: AmbientEnv::Fixed(vec![(
+                    "HOME".into(),
+                    dir.path().to_string_lossy().into_owned(),
+                )]),
+                default_mcp_servers: Vec::new(),
+                secrets: None,
+                env_secrets: Arc::new(tamma_providers::env_secrets::NoKeychain),
+                sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
+            },
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    hub.register(
+        serde_json::from_value(json!({
+            "instance_id": "codex-only",
+            "driver": "codex",
+            "account": "codex-only",
+            "account_home": "isolated",
+            "models": ["gpt-5"],
+            "config": {"transport": "app_server"},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    hub.set_chain(
+        serde_json::from_value(json!({
+            "chain": {
+                "id": "lite-plan-chain",
+                "scope": {"role": "planner"},
+                "entries": [{"instance_id": "codex-only", "model": "gpt-5"}],
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let exec = DaemonExecutor::new(
+        Some(hub),
+        Some(dir.path().to_path_buf()),
+        Arc::downgrade(&w.wf),
+        None,
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    let mut directive = plan_directive();
+    directive.exact_calls = vec![ExactCall::ProviderTurn {
+        role: Role::Planner,
+        tier: ModelTier::Frontier,
+        allowed_tools: tools(&["read_file", "search"]),
+        max_turns: None,
+    }];
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let ctx = StepContext {
+        run_id: "run-lite-codex",
+        depth: 0,
+        directive: &directive,
+        cancel: &cancel,
+    };
+    let call = directive.exact_calls[0].clone();
+    let outcome = tokio::task::block_in_place(|| exec.execute(&ctx, &call));
+    assert_eq!(
+        (outcome.status, outcome.note.as_deref()),
+        (CallStatus::Succeeded, None),
+        "Codex-only user must succeed on Lite plan directive"
+    );
+    let seen = seen_tools.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0], Some(tools(&["Read", "Grep", "Glob"])));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -893,6 +1084,165 @@ async fn held_tool_call_expired_deadline_never_auto_approves_under_sqlite_conten
     assert!(
         matches!(env_dec, ApprovalDecision::Deny { ref reason } if reason.to_ascii_lowercase().contains("secret")),
         "hard refusal must still win after deadline expiry: {env_dec:?}"
+    );
+}
+
+/// R4-P1: A slow `DECISION.AUDIT.MADE` outbox insert that crosses the 100 ms deadline MUST roll
+/// back the automated `Proceed` transaction, NEVER return `AllowOnce`, escalate/deny instead,
+/// and record commit-time `decisionMs` reflecting the full wall time (not pre-write `3` ms).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_tool_call_slow_audit_insert_rolls_back_and_never_auto_approves() {
+    use std::time::Instant;
+    use tamma_providers::driver::{ApprovalDecision, ApprovalRequest, TurnExecutionContext};
+    use tamma_providers::tool_actions::ToolSet;
+    use tamma_providers::tool_allowlist;
+
+    let w = world().await;
+    w.wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+
+    let repo = tempfile::tempdir().unwrap();
+    let repo_root = tamma_core::paths::canonicalize(repo.path()).unwrap();
+    let normal_file = repo_root.join("notes.txt");
+    std::fs::write(&normal_file, "hello\n").unwrap();
+
+    let handler = Arc::new(BrainStepApprovals {
+        step: "plan".into(),
+        role: Role::Planner,
+        in_worktree: false,
+        workflows: Arc::downgrade(&w.wf),
+        workflow: None,
+        policy: tamma_providers::approvals::ReadPolicy {
+            dial: 75,
+            worktree_edits: false,
+            ..Default::default()
+        },
+        scope: Some(repo_root.clone()),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+    });
+    let exec = TurnExecutionContext::default().with_approvals(handler);
+    let empty_allowlist: Vec<String> = vec![];
+
+    // Calibrate a deterministic SQLite recursive CTE delay (~180 ms on this CPU) for an
+    // `AFTER INSERT ON outbox` trigger matching `DECISION.AUDIT.MADE`.
+    let conn = rusqlite::Connection::open(&w.workflows_db).unwrap();
+    let t_probe = Instant::now();
+    let _: i64 = conn
+        .query_row(
+            "WITH RECURSIVE c(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM c WHERE n < 200000) \
+             SELECT count(*) FROM c",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let probe_us = t_probe.elapsed().as_micros().max(1);
+    let iters_180ms = ((200_000u128 * 180_000) / probe_us).clamp(200_000, 20_000_000) as i64;
+
+    // 1) Slow audit insert (~180 ms > 100 ms deadline) on an automated `Read`:
+    //    MUST roll back `Proceed`, return `Deny` (no inbox attached), record ZERO `proceed`
+    //    audit rows, and record `outcome == "escalate"`, `deadlineExceeded == true`,
+    //    `decisionMs >= 100`.
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER slow_audit_insert_test
+         AFTER INSERT ON outbox
+         WHEN NEW.event_type = 'DECISION.AUDIT.MADE'
+         BEGIN
+             SELECT count(*) FROM (
+                 WITH RECURSIVE c(n) AS (
+                     SELECT 0 UNION ALL SELECT n + 1 FROM c WHERE n < {iters_180ms}
+                 ) SELECT n FROM c
+             );
+         END;"
+    ))
+    .unwrap();
+
+    let read_req = ApprovalRequest {
+        request_id: "r-slow-audit-over-deadline".into(),
+        tool_name: "Read".into(),
+        input: json!({"file_path": normal_file.to_string_lossy()}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(ToolSet::Claude),
+    };
+    let dec = tool_allowlist::decide(&exec, Some(&empty_allowlist), Some(&repo_root), &read_req);
+    conn.execute_batch("DROP TRIGGER slow_audit_insert_test;")
+        .unwrap();
+
+    assert!(
+        matches!(dec, ApprovalDecision::Deny { ref reason } if reason.contains("100 ms deadline")),
+        "slow audit insert past 100 ms MUST roll back and never auto-approve: {dec:?}"
+    );
+    let audits = held_audit_payloads(&w);
+    let proceeded: Vec<_> = audits
+        .iter()
+        .filter(|a| a["outcome"] == "proceed")
+        .collect();
+    assert!(
+        proceeded.is_empty(),
+        "rolled-back automated Proceed must NEVER be committed to outbox: {proceeded:?}"
+    );
+    assert_eq!(
+        audits.len(),
+        1,
+        "expected exactly 1 escalated audit row: {audits:?}"
+    );
+    assert_eq!(audits[0]["actionKey"], "fs.read");
+    assert_eq!(audits[0]["outcome"], "escalate");
+    assert_eq!(audits[0]["deadlineExceeded"], true);
+    let recorded_ms = audits[0]["decisionMs"]
+        .as_u64()
+        .expect("decisionMs recorded");
+    assert!(
+        recorded_ms >= 100,
+        "commit-time decisionMs must include the slow audit write (>= 100 ms), got {recorded_ms}"
+    );
+
+    // 2) Slightly slow audit insert (~30 ms < 100 ms deadline):
+    //    succeeds with `AllowOnce` AND stamps commit-time `decisionMs >= 20` (proving
+    //    `decisionMs` includes the audit write on the happy path too).
+    let iters_30ms = (iters_180ms / 6).max(50_000);
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER slow_audit_insert_ok_test
+         AFTER INSERT ON outbox
+         WHEN NEW.event_type = 'DECISION.AUDIT.MADE'
+         BEGIN
+             SELECT count(*) FROM (
+                 WITH RECURSIVE c(n) AS (
+                     SELECT 0 UNION ALL SELECT n + 1 FROM c WHERE n < {iters_30ms}
+                 ) SELECT n FROM c
+             );
+         END;"
+    ))
+    .unwrap();
+    let read_req_ok = ApprovalRequest {
+        request_id: "r-slow-audit-under-deadline".into(),
+        tool_name: "Read".into(),
+        input: json!({"file_path": normal_file.to_string_lossy()}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(ToolSet::Claude),
+    };
+    let dec_ok = tool_allowlist::decide(
+        &exec,
+        Some(&empty_allowlist),
+        Some(&repo_root),
+        &read_req_ok,
+    );
+    conn.execute_batch("DROP TRIGGER slow_audit_insert_ok_test;")
+        .unwrap();
+    assert!(
+        dec_ok.is_allow(),
+        "30 ms audit write under 100 ms deadline should auto-approve: {dec_ok:?}"
+    );
+    let audits_after = held_audit_payloads(&w);
+    let last = audits_after.last().unwrap();
+    assert_eq!(last["outcome"], "proceed");
+    assert_eq!(last["deadlineExceeded"], false);
+    let ok_ms = last["decisionMs"].as_u64().unwrap();
+    assert!(
+        (15..=100).contains(&ok_ms),
+        "happy-path commit-time decisionMs should reflect the ~30 ms audit write, got {ok_ms}"
     );
 }
 

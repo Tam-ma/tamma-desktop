@@ -7321,6 +7321,10 @@ pub struct HeldToolCall<'a> {
     /// otherwise `Decision::Automated` call MUST NEVER auto-approve (escalates to the person
     /// if a workflow inbox is attached, else denies fail-closed).
     pub deadline: Option<std::time::Instant>,
+    /// Optional stable per-gate correlation key persisted on terminal `DECISION.AUDIT.MADE`
+    /// rows (`outcome: "proceed" | "refuse"`) so the caller can recover a durably committed
+    /// decision in bounded time if the worker's in-memory channel fails after `WORKER_WON`.
+    pub decision_key: Option<&'a str>,
 }
 
 /// Outcome of the orchestrator's rules-only decision on a held tool call.
@@ -7343,6 +7347,57 @@ impl Workflows {
     /// Loads one persisted workflow row by id.
     pub fn workflow_row(&self, workflow_id: &str) -> Result<WorkflowRow> {
         self.read(|c| load_workflow(c, workflow_id))
+    }
+
+    /// Reads a durably committed terminal held-tool decision (`outcome` in `"proceed"` |
+    /// `"refuse"`) from the workflow outbox by its per-gate `decision_key`, without touching
+    /// the event sink or outbox flush lock.
+    pub fn lookup_held_tool_decision(
+        &self,
+        decision_key: &str,
+    ) -> Result<Option<HeldToolDecision>> {
+        if decision_key.is_empty() {
+            return Ok(None);
+        }
+        self.read(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT payload FROM outbox WHERE event_type = ?1 ORDER BY id DESC",
+            )?;
+            let mut rows = stmt.query([crate::decision::DECISION_MADE_EVENT])?;
+            while let Some(row) = rows.next()? {
+                let raw: String = row.get(0)?;
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                    continue;
+                };
+                if val["outsideAllowlist"] != true
+                    || val["decisionKey"].as_str() != Some(decision_key)
+                {
+                    continue;
+                }
+                let decision_ms = val["decisionMs"].as_u64().unwrap_or(0);
+                let decider = match val["decider"].as_str() {
+                    Some("user") => "user",
+                    _ => "rules",
+                };
+                match val["outcome"].as_str() {
+                    Some("proceed") => {
+                        return Ok(Some(HeldToolDecision::Allow {
+                            decider,
+                            decision_ms,
+                        }));
+                    }
+                    Some("refuse") => {
+                        return Ok(Some(HeldToolDecision::Deny {
+                            decider,
+                            reason: "Denied by durable orchestrator decision.".to_owned(),
+                            decision_ms,
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(None)
+        })
     }
 
     /// Decides a pre-execution tool call held outside a step's `allowed_tools` allowlist using
@@ -7376,11 +7431,35 @@ impl Workflows {
         try_claim_commit: impl Fn() -> bool,
     ) -> Result<HeldToolDecision> {
         use crate::decision::{
-            action_entry_from_catalog, emit_decision_audit_with_extra, AbstractContext, ActionRef,
-            ChoiceId, ChoiceSet, DeciderKind, DecisionKind, DecisionModule, DecisionOutcome,
-            DecisionReason, DecisionRequest, LocalContext, ReasonCode, ALWAYS_HUMAN,
+            action_entry_from_catalog, emit_decision_audit_with_extra_keyed, AbstractContext,
+            ActionRef, ChoiceId, ChoiceSet, DeciderKind, DecisionKind, DecisionModule,
+            DecisionOutcome, DecisionReason, DecisionRequest, LocalContext, ReasonCode,
+            ALWAYS_HUMAN,
         };
         use crate::governance::shipped_catalog;
+        use crate::service::TxOutcome;
+
+        fn update_outbox_decision_ms(
+            tx: &rusqlite::Transaction<'_>,
+            event_key: uuid::Uuid,
+            decision_ms: u64,
+        ) -> Result<()> {
+            let key_str = event_key.to_string();
+            let raw: String = tx.query_row(
+                "SELECT payload FROM outbox WHERE event_key = ?1",
+                [&key_str],
+                |r| r.get(0),
+            )?;
+            let mut payload: serde_json::Value = serde_json::from_str(&raw)?;
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("decisionMs".to_owned(), json!(decision_ms));
+            }
+            tx.execute(
+                "UPDATE outbox SET payload = ?1 WHERE event_key = ?2",
+                params![serde_json::to_string(&payload)?, &key_str],
+            )?;
+            Ok(())
+        }
 
         let started = call.started_at.unwrap_or_else(std::time::Instant::now);
         if cancelled() {
@@ -7403,8 +7482,9 @@ impl Workflows {
             .unwrap_or("standalone")
             .to_owned();
 
-        // Single atomic transaction: evaluate rules, measure `decisionMs`, record
-        // `DECISION.AUDIT.MADE`, and (only when escalating) open the existing action gate.
+        // Single atomic transaction: evaluate rules, emit `DECISION.AUDIT.MADE`, verify the
+        // 100 ms deadline AFTER audit prep & write, stamp commit-time `decisionMs`, and
+        // roll back any automated `Proceed` that crossed the deadline so it escalates/denies.
         enum RulesStep {
             Allow(u64),
             Deny {
@@ -7417,262 +7497,343 @@ impl Workflows {
             },
         }
 
-        let step_result = self.tx(|tx| {
-            if let Some(wf) = workflow {
-                let current = load_workflow(tx, &wf.workflow_id)?;
-                if current.status != "running" || current.generation != wf.generation {
-                    return Ok(RulesStep::Deny {
-                        reason: "This run is no longer active.".to_owned(),
-                        decision_ms: u64::try_from(started.elapsed().as_millis())
-                            .unwrap_or(u64::MAX),
-                    });
-                }
-            }
+        enum RulesRollback {
+            DeadlineExpired,
+            CancelledOrTimedOut(u64),
+        }
 
-            let resolved = match call.level {
-                None => crate::policy::decide(tx, call.action_key)?,
-                Some(lvl) => crate::policy::decide_at_level(tx, call.action_key, lvl)?,
-            };
-            let policy = crate::policy::load_policy(tx)?;
-            let (mut entry, category, traits) = action_entry_from_catalog(
-                shipped_catalog(),
-                &policy,
-                call.action_key,
-                resolved.dial,
-            );
-            if call.level.is_some() {
-                entry.level = Some(resolved.min_autonomy);
-            }
-            if call.hard_refusal.is_some() || call.role_denied.is_some() {
-                entry.refused = true;
-                entry.force_reason = Some(DecisionReason::new(ReasonCode::PolicyDisabled));
-            }
-            let effective_level = entry.level.unwrap_or(ALWAYS_HUMAN);
-            let mut abstract_view = AbstractContext::new(&entry.action_id, category, effective_level);
-            abstract_view.traits = traits;
-            abstract_view.stage = Some(tamma_decide::StageKind::classify(call.step));
-            let decision_req = DecisionRequest {
-                project_id: project_id.clone(),
-                run_id: run_id.clone(),
-                kind: DecisionKind::ToolApproval,
-                action: ActionRef::from_entry(entry),
-                concrete: LocalContext {
-                    subject_id: Some(call.step.to_owned()),
-                    baseline_choice: Some(ChoiceId::allow_once()),
-                    baseline_reason: Some(DecisionReason::within_dial(resolved.dial)),
-                    ..Default::default()
-                },
-                abstract_view,
-                choices: ChoiceSet::for_kind(DecisionKind::ToolApproval),
-            };
-            let (_decision, mut audit) =
-                DecisionModule::with_rules(resolved.dial).decide_with_audit(&decision_req);
-            let deadline_exceeded = call
-                .deadline
-                .is_some_and(|d| std::time::Instant::now() > d);
-            // Effective rules decision: hard refusals, role denials, and policy `Denied` always
-            // win; if the 100 ms deadline expired before committing, NEVER auto-approve —
-            // downgrade `Automated` to `Human` (escalate to inbox if present, else fail closed).
-            let effective_decision = if call.hard_refusal.is_some() || call.role_denied.is_some() {
-                Decision::Denied
-            } else if resolved.decision == Decision::Automated && deadline_exceeded {
-                Decision::Human
-            } else {
-                resolved.decision
-            };
-
-            let decision_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            if call.hard_refusal.is_some() || call.role_denied.is_some() {
-                audit.decider = DeciderKind::Rules;
-                audit.escalate = false;
-                audit.outcome = DecisionOutcome::Refuse;
-                audit.choice = Some(ChoiceId::deny());
-            } else {
-                match effective_decision {
-                    Decision::Automated => {
-                        // Coordinate automated approvals through the exact same atomic terminal
-                        // claim as escalated approvals so a timed-out caller and the audit log
-                        // can NEVER disagree.
-                        if cancelled() || !try_claim_commit() {
-                            return Ok(RulesStep::Deny {
-                                reason: "approval timed out or step cancelled".to_owned(),
-                                decision_ms,
-                            });
+        let run_rules_tx =
+            |forced_deadline_exceeded: bool| -> Result<TxOutcome<RulesStep, RulesRollback>> {
+                self.tx_commit_or_rollback_deferred_flush(|tx| {
+                    if let Some(wf) = workflow {
+                        let current = load_workflow(tx, &wf.workflow_id)?;
+                        if current.status != "running" || current.generation != wf.generation {
+                            return Ok(TxOutcome::Commit(RulesStep::Deny {
+                                reason: "This run is no longer active.".to_owned(),
+                                decision_ms: u64::try_from(started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
+                            }));
                         }
-                        audit.decider = DeciderKind::Rules;
-                        audit.escalate = false;
-                        audit.outcome = DecisionOutcome::Proceed;
-                        audit.choice = Some(ChoiceId::allow_once());
                     }
-                    Decision::Denied => {
+
+                    let resolved = match call.level {
+                        None => crate::policy::decide(tx, call.action_key)?,
+                        Some(lvl) => crate::policy::decide_at_level(tx, call.action_key, lvl)?,
+                    };
+                    let policy = crate::policy::load_policy(tx)?;
+                    let (mut entry, category, traits) = action_entry_from_catalog(
+                        shipped_catalog(),
+                        &policy,
+                        call.action_key,
+                        resolved.dial,
+                    );
+                    if call.level.is_some() {
+                        entry.level = Some(resolved.min_autonomy);
+                    }
+                    if call.hard_refusal.is_some() || call.role_denied.is_some() {
+                        entry.refused = true;
+                        entry.force_reason = Some(DecisionReason::new(ReasonCode::PolicyDisabled));
+                    }
+                    let effective_level = entry.level.unwrap_or(ALWAYS_HUMAN);
+                    let mut abstract_view =
+                        AbstractContext::new(&entry.action_id, category, effective_level);
+                    abstract_view.traits = traits;
+                    abstract_view.stage = Some(tamma_decide::StageKind::classify(call.step));
+                    let decision_req = DecisionRequest {
+                        project_id: project_id.clone(),
+                        run_id: run_id.clone(),
+                        kind: DecisionKind::ToolApproval,
+                        action: ActionRef::from_entry(entry),
+                        concrete: LocalContext {
+                            subject_id: Some(call.step.to_owned()),
+                            baseline_choice: Some(ChoiceId::allow_once()),
+                            baseline_reason: Some(DecisionReason::within_dial(resolved.dial)),
+                            ..Default::default()
+                        },
+                        abstract_view,
+                        choices: ChoiceSet::for_kind(DecisionKind::ToolApproval),
+                    };
+                    let (_decision, mut audit) =
+                        DecisionModule::with_rules(resolved.dial).decide_with_audit(&decision_req);
+                    let deadline_exceeded = forced_deadline_exceeded
+                        || call.deadline.is_some_and(|d| std::time::Instant::now() > d);
+                    // Effective rules decision: hard refusals, role denials, and policy `Denied`
+                    // always win; if the 100 ms deadline expired before committing, NEVER
+                    // auto-approve — downgrade `Automated` to `Human` (escalate to inbox if present,
+                    // else fail closed).
+                    let effective_decision =
+                        if call.hard_refusal.is_some() || call.role_denied.is_some() {
+                            Decision::Denied
+                        } else if resolved.decision == Decision::Automated && deadline_exceeded {
+                            Decision::Human
+                        } else {
+                            resolved.decision
+                        };
+
+                    if call.hard_refusal.is_some() || call.role_denied.is_some() {
                         audit.decider = DeciderKind::Rules;
                         audit.escalate = false;
                         audit.outcome = DecisionOutcome::Refuse;
                         audit.choice = Some(ChoiceId::deny());
-                    }
-                    Decision::Human => {
-                        audit.decider = DeciderKind::Rules;
-                        audit.escalate = true;
-                        audit.outcome = DecisionOutcome::Escalate;
-                        audit.choice = None;
-                    }
-                }
-            }
-
-            emit_decision_audit_with_extra(
-                tx,
-                &audit,
-                &[
-                    ("step", json!(call.step)),
-                    ("toolCall", json!(call.tool_call)),
-                    ("actionKey", json!(call.action_key)),
-                    ("decisionMs", json!(decision_ms)),
-                    ("outsideAllowlist", json!(true)),
-                    ("deadlineExceeded", json!(deadline_exceeded)),
-                ],
-            )?;
-
-            if let Some(reason) = call.hard_refusal.or(call.role_denied) {
-                return Ok(RulesStep::Deny {
-                    reason: reason.to_owned(),
-                    decision_ms,
-                });
-            }
-
-            match effective_decision {
-                Decision::Automated => Ok(RulesStep::Allow(decision_ms)),
-                Decision::Denied => Ok(RulesStep::Deny {
-                    reason: format!(
-                        "Orchestrator denied '{}' ({}): disabled by project policy. \
-                         Continue without using it.",
-                        call.tool_call, call.action_key,
-                    ),
-                    decision_ms,
-                }),
-                Decision::Human => {
-                    let Some(wf) = workflow else {
-                        let reason = if deadline_exceeded {
-                            format!(
-                                "Orchestrator denied '{}' ({}): rules decision exceeded 100 ms \
-                                 deadline ({decision_ms} ms) and no workflow inbox is attached to \
-                                 ask the person. Continue without using it.",
-                                call.tool_call, call.action_key,
-                            )
-                        } else {
-                            format!(
-                                "Orchestrator denied '{}' ({}): action level {} exceeds automation \
-                                 dial {} and no workflow inbox is attached to ask the person. \
-                                 Continue without using it.",
-                                call.tool_call, call.action_key, resolved.min_autonomy, resolved.dial,
-                            )
-                        };
-                        return Ok(RulesStep::Deny {
-                            reason,
-                            decision_ms,
-                        });
-                    };
-                    let revision = format!("g{}", wf.generation);
-                    let gate = Gate {
-                        workflow_id: &wf.workflow_id,
-                        generation: wf.generation,
-                        gate: "action",
-                        subject_id: &stage_id,
-                        subject_revision: &revision,
-                        attempt: 0,
-                    };
-                    let mut subject_val = json!({
-                        "kind": "action",
-                        "id": stage_id,
-                        "action_key": call.action_key,
-                        "step": call.step,
-                        "tool_call": call.tool_call,
-                        "outside_allowlist": true,
-                    });
-                    if let Some(card) = &call.card {
-                        subject_val[crate::tasks::LOCAL_SUMMARY] = json!(card.local);
-                        if let Some(cmd) = card.command_shared.filter(|s| !s.is_empty()) {
-                            subject_val["command"] = json!(cmd);
-                        }
-                        if card.command_shared_truncated > 0 {
-                            subject_val["command_truncated"] = json!(card.command_shared_truncated);
-                        }
-                        if let Some(cmd) = card.command_local.filter(|s| !s.is_empty()) {
-                            subject_val[crate::tasks::LOCAL_COMMAND] = json!(cmd);
-                        }
-                        if card.command_local_truncated > 0 {
-                            subject_val[crate::tasks::LOCAL_COMMAND_TRUNCATED] =
-                                json!(card.command_local_truncated);
-                        }
-                    }
-                    let summary_text = call
-                        .card
-                        .as_ref()
-                        .map(|c| c.shared.to_owned())
-                        .unwrap_or_else(|| {
-                            format!(
-                                "Step '{}' requested '{}' ({}) outside its allowed tools.",
-                                call.step, call.tool_call, call.action_key,
-                            )
-                        });
-                    let (bm, _fresh) = open_bookmark(
-                        tx,
-                        &gate,
-                        &json!({
-                            "action_key": call.action_key,
-                            "stage_id": stage_id,
-                            "step": call.step,
-                            "tool_call": call.tool_call,
-                            "outside_allowlist": true,
-                        }),
-                        "action-approval/v1",
-                        &now,
-                    )?;
-                    if bm.is_open() {
-                        create_task(
-                            tx,
-                            &bm.bookmark_id,
-                            &NewTask {
-                                kind: "action",
-                                workflow_id: wf.workflow_id.clone(),
-                                issue_id: wf.issue_id.clone(),
-                                project_id: wf.project_id.clone(),
-                                title: call.title.to_owned(),
-                                summary: summary_text,
-                                subject: subject_val,
-                                action_key: call.action_key.to_owned(),
-                                reason: "Your approval is required.".into(),
-                                always_escalate: resolved.always_escalate,
-                            },
-                            &now,
-                        )?;
-                        Ok(RulesStep::Wait {
-                            bookmark_id: bm.bookmark_id,
-                            decision_ms,
-                        })
-                    } else if bm
-                        .response
-                        .as_ref()
-                        .is_some_and(|r| r["decision"] == "accept")
-                    {
-                        if cancelled() || !try_claim_commit() {
-                            return Ok(RulesStep::Deny {
-                                reason: "approval timed out or step cancelled".to_owned(),
-                                decision_ms,
-                            });
-                        }
-                        Ok(RulesStep::Allow(decision_ms))
                     } else {
-                        Ok(RulesStep::Deny {
-                            reason: format!(
-                                "Denied for '{}' ({}). Continue without using it.",
-                                call.tool_call, call.action_key,
-                            ),
-                            decision_ms,
-                        })
+                        match effective_decision {
+                            Decision::Automated => {
+                                audit.decider = DeciderKind::Rules;
+                                audit.escalate = false;
+                                audit.outcome = DecisionOutcome::Proceed;
+                                audit.choice = Some(ChoiceId::allow_once());
+                            }
+                            Decision::Denied => {
+                                audit.decider = DeciderKind::Rules;
+                                audit.escalate = false;
+                                audit.outcome = DecisionOutcome::Refuse;
+                                audit.choice = Some(ChoiceId::deny());
+                            }
+                            Decision::Human => {
+                                audit.decider = DeciderKind::Rules;
+                                audit.escalate = true;
+                                audit.outcome = DecisionOutcome::Escalate;
+                                audit.choice = None;
+                            }
+                        }
+                    }
+
+                    let initial_decision_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let mut extra = vec![
+                        ("step", json!(call.step)),
+                        ("toolCall", json!(call.tool_call)),
+                        ("actionKey", json!(call.action_key)),
+                        ("decisionMs", json!(initial_decision_ms)),
+                        ("outsideAllowlist", json!(true)),
+                        ("deadlineExceeded", json!(deadline_exceeded)),
+                    ];
+                    if matches!(
+                        audit.outcome,
+                        DecisionOutcome::Proceed | DecisionOutcome::Refuse
+                    ) {
+                        if let Some(k) = call.decision_key {
+                            extra.push(("decisionKey", json!(k)));
+                        }
+                    }
+
+                    let event_key = emit_decision_audit_with_extra_keyed(tx, &audit, &extra)?;
+
+                    // Measure commit-time `decisionMs` AFTER audit prep and insert, and enforce the
+                    // 100 ms deadline over the whole terminal transaction.
+                    let mut commit_decision_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+                    if call.hard_refusal.is_none()
+                        && call.role_denied.is_none()
+                        && effective_decision == Decision::Automated
+                    {
+                        if call.deadline.is_some_and(|d| std::time::Instant::now() > d) {
+                            return Ok(TxOutcome::Rollback(RulesRollback::DeadlineExpired));
+                        }
+                        if commit_decision_ms != initial_decision_ms {
+                            update_outbox_decision_ms(tx, event_key, commit_decision_ms)?;
+                            commit_decision_ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        }
+                        if call.deadline.is_some_and(|d| std::time::Instant::now() > d) {
+                            return Ok(TxOutcome::Rollback(RulesRollback::DeadlineExpired));
+                        }
+                        // Coordinate automated approvals through the exact same atomic terminal claim
+                        // as escalated approvals right before `tx.commit()` so a timed-out caller and
+                        // the durable audit log can NEVER disagree.
+                        if cancelled() || !try_claim_commit() {
+                            return Ok(TxOutcome::Rollback(RulesRollback::CancelledOrTimedOut(
+                                commit_decision_ms,
+                            )));
+                        }
+                        return Ok(TxOutcome::Commit(RulesStep::Allow(commit_decision_ms)));
+                    }
+
+                    if let Some(reason) = call.hard_refusal.or(call.role_denied) {
+                        if commit_decision_ms != initial_decision_ms {
+                            update_outbox_decision_ms(tx, event_key, commit_decision_ms)?;
+                        }
+                        return Ok(TxOutcome::Commit(RulesStep::Deny {
+                            reason: reason.to_owned(),
+                            decision_ms: commit_decision_ms,
+                        }));
+                    }
+
+                    match effective_decision {
+                        Decision::Automated => unreachable!("handled above"),
+                        Decision::Denied => {
+                            if commit_decision_ms != initial_decision_ms {
+                                update_outbox_decision_ms(tx, event_key, commit_decision_ms)?;
+                            }
+                            Ok(TxOutcome::Commit(RulesStep::Deny {
+                                reason: format!(
+                                    "Orchestrator denied '{}' ({}): disabled by project policy. \
+                                 Continue without using it.",
+                                    call.tool_call, call.action_key,
+                                ),
+                                decision_ms: commit_decision_ms,
+                            }))
+                        }
+                        Decision::Human => {
+                            let Some(wf) = workflow else {
+                                if commit_decision_ms != initial_decision_ms {
+                                    update_outbox_decision_ms(tx, event_key, commit_decision_ms)?;
+                                }
+                                let reason = if deadline_exceeded {
+                                    format!(
+                                    "Orchestrator denied '{}' ({}): rules decision exceeded 100 ms \
+                                     deadline ({commit_decision_ms} ms) and no workflow inbox is \
+                                     attached to ask the person. Continue without using it.",
+                                    call.tool_call, call.action_key,
+                                )
+                                } else {
+                                    format!(
+                                        "Orchestrator denied '{}' ({}): action level {} exceeds \
+                                     automation dial {} and no workflow inbox is attached to ask \
+                                     the person. Continue without using it.",
+                                        call.tool_call,
+                                        call.action_key,
+                                        resolved.min_autonomy,
+                                        resolved.dial,
+                                    )
+                                };
+                                return Ok(TxOutcome::Commit(RulesStep::Deny {
+                                    reason,
+                                    decision_ms: commit_decision_ms,
+                                }));
+                            };
+                            let revision = format!("g{}", wf.generation);
+                            let gate = Gate {
+                                workflow_id: &wf.workflow_id,
+                                generation: wf.generation,
+                                gate: "action",
+                                subject_id: &stage_id,
+                                subject_revision: &revision,
+                                attempt: 0,
+                            };
+                            let mut subject_val = json!({
+                                "kind": "action",
+                                "id": stage_id,
+                                "action_key": call.action_key,
+                                "step": call.step,
+                                "tool_call": call.tool_call,
+                                "outside_allowlist": true,
+                            });
+                            if let Some(card) = &call.card {
+                                subject_val[crate::tasks::LOCAL_SUMMARY] = json!(card.local);
+                                if let Some(cmd) = card.command_shared.filter(|s| !s.is_empty()) {
+                                    subject_val["command"] = json!(cmd);
+                                }
+                                if card.command_shared_truncated > 0 {
+                                    subject_val["command_truncated"] =
+                                        json!(card.command_shared_truncated);
+                                }
+                                if let Some(cmd) = card.command_local.filter(|s| !s.is_empty()) {
+                                    subject_val[crate::tasks::LOCAL_COMMAND] = json!(cmd);
+                                }
+                                if card.command_local_truncated > 0 {
+                                    subject_val[crate::tasks::LOCAL_COMMAND_TRUNCATED] =
+                                        json!(card.command_local_truncated);
+                                }
+                            }
+                            let summary_text = call
+                                .card
+                                .as_ref()
+                                .map(|c| c.shared.to_owned())
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "Step '{}' requested '{}' ({}) outside its allowed tools.",
+                                        call.step, call.tool_call, call.action_key,
+                                    )
+                                });
+                            let (bm, _fresh) = open_bookmark(
+                                tx,
+                                &gate,
+                                &json!({
+                                    "action_key": call.action_key,
+                                    "stage_id": stage_id,
+                                    "step": call.step,
+                                    "tool_call": call.tool_call,
+                                    "outside_allowlist": true,
+                                }),
+                                "action-approval/v1",
+                                &now,
+                            )?;
+                            let final_decision_ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            if final_decision_ms != initial_decision_ms {
+                                update_outbox_decision_ms(tx, event_key, final_decision_ms)?;
+                            }
+                            if bm.is_open() {
+                                create_task(
+                                    tx,
+                                    &bm.bookmark_id,
+                                    &NewTask {
+                                        kind: "action",
+                                        workflow_id: wf.workflow_id.clone(),
+                                        issue_id: wf.issue_id.clone(),
+                                        project_id: wf.project_id.clone(),
+                                        title: call.title.to_owned(),
+                                        summary: summary_text,
+                                        subject: subject_val,
+                                        action_key: call.action_key.to_owned(),
+                                        reason: "Your approval is required.".into(),
+                                        always_escalate: resolved.always_escalate,
+                                    },
+                                    &now,
+                                )?;
+                                Ok(TxOutcome::Commit(RulesStep::Wait {
+                                    bookmark_id: bm.bookmark_id,
+                                    decision_ms: final_decision_ms,
+                                }))
+                            } else if bm
+                                .response
+                                .as_ref()
+                                .is_some_and(|r| r["decision"] == "accept")
+                            {
+                                if cancelled() || !try_claim_commit() {
+                                    return Ok(TxOutcome::Rollback(
+                                        RulesRollback::CancelledOrTimedOut(final_decision_ms),
+                                    ));
+                                }
+                                Ok(TxOutcome::Commit(RulesStep::Allow(final_decision_ms)))
+                            } else {
+                                Ok(TxOutcome::Commit(RulesStep::Deny {
+                                    reason: format!(
+                                        "Denied for '{}' ({}). Continue without using it.",
+                                        call.tool_call, call.action_key,
+                                    ),
+                                    decision_ms: final_decision_ms,
+                                }))
+                            }
+                        }
+                    }
+                })
+            };
+
+        let step_result = match run_rules_tx(false)? {
+            TxOutcome::Commit(step) => step,
+            TxOutcome::Rollback(RulesRollback::DeadlineExpired) => match run_rules_tx(true)? {
+                TxOutcome::Commit(step) => step,
+                TxOutcome::Rollback(RulesRollback::CancelledOrTimedOut(decision_ms)) => {
+                    RulesStep::Deny {
+                        reason: "approval timed out or step cancelled".to_owned(),
+                        decision_ms,
                     }
                 }
+                TxOutcome::Rollback(RulesRollback::DeadlineExpired) => RulesStep::Deny {
+                    reason: "Orchestrator denied call after rules deadline expired.".to_owned(),
+                    decision_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                },
+            },
+            TxOutcome::Rollback(RulesRollback::CancelledOrTimedOut(decision_ms)) => {
+                RulesStep::Deny {
+                    reason: "approval timed out or step cancelled".to_owned(),
+                    decision_ms,
+                }
             }
-        })?;
+        };
 
         match step_result {
             RulesStep::Allow(decision_ms) => Ok(HeldToolDecision::Allow {
@@ -7701,6 +7862,8 @@ impl Workflows {
                 }
                 // Single atomic terminal-state transaction: re-check cancellation, commit-claim
                 // gate, workflow generation/status, bookmark response, and live policy together.
+                // Uses deferred outbox flush so the committed decision returns to the caller
+                // immediately without waiting on event-sink delivery.
                 let now = self.now();
                 let wf_ref = workflow;
                 enum Terminal {
@@ -7709,7 +7872,7 @@ impl Workflows {
                     Allow,
                     Deny(String),
                 }
-                let term = self.tx(|tx| {
+                let term = match self.tx_commit_or_rollback_deferred_flush(|tx| {
                     let bm = get_bookmark(tx, &bookmark_id)?;
                     if cancelled() {
                         if bm.as_ref().is_some_and(|b| b.is_open()) {
@@ -7724,14 +7887,17 @@ impl Workflows {
                                 &now,
                             )?;
                             crate::tasks::cancel_task_for_bookmark(tx, &bookmark_id, &now)?;
+                            return Ok(TxOutcome::Commit(Terminal::TimedOut));
                         }
-                        return Ok(Terminal::TimedOut);
+                        return Ok(TxOutcome::Rollback(Terminal::TimedOut));
                     }
                     let Some(b) = bm else {
-                        return Ok(Terminal::Deny("Approval request was closed.".to_owned()));
+                        return Ok(TxOutcome::Rollback(Terminal::Deny(
+                            "Approval request was closed.".to_owned(),
+                        )));
                     };
                     if b.is_open() {
-                        return Ok(Terminal::StillOpen);
+                        return Ok(TxOutcome::Rollback(Terminal::StillOpen));
                     }
                     let gen_ok = match wf_ref {
                         Some(expected) => load_workflow(tx, &expected.workflow_id)
@@ -7750,10 +7916,6 @@ impl Workflows {
                             .as_ref()
                             .is_some_and(|r| r["decision"] == "accept")
                         && resolved.decision != Decision::Denied;
-                    // Claim atomic winner INSIDE the transaction before recording `Proceed`.
-                    if cancelled() || !try_claim_commit() {
-                        return Ok(Terminal::TimedOut);
-                    }
                     let policy = crate::policy::load_policy(tx)?;
                     let (mut entry, category, traits) = action_entry_from_catalog(
                         shipped_catalog(),
@@ -7795,26 +7957,33 @@ impl Workflows {
                     } else {
                         ChoiceId::deny()
                     });
-                    emit_decision_audit_with_extra(
-                        tx,
-                        &audit,
-                        &[
-                            ("step", json!(call.step)),
-                            ("toolCall", json!(call.tool_call)),
-                            ("actionKey", json!(call.action_key)),
-                            ("decisionMs", json!(decision_ms)),
-                            ("outsideAllowlist", json!(true)),
-                        ],
-                    )?;
+                    let mut extra = vec![
+                        ("step", json!(call.step)),
+                        ("toolCall", json!(call.tool_call)),
+                        ("actionKey", json!(call.action_key)),
+                        ("decisionMs", json!(decision_ms)),
+                        ("outsideAllowlist", json!(true)),
+                    ];
+                    if let Some(k) = call.decision_key {
+                        extra.push(("decisionKey", json!(k)));
+                    }
+                    emit_decision_audit_with_extra_keyed(tx, &audit, &extra)?;
+                    // Claim atomic winner INSIDE the transaction right before `tx.commit()`; if
+                    // the caller already timed out, roll back so `Proceed` is never committed.
+                    if cancelled() || !try_claim_commit() {
+                        return Ok(TxOutcome::Rollback(Terminal::TimedOut));
+                    }
                     if want_accept {
-                        Ok(Terminal::Allow)
+                        Ok(TxOutcome::Commit(Terminal::Allow))
                     } else {
-                        Ok(Terminal::Deny(format!(
+                        Ok(TxOutcome::Commit(Terminal::Deny(format!(
                             "Denied by the person for '{}' ({}). Continue without using it.",
                             call.tool_call, call.action_key,
-                        )))
+                        ))))
                     }
-                })?;
+                })? {
+                    TxOutcome::Commit(t) | TxOutcome::Rollback(t) => t,
+                };
                 match term {
                     Terminal::StillOpen => {
                         std::thread::sleep(std::time::Duration::from_millis(15));

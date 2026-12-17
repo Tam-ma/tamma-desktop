@@ -2007,7 +2007,42 @@ fn codex_exec_fails_closed_while_app_server_advertises_allowlist_enforcement() {
 
 #[test]
 fn acp_advertises_allowlist_enforcement_and_rejects_malformed_restrictions() {
-    let f = fixture("antigravity", json!({}));
+    let mut f = fixture("antigravity", json!({}));
+    // Install a verified native `agy` stub under `$HOME/.local/bin/agy` on PATH so production
+    // binary verification succeeds without relying on an unresolved bare default.
+    let bin_dir = f.root.join(".local").join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let agy_bin = bin_dir.join("agy");
+    #[cfg(target_os = "macos")]
+    let magic: &[u8] = &[0xCF, 0xFA, 0xED, 0xFE, 0, 0, 0, 0];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let magic: &[u8] = &[0x7F, b'E', b'L', b'F', 0, 0, 0, 0];
+    #[cfg(windows)]
+    let magic: &[u8] = &[b'M', b'Z', 0, 0, 0, 0, 0, 0];
+    std::fs::write(&agy_bin, magic).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&agy_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&agy_bin, perms).unwrap();
+    }
+    let layout = tamma_providers::profiles::ProfileLayout::new(f.root.join("providers")).unwrap();
+    let profile = layout
+        .ensure(&f.ctx.instance.instance_id, &f.ctx.instance.driver)
+        .unwrap();
+    f.ctx.env = tamma_providers::launch_env::LaunchEnv::build(
+        &f.ctx.instance,
+        &profile,
+        &[
+            (
+                "PATH".into(),
+                format!("{}:/usr/bin:/bin", bin_dir.display()),
+            ),
+            ("HOME".into(), f.root.to_string_lossy().into_owned()),
+        ],
+        None,
+    );
     let launcher = MockLauncher::with(Vec::new());
     let driver = acp(DriverKind::Antigravity, &launcher);
     let caps = driver.capabilities(&f.ctx);

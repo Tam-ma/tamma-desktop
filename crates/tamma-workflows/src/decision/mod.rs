@@ -56,6 +56,16 @@ pub fn emit_decision_audit_with_extra(
     audit: &AuditEvent,
     extra: &[(&str, serde_json::Value)],
 ) -> Result<()> {
+    emit_decision_audit_with_extra_keyed(tx, audit, extra).map(drop)
+}
+
+/// Like [`emit_decision_audit_with_extra`], returning the outbox `event_key` UUID written inside
+/// the caller's active transaction so the caller can stamp commit-time `decisionMs` before commit.
+pub fn emit_decision_audit_with_extra_keyed(
+    tx: &Connection,
+    audit: &AuditEvent,
+    extra: &[(&str, serde_json::Value)],
+) -> Result<uuid::Uuid> {
     let mut payload = audit.to_payload();
     if let Some(obj) = payload.as_object_mut() {
         for (k, v) in extra {
@@ -66,7 +76,7 @@ pub fn emit_decision_audit_with_extra(
         .tag("projectId", &audit.project_id)
         .tag("workflowId", &audit.run_id)
         .tag("decisionId", &audit.audit_id)
-        .emit(tx)
+        .emit_keyed(tx)
 }
 
 /// Converts a catalog + policy lookup into an [`ActionEntry`], [`ActionCategory`], and v2 traits.

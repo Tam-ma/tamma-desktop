@@ -784,7 +784,29 @@ fn is_verified_installed_binary(
         .or_else(|| ctx.env.get("USERPROFILE"))
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    if !is_in_trusted_install_dir(path, home.as_deref()) {
+    // Both the configured path AND the canonical target must live inside approved install
+    // directories (preventing a symlink inside `~/.kimi-code/bin/kimi` pointing at an arbitrary
+    // native binary outside trusted install layouts).
+    if !is_in_trusted_install_dir(path, home.as_deref())
+        || !is_in_trusted_install_dir(&canon, home.as_deref())
+    {
+        return false;
+    }
+    // The canonical target filename must also match the agent (unless it is an official
+    // `node_modules/<allow_npm_pkg>/` shim already verified above), preventing symlinks to
+    // unrelated system binaries like `/usr/bin/true`.
+    let canon_name = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let canon_is_npm_pkg = allow_npm_pkg.is_some_and(|pkg| {
+        canon
+            .to_string_lossy()
+            .replace('\\', "/")
+            .contains(&format!("/node_modules/{pkg}/"))
+    });
+    if !expected_names.contains(&canon_name.as_str()) && !canon_is_npm_pkg {
         return false;
     }
     let env_pairs: Vec<(String, String)> = ctx
@@ -804,7 +826,8 @@ fn is_verified_installed_binary(
 impl AcpDriver {
     /// Whether this ACP agent is in the verified pre-execution permission-gating allowlist AND
     /// uses its standard, uncustomized launch configuration bound to a verified installation
-    /// (rejecting shell wrappers, custom binaries, or custom args).
+    /// (rejecting shell wrappers, symlinks to unrelated targets, custom binaries, custom args,
+    /// and unresolved production defaults).
     fn is_verified_allowlist_agent(&self, ctx: &DriverContext) -> bool {
         let cfg = &ctx.instance.config;
         match &self.kind {
@@ -825,19 +848,16 @@ impl AcpDriver {
                     None => {
                         let resolved = super::antigravity_layout::program(ctx);
                         let p = Path::new(&resolved);
-                        if p.is_absolute() {
-                            is_verified_installed_binary(
+                        // Unresolved bare default (`antigravity-acp`) fails closed: production
+                        // must prove a verified installed executable on disk.
+                        p.is_absolute()
+                            && is_verified_installed_binary(
                                 p,
                                 &["agy", "agy.exe", "antigravity-acp", "antigravity-acp.exe"],
                                 &["agy", "antigravity-acp"],
                                 ctx,
                                 None,
                             )
-                        } else {
-                            // Unresolved default ("antigravity-acp") with no custom binary/args
-                            // (e.g. unit test harness without an installed `agy` binary).
-                            true
-                        }
                     }
                 }
             }

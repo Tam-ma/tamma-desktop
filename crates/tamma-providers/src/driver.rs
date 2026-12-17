@@ -1233,10 +1233,20 @@ impl<F: Fn(TurnEvent) + Send + Sync> TurnEventSink for FnSink<F> {
 /// Decides tool approvals for a session.
 /// Atomic single-winner gate coordinating the caller's `approval_timeout` and a held-call
 /// decision worker so a timeout and a person acceptance can never disagree.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ApprovalGate {
     /// 0 = pending, 1 = worker claimed commit, 2 = caller timed out.
     state: std::sync::atomic::AtomicU8,
+    /// Stable per-decision correlation key persisted on the terminal `DECISION.AUDIT.MADE` row
+    /// so the caller can recover the committed decision in bounded time if the worker's channel
+    /// send fails or stalls after claiming `WORKER_WON`.
+    decision_key: String,
+}
+
+impl Default for ApprovalGate {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ApprovalGate {
@@ -1247,7 +1257,13 @@ impl ApprovalGate {
     pub fn new() -> Self {
         Self {
             state: std::sync::atomic::AtomicU8::new(Self::PENDING),
+            decision_key: uuid::Uuid::new_v4().to_string(),
         }
+    }
+
+    /// Stable per-gate correlation key recorded on the terminal durable decision audit event.
+    pub fn decision_key(&self) -> &str {
+        &self.decision_key
     }
 
     pub fn is_timed_out(&self) -> bool {
@@ -1339,6 +1355,20 @@ pub trait ApprovalHandler: Send + Sync {
     ) -> (ApprovalDecision, bool) {
         self.decide_outside_allowlist(req, violation, gate)
     }
+
+    /// Bounded durable recovery invoked when the decision worker already claimed `WORKER_WON`
+    /// inside its commit transaction, yet did not deliver its return value over the in-memory
+    /// channel within `worker_commit_grace` (e.g. thread panic, drop, or post-commit stall).
+    ///
+    /// Workflow-backed handlers read the committed terminal `DECISION.AUDIT.MADE` row keyed by
+    /// `gate.decision_key()` so caller and durable audit log agree without blocking indefinitely.
+    fn recover_committed_decision(
+        &self,
+        _req: &ApprovalRequest,
+        _gate: &ApprovalGate,
+    ) -> Option<(ApprovalDecision, bool)> {
+        None
+    }
 }
 
 /// A file read, search or listing by its tool alone (its arguments unread). Only a tool the
@@ -1403,6 +1433,11 @@ impl TurnControl {
 
 /// Default bound on how long a turn waits for an approval decision before denying.
 pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Default bounded grace window for receiving a worker's in-memory result after the worker
+/// already claimed `WORKER_WON` inside its commit transaction, before falling back to bounded
+/// durable recovery from SQLite.
+pub const DEFAULT_WORKER_COMMIT_GRACE: Duration = Duration::from_secs(2);
 
 /// The most person-wait time one turn's time limit leaves out. A turn's hard wall-clock
 /// ceiling is its time limit plus this (30 min + 2 h with the drivers' defaults), so a turn
@@ -1547,6 +1582,9 @@ pub struct TurnExecutionContext {
     steer: Option<Mutex<mpsc::Receiver<String>>>,
     durable_steer: Option<Box<dyn Fn() -> Option<String> + Send + Sync>>,
     pub approval_timeout: Duration,
+    /// Bounded grace window after a decision worker claims `WORKER_WON` before recovering the
+    /// committed decision from durable storage (never blocks indefinitely).
+    pub worker_commit_grace: Duration,
     /// The turn's time waiting for a person, which its time limit leaves out (capped).
     person_wait: Arc<PersonWaitClock>,
     /// Per-turn verified OS sandbox controller shared with the approval evaluator.
@@ -1816,6 +1854,7 @@ impl TurnExecutionContext {
             steer: None,
             durable_steer: None,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
+            worker_commit_grace: DEFAULT_WORKER_COMMIT_GRACE,
             person_wait: Arc::default(),
             sandbox: Arc::default(),
             agent_anchor: crate::run_ports::TurnAnchorSlot::new(),
@@ -1823,6 +1862,11 @@ impl TurnExecutionContext {
             claude_config_dir: Arc::default(),
             cli: Arc::default(),
         }
+    }
+
+    pub fn with_worker_commit_grace(mut self, grace: Duration) -> Self {
+        self.worker_commit_grace = grace;
+        self
     }
 
     pub fn with_cli_slot(mut self, slot: CliSlot) -> Self {
@@ -2067,17 +2111,18 @@ impl TurnExecutionContext {
             return ApprovalDecision::deny(violation.denial_message());
         };
         let (tx, rx) = mpsc::channel();
-        let owned_req = req.clone();
-        let owned_violation = violation.clone();
-        let owned_ctx = gate_ctx.clone();
+        let worker_handler = Arc::clone(&handler);
+        let worker_req = req.clone();
+        let worker_violation = violation.clone();
+        let worker_ctx = gate_ctx.clone();
         let gate = Arc::new(ApprovalGate::new());
         let worker_gate = Arc::clone(&gate);
         let handle = std::thread::spawn(move || {
-            let _ = tx.send(handler.decide_outside_allowlist_with_gate_ctx(
-                &owned_req,
-                &owned_violation,
+            let _ = tx.send(worker_handler.decide_outside_allowlist_with_gate_ctx(
+                &worker_req,
+                &worker_violation,
                 &worker_gate,
-                &owned_ctx,
+                &worker_ctx,
             ));
         });
         let (decision, may_change) = match rx.recv_timeout(self.approval_timeout) {
@@ -2090,12 +2135,37 @@ impl TurnExecutionContext {
                     drop(handle);
                     (ApprovalDecision::deny("approval timed out"), false)
                 } else {
-                    // Worker already claimed `WORKER_WON` inside its commit transaction; wait
-                    // for its committed terminal result with no separate timeout deny so caller
-                    // and audit log ALWAYS agree.
-                    let res = rx.recv().unwrap_or_else(|_| {
-                        (ApprovalDecision::deny("approval worker exited"), false)
-                    });
+                    // Worker already claimed `WORKER_WON` inside its commit transaction. Wait up
+                    // to `worker_commit_grace` for its direct channel hand-off (which arrives
+                    // immediately before outbox event delivery); if the worker panicked, dropped
+                    // the channel, or stalled, recover the durable committed decision in bounded
+                    // time so the caller NEVER blocks indefinitely while keeping single-winner.
+                    let res = match rx.recv_timeout(self.worker_commit_grace) {
+                        Ok(res) => res,
+                        Err(_) => {
+                            let recover_deadline = Instant::now() + Duration::from_millis(250);
+                            let mut recovered = None;
+                            loop {
+                                if let Some(found) = handler.recover_committed_decision(req, &gate)
+                                {
+                                    recovered = Some(found);
+                                    break;
+                                }
+                                if Instant::now() >= recover_deadline {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(15));
+                            }
+                            recovered.unwrap_or_else(|| {
+                                (
+                                    ApprovalDecision::deny(
+                                        "approval worker did not deliver committed decision",
+                                    ),
+                                    false,
+                                )
+                            })
+                        }
+                    };
                     drop(handle);
                     res
                 }

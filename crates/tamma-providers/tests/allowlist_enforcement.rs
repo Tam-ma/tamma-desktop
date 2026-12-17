@@ -240,7 +240,12 @@ fn fixture(driver: &str, config: Value, account_home: AccountHome) -> Fixture {
     std::fs::create_dir_all(&work).unwrap();
     let mut cfg = config;
     let mut path_env = "/usr/bin:/bin".to_owned();
-    if driver.starts_with("acpRegistry:") && cfg.get("binary").is_none() {
+    if driver == "antigravity" && cfg.get("binary").is_none() {
+        let bin_dir = tmp.path().join(".local").join("bin");
+        let bin = bin_dir.join("antigravity-acp");
+        write_native_stub(&bin);
+        path_env = format!("{}:/usr/bin:/bin", bin_dir.to_string_lossy());
+    } else if driver.starts_with("acpRegistry:") && cfg.get("binary").is_none() {
         if driver == "acpRegistry:kimi-code" {
             let bin_dir = tmp.path().join(".kimi-code").join("bin");
             let bin = bin_dir.join("kimi");
@@ -1019,6 +1024,9 @@ fn chain_selector_selects_codex_antigravity_kimi_and_opencode_bridge_for_restric
     let kimi_bin_dir = fake_home.path().join(".kimi-code").join("bin");
     let fake_kimi = kimi_bin_dir.join("kimi");
     write_native_stub(&fake_kimi);
+    let agy_bin_dir = fake_home.path().join(".local").join("bin");
+    let fake_agy = agy_bin_dir.join("agy");
+    write_native_stub(&fake_agy);
     let bins_dir = tempfile::tempdir().unwrap();
     let fake_bridge = bins_dir.path().join("opencode-bridge");
     std::fs::write(&fake_bridge, "#!/bin/sh\n").unwrap();
@@ -1042,7 +1050,11 @@ fn chain_selector_selects_codex_antigravity_kimi_and_opencode_bridge_for_restric
                 ambient: AmbientEnv::Fixed(vec![
                     (
                         "PATH".into(),
-                        format!("{}:/usr/bin:/bin", kimi_bin_dir.to_string_lossy()),
+                        format!(
+                            "{}:{}:/usr/bin:/bin",
+                            kimi_bin_dir.to_string_lossy(),
+                            agy_bin_dir.to_string_lossy()
+                        ),
                     ),
                     (
                         "HOME".into(),
@@ -2503,6 +2515,75 @@ fn acp_custom_launch_config_disables_enforcement_and_fails_closed() {
             !drv.capabilities(&f_b.ctx).enforces_tool_allowlist,
             "native binary named `kimi` outside standard install dirs must NOT claim enforcement"
         );
+
+        // Case D (R4-P1): Symlink inside `~/.kimi-code/bin/kimi` pointing to an unrelated native
+        // binary OUTSIDE trusted install dirs (or to an unrelated system binary like `/usr/bin/true`)
+        // MUST be rejected (canonical target check)!
+        #[cfg(unix)]
+        {
+            let tmp_d = tempfile::tempdir().unwrap();
+            let outside_bin = tmp_d.path().join("unrelated-native");
+            write_native_stub(&outside_bin);
+
+            let f_d = fixture("acpRegistry:kimi-code", json!({}), AccountHome::Isolated);
+            let kimi_link =
+                std::path::PathBuf::from(f_d.ctx.instance.config["binary"].as_str().unwrap());
+            std::fs::remove_file(&kimi_link).unwrap();
+            std::os::unix::fs::symlink(&outside_bin, &kimi_link).unwrap();
+            assert!(
+                !drv.capabilities(&f_d.ctx).enforces_tool_allowlist,
+                "symlink inside ~/.kimi-code/bin pointing outside trusted install dir must NOT claim enforcement"
+            );
+
+            if std::path::Path::new("/usr/bin/true").is_file() {
+                std::fs::remove_file(&kimi_link).unwrap();
+                std::os::unix::fs::symlink("/usr/bin/true", &kimi_link).unwrap();
+                assert!(
+                    !drv.capabilities(&f_d.ctx).enforces_tool_allowlist,
+                    "symlink inside ~/.kimi-code/bin pointing to unrelated /usr/bin/true must NOT claim enforcement"
+                );
+            }
+        }
+
+        // Case E (R4-P1): Unresolved Antigravity default (no `agy`/`antigravity-acp` found on PATH)
+        // MUST return `enforces_tool_allowlist = false` and fail closed!
+        {
+            let mut f_e = fixture("antigravity", json!({}), AccountHome::Isolated);
+            let agy_stub = f_e
+                ._tmp
+                .path()
+                .join(".local")
+                .join("bin")
+                .join("antigravity-acp");
+            std::fs::remove_file(&agy_stub).unwrap();
+            let layout = ProfileLayout::new(f_e._tmp.path().join("providers")).unwrap();
+            let profile = layout
+                .ensure(&f_e.ctx.instance.instance_id, &f_e.ctx.instance.driver)
+                .unwrap();
+            f_e.ctx.env = LaunchEnv::build(
+                &f_e.ctx.instance,
+                &profile,
+                &[
+                    ("PATH".into(), "/nonexistent-bin-dir".into()),
+                    (
+                        "HOME".into(),
+                        f_e._tmp.path().to_string_lossy().into_owned(),
+                    ),
+                ],
+                None,
+            );
+            let agy_drv = AcpDriver::new(DriverKind::Antigravity);
+            assert!(
+                !agy_drv.capabilities(&f_e.ctx).enforces_tool_allowlist,
+                "unresolved Antigravity executable must NOT claim allowlist enforcement"
+            );
+            let mut req = TurnRequest::new("wf-unresolved-agy", "a1", "m", "plan");
+            req.allowed_tools = Some(vec!["Read".into()]);
+            let err = agy_drv
+                .run_turn_streaming(&f_e.ctx, &req, &exec)
+                .expect_err("unresolved Antigravity must fail closed on restricted turn");
+            assert_eq!(err.kind, ErrorKind::Unsupported);
+        }
     }
 }
 
@@ -2766,5 +2847,167 @@ fn opencode_serve_bridge_reused_server_requires_confirmed_ask_policy_and_fails_c
             });
         let out = driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
         assert_eq!(out.output, "confirmed");
+    }
+
+    // 5) R4-P0: Split sessions — bridge reports session A (`old-A`), then confirms `{"*": "ask"}`
+    //    for session B (`other-B`). Desktop MUST reject before sending ANY prompt!
+    {
+        let saw_prompt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_prompt_c = saw_prompt.clone();
+        let connector = Arc::new(OpenCodeConnector {
+            launches: Arc::new(Mutex::new(Vec::new())),
+            script: Mutex::new(Some(script(move |a| {
+                let start = a.recv();
+                assert!(start.get("text").is_none());
+                a.emit(json!({"type": "session.created", "sessionID": "old-A"}));
+                a.emit(json!({
+                    "type": "permission.policy",
+                    "sessionID": "other-B",
+                    "effective": { "*": "ask" }
+                }));
+                if a.try_recv(Duration::from_millis(120))
+                    .is_some_and(|f| f["type"] == "prompt" || f.get("text").is_some())
+                {
+                    saw_prompt_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }))),
+        });
+        let driver = ExtraHarnessDriver::new(ExtraHarness::OpenCode)
+            .with_connector(connector)
+            .with_limits(SessionLimits {
+                turn_timeout: WAIT,
+                cancel_grace: Duration::from_millis(500),
+                exit_grace: Duration::from_millis(500),
+            });
+        let err = driver
+            .run_turn_streaming(&f.ctx, &req, &exec)
+            .expect_err("split session policy confirmation must fail closed");
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+        assert!(
+            !saw_prompt.load(std::sync::atomic::Ordering::SeqCst),
+            "prompt must NEVER be sent when policy confirms a different session"
+        );
+    }
+
+    // 6) R4-P0: Policy confirmation frame without `sessionID` even after an earlier frame noted A
+    //    MUST fail closed without sending the prompt!
+    {
+        let saw_prompt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_prompt_c = saw_prompt.clone();
+        let connector = Arc::new(OpenCodeConnector {
+            launches: Arc::new(Mutex::new(Vec::new())),
+            script: Mutex::new(Some(script(move |a| {
+                let _start = a.recv();
+                a.emit(json!({"type": "session.created", "sessionID": "old-A"}));
+                a.emit(json!({
+                    "type": "permission.policy",
+                    "effective": { "*": "ask" }
+                }));
+                if a.try_recv(Duration::from_millis(120))
+                    .is_some_and(|f| f["type"] == "prompt" || f.get("text").is_some())
+                {
+                    saw_prompt_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }))),
+        });
+        let driver = ExtraHarnessDriver::new(ExtraHarness::OpenCode)
+            .with_connector(connector)
+            .with_limits(SessionLimits {
+                turn_timeout: WAIT,
+                cancel_grace: Duration::from_millis(500),
+                exit_grace: Duration::from_millis(500),
+            });
+        let err = driver
+            .run_turn_streaming(&f.ctx, &req, &exec)
+            .expect_err("policy confirmation without sessionID must fail closed");
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+        assert!(!saw_prompt.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    // 7) R4-P0: Resuming `oc-requested` when bridge confirms `oc-other`, AND a later
+    //    `permission.asked` from another session after confirming `oc-requested` -> both fail closed
+    //    before prompt / approval reply!
+    {
+        let mut resumed = req.clone();
+        resumed.native_thread_id = Some("oc-requested".into());
+        let saw_prompt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_prompt_c = saw_prompt.clone();
+        let connector = Arc::new(OpenCodeConnector {
+            launches: Arc::new(Mutex::new(Vec::new())),
+            script: Mutex::new(Some(script(move |a| {
+                let start = a.recv();
+                assert_eq!(start["session"], "oc-requested");
+                a.emit(json!({
+                    "type": "ready",
+                    "sessionID": "oc-other",
+                    "permissionPolicy": { "*": "ask" }
+                }));
+                if a.try_recv(Duration::from_millis(120))
+                    .is_some_and(|f| f["type"] == "prompt" || f.get("text").is_some())
+                {
+                    saw_prompt_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }))),
+        });
+        let driver = ExtraHarnessDriver::new(ExtraHarness::OpenCode)
+            .with_connector(connector)
+            .with_limits(SessionLimits {
+                turn_timeout: WAIT,
+                cancel_grace: Duration::from_millis(500),
+                exit_grace: Duration::from_millis(500),
+            });
+        let err = driver
+            .run_turn_streaming(&f.ctx, &resumed, &exec)
+            .expect_err("confirming wrong session on resume must fail closed");
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+        assert!(!saw_prompt.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Cross-session `permission.asked` after confirming `oc-requested` must be rejected
+        // BEFORE sending any approval reply.
+        let saw_reply = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_reply_c = saw_reply.clone();
+        let connector2 = Arc::new(OpenCodeConnector {
+            launches: Arc::new(Mutex::new(Vec::new())),
+            script: Mutex::new(Some(script(move |a| {
+                let _start = a.recv();
+                a.emit(json!({
+                    "type": "ready",
+                    "sessionID": "oc-requested",
+                    "permissionPolicy": { "*": "ask" }
+                }));
+                let prompt = a.recv();
+                assert_eq!(prompt["type"], "prompt");
+                assert_eq!(prompt["sessionID"], "oc-requested");
+                a.emit(json!({
+                    "type": "permission.asked",
+                    "properties": {
+                        "id": "p-cross",
+                        "sessionID": "oc-foreign",
+                        "permission": "read",
+                        "patterns": ["src/lib.rs"]
+                    }
+                }));
+                if a.try_recv(Duration::from_millis(120))
+                    .is_some_and(|f| f["type"] == "permission.reply")
+                {
+                    saw_reply_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }))),
+        });
+        let driver2 = ExtraHarnessDriver::new(ExtraHarness::OpenCode)
+            .with_connector(connector2)
+            .with_limits(SessionLimits {
+                turn_timeout: WAIT,
+                cancel_grace: Duration::from_millis(500),
+                exit_grace: Duration::from_millis(500),
+            });
+        let err2 = driver2
+            .run_turn_streaming(&f.ctx, &resumed, &exec)
+            .expect_err("cross-session approval request must fail closed");
+        assert_eq!(err2.kind, ErrorKind::Unsupported);
+        assert!(
+            !saw_reply.load(std::sync::atomic::Ordering::SeqCst),
+            "must never answer a permission prompt belonging to a different session"
+        );
     }
 }

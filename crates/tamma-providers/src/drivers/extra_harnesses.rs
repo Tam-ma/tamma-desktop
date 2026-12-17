@@ -392,6 +392,9 @@ struct OpenCodeCodec {
     permission_policy_confirmed: bool,
     /// Prompt held back until effective policy is confirmed on the actual server + session.
     deferred_prompt: Option<String>,
+    /// Requested session id on resume (`req.native_thread_id`), if any. On restricted turns,
+    /// policy confirmation and every subsequent event must match this session id.
+    expected_session: Option<String>,
     session: SessionNote,
     /// Characters already emitted per text/reasoning part id.
     streamed: HashMap<String, usize>,
@@ -554,12 +557,29 @@ impl Codec for OpenCodeCodec {
         let mut out = Vec::new();
         let kind = s_at(&v, "/type").unwrap_or_default().to_owned();
         let props = v.get("properties").cloned().unwrap_or(Value::Null);
-        let session = s_at(&v, "/sessionID")
+        let frame_session = s_at(&v, "/sessionID")
             .or_else(|| s_at(&props, "/sessionID"))
             .or_else(|| s_at(&v, "/part/sessionID"))
             .or_else(|| s_at(&props, "/part/sessionID"))
+            .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        self.session.note(session.as_deref(), &mut out);
+        if self.require_permission_policy {
+            let bound = self
+                .session
+                .0
+                .as_deref()
+                .or(self.expected_session.as_deref());
+            if let (Some(expected), Some(actual)) = (bound, frame_session.as_deref()) {
+                if actual != expected {
+                    out.push(Inbound::Done(Err(ProviderError::unsupported(format!(
+                        "OpenCode serve_bridge sent `{kind}` for mismatched session `{actual}` \
+                         (expected `{expected}`); failing closed"
+                    )))));
+                    return out;
+                }
+            }
+        }
+        self.session.note(frame_session.as_deref(), &mut out);
         let part = v
             .get("part")
             .or_else(|| props.get("part"))
@@ -576,11 +596,30 @@ impl Codec for OpenCodeCodec {
                     .or_else(|| props.get("permission"));
                 if let Some(p) = policy {
                     if opencode_policy_enforces_ask(p) {
-                        if self.require_permission_policy && self.session.0.is_none() {
-                            out.push(Inbound::Done(Err(ProviderError::unsupported(
-                                "OpenCode serve_bridge confirmed permission policy without binding a sessionID; failing closed before sending prompt",
-                            ))));
-                            return out;
+                        if self.require_permission_policy {
+                            let Some(confirmed_sid) = frame_session.as_deref() else {
+                                out.push(Inbound::Done(Err(ProviderError::unsupported(
+                                    "OpenCode serve_bridge confirmed permission policy without carrying its sessionID; failing closed before sending prompt",
+                                ))));
+                                return out;
+                            };
+                            if let Some(expected) = self.expected_session.as_deref() {
+                                if confirmed_sid != expected {
+                                    out.push(Inbound::Done(Err(ProviderError::unsupported(
+                                        format!(
+                                            "OpenCode serve_bridge confirmed policy for session `{confirmed_sid}` instead of requested `{expected}`; failing closed before sending prompt"
+                                        ),
+                                    ))));
+                                    return out;
+                                }
+                            }
+                            if self.session.0.as_deref() != Some(confirmed_sid) {
+                                out.push(Inbound::Done(Err(ProviderError::unsupported(format!(
+                                    "OpenCode serve_bridge confirmed policy for session `{confirmed_sid}` instead of established `{:?}`; failing closed before sending prompt",
+                                    self.session.0
+                                )))));
+                                return out;
+                            }
                         }
                         self.permission_policy_confirmed = true;
                         if let Some(prompt) = self.deferred_prompt.take() {
@@ -671,6 +710,16 @@ impl Codec for OpenCodeCodec {
                     out.push(Inbound::Done(Err(ProviderError::unsupported(
                         "OpenCode serve_bridge did not confirm effective `permission: {\"*\": \"ask\"}` policy before permission prompts; failing closed",
                     ))));
+                    return out;
+                }
+                if self.require_permission_policy
+                    && (frame_session.is_none()
+                        || frame_session.as_deref() != self.session.0.as_deref())
+                {
+                    out.push(Inbound::Done(Err(ProviderError::unsupported(format!(
+                        "OpenCode serve_bridge sent `{kind}` without matching bound session `{:?}` (got `{frame_session:?}`); failing closed before answering approval",
+                        self.session.0
+                    )))));
                     return out;
                 }
                 let p = if props.is_null() { &v } else { &props };
@@ -1426,6 +1475,7 @@ enum CodecKind {
         interactive: bool,
         require_permission_policy: bool,
         deferred_prompt: Option<String>,
+        expected_session: Option<String>,
     },
     Pi,
     Cursor,
@@ -1439,10 +1489,12 @@ impl CodecKind {
                 interactive,
                 require_permission_policy,
                 deferred_prompt,
+                expected_session,
             } => Box::new(OpenCodeCodec {
                 interactive,
                 require_permission_policy,
                 deferred_prompt,
+                expected_session,
                 ..OpenCodeCodec::default()
             }),
             CodecKind::Pi => Box::new(PiCodec::default()),
@@ -1658,6 +1710,7 @@ impl ExtraHarnessDriver {
                                 interactive: false,
                                 require_permission_policy: false,
                                 deferred_prompt: None,
+                                expected_session: None,
                             },
                         )
                     }
@@ -1711,6 +1764,7 @@ impl ExtraHarnessDriver {
                                 interactive: true,
                                 require_permission_policy,
                                 deferred_prompt,
+                                expected_session: resume.map(str::to_owned),
                             },
                         )
                     }

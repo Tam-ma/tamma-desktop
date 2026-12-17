@@ -1477,16 +1477,18 @@ impl TurnPermissions {
         });
         // The Lite pack names tools `read_file` / `search` / `edit_file`; the full Brain's
         // Elsa cells name them `read` / `grep` / `glob` / `edit` / `write` / `bash`. Both map
-        // to the same harness tools; any other name fails closed.
+        // to the same harness tools (`search` covers both `Grep` and `Glob`); any other name
+        // fails closed.
         for name in names {
-            let tool = match name.as_str() {
+            let mapped: &[&str] = match name.as_str() {
                 "read" | "Read" | "read_file" | "grep" | "Grep" | "search" | "glob" | "Glob" => {
                     p.require(("tool:file_read", "Read project files?"));
                     match name.as_str() {
-                        "read_file" | "read" => "Read",
-                        "search" | "grep" => "Grep",
-                        "glob" => "Glob",
-                        other => other,
+                        "read_file" | "read" | "Read" => &["Read"],
+                        "search" => &["Grep", "Glob"],
+                        "grep" | "Grep" => &["Grep"],
+                        "glob" | "Glob" => &["Glob"],
+                        _ => unreachable!(),
                     }
                 }
                 "write" | "Write" | "edit" | "Edit" | "edit_file" | "MultiEdit" => {
@@ -1494,9 +1496,10 @@ impl TurnPermissions {
                     p.require(IMPLEMENT);
                     p.require(("tool:file_write", "Edit files in the project worktree?"));
                     match name.as_str() {
-                        "edit_file" | "edit" => "Edit",
-                        "write" => "Write",
-                        other => other,
+                        "edit_file" | "edit" | "Edit" => &["Edit"],
+                        "write" | "Write" => &["Write"],
+                        "MultiEdit" => &["MultiEdit"],
+                        _ => unreachable!(),
                     }
                 }
                 "bash" | "Bash" | "run_tests" | "run_lint" => {
@@ -1507,12 +1510,14 @@ impl TurnPermissions {
                     // (`decide_tool_call`): a blanket `shell.run` (85) gate here would ask the
                     // person before every step that may run the confirmed checks (`test.run`).
                     p.require(TEST);
-                    "Bash"
+                    &["Bash"]
                 }
                 _ => return None,
             };
-            if !p.tools.iter().any(|t| t == tool) {
-                p.tools.push(tool.to_owned());
+            for tool in mapped {
+                if !p.tools.iter().any(|t| t == tool) {
+                    p.tools.push((*tool).to_owned());
+                }
             }
         }
         Some(p)
@@ -2434,6 +2439,33 @@ impl tamma_providers::driver::ApprovalHandler for BrainStepApprovals {
         let may_change = decision.is_allow() && !tamma_providers::driver::reads_files_only(request);
         (decision, may_change)
     }
+
+    fn recover_committed_decision(
+        &self,
+        request: &ApprovalRequest,
+        gate: &tamma_providers::driver::ApprovalGate,
+    ) -> Option<(ApprovalDecision, bool)> {
+        let w = self.workflows.upgrade()?;
+        match w.lookup_held_tool_decision(gate.decision_key()).ok()? {
+            Some(tamma_workflows::engine::HeldToolDecision::Allow { .. }) => {
+                let decision = match tamma_providers::shell_git_guard::check_request(
+                    self.scope.as_deref(),
+                    request,
+                ) {
+                    Ok(()) => ApprovalDecision::AllowOnce,
+                    Err(blocked) => ApprovalDecision::deny(blocked.message()),
+                };
+                let may_change =
+                    decision.is_allow() && !tamma_providers::driver::reads_files_only(request);
+                Some((decision, may_change))
+            }
+            Some(tamma_workflows::engine::HeldToolDecision::Deny { reason, .. }) => Some((
+                tamma_providers::shell_git_guard::steer(ApprovalDecision::deny(reason), request),
+                false,
+            )),
+            None => None,
+        }
+    }
 }
 
 /// Role-level permission check matching Tamma's built-in role catalog
@@ -2784,6 +2816,7 @@ fn decide_outside_allowlist_call(
         card: summary.as_ref().map(|c| c.as_summary()),
         started_at: Some(gate_ctx.started_at),
         deadline: Some(gate_ctx.deadline),
+        decision_key: Some(gate.decision_key()),
     };
     match w.authorize_held_tool_call_with_commit(
         workflow,

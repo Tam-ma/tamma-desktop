@@ -288,6 +288,18 @@ pub(crate) struct WorkflowStore {
     conn: Mutex<Connection>,
     sink: EventSink,
     flush_lock: Mutex<()>,
+    /// Coalescing flags for off-path background outbox flushing (used on the approval commit path
+    /// so a slow/blocked event sink can never stall returning a committed decision to the caller).
+    flush_requested: std::sync::atomic::AtomicBool,
+    flush_active: std::sync::atomic::AtomicBool,
+}
+
+/// Outcome of a transaction body that can explicitly roll back without treating rollback as a
+/// database error (e.g. rolling back an automated `Proceed` audit row if the 100 ms deadline
+/// expired during audit write).
+pub(crate) enum TxOutcome<T, R> {
+    Commit(T),
+    Rollback(R),
 }
 
 /// A checkout removal that must wait for the last reader to exit.
@@ -425,6 +437,8 @@ impl Workflows {
                 conn: Mutex::new(conn),
                 sink,
                 flush_lock: Mutex::new(()),
+                flush_requested: std::sync::atomic::AtomicBool::new(false),
+                flush_active: std::sync::atomic::AtomicBool::new(false),
             }),
             cfg,
             driving: Mutex::new(HashMap::new()),
@@ -879,6 +893,20 @@ impl Workflows {
         Arc::downgrade(&self.store)
     }
 
+    /// Runs an immediate SQLite transaction and schedules outbox delivery off the caller's thread
+    /// so committed approval decisions are handed to the caller immediately even when the event
+    /// sink is slow or blocked.
+    pub(crate) fn tx_commit_or_rollback_deferred_flush<T, R>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<TxOutcome<T, R>>,
+    ) -> Result<TxOutcome<T, R>> {
+        let outcome = self.store.tx_commit_or_rollback_no_flush(f)?;
+        if matches!(outcome, TxOutcome::Commit(_)) {
+            WorkflowStore::schedule_flush(&self.store);
+        }
+        Ok(outcome)
+    }
+
     /// Delivers committed outbox events to the sink in commit order. Returns how many were
     /// delivered; stops at the first sink failure (retried on the next flush).
     pub fn flush(&self) -> usize {
@@ -897,6 +925,66 @@ impl WorkflowStore {
         };
         self.flush();
         Ok(out)
+    }
+
+    pub(crate) fn tx_commit_or_rollback_no_flush<T, R>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<TxOutcome<T, R>>,
+    ) -> Result<TxOutcome<T, R>> {
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match f(&tx)? {
+            TxOutcome::Commit(out) => {
+                tx.commit()?;
+                Ok(TxOutcome::Commit(out))
+            }
+            TxOutcome::Rollback(out) => {
+                tx.rollback()?;
+                Ok(TxOutcome::Rollback(out))
+            }
+        }
+    }
+
+    /// Coalesced, non-blocking background outbox drain: wakes or spawns at most one worker
+    /// thread holding a `Weak<WorkflowStore>` to drain `outbox` to `self.sink` in commit order
+    /// without blocking the caller.
+    pub(crate) fn schedule_flush(store: &Arc<WorkflowStore>) {
+        use std::sync::atomic::Ordering;
+        store.flush_requested.store(true, Ordering::Release);
+        if store
+            .flush_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let weak = Arc::downgrade(store);
+        let spawned = std::thread::Builder::new()
+            .name("tamma-outbox-flush".into())
+            .spawn(move || loop {
+                let Some(store) = weak.upgrade() else {
+                    return;
+                };
+                store.flush_requested.store(false, Ordering::Release);
+                store.flush();
+                if store.flush_requested.load(Ordering::Acquire) {
+                    continue;
+                }
+                store.flush_active.store(false, Ordering::Release);
+                // Re-check after clearing `flush_active` to close the lost-wakeup race.
+                if store.flush_requested.load(Ordering::Acquire)
+                    && store
+                        .flush_active
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    continue;
+                }
+                return;
+            });
+        if spawned.is_err() {
+            store.flush_active.store(false, Ordering::Release);
+        }
     }
 
     fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {

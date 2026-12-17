@@ -60,6 +60,7 @@ fn held_tool_call_allows_within_dial_and_records_audit_event() {
         card: None,
         started_at: None,
         deadline: None,
+        decision_key: None,
     };
     let decision = wf
         .authorize_held_tool_call(Some(&row), &call, || false)
@@ -75,6 +76,7 @@ fn held_tool_call_allows_within_dial_and_records_audit_event() {
         other => panic!("expected Allow, got {other:?}"),
     }
 
+    wf.flush();
     let audits = h.events_of(DECISION_MADE_EVENT);
     let audit = audits
         .iter()
@@ -109,6 +111,7 @@ fn held_tool_call_denies_hard_refusal_and_disabled_policy_immediately() {
         card: None,
         started_at: None,
         deadline: None,
+        decision_key: None,
     };
     let res = wf
         .authorize_held_tool_call(Some(&row), &secret_call, || false)
@@ -138,6 +141,7 @@ fn held_tool_call_denies_hard_refusal_and_disabled_policy_immediately() {
         card: None,
         started_at: None,
         deadline: None,
+        decision_key: None,
     };
     let res = wf
         .authorize_held_tool_call(Some(&row), &role_call, || false)
@@ -150,6 +154,7 @@ fn held_tool_call_denies_hard_refusal_and_disabled_policy_immediately() {
         }
     ));
 
+    wf.flush();
     let audits: Vec<_> = h
         .events_of(DECISION_MADE_EVENT)
         .into_iter()
@@ -188,6 +193,7 @@ fn held_tool_call_escalates_above_dial_and_honors_person_accept_and_deny() {
                 card: None,
                 started_at: None,
                 deadline: None,
+                decision_key: None,
             };
             wf_worker
                 .authorize_held_tool_call(Some(&row_worker), &call, || false)
@@ -241,6 +247,7 @@ fn held_tool_call_escalates_above_dial_and_honors_person_accept_and_deny() {
             );
         }
 
+        wf.flush();
         let audits: Vec<_> = h
             .events_of(DECISION_MADE_EVENT)
             .into_iter()
@@ -288,6 +295,7 @@ fn held_tool_call_rules_decision_p99_is_under_100ms() {
                 card: None,
                 started_at: None,
                 deadline: None,
+                decision_key: None,
             }
         } else {
             HeldToolCall {
@@ -301,6 +309,7 @@ fn held_tool_call_rules_decision_p99_is_under_100ms() {
                 card: None,
                 started_at: None,
                 deadline: None,
+                decision_key: None,
             }
         };
         let t0 = Instant::now();
@@ -339,6 +348,7 @@ fn held_tool_call_rules_decision_p99_is_under_100ms() {
         latencies_ms[N - 1]
     );
 
+    wf.flush();
     let audits: Vec<_> = h
         .events_of(DECISION_MADE_EVENT)
         .into_iter()
@@ -384,6 +394,7 @@ impl tamma_providers::driver::ApprovalHandler for EscalatingHeldHandler {
             card: None,
             started_at: Some(Instant::now()),
             deadline: None,
+            decision_key: Some(gate.decision_key()),
         };
         match self.wf.authorize_held_tool_call_with_commit(
             Some(&self.row),
@@ -402,6 +413,27 @@ impl tamma_providers::driver::ApprovalHandler for EscalatingHeldHandler {
                 tamma_providers::driver::ApprovalDecision::deny("error"),
                 false,
             ),
+        }
+    }
+
+    fn recover_committed_decision(
+        &self,
+        _req: &tamma_providers::driver::ApprovalRequest,
+        gate: &tamma_providers::driver::ApprovalGate,
+    ) -> Option<(tamma_providers::driver::ApprovalDecision, bool)> {
+        match self
+            .wf
+            .lookup_held_tool_decision(gate.decision_key())
+            .ok()?
+        {
+            Some(HeldToolDecision::Allow { .. }) => {
+                Some((tamma_providers::driver::ApprovalDecision::AllowOnce, true))
+            }
+            Some(HeldToolDecision::Deny { reason, .. }) => Some((
+                tamma_providers::driver::ApprovalDecision::deny(reason),
+                false,
+            )),
+            None => None,
         }
     }
 }
@@ -473,6 +505,7 @@ fn held_tool_call_timeout_cancels_worker_and_closes_bookmark_preventing_late_acc
     }
 
     // No `DECISION.AUDIT.MADE` event with `outcome == "proceed"` was ever recorded.
+    wf.flush();
     let proceeded: Vec<_> = h
         .events_of(DECISION_MADE_EVENT)
         .into_iter()
@@ -518,6 +551,7 @@ fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
                 card: None,
                 started_at: Some(Instant::now()),
                 deadline: None,
+                decision_key: Some(gate_worker.decision_key()),
             };
             wf_worker
                 .authorize_held_tool_call_with_commit(
@@ -565,6 +599,7 @@ fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
             matches!(worker_decision, HeldToolDecision::Deny { .. }),
             "worker must return Deny when caller won timeout inside commit tx: {worker_decision:?}"
         );
+        wf.flush();
         let proceeded: Vec<_> = h
             .events_of(DECISION_MADE_EVENT)
             .into_iter()
@@ -658,6 +693,7 @@ fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
         let decision = exec.decide_outside_allowlist(&req, &violation);
         accepter.join().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(30));
+        wf.flush();
 
         let proceeded: Vec<_> = h
             .events_of(DECISION_MADE_EVENT)
@@ -714,6 +750,7 @@ impl tamma_providers::driver::ApprovalHandler for DelayedPostClaimHandler {
             card: None,
             started_at: Some(Instant::now()),
             deadline: None,
+            decision_key: Some(gate.decision_key()),
         };
         let res = self.wf.authorize_held_tool_call_with_commit(
             Some(&self.row),
@@ -722,8 +759,8 @@ impl tamma_providers::driver::ApprovalHandler for DelayedPostClaimHandler {
             || gate.try_claim_worker(),
         );
         // Simulate a >2 s scheduling / I/O pause AFTER the worker already claimed `WORKER_WON`
-        // and committed `Proceed` in SQLite. Caller MUST wait for the committed result instead of
-        // returning a separate timeout deny.
+        // and committed `Proceed` in SQLite. Caller recovers the durable committed decision in
+        // bounded time instead of blocking forever or returning a separate timeout deny.
         std::thread::sleep(self.post_claim_delay);
         match res {
             Ok(HeldToolDecision::Allow { .. }) => {
@@ -737,6 +774,27 @@ impl tamma_providers::driver::ApprovalHandler for DelayedPostClaimHandler {
                 tamma_providers::driver::ApprovalDecision::deny(format!("{e}")),
                 false,
             ),
+        }
+    }
+
+    fn recover_committed_decision(
+        &self,
+        _req: &tamma_providers::driver::ApprovalRequest,
+        gate: &tamma_providers::driver::ApprovalGate,
+    ) -> Option<(tamma_providers::driver::ApprovalDecision, bool)> {
+        match self
+            .wf
+            .lookup_held_tool_decision(gate.decision_key())
+            .ok()?
+        {
+            Some(HeldToolDecision::Allow { .. }) => {
+                Some((tamma_providers::driver::ApprovalDecision::AllowOnce, true))
+            }
+            Some(HeldToolDecision::Deny { reason, .. }) => Some((
+                tamma_providers::driver::ApprovalDecision::deny(reason),
+                false,
+            )),
+            None => None,
         }
     }
 }
@@ -772,6 +830,7 @@ fn held_tool_call_worker_win_waits_past_2s_and_automated_approval_respects_timeo
             allowed_tools: vec!["Read".into()],
         };
         let decision = exec.decide_outside_allowlist(&req, &violation);
+        wf.flush();
         let proceeded: Vec<_> = h
             .events_of(DECISION_MADE_EVENT)
             .into_iter()
@@ -805,6 +864,7 @@ fn held_tool_call_worker_win_waits_past_2s_and_automated_approval_respects_timeo
             card: None,
             started_at: Some(Instant::now()),
             deadline: None,
+            decision_key: Some(gate.decision_key()),
         };
         let decision = wf
             .authorize_held_tool_call_with_commit(
@@ -818,6 +878,7 @@ fn held_tool_call_worker_win_waits_past_2s_and_automated_approval_respects_timeo
             matches!(decision, HeldToolDecision::Deny { .. }),
             "automated approval must return Deny when caller won timeout: {decision:?}"
         );
+        wf.flush();
         let proceeded: Vec<_> = h
             .events_of(DECISION_MADE_EVENT)
             .into_iter()
@@ -851,12 +912,14 @@ fn held_tool_call_expired_deadline_never_auto_approves() {
             card: None,
             started_at: Some(past_deadline - std::time::Duration::from_millis(100)),
             deadline: Some(past_deadline),
+            decision_key: None,
         };
         let res = wf.authorize_held_tool_call(None, &call, || false).unwrap();
         assert!(
             matches!(res, HeldToolDecision::Deny { .. }),
             "expired deadline with no inbox must deny instead of auto-approving: {res:?}"
         );
+        wf.flush();
         let audits: Vec<_> = h
             .events_of(DECISION_MADE_EVENT)
             .into_iter()
@@ -888,6 +951,7 @@ fn held_tool_call_expired_deadline_never_auto_approves() {
                 card: None,
                 started_at: Some(past_deadline - std::time::Duration::from_millis(100)),
                 deadline: Some(past_deadline),
+                decision_key: None,
             };
             wf_w.authorize_held_tool_call(Some(&row_w), &call, || false)
                 .unwrap()
@@ -940,6 +1004,7 @@ fn held_tool_call_expired_deadline_never_auto_approves() {
             card: None,
             started_at: Some(past_deadline - std::time::Duration::from_millis(100)),
             deadline: Some(past_deadline),
+            decision_key: None,
         };
         let res = wf
             .authorize_held_tool_call(Some(&row), &call, || false)
@@ -952,5 +1017,299 @@ fn held_tool_call_expired_deadline_never_auto_approves() {
             } => assert!(reason.contains("secret")),
             other => panic!("hard refusal must still win after deadline expiry: {other:?}"),
         }
+    }
+}
+
+/// R4-P1: A blocked outbox event sink MUST NOT block returning a committed approval decision to
+/// the caller (even past `approval_timeout`). The committed decision is handed to the caller
+/// BEFORE event delivery, and the outbox drains asynchronously off the approval path once the
+/// sink unblocks.
+#[test]
+fn held_tool_call_blocked_outbox_sink_returns_committed_decision_before_event_delivery() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Mutex};
+
+    let h = Harness::new();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let sink_entered = Arc::new(AtomicBool::new(false));
+    let sink_entered_c = Arc::clone(&sink_entered);
+    let delivered = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let delivered_c = Arc::clone(&delivered);
+
+    let blocking_sink: tamma_workflows::events::EventSink = Arc::new(move |ev| {
+        if ev.event_type == DECISION_MADE_EVENT
+            && ev.payload["outsideAllowlist"] == true
+            && ev.payload["outcome"] == "proceed"
+        {
+            sink_entered_c.store(true, Ordering::SeqCst);
+            // Block the sink until the test explicitly releases it AFTER verifying the caller
+            // already returned `AllowOnce`!
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5));
+        }
+        delivered_c.lock().unwrap().push(ev.payload.clone());
+        Ok(())
+    });
+
+    let wf =
+        Arc::new(tamma_workflows::service::Workflows::open(h.config(), blocking_sink).unwrap());
+    wf.confirm_caller_test_commands_for_tests();
+    h.seed_finished_tutorial();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let row = start_running_workflow(&h, &wf);
+
+    let exec = tamma_providers::driver::TurnExecutionContext::default()
+        .with_approval_timeout(std::time::Duration::from_millis(200))
+        .with_approvals(Arc::new(EscalatingHeldHandler {
+            wf: Arc::clone(&wf),
+            row: row.clone(),
+        }));
+
+    let wf_accepter = Arc::clone(&wf);
+    let wf_id = row.workflow_id.clone();
+    let accepter = std::thread::spawn(move || {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(inbox) = wf_accepter.task_inbox(json!({"workflow_id": wf_id})) {
+                if let Some(t) = inbox["tasks"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|t| t["action_key"] == "shell.run.local"))
+                {
+                    let payload = json!({
+                        "task_id": t["task_id"],
+                        "expected_revision": t["revision"],
+                        "command_id": format!("cmd-sink-{}", t["task_id"].as_str().unwrap()),
+                        "response": "accept",
+                    });
+                    wf_accepter.task_respond(payload, "local:user").unwrap();
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("escalation task never appeared");
+    });
+
+    let req = tamma_providers::driver::ApprovalRequest {
+        request_id: "r-blocked-sink".into(),
+        tool_name: "Bash".into(),
+        input: json!({"command": "echo hi"}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
+    };
+    let violation = tamma_providers::tool_allowlist::AllowlistViolation {
+        tool_name: "Bash".into(),
+        category: tamma_providers::tool_allowlist::ToolCategory::Shell,
+        allowed_tools: vec!["Read".into()],
+    };
+
+    let t0 = Instant::now();
+    let decision = exec.decide_outside_allowlist(&req, &violation);
+    let wall = t0.elapsed();
+    assert!(
+        decision.is_allow(),
+        "caller must receive committed AllowOnce while outbox sink is still blocked: {decision:?}"
+    );
+    assert!(
+        wall < std::time::Duration::from_millis(300),
+        "caller must return promptly without waiting on blocked sink (took {wall:?})"
+    );
+    // Wait briefly to confirm the background flush thread actually hit the blocked sink, while
+    // the caller ALREADY has its `AllowOnce`!
+    let wait_sink = Instant::now() + std::time::Duration::from_secs(2);
+    while !sink_entered.load(Ordering::SeqCst) && Instant::now() < wait_sink {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        sink_entered.load(Ordering::SeqCst),
+        "background outbox flush should be draining the committed Proceed event off-path"
+    );
+    // Unblock the sink and verify the Proceed audit event completes delivery.
+    let _ = release_tx.send(());
+    accepter.join().unwrap();
+    let drain_deadline = Instant::now() + std::time::Duration::from_secs(2);
+    while Instant::now() < drain_deadline {
+        let count = delivered
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e["outsideAllowlist"] == true && e["outcome"] == "proceed")
+            .count();
+        if count == 1 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("committed Proceed event was not delivered after sink unblocked");
+}
+
+/// R4-P1: If the approval worker commits a durable `Proceed` after claiming `WORKER_WON` and
+/// then fails to send its result on the in-memory channel (panic/drop OR post-commit stall),
+/// the caller recovers the committed decision from SQLite in bounded time without blocking
+/// forever while preserving single-winner agreement.
+#[test]
+fn held_tool_call_worker_send_failure_recovers_durable_decision_in_bounded_time() {
+    use std::sync::{mpsc, Mutex};
+
+    struct CrashingOrStallingHandler {
+        wf: Arc<tamma_workflows::service::Workflows>,
+        row: WorkflowRow,
+        mode: Mode,
+    }
+    enum Mode {
+        PanicAfterCommit,
+        StallUntilReleased(Mutex<mpsc::Receiver<()>>),
+    }
+
+    impl tamma_providers::driver::ApprovalHandler for CrashingOrStallingHandler {
+        fn decide(
+            &self,
+            _req: &tamma_providers::driver::ApprovalRequest,
+        ) -> tamma_providers::driver::ApprovalDecision {
+            tamma_providers::driver::ApprovalDecision::deny("unused")
+        }
+
+        fn decide_outside_allowlist(
+            &self,
+            _req: &tamma_providers::driver::ApprovalRequest,
+            violation: &tamma_providers::tool_allowlist::AllowlistViolation,
+            gate: &tamma_providers::driver::ApprovalGate,
+        ) -> (tamma_providers::driver::ApprovalDecision, bool) {
+            let call = HeldToolCall {
+                step: "plan",
+                tool_call: &violation.tool_name,
+                action_key: "tool:file_write", // level 25 <= dial 75 (automated)
+                level: None,
+                hard_refusal: None,
+                role_denied: None,
+                title: "Edit file?",
+                card: None,
+                started_at: Some(Instant::now()),
+                deadline: None,
+                decision_key: Some(gate.decision_key()),
+            };
+            let res = self
+                .wf
+                .authorize_held_tool_call_with_commit(
+                    Some(&self.row),
+                    &call,
+                    || gate.is_timed_out(),
+                    || gate.try_claim_worker(),
+                )
+                .unwrap();
+            assert!(matches!(res, HeldToolDecision::Allow { .. }));
+            match &self.mode {
+                Mode::PanicAfterCommit => {
+                    // Simulate worker panic after durable commit (tx is dropped without sending).
+                    panic!("simulated worker crash after durable commit");
+                }
+                Mode::StallUntilReleased(rx) => {
+                    // Simulate post-commit hang past approval_timeout + worker_commit_grace.
+                    let _ = rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(5));
+                    (tamma_providers::driver::ApprovalDecision::AllowOnce, true)
+                }
+            }
+        }
+
+        fn recover_committed_decision(
+            &self,
+            _req: &tamma_providers::driver::ApprovalRequest,
+            gate: &tamma_providers::driver::ApprovalGate,
+        ) -> Option<(tamma_providers::driver::ApprovalDecision, bool)> {
+            match self
+                .wf
+                .lookup_held_tool_decision(gate.decision_key())
+                .ok()?
+            {
+                Some(HeldToolDecision::Allow { .. }) => {
+                    Some((tamma_providers::driver::ApprovalDecision::AllowOnce, true))
+                }
+                Some(HeldToolDecision::Deny { reason, .. }) => Some((
+                    tamma_providers::driver::ApprovalDecision::deny(reason),
+                    false,
+                )),
+                None => None,
+            }
+        }
+    }
+
+    let req = tamma_providers::driver::ApprovalRequest {
+        request_id: "r-recover".into(),
+        tool_name: "Edit".into(),
+        input: json!({"file_path": "src/lib.rs"}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
+    };
+    let violation = tamma_providers::tool_allowlist::AllowlistViolation {
+        tool_name: "Edit".into(),
+        category: tamma_providers::tool_allowlist::ToolCategory::Write,
+        allowed_tools: vec!["Read".into()],
+    };
+
+    // Case A: Worker commits durable `Proceed`, then panics before sending on channel.
+    {
+        let h = Harness::new();
+        let wf = Arc::new(h.open());
+        wf.governance_dial_set(json!({"value": 75}), "local:test")
+            .unwrap();
+        let row = start_running_workflow(&h, &wf);
+        let exec = tamma_providers::driver::TurnExecutionContext::default()
+            .with_approval_timeout(std::time::Duration::from_millis(80))
+            .with_worker_commit_grace(std::time::Duration::from_millis(80))
+            .with_approvals(Arc::new(CrashingOrStallingHandler {
+                wf: Arc::clone(&wf),
+                row,
+                mode: Mode::PanicAfterCommit,
+            }));
+        let t0 = Instant::now();
+        let decision = exec.decide_outside_allowlist(&req, &violation);
+        let wall = t0.elapsed();
+        assert!(
+            decision.is_allow(),
+            "caller must recover durable AllowOnce after worker panic: {decision:?}"
+        );
+        assert!(
+            wall < std::time::Duration::from_millis(500),
+            "panic recovery must be bounded (took {wall:?})"
+        );
+    }
+
+    // Case B: Worker commits durable `Proceed`, then stalls indefinitely after commit.
+    {
+        let h = Harness::new();
+        let wf = Arc::new(h.open());
+        wf.governance_dial_set(json!({"value": 75}), "local:test")
+            .unwrap();
+        let row = start_running_workflow(&h, &wf);
+        let (unblock_tx, unblock_rx) = mpsc::channel();
+        let exec = tamma_providers::driver::TurnExecutionContext::default()
+            .with_approval_timeout(std::time::Duration::from_millis(50))
+            .with_worker_commit_grace(std::time::Duration::from_millis(80))
+            .with_approvals(Arc::new(CrashingOrStallingHandler {
+                wf: Arc::clone(&wf),
+                row,
+                mode: Mode::StallUntilReleased(Mutex::new(unblock_rx)),
+            }));
+        let t0 = Instant::now();
+        let decision = exec.decide_outside_allowlist(&req, &violation);
+        let wall = t0.elapsed();
+        let _ = unblock_tx.send(());
+        assert!(
+            decision.is_allow(),
+            "caller must recover durable AllowOnce in bounded time even if worker stalls: {decision:?}"
+        );
+        assert!(
+            wall < std::time::Duration::from_millis(500),
+            "stalled-worker recovery must be bounded (took {wall:?})"
+        );
     }
 }
