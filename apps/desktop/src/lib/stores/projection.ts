@@ -125,6 +125,7 @@ export const PROJECTED_TYPES = [
   "PROVIDER.QUOTA.EXHAUSTED",
   "PROVIDER.FAILOVER.SWITCHED",
   "PROVIDER_FAILOVER.QUOTA.FELL_BACK",
+  "PROVIDER_FAILOVER.RESTRICTIONS.SKIPPED",
   "CONTEXT_HANDOFF.PREPARE.SUCCEEDED",
   "PROVIDER.QUOTA.RECOVERED",
   "PROVIDER.LIMIT.NOTICE",
@@ -342,6 +343,18 @@ export function providerHealthText(v: unknown): string | null {
       const to = healthAccount(h["to"]);
       if (!to) return null;
       return i18n.t(str(h, "reason") === "preemptive" ? "providerHealth.chat.movedNearly" : "providerHealth.chat.movedErrors", { from: account, to });
+    }
+    case "restrictions_skipped": {
+      const to = healthAccount(h["to"]);
+      if (!to) return null;
+      const fromModel = str(h, "fromModel");
+      const toModel = str(h, "toModel");
+      const role = str(h, "role");
+      const fromLabel = fromModel ? `${account} (${fromModel})` : account;
+      const toLabel = toModel ? `${to} (${toModel})` : to;
+      return role
+        ? i18n.t("providerHealth.chat.restrictionsSkippedRole", { from: fromLabel, to: toLabel, role })
+        : i18n.t("providerHealth.chat.restrictionsSkipped", { from: fromLabel, to: toLabel });
     }
     default:
       return null;
@@ -1686,7 +1699,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!from || !to) return;
       setStatus(state, from, "standby");
       setStatus(state, to, "active");
-      failover(state, ev, from, to, oneOf(p["kind"] ?? p["reason"], ["preemptive", "exhausted", "recovered", "manual", "error"] as const) ?? "manual", str(p, "task") ?? "");
+      failover(state, ev, from, to, oneOf(p["kind"] ?? p["reason"], ["preemptive", "exhausted", "recovered", "manual", "error", "restrictions_unenforced"] as const) ?? "manual", str(p, "task") ?? "");
       syncQuotaPill(state);
       return;
     }
@@ -1704,6 +1717,13 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const reason: FailoverReason = p["mode"] === "accepted" ? "manual" : out ? "exhausted" : "preemptive";
       failover(state, ev, from, to, reason, str(p, "task") ?? "", true);
       syncQuotaPill(state);
+      return;
+    }
+    case "PROVIDER_FAILOVER.RESTRICTIONS.SKIPPED": {
+      const from = str(p, "fromAccountId");
+      const to = str(p, "toAccountId");
+      if (!from || !to || from === to) return;
+      failover(state, ev, from, to, "restrictions_unenforced", str(p, "role") ?? "", true);
       return;
     }
     case "CONTEXT_HANDOFF.PREPARE.SUCCEEDED": {
@@ -1776,11 +1796,20 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const workflowId = str(p, "workflowId") ?? tag(ev, "workflowId") ?? existing?.workflowId;
       const stepTitles = stringMap(p["stepTitles"]) ?? existing?.stepTitles;
       const normalizedTitle = plainDecisionTitle(title, { documentType: docType, documentBody: docBody });
+      const command = existing?.command ?? (subject ? str(subject, "command") : null) ?? undefined;
+      const rawTruncated = subject ? num(subject, "command_truncated") : null;
+      const commandTruncated = existing?.command
+        ? existing.commandTruncated
+        : rawTruncated && rawTruncated > 0
+          ? rawTruncated
+          : undefined;
       const d: LawhDecision = {
         id,
         projectId,
         title: normalizedTitle,
         summary: plainDecisionSummary(str(p, "summary") ?? "", { documentBody: docBody }),
+        ...(command ? { command } : {}),
+        ...(commandTruncated ? { commandTruncated } : {}),
         url: str(p, "url") ?? "",
         status: existing?.status ?? "pending",
         at: at(ev),
@@ -2696,6 +2725,17 @@ export function applyStoredEvents(
       // An account's harness started or stopped hiding Tamma's tools (#677).
       ev.type === "PROVIDER.ACCOUNT.TOOLS_HIDDEN" ||
       (ev.type === "ORC.MESSAGE.APPENDED" && (ev.payload as Payload | undefined)?.["kind"] === "provider.health");
+    if (
+      !suppressTransients &&
+      ev.type === "ORC.MESSAGE.APPENDED" &&
+      ev.payload &&
+      typeof ev.payload === "object" &&
+      (ev.payload as Payload)["kind"] === "tamma_ai.waiting" &&
+      str(ev.payload as Payload, "runId") &&
+      !effects.some((e) => e.type === "brain.waits.refresh")
+    ) {
+      effects.push({ type: "brain.waits.refresh" });
+    }
     if (!suppressTransients && limitsChanged && !effects.some((e) => e.type === "limits.read")) effects.push({type: "limits.read"});
   }
   if (suppressTransients) {

@@ -712,6 +712,24 @@ struct ControllerInner {
     seen_nonce: Option<String>,
 }
 
+/// Consistent point-in-time confinement classification returned from a single poll of
+/// [`TurnSandboxController::confinement`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnConfinement {
+    /// A verified sandbox wrapper is armed, this turn's live wrapper handshake succeeded, and
+    /// no failure has latched.
+    Verified,
+    /// A verified sandbox wrapper is armed and no failure has latched, but no command has
+    /// completed the live wrapper handshake in this attempt yet.
+    Pending,
+    /// Confinement failed or its markers were tampered with during this turn (permanently
+    /// latched for the remainder of the turn).
+    Failed,
+    /// No verified sandbox wrapper is active for this dispatch (unsupported host, failed
+    /// startup self-test, or a driver that does not wrap shell commands).
+    Unsandboxed,
+}
+
 /// Shared per-turn confinement state between `ProviderHub`, the running driver, and `LiveTurn`'s
 /// approval evaluator. Strictly fail-closed (`is_verified() == false`) unless a driver actively
 /// holds an [`ActiveSandboxGuard`] with a verified [`Confined`] receipt, the provider binary has
@@ -721,6 +739,7 @@ pub struct TurnSandboxController {
     active: AtomicBool,
     wrapper_seen: AtomicBool,
     latched_failed: AtomicBool,
+    handshake_retry_used: AtomicBool,
     inner: Mutex<ControllerInner>,
 }
 
@@ -740,6 +759,7 @@ impl TurnSandboxController {
         inner.attempt_gen = inner.attempt_gen.wrapping_add(1);
         self.active.store(false, Ordering::SeqCst);
         self.wrapper_seen.store(false, Ordering::SeqCst);
+        self.handshake_retry_used.store(false, Ordering::SeqCst);
         inner.prepared = None;
         inner.receipt = None;
         inner.failure_marker = None;
@@ -808,6 +828,7 @@ impl TurnSandboxController {
         let mut inner = self.lock();
         inner.attempt_gen = inner.attempt_gen.wrapping_add(1);
         self.wrapper_seen.store(false, Ordering::SeqCst);
+        self.handshake_retry_used.store(false, Ordering::SeqCst);
         if !self.latched_failed.load(Ordering::SeqCst) {
             if let (Some(fail_id), Some(seen_id)) = (verified_fail_id, verified_seen_id) {
                 inner.receipt = Some(receipt);
@@ -911,20 +932,45 @@ impl TurnSandboxController {
         }
     }
 
+    /// Claims the one-time pending-handshake retry nudge for this armed attempt. Returns `true`
+    /// only on the first call per armed attempt; subsequent calls return `false` so approval
+    /// falls back to asking the person.
+    pub fn take_pending_handshake_retry(&self) -> bool {
+        !self.handshake_retry_used.swap(true, Ordering::SeqCst)
+    }
+
+    /// Returns one consistent point-in-time confinement classification from a single poll of
+    /// failure and handshake state so callers never observe mismatched `latched_failed` vs
+    /// `verified` readings across separate calls.
+    pub fn confinement(&self) -> TurnConfinement {
+        self.poll_failure_marker();
+        if self.latched_failed.load(Ordering::SeqCst) {
+            return TurnConfinement::Failed;
+        }
+        if !self.active.load(Ordering::SeqCst) {
+            return TurnConfinement::Unsandboxed;
+        }
+        let verified = self.poll_seen_marker();
+        // Re-check `latched_failed` after polling so a concurrent failure never degrades into
+        // `Verified` or `Pending`.
+        if self.latched_failed.load(Ordering::SeqCst) {
+            TurnConfinement::Failed
+        } else if verified {
+            TurnConfinement::Verified
+        } else {
+            TurnConfinement::Pending
+        }
+    }
+
     /// `true` only while a verified `Confined` sandbox wrapper is actively armed for the current
     /// dispatch, the provider binary has completed the live wrapper handshake, and no failure
     /// has latched.
     pub fn is_verified(&self) -> bool {
-        self.poll_failure_marker();
-        if self.latched_failed.load(Ordering::SeqCst) || !self.active.load(Ordering::SeqCst) {
-            return false;
-        }
-        self.poll_seen_marker()
+        self.confinement() == TurnConfinement::Verified
     }
 
     pub fn is_latched_failed(&self) -> bool {
-        self.poll_failure_marker();
-        self.latched_failed.load(Ordering::SeqCst)
+        self.confinement() == TurnConfinement::Failed
     }
 
     #[cfg(test)]
@@ -3192,9 +3238,15 @@ mod tests {
     #[test]
     fn controller_defaults_unverified_and_latches_failure() {
         let ctl = Arc::new(TurnSandboxController::new());
+        assert_eq!(ctl.confinement(), TurnConfinement::Unsandboxed);
         assert!(!ctl.is_verified());
         assert!(!ctl.is_latched_failed());
+        assert!(ctl.take_pending_handshake_retry());
+        assert!(!ctl.take_pending_handshake_retry());
+        ctl.reset_for_attempt();
+        assert!(ctl.take_pending_handshake_retry());
         ctl.latch_failed();
+        assert_eq!(ctl.confinement(), TurnConfinement::Failed);
         assert!(!ctl.is_verified());
         assert!(ctl.is_latched_failed());
     }

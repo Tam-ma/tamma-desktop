@@ -17,6 +17,7 @@
   import { ui } from "../../stores/ui.svelte";
   import { formatStatusLabel } from "../../workflows/completion";
   import { tammaAi } from "../../brain/brain.svelte";
+  import { waitsForBrainRun } from "../../brain/tamma-ai";
   import AgentMessageBubble from "./AgentMessageBubble.svelte";
   import BrainWaitCard from "./BrainWaitCard.svelte";
   import AgentMessageRow from "./AgentMessageRow.svelte";
@@ -47,7 +48,7 @@
   /** The open questions of the Tamma AI run this note says is paused: answered here, in the
    *  thread, as well as in Settings. They live in memory only (`brain_run_pending`). */
   const runWaits = $derived(
-    item.kind === "message" && item.brainRunId ? tammaAi.waits.filter((w) => w.runId === item.brainRunId) : [],
+    item.kind === "message" && item.brainRunId ? waitsForBrainRun(tammaAi.waits, item.brainRunId) : [],
   );
   let now = $state(Date.now());
   $effect(() => {

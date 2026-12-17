@@ -1666,7 +1666,8 @@ impl LiveTurn {
         // `sandbox_verified` is derived solely from the live `TurnSandboxController`; an
         // incoming `policy.sandbox_verified = true` can never override an inactive controller,
         // failed verification, or unsupported driver.
-        let sandbox_verified = !self.sandbox.is_latched_failed() && self.sandbox.is_verified();
+        let sandbox_verified =
+            self.sandbox.confinement() == crate::sandbox::TurnConfinement::Verified;
         let agent_anchor = self.agent_anchor.get();
         let xdg = self.xdg_config_home.lock().ok().and_then(|g| g.clone());
         let xdg_changed = xdg.is_some() && xdg != self.policy.xdg_config_home;

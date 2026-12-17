@@ -567,6 +567,7 @@ export const ar: Record<MessageKey, string> = {
   "providerHealth.reason.recovered": "عاد مجددًا",
   "providerHealth.reason.manual": "باختيارك",
   "providerHealth.reason.error": "أخطاء",
+  "providerHealth.reason.restrictions_unenforced": "لا يفرض قيود الخطوات",
   "providerHealth.openUsage": "الاستخدام والحدود",
   "providerHealth.openSettings": "إعدادات المزوّدين",
   "providerHealth.chat.outUntil": "نفد {account} حتى {time}",
@@ -584,6 +585,8 @@ export const ar: Record<MessageKey, string> = {
   "providerHealth.chat.backSwitching": "عاد {account}؛ سأعود إليه.",
   "providerHealth.chat.movedNearly": "قارب {from} على النفاد، لذا نقلت العمل إلى {to}.",
   "providerHealth.chat.movedErrors": "واجه {from} أخطاء، لذا نقلت العمل إلى {to}.",
+  "providerHealth.chat.restrictionsSkipped": "تم تخطّي {from} لأنه لا يستطيع فرض قوائم الأدوات المسموحة أو حدّ الجولات؛ أستخدم {to} بدلًا منه.",
+  "providerHealth.chat.restrictionsSkippedRole": "تم تخطّي {from} لخطوات {role} لأنه لا يستطيع فرض قوائم الأدوات المسموحة أو حدّ الجولات؛ أستخدم {to} بدلًا منه.",
   "status.language": "اللغة: {lang}",
 
   "policy.toastTitle": "الاستقلالية {old} ← {new} ({surface})",
@@ -1420,6 +1423,7 @@ export const ar: Record<MessageKey, string> = {
 
   "decision.feedbackLabel": "ما الذي ينبغي تغييره؟",
   "decision.feedbackPlaceholder": "صف التعديل المطلوب قبل الإرسال…",
+  "decision.commandTruncated": "لم يُعرض آخر {count} حرفًا.",
   "decision.planLoading": "جارٍ تحميل التفاصيل…",
   "decision.showMore": "عرض الكل",
   "decision.planSummary": "الملخّص",

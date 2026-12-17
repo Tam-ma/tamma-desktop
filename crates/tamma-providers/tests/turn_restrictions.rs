@@ -377,3 +377,224 @@ fn default_chain_fails_closed_and_reviews_stay_on_enforcing_accounts() {
         .unwrap();
     assert_eq!(single["status"], "completed", "{single}");
 }
+
+#[test]
+fn restricted_turn_skipping_chosen_account_emits_restrictions_skipped_event() {
+    use std::sync::Mutex;
+    use tamma_providers::events as ev;
+
+    let dir = tempfile::tempdir().unwrap();
+    let factory = ScriptedFactory::new();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let sink_rec = Arc::clone(&recorded);
+    let sink: EventSink = Arc::new(move |e| {
+        sink_rec.lock().unwrap().push(e);
+    });
+    let hub = Arc::new(
+        ProviderHub::open(
+            HubConfig {
+                providers_dir: dir.path().join("providers"),
+                factory: factory.clone(),
+                clock: Arc::new(SystemClock),
+                ambient: AmbientEnv::Fixed(vec![
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                    ("HOME".into(), dir.path().join("home").display().to_string()),
+                    (
+                        "USERPROFILE".into(),
+                        dir.path().join("home").display().to_string(),
+                    ),
+                ]),
+                default_mcp_servers: Vec::new(),
+                secrets: None,
+                env_secrets: Arc::new(tamma_providers::env_secrets::NoKeychain),
+                sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
+            },
+            sink,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    for (id, driver, model) in [
+        ("codex-chosen", "codex", "gpt-6.2-astra"),
+        ("claude-fallback", "claude", "opus"),
+    ] {
+        hub.register(spec(json!({
+            "instance_id": id,
+            "driver": driver,
+            "account": id,
+            "account_home": "isolated",
+            "models": [model],
+        })))
+        .unwrap();
+    }
+    factory
+        .account("codex-chosen")
+        .set_enforces_restrictions(false);
+    hub.set_chain(spec(json!({
+        "chain": {
+            "id": "desktop-planner",
+            "scope": { "role": "planner" },
+            "entries": [
+                { "instance_id": "codex-chosen", "model": "gpt-6.2-astra" },
+                { "instance_id": "claude-fallback", "model": "opus" },
+            ]
+        }
+    })))
+    .unwrap();
+
+    let res = hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-skip-event",
+            "role": "planner",
+            "task": "tamma-ai planner step 1",
+            "input": "plan it",
+            "allowed_tools": ["Read"],
+            "max_turns": 4,
+        })))
+        .unwrap();
+    assert_eq!(res["status"], "completed", "{res}");
+    assert_eq!(res["selected"]["instance_id"], "claude-fallback", "{res}");
+
+    let events = recorded.lock().unwrap();
+    let skipped = events
+        .iter()
+        .find(|e| e.event_type == ev::RESTRICTIONS_SKIPPED)
+        .expect("PROVIDER_FAILOVER.RESTRICTIONS.SKIPPED event must be emitted");
+    assert_eq!(skipped.payload["fromAccountId"], "codex-chosen");
+    assert_eq!(skipped.payload["fromModel"], "gpt-6.2-astra");
+    assert_eq!(skipped.payload["toAccountId"], "claude-fallback");
+    assert_eq!(skipped.payload["toModel"], "opus");
+    assert_eq!(skipped.payload["role"], "planner");
+    assert_eq!(skipped.payload["reason"], "restrictions_unenforced");
+    assert!(
+        skipped.payload.get("task").is_none(),
+        "RESTRICTIONS.SKIPPED must carry closed metadata only, never free-form task text: {}",
+        skipped.payload
+    );
+}
+
+#[test]
+fn existing_route_switching_for_restrictions_emits_restrictions_skipped_event() {
+    use std::sync::Mutex;
+    use tamma_providers::events as ev;
+
+    let dir = tempfile::tempdir().unwrap();
+    let factory = ScriptedFactory::new();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let sink_rec = Arc::clone(&recorded);
+    let sink: EventSink = Arc::new(move |e| {
+        sink_rec.lock().unwrap().push(e);
+    });
+    let hub = Arc::new(
+        ProviderHub::open(
+            HubConfig {
+                providers_dir: dir.path().join("providers"),
+                factory: factory.clone(),
+                clock: Arc::new(SystemClock),
+                ambient: AmbientEnv::Fixed(vec![
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                    ("HOME".into(), dir.path().join("home").display().to_string()),
+                    (
+                        "USERPROFILE".into(),
+                        dir.path().join("home").display().to_string(),
+                    ),
+                ]),
+                default_mcp_servers: Vec::new(),
+                secrets: None,
+                env_secrets: Arc::new(tamma_providers::env_secrets::NoKeychain),
+                sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
+            },
+            sink,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    for (id, driver, model) in [
+        ("codex-chosen", "codex", "gpt-6.2-astra"),
+        ("claude-fallback", "claude", "opus"),
+    ] {
+        hub.register(spec(json!({
+            "instance_id": id,
+            "driver": driver,
+            "account": id,
+            "account_home": "isolated",
+            "models": [model],
+        })))
+        .unwrap();
+    }
+    factory
+        .account("codex-chosen")
+        .set_enforces_restrictions(false);
+    hub.set_chain(spec(json!({
+        "chain": {
+            "id": "desktop-planner",
+            "scope": { "role": "planner" },
+            "entries": [
+                { "instance_id": "codex-chosen", "model": "gpt-6.2-astra" },
+                { "instance_id": "claude-fallback", "model": "opus" },
+            ]
+        }
+    })))
+    .unwrap();
+
+    // First turn is unrestricted: establishes an existing workflow route on `codex-chosen`.
+    let first = hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-existing-route",
+            "role": "planner",
+            "input": "unrestricted warmup",
+        })))
+        .unwrap();
+    assert_eq!(first["status"], "completed", "{first}");
+    assert_eq!(first["selected"]["instance_id"], "codex-chosen", "{first}");
+    recorded.lock().unwrap().clear();
+
+    // Second turn on the same workflow requires restrictions and carries sensitive prompt text
+    // with no explicit `task` field: the existing route switches from codex to claude and must
+    // emit RESTRICTIONS.SKIPPED with closed metadata only (and not a false error failover).
+    let second = hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-existing-route",
+            "role": "planner",
+            "input": "private prompt details that must stay out of closed metadata",
+            "allowed_tools": ["Read"],
+            "max_turns": 4,
+        })))
+        .unwrap();
+    assert_eq!(second["status"], "completed", "{second}");
+    assert_eq!(
+        second["selected"]["instance_id"], "claude-fallback",
+        "{second}"
+    );
+
+    let events = recorded.lock().unwrap();
+    let skipped = events
+        .iter()
+        .find(|e| e.event_type == ev::RESTRICTIONS_SKIPPED)
+        .expect("switching an existing route for restrictions must emit RESTRICTIONS.SKIPPED");
+    assert_eq!(skipped.payload["fromAccountId"], "codex-chosen");
+    assert_eq!(skipped.payload["fromModel"], "gpt-6.2-astra");
+    assert_eq!(skipped.payload["toAccountId"], "claude-fallback");
+    assert_eq!(skipped.payload["toModel"], "opus");
+    assert_eq!(skipped.payload["role"], "planner");
+    assert_eq!(skipped.payload["reason"], "restrictions_unenforced");
+    assert!(
+        skipped.payload.get("task").is_none(),
+        "payload must omit task text: {}",
+        skipped.payload
+    );
+    assert!(
+        !skipped
+            .payload
+            .to_string()
+            .contains("private prompt details"),
+        "payload must not leak prompt text: {}",
+        skipped.payload
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.event_type == ev::FAILOVER_SWITCHED && e.payload["reason"] == "error"),
+        "a restrictions-only switch must not emit a misleading error failover: {events:?}"
+    );
+}

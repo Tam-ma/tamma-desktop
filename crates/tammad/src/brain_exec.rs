@@ -523,22 +523,55 @@ Return a JSON object with:
         let workflow = self.workflow.clone();
         let cancel = ctx.cancel.clone();
         // Whether this turn's shell commands run in the verified sandbox, as the hub and the
-        // driver set it for the attempt running now: a check the agent runs unconfined is
-        // `test.run` only while the worktree is clean at the base commit (TAM-110).
+        // driver set it for the attempt running now: both `shell.run.local` (40 confined vs 85
+        // unconfined) and `test.run` (confined vs clean-at-base, TAM-110) follow it.
         let turn_sandbox = Arc::new(tamma_providers::sandbox::TurnSandboxController::new());
         let confined_turn = turn_sandbox.clone();
         let execution = tamma_providers::driver::TurnExecutionContext::default()
             .with_sandbox_controller(turn_sandbox)
             .with_approvals(Arc::new(FnApprovals(move |request: &ApprovalRequest| {
-                let confinement = if confined_turn.is_verified() {
-                    CheckConfinement::Sandboxed
-                } else {
-                    CheckConfinement::Unsandboxed
+                let turn_confinement = confined_turn.confinement();
+                let (sandbox_verified, confinement) = match turn_confinement {
+                    tamma_providers::sandbox::TurnConfinement::Verified => {
+                        (true, CheckConfinement::Sandboxed)
+                    }
+                    tamma_providers::sandbox::TurnConfinement::Failed => {
+                        (false, CheckConfinement::SandboxFailed)
+                    }
+                    tamma_providers::sandbox::TurnConfinement::Pending
+                    | tamma_providers::sandbox::TurnConfinement::Unsandboxed => {
+                        (false, CheckConfinement::Unsandboxed)
+                    }
                 };
+                let live_dial = workflows
+                    .upgrade()
+                    .map(|wf| wf.effective_dial())
+                    .unwrap_or(policy.dial);
+                let turn_policy =
+                    if sandbox_verified == policy.sandbox_verified && live_dial == policy.dial {
+                        std::borrow::Cow::Borrowed(&policy)
+                    } else {
+                        std::borrow::Cow::Owned(tamma_providers::approvals::ReadPolicy {
+                            dial: live_dial,
+                            sandbox_verified,
+                            ..policy.clone()
+                        })
+                    };
+                if turn_confinement == tamma_providers::sandbox::TurnConfinement::Pending {
+                    if let Some(deny) = pending_sandbox_handshake_deny(
+                        &turn_policy,
+                        scope.as_deref(),
+                        &cancel,
+                        request,
+                        &confined_turn,
+                    ) {
+                        return deny;
+                    }
+                }
                 decide_tool_call(
                     &workflows,
                     workflow.as_ref(),
-                    &policy,
+                    &turn_policy,
                     scope.as_deref(),
                     &cancel,
                     request,
@@ -786,12 +819,16 @@ Return a JSON object with:
             // `test.run` holds only while that code runs in the agent's own sandbox, or, on a
             // host without one, while the worktree is still as at the base commit (TAM-110).
             let gate = |confinement: CheckConfinement| {
+                let gate_policy = tamma_providers::approvals::ReadPolicy {
+                    sandbox_verified: matches!(confinement, CheckConfinement::Sandboxed),
+                    ..check_policy.clone()
+                };
                 let Some((command, (action, level))) =
                     shlex::try_join(argv.iter().map(String::as_str))
                         .ok()
                         .and_then(|command| {
                             let gated = shell_gate(
-                                &check_policy,
+                                &gate_policy,
                                 Some(root),
                                 &ApprovalRequest {
                                     request_id: "verify-check".into(),
@@ -808,7 +845,7 @@ Return a JSON object with:
                 else {
                     return false;
                 };
-                let summary = shell_card_summary(&command, &action, &check_policy.commands);
+                let summary = shell_card_summary(&command, &action, &gate_policy.commands);
                 self.allowed_described(ctx, &action, level, "Run this project check?", &summary)
             };
             let mut confinement = match (&sandbox, &scratch) {
@@ -2150,6 +2187,10 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             })
             .map_err(workflow_error)?;
         let status = run["status"].as_str().unwrap_or("failed");
+        if status == "awaiting_children" && run["has_waiting_descendant"].as_bool().unwrap_or(false)
+        {
+            return Ok("awaiting_human".to_owned());
+        }
         if !matches!(
             status,
             "running" | "awaiting_children" | "awaiting_human" | "completed"
@@ -2200,6 +2241,56 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
     }
 }
 
+/// When a turn's sandbox wrapper is armed (`TurnConfinement::Pending`) but no Bash call has
+/// completed the live wrapper handshake yet, a direct-first project command (e.g. `node t.js`,
+/// level 85 unsandboxed vs 40 sandboxed) would otherwise open a person gate at dial 75 because
+/// the provider waits for approval before invoking the wrapper. Rather than granting unverified
+/// credit or blocking on a person, deny once per armed attempt with a short instruction to run
+/// `pwd` first (which auto-approves within the dial and completes the handshake) and retry.
+/// If the command is refused, still above the dial when sandboxed, or the one-time retry was
+/// already used, return `None` so normal gating runs.
+fn pending_sandbox_handshake_deny(
+    policy: &tamma_providers::approvals::ReadPolicy,
+    scope: Option<&std::path::Path>,
+    cancel: &tokio_util::sync::CancellationToken,
+    request: &ApprovalRequest,
+    controller: &tamma_providers::sandbox::TurnSandboxController,
+) -> Option<ApprovalDecision> {
+    if cancel.is_cancelled() || policy.sleep_refused(request) {
+        return None;
+    }
+    let canonical = tamma_providers::tool_actions::canonical(request);
+    if !matches!(canonical.tool_name.as_str(), "Bash" | "shell") || shell_without_command(request) {
+        return None;
+    }
+    let (_, unsandboxed_level) = shell_gate(policy, scope, request, CheckConfinement::Unsandboxed)?;
+    if unsandboxed_level <= policy.dial {
+        // Already auto-approved (e.g. `pwd`, `ls`): let it run immediately so it performs the
+        // live wrapper handshake.
+        return None;
+    }
+    let sandboxed_policy = tamma_providers::approvals::ReadPolicy {
+        sandbox_verified: true,
+        ..policy.clone()
+    };
+    let (_, sandboxed_level) = shell_gate(
+        &sandboxed_policy,
+        scope,
+        request,
+        CheckConfinement::Sandboxed,
+    )?;
+    if sandboxed_level > policy.dial {
+        // Still requires a person even inside the verified sandbox; ask immediately.
+        return None;
+    }
+    if !controller.take_pending_handshake_retry() {
+        return None;
+    }
+    Some(ApprovalDecision::deny(
+        "Sandbox not confirmed yet for this turn: run `pwd` first to confirm confinement, then retry.",
+    ))
+}
+
 /// One tool call of a Tamma AI step: refused outside its bounds, then put to the run's
 /// governance gate.
 fn decide_tool_call(
@@ -2229,8 +2320,8 @@ fn decide_tool_call(
         // A command is decided at the level of what it is ([`shell_gate`]).
         "Bash" | "shell" => match shell_gate(policy, scope, request, confinement) {
             Some((action, level)) => {
-                summary = Some(shell_card_summary(
-                    &shell_command_text(&canonical.input["command"]),
+                summary = Some(shell_card_summary_from_value(
+                    &canonical.input["command"],
                     &action,
                     &policy.commands,
                 ));
@@ -2339,7 +2430,16 @@ fn shell_gate(
 ) -> Option<(String, u8)> {
     use tamma_decide::decision::DecisionModule;
     use tamma_providers::project_checks::Verdict;
-    let classified = bounded_classification(policy, scope, request)?;
+    // Never credit a command with a verified sandbox unless this attempt is actually confined.
+    let policy = if policy.sandbox_verified && confinement != CheckConfinement::Sandboxed {
+        std::borrow::Cow::Owned(tamma_providers::approvals::ReadPolicy {
+            sandbox_verified: false,
+            ..policy.clone()
+        })
+    } else {
+        std::borrow::Cow::Borrowed(policy)
+    };
+    let classified = bounded_classification(&policy, scope, request)?;
     let winning = DecisionModule::with_rules(policy.dial).preview(&classified);
     if winning.action_id != TEST_RUN {
         return Some((winning.action_id, winning.level));
@@ -2382,7 +2482,7 @@ fn shell_gate(
             .filter(|a| unchanged(a))
             .cloned()
             .collect(),
-        ..policy.clone()
+        ..policy.as_ref().clone()
     };
     let strict = DecisionModule::with_rules(policy.dial)
         .preview(&pinned_only.classify_decision("", "", scope, request));
@@ -2395,18 +2495,9 @@ const TEST_RUN: &str = "test.run";
 /// The most of a command a card shows, after whitespace runs are collapsed.
 const MAX_CARD_COMMAND_CHARS: usize = 4_000;
 
-/// A shell call's command as one line: the text it carries, or its argv joined as a shell
-/// would read it.
-fn shell_command_text(command: &serde_json::Value) -> String {
-    match command {
-        serde_json::Value::String(text) => text.clone(),
-        serde_json::Value::Array(words) => {
-            let words: Vec<&str> = words.iter().filter_map(|w| w.as_str()).collect();
-            shlex::try_join(words.iter().copied()).unwrap_or_else(|_| words.join(" "))
-        }
-        _ => String::new(),
-    }
-}
+/// The most of a command a gate event (`TASK.GATE.OPENED`) carries, after redaction and
+/// whitespace collapsing.
+const MAX_GATE_COMMAND_CHARS: usize = 500;
 
 /// `text` with every character other than printable ASCII, line breaks and tabs written as a
 /// visible escape (`\u{200B}`): an allowlist, so no invisible, look-alike or direction-changing
@@ -2462,6 +2553,10 @@ fn collapse_whitespace(text: &str) -> String {
 pub(crate) struct CardText {
     pub(crate) local: String,
     pub(crate) shared: String,
+    pub(crate) command_local: String,
+    pub(crate) command_local_truncated: usize,
+    pub(crate) command_shared: String,
+    pub(crate) command_shared_truncated: usize,
 }
 
 impl CardText {
@@ -2469,7 +2564,231 @@ impl CardText {
         tamma_workflows::engine::CardSummary {
             shared: &self.shared,
             local: &self.local,
+            command_shared: (!self.command_shared.is_empty())
+                .then_some(self.command_shared.as_str()),
+            command_shared_truncated: self.command_shared_truncated,
+            command_local: (!self.command_local.is_empty()).then_some(self.command_local.as_str()),
+            command_local_truncated: self.command_local_truncated,
         }
+    }
+}
+
+/// Single formatting result shared by a card's command field and its summary prose so both
+/// always agree on the shown prefix, truncation count, and whether values were hidden.
+struct FormattedCommand {
+    /// Bounded display string for the dedicated command field (at most `max_chars`, ending with
+    /// `…` when truncated).
+    display: String,
+    /// The exact kept prefix before any trailing ellipsis (at most `max_chars - 1` when
+    /// truncated, or the whole plain command when not truncated).
+    prefix: String,
+    /// Exact number of trailing characters omitted from `plain` (`0` when not truncated).
+    omitted: usize,
+    /// Whether redaction altered the command text.
+    hidden: bool,
+}
+
+/// Formats one redacted command line (invisible characters escaped, whitespace collapsed) so
+/// `display` is at most `max_chars` Unicode scalar values, counting the language-neutral
+/// trailing ellipsis (`…`) inside the budget.
+fn format_command_display(
+    command: &str,
+    redactor: fn(&str) -> String,
+    max_chars: usize,
+) -> FormattedCommand {
+    let scrubbed = redactor(command);
+    let hidden = scrubbed != command;
+    let plain = collapse_whitespace(&escape_invisible(&scrubbed));
+    let total = plain.chars().count();
+    if total <= max_chars {
+        return FormattedCommand {
+            display: plain.clone(),
+            prefix: plain,
+            omitted: 0,
+            hidden,
+        };
+    }
+    const ELLIPSIS: &str = "…";
+    let keep = max_chars.saturating_sub(ELLIPSIS.chars().count());
+    let prefix: String = plain.chars().take(keep).collect();
+    let mut display = prefix.clone();
+    display.push_str(ELLIPSIS);
+    FormattedCommand {
+        display,
+        prefix,
+        omitted: total - keep,
+        hidden,
+    }
+}
+
+/// Returns the index of the shell script argument when `argv` invokes a shell with an inline
+/// script flag (`bash -c`, `sh -c`, `zsh -c`, `bash -lc`, `sh -eu -c`, `pwsh -c`,
+/// `powershell -Command`, `cmd /c`, etc.), including when prefixed by `env`.
+fn shell_script_arg_index(argv: &[&str]) -> Option<usize> {
+    let mut i = 0;
+    if argv
+        .first()
+        .and_then(|s| std::path::Path::new(s).file_name())
+        .and_then(|n| n.to_str())
+        == Some("env")
+    {
+        i += 1;
+        while i < argv.len() && (argv[i].starts_with('-') || argv[i].contains('=')) {
+            i += 1;
+        }
+    }
+    let bin = argv
+        .get(i)
+        .and_then(|s| std::path::Path::new(s).file_name())
+        .and_then(|n| n.to_str())?
+        .to_ascii_lowercase();
+    let bin = bin.strip_suffix(".exe").unwrap_or(&bin);
+    let is_posix_shell = matches!(bin, "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish");
+    let is_ps = matches!(bin, "pwsh" | "powershell");
+    let is_cmd = bin == "cmd";
+    if !(is_posix_shell || is_ps || is_cmd) {
+        return None;
+    }
+    for (idx, flag) in argv.iter().enumerate().skip(i + 1) {
+        if *flag == "--" {
+            break;
+        }
+        let is_script_flag = if is_posix_shell {
+            flag.starts_with('-')
+                && !flag.starts_with("--")
+                && flag.len() >= 2
+                && flag[1..].bytes().all(|b| b.is_ascii_alphabetic())
+                && flag[1..].contains('c')
+        } else if is_ps {
+            matches!(
+                flag.to_ascii_lowercase().as_str(),
+                "-c" | "-command" | "/c" | "/command"
+            )
+        } else {
+            matches!(flag.to_ascii_lowercase().as_str(), "/c" | "/k")
+        };
+        if is_script_flag {
+            return (idx + 1 < argv.len()).then_some(idx + 1);
+        }
+    }
+    None
+}
+
+/// Redacts a single argv element BEFORE shell-joining: shell script elements (e.g. after
+/// `bash -c`/`sh -c`/`zsh -c`) always go through the string `redactor`, while non-script
+/// `KEY=VALUE` arguments with a sensitive key have their entire value scrubbed before
+/// `shlex::try_join` wraps the token in quotes.
+fn redact_argv_element(arg: &str, is_script: bool, redactor: fn(&str) -> String) -> String {
+    if !is_script {
+        if let Some((key, _val)) = arg.split_once('=') {
+            if !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                && tamma_core::redact::is_sensitive_key(key)
+            {
+                return format!("{key}=[REDACTED]");
+            }
+        }
+    }
+    redactor(arg)
+}
+
+/// Redacts every element of an argv slice before joining with `shlex::try_join`, returning the
+/// joined string and whether any element changed under redaction.
+fn redact_shell_argv(argv: &[&str], redactor: fn(&str) -> String) -> (String, bool) {
+    let script_idx = shell_script_arg_index(argv);
+    let mut hidden = false;
+    let redacted_args: Vec<String> = argv
+        .iter()
+        .enumerate()
+        .map(|(idx, arg)| {
+            let out = redact_argv_element(arg, script_idx == Some(idx), redactor);
+            if out != *arg {
+                hidden = true;
+            }
+            out
+        })
+        .collect();
+    let joined = shlex::try_join(redacted_args.iter().map(String::as_str))
+        .unwrap_or_else(|_| redacted_args.join(" "));
+    (joined, hidden)
+}
+
+/// Formats a confirmed check argv array by redacting each element before shell-joining.
+fn format_confirmed_check(argv: &[String], redactor: fn(&str) -> String) -> Option<String> {
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let (joined, _) = redact_shell_argv(&words, redactor);
+    Some(collapse_whitespace(&escape_invisible(&joined)))
+}
+
+/// Formats a command given as a `serde_json::Value` (either a shell string or an argv array),
+/// redacting argv elements BEFORE shell-joining so `shlex::try_join` never mangles quotes or
+/// hides sensitive `KEY=VALUE` / `-c <script>` elements from the redactor.
+fn format_command_value(
+    command: &serde_json::Value,
+    redactor: fn(&str) -> String,
+    max_chars: usize,
+) -> FormattedCommand {
+    match command {
+        serde_json::Value::String(text) => format_command_display(text, redactor, max_chars),
+        serde_json::Value::Array(words) => {
+            let words: Vec<&str> = words.iter().filter_map(|w| w.as_str()).collect();
+            let (scrubbed, hidden) = redact_shell_argv(&words, redactor);
+            let plain = collapse_whitespace(&escape_invisible(&scrubbed));
+            let total = plain.chars().count();
+            if total <= max_chars {
+                return FormattedCommand {
+                    display: plain.clone(),
+                    prefix: plain,
+                    omitted: 0,
+                    hidden,
+                };
+            }
+            const ELLIPSIS: &str = "…";
+            let keep = max_chars.saturating_sub(ELLIPSIS.chars().count());
+            let prefix: String = plain.chars().take(keep).collect();
+            let mut display = prefix.clone();
+            display.push_str(ELLIPSIS);
+            FormattedCommand {
+                display,
+                prefix,
+                omitted: total - keep,
+                hidden,
+            }
+        }
+        _ => format_command_display("", redactor, max_chars),
+    }
+}
+
+/// Card text and command fields built directly from a tool call's `command` JSON value (string
+/// or argv array).
+fn shell_card_summary_from_value(
+    command: &serde_json::Value,
+    action: &str,
+    confirmed: &[Vec<String>],
+) -> CardText {
+    let local_fmt = format_command_value(command, redact_secrets, MAX_CARD_COMMAND_CHARS);
+    let shared_fmt = format_command_value(command, redact_command, MAX_GATE_COMMAND_CHARS);
+    CardText {
+        local: card_text(
+            &local_fmt,
+            action,
+            confirmed,
+            redact_secrets,
+            "Values that look like secrets are hidden.",
+        ),
+        shared: card_text(
+            &shared_fmt,
+            action,
+            confirmed,
+            redact_command,
+            "Values that look like secrets, personal details or local folders are hidden.",
+        ),
+        command_local: local_fmt.display,
+        command_local_truncated: local_fmt.omitted,
+        command_shared: shared_fmt.display,
+        command_shared_truncated: shared_fmt.omitted,
     }
 }
 
@@ -2482,53 +2801,54 @@ fn redact_secrets(command: &str) -> String {
 /// why it is theirs to allow (see [`CardText`] for what each copy hides). Invisible characters
 /// show as escapes; it says when values were hidden, and a command too long to show whole says
 /// so and how much is missing: the person is never shown part of a command as if it were all
-/// of it. Without this the card repeated its title and the person approved blind (benchmark
-/// cmp8).
+/// of it. Both the dedicated command field and the summary prose derive from the same
+/// [`FormattedCommand`] so their truncation counts never contradict each other.
 fn shell_card_summary(command: &str, action: &str, confirmed: &[Vec<String>]) -> CardText {
+    let local_fmt = format_command_display(command, redact_secrets, MAX_CARD_COMMAND_CHARS);
+    let shared_fmt = format_command_display(command, redact_command, MAX_GATE_COMMAND_CHARS);
     CardText {
         local: card_text(
-            command,
+            &local_fmt,
             action,
             confirmed,
             redact_secrets,
             "Values that look like secrets are hidden.",
         ),
         shared: card_text(
-            command,
+            &shared_fmt,
             action,
             confirmed,
             redact_command,
             "Values that look like secrets, personal details or local folders are hidden.",
         ),
+        command_local: local_fmt.display,
+        command_local_truncated: local_fmt.omitted,
+        command_shared: shared_fmt.display,
+        command_shared_truncated: shared_fmt.omitted,
     }
 }
 
 fn card_text(
-    command: &str,
+    fmt: &FormattedCommand,
     action: &str,
     confirmed: &[Vec<String>],
     redactor: fn(&str) -> String,
     hidden_note: &str,
 ) -> String {
-    let scrubbed = redactor(command);
-    let hidden = scrubbed != command;
-    let plain = collapse_whitespace(&escape_invisible(&scrubbed));
-    let total = plain.chars().count();
-    let shown: String = plain.chars().take(MAX_CARD_COMMAND_CHARS).collect();
     let mut notes = Vec::new();
-    if total > MAX_CARD_COMMAND_CHARS {
+    if fmt.omitted > 0 {
         notes.push(format!(
             "The command is too long to show whole: the last {} characters are not shown. \
              Do not allow it unless you know what the rest runs.",
-            total - MAX_CARD_COMMAND_CHARS
+            fmt.omitted
         ));
     }
-    if hidden {
+    if fmt.hidden {
         notes.push(hidden_note.to_owned());
     }
     let checks: Vec<String> = confirmed
         .iter()
-        .filter_map(|argv| shlex::try_join(argv.iter().map(String::as_str)).ok())
+        .filter_map(|argv| format_confirmed_check(argv, redactor))
         .collect();
     notes.push(match action {
         TEST_RUN => "It is one of this project's confirmed checks, and your automation level \
@@ -2547,13 +2867,14 @@ fn card_text(
         _ => "The rules rate what it does above your automation level, so it needs your OK."
             .to_owned(),
     });
-    let cut = if total > MAX_CARD_COMMAND_CHARS {
+    let cut = if fmt.omitted > 0 {
         " [… not shown]"
     } else {
         ""
     };
     format!(
-        "Tamma AI wants to run this command in the project worktree:\n\n{shown}{cut}\n\n{}",
+        "Tamma AI wants to run this command in the project worktree:\n\n{}{cut}\n\n{}",
+        fmt.prefix,
         notes.join("\n\n")
     )
 }
@@ -3905,6 +4226,249 @@ mod tests {
         let note = tamma_workflows::evidence::note(&access_with_ev).expect("evidence note");
         assert!(note.contains(&real_ev.display().to_string()));
         assert!(!note.contains(&spoofed_checkout.display().to_string()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn child_awaiting_human_posts_root_waiting_note_in_chat() {
+        use std::sync::{Arc, Mutex, Weak};
+        use std::time::Duration;
+        use tamma_brain_client::mock::MockBrain;
+        use tamma_brain_client::protocol::ExactCall;
+        use tamma_brain_client::{
+            BrainConfig, BrainService, CallOutcome, CallStatus, ConfigureParams, ExactCallExecutor,
+            RegisterParams, RetryPolicy, RunIdParams, RunPendingParams, RunStartParams,
+        };
+        use tamma_workflows::service::CloudPlanner;
+        use tamma_workflows::{Workflows, WorkflowsConfig};
+
+        struct OkExec;
+        impl ExactCallExecutor for OkExec {
+            fn execute(
+                &self,
+                _ctx: &tamma_brain_client::StepContext<'_>,
+                call: &ExactCall,
+            ) -> CallOutcome {
+                match call {
+                    ExactCall::ProviderTurn { .. } => CallOutcome {
+                        status: CallStatus::Succeeded,
+                        ..Default::default()
+                    },
+                    ExactCall::VerifyGate { .. } => CallOutcome {
+                        tests_passed: Some(true),
+                        lint_passed: Some(true),
+                        ..Default::default()
+                    },
+                    _ => CallOutcome::default(),
+                }
+            }
+        }
+
+        let fixture = "h.e30.s";
+        let mock = MockBrain::start(fixture, "MARKER-CHILD-WAIT")
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = BrainConfig::new(dir.path().join("brain"));
+        cfg.retry = RetryPolicy {
+            attempts: 3,
+            base: Duration::from_millis(5),
+            max: Duration::from_millis(20),
+        };
+        cfg.event_poll = Duration::from_millis(20);
+        let service = Arc::new(BrainService::open(cfg, Arc::new(OkExec)).unwrap());
+        service
+            .configure(ConfigureParams {
+                tamma_ai_enabled: Some(true),
+                brain_url: Some(mock.url()),
+                engine: None,
+            })
+            .unwrap();
+        service.accept_workflow_consent().unwrap();
+        service
+            .set_session(serde_json::from_value(json!({"seat_jwt": fixture})).unwrap())
+            .await
+            .unwrap();
+        service
+            .register_device(RegisterParams {
+                label: Some("test-host".into()),
+            })
+            .await
+            .unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let events_sink = events.clone();
+        let wf_cfg = WorkflowsConfig::new(
+            dir.path().join("wf"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let wf = Arc::new(
+            Workflows::open(
+                wf_cfg,
+                Arc::new(move |ev| {
+                    events_sink
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::to_value(ev).unwrap());
+                    Ok(())
+                }),
+            )
+            .unwrap(),
+        );
+        tamma_workflows::tutorial::testing::seed_finished(&dir.path().join("wf")).unwrap();
+        wf.governance_dial_set(json!({"value": 100}), "local:test")
+            .unwrap();
+
+        let chat_planner = Arc::new(super::ChatPlanner {
+            workflows: Weak::new(),
+            service: service.clone(),
+            hub: None,
+            runtime: tokio::runtime::Handle::current(),
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
+        });
+
+        struct ChildWaitFixturePlanner {
+            inner: Arc<super::ChatPlanner>,
+            started_root: Mutex<Option<String>>,
+        }
+        impl CloudPlanner for ChildWaitFixturePlanner {
+            fn enabled(&self) -> tamma_workflows::Result<bool> {
+                self.inner.enabled()
+            }
+            fn validate_request(&self, request: &str) -> tamma_workflows::Result<()> {
+                self.inner.validate_request(request)
+            }
+            fn start(
+                &self,
+                _workflow: &tamma_workflows::engine::WorkflowRow,
+                _playbook: &str,
+            ) -> tamma_workflows::Result<String> {
+                let params: RunStartParams = serde_json::from_value(json!({
+                    "workflow_id": "await-human-child.v1",
+                    "issue": {"title": "Child wait", "summary": "Test child wait card", "labels": [], "language": "rust"},
+                    "wait": false,
+                }))
+                .unwrap();
+                let run = self
+                    .inner
+                    .runtime
+                    .block_on(self.inner.service.run_start(params))
+                    .map_err(super::workflow_error)?;
+                let id = run["run_id"].as_str().unwrap().to_owned();
+                *self.started_root.lock().unwrap() = Some(id.clone());
+                Ok(id)
+            }
+            fn status(&self, run_id: &str) -> tamma_workflows::Result<String> {
+                self.inner.status(run_id)
+            }
+            fn cancel(&self, run_id: &str) -> tamma_workflows::Result<()> {
+                self.inner.cancel(run_id)
+            }
+        }
+
+        let planner = Arc::new(ChildWaitFixturePlanner {
+            inner: chat_planner,
+            started_root: Mutex::new(None),
+        });
+        wf.set_cloud_planner(planner.clone());
+
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = tamma_git::Git::system().unwrap();
+        git.cmd(&repo).args(["init", "-q"]).run().unwrap();
+        git.cmd(&repo)
+            .args(["config", "user.email", "test@example.com"])
+            .run()
+            .unwrap();
+        git.cmd(&repo)
+            .args(["config", "user.name", "Test"])
+            .run()
+            .unwrap();
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        git.cmd(&repo).args(["add", "README.md"]).run().unwrap();
+        git.cmd(&repo)
+            .args(["commit", "-q", "-m", "init"])
+            .run()
+            .unwrap();
+        let wf_bg = wf.clone();
+        let repo_bg = repo.clone();
+        let drive = tokio::task::spawn_blocking(move || {
+            let res = wf_bg.workflow_start(
+                json!({
+                    "definition_id": "tamma-ai.issue-to-pr",
+                    "repo_path": repo_bg,
+                    "project_id": "shop",
+                    "brief": "Move booking with child wait.",
+                    "test_command": ["true"],
+                }),
+                "local:test",
+            );
+            if let Err(e) = &res {
+                panic!("workflow_start failed: {e:?}");
+            }
+            res
+        });
+
+        // Wait for the root's `tamma_ai.waiting` chat note to be posted while the root run itself
+        // stays in `awaiting_children` and its child is `awaiting_human`.
+        let (root_id, child_id, wait_id) = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let root = planner.started_root.lock().unwrap().clone();
+                if let Some(root_id) = root {
+                    let pending = service
+                        .run_pending(RunPendingParams {
+                            run_id: Some(root_id.clone()),
+                        })
+                        .unwrap();
+                    let note = events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|e| {
+                            e["event_type"] == "ORC.MESSAGE.APPENDED"
+                                && e["payload"]["kind"] == "tamma_ai.waiting"
+                        })
+                        .cloned();
+                    if let (Some(w), Some(ev)) =
+                        (pending["pending"].as_array().and_then(|a| a.first()), note)
+                    {
+                        assert_eq!(ev["payload"]["runId"], json!(root_id.as_str()));
+                        assert_eq!(w["root_run_id"], json!(root_id.as_str()));
+                        let status = service
+                            .run_status(RunIdParams {
+                                run_id: root_id.clone(),
+                            })
+                            .unwrap();
+                        assert_eq!(status["status"], "awaiting_children");
+                        assert_eq!(status["has_waiting_descendant"], true);
+                        break (
+                            root_id,
+                            w["run_id"].as_str().unwrap().to_owned(),
+                            w["wait_id"].as_str().unwrap().to_owned(),
+                        );
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("root tamma_ai.waiting chat note must be posted when child awaits human");
+
+        assert_ne!(child_id, root_id);
+        service
+            .run_respond(
+                serde_json::from_value(json!({
+                    "run_id": child_id,
+                    "wait_id": wait_id,
+                    "choice": "approve",
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(15), drive)
+            .await
+            .expect("workflow drive completes after child wait is answered");
     }
     mod check_results;
     mod full_cycle_tools;

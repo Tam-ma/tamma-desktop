@@ -526,6 +526,7 @@ export const en = {
   "providerHealth.reason.recovered": "back again",
   "providerHealth.reason.manual": "your choice",
   "providerHealth.reason.error": "errors",
+  "providerHealth.reason.restrictions_unenforced": "can't enforce limits",
   "providerHealth.openUsage": "Usage & limits",
   "providerHealth.openSettings": "Provider settings",
   "providerHealth.chat.outUntil": "{account} is out until {time}",
@@ -543,6 +544,8 @@ export const en = {
   "providerHealth.chat.backSwitching": "{account} is back; switching back to it.",
   "providerHealth.chat.movedNearly": "{from} is nearly used up, so I moved work to {to}.",
   "providerHealth.chat.movedErrors": "{from} ran into errors, so I moved work to {to}.",
+  "providerHealth.chat.restrictionsSkipped": "{from} was skipped because it can't enforce tool allowlists or turn limits; I'm using {to} instead.",
+  "providerHealth.chat.restrictionsSkippedRole": "{from} was skipped for {role} steps because it can't enforce tool allowlists or turn limits; I'm using {to} instead.",
   "status.language": "Language: {lang}",
 
   "policy.toastTitle": "Autonomy {old} → {new} ({surface})",
@@ -1419,6 +1422,7 @@ export const en = {
 
   "decision.feedbackLabel": "What should change?",
   "decision.feedbackPlaceholder": "Describe the revision you want before submitting…",
+  "decision.commandTruncated": "{count} trailing characters not shown.",
   "decision.planLoading": "Loading details…",
   "decision.showMore": "Show more",
   "decision.planSummary": "Summary",
