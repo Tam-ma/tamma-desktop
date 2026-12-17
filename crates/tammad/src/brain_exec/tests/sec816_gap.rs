@@ -413,7 +413,7 @@ async fn a_check_the_sandbox_cannot_start_is_gated_never_run_unconfined() {
     };
     std::fs::remove_file(&probe).unwrap();
     let run = run_at_75().await;
-    run.w.hub.set_sandbox(Some(sandbox));
+    run.w.hub.set_sandbox(Some(sandbox.clone()));
     let outside = tempfile::tempdir().unwrap();
     let marker = std::fs::canonicalize(outside.path())
         .unwrap()
@@ -774,4 +774,238 @@ fn a_checks_policy_with_local_servers_is_the_agent_turns() {
         // No local servers available (e.g. Landlock alone): never enable local_server.
         _ => assert!(!net.local_server, "more network than a turn's commands get"),
     }
+}
+
+/// End-to-end regression test for Bug 1: a Tamma AI step (`DaemonExecutor::provider_turn`)
+/// running on a confined Claude Code turn propagates `TurnSandboxController::confinement()`
+/// into `ReadPolicy.sandbox_verified` so `shell.run.local` commands inside the run folder land
+/// at level 40 (no gate at dial 75) after a live per-turn handshake. A direct-first project
+/// command while confinement is `Pending` gets a one-time deny telling the agent to run `pwd`
+/// first (zero person gates once it does), still opens a person gate if it retries without
+/// handshaking, and opens a person gate immediately on an unconfined turn.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confined_claude_brain_step_credits_sandbox_verified_for_project_commands() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_home_dir, home) = fake_home();
+    let probe_dir = tempfile::tempdir().unwrap();
+    let Some((sandbox, _probe)) = start_sandbox(&home, probe_dir.path()) else {
+        return;
+    };
+    let run = run_at_75().await;
+    run.w.hub.set_sandbox(Some(sandbox.clone()));
+
+    let bin_dir = tempfile::tempdir().unwrap();
+    let fake_claude = bin_dir.path().join("fake-claude-brain-step");
+    let script = r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+
+prompt_line = sys.stdin.readline()
+prefix = os.environ.get("CLAUDE_CODE_SHELL_PREFIX")
+
+def ask_bash(req_id, tool_use_id, command):
+    print(json.dumps({
+        "type": "control_request",
+        "request_id": req_id,
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "tool_use_id": tool_use_id,
+            "input": {"command": command},
+        },
+    }), flush=True)
+    resp = json.loads(sys.stdin.readline())
+    inner = resp.get("response", {}).get("response", {})
+    return inner.get("behavior", "deny"), inner.get("message", "")
+
+out = {"has_prefix": bool(prefix)}
+
+if "direct-retry" in prompt_line:
+    first_b, first_msg = ask_bash("req-node-1", "tu-node-1", "node t.js")
+    out["first_behavior"] = first_b
+    out["first_message"] = first_msg
+    pwd_b, _ = ask_bash("req-pwd", "tu-pwd", "pwd")
+    out["pwd_behavior"] = pwd_b
+    if pwd_b == "allow" and prefix:
+        subprocess.run([prefix, "pwd"], capture_output=True, text=True)
+    retry_b, _ = ask_bash("req-node-2", "tu-node-2", "node t.js")
+    out["node_behavior"] = retry_b
+elif "direct-ignore" in prompt_line:
+    first_b, first_msg = ask_bash("req-node-1", "tu-node-1", "node t.js")
+    out["first_behavior"] = first_b
+    out["first_message"] = first_msg
+    # Ignore the nudge and retry without running `pwd`.
+    retry_b, _ = ask_bash("req-node-2", "tu-node-2", "node t.js")
+    out["node_behavior"] = retry_b
+elif "handshake" in prompt_line:
+    ls_b, _ = ask_bash("req-ls", "tu-ls", "ls")
+    if ls_b == "allow" and prefix:
+        subprocess.run([prefix, "ls"], capture_output=True, text=True)
+    node_b, _ = ask_bash("req-node", "tu-node", "node t.js")
+    out["node_behavior"] = node_b
+else:
+    node_b, _ = ask_bash("req-node", "tu-node", "node t.js")
+    out["node_behavior"] = node_b
+
+print(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "session_id": "sess-brain-sb",
+    "result": json.dumps(out),
+}), flush=True)
+"#;
+    std::fs::write(&fake_claude, script).unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Register a real Claude stream-json account pointing at `fake_claude`.
+    let state_dir = tempfile::tempdir().unwrap();
+    let root = tamma_core::StateRoot::open(&state_dir.path().join("state")).unwrap();
+    let mut cfg = crate::DaemonConfig::new(root);
+    cfg.providers.ambient = tamma_providers::AmbientEnv::Fixed(vec![
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("HOME".into(), home.to_string_lossy().into_owned()),
+    ]);
+    cfg.providers.env_secrets = Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default());
+    cfg.providers.sign_in_keychain = Arc::new(tamma_providers::sign_ins::NoKeychainItems);
+    let hub = Arc::new(
+        ProviderHub::open(
+            cfg.providers,
+            tamma_providers::events::null_sink(),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    hub.set_sandbox(Some(sandbox));
+    hub.register(tamma_providers::hub::RegisterSpec {
+        account_home: tamma_providers::registry::AccountHome::Isolated,
+        instance_id: "claude-brain-sb".into(),
+        driver: "claude".into(),
+        display_name: None,
+        account: Some("claude-brain-sb".into()),
+        plan: None,
+        billing: None,
+        accent_color: None,
+        enabled: Some(true),
+        models: vec!["sonnet".into()],
+        config: Some(json!({
+            "transport": "stream_json",
+            "binary": fake_claude.to_string_lossy(),
+        })),
+        env: Default::default(),
+        plan_limits: Vec::new(),
+        credential: None,
+    })
+    .unwrap();
+    for role in ["implementer", "repairer"] {
+        hub.set_chain(
+            serde_json::from_value(json!({
+                "chain": {
+                    "id": format!("desktop-{role}"),
+                    "scope": { "role": role },
+                    "entries": [{ "instance_id": "claude-brain-sb", "model": "sonnet" }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    let exec = DaemonExecutor::new(
+        Some(hub.clone()),
+        Some(run.wt.clone()),
+        Arc::downgrade(&run.w.wf),
+        Some(run.row.clone()),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    let _ = exec.worktree.set(run.wt.clone());
+
+    let run_step = |role: Role, brief: &str| {
+        let cancel = CancellationToken::new();
+        let directive = StepDirective {
+            step_id: "implement".into(),
+            step_seq: 1,
+            stage_id: "implement".into(),
+            pack_version: "p@1".into(),
+            workflow_version: "1".into(),
+            role,
+            recommended_tier: ModelTier::Balanced,
+            compiled_brief: brief.into(),
+            acceptance_checks: Vec::new(),
+            exact_calls: Vec::new(),
+            max_retries: 1,
+            directive_hash: "0".repeat(64),
+            expires_at_ms: 0,
+            watermark_id: String::new(),
+        };
+        let mut delivery = Delivery::default();
+        let (outcome, gated) = tokio::task::block_in_place(|| {
+            watching_gates_running_checks(&run.w.wf, &run.row.workflow_id, &cancel, || {
+                let ctx = StepContext {
+                    run_id: "run-bug1",
+                    depth: 0,
+                    directive: &directive,
+                    cancel: &cancel,
+                };
+                exec.provider_turn(
+                    &ctx,
+                    role,
+                    &["Read".into(), "Write".into(), "Edit".into(), "Bash".into()],
+                    4,
+                    &mut delivery,
+                    None,
+                )
+            })
+        });
+        (outcome, gated)
+    };
+
+    // Turn 1 (implementer): completes THIS turn's wrapper handshake via `ls`, then runs `node t.js`
+    // at level 40 with zero gates.
+    let (out1, gated1) = run_step(Role::Implementer, "handshake");
+    assert!(!gated1, "implementer opened a gate for confined node t.js");
+    assert_eq!(out1.status, CallStatus::Succeeded, "{out1:?}");
+    let body1: Value = serde_json::from_slice(&out1.artifacts[0].bytes).unwrap();
+    assert_eq!(body1["has_prefix"], json!(true), "{body1}");
+    assert_eq!(body1["node_behavior"], json!("allow"), "{body1}");
+
+    // Turn 2 (repairer, direct-first project command): confinement is Pending, so the first
+    // `node t.js` gets a one-time deny asking the agent to run `pwd` (no person gate); after
+    // `pwd` triggers the live wrapper handshake, the retried `node t.js` lands at level 40
+    // with zero person gates.
+    let (out2, gated2) = run_step(Role::Repairer, "direct-retry");
+    assert!(
+        !gated2,
+        "direct-first project command should not open a person gate after one-time pwd retry"
+    );
+    assert_eq!(out2.status, CallStatus::Succeeded, "{out2:?}");
+    let body2: Value = serde_json::from_slice(&out2.artifacts[0].bytes).unwrap();
+    assert_eq!(body2["first_behavior"], json!("deny"), "{body2}");
+    assert!(
+        body2["first_message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("pwd"),
+        "{body2}"
+    );
+    assert_eq!(body2["pwd_behavior"], json!("allow"), "{body2}");
+    assert_eq!(body2["node_behavior"], json!("allow"), "{body2}");
+
+    // Turn 3 (repairer, ignores the one-time pending nudge and retries without handshaking):
+    // still unverified, so the second attempt opens a person gate.
+    let (_out3, gated3) = run_step(Role::Repairer, "direct-ignore");
+    assert!(
+        gated3,
+        "retrying without completing the live handshake must open a person gate"
+    );
+
+    // Turn 4 (unconfined turn, no sandbox on hub): direct-first project command opens a person
+    // gate immediately (no pending-handshake retry).
+    hub.set_sandbox(None);
+    let (_out4, gated4) = run_step(Role::Repairer, "unconfined");
+    assert!(
+        gated4,
+        "an unconfined turn must immediately open a person gate for node t.js"
+    );
 }

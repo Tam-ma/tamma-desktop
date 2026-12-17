@@ -768,6 +768,281 @@ async fn a_step_command_card_shows_the_command_and_why_it_asks() {
         .expect("the command's card on this computer");
     let local_text = local_card["subject"]["local_summary"].as_str().unwrap();
     assert!(local_text.contains("node t.js --only sort"), "{local_text}");
+    assert_eq!(card["subject"]["command"], "node t.js --only sort");
+    assert!(card["subject"].get("local_command").is_none(), "{card}");
+    assert_eq!(
+        local_card["subject"]["local_command"],
+        "node t.js --only sort"
+    );
+
+    // `TASK.GATE.OPENED` also carries the redacted, bounded `command` field.
+    let conn = rusqlite::Connection::open(&w.workflows_db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT payload FROM outbox WHERE event_type = 'TASK.GATE.OPENED' ORDER BY id")
+        .unwrap();
+    let opened_payloads: Vec<Value> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|s| serde_json::from_str(&s.unwrap()).unwrap())
+        .collect();
+    let opened = opened_payloads
+        .iter()
+        .find(|p| p["action_key"] == "shell.run.local")
+        .expect("TASK.GATE.OPENED event for shell.run.local");
+    assert_eq!(opened["command"], "node t.js --only sort");
+}
+
+/// Regression test for ANSI-C `$'...'` quotes with escaped apostrophes and shell-script argv
+/// elements (`bash -c`, `sh -c`, `zsh -c`) in both confirmed checks and array commands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirmed_check_with_ansi_c_shell_script_never_leaks_to_inbox_or_card() {
+    let w = world().await;
+    w.wf.governance_dial_set(json!({"value": 75}), "desktop")
+        .unwrap();
+    let exec = w.executor("acme/gridcalc#9");
+    let row = exec.workflow.clone().unwrap();
+    let (_tmp, wt) = node_worktree();
+    let mut policy = step_policy(true, Some(&wt));
+    policy.commands = vec![
+        argv(&[
+            "bash",
+            "-c",
+            r"export API_TOKEN=$'sample\' private value'; npm test",
+        ]),
+        argv(&["sh", "-c", "API_TOKEN='sample private value'; npm test"]),
+        argv(&[
+            "zsh",
+            "-lc",
+            r"export API_TOKEN=$'sample\' private value'; npm run lint",
+        ]),
+    ];
+    let workflows = Arc::downgrade(&w.wf);
+    let cancel = CancellationToken::new();
+    let request = bash("node t.js --only sort");
+    let (decision, gated) = tokio::task::block_in_place(|| {
+        watching_gates(&w.wf, &row.workflow_id, &cancel, || {
+            decide_tool_call(
+                &workflows,
+                Some(&row),
+                &policy,
+                Some(&wt),
+                &cancel,
+                &request,
+                CheckConfinement::Sandboxed,
+            )
+        })
+    });
+    assert!(gated, "the command did not ask the person");
+    assert!(!decision.is_allow());
+
+    let shared_inbox =
+        w.wf.task_inbox(json!({"workflow_id": row.workflow_id, "state": "all"}))
+            .unwrap();
+    let shared_card = shared_inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["action_key"] == "shell.run.local")
+        .expect("shared card");
+    let local_inbox =
+        w.wf.task_inbox_local(json!({"workflow_id": row.workflow_id, "state": "all"}))
+            .unwrap();
+    let local_card = local_inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["action_key"] == "shell.run.local")
+        .expect("local card");
+
+    for text in [
+        shared_card["summary"].as_str().unwrap(),
+        local_card["subject"]["local_summary"].as_str().unwrap(),
+    ] {
+        for leaked in ["sample", "private", "value"] {
+            assert!(
+                !text.contains(leaked),
+                "leaked `{leaked}` in inbox summary: {text}"
+            );
+        }
+        assert!(text.contains("npm test"), "{text}");
+        assert!(text.contains("npm run lint"), "{text}");
+    }
+
+    // Also verify array-form tool commands invoking `bash -c` / `sh -c` with ANSI-C quotes.
+    let argv_cmd = json!([
+        "bash",
+        "-c",
+        r"export API_TOKEN=$'sample\' private value'; npm test"
+    ]);
+    let card = shell_card_summary_from_value(&argv_cmd, "shell.run.local", &[]);
+    for text in [
+        &card.command_shared,
+        &card.command_local,
+        &card.shared,
+        &card.local,
+    ] {
+        for leaked in ["sample", "private", "value"] {
+            assert!(
+                !text.contains(leaked),
+                "leaked `{leaked}` in argv card: {text}"
+            );
+        }
+        assert!(text.contains("npm test"), "{text}");
+    }
+}
+
+/// `TASK.GATE.OPENED` carries a redacted, bounded `command` (secrets, URL userinfo, quoted
+/// assignments, and local paths hidden; long commands cut with a language-neutral ellipsis
+/// counted inside the 500-char limit and an omitted-char count for localized UI messaging).
+#[test]
+fn gate_command_field_redacts_secrets_and_cuts_long_commands() {
+    let token = ["sk", "-live-", "1234567890abcdef1234"].concat();
+    let local_path = ["/", "Users", "/someone/drop/key"].concat();
+    let card = shell_card_summary(
+        &format!("API_TOKEN={token} cp {local_path} out.txt"),
+        "shell.run.local",
+        &[],
+    );
+    assert!(
+        !card.command_shared.contains(&token),
+        "{}",
+        card.command_shared
+    );
+    assert!(
+        !card.command_shared.contains(&local_path),
+        "{}",
+        card.command_shared
+    );
+    assert!(
+        !card.command_local.contains(&token),
+        "{}",
+        card.command_local
+    );
+    assert!(
+        card.command_local.contains(&local_path),
+        "{}",
+        card.command_local
+    );
+    assert_eq!(card.command_shared_truncated, 0);
+    assert_eq!(card.command_local_truncated, 0);
+
+    // URL userinfo, single/double quoted assignments, and `export X=...` are all scrubbed.
+    let url_card = shell_card_summary(
+        "curl https://demo:example@localhost:8080/status",
+        "shell.run.local",
+        &[],
+    );
+    for text in [
+        &url_card.command_shared,
+        &url_card.command_local,
+        &url_card.shared,
+        &url_card.local,
+    ] {
+        assert!(!text.contains("demo:example"), "{text}");
+        assert!(!text.contains("demo"), "{text}");
+        assert!(!text.contains("example"), "{text}");
+        assert!(text.contains("localhost:8080/status"), "{text}");
+    }
+
+    for cmd in [
+        "API_TOKEN='sample private value' npm test",
+        r#"export API_TOKEN="sample private value" && npm test"#,
+        "export 'API_TOKEN=sample private value' && npm test",
+        r#"export "DB_PASSWORD=multi word phrase" && npm test"#,
+        "env 'API_TOKEN=sample private value' npm test",
+    ] {
+        let quoted_card = shell_card_summary(cmd, "shell.run.local", &[]);
+        for text in [
+            &quoted_card.command_shared,
+            &quoted_card.command_local,
+            &quoted_card.shared,
+            &quoted_card.local,
+        ] {
+            for leaked in ["sample", "private", "value", "multi", "word", "phrase"] {
+                assert!(
+                    !text.contains(leaked),
+                    "leaked `{leaked}` for `{cmd}`: {text}"
+                );
+            }
+            assert!(text.contains("npm test"), "{text}");
+        }
+    }
+
+    // Confirmed check commands embedded in the shared/local explanations have each argv element
+    // redacted BEFORE shell-joining so multi-word `KEY=VALUE` args never leak trailing words.
+    let confirmed_token = ["ghp_", "abcd1234efgh5678ijkl9012mnop3456qrst"].concat();
+    let check_card = shell_card_summary(
+        "node t.js",
+        "shell.run.local",
+        &[
+            argv(&["env", "API_TOKEN=sample private value", "npm", "test"]),
+            argv(&[
+                "curl",
+                &format!("https://demo:example@localhost:8080/check?k={confirmed_token}"),
+                &local_path,
+            ]),
+        ],
+    );
+    for text in [&check_card.shared, &check_card.local] {
+        for leaked in ["sample", "private", "value", "demo:example"] {
+            assert!(!text.contains(leaked), "leaked `{leaked}` in check: {text}");
+        }
+        assert!(!text.contains(&confirmed_token), "{text}");
+        assert!(text.contains("API_TOKEN=[REDACTED]"), "{text}");
+    }
+    assert!(
+        !check_card.shared.contains(&local_path),
+        "{}",
+        check_card.shared
+    );
+
+    // Truncation counts its language-neutral ellipsis inside the limit and uses the EXACT same
+    // formatting result for both the command field and summary prose (no contradictory counts).
+    let long = format!("node t.js {}", "a ".repeat(400));
+    let long_card = shell_card_summary(&long, "shell.run.local", &[]);
+    assert!(
+        long_card.command_shared.ends_with('…'),
+        "{}",
+        long_card.command_shared
+    );
+    assert!(
+        !long_card.command_shared.contains("not shown"),
+        "{}",
+        long_card.command_shared
+    );
+    assert_eq!(
+        long_card.command_shared.chars().count(),
+        MAX_GATE_COMMAND_CHARS,
+        "len={}",
+        long_card.command_shared.chars().count()
+    );
+    assert!(long_card.command_shared_truncated > 0);
+    assert!(
+        long_card.shared.contains(&format!(
+            "the last {} characters are not shown",
+            long_card.command_shared_truncated
+        )),
+        "shared summary must match command_shared_truncated ({}): {}",
+        long_card.command_shared_truncated,
+        long_card.shared
+    );
+
+    // A 4,001-character command reports the exact same omitted count (2) in both
+    // `command_local_truncated` and `local` summary.
+    let exact_4001 = "x".repeat(MAX_CARD_COMMAND_CHARS + 1);
+    let card_4001 = shell_card_summary(&exact_4001, "shell.run.local", &[]);
+    assert_eq!(
+        card_4001.command_local.chars().count(),
+        MAX_CARD_COMMAND_CHARS
+    );
+    assert_eq!(card_4001.command_local_truncated, 2);
+    assert!(
+        card_4001
+            .local
+            .contains("the last 2 characters are not shown"),
+        "local summary must match command_local_truncated (2): {}",
+        card_4001.local
+    );
 }
 
 /// Shepherd review of #836: the person must see the paths a command acts on (`rm -rf <path>`,
@@ -840,13 +1115,20 @@ fn a_command_card_never_hides_the_end_of_a_command() {
     let summary = shell_card_summary(&padded, "shell.run.local", &[]).local;
     assert!(summary.contains("node t.js ; node evil.js"), "{summary}");
     let long = format!("node t.js {}", "a ".repeat(3_000));
-    let summary = shell_card_summary(&long, "shell.run.local", &[]).local;
-    assert!(summary.contains("[… not shown]"), "{summary}");
+    let card = shell_card_summary(&long, "shell.run.local", &[]);
+    assert!(card.local.contains("[… not shown]"), "{}", card.local);
+    assert_eq!(card.command_local_truncated, 2010);
     assert!(
-        summary.contains("the last 2009 characters are not shown"),
-        "{summary}"
+        card.local
+            .contains("the last 2010 characters are not shown"),
+        "{}",
+        card.local
     );
-    assert!(summary.contains("Do not allow it unless"), "{summary}");
+    assert!(
+        card.local.contains("Do not allow it unless"),
+        "{}",
+        card.local
+    );
     // Characters a person cannot see show as escapes, never dropped or hidden; a no-break
     // space (one word to the shell) is not shown as a word break.
     let sneaky = "node t.js\u{200B}\u{202E}; node\u{00A0}evil.js\u{0007}\u{2800}\u{E000}";
@@ -860,5 +1142,78 @@ fn a_command_card_never_hides_the_end_of_a_command() {
         "\\u{E000}",
     ] {
         assert!(summary.contains(escaped), "{escaped}: {summary}");
+    }
+}
+
+/// In a verified sandbox, `shell.run.local` is level 40 (no `no_sandbox` raise), so project
+/// commands inside the run folder run at dial 75 without opening a gate. Without confinement
+/// (or after sandbox failure), `shell_gate` fails closed to 85 and asks even if the caller set
+/// `sandbox_verified: true`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sandboxed_step_command_lands_at_40_and_runs_at_dial_75() {
+    let w = world().await;
+    w.wf.governance_dial_set(json!({"value": 75}), "desktop")
+        .unwrap();
+    let exec = w.executor("acme/gridcalc#9");
+    let row = exec.workflow.clone().unwrap();
+    let (_tmp, wt) = node_worktree();
+    let mut policy = step_policy(true, Some(&wt));
+    policy.sandbox_verified = true;
+    let workflows = Arc::downgrade(&w.wf);
+
+    for cmd in ["cargo test", "node t.js", "npm run build"] {
+        let req = bash(cmd);
+        assert_eq!(
+            shell_gate(&policy, Some(&wt), &req, CheckConfinement::Sandboxed),
+            Some(("shell.run.local".to_owned(), 40)),
+            "verified sandbox must classify {cmd} at level 40"
+        );
+        let cancel = CancellationToken::new();
+        let (decision, gated) = tokio::task::block_in_place(|| {
+            watching_gates(&w.wf, &row.workflow_id, &cancel, || {
+                decide_tool_call(
+                    &workflows,
+                    Some(&row),
+                    &policy,
+                    Some(&wt),
+                    &cancel,
+                    &req,
+                    CheckConfinement::Sandboxed,
+                )
+            })
+        });
+        assert!(!gated, "{cmd} opened a gate despite verified sandbox");
+        assert!(decision.is_allow(), "{cmd} was not allowed at dial 75");
+
+        // Fail closed: an unconfined or failed confinement never keeps sandbox_verified.
+        for unconfined in [
+            CheckConfinement::Unsandboxed,
+            CheckConfinement::SandboxFailed,
+        ] {
+            assert_eq!(
+                shell_gate(&policy, Some(&wt), &req, unconfined),
+                Some(("shell.run.local".to_owned(), 85)),
+                "{unconfined:?} must fail closed to 85 for {cmd}"
+            );
+            let cancel = CancellationToken::new();
+            let (decision, gated) = tokio::task::block_in_place(|| {
+                watching_gates(&w.wf, &row.workflow_id, &cancel, || {
+                    decide_tool_call(
+                        &workflows,
+                        Some(&row),
+                        &policy,
+                        Some(&wt),
+                        &cancel,
+                        &req,
+                        unconfined,
+                    )
+                })
+            });
+            assert!(gated, "{unconfined:?} must still ask for {cmd} at dial 75");
+            assert!(
+                !decision.is_allow(),
+                "{unconfined:?} must not auto-allow {cmd}"
+            );
+        }
     }
 }

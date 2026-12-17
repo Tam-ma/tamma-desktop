@@ -1420,6 +1420,7 @@ export const ar: Record<MessageKey, string> = {
 
   "decision.feedbackLabel": "ما الذي ينبغي تغييره؟",
   "decision.feedbackPlaceholder": "صف التعديل المطلوب قبل الإرسال…",
+  "decision.commandTruncated": "لم يُعرض آخر {count} حرفًا.",
   "decision.planLoading": "جارٍ تحميل التفاصيل…",
   "decision.showMore": "عرض الكل",
   "decision.planSummary": "الملخّص",

@@ -72,6 +72,9 @@ pub struct Limits {
     pub max_queued_occurrences: u32,
     /// Grace window: a cron occurrence older than this when evaluated is "missed".
     pub misfire_grace_ms: i64,
+    /// How long the check before merge waits for the asked-items read that review
+    /// started on the same change, before it stops that read and starts its own.
+    pub early_read_wait: Duration,
 }
 
 impl Default for Limits {
@@ -83,6 +86,7 @@ impl Default for Limits {
             test_timeout: Duration::from_secs(600),
             max_queued_occurrences: 1,
             misfire_grace_ms: 60_000,
+            early_read_wait: Duration::from_secs(120),
         }
     }
 }

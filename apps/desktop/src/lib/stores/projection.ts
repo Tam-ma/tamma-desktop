@@ -361,6 +361,7 @@ const FLOW_KIND_TITLES: Record<string, string> = {
   "adl.issue-to-pr": "Fix and merge",
   "adl.plan": "Research and plan",
   "adl.triage": "Triage an issue",
+  "adl.spec": "Write the spec",
   "adl.repo-hygiene": "Repository check",
   "tamma-ai.issue-to-pr": "issue-to-pr",
   "tamma-ai.bugfix-fast": "bugfix-fast",
@@ -413,6 +414,9 @@ const WORKFLOW_STAGE_META: Record<string, { title: string; agent: string }> = {
   research: { title: "Research", agent: "researcher" },
   ambiguity: { title: "Clarity check", agent: "analyst" },
   plan: { title: "Plan", agent: "planner" },
+  epic: { title: "Write the epic", agent: "analyst" },
+  stories: { title: "Write the stories", agent: "analyst" },
+  docs: { title: "Write the spec files", agent: "tamma" },
   ux_design: { title: "Design the interface", agent: "ux_designer" },
   test_spec: { title: "Plan tests", agent: "tester" },
   implement: { title: "Implement", agent: "implementer" },
@@ -1772,11 +1776,20 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const workflowId = str(p, "workflowId") ?? tag(ev, "workflowId") ?? existing?.workflowId;
       const stepTitles = stringMap(p["stepTitles"]) ?? existing?.stepTitles;
       const normalizedTitle = plainDecisionTitle(title, { documentType: docType, documentBody: docBody });
+      const command = existing?.command ?? (subject ? str(subject, "command") : null) ?? undefined;
+      const rawTruncated = subject ? num(subject, "command_truncated") : null;
+      const commandTruncated = existing?.command
+        ? existing.commandTruncated
+        : rawTruncated && rawTruncated > 0
+          ? rawTruncated
+          : undefined;
       const d: LawhDecision = {
         id,
         projectId,
         title: normalizedTitle,
         summary: plainDecisionSummary(str(p, "summary") ?? "", { documentBody: docBody }),
+        ...(command ? { command } : {}),
+        ...(commandTruncated ? { commandTruncated } : {}),
         url: str(p, "url") ?? "",
         status: existing?.status ?? "pending",
         at: at(ev),
