@@ -1224,16 +1224,41 @@ impl Acc {
     }
 
     /// OpenAI-style usage, normalized to disjoint buckets: cached prompt tokens are split out of
-    /// `input_tokens` and reasoning tokens out of `output_tokens` (each is billed once).
-    fn openai_usage(&mut self, input: u64, cached: u64, output: u64, reasoning: u64) {
-        // OpenAI-style APIs bill no separate cache writes.
-        self.reported = crate::driver::UsageReported {
-            input: true,
-            output: true,
-            cache_read: true,
-            cache_write: false,
-        };
-        self.usage = TokenUsage::from_inclusive(input, cached, output, reasoning, 0);
+    /// `input_tokens` and reasoning tokens out of `output_tokens` (each is billed once). Only
+    /// buckets present on the frame are updated so cost-only or partial frames never wipe
+    /// previously reported tokens.
+    fn openai_usage(
+        &mut self,
+        input: Option<u64>,
+        cached: Option<u64>,
+        output: Option<u64>,
+        reasoning: Option<u64>,
+    ) {
+        if input.is_some() || cached.is_some() {
+            let cached_val = cached.unwrap_or(self.usage.cached_input_tokens);
+            let inclusive_in = input.unwrap_or_else(|| {
+                self.usage
+                    .input_tokens
+                    .saturating_add(self.usage.cached_input_tokens)
+            });
+            let normalized = TokenUsage::from_inclusive(inclusive_in, cached_val, 0, 0, 0);
+            self.usage.input_tokens = normalized.input_tokens;
+            self.usage.cached_input_tokens = normalized.cached_input_tokens;
+            self.reported.input = true;
+            self.reported.cache_read = true;
+        }
+        if output.is_some() || reasoning.is_some() {
+            let reasoning_val = reasoning.unwrap_or(self.usage.reasoning_tokens);
+            let inclusive_out = output.unwrap_or_else(|| {
+                self.usage
+                    .output_tokens
+                    .saturating_add(self.usage.reasoning_tokens)
+            });
+            let normalized = TokenUsage::from_inclusive(0, 0, inclusive_out, reasoning_val, 0);
+            self.usage.output_tokens = normalized.output_tokens;
+            self.usage.reasoning_tokens = normalized.reasoning_tokens;
+            self.reported.output = true;
+        }
     }
 }
 
@@ -1297,10 +1322,10 @@ fn decode_anthropic(
 fn responses_usage(acc: &mut Acc, response: &Value) {
     if let Some(u) = response.get("usage").filter(|u| u.is_object()) {
         acc.openai_usage(
-            u64_at(u, "/input_tokens").unwrap_or(0),
-            u64_at(u, "/input_tokens_details/cached_tokens").unwrap_or(0),
-            u64_at(u, "/output_tokens").unwrap_or(0),
-            u64_at(u, "/output_tokens_details/reasoning_tokens").unwrap_or(0),
+            u64_at(u, "/input_tokens"),
+            u64_at(u, "/input_tokens_details/cached_tokens"),
+            u64_at(u, "/output_tokens"),
+            u64_at(u, "/output_tokens_details/reasoning_tokens"),
         );
         if let Some(c) = usd_to_micros(u.get("cost")) {
             acc.cost = Some(c);
@@ -1314,10 +1339,10 @@ fn responses_usage(acc: &mut Acc, response: &Value) {
 fn chat_usage(acc: &mut Acc, v: &Value) {
     if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
         acc.openai_usage(
-            u64_at(u, "/prompt_tokens").unwrap_or(0),
-            u64_at(u, "/prompt_tokens_details/cached_tokens").unwrap_or(0),
-            u64_at(u, "/completion_tokens").unwrap_or(0),
-            u64_at(u, "/completion_tokens_details/reasoning_tokens").unwrap_or(0),
+            u64_at(u, "/prompt_tokens"),
+            u64_at(u, "/prompt_tokens_details/cached_tokens"),
+            u64_at(u, "/completion_tokens"),
+            u64_at(u, "/completion_tokens_details/reasoning_tokens"),
         );
         if let Some(c) = usd_to_micros(u.get("cost")) {
             acc.cost = Some(c);

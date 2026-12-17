@@ -2308,3 +2308,191 @@ fn claude_eof_preserves_stream_event_usage_and_reconciles_pending_followup() {
     assert_eq!(out2.usage.output_tokens, 60);
     assert_eq!(out2.reported_cost_micros, Some(300_000));
 }
+
+#[test]
+fn claude_stream_key_promotion_dedupes_subsequent_message_delta() {
+    let wire = StreamJsonWire;
+    let (peer, _seen) = mock(|m| {
+        m.recv();
+        m.emit(json!({
+            "type": "stream_event",
+            "event": {
+                "type": "message_start",
+                "message": {
+                    "id": "msg1",
+                    "model": "claude-sonnet-4-5",
+                    "usage": {"input_tokens": 100, "output_tokens": 1}
+                }
+            }
+        }));
+        m.emit(json!({
+            "type": "assistant",
+            "requestId": "req1",
+            "message": {
+                "id": "msg1",
+                "model": "claude-sonnet-4-5",
+                "usage": {"input_tokens": 100, "output_tokens": 1},
+                "content": [{"type": "text", "text": "hello"}]
+            }
+        }));
+        m.emit(json!({
+            "type": "stream_event",
+            "event": {
+                "type": "message_delta",
+                "usage": {"input_tokens": 100, "output_tokens": 25}
+            }
+        }));
+        m.emit(json!({"type": "stream_event", "event": {"type": "message_stop"}}));
+        m.emit(json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "hello",
+            "model": "claude-sonnet-4-5",
+            "usage": {"input_tokens": 100, "output_tokens": 25},
+            "total_cost_usd": 0.42
+        }));
+        m.wait_eof();
+    });
+    let (_sink, exec) = collecting();
+    let o = drive_session(peer, &wire, &[wire.user_frame("go")], &exec, limits()).unwrap();
+    assert_eq!(o.usage.input_tokens, 100);
+    assert_eq!(o.usage.output_tokens, 25);
+    assert_eq!(o.usage.total(), 125);
+    assert_eq!(o.reported_cost_micros, Some(420_000));
+    assert_eq!(o.model_usage.len(), 1, "{:?}", o.model_usage);
+    assert_eq!(o.model_usage[0].model, "claude-sonnet-4-5");
+    assert_eq!(o.model_usage[0].usage.total(), 125);
+}
+
+#[test]
+fn claude_interleaved_subagent_streams_keep_per_parent_usage() {
+    let wire = StreamJsonWire;
+
+    // 1. Interleaved parallel subagent streams ending in abrupt EOF keep each subagent's
+    //    `message_delta` attached to its own `parent_tool_use_id` entry.
+    let (peer_eof, _seen_eof) = mock(|m| {
+        m.recv();
+        for (mid, pid, model, inp) in [
+            ("m1", "t1", "claude-sonnet-4-5", 100),
+            ("m2", "t2", "claude-haiku-4-5", 50),
+        ] {
+            m.emit(json!({
+                "type": "stream_event",
+                "parent_tool_use_id": pid,
+                "event": {
+                    "type": "message_start",
+                    "message": {"id": mid, "model": model, "usage": {"input_tokens": inp}}
+                }
+            }));
+        }
+        for (pid, out) in [("t1", 25), ("t2", 5)] {
+            m.emit(json!({
+                "type": "stream_event",
+                "parent_tool_use_id": pid,
+                "event": {"type": "message_delta", "usage": {"output_tokens": out}}
+            }));
+            m.emit(json!({
+                "type": "stream_event",
+                "parent_tool_use_id": pid,
+                "event": {"type": "message_stop"}
+            }));
+        }
+        m.wait_eof();
+    });
+    let (_s1, exec1) = collecting();
+    let p = drive_session(peer_eof, &wire, &[wire.user_frame("go")], &exec1, limits())
+        .unwrap_err()
+        .partial_outcome
+        .expect("interleaved subagent EOF must attach partial_outcome");
+    assert_eq!(p.usage.total(), 180);
+    let sonnet = p
+        .model_usage
+        .iter()
+        .find(|m| m.model == "claude-sonnet-4-5")
+        .expect("sonnet split present");
+    let haiku = p
+        .model_usage
+        .iter()
+        .find(|m| m.model == "claude-haiku-4-5")
+        .expect("haiku split present");
+    assert_eq!(sonnet.usage.input_tokens, 100);
+    assert_eq!(sonnet.usage.output_tokens, 25);
+    assert_eq!(haiku.usage.input_tokens, 50);
+    assert_eq!(haiku.usage.output_tokens, 5);
+
+    // 2. Interleaved parallel subagents that also emit `assistant` + final `result` dedupe cleanly
+    //    to 180 tokens (never inflated to 205).
+    let (peer_ok, _seen_ok) = mock(|m| {
+        m.recv();
+        let entries = [
+            ("m1", "t1", "claude-sonnet-4-5", 100, 25),
+            ("m2", "t2", "claude-haiku-4-5", 50, 5),
+        ];
+        for (mid, pid, model, inp, _) in entries {
+            m.emit(json!({
+                "type": "stream_event",
+                "parent_tool_use_id": pid,
+                "event": {
+                    "type": "message_start",
+                    "message": {"id": mid, "model": model, "usage": {"input_tokens": inp}}
+                }
+            }));
+        }
+        for (mid, pid, model, inp, out) in entries {
+            m.emit(json!({
+                "type": "stream_event",
+                "parent_tool_use_id": pid,
+                "event": {"type": "message_delta", "usage": {"output_tokens": out}}
+            }));
+            m.emit(json!({
+                "type": "stream_event",
+                "parent_tool_use_id": pid,
+                "event": {"type": "message_stop"}
+            }));
+            m.emit(json!({
+                "type": "assistant",
+                "requestId": pid,
+                "parent_tool_use_id": pid,
+                "message": {
+                    "id": mid,
+                    "model": model,
+                    "usage": {"input_tokens": inp, "output_tokens": out},
+                    "content": [{"type": "text", "text": "ok"}]
+                }
+            }));
+        }
+        m.emit(json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "ok",
+            "model": "claude-sonnet-4-5",
+            "usage": {"input_tokens": 150, "output_tokens": 30}
+        }));
+        m.wait_eof();
+    });
+    let (_s2, exec2) = collecting();
+    let o = drive_session(peer_ok, &wire, &[wire.user_frame("go")], &exec2, limits()).unwrap();
+    assert_eq!(o.usage.input_tokens, 150);
+    assert_eq!(o.usage.output_tokens, 30);
+    assert_eq!(o.usage.total(), 180);
+    assert_eq!(
+        o.model_usage
+            .iter()
+            .find(|m| m.model == "claude-sonnet-4-5")
+            .unwrap()
+            .usage
+            .total(),
+        125
+    );
+    assert_eq!(
+        o.model_usage
+            .iter()
+            .find(|m| m.model == "claude-haiku-4-5")
+            .unwrap()
+            .usage
+            .total(),
+        55
+    );
+}

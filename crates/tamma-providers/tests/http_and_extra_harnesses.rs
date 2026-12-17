@@ -3785,3 +3785,64 @@ fn gemini_error_with_only_stats_models_derives_aggregate_usage() {
     assert_eq!(partial.model_usage[0].model, "gemini-4-neon");
     assert_eq!(partial.model_usage[0].usage.total(), 130);
 }
+
+#[test]
+fn http_cost_only_error_frames_preserve_previously_reported_tokens() {
+    // 1. OpenRouter chat error frame carrying only `usage.cost` must not wipe 150 previously
+    //    reported tokens.
+    let chat_canned = Canned::sse(vec![
+        sse_data(&json!({
+            "id": "gen1",
+            "model": "gpt-5",
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+            "choices": []
+        })),
+        sse_data(&json!({
+            "id": "gen1",
+            "model": "gpt-5",
+            "usage": {"cost": 0.42},
+            "error": {"code": 502, "message": "upstream provider overloaded"}
+        })),
+    ]);
+    let (chat_base, _chat_rx) = serve(vec![chat_canned]);
+    let (_t1, chat_ctx) = mk_ctx("openrouter", json!({"base_url": chat_base}), Some(CANARY));
+    let (_s1, chat_exec) = collecting();
+    let chat_partial = http_driver(HttpApi::OpenRouter)
+        .run_turn_streaming(&chat_ctx, &req("gpt-5", "hi"), &chat_exec)
+        .unwrap_err()
+        .partial_outcome
+        .expect("chat error with prior usage + cost must attach partial_outcome");
+    assert_eq!(chat_partial.usage.input_tokens, 100);
+    assert_eq!(chat_partial.usage.output_tokens, 50);
+    assert_eq!(chat_partial.usage.total(), 150);
+    assert_eq!(chat_partial.reported_cost_micros, Some(420_000));
+
+    // 2. Responses `response.failed` with nested token counts + outer `usage.cost` must preserve
+    //    both the 150 tokens and $0.42 cost.
+    let resp_canned = Canned::sse(vec![sse_data(&json!({
+        "type": "response.failed",
+        "usage": {"cost": 0.42},
+        "response": {
+            "id": "resp1",
+            "model": "gpt-5",
+            "usage": {"input_tokens": 100, "output_tokens": 50},
+            "error": {"code": "server_error", "message": "upstream failed"}
+        }
+    }))]);
+    let (resp_base, _resp_rx) = serve(vec![resp_canned]);
+    let (_t2, resp_ctx) = mk_ctx(
+        "openaiApi",
+        json!({"api_mode": "responses", "base_url": resp_base}),
+        Some(CANARY),
+    );
+    let (_s2, resp_exec) = collecting();
+    let resp_partial = http_driver(HttpApi::OpenAi)
+        .run_turn_streaming(&resp_ctx, &req("gpt-5", "hi"), &resp_exec)
+        .unwrap_err()
+        .partial_outcome
+        .expect("response.failed with nested tokens + outer cost must attach partial_outcome");
+    assert_eq!(resp_partial.usage.input_tokens, 100);
+    assert_eq!(resp_partial.usage.output_tokens, 50);
+    assert_eq!(resp_partial.usage.total(), 150);
+    assert_eq!(resp_partial.reported_cost_micros, Some(420_000));
+}

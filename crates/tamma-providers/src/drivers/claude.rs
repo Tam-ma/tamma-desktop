@@ -323,6 +323,16 @@ pub(crate) enum Inbound {
     Fatal(ProviderError),
 }
 
+/// Active Anthropic `stream_event` message state tracked per `parent_tool_use_id` (with `None`
+/// for the top-level stream) so interleaved subagent streams never clobber each other's dedupe key
+/// or model.
+#[derive(Debug, Default)]
+struct ActiveStreamMsg {
+    key: Option<String>,
+    model: Option<String>,
+    ignored: bool,
+}
+
 /// Per-session decoder state.
 #[derive(Debug, Default)]
 pub(crate) struct StreamState {
@@ -355,11 +365,10 @@ pub(crate) struct StreamState {
     /// `dedupe_key`s already consumed by an earlier `Inbound::Result` frame in this session, so
     /// repeated blocks or multi-result turns never double-count the same message.
     consumed_usage_keys: HashSet<String>,
-    /// Active Anthropic `stream_event` message tracking so `message_start` + `message_delta`
-    /// usage is preserved on early EOF and dedupes cleanly when `assistant` arrives later.
-    active_stream_key: Option<String>,
-    active_stream_model: Option<String>,
-    active_stream_ignored: bool,
+    /// Active Anthropic `stream_event` message tracking keyed by `parent_tool_use_id` (`None` for
+    /// the top-level stream) so `message_start` + `message_delta` usage is preserved on early EOF,
+    /// interleaved subagent streams stay isolated, and keys dedupe cleanly with `assistant` frames.
+    active_streams: std::collections::HashMap<Option<String>, ActiveStreamMsg>,
     stream_msg_seq: u64,
     saw_partial: bool,
     started_tools: HashSet<String>,
@@ -446,13 +455,19 @@ impl StreamState {
             None
         };
         // If `stream_event` (`message_start` / `message_delta`) already recorded usage under the
-        // `message_id:`-only key before `requestId` was known, promote it into `message_id:request_id`
-        // so `assistant` never double-counts the same message.
+        // `message_id:`-only key before `requestId` was known, promote both the dedupe entry and
+        // any active stream holding that key into `message_id:request_id` so subsequent
+        // `message_delta` frames land on the same entry instead of double-counting.
         if let (Some(mid), Some(_), Some(full_key)) = (message_id, request_id, &base_key) {
             let stream_key = format!("{mid}:");
             if stream_key != *full_key {
                 if let Some((m, u, rep, cost)) = self.deduped_usage.remove(&stream_key) {
                     self.record_usage_entry(Some(full_key.clone()), m, u, rep, cost);
+                }
+                for active in self.active_streams.values_mut() {
+                    if active.key.as_deref() == Some(stream_key.as_str()) {
+                        active.key = Some(full_key.clone());
+                    }
                 }
             }
         }
@@ -814,7 +829,11 @@ impl Wire for StreamJsonWire {
             }
             "stream_event" => {
                 st.note_session(&v, &mut out);
-                let is_primary = v.get("parent_tool_use_id").is_none_or(Value::is_null);
+                let parent_key = v
+                    .get("parent_tool_use_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let is_primary = parent_key.is_none();
                 let ev = v.get("event").unwrap_or(&Value::Null);
                 let frame_cost = v
                     .get("costUSD")
@@ -830,11 +849,15 @@ impl Wire for StreamJsonWire {
                         if raw_model.is_some() && norm_model.is_none() {
                             // Skip `<synthetic>` (or rejected placeholder) streamed messages just
                             // like `"assistant"` frames do.
-                            st.active_stream_key = None;
-                            st.active_stream_model = None;
-                            st.active_stream_ignored = true;
+                            st.active_streams.insert(
+                                parent_key,
+                                ActiveStreamMsg {
+                                    key: None,
+                                    model: None,
+                                    ignored: true,
+                                },
+                            );
                         } else {
-                            st.active_stream_ignored = false;
                             let msg_id = str_at(msg, "id");
                             let req_id = str_at(&v, "requestId");
                             let key = if msg_id.is_some() || req_id.is_some() {
@@ -846,11 +869,21 @@ impl Wire for StreamJsonWire {
                             if let Some(m) = norm_model.as_deref() {
                                 st.observe_model(m, is_primary);
                             }
-                            let model = norm_model
-                                .or_else(|| st.primary_model.clone())
-                                .or_else(|| st.init_model.clone());
-                            st.active_stream_key = Some(key.clone());
-                            st.active_stream_model = model.clone();
+                            let model = norm_model.or_else(|| {
+                                is_primary
+                                    .then(|| {
+                                        st.primary_model.clone().or_else(|| st.init_model.clone())
+                                    })
+                                    .flatten()
+                            });
+                            st.active_streams.insert(
+                                parent_key,
+                                ActiveStreamMsg {
+                                    key: Some(key.clone()),
+                                    model: model.clone(),
+                                    ignored: false,
+                                },
+                            );
                             if let Some(u) = msg.get("usage").filter(|u| u.is_object()) {
                                 let usage = claude_usage(u);
                                 let rep = claude_usage_reported(u);
@@ -860,28 +893,42 @@ impl Wire for StreamJsonWire {
                         }
                     }
                     Some("message_delta") => {
-                        if !st.active_stream_ignored {
+                        let ignored = st
+                            .active_streams
+                            .get(&parent_key)
+                            .is_some_and(|a| a.ignored);
+                        if !ignored {
                             if let Some(u) = ev.get("usage").filter(|u| u.is_object()) {
                                 let usage = claude_usage(u);
                                 let rep = claude_usage_reported(u);
-                                let key = st.active_stream_key.clone().unwrap_or_else(|| {
+                                let active_key = st
+                                    .active_streams
+                                    .get(&parent_key)
+                                    .and_then(|a| a.key.clone());
+                                let key = active_key.unwrap_or_else(|| {
                                     st.stream_msg_seq += 1;
                                     format!("stream:{}", st.stream_msg_seq)
                                 });
                                 let model_key = st
-                                    .active_stream_model
-                                    .clone()
-                                    .or_else(|| st.primary_model.clone())
-                                    .or_else(|| st.init_model.clone())
+                                    .active_streams
+                                    .get(&parent_key)
+                                    .and_then(|a| a.model.clone())
+                                    .or_else(|| {
+                                        is_primary
+                                            .then(|| {
+                                                st.primary_model
+                                                    .clone()
+                                                    .or_else(|| st.init_model.clone())
+                                            })
+                                            .flatten()
+                                    })
                                     .unwrap_or_else(|| "unknown".to_owned());
                                 st.record_usage_entry(Some(key), model_key, usage, rep, frame_cost);
                             }
                         }
                     }
                     Some("message_stop") => {
-                        st.active_stream_key = None;
-                        st.active_stream_model = None;
-                        st.active_stream_ignored = false;
+                        st.active_streams.remove(&parent_key);
                     }
                     Some("content_block_delta") => {
                         let delta = ev.get("delta").unwrap_or(&Value::Null);

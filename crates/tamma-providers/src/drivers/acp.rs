@@ -1471,11 +1471,36 @@ impl AcpDriver {
                         let u_rep = acp_usage_reported(u);
                         st.prompt_usage = add_usage(st.prompt_usage, u_val);
                         st.prompt_reported = st.prompt_reported.union(u_rep);
-                        if let Some(m) = resp_model
+                        let prompt_model = resp_model
                             .as_deref()
                             .or_else(|| str_at(u, "model"))
-                            .or_else(|| str_at(u, "modelId"))
+                            .or_else(|| str_at(u, "modelId"));
+                        // Reconcile streamed per-model splits with the final `session/prompt`
+                        // aggregate: when multiple model-tagged `usage_update` snapshots match
+                        // (do not exceed) the aggregate, keep those per-model splits instead of
+                        // collapsing the whole aggregate onto `prompt_model` or double-counting.
+                        let streamed = std::mem::take(&mut st.streamed_model_usage);
+                        let streamed_sum = streamed
+                            .values()
+                            .fold(TokenUsage::default(), |acc, (su, _)| add_usage(acc, *su));
+                        let streamed_fits_aggregate = streamed_sum.total() > 0
+                            && streamed_sum.input_tokens <= u_val.input_tokens
+                            && streamed_sum.output_tokens <= u_val.output_tokens
+                            && streamed_sum.cached_input_tokens <= u_val.cached_input_tokens
+                            && streamed_sum.reasoning_tokens <= u_val.reasoning_tokens
+                            && streamed_sum.cache_write_input_tokens
+                                <= u_val.cache_write_input_tokens;
+                        if (streamed.len() > 1 || prompt_model.is_none()) && streamed_fits_aggregate
                         {
+                            for (model, (su, srep)) in streamed {
+                                crate::driver::merge_model_usage(
+                                    &mut st.prompt_model_usage,
+                                    &model,
+                                    su,
+                                    srep.any().then_some(srep),
+                                );
+                            }
+                        } else if let Some(m) = prompt_model {
                             crate::driver::merge_model_usage(
                                 &mut st.prompt_model_usage,
                                 m,

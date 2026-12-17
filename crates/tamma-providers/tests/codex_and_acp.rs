@@ -3838,3 +3838,72 @@ fn codex_and_acp_preserve_explicit_per_model_usage_alongside_aggregate() {
     drop(a_driver);
     a_launcher.join();
 }
+
+#[test]
+fn acp_final_aggregate_prompt_usage_keeps_matching_streamed_model_splits() {
+    let f = fixture("acpRegistry:kimi-code", json!({}));
+    let bin = f.root.join("kimi-bin");
+    std::fs::write(&bin, "").unwrap();
+    let mut ctx = f.ctx.clone();
+    ctx.instance.config = json!({"binary": bin.to_string_lossy()});
+    let launcher = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-reconcile"}));
+        let p = a.expect("session/prompt");
+        a.notify(
+            "session/update",
+            json!({
+                "sessionId": "s-reconcile",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "model": "kimi-primary",
+                    "usage": {"inputTokens": 80, "outputTokens": 15}
+                }
+            }),
+        );
+        a.notify(
+            "session/update",
+            json!({
+                "sessionId": "s-reconcile",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "model": "kimi-helper",
+                    "usage": {"inputTokens": 40, "outputTokens": 5}
+                }
+            }),
+        );
+        a.reply(
+            &p,
+            json!({
+                "stopReason": "end_turn",
+                "text": "done",
+                "model": "kimi-primary",
+                "usage": {"inputTokens": 120, "outputTokens": 20}
+            }),
+        );
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::AcpRegistry("kimi-code".into()), &launcher);
+    let out = driver.run_turn(&ctx, &turn("", "hi")).unwrap();
+    assert_eq!(out.usage.input_tokens, 120);
+    assert_eq!(out.usage.output_tokens, 20);
+    assert_eq!(out.usage.total(), 140);
+    assert_eq!(out.model_usage.len(), 2, "{:?}", out.model_usage);
+    let primary = out
+        .model_usage
+        .iter()
+        .find(|e| e.model == "kimi-primary")
+        .expect("kimi-primary split preserved");
+    let helper = out
+        .model_usage
+        .iter()
+        .find(|e| e.model == "kimi-helper")
+        .expect("kimi-helper split preserved");
+    assert_eq!(primary.usage.input_tokens, 80);
+    assert_eq!(primary.usage.output_tokens, 15);
+    assert_eq!(helper.usage.input_tokens, 40);
+    assert_eq!(helper.usage.output_tokens, 5);
+    drop(driver);
+    launcher.join();
+}
