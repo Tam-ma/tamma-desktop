@@ -33,7 +33,7 @@ flowchart LR
 
     subgraph Gateway["TammaBrain Gateway (tamma-brain-server + tamma-brain-core)"]
         API["Seat API /v1/workflows/* & /v1/triggers/*"]
-        SEAL["AEAD RunClaims (FLAG_PROTOCOL_V3 + resolved workflow_id) + DPoP + HMAC"]
+        SEAL["AEAD RunClaims (v5 ext: FLAG_EXT_PROTOCOL_V3 + wait privacy + resolved workflow_id) + DPoP + HMAC"]
         MAP["Internal-to-Public DTO Mapper & Directive Reconstructor"]
         API <--> SEAL
         SEAL <--> MAP
@@ -73,10 +73,16 @@ All wire DTOs mirror identically across `crates/tamma-brain-client/src/protocol.
 
 Adding v3 requires coordinated changes across five non-DTO seams in the existing codebase:
 
-1. **Gateway token claims (`tamma-brain-core/src/token.rs:153-163`):**
-   - Add `pub const FLAG_PROTOCOL_V3: u32` alongside `FLAG_PROTOCOL_V2` on `RunClaims.flags`.
-   - Add `claims.is_v3()` and `claims.is_v2_or_higher()` (`is_v2() || is_v3()`), and update `claims.protocol_version()` to return `"v3"` when `FLAG_PROTOCOL_V3` is set, `"v2"` when `FLAG_PROTOCOL_V2` is set, else `"v1"`.
-   - Preserve `FLAG_PROTOCOL_V3` on every re-sealed `RunClaims` across `NextStep`, `AwaitHuman` (`FLAG_AWAITING_HUMAN`), `Respond`, `Intervene`, and `SpawnSubWorkflows` child tokens so neither waits nor child runs ever downgrade to v2/v1.
+1. **Gateway token claims (`tamma-brain-core/src/token.rs:25-65, 370-535`):**
+   - `RunClaims.flags` is a `u8` with all 8 bits already allocated (`FLAG_TERMINAL` through `FLAG_WAIT_EXPIRED`, `token.rs:46-60`, serialized as `u8` at lines 389 and 507). Do **not** overload `flags: u8`.
+   - Follow `token.rs`'s existing plaintext-version extension pattern (`PLAINTEXT_VERSION_V1..V4` at lines 34-37) by adding **`PLAINTEXT_VERSION_V5: u8 = 5`** while keeping v1..v4 decoders intact for zero-downtime rolling deploys:
+     - Tokens are sealed as `PLAINTEXT_VERSION_V5` only when v3 protocol or extended wait-privacy fields are set (ordinary v1/v2 tokens continue sealing as v2/v3/v4).
+     - The v5 trailing extension appends: `total_steps: u32` + `flags_ext: u16`, where:
+       - `FLAG_EXT_PROTOCOL_V3: u16 = 0x0001` — Protocol v3 negotiated for this run.
+       - `FLAG_EXT_WAIT_ANSWER_STAYS_LOCAL: u16 = 0x0002` — Active `AwaitHuman` wait must keep raw answer text on Desktop (set when sealing `FLAG_AWAITING_HUMAN` with `answer_stays_local == true`, cleared when leaving the wait).
+       - `FLAG_EXT_FULL_V3_CAP: u16 = 0x0004` — Client advertised `capabilities::FULL_V3`.
+     - Add `flags_ext: u16` (default `0` for decoded v1..v4 tokens) to `RunClaims`, plus `is_v3()`, `is_v2_or_higher()`, `wait_answer_stays_local()`, and updated `protocol_version()` returning `"v3"` / `"v2"` / `"v1"`.
+   - Preserve `FLAG_EXT_PROTOCOL_V3` (and `FLAG_EXT_FULL_V3_CAP`) on every re-sealed `RunClaims` across `NextStep`, `AwaitHuman`, `Respond`, `Intervene`, and `SpawnSubWorkflows` child tokens so neither waits nor child runs ever downgrade to v2/v1.
 2. **Gateway negotiation & resolved workflow identity (`tamma-brain-server/src/backend.rs:1393-1465`):**
    - Accept `Some(PROTOCOL_VERSION_V3)` alongside `"v1"` and `"v2"` (and `x-tamma-protocol-version: v3`). Allow `run_context` on both `v2` and `v3`. Require `v3` + `capabilities::FULL_V3` for `workflow_id: "auto"` and v3-only roots (`desktop-work`, `new-project`).
    - **Resolved `workflow_id` persistence:** `InternalCellDirectiveResponse` and `StartRunResponse` add `workflow_id: String` (the resolved concrete workflow ID returned by Elsa, never `"auto"`). Gateway validates `is_valid_id(&resp.workflow_id) && resp.workflow_id != "auto"`, seals `claims.workflow_id = resp.workflow_id.clone()` into `RunClaims` (replacing `req.workflow_id.clone()` at `backend.rs:1445-1461`), and echoes it in `StartRunResponse.workflow_id`.
@@ -84,20 +90,26 @@ Adding v3 requires coordinated changes across five non-DTO seams in the existing
 3. **Preflight `AwaitHuman` on start (`backend.rs:1443`):**
    - Today `backend.rs:1443` fails unless `InternalCellDecision::Execute(step)` is returned at start.
    - In v3, `StartRunResponse` carries `decision: Option<Decision>` alongside optional `directive: Option<StepDirective>` (v1/v2 always populate `directive: Some(step)` and omit `decision`; v3 populates `decision: Some(...)` and also populates `directive: Some(step)` when `decision` is `Execute(step)`).
-   - When Elsa's preflight needs user input before step 1 (e.g., missing/ambiguous test command or missing required provider account), Elsa returns `InternalCellDecision::AwaitHuman(wait)`. Gateway seals `FLAG_PROTOCOL_V3 | FLAG_AWAITING_HUMAN` and `pending_wait` into `RunClaims` and returns `StartRunResponse { decision: Some(Decision::AwaitHuman(wait)), directive: None, ... }`. Desktop's `RemoteRunDriver` enters its normal wait handler immediately with zero dummy step round-trip.
+   - When Elsa's preflight needs user input before step 1 (e.g., missing/ambiguous test command or missing required provider account), Elsa returns `InternalCellDecision::AwaitHuman(wait)`. Gateway seals `FLAG_AWAITING_HUMAN` + `FLAG_EXT_PROTOCOL_V3` (+ `FLAG_EXT_WAIT_ANSWER_STAYS_LOCAL` if set) + `pending_wait` into v5 `RunClaims` and returns `StartRunResponse { decision: Some(Decision::AwaitHuman(wait)), directive: None, ... }`. Desktop's `RemoteRunDriver` enters its normal wait handler immediately with zero dummy step round-trip.
 4. **Internal-to-public DTO mapping & directive reconstruction (`backend.rs:989+`):**
    - Extend `InternalStep` → `DirectiveParts` → `finalize_directive()` → `StepDirective` so every new v3 field (`step_kind`, `narration`, `timeout_ms`, `poll_interval_ms`, `retry_policy`, `approval_policy`, `output_schema`, extended `ExactCall` variants) is validated, sanitized, mapped to the public DTO, and included in `directive_hash`.
-   - Extend `InternalAwaitHuman` → `AwaitHumanDirective` (`allow_auto_answer`, `insistence`, `narration`, `poll_interval_ms`), `InternalHaltReason` → `HaltReason` (`remaining_stages`), and `InternalCompleteBody` → `RunSummary` (`assumption_reason`, `narration`).
-5. **Desktop client validation (`crates/tamma-brain-client/src/client.rs:827`) & Elsa version handling (`BrainCellBridgeService.cs:232-265`):**
+   - Extend `InternalAwaitHuman` → `AwaitHumanDirective` (`allow_auto_answer`, `answer_stays_local`, `insistence`, `narration`, `poll_interval_ms`), `InternalHaltReason` → `HaltReason` (`remaining_stages`), `InternalCompleteBody` → `RunSummary` (`assumption_reason`, `narration`), and `InternalCellDirectiveResponse` → `NextStepResponse` (`remaining_stages`, `skipped_stage`, `narration`).
+5. **Desktop client validation (`crates/tamma-brain-client/src/client.rs:827`) & Elsa version handling across bridge AND policies:**
    - Desktop `client.rs:827`: accept `Some(PROTOCOL_VERSION_V2 | PROTOCOL_VERSION_V3)` whenever `run_context` is present, and accept `"v3"` in response `protocol_version` checks.
-   - Elsa `BrainCellBridgeService.cs:232-265`: replace exact `== "v2"` comparisons with an ordered `ProtocolVersionLevel` helper (`V1 = 1, V2 = 2, V3 = 3`) so `"v3"` satisfies all `>= V2` checks (`DesktopOnlyRoots`, `RepoGitPolicy`) and persists `"v3"` in Elsa workflow state instead of falling back to `"v1"`.
+   - Elsa shared version helper (`BrainCellProtocolVersion`): add `Normalize(string?)` preserving `"v1" | "v2" | "v3"`, plus `IsAtLeastV2(string?)` and `IsAtLeastV3(string?)`. Update **all** sites that currently downgrade non-`"v2"` to `"v1"`:
+     - `BrainCellBridgeService.cs:232-265`
+     - `DesktopCyclePolicy.cs:283` (`Initial`) and `DesktopCycleState.IsV2` → `IsAtLeastV2` (plus `IsV3`)
+     - `DesktopCodingPolicy.cs:358` (`Initial`) and `DesktopCodingState.IsV2` → `IsAtLeastV2` (plus `IsV3`)
+     - `DesktopTriagePolicy.cs:117` (`Initial`) and `DesktopTriageState.IsV2` → `IsAtLeastV2` (plus `IsV3`)
+     - `DesktopRequirementsPolicy`, `DesktopDebugPolicy`, and `RepoGitPolicy` (any `protocolVersion` or `IsV2` checks)
+     so `"v3"` preserves every v2 capability (waits, delivery stages, `not_delivered`, `wait_expired`) without silent downgrade to `"v1"`.
 
 ### 2.2 Receipt Validation & Answer Privacy for Unified `desktop-work`
 
 Because `tamma-brain-protocol/src/triage.rs:145-179` checks receipt fields and answer privacy by `claims.workflow_id`:
 - Add `DESKTOP_WORK_WORKFLOW_ID = "desktop-work"` and `NEW_PROJECT_WORKFLOW_ID = "new-project"` to `tamma-brain-protocol/src/triage.rs`.
 - **Phase-scoped receipt validation:** For `desktop-work`, `check_requirements`, `check_debug`, and `check_coding` allow the phase-specific receipt sub-object (`requirements`, `debug`, `coding`, `triage`) when `claims.workflow_id == "desktop-work"` AND the active `StepKind` / `stage_id` belongs to that phase (rejecting out-of-phase sub-objects fail-closed).
-- **Answer privacy (`answers_stay_local`):** In `desktop-work`, `answers_stay_local` is checked against the active wait's phase/flag (`InternalAwaitHuman.answer_stays_local: bool`, sealed in `PendingWait`): during requirements clarification, debug intake, and triage waits, raw answer text stays on Desktop and only the closed option `choice` (or fingerprint) crosses the gateway—preserving the exact privacy guarantee of standalone `desktop-requirements` / `desktop-debug` / `desktop-triage`.
+- **Answer privacy (`answers_stay_local`):** In `desktop-work`, `answers_stay_local` is governed by `InternalAwaitHuman.answer_stays_local: bool`, sealed into the v5 token's `FLAG_EXT_WAIT_ANSWER_STAYS_LOCAL` bit (`token.rs`). During requirements clarification, debug intake, and triage waits, raw answer text stays on Desktop and only the closed option `choice` (or fingerprint) crosses the gateway—preserving the exact privacy guarantee of standalone `desktop-requirements` / `desktop-debug` / `desktop-triage`.
 - **Registered Elsa roots (no phantom workflows):** `bugfix-fast` and `parallel-feature` are **dropped** from Full mode (they are Lite reference-pack IDs, not registered in `BrainCellBridgeService.cs:130-162`). Full-mode Elsa roots are the existing 7 (`desktop-issue-cycle`, `desktop-triage`, `desktop-requirements`, `desktop-coding`, `desktop-debug`, `git-commit-push`, `repo-hygiene`) plus the 2 new v3 roots (`desktop-work`, `new-project`). Fast bugfixes route inside `desktop-work` to `desktop-debug` or `desktop-issue-cycle`; parallel features use `DesktopCycleState.FanOutWidth` (`SpawnSubWorkflows`) inside `desktop-issue-cycle`.
 
 ### 2.3 Version, Capabilities, and Routes (`protocol.rs`)
@@ -141,6 +153,7 @@ pub enum TriggerKind {
     IssueQueued,
     ManualProjectCheck,
     ScheduledFire,
+    QueuedWorkReady,
 }
 
 /// Note: derives `PartialEq` (not `Eq`) because `ClientStartFacts` contains `ProviderOffer`
@@ -150,9 +163,12 @@ pub enum TriggerKind {
 pub struct FireTriggerRequest {
     pub trigger: TriggerKind,
     pub run_context: RunContext,
-    /// Present when claiming a due fire returned by `/v1/triggers/pending` (idempotent claim).
+    /// Present when claiming a due fire or promoted queued item from `/v1/triggers/pending`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_fire_id: Option<String>,
+    /// Present when claiming promoted queued work (`TriggerKind::QueuedWorkReady`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,12 +229,25 @@ pub struct PendingTriggersResponse {
     pub next_poll_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingTriggerKind {
+    ScheduledFire,
+    QueuedWork,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DueTrigger {
+    pub kind: PendingTriggerKind,
     pub trigger_fire_id: String,
     pub project_id: String,
     pub workflow_id: String,
-    pub schedule_kind: String, // e.g. "repo_hygiene_weekly"
+    /// Present when `kind == ScheduledFire` (e.g. `"repo_hygiene_weekly"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_kind: Option<String>,
+    /// Present when `kind == QueuedWork` (matches `TriggerDecision::Queued.queue_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_id: Option<String>,
     pub narration: NarrationCue,
 }
 ```
@@ -525,6 +554,18 @@ pub struct StageRef {
     pub label: String,
 }
 
+// Additions to `NextStepResponse` (returned by both `/v1/workflows/next-step` and
+// `/v1/workflows/respond`, `tamma-brain-protocol/src/v1.rs:697-704`):
+//   #[serde(default, skip_serializing_if = "Vec::is_empty")]
+//   pub remaining_stages: Vec<StageRef>,
+//   #[serde(default, skip_serializing_if = "Option::is_none")]
+//   pub skipped_stage: Option<StageRef>,
+//   #[serde(default, skip_serializing_if = "Option::is_none")]
+//   pub narration: Option<NarrationCue>,
+// Carrying `remaining_stages` and `skipped_stage` on `NextStepResponse` ensures declining a
+// wait via `/v1/workflows/respond` gives Desktop the exact facts needed to record
+// `FLOW.INTERRUPTION.RECORDED` (`action: "skipped", scope: "step"`).
+
 // Addition to HaltReason:
 //   #[serde(default, skip_serializing_if = "Vec::is_empty")]
 //   pub remaining_stages: Vec<StageRef>,
@@ -608,12 +649,15 @@ pub struct ProjectCheckFacts {
 }
 
 /// Closed factual reviewer verdict parsed from the reviewer's reply (`brain_exec.rs:1757`).
-/// Desktop reports this enum + `review_issues`; Brain decides approval.
+/// Preserves `NeedsDiscussion` distinctly from `ChangesRequested` (`brain_exec.rs:1753`:
+/// `needs-discussion` is a stop rule for human discussion, never an approval).
+/// Desktop reports this enum + `review_issues`; Brain decides approval/routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewVerdict {
     Approved,
     ChangesRequested,
+    NeedsDiscussion,
     Rejected,
     Unclear,
 }
@@ -716,19 +760,23 @@ pub mod event_kind {
 
 Today two separate checks in Desktop block an unconfirmed test command even when the user's dial is 75:
 1. `brain_exec.rs:813` rejects any argv not in `confirmed` (`!confirmed.contains(&argv)` → `governance.denied`).
-2. `engine.rs:7299` (`shell_gate`) classifies only confirmed pinned checks as `test.run` (level 30) and classifies unconfirmed commands as `shell.run.local` (level 85).
+2. `shell_gate` (`crates/tammad/src/brain_exec.rs:2421`, invoked with `authorize_cloud_action_at_level` in `engine.rs:7299`) classifies only confirmed pinned checks as `test.run` (level 30) and classifies unconfirmed commands as `shell.run.local` (level 40 inside a verified sandbox, level 85 unsandboxed—which also auto-runs at dial ≥ 90 per `tamma-decide/src/matrix/env_facts.rs:389`).
 
-Under Full mode v3, **selection** and **authorization** are decoupled without relaxing confinement:
+Under Full mode v3, **selection**, **execution-safety pin/confinement enforcement**, and **dial authorization** are cleanly separated:
 
 1. **Command Selection (Brain):**
    - Desktop reads tracked manifests at the pinned base commit (`check_pin::at_commit` at `resolved_base_oid`—never from agent-edited working-tree files, symlinks, submodules, or repo overrides) and reports `ProjectCheckFacts`.
    - Brain selects the command: if `has_confirmed_test && pin_intact` OR (`test_candidate_count == 1 && test_unambiguous && test_pin_eligible && pin_intact`), Brain selects it automatically with no confirmation card (`CheckSpec { source: ManifestDiscovered, ... }`). Only if missing (`0`), ambiguous (`>= 2`), ineligible, or `!pin_intact` does Brain emit `AwaitHuman`.
-2. **Eligible Pinned Check Admission (`brain_exec.rs:813` + `shell_gate`):**
+2. **Eligible Pinned Check Admission (`brain_exec.rs:813` + `brain_exec.rs:2421` `shell_gate`):**
    - A command enters the run's `eligible_pinned_checks` set if and only if **either** (a) the user confirmed it and its pin matches `resolved_base_oid`, **or** (b) Brain selected `CheckSource::ManifestDiscovered`, the command was discovered strictly from `ProjectChecks::tracks` at `resolved_base_oid` (unmodified since base commit, no symlinks), and the command matches the Action Catalog's known test-runner map.
    - `brain_exec.rs:813` checks `eligible_pinned_checks.contains(&argv)`.
-   - `shell_gate` (`engine.rs:7299`) classifies an `eligible_pinned_checks` command as **`test.run` (level 30)** **only while confinement holds**: `CheckConfinement::Sandboxed` (verified sandbox + scratch dir) OR on a host without a sandbox only while the worktree matches the base commit (preserving TAM-110).
-   - If confinement fails (`CheckConfinement::SandboxFailed`) or the pin breaks on disk (`!pin_intact`), `shell_gate` downgrades to `shell.run.local` (level 85) and refuses/asks—confinement is never bypassed.
-3. **Authorization (`test.run` level 30 vs dial):**
+   - `shell_gate` (`brain_exec.rs:2421`) classifies an `eligible_pinned_checks` command as **`test.run` (level 30)** **only while confinement holds**: `CheckConfinement::Sandboxed` (verified sandbox + scratch dir) OR on a host without a sandbox only while the worktree matches the base commit with zero gitignored entries (`brain_exec.rs:2452-2465`, preserving TAM-110).
+3. **Explicit Failed-Pin / Failed-Confinement Refusal (Independent of Dial):**
+   - Because `shell.run.local` is level 40 inside a verified sandbox (`brain_exec.rs:2421`) and level 85 auto-runs at dial ≥ 90 (`env_facts.rs:389`), a broken pin (`!pin_intact` / `pin.verify(...) != Some(Verdict::Unchanged)`) or failed confinement (`CheckConfinement::SandboxFailed`, or unsandboxed with dirty worktree / gitignored entries) MUST **never** fall through to normal `shell.run.local` dial scoring.
+   - Instead, before dial classification, `DaemonExecutor::verify_gate` executes an **explicit execution-safety refusal**:
+     - Returns `CallOutcome::blocked("verify_gate.pin_broken")` or `CallOutcome::blocked("verify_gate.confinement_failed")` (added to `receipt_reason()` allowlist in `protocol.rs`) along with `check_facts.pin_intact = false`—OR triggers an explicit `ALWAYS_HUMAN` (level 101, immune to every dial 0..100) human re-authorization gate.
+     - Brain receives the structured refusal fact and emits `AwaitHuman` asking the user to inspect/re-authorize or halt. Pin integrity and confinement are never bypassed at any dial (75, 90, or 100).
+4. **Authorization (`test.run` level 30 vs. dial):**
    - Remove `always_escalate: true` from `test_command.rs:551`.
    - At default dial 75 (≥ 30), an eligible confined `test.run` executes automatically and is narrated in chat. At dial < 30 (e.g., dial 25), authorization asks per Owner Choice #1.
 
@@ -771,11 +819,13 @@ Every row from `.claude/scratch/full-mode/hardcoded-audit-2026-12-17.md` (rows *
 - **Protocol changes:** `POST /v1/triggers/fire` (`TriggerKind`, `trigger_fire_id`, `TriggerDecision::{StartRun, AttachExisting, Queued, Deferred, NoOp}`) and `POST /v1/triggers/pending` (`DueTrigger`, `next_poll_ms`).
 - **Moves to Brain (Elsa Desktop Cell):**
   - `BrainCellTriggerService` in `Tamma.ElsaServer` handles `project_added`, `project_opened`, `project_removed`, `issue_queued`, `manual_project_check`, and `scheduled_fire`.
-  - **Desktop-cell scheduler (`DesktopCellScheduleService`):** Because `TenantScheduledTriggerService` and `ControlPlaneDbContext` are intentionally not registered in Desktop cells (`Program.cs:406-450`), Desktop cells run `DesktopCellScheduleService` against two tables in the cell's own Postgres database (`desktop_schedules` and `desktop_schedule_fires`):
+  - **Desktop-cell scheduler & work queue (`DesktopCellScheduleService`):** Because `TenantScheduledTriggerService` and `ControlPlaneDbContext` are intentionally not registered in Desktop cells (`Program.cs:406-450`), Desktop cells run `DesktopCellScheduleService` against three tables in the cell's own Postgres database:
     - `desktop_schedules`: keyed by `(tenant_id, seat_id, project_id, workflow_id)` with `cron_expr`, `enabled`, `next_fire_at_utc`.
-    - `desktop_schedule_fires`: keyed by `trigger_fire_id` (UUIDv7) with `UNIQUE (schedule_id, fire_window_utc)` (advisory-locked at-most-once fire creation), `status` (`pending | claimed | expired | cancelled`), `claimed_by_device_id`, `run_id`.
-    - **Ownership & idempotent delivery:** `POST /v1/triggers/pending` returns only `pending` fires owned by the authenticated `(tenant_id, seat_id)` whose `project_id` is in the device's `project_ids`. Claiming via `POST /v1/triggers/fire { trigger: ScheduledFire, trigger_fire_id }` atomically transitions `pending` → `claimed` under an advisory lock: concurrent devices get `AttachExisting` / `NoOp("already_claimed")`, and retries by the claiming device replay the same `StartRunResponse`.
-    - `project_removed` disables the `(tenant_id, seat_id, project_id)` schedule and cancels unclaimed `pending` fires.
+    - `desktop_queued_work`: keyed by `queue_id` (UUIDv7) for concurrency-queued triggers (`TriggerDecision::Queued`, Row 38) with `(tenant_id, seat_id, project_id, workflow_id, priority, enqueued_at_utc, status [queued|promoted|claimed|cancelled])`.
+    - `desktop_schedule_fires`: unified pending delivery ledger keyed by `trigger_fire_id` (UUIDv7) carrying `kind` (`scheduled_fire | queued_work`), optional `schedule_id` (`UNIQUE (schedule_id, fire_window_utc)` for at-most-once schedule firing), optional `queue_id` (`UNIQUE (queue_id)` for at-most-once queue promotion), `status` (`pending | claimed | expired | cancelled`), `claimed_by_device_id`, `run_id`.
+    - **Queue promotion when slots free:** Whenever an active run finishes (`Complete`/`Halt`/`Escalate`/`Cancel`), `BrainCellBridgeService` invokes `BrainCellTriggerService.PromoteQueuedWorkAsync(tenant_id, seat_id, project_id)` under an advisory lock to promote the highest-priority `queued` item from `desktop_queued_work` into a `pending` `desktop_schedule_fires` row (`kind = 'queued_work'`).
+    - **Ownership & idempotent delivery:** `POST /v1/triggers/pending` returns only `pending` fires (both `ScheduledFire` and promoted `QueuedWork`) owned by the authenticated `(tenant_id, seat_id)` whose `project_id` is in the device's `project_ids`. Claiming via `POST /v1/triggers/fire { trigger: ScheduledFire | QueuedWorkReady, trigger_fire_id, queue_id? }` atomically transitions `pending` → `claimed` under an advisory lock: concurrent devices get `AttachExisting` / `NoOp("already_claimed")`, and retries by the claiming device replay the same `StartRunResponse`.
+    - `project_removed` disables the `(tenant_id, seat_id, project_id)` schedule and cancels unclaimed `pending` fires and queued items.
   - Active-run deduplication and `project_opened` cooldown checks run in Brain.
 - **Desktop keeps as fact-reporting:** Emitting `project_added` / `project_opened` / `project_removed` from `ipc/threads.rs` to the Orchestrator, forwarding to `/v1/triggers/fire`, and polling `/v1/triggers/pending` at Brain's `next_poll_ms`.
 
@@ -795,7 +845,7 @@ Every row from `.claude/scratch/full-mode/hardcoded-audit-2026-12-17.md` (rows *
   - **Completion, review, verification & delivery verdicts (Rows 10–14, 39 — settled by Rule 1):**
     - Row 10: Before `Complete`, Brain runs `ExactCall::DoneFacts`; Desktop measures all local `DoneGate` checks and returns `DoneCheckFact[]`; Brain decides `Complete` vs repair vs `AwaitHuman(not_done)`. Desktop never overrules `Decision::Complete`.
     - Rows 11–12: Desktop reports `PreMergeFacts` (`checked_tree_matches`, `secret_scan_clean`, `base_current`, `remote_exists`, `head_detached`) and enforces execution-safety limits (hard refusal to push a staged secret per `REPO-HYGIENE-CONTRACT.md`, reported as `blocked-secret`). Brain owns pre-merge and delivery verdicts and emits `AwaitHuman(ActionApproval)` when confirmation is needed.
-    - Row 13: Desktop parses the reviewer reply (`brain_exec.rs:1757`) into the closed factual `ReviewVerdict` enum (`approved | changes_requested | rejected | unclear`) + `review_issues`; Brain (`DesktopCyclePolicy` + `DesktopFindingRisk`) decides approval.
+    - Row 13: Desktop parses the reviewer reply (`brain_exec.rs:1757`) into the closed factual `ReviewVerdict` enum (`approved | changes_requested | needs_discussion | rejected | unclear`) + `review_issues`; Brain (`DesktopCyclePolicy` + `DesktopFindingRisk`) decides approval or human escalation.
     - Row 14: Brain sends `CheckSpec.required`; Desktop reports per-check `CheckResultFact[]`; Brain evaluates pass/fail.
     - Row 39: Brain emits `ExactCall::TrackerAction { action: "close_issue" }` after deciding completion.
   - **Repo-hygiene approval (Row 23):** Driven by Brain's `new-project` / `repo-hygiene` `propose` → `approve` → `apply` flow, with local proposal fingerprinting (§5).
@@ -812,7 +862,7 @@ Every row from `.claude/scratch/full-mode/hardcoded-audit-2026-12-17.md` (rows *
 | 10 | High | Desktop's 18 done-checks overrule `Decision::Complete` (`completion.rs:2456`) | **moved** | Desktop runs `ExactCall::DoneFacts` and returns `DoneCheckFact[]`; Brain owns `Complete` vs repair/ask verdict. |
 | 11 | High | Local pre-merge checks & ask before push/PR/merge (`engine.rs:7824`) | **moved** | Desktop reports `PreMergeFacts` (enforcing only local execution safety: secret-push refusal → `blocked-secret`); Brain decides delivery. |
 | 12 | High | Private `delivery.verified && approved` flags + local ask (`brain_exec.rs:1091`) | **moved** | Brain tracks verify/review state and emits `AwaitHuman(ActionApproval)`; Desktop reports `checked_tree_matches`. |
-| 13 | High | Desktop computes `review_approved` from reviewer text (`brain_exec.rs:619`) | **moved** | Desktop reports closed factual `ReviewVerdict` (`approved`/`changes_requested`/`rejected`/`unclear`) + `review_issues`; Brain decides approval. |
+| 13 | High | Desktop computes `review_approved` from reviewer text (`brain_exec.rs:619`) | **moved** | Desktop reports closed factual `ReviewVerdict` (`approved`/`changes_requested`/`needs_discussion`/`rejected`/`unclear`) + `review_issues`; Brain decides approval/routing. |
 | 14 | High | Desktop rule: tests+lint required, build optional (`brain_exec.rs:924`) | **moved** | Brain sends `CheckSpec.required`; Desktop reports per-check `CheckResultFact[]`; Brain evaluates gate. |
 | 15 | High | Local autonomy dial checked before every Brain step (`brain_exec.rs:176`) | **needs-owner-decision** | Owner Choice #1: Brain decides ask-or-run per step (Option 1, matches Rule 1) vs Desktop dial as tighten-only safety floor (Option 2). |
 | 16 | High | Local Orchestrator tool calls checked against local dial (`orc.rs:2387`) | **needs-owner-decision** | Paired with Row 15 (Owner Choice #1). |
@@ -945,7 +995,7 @@ sequenceDiagram
   }
   ```
   DCB tags: `projectId`, `orcId`, `runId`, `workflowId`.
-- **Wait prompts keep `kind: "tamma_ai.waiting"`** (plus `runId`, `waitId`, `projectId`, `author: "orc"`, `text`) so `projection.ts:1399` attaches `brainRunId` and inline chat replies bind directly to that run's wait.
+- **Wait prompts keep `kind: "tamma_ai.waiting"`** (plus `runId`, `waitId`, `projectId`, `author: "orc"`, `text`). Extend `apps/desktop/src/lib/stores/projection.ts:1399`—which currently extracts only `brainRunId = str(p, "runId")`—to also extract `brainWaitId = str(p, "waitId")` and attach both `brainRunId` and `brainWaitId` to the projected thread message row so inline chat replies bind directly to the exact `(runId, waitId)`.
 - **Multi-run targeting:** When >1 Full-mode run is active in one project:
   - Narration prefixes `[<flowLabel>]` (or `[Issue #N]`) so the user can tell streams apart.
   - Inline replies under a `tamma_ai.waiting` message route directly to that `brainRunId` + `waitId`.
@@ -1107,7 +1157,7 @@ flowchart TD
     HYG_RES -- "secret-staged / secret-tracked / gaps-found" --> HYG_PROP["HygieneAction(Propose) -> builds local proposal + fingerprint"]
     HYG_PROP --> HYG_APPROVE["AwaitHuman: Approve fingerprinted proposal (Brain insists if secret)"]
     HYG_APPROVE -- "approved (records approved_fingerprint)" --> HYG_APPLY["HygieneAction(Apply) -> verifies fingerprint still matches"]
-    HYG_APPLY -- "failed: changed" --> HYG_PROP
+    HYG_APPLY -- "outcome: proposal-changed" --> HYG_PROP
     HYG_APPLY -- applied --> SCHED_STEP
     HYG_APPROVE -- "declined (confirmed skip)" --> SCHED_STEP
 
@@ -1115,9 +1165,14 @@ flowchart TD
     REPORT --> DONE(["Complete"])
 ```
 
-### Proposal Fingerprint Invariant (`repo_hygiene.rs:446-470`)
+### Proposal Fingerprint Invariant (`repo_hygiene.rs:446-470`, `protocol.rs:506`, `RepoGitPolicy.cs:150-177`)
 
-Every mutation path inside the `repo-hygiene` step—**including `secret-staged` and `secret-tracked` fixes**—MUST pass through `HygieneAction(Propose)` → `AwaitHuman` approval (recording `approved_fingerprint` locally in `repo_hygiene_proposals`) → `HygieneAction(Apply)`. Before modifying `.gitignore` or untracking files, `hygiene_apply` recomputes `fingerprint(&git, &repo, &row.proposal)` on disk: if the files changed while waiting, it refuses to apply and returns `outcome: "failed"`, `notes: "changed"` so Brain re-runs `HygieneAction(Propose)` instead of applying a stale fix.
+Every mutation path inside the `repo-hygiene` step—**including `secret-staged` and `secret-tracked` fixes**—MUST pass through `HygieneAction(Propose)` → `AwaitHuman` approval (recording `approved_fingerprint` locally in `repo_hygiene_proposals`) → `HygieneAction(Apply)`. Before modifying `.gitignore` or untracking files, `hygiene_apply` recomputes `fingerprint(&git, &repo, &row.proposal)` on disk.
+
+Because `protocol.rs:420, 577` strips any `notes` string outside the `receipt_reason` allowlist and `RepoGitPolicy.ReadReceipt` (`RepoGitPolicy.cs:150-177`) reads only `outcome` + `counts`, a stale-approval mismatch uses a **closed hygiene step outcome `"proposal-changed"`** across all 3 repos:
+1. **Desktop (`crates/tamma-brain-client/src/protocol.rs:506`) & TammaBrain (`crates/tamma-brain-protocol/src/repo_hygiene.rs`):** Add `"proposal-changed"` to `HYGIENE_STEPS` for `("repo-hygiene", "apply", &["applied", "skipped", "proposal-changed", "failed"])` (automatically allowlisting it in `receipt_reason()` and `HygieneReceipt::sanitize()`) and update `docs/spec/REPO-HYGIENE-CONTRACT.md`.
+2. **Desktop (`crates/tamma-workflows/src/repo_hygiene.rs:469`):** On fingerprint mismatch, return `outcome: "proposal-changed"` (with `ReceiptStatus::NeedsRevision`), never `outcome: "failed"`.
+3. **Brain / Elsa (`Tamma.ElsaServer/BrainCell/RepoGitPolicy.cs:150-177`):** Update `ReadReceipt` so `outcome == "proposal-changed"` with `status == "needs_revision"` is preserved (never coerced to `"failed"`), and update `Advance` / `DesktopNewProjectPolicy` to distinguish `"proposal-changed"` (loop cleanly back to `HygieneAction(Propose)`) from `"failed"` (escalate/fail).
 
 ---
 
@@ -1125,18 +1180,21 @@ Every mutation path inside the `repo-hygiene` step—**including `secret-staged`
 
 ### Rollout Order & Capability Gate
 
-1. **Phase 1 (`Tam-ma/tamma-brain`):** Protocol v3 DTOs, `FLAG_PROTOCOL_V3` token claims, `workflow_id` resolution sealing, preflight `Decision` on `StartRunResponse`, internal-to-public directive mapping, `desktop-work` receipt/privacy rules, and `/v1/triggers/*` + `/v1/workflows/intervene` routes.
-2. **Phase 2 (`Tam-ma/tamma` — `apps/tamma-elsa`):** `BrainCellDtos.cs`, `ProtocolVersionLevel`, `DesktopWorkWorkflow`, `DesktopNewProjectWorkflow`, `BrainCellWorkflowRouter`, `BrainCellTriggerService`, `DesktopCellScheduleService` (Desktop-cell Postgres), `InterveneAsync`, and fact-based gate evaluators—gated behind `BrainCellOptions.EnableFullV3`.
-3. **Phase 3 (`Tam-ma/tamma-desktop`):** Mirror v3 DTOs, update `client.rs:827` and `driver.rs:671`, wire narration envelope / multi-run targeting / Stop / Intervene / interruption events, implement separated test-command selection & confined level-30 eligibility, remove hardcoded Full-mode flow logic, and enable `capabilities::FULL_V3` once end-to-end verification passes.
+1. **Phase 1 (`Tam-ma/tamma-brain`):** Protocol v3 DTOs, `PLAINTEXT_VERSION_V5` token extension (`FLAG_EXT_PROTOCOL_V3` + `FLAG_EXT_WAIT_ANSWER_STAYS_LOCAL`), `workflow_id` resolution sealing, preflight `Decision` on `StartRunResponse`, `NextStepResponse.remaining_stages` / `skipped_stage`, `proposal-changed` hygiene outcome, internal-to-public directive mapping, `desktop-work` receipt/privacy rules, and `/v1/triggers/*` + `/v1/workflows/intervene` routes.
+2. **Phase 2 (`Tam-ma/tamma` — `apps/tamma-elsa`):** `BrainCellDtos.cs`, shared `BrainCellProtocolVersion` across bridge + all policies (`DesktopCyclePolicy`, `DesktopCodingPolicy`, `DesktopTriagePolicy`, etc.), `DesktopWorkWorkflow`, `DesktopNewProjectWorkflow`, `BrainCellWorkflowRouter`, `BrainCellTriggerService`, `DesktopCellScheduleService` + `desktop_queued_work` promotion (Desktop-cell Postgres), `RepoGitPolicy` `"proposal-changed"` handling, `InterveneAsync`, and fact-based gate evaluators—gated behind `BrainCellOptions.EnableFullV3`.
+3. **Phase 3 (`Tam-ma/tamma-desktop`):** Mirror v3 DTOs, update `client.rs:827`, `driver.rs:671`, and `projection.ts:1399` (`brainWaitId`), wire narration envelope / multi-run targeting / Stop / Intervene / interruption events, implement separated test-command selection & explicit broken-pin/confinement refusal, remove hardcoded Full-mode flow logic, and enable `capabilities::FULL_V3` once end-to-end verification passes.
 
 ### Mandatory 3-Repo End-to-End Integration Test
 
-Before enabling `capabilities::FULL_V3` by default, a live 3-repo integration test (Desktop `RemoteRunDriver` + `tamma-brain-server` gateway + `Tamma.ElsaServer` Desktop cell) must pass the full chain:
-1. **Routed start:** `POST /v1/workflows/start { workflow_id: "auto", protocol_version: "v3", capabilities: ["full_v3", ...], client_facts }` → returns resolved `workflow_id: "desktop-work"` sealed in `run_token` (`FLAG_PROTOCOL_V3`) and first `StepDirective`.
-2. **Step receipt:** `POST /v1/workflows/next-step` with factual receipt → advances to `AwaitHuman`.
-3. **Stale receipt negative check:** Re-submitting the previous `step_seq` or superseded `run_token` is rejected with `StaleStep` / `ReplayDetected` without corrupting Elsa state.
-4. **Human wait + mid-run intervention:** Answer `AwaitHuman` via `/v1/workflows/respond` (preserving `FLAG_PROTOCOL_V3` and local answer privacy), then send `/v1/workflows/intervene` mid-run (e.g., `SkipStep`) → Brain adapts and returns `remaining_stages`, Desktop records `FLOW.INTERRUPTION.RECORDED`.
-5. **Completion:** Final `DoneFacts` receipt → Brain emits `Decision::Complete` (not overruled by Desktop) → run ends `completed` with full narration envelope emitted.
+Before enabling `capabilities::FULL_V3` by default, a live 3-repo integration test (Desktop `RemoteRunDriver` + `tamma-brain-server` gateway + `Tamma.ElsaServer` Desktop cell) must pass the full chain (aligned with gateway idempotency in `tamma-brain-server/src/routes.rs:664-690` and `tests/api_flow.rs:149-181`):
+1. **Routed start:** `POST /v1/workflows/start { workflow_id: "auto", protocol_version: "v3", capabilities: ["full_v3", ...], client_facts }` → returns resolved `workflow_id: "desktop-work"` sealed in a v5 `run_token` (`FLAG_EXT_PROTOCOL_V3`) and first `StepDirective`.
+2. **Step receipt + idempotency/cursor matrix:**
+   - Submit step-1 factual receipt (`POST /v1/workflows/next-step`) → advances to step 2 / `AwaitHuman`.
+   - **Identical replay:** Re-submit the exact same step-1 request (same `run_token`, `step_seq`, identical receipt body) → returns **cached HTTP 200** with `X-Tamma-Idempotent-Replay: true` without double-advancing Elsa.
+   - **Conflicting receipt:** Re-submit step 1 (`same step_seq`) with a *different* receipt body → returns **HTTP 409 `Conflict`**.
+   - **Stale cursor:** After advancing past step 1 (e.g., at step 2 or after responding to a wait), submit an out-of-order `step_seq` / superseded `run_token` below the high-water mark → returns **`StaleStep`** without corrupting Elsa state.
+3. **Human wait + mid-run intervention:** Answer `AwaitHuman` via `/v1/workflows/respond` (preserving v5 `FLAG_EXT_PROTOCOL_V3`, enforcing `FLAG_EXT_WAIT_ANSWER_STAYS_LOCAL` privacy, and returning `remaining_stages` on skip/decline), then send `/v1/workflows/intervene` mid-run (`SkipStep`) → Brain adapts and returns `remaining_stages`, Desktop records `FLOW.INTERRUPTION.RECORDED`.
+4. **Completion:** Final `DoneFacts` receipt → Brain emits `Decision::Complete` (not overruled by Desktop) → run ends `completed` with full `projection.ts` chat envelope emitted.
 
 ---
 

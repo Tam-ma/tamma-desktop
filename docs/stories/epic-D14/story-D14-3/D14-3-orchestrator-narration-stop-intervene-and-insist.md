@@ -20,13 +20,13 @@ So that I always know what is happening and stay in complete control of my works
 - **Brain-driven insist-never-force:**
   - When a user declines an important wait (e.g., tracked/staged secret, skipped verification), Desktop forwards `RespondRequest { choice: "decline" }` directly to Brain.
   - Brain's Elsa policy decides whether to insist by sending a follow-up `Decision::AwaitHuman` with `insistence { level, why, risk_summary, is_follow_up: true }`; once the user confirms skip/decline, Brain records `insist.acknowledged` and advances—never forcing or looping.
-- **Remaining stages on cancel/skip:**
-  - Populate `remaining_stages: Vec<StageRef>` on `HaltReason(Cancelled)` and `InterveneResponse` (for `SkipStep`), plus closed `run.interrupted` / `step.skipped` `RunEvent`s.
+- **Remaining stages on cancel, skip, and declined waits:**
+  - Populate `remaining_stages: Vec<StageRef>` on `HaltReason(Cancelled)` (`/cancel`), `InterveneResponse` (`/intervene` with `SkipStep`), AND **`NextStepResponse`** (with `skipped_stage: Option<StageRef>`, returned by `/respond` when the user declines an optional or `insist` wait), plus closed `run.interrupted` / `step.skipped` `RunEvent`s.
 
 ### Desktop (`Tam-ma/tamma-desktop`)
 - **Chat Envelope & Multi-Run Narration (`crates/tammad/src/brain_exec.rs`, `crates/tamma-workflows/src/orc.rs`, `engine.rs`, `apps/desktop/src/lib/stores/projection.ts` — Row 47):**
   - Replace hardcoded `note_cloud_waiting` text with `BrainNarrator` emitting `ORC.MESSAGE.APPENDED` with the full envelope required by `projection.ts:1378-1413`: `{ projectId, text, author: "orc", messageId, kind, runId, workflowId, stepSeq, stageLabel, importance }` and tags `projectId`, `orcId`, `runId`, `workflowId`.
-  - Preserve `kind: "tamma_ai.waiting"` + `runId` (+ `waitId`) on wait prompts so `projection.ts:1399` links `brainRunId` for inline answers; use `kind: "brain.narration"` for non-wait transitions.
+  - Preserve `kind: "tamma_ai.waiting"` + `runId` + `waitId` on wait prompts, and extend `projection.ts:1399` (which currently keeps only `brainRunId`) to also preserve `brainWaitId` on the projected thread message row so inline answers bind directly to `(brainRunId, brainWaitId)`; use `kind: "brain.narration"` for non-wait transitions.
   - When ≥ 2 Full-mode runs are active on one project, prefix `[<flowLabel>]` on narration messages, bind inline wait replies directly to `(brainRunId, waitId)`, and disambiguate ambiguous chat Stop/Intervene commands by asking which active run the user meant.
 - **Stop & Intervene (`BrainRunRegistry` in `tammad` — Row 25):**
   - Track active Full-mode runs per project with `CancellationToken` (wired to `AgentPidRegistry`), `workflow_id`, `flow_label`, and an intervention channel.
@@ -44,7 +44,7 @@ Follow [Product Spec §§2–4](../../../spec/FULL-MODE-BRAIN-DRIVEN.md#2-what-t
 
 ## Acceptance Criteria
 
-1. **D14-3.AC1 · Canonical chat narration & wait linking (Row 47).** Every Full-mode flow emits `ORC.MESSAGE.APPENDED` with `projectId`, `author: "orc"`, `text`, `messageId`, and `runId` at flow start, step transitions, waits (`kind: "tamma_ai.waiting"` linking `brainRunId`), retries, and completion; polling produces zero duplicate messages; all text passes copy-guard with zero raw `compiled_brief` or secrets.
+1. **D14-3.AC1 · Canonical chat narration & wait linking (Row 47).** Every Full-mode flow emits `ORC.MESSAGE.APPENDED` with `projectId`, `author: "orc"`, `text`, `messageId`, and `runId` at flow start, step transitions, waits (`kind: "tamma_ai.waiting"` preserving both `brainRunId` and `brainWaitId` in `projection.ts:1399`), retries, and completion; polling produces zero duplicate messages; all text passes copy-guard with zero raw `compiled_brief` or secrets.
 2. **D14-3.AC2 · Multi-run targeting.** With 2 active Full-mode runs on one project, narration messages label each run, answering a wait card/inline prompt routes to that exact `(runId, waitId)`, and an ambiguous chat "stop" asks which run to stop instead of cancelling the wrong one.
 3. **D14-3.AC3 · Clean Stop & mid-run Intervene (Row 25).** Stop cancels `CancellationToken`, tears down active local execution cleanly, calls `POST /v1/workflows/cancel`, narrates the stop summary, and never auto-restarts. Intervene forwards scrubbed instructions to `POST /v1/workflows/intervene`, updates the flow without discarding prior work, and narrates the change.
 4. **D14-3.AC4 · Brain-driven Insist, never force.** Desktop forwards every wait decline directly to Brain with zero local pushback counter; Brain decides whether to send a follow-up `AwaitHuman` insistence prompt and advances cleanly (recording `insist.acknowledged`) once the user confirms skip—never forcing.
@@ -53,8 +53,8 @@ Follow [Product Spec §§2–4](../../../spec/FULL-MODE-BRAIN-DRIVEN.md#2-what-t
 
 ## Tests
 
-- **Elsa tests:** `BrainCellInterveneTests` (`Steer`, `SkipStep`, `Replan`, `SwitchFlow`); `BrainCellInsistTests` verifying Brain sends follow-up `AwaitHuman` on first decline and advances with `insist.acknowledged` on confirmed skip; cancel/skip tests verifying `remaining_stages` and `run.interrupted`/`step.skipped` `RunEvent`s.
-- **Desktop UI & projection tests (`apps/desktop/src/lib/stores/projection.ts`):** Verify `brain.narration` renders in the right `projectId` thread with `author: "orc"`, `tamma_ai.waiting` sets `brainRunId` for inline answers, and replies target the exact waiting run when 2 runs are active.
+- **Elsa tests:** `BrainCellInterveneTests` (`Steer`, `SkipStep`, `Replan`, `SwitchFlow`); `BrainCellInsistTests` verifying Brain sends follow-up `AwaitHuman` on first decline and advances with `insist.acknowledged` + `NextStepResponse.remaining_stages` / `skipped_stage` on confirmed skip; cancel/skip tests verifying `remaining_stages` and `run.interrupted`/`step.skipped` `RunEvent`s.
+- **Desktop UI & projection tests (`apps/desktop/src/lib/stores/projection.ts`):** Verify `brain.narration` renders in the right `projectId` thread with `author: "orc"`, `tamma_ai.waiting` preserves both `brainRunId` and `brainWaitId` (`projection.ts:1399`), and inline replies target the exact `(runId, waitId)` when 2 runs are active.
 - **Desktop runtime integration tests:**
   - Mock-Brain narration sequence test (start → step → retry → wait → complete, zero duplicate poll notes).
   - Multi-run targeting test (2 concurrent runs on one project: explicit wait reply routes to run B; ambiguous chat "stop" asks for disambiguation).

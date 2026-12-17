@@ -165,7 +165,7 @@ May Tamma execute the selected test command without asking?
 - A **safely discovered, base-commit-pinned manifest command** (read from tracked manifests at `resolved_base_oid`—never from agent-edited working-tree files, symlinks, or repo overrides—and matching a known test runner) is eligible for `test.run` (level 30) **only while confinement holds** (verified sandbox, or on an unsandboxed host only while the worktree matches the base commit).
 - **At dial ≥ 30 (including default 75):** An eligible `test.run` runs automatically with narration—no confirmation card, no `always_escalate: true`.
 - **At dial < 30 (e.g., dial 25):** Authorization asks the user per the autonomy policy (see Open Choice #1).
-- **If confinement fails or the pin breaks:** The command is **not** eligible for level 30; it falls back to `shell.run.local` (level 85) and asks the user—confinement is never bypassed.
+- **If confinement fails or the pin breaks:** The check is **refused immediately** (or requires explicit human re-authorization immune to every dial level)—it never falls back to normal shell dial scoring (which could otherwise auto-run in a sandbox or at dial ≥ 90). Confinement and pin integrity are never bypassed.
 
 Lint commands follow the exact same separation: unambiguous base-pinned manifest lint commands are eligible for level 30 inside confinement; missing or ambiguous lint commands follow Brain's policy without blocking unrelated work.
 
