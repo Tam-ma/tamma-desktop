@@ -2118,6 +2118,34 @@ fn limits_exclusion(d: &CandidateDecision) -> bool {
     })
 }
 
+/// The record of a higher-ranked account/model being skipped because its driver cannot enforce
+/// the turn's tool allowlist or turn budget: closed metadata only (account ids, models, role,
+/// chain, reason — never free-form task or prompt text).
+fn restrictions_skipped_event(
+    e: &Episode,
+    from: &CandidateDecision,
+    to: &Selection,
+) -> ProviderEvent {
+    ProviderEvent::new(
+        ev::RESTRICTIONS_SKIPPED,
+        json!({
+            "workflowId": e.workflow_id,
+            "role": e.role,
+            "chainId": e.chain_id,
+            "chainRevision": e.chain_revision,
+            "fromAccountId": from.instance_id,
+            "fromModel": from.model,
+            "fromPosition": from.position,
+            "toAccountId": to.instance_id,
+            "toModel": to.model,
+            "toPosition": to.position,
+            "reason": "restrictions_unenforced",
+        }),
+    )
+    .tag(ev::TAG_WORKFLOW, e.workflow_id.as_str())
+    .tag(ev::TAG_INSTANCE, from.instance_id.as_str())
+}
+
 /// The record of work moving off a used-up account: account ids, model, window and reset time
 /// only (never an account label or email).
 fn fell_back_event(
@@ -3940,15 +3968,55 @@ impl HubState {
                             if let Some(passed_over) = Self::work_left(e, to) {
                                 out.push(fell_back_event(e, passed_over, to, "automatic"));
                             }
+                            if let Some(skipped) = e.decisions.iter().find(|d| {
+                                d.position < to.position
+                                    && !d.eligible
+                                    && d.exclusions
+                                        .iter()
+                                        .any(|x| matches!(x, Exclusion::RestrictionsUnenforced))
+                            }) {
+                                out.push(restrictions_skipped_event(e, skipped, to));
+                            }
                         }
                     }
                     (Some(from), Some(reason)) => {
-                        if matches!(
-                            reason,
-                            SwitchReason::Exhausted
-                                | SwitchReason::Preemptive
-                                | SwitchReason::Error
-                        ) {
+                        let restrictions_skipped = e
+                            .decisions
+                            .iter()
+                            .find(|d| {
+                                d.position == from.position
+                                    && !d.eligible
+                                    && d.exclusions
+                                        .iter()
+                                        .any(|x| matches!(x, Exclusion::RestrictionsUnenforced))
+                            })
+                            .or_else(|| {
+                                e.decisions.iter().find(|d| {
+                                    d.position < to.position
+                                        && !d.eligible
+                                        && d.exclusions
+                                            .iter()
+                                            .any(|x| matches!(x, Exclusion::RestrictionsUnenforced))
+                                })
+                            });
+                        let from_only_restrictions = restrictions_skipped.is_some_and(|d| {
+                            d.position == from.position
+                                && !d.exclusions.is_empty()
+                                && d.exclusions
+                                    .iter()
+                                    .all(|x| matches!(x, Exclusion::RestrictionsUnenforced))
+                        });
+                        if let Some(skipped) = restrictions_skipped {
+                            out.push(restrictions_skipped_event(e, skipped, to));
+                        }
+                        if !from_only_restrictions
+                            && matches!(
+                                reason,
+                                SwitchReason::Exhausted
+                                    | SwitchReason::Preemptive
+                                    | SwitchReason::Error
+                            )
+                        {
                             let mut t = audit.clone();
                             if let Some(o) = t.as_object_mut() {
                                 o.insert("from".into(), json!(from.instance_id));
@@ -4006,6 +4074,7 @@ impl HubState {
                                     );
                                 }
                             }
+                            _ if from_only_restrictions => {}
                             _ => {
                                 out.push(
                                     ProviderEvent::new(
@@ -7789,7 +7858,9 @@ impl ProviderHub {
         json!({"enabled": self.local_test_server_enabled(), "reach": reach})
     }
 
-    fn local_test_server_enabled(&self) -> bool {
+    /// Whether a turn's confined commands, and Tamma's own confined runs of the project
+    /// checks, may run local servers and reach them (the person's setting, on by default).
+    pub fn local_test_server_enabled(&self) -> bool {
         !self
             .local_test_server_off
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -7818,6 +7889,20 @@ impl ProviderHub {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// The sandbox that confines what runs agent-written code on this host: the agent's own
+    /// shell commands (a turn whose driver wraps them) and Tamma's own runs of the project
+    /// checks (TAM-110). `None` where neither is confined: no sandbox passed the startup
+    /// self-test, or Windows, where the backend starts but a turn's commands are never
+    /// confined (`verify_turn` is Unix only). Where this is `None`, a check of code an agent
+    /// may have written must not run at `test.run` unasked.
+    pub fn confining_sandbox(&self) -> Option<Arc<crate::sandbox::CommandSandbox>> {
+        if cfg!(unix) {
+            self.sandbox()
+        } else {
+            None
+        }
     }
 
     /// Whether `spec` stops and offers the next account when its account runs out.

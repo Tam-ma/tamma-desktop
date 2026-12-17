@@ -173,6 +173,28 @@ pub struct DomNode {
 pub struct ConsoleEntry {
     pub level: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// True when `url` targets the root `/favicon.ico` path (ignoring query strings and fragments).
+pub fn is_favicon_ico_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let path = match without_query.find("://") {
+        Some(i) => {
+            let after_scheme = &without_query[i + 3..];
+            match after_scheme.find('/') {
+                Some(slash) => &after_scheme[slash..],
+                None => "",
+            }
+        }
+        None => without_query,
+    };
+    path.eq_ignore_ascii_case("/favicon.ico")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

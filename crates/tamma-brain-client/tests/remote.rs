@@ -2058,11 +2058,27 @@ async fn answering_a_child_question_completes_the_parent() {
     let root_id = started["run_id"].as_str().unwrap().to_owned();
     let pending = first_wait(&svc, &root_id).await;
     let child_id = pending["pending"][0]["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        pending["pending"][0]["root_run_id"],
+        json!(root_id.as_str()),
+        "child wait must carry root_run_id"
+    );
+    let root_status = svc
+        .run_status(RunIdParams {
+            run_id: root_id.clone(),
+        })
+        .unwrap();
+    assert_eq!(root_status["status"], "awaiting_children");
+    assert_eq!(
+        root_status["has_waiting_descendant"], true,
+        "root run must signal awaiting descendant so the chat posts the waiting note: {root_status}"
+    );
     svc.run_respond(respond_params(&child_id, "wait-1", "approve", ""))
         .await
         .unwrap();
     let done = finished(&svc, &root_id).await;
     assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["has_waiting_descendant"], false, "{done}");
     assert!(mock.fan_in_verified());
 }
 

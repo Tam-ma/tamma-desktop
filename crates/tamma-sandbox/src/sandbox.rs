@@ -555,6 +555,13 @@ impl VerifiedChild {
         kill_spawned(&mut self.child, self.inherited_group);
     }
 
+    /// The process, its stdout after the report, and the receipt, for a caller that reads and
+    /// waits itself. Stopping it is then the caller's: on Unix it leads its own process group
+    /// (unless it inherited the caller's), so stop that whole group, never the process alone.
+    pub fn into_parts(self) -> (Child, BufReader<ChildStdout>, Confined) {
+        (self.child, self.stdout, self.receipt)
+    }
+
     /// Reads stdout (and stderr, if piped) to the end and waits.
     pub fn wait_with_output(mut self) -> std::io::Result<Output> {
         let stderr = self.child.stderr.take().map(|mut e| {

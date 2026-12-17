@@ -125,6 +125,7 @@ export const PROJECTED_TYPES = [
   "PROVIDER.QUOTA.EXHAUSTED",
   "PROVIDER.FAILOVER.SWITCHED",
   "PROVIDER_FAILOVER.QUOTA.FELL_BACK",
+  "PROVIDER_FAILOVER.RESTRICTIONS.SKIPPED",
   "CONTEXT_HANDOFF.PREPARE.SUCCEEDED",
   "PROVIDER.QUOTA.RECOVERED",
   "PROVIDER.LIMIT.NOTICE",
@@ -343,6 +344,18 @@ export function providerHealthText(v: unknown): string | null {
       if (!to) return null;
       return i18n.t(str(h, "reason") === "preemptive" ? "providerHealth.chat.movedNearly" : "providerHealth.chat.movedErrors", { from: account, to });
     }
+    case "restrictions_skipped": {
+      const to = healthAccount(h["to"]);
+      if (!to) return null;
+      const fromModel = str(h, "fromModel");
+      const toModel = str(h, "toModel");
+      const role = str(h, "role");
+      const fromLabel = fromModel ? `${account} (${fromModel})` : account;
+      const toLabel = toModel ? `${to} (${toModel})` : to;
+      return role
+        ? i18n.t("providerHealth.chat.restrictionsSkippedRole", { from: fromLabel, to: toLabel, role })
+        : i18n.t("providerHealth.chat.restrictionsSkipped", { from: fromLabel, to: toLabel });
+    }
     default:
       return null;
   }
@@ -361,6 +374,7 @@ const FLOW_KIND_TITLES: Record<string, string> = {
   "adl.issue-to-pr": "Fix and merge",
   "adl.plan": "Research and plan",
   "adl.triage": "Triage an issue",
+  "adl.spec": "Write the spec",
   "adl.repo-hygiene": "Repository check",
   "tamma-ai.issue-to-pr": "issue-to-pr",
   "tamma-ai.bugfix-fast": "bugfix-fast",
@@ -413,6 +427,9 @@ const WORKFLOW_STAGE_META: Record<string, { title: string; agent: string }> = {
   research: { title: "Research", agent: "researcher" },
   ambiguity: { title: "Clarity check", agent: "analyst" },
   plan: { title: "Plan", agent: "planner" },
+  epic: { title: "Write the epic", agent: "analyst" },
+  stories: { title: "Write the stories", agent: "analyst" },
+  docs: { title: "Write the spec files", agent: "tamma" },
   ux_design: { title: "Design the interface", agent: "ux_designer" },
   test_spec: { title: "Plan tests", agent: "tester" },
   implement: { title: "Implement", agent: "implementer" },
@@ -1391,11 +1408,14 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!projectId || !text) return;
       // A provider notice from the Orchestrator reads in the person's language.
       const health = orc ? providerHealthText(p["providerHealth"]) : null;
+      // A Tamma AI run paused on a question: the thread answers it under this note.
+      const brainRunId = orc && str(p, "kind") === "tamma_ai.waiting" ? str(p, "runId") : null;
       pushThread(state, projectId, {
         kind: "message",
         id,
         failure: str(p, "failure"),
         ...(orc && p["quota"] ? { quota: parseQuotaOffer(p["quota"]) } : {}),
+        ...(brainRunId ? { brainRunId } : {}),
         role: orc ? "orc" : "user",
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),
         text: health ?? text,
@@ -1679,7 +1699,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!from || !to) return;
       setStatus(state, from, "standby");
       setStatus(state, to, "active");
-      failover(state, ev, from, to, oneOf(p["kind"] ?? p["reason"], ["preemptive", "exhausted", "recovered", "manual", "error"] as const) ?? "manual", str(p, "task") ?? "");
+      failover(state, ev, from, to, oneOf(p["kind"] ?? p["reason"], ["preemptive", "exhausted", "recovered", "manual", "error", "restrictions_unenforced"] as const) ?? "manual", str(p, "task") ?? "");
       syncQuotaPill(state);
       return;
     }
@@ -1697,6 +1717,13 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const reason: FailoverReason = p["mode"] === "accepted" ? "manual" : out ? "exhausted" : "preemptive";
       failover(state, ev, from, to, reason, str(p, "task") ?? "", true);
       syncQuotaPill(state);
+      return;
+    }
+    case "PROVIDER_FAILOVER.RESTRICTIONS.SKIPPED": {
+      const from = str(p, "fromAccountId");
+      const to = str(p, "toAccountId");
+      if (!from || !to || from === to) return;
+      failover(state, ev, from, to, "restrictions_unenforced", str(p, "role") ?? "", true);
       return;
     }
     case "CONTEXT_HANDOFF.PREPARE.SUCCEEDED": {
@@ -1769,11 +1796,20 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const workflowId = str(p, "workflowId") ?? tag(ev, "workflowId") ?? existing?.workflowId;
       const stepTitles = stringMap(p["stepTitles"]) ?? existing?.stepTitles;
       const normalizedTitle = plainDecisionTitle(title, { documentType: docType, documentBody: docBody });
+      const command = existing?.command ?? (subject ? str(subject, "command") : null) ?? undefined;
+      const rawTruncated = subject ? num(subject, "command_truncated") : null;
+      const commandTruncated = existing?.command
+        ? existing.commandTruncated
+        : rawTruncated && rawTruncated > 0
+          ? rawTruncated
+          : undefined;
       const d: LawhDecision = {
         id,
         projectId,
         title: normalizedTitle,
         summary: plainDecisionSummary(str(p, "summary") ?? "", { documentBody: docBody }),
+        ...(command ? { command } : {}),
+        ...(commandTruncated ? { commandTruncated } : {}),
         url: str(p, "url") ?? "",
         status: existing?.status ?? "pending",
         at: at(ev),
@@ -2689,6 +2725,17 @@ export function applyStoredEvents(
       // An account's harness started or stopped hiding Tamma's tools (#677).
       ev.type === "PROVIDER.ACCOUNT.TOOLS_HIDDEN" ||
       (ev.type === "ORC.MESSAGE.APPENDED" && (ev.payload as Payload | undefined)?.["kind"] === "provider.health");
+    if (
+      !suppressTransients &&
+      ev.type === "ORC.MESSAGE.APPENDED" &&
+      ev.payload &&
+      typeof ev.payload === "object" &&
+      (ev.payload as Payload)["kind"] === "tamma_ai.waiting" &&
+      str(ev.payload as Payload, "runId") &&
+      !effects.some((e) => e.type === "brain.waits.refresh")
+    ) {
+      effects.push({ type: "brain.waits.refresh" });
+    }
     if (!suppressTransients && limitsChanged && !effects.some((e) => e.type === "limits.read")) effects.push({type: "limits.read"});
   }
   if (suppressTransients) {

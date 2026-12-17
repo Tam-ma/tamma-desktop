@@ -1748,7 +1748,11 @@ pub fn detect_account(
             let err = if out.timed_out {
                 Some("Version check timed out.".to_owned())
             } else if !out.success {
-                Some(format!("`--version` exited with {:?}.", out.code))
+                Some(tamma_core::version_check::failure_detail(
+                    out.code,
+                    &out.stdout,
+                    &out.stderr,
+                ))
             } else {
                 None
             };
@@ -3569,6 +3573,35 @@ example   small-model  16K      4K       no        no";
             .unwrap_or_default()
             .lines()
             .count()
+    }
+
+    /// Codex installed by npm without its native package (npm skips an optional dependency it
+    /// couldn't fetch, without an error): the launcher is found, and `--version` fails at once
+    /// with Node's report. The detail says why, not only the exit code.
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_version_check_says_the_clis_reason() {
+        let (tmp, env) = tool_folder();
+        tamma_core::spawn_retry::write_executable(
+            &tmp.path().join("codex"),
+            "#!/bin/sh\n\
+             echo 'file:///npm/node_modules/@openai/codex/bin/codex.js:108' >&2\n\
+             echo '  throw new Error(' >&2\n\
+             echo '' >&2\n\
+             echo 'Error: Missing optional dependency @openai/codex-darwin-arm64. Reinstall Codex: npm install -g @openai/codex@latest' >&2\n\
+             echo '    at findCodexExecutable (file:///npm/codex.js:108:9)' >&2\n\
+             exit 1\n",
+        )
+        .unwrap();
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let found = detect_driver(&DriverKind::Codex, None, &env, None, 0, &pids);
+        assert!(found.installed);
+        assert_eq!(found.version, None);
+        assert_eq!(found.auth_state, AuthState::Unknown);
+        assert_eq!(
+            found.auth_detail,
+            "`--version` failed (exit code 1): Error: Missing optional dependency @openai/codex-darwin-arm64. Reinstall Codex: npm install -g @openai/codex@latest"
+        );
     }
 
     /// A program that counts its runs and prints `version` for `--version` (exit 3 if `None`).

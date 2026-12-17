@@ -213,6 +213,9 @@ export interface MessageItem {
   kind: "message";
   failure?: string | null;
   quota?: ChatQuotaOffer | null;
+  /** The Tamma AI run whose question this note announces (`tamma_ai.waiting`): the thread
+   *  shows that run's open questions under the note, answerable in place. */
+  brainRunId?: string | null;
   id: string;
   role: "user" | "orc" | "system";
   author: string;
@@ -525,6 +528,10 @@ export interface LawhDecision {
   projectId: string;
   title: string;
   summary: string;
+  /** The redacted command a command-approval gate wants to run (local paths shown on this computer). */
+  command?: string;
+  /** Number of trailing characters omitted when `command` was cut to fit the display limit. */
+  commandTruncated?: number;
   url: string;
   status: "pending" | "decided";
   at: number;
@@ -679,7 +686,7 @@ export interface ModelTier {
   models: string[];
 }
 
-export type FailoverReason = "preemptive" | "exhausted" | "recovered" | "manual" | "error";
+export type FailoverReason = "preemptive" | "exhausted" | "recovered" | "manual" | "error" | "restrictions_unenforced";
 
 export interface FailoverEntry {
   id: string;

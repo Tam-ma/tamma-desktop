@@ -395,6 +395,105 @@ fn clip(text: &str, max: usize) -> String {
     text.trim().chars().take(max).collect()
 }
 
+/// Returns the largest byte index `<= s.len()` on a Unicode extended grapheme cluster boundary
+/// whose prefix contains at most `max_chars` scalar values.
+fn grapheme_prefix_end(s: &str, max_chars: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut used_chars = 0usize;
+    for (byte_idx, grapheme) in s.grapheme_indices(true) {
+        let g_chars = grapheme.chars().count();
+        if used_chars + g_chars > max_chars {
+            return byte_idx;
+        }
+        used_chars += g_chars;
+    }
+    s.len()
+}
+
+fn is_cjk_sentence_end(ch: char) -> bool {
+    matches!(ch, '。' | '！' | '？' | '｡')
+}
+
+fn is_sentence_end(ch: char) -> bool {
+    is_cjk_sentence_end(ch)
+        || matches!(
+            ch,
+            '.' | '!' | '?' | '؟' | '۔' | '।' | '॥' | '‽' | '‼' | '⁉' | '⁈' | '⁇'
+        )
+}
+
+fn is_trailing_clause_punct(ch: char) -> bool {
+    matches!(ch, ',' | ';' | ':' | '،' | '؛' | '、' | '，' | '；' | '：')
+}
+
+/// Clips user-facing prose to at most `max` characters without cutting mid-word or inside a
+/// Unicode grapheme cluster: prefers a sentence boundary in the upper half of the budget,
+/// otherwise a word boundary with `…`, falling back to a grapheme-aligned cut with `…` only
+/// when a single unspaced token exceeds `max`.
+fn clip_prose(text: &str, max: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    let trimmed = text.trim();
+    if max == 0 || trimmed.is_empty() {
+        return String::new();
+    }
+    let total_chars = trimmed.chars().count();
+    if total_chars <= max {
+        return trimmed.to_owned();
+    }
+    let head_end = grapheme_prefix_end(trimmed, max);
+    let head = &trimmed[..head_end];
+    let min_sentence_chars = max / 2;
+    let mut last_sentence_end = None;
+    let mut chars_seen = 0usize;
+    for (byte_idx, grapheme) in head.grapheme_indices(true) {
+        chars_seen += grapheme.chars().count();
+        let mut chars = grapheme.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            if is_sentence_end(ch) && chars_seen >= min_sentence_chars {
+                let next_byte = byte_idx + grapheme.len();
+                let rest = &trimmed[next_byte..];
+                if is_cjk_sentence_end(ch)
+                    || rest.is_empty()
+                    || rest.starts_with(char::is_whitespace)
+                {
+                    last_sentence_end = Some(next_byte);
+                }
+            }
+        }
+    }
+    if let Some(cut) = last_sentence_end {
+        return head[..cut].trim_end().to_owned();
+    }
+    if max == 1 {
+        return "…".into();
+    }
+    let body_end = grapheme_prefix_end(trimmed, max - 1);
+    let body = &trimmed[..body_end];
+    // If the next character after `body` is whitespace, `body` itself ends at a word boundary.
+    let word_cut = if trimmed[body_end..].starts_with(char::is_whitespace) {
+        Some(body_end)
+    } else {
+        body.char_indices()
+            .rfind(|(_, c)| c.is_whitespace())
+            .map(|(idx, _)| idx)
+    };
+    if let Some(cut) = word_cut {
+        let prefix = body[..cut]
+            .trim_end_matches(|c: char| c.is_whitespace() || is_trailing_clause_punct(c));
+        if !prefix.is_empty() {
+            if prefix
+                .chars()
+                .last()
+                .is_some_and(|c| is_sentence_end(c) || c == '…')
+            {
+                return prefix.to_owned();
+            }
+            return format!("{prefix}…");
+        }
+    }
+    format!("{}…", body.trim_end())
+}
+
 /// The most of a diff a stage prompt carries.
 const MAX_DIFF: usize = 48 * 1024;
 /// How many times one step runs again after its turn was stopped before it finished (a
@@ -543,17 +642,29 @@ fn escalation_note(
     reason_code: &str,
     detail: Option<&str>,
 ) -> String {
+    let detail = detail.map(str::trim).filter(|s| !s.is_empty());
     match (cycle_child, detail) {
-        (true, Some(text)) => format!(
-            "The coding step stopped at {stage_id}: {}. Tamma AI decides how the work goes on; the changes so far stay in the checkout.",
-            clip(text, 400)
-        ),
+        (true, Some(text)) => {
+            let summary = clip_prose(text, 400);
+            let sep = if summary
+                .chars()
+                .last()
+                .is_some_and(|c| is_sentence_end(c) || c == '…')
+            {
+                " "
+            } else {
+                ". "
+            };
+            format!(
+                "The coding step stopped at {stage_id}: {summary}{sep}Tamma AI decides how the work goes on; the changes so far stay in the checkout."
+            )
+        }
         (true, None) => format!(
             "The coding step stopped at {stage_id} ({reason_code}). Tamma AI decides how the work goes on; the changes so far stay in the checkout."
         ),
         (false, Some(text)) => format!(
             "The {stage_id} stage paused and needs input: {}",
-            clip(text, 400)
+            clip_prose(text, 400)
         ),
         (false, None) => format!("The {stage_id} stage paused ({reason_code}) and needs input."),
     }
@@ -6541,6 +6652,107 @@ mod tests {
         assert_eq!(own, "The green stage paused and needs input: ran out");
         let own = escalation_note(false, coding::GREEN, "needs_debug", None);
         assert_eq!(own, "The green stage paused (needs_debug) and needs input.");
+    }
+
+    #[test]
+    fn escalation_note_cuts_on_sentence_or_word_boundary_never_mid_word() {
+        // Exact benchmark regression: 404-char detail used to clip mid-word at char 400
+        // ("No files chan. Tamma AI decides...").
+        let detail = "All 28 frozen tests passed. The full `npm test` run passed 48 of 50. Both failures come from restored expectations in `test/ics.test.js:8` and `test/ics.test.js:38`. Their JavaScript string literals discard the backslash before a semicolon. The frozen AC-5 test at `test/move-api.test.js:147` requires that backslash in the feed, and `src/ics.js:8` emits it as design task T4 requires.\n\nNo files changed.";
+        let note = escalation_note(true, coding::GREEN, "needs_debug", Some(detail));
+        assert!(!note.contains("No files chan"), "{note}");
+        assert!(
+            note.contains("as design task T4 requires. Tamma AI decides how the work goes on"),
+            "{note}"
+        );
+        assert!(!note.contains(".."), "no double period: {note}");
+
+        // Long single sentence without a late sentence terminator clips cleanly on a word
+        // boundary with an ellipsis and never mid-word.
+        let long_sentence = "word ".repeat(90) + "supercalifragilistic";
+        let own = escalation_note(false, coding::GREEN, "needs_debug", Some(&long_sentence));
+        let clipped = own
+            .strip_prefix("The green stage paused and needs input: ")
+            .unwrap();
+        assert!(clipped.chars().count() <= 400, "{clipped}");
+        assert!(clipped.ends_with("word…"), "{clipped}");
+        assert!(!clipped.contains("supercal"), "{clipped}");
+
+        // Single overlong unspaced token falls back to a character cut with ellipsis.
+        let unspaced = "a".repeat(450);
+        let cut = clip_prose(&unspaced, 400);
+        assert_eq!(cut.chars().count(), 400);
+        assert!(cut.ends_with('…'));
+
+        // Whitespace-only detail falls back to the reason-code form.
+        let blank = escalation_note(true, coding::GREEN, "needs_debug", Some("   \n\t "));
+        assert!(blank.contains("(needs_debug). Tamma AI decides"), "{blank}");
+    }
+
+    #[test]
+    fn clip_prose_preserves_unicode_grapheme_clusters() {
+        // Arabic letter + combining kasra (2 scalars per grapheme cluster): must never drop kasra.
+        let arabic = "بِ".repeat(460);
+        let cut = clip_prose(&arabic, 400);
+        assert!(cut.chars().count() <= 400, "char ceiling exceeded");
+        assert!(cut.ends_with("بِ…"), "combining mark split: {cut:?}");
+        let body = cut.strip_suffix('…').unwrap();
+        assert_eq!(body, "بِ".repeat(199));
+
+        // Emoji with skin-tone modifier (2 scalars per grapheme cluster): must keep modifier.
+        let thumbs = "👍🏽".repeat(250);
+        let cut = clip_prose(&thumbs, 400);
+        assert!(cut.chars().count() <= 400, "char ceiling exceeded");
+        assert!(cut.ends_with("👍🏽…"), "skin-tone modifier split: {cut:?}");
+        assert_eq!(cut.strip_suffix('…').unwrap(), "👍🏽".repeat(199));
+
+        // Regional indicator flag pair (2 scalars per grapheme cluster): must never leave half a flag.
+        let flags = "🇯🇵".repeat(250);
+        let cut = clip_prose(&flags, 400);
+        assert!(cut.chars().count() <= 400, "char ceiling exceeded");
+        assert!(cut.ends_with("🇯🇵…"), "flag cluster split: {cut:?}");
+        assert_eq!(cut.strip_suffix('…').unwrap(), "🇯🇵".repeat(199));
+    }
+
+    #[test]
+    fn clip_prose_and_escalation_note_handle_non_ascii_sentence_terminators() {
+        // Arabic question mark: must not append an extra ASCII period.
+        let ar = escalation_note(true, coding::GREEN, "needs_debug", Some("كيف نتابع؟"));
+        assert!(
+            ar.contains("كيف نتابع؟ Tamma AI decides"),
+            "double punctuation on Arabic question mark: {ar}"
+        );
+        assert!(!ar.contains("؟."), "{ar}");
+
+        // Urdu full stop and CJK fullwidth terminators in escalation_note.
+        let ur = escalation_note(true, coding::GREEN, "needs_debug", Some("آگے کیسے بڑھیں۔"));
+        assert!(ur.contains("بڑھیں۔ Tamma AI decides"), "{ur}");
+        assert!(!ur.contains("۔."), "{ur}");
+
+        let zh = escalation_note(true, coding::GREEN, "needs_debug", Some("测试已通过。"));
+        assert!(zh.contains("测试已通过。 Tamma AI decides"), "{zh}");
+        assert!(!zh.contains("。."), "{zh}");
+
+        // Boundary search recognises Arabic ؟, Urdu ۔, and CJK 。/！/？ (including unspaced CJK).
+        let arabic_long = format!(
+            "{} كيف نتابع؟ {}",
+            "كلمة ".repeat(50),
+            "تفاصيل إضافية ".repeat(20)
+        );
+        let ar_cut = clip_prose(&arabic_long, 400);
+        assert!(ar_cut.ends_with('؟'), "should stop at ؟: {ar_cut}");
+        assert!(ar_cut.chars().count() <= 400);
+
+        let cjk_long = format!("{}。{}", "测试内容".repeat(70), "后续细节".repeat(50));
+        let cjk_cut = clip_prose(&cjk_long, 400);
+        assert!(cjk_cut.ends_with('。'), "should stop at 。: {cjk_cut}");
+        assert!(cjk_cut.chars().count() <= 400);
+
+        // Trailing Arabic comma before ellipsis is trimmed cleanly.
+        let ar_comma = format!("{}، {}", "كلمة ".repeat(75), "طويلةجدا".repeat(10));
+        let ar_comma_cut = clip_prose(&ar_comma, 400);
+        assert!(!ar_comma_cut.ends_with("،…"), "{ar_comma_cut}");
+        assert!(ar_comma_cut.ends_with('…'), "{ar_comma_cut}");
     }
 
     /// A required check the step could not run here is said once: a later attempt that

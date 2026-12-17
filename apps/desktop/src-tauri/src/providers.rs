@@ -878,7 +878,11 @@ pub fn detect_driver_in_env(
             let err = if out.timed_out {
                 Some("Version check timed out.".to_owned())
             } else if !out.success {
-                Some(format!("`--version` exited with {:?}.", out.code))
+                Some(tamma_core::version_check::failure_detail(
+                    out.code,
+                    &out.stdout,
+                    &out.stderr,
+                ))
             } else {
                 None
             };

@@ -1411,9 +1411,13 @@ async fn open_workflows(
     let workspace_for_issues = workspace.clone();
     if !config.workflow_ports_injected {
         cfg.ports = tamma_workflows::Ports::with_agent_pids(agent_pids.clone());
+        // The local engine's checks (debug and coding runs, the done checks before merge,
+        // mutation proofs) run code an agent wrote: inside the agent's own sandbox wherever
+        // the host has one, and never unconfined when it fails there (TAM-110).
         cfg.ports.runner = Arc::new(tamma_workflows::ports::ProcessRunner {
             terminate_tree: Some(tamma_pty::process::terminate_tree),
             agent_pids: agent_pids.clone(),
+            confine_with: hub.clone(),
         });
         if let Some(ws) = &workspace {
             cfg.ports.forge = Arc::new(crate::workflow_forge::WorkflowForge {

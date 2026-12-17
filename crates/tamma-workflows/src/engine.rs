@@ -151,7 +151,28 @@ pub(crate) fn existing_checkout(
         .find(|r| r.workflow_id == wf.workflow_id))
 }
 
-fn workflow_checkout(
+/// The branch a run's checkout lands on: the person's current branch when the run started
+/// from their `HEAD` (not from a fresh origin fetch), otherwise the resolved base ref. Implement
+/// and the docs step record it as `base_branch`, which the landing checks compare with the
+/// merge receipt.
+pub(crate) fn checkout_base_branch(
+    ws: &tamma_git::Workspace,
+    repo: &std::path::Path,
+    rec: &tamma_git::WorktreeRecord,
+) -> tamma_git::Result<Value> {
+    if rec.requested_base_ref == "HEAD" && !rec.started_from_origin {
+        let branch = ws
+            .git()
+            .cmd(repo)
+            .args(["symbolic-ref", "--quiet", "HEAD"])
+            .run_allow_fail()?;
+        Ok(json!(branch.success().then(|| branch.text())))
+    } else {
+        Ok(json!(rec.resolved_base_ref))
+    }
+}
+
+pub(crate) fn workflow_checkout(
     ws: &tamma_git::Workspace,
     wf: &WorkflowRow,
     repo: &std::path::Path,
@@ -338,6 +359,21 @@ impl StageDef {
 }
 
 impl WorkflowDefinition {
+    /// A step writes into the repository (in the run's own worktree): starting the run needs a
+    /// project folder with Git.
+    pub fn writes_repo(&self) -> bool {
+        self.stages.iter().any(|s| {
+            matches!(
+                s,
+                StageDef::Implement { .. }
+                    | StageDef::Local {
+                        op: crate::repo_hygiene::LocalOp::WriteDocs,
+                        ..
+                    }
+            )
+        })
+    }
+
     /// Every step runs on this computer without a model: no accounts, no completion check.
     pub fn local_only(&self) -> bool {
         local_only(&self.stages)
@@ -483,6 +519,13 @@ fn diagnose_spec(stage_id: &str, n: u32, plan_stage: &str, test_spec_stage: &str
     }
 }
 
+/// The spec flow: research → epic → stories, written to the repository as files.
+pub const SPEC: &str = "adl.spec";
+
+const EPIC_BRIEF: &str = "Write the epic for the request: the goal in one sentence, the context it comes from (cite the files the research found), what is in scope and out of scope, and measurable success measures. Pick a short file-name slug (lower-case words joined by hyphens) that names the epic. Set touchesUi to true when anything a person sees or uses on screen changes. Keep every list item one crisp line; never invent requirements the request and research do not support.";
+
+const STORIES_BRIEF: &str = "Split the accepted epic into user stories, ordered so each builds on the ones before it (dependsOn names earlier stories). Each story is one shippable slice in the form as a … I want … so that …, with its own acceptance criteria AC-1, AC-2, … that a test can check: a statement and the outcome someone can observe. Cover every in-scope item of the epic and nothing out of scope. Give each story a short file-name slug (lower-case words joined by hyphens).";
+
 /// The shipped ADL catalog.
 pub fn catalog() -> Vec<WorkflowDefinition> {
     use DocumentTypeKey as K;
@@ -542,6 +585,46 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
     if let StageDef::Lifecycle { review_of, .. } = &mut diff_review {
         *review_of = Some("implement".into());
     }
+    let epic = settled(
+        lc(
+            "epic",
+            K::Epic,
+            "analyst",
+            "write-epic",
+            EPIC_BRIEF,
+            &["research"],
+            1,
+        ),
+        Settle::Team,
+    );
+    let stories = settled(
+        lc(
+            "stories",
+            K::Stories,
+            "analyst",
+            "write-stories",
+            STORIES_BRIEF,
+            &["research", "epic"],
+            1,
+        ),
+        Settle::Team,
+    );
+    let delivery = || {
+        [
+            StageDef::Effect {
+                stage_id: "push".into(),
+                action_key: "effect:git.push".into(),
+            },
+            StageDef::Effect {
+                stage_id: "pr".into(),
+                action_key: "effect:forge.pr.create".into(),
+            },
+            StageDef::Effect {
+                stage_id: "merge".into(),
+                action_key: "effect:forge.pr.merge".into(),
+            },
+        ]
+    };
     vec![
         WorkflowDefinition {
             id: "adl.issue-to-pr".into(),
@@ -562,10 +645,26 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
                     test_spec_stage: "test_spec".into(),
                 },
                 diff_review,
-                StageDef::Effect { stage_id: "push".into(), action_key: "effect:git.push".into() },
-                StageDef::Effect { stage_id: "pr".into(), action_key: "effect:forge.pr.create".into() },
-                StageDef::Effect { stage_id: "merge".into(), action_key: "effect:forge.pr.merge".into() },
-            ],
+            ]
+            .into_iter()
+            .chain(delivery())
+            .collect(),
+            deliverable_stage: None,
+        },
+        WorkflowDefinition {
+            id: SPEC.into(),
+            version: 1,
+            title: "Write the spec".into(),
+            description: "Research → reviewed epic → reviewed stories with acceptance criteria → the epic file and one file per story in the repository → governed push / PR / merge.".into(),
+            stages: [
+                research.clone(),
+                epic,
+                stories,
+                StageDef::Local { stage_id: crate::spec_docs::STAGE_ID.into(), op: crate::repo_hygiene::LocalOp::WriteDocs },
+            ]
+            .into_iter()
+            .chain(delivery())
+            .collect(),
             deliverable_stage: None,
         },
         WorkflowDefinition {
@@ -1786,6 +1885,9 @@ pub(crate) fn stage_title(stage_id: &str) -> &str {
         "research" => "Research",
         "ambiguity" => "Clarity check",
         "plan" => "Plan",
+        "epic" => "Write the epic",
+        "stories" => "Write the stories",
+        "docs" => "Write the spec files",
         "test_spec" => "Plan tests",
         "ux_design" => "Design the interface",
         "implement" => "Implement",
@@ -2434,13 +2536,10 @@ impl Workflows {
         if let Some(record) = &design_skip {
             initial_outputs.insert(crate::ux_design::STAGE_ID.into(), record.clone());
         }
-        if let Some(repo) = repo_path.as_ref().filter(|_| {
-            !p.dry_run.unwrap_or(false)
-                && def
-                    .stages
-                    .iter()
-                    .any(|s| matches!(s, StageDef::Implement { .. }))
-        }) {
+        if let Some(repo) = repo_path
+            .as_ref()
+            .filter(|_| !p.dry_run.unwrap_or(false) && def.writes_repo())
+        {
             // A coding run checks out, commits and opens a pull request: it needs Git.
             if self.without_git(repo) {
                 return Err(WorkflowError::coded(
@@ -6948,13 +7047,14 @@ impl Workflows {
     }
 
     /// Posts, once per Tamma AI run (not once per wait), the Orchestrator's chat message that the run paused for
-    /// the person's answer and where to give it. The question itself is not repeated: it is
-    /// never stored on this computer.
+    /// the person's answer. The app shows the run's open questions under this message (by its
+    /// `runId`), answerable there; Settings lists them too. The question itself is not
+    /// repeated here: it is never stored on this computer.
     fn note_cloud_waiting(&self, wf: &WorkflowRow, run_id: &str) -> Result<()> {
         const KIND: &str = "tamma_ai.waiting";
         const TEXT: &str = "Tamma AI paused this work and is waiting for your answer. \
-            Answer it in Settings \u{2192} Tamma AI \u{2192} Runs waiting on an answer; \
-            the work carries on once you do.";
+            Its question is below; the work carries on once you answer it. \
+            (It is also in Settings \u{2192} Tamma AI \u{2192} Runs waiting on an answer.)";
         let project = if wf.project_id.is_empty() {
             crate::orc::DEFAULT_PROJECT
         } else {
@@ -7181,7 +7281,7 @@ impl Workflows {
         title: &str,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
-        self.authorize_cloud_action_inner(workflow, action, None, title, cancelled)
+        self.authorize_cloud_action_inner(workflow, action, None, title, None, cancelled)
     }
 
     /// The project's checks pinned at the run's base commit, as a local stage turn pins them
@@ -7209,7 +7309,33 @@ impl Workflows {
         title: &str,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
-        self.authorize_cloud_action_inner(workflow, action, Some(level), title, cancelled)
+        self.authorize_cloud_action_inner(workflow, action, Some(level), title, None, cancelled)
+    }
+
+    /// [`Self::authorize_cloud_action_at_level`] whose card, when it asks, says what the call
+    /// is (the exact command and why it needs the person) instead of repeating its title.
+    /// `card.shared` is the task's summary, which can leave this computer (the decision event, and
+    /// `task.inbox` for agents, the Orchestrator's model and remote devices), so it is the
+    /// fully redacted text. `card.local` is what the person sees on this computer's card:
+    /// it rides in the task subject under [`crate::tasks::LOCAL_SUMMARY`], which only
+    /// Desktop's local inbox read keeps.
+    pub fn authorize_cloud_action_described(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        action: &str,
+        level: u8,
+        title: &str,
+        card: CardSummary<'_>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool> {
+        self.authorize_cloud_action_inner(
+            workflow,
+            action,
+            Some(level),
+            title,
+            Some(card),
+            cancelled,
+        )
     }
 
     fn authorize_cloud_action_inner(
@@ -7218,6 +7344,7 @@ impl Workflows {
         action: &str,
         level: Option<u8>,
         title: &str,
+        summary: Option<CardSummary<'_>>,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
         let decide = |c: &Connection| match level {
@@ -7236,8 +7363,39 @@ impl Workflows {
             return Ok(false);
         }
         // Locally generated per invocation: an approval cannot authorize a second child or step.
-        let gate =
-            self.action_gate_inner(wf, &new_id(), action, title, None, None, false, None, level)?;
+        let stage_id = new_id();
+        let subject = summary.map(|card| {
+            let mut obj = json!({
+                "kind": "action",
+                "id": stage_id,
+                "action_key": action,
+                crate::tasks::LOCAL_SUMMARY: card.local,
+            });
+            if let Some(cmd) = card.command_shared.filter(|s| !s.is_empty()) {
+                obj["command"] = json!(cmd);
+            }
+            if card.command_shared_truncated > 0 {
+                obj["command_truncated"] = json!(card.command_shared_truncated);
+            }
+            if let Some(cmd) = card.command_local.filter(|s| !s.is_empty()) {
+                obj[crate::tasks::LOCAL_COMMAND] = json!(cmd);
+            }
+            if card.command_local_truncated > 0 {
+                obj[crate::tasks::LOCAL_COMMAND_TRUNCATED] = json!(card.command_local_truncated);
+            }
+            obj
+        });
+        let gate = self.action_gate_inner(
+            wf,
+            &stage_id,
+            action,
+            title,
+            summary.map(|card| card.shared),
+            subject,
+            false,
+            None,
+            level,
+        )?;
         match gate {
             None => Ok(true),
             Some(Step::Waiting { bookmark_id, .. }) => loop {
@@ -8165,17 +8323,7 @@ impl Workflows {
                 state["worktree_id"] = json!(rec.worktree_id);
                 state["branch"] = json!(rec.branch);
                 state["base_branch"] =
-                    if rec.requested_base_ref == "HEAD" && !rec.started_from_origin {
-                        let branch = ws
-                            .git()
-                            .cmd(&repo_path)
-                            .args(["symbolic-ref", "--quiet", "HEAD"])
-                            .run_allow_fail()
-                            .map_err(git_err)?;
-                        json!(branch.success().then(|| branch.text()))
-                    } else {
-                        json!(rec.resolved_base_ref)
-                    };
+                    checkout_base_branch(&ws, &repo_path, &rec).map_err(git_err)?;
                 state["base_oid"] = json!(rec.resolved_base_oid);
                 self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
                 let now = self.now();
@@ -10329,10 +10477,24 @@ impl Workflows {
     /// A governed external effect with an idempotent ledger. A crash after dispatch leaves the
     /// row `dispatched`. Recovery reconciles with the forge under the same effect key.
     fn run_effect(&self, wf: &WorkflowRow, stage_id: &str, action_key: &str) -> Result<Step> {
-        let implement = wf.graph.iter().find_map(|s| match s {
-            StageDef::Implement { stage_id, .. } => wf.outputs.get(stage_id),
-            _ => None,
-        });
+        // The change to deliver: the implement stage's, or in a flow without one the commit
+        // of the step that wrote the spec files.
+        let implement = wf
+            .graph
+            .iter()
+            .find_map(|s| match s {
+                StageDef::Implement { stage_id, .. } => Some(wf.outputs.get(stage_id)),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                wf.graph.iter().find_map(|s| match s {
+                    StageDef::Local {
+                        stage_id,
+                        op: crate::repo_hygiene::LocalOp::WriteDocs,
+                    } => wf.outputs.get(stage_id),
+                    _ => None,
+                })
+            });
         let previous = wf.graph[..wf.stage_index]
             .iter()
             .rev()
@@ -11464,6 +11626,59 @@ mod tests {
         assert_eq!(stage_title("diff_review"), "Review changes");
     }
 
+    /// The spec flow: research, then a reviewed epic and reviewed stories, then their files,
+    /// delivered like a coding run's change.
+    #[test]
+    fn spec_flow_reviews_the_epic_and_stories_then_delivers_their_files() {
+        use crate::repo_hygiene::LocalOp;
+        let def = definition(SPEC).expect("listed in the catalog");
+        assert_eq!(def.title, "Write the spec");
+        let ids: Vec<&str> = def.stages.iter().map(StageDef::id).collect();
+        assert_eq!(
+            ids,
+            ["research", "epic", "stories", "docs", "push", "pr", "merge"]
+        );
+        let spec_of = |i: usize| match &def.stages[i] {
+            StageDef::Lifecycle { spec, .. } => spec.clone(),
+            other => panic!("{other:?} is not a lifecycle stage"),
+        };
+        let research = definition("adl.issue-to-pr").unwrap().stages[0].clone();
+        assert_eq!(
+            def.stages[0], research,
+            "the research stage is reused as it is"
+        );
+        let (epic, stories) = (spec_of(1), spec_of(2));
+        assert_eq!(epic.document_type, DocumentTypeKey::Epic);
+        assert_eq!(epic.input_stages, ["research"]);
+        assert_eq!(stories.document_type, DocumentTypeKey::Stories);
+        assert_eq!(stories.input_stages, ["research", "epic"]);
+        for spec in [&epic, &stories] {
+            assert!(spec.reviewers > 0, "{} is reviewed", spec.stage_id);
+            assert_eq!(spec.settle, Some(Settle::Team), "{}", spec.stage_id);
+        }
+        assert!(matches!(
+            def.stages[3],
+            StageDef::Local {
+                op: LocalOp::WriteDocs,
+                ..
+            }
+        ));
+        assert!(def.stages[3].mutating(), "a dry run stops before the files");
+        assert_eq!(def.stages[3].action_key(), "effect:repo.commit");
+        assert_eq!(
+            def.stages[4..],
+            definition("adl.issue-to-pr").unwrap().stages[7..],
+            "delivery is the coding run's"
+        );
+        assert!(def.writes_repo());
+        assert!(definition("adl.issue-to-pr").unwrap().writes_repo());
+        assert!(!definition("adl.plan").unwrap().writes_repo());
+        assert!(def.routing_roles().contains(&"analyst"));
+        assert_eq!(stage_title("epic"), "Write the epic");
+        assert_eq!(stage_title("stories"), "Write the stories");
+        assert_eq!(stage_title("docs"), "Write the spec files");
+    }
+
     #[test]
     fn exact_strings_is_fixable_skips_auto_fix_when_only_input_also_holds_remains() {
         assert!(!exact_strings_is_fixable(&json!({
@@ -11572,4 +11787,21 @@ fn exact_strings_is_fixable(local: &Value) -> bool {
         .unwrap_or_default();
     let open: Vec<&Value> = proofs.iter().filter(|p| p["verdict"] != "proven").collect();
     open.is_empty() || open.iter().any(|p| p["verdict"] != "input_also_holds")
+}
+
+/// The two texts of an approval card that says what a call is: `shared`, the task's summary,
+/// may leave this computer and is fully redacted; `local` is shown only on this computer's card
+/// (see [`Workflows::authorize_cloud_action_described`]).
+#[derive(Debug, Clone, Copy)]
+pub struct CardSummary<'a> {
+    pub shared: &'a str,
+    pub local: &'a str,
+    /// Redacted, bounded command for the gate event (`TASK.GATE.OPENED`) and shared subject.
+    pub command_shared: Option<&'a str>,
+    /// Number of trailing characters omitted from `command_shared` (0 when shown in full).
+    pub command_shared_truncated: usize,
+    /// Secrets-redacted command (with local paths shown) for Desktop's local card display.
+    pub command_local: Option<&'a str>,
+    /// Number of trailing characters omitted from `command_local` (0 when shown in full).
+    pub command_local_truncated: usize,
 }
