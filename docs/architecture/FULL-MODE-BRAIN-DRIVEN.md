@@ -164,8 +164,10 @@ pub enum PullSource {
 }
 
 /// Closed, fact-only summary of incoming commits from a pull (never paths, filenames, or diffs).
-/// Permitted on `FireTriggerRequest` only when `trigger == TriggerKind::RepoPulled`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Required (`Some`) on `FireTriggerRequest` when `trigger == TriggerKind::RepoPulled`, and
+/// forbidden (`None`) for every other `TriggerKind` (HTTP 400 on violation).
+/// Note: intentionally does NOT derive `Default` so `PullSource` is always explicit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PullFacts {
     pub source: PullSource,
@@ -194,7 +196,9 @@ pub struct FireTriggerRequest {
     /// Present when claiming promoted queued work (`TriggerKind::QueuedWorkReady`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_id: Option<String>,
-    /// Present only when `trigger == TriggerKind::RepoPulled` (closed pull facts; zero paths).
+    /// Required (`Some`) when `trigger == TriggerKind::RepoPulled`, and forbidden (`None`)
+    /// for every other `TriggerKind` (Desktop, Gateway, and Elsa reject missing or extraneous
+    /// `pull_facts` with validation error / HTTP 400). Closed pull facts only; zero paths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_facts: Option<PullFacts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -261,6 +265,8 @@ pub struct PendingTriggersResponse {
 #[serde(rename_all = "snake_case")]
 pub enum PendingTriggerKind {
     QueuedWork,
+    /// Pending relevant pull(s) that arrived while an earlier hygiene/onboarding check was active.
+    PullHygieneFollowUp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,8 +275,10 @@ pub struct DueTrigger {
     pub trigger_fire_id: String,
     pub project_id: String,
     pub workflow_id: String,
-    /// Matches `TriggerDecision::Queued.queue_id`.
-    pub queue_id: String,
+    /// Present (`Some`) iff `kind == PendingTriggerKind::QueuedWork` (matches `TriggerDecision::Queued.queue_id`);
+    /// `None` for `PendingTriggerKind::PullHygieneFollowUp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_id: Option<String>,
     pub narration: NarrationCue,
 }
 ```
@@ -340,7 +348,10 @@ pub struct OpenInterruptionRef {
 pub struct ClientStartFacts {
     pub caller_kind: Option<CallerKind>,
     pub tutorial_completed: Option<bool>,
-    /// Current local autonomy dial (0..=100), reported as fact.
+    /// Current local autonomy dial (strictly `0..=100`), reported as fact.
+    /// Desktop, Gateway (`tamma-brain-protocol` / `tamma-brain-server`), and Elsa MUST
+    /// explicitly validate `<= 100` and reject `101..=255` (validation error / HTTP 400);
+    /// NEVER silently clamp.
     pub autonomy_dial: Option<u8>,
     pub request_held_locally: Option<bool>,
     pub request_char_len: Option<u32>,
@@ -783,8 +794,11 @@ pub struct StepReceipt {
     pub timed_out: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempts_used: Option<u8>,
-    /// Current user autonomy dial setting (0..=100), reported as fact when changed mid-run
-    /// so Brain updates its ask-or-run decisions (no local dial check in Full mode).
+    /// Current user autonomy dial setting (strictly `0..=100`), reported as fact when changed
+    /// mid-run so Brain updates its ask-or-run decisions (no local dial check in Full mode).
+    /// Desktop, Gateway (`tamma-brain-protocol` / `tamma-brain-server`), and Elsa MUST
+    /// explicitly validate `<= 100` and reject `101..=255` (validation error / HTTP 400)
+    /// before Brain reads it; NEVER silently clamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autonomy_dial: Option<u8>,
 }
@@ -867,25 +881,40 @@ Every row from `.claude/scratch/full-mode/hardcoded-audit-2026-12-17.md` (rows *
 
 ### Group 2: Triggers & Pull-Driven Hygiene (Rows 21, 22, 43)
 
-- **Protocol changes:** `POST /v1/triggers/fire` (`TriggerKind::{ProjectAdded, ProjectOpened, ProjectRemoved, RepoPulled, IssueQueued, ManualProjectCheck, QueuedWorkReady}`, `PullFacts`, `trigger_fire_id`, `queue_id`, `TriggerDecision::{StartRun, AttachExisting, Queued, Deferred, NoOp}`) and `POST /v1/triggers/pending` (`DueTrigger` for promoted queued work, `next_poll_ms`).
+- **Protocol changes:** `POST /v1/triggers/fire` (`TriggerKind::{ProjectAdded, ProjectOpened, ProjectRemoved, RepoPulled, IssueQueued, ManualProjectCheck, QueuedWorkReady}`, required-iff-`RepoPulled` `PullFacts`, `trigger_fire_id`, `queue_id`, `client_request_id`, `TriggerDecision::{StartRun, AttachExisting, Queued, Deferred, NoOp}`) and `POST /v1/triggers/pending` (`DueTrigger` with `PendingTriggerKind::{QueuedWork, PullHygieneFollowUp}`, `next_poll_ms`).
 - **Moves to Brain (Elsa Desktop Cell):**
   - `BrainCellTriggerService` in `Tamma.ElsaServer` handles `project_added`, `project_opened`, `project_removed`, `repo_pulled`, `issue_queued`, `manual_project_check`, and `queued_work_ready`.
-  - **No weekly hygiene cron schedule (Choice #2 decided 2026-12-17, Lawh: "smarter than weekly, on pull"):** Neither Desktop nor Brain creates a weekly cron schedule for `repo-hygiene`. Instead, ongoing hygiene is driven by **`TriggerKind::RepoPulled`**:
+  - **Atomic check-and-start & idempotent delivery across all triggers:**
+    - Every trigger check-and-start across `repo_pulled`, `project_added` (`new-project`), `manual_project_check`, and follow-up claims acquires a **per-`(tenant_id, seat_id, project_id)` Postgres transaction-scoped advisory lock** (`pg_advisory_xact_lock`) before inspecting active runs, updating pending pulls, or starting a workflow—guaranteeing concurrent requests can never start overlapping hygiene or onboarding checks.
+    - `desktop_trigger_idempotency` (keyed by `(tenant_id, seat_id, project_id, client_request_id)` with payload hash + cached `TriggerDecision` + TTL) is checked inside the same advisory-locked transaction: identical replays return the exact cached `TriggerDecision` without mutating pending-pull state or double-starting a run; conflicting payload hashes for the same `client_request_id` return HTTP 409 `Conflict`.
+  - **No weekly hygiene cron schedule (Choice #2 decided 2026-12-17, Lawh: "smarter than weekly, on pull"):** Neither Desktop nor Brain creates a weekly cron schedule for `repo-hygiene`. Instead, ongoing hygiene is driven by **`TriggerKind::RepoPulled`** (which requires `pull_facts: Some(...)`; missing `pull_facts` on `RepoPulled` or present `pull_facts` on any other trigger is rejected with HTTP 400):
     - **Relevance filter:** Brain skips silently (`TriggerDecision::NoOp { reason_code: "no_hygiene_relevant_changes" }`) when `commits_received == 0` or none of `ignore_files_changed`, `hygiene_relevant_files_changed`, or `tracked_files_added` is true.
-    - **No overlapping checks:** If a `repo-hygiene` or `new-project` run is already active for `(seat_id, project_id)`, Brain returns `TriggerDecision::AttachExisting` (never starting a second overlapping run).
-    - **Collapse repeated pulls:** Rapid back-to-back pulls within Brain's debounce/coalescing window return `TriggerDecision::NoOp { reason_code: "coalesced" }` or `Deferred { retry_after_ms }`.
-    - **Run & narrate when needed:** When Brain decides a hygiene run is warranted, it returns `TriggerDecision::StartRun` for `repo-hygiene` with a plain-English `NarrationCue`.
-  - **Desktop-cell work queue (`BrainCellTriggerService` + Desktop-cell Postgres, Row 38):** Because `TenantScheduledTriggerService` and `ControlPlaneDbContext` are not registered in Desktop cells (`Program.cs:406-450`), concurrency-queued work (`TriggerDecision::Queued`) uses two cell-local Postgres tables:
+    - **Never overlap AND never drop a relevant pull during an active scan (`desktop_pending_pulls`):** Add cell-local table `desktop_pending_pulls (tenant_id, seat_id, project_id PRIMARY KEY, commits_received, files_changed, ignore_files_changed, hygiene_relevant_files_changed, tracked_files_added, source, updated_at_utc)`:
+      - When a **relevant** `repo_pulled` arrives while a `repo-hygiene` or `new-project` run is already active for `(tenant_id, seat_id, project_id)`, Brain atomically **merges/upserts** its `PullFacts` into `desktop_pending_pulls` (saturating-summing `commits_received` and `files_changed`, OR-ing the three relevance booleans) under the advisory lock and returns `TriggerDecision::AttachExisting` (zero overlapping runs, zero dropped pulls).
+      - When a **relevant** `repo_pulled` arrives inside Brain's rapid-pull debounce/coalescing window with no active run yet, Brain merges its `PullFacts` into `desktop_pending_pulls` and returns `TriggerDecision::Deferred { retry_after_ms, reason_code: "pull_coalescing" }` (never returning a terminal `NoOp` that would drop relevant changes).
+      - When the active `repo-hygiene` or `new-project` run finishes (`Complete` / `Halt` / `Escalate` — **NOT** on user `Cancel`/Stop, which leaves follow-up solely to the interruption event per Spec §3.3), `BrainCellBridgeService` calls `BrainCellTriggerService.PromoteAfterRunFinishAsync(tenant_id, seat_id, project_id)` under the advisory lock: if a `desktop_pending_pulls` row exists, Brain consumes it and inserts a `pending` row in `desktop_pending_triggers` (`kind = 'pull_hygiene_follow_up'`, `queue_id = NULL`, `workflow_id = 'repo-hygiene'`, guarded by a partial unique index `UNIQUE (tenant_id, seat_id, project_id) WHERE kind = 'pull_hygiene_follow_up' AND status = 'pending'`). Desktop picks it up via `POST /v1/triggers/pending` (`PendingTriggerKind::PullHygieneFollowUp`) and claims it idempotently by sending `POST /v1/triggers/fire { trigger: RepoPulled, trigger_fire_id: Some(due.trigger_fire_id), pull_facts: Some(fresh_pull_facts), client_request_id }` (with `fresh_pull_facts` computed over `last_hygiene_head_oid..HEAD`, respecting the open-interruption guard).
+    - **Run & narrate when needed:** When Brain decides a hygiene run is warranted, it clears any consumed `desktop_pending_pulls` entry under the lock and returns `TriggerDecision::StartRun` for `repo-hygiene` with a plain-English `NarrationCue`.
+  - **Desktop-cell work queue (`BrainCellTriggerService` + Desktop-cell Postgres, Row 38):** Because `TenantScheduledTriggerService` and `ControlPlaneDbContext` are not registered in Desktop cells (`Program.cs:406-450`), concurrency-queued work (`TriggerDecision::Queued`) and pending pull follow-ups use cell-local Postgres tables:
     - `desktop_queued_work`: keyed by `queue_id` (UUIDv7) with `(tenant_id, seat_id, project_id, workflow_id, priority, enqueued_at_utc, status [queued|promoted|claimed|cancelled])`.
-    - `desktop_pending_triggers`: delivery ledger keyed by `trigger_fire_id` (UUIDv7) with `UNIQUE (queue_id)`, `status` (`pending | claimed | expired | cancelled`), `claimed_by_device_id`, `run_id`.
-    - **Queue promotion when slots free:** Whenever an active run finishes (`Complete`/`Halt`/`Escalate`/`Cancel`), `BrainCellBridgeService` invokes `BrainCellTriggerService.PromoteQueuedWorkAsync(tenant_id, seat_id, project_id)` under an advisory lock to promote the highest-priority `queued` item into a `pending` `desktop_pending_triggers` row.
-    - **Ownership & idempotent delivery:** `POST /v1/triggers/pending` returns only `pending` items owned by the authenticated `(tenant_id, seat_id)` whose `project_id` is in the device's `project_ids`. Claiming via `POST /v1/triggers/fire { trigger: QueuedWorkReady, trigger_fire_id, queue_id }` atomically transitions `pending` → `claimed` under an advisory lock: concurrent devices get `AttachExisting` / `NoOp("already_claimed")`, and retries by the claiming device replay the same `StartRunResponse`.
-    - `project_removed` cancels unclaimed `pending` triggers and `desktop_queued_work` items for `(tenant_id, seat_id, project_id)`.
-- **Desktop keeps as fact-reporting:**
+    - `desktop_pending_triggers`: delivery ledger keyed by `trigger_fire_id` (UUIDv7) with `kind` (`queued_work | pull_hygiene_follow_up`), nullable `queue_id` (`UNIQUE (queue_id)` where non-null), partial `UNIQUE (tenant_id, seat_id, project_id) WHERE kind = 'pull_hygiene_follow_up' AND status = 'pending'`, `status` (`pending | claimed | expired | cancelled`), `claimed_by_device_id`, `run_id`.
+    - **Promotion when runs finish:** Whenever an active run finishes (`Complete`/`Halt`/`Escalate`/`Cancel`), `BrainCellBridgeService` invokes `BrainCellTriggerService.PromoteAfterRunFinishAsync(tenant_id, seat_id, project_id)` under the per-project advisory lock to promote (a) pending `desktop_pending_pulls` into `pull_hygiene_follow_up` (only on non-`Cancel` finish) and (b) the highest-priority `desktop_queued_work` item into `queued_work` when concurrency slots free.
+    - **Ownership & idempotent delivery:** `POST /v1/triggers/pending` returns only `pending` items owned by the authenticated `(tenant_id, seat_id)` whose `project_id` is in the device's `project_ids`. Claiming via `POST /v1/triggers/fire` (`QueuedWorkReady` with `trigger_fire_id` + `queue_id`, or `RepoPulled` with `trigger_fire_id` + `pull_facts`) atomically transitions `pending` → `claimed` under the advisory lock: concurrent devices get `AttachExisting` / `NoOp("already_claimed")`, and retries by the claiming device replay the same `StartRunResponse`.
+    - `project_removed` cancels unclaimed `pending` triggers, `desktop_pending_pulls`, and `desktop_queued_work` items for `(tenant_id, seat_id, project_id)`.
+- **Desktop keeps as fact-reporting & local `last_hygiene_head_oid` lifecycle:**
   - Emitting `project_added`, `project_opened`, and `project_removed` from `ipc/threads.rs` to the Orchestrator.
   - Detecting incoming commits on a project's local branch from pulls (`git pull` or `git fetch` + merge/rebase, by the user, an IDE, or Tamma) via local git ref watching and computing closed `PullFacts` (zero paths/diffs) → `POST /v1/triggers/fire(repo_pulled)`.
-  - Persisting `last_hygiene_head_oid` locally per project (SQLite, never sent to Brain): on `project_opened`, if new commits arrived while Desktop was closed, computing `PullFacts { source: PullSource::OnProjectOpen, ... }` over `last_hygiene_head_oid..HEAD` and firing the same `TriggerKind::RepoPulled` trigger.
-  - Polling `/v1/triggers/pending` at Brain's `next_poll_ms` to claim promoted queued work.
+  - **`last_hygiene_head_oid` lifecycle (persisted locally per project in SQLite, never sent to Brain):**
+    - **Initialization:** Set to `HEAD` when the project's onboarding check (`new-project`) completes its `repo-hygiene` step (remains `NULL` for empty/unborn repos with no `HEAD`; for pre-existing projects upgraded to Full mode v3 with no stored OID, seeded on the first completed hygiene/onboarding evaluation so reopen never fires a phantom pull check).
+    - **Live-pull & checked-commit pin:** When computing `PullFacts` for a live pull or starting a hygiene run, Desktop captures `target_head_oid = current HEAD` (computing `PullFacts` over `last_hygiene_head_oid..target_head_oid`, falling back to `old_head..target_head_oid` on non-ancestor rebase/force-pull) and associates `target_head_oid` with the resulting `run_id`.
+    - **When it advances (ONLY to `target_head_oid`, never to a newer `HEAD` that arrived mid-scan):**
+      1. When a `repo-hygiene` run (or `new-project`'s hygiene step) **completes** (`Decision::Complete` — whether clean, fixed, or user explicitly confirmed skip on `AwaitHuman`).
+      2. When Brain explicitly decides a pull is **not relevant** (`TriggerDecision::NoOp { reason_code: "no_hygiene_relevant_changes" }`).
+      3. When the user explicitly resolves a stopped hygiene interruption as **Leave it** (`FLOW.INTERRUPTION.RESOLVED { resolution: "left_undone" }`), advancing `last_hygiene_head_oid` to `stopped_head_oid` so those declined commits are not re-asked on future opens.
+    - **When it NEVER advances:** Never advance on step/run **failure** (`Failed`, `Halt`, `Escalate`, transport error), **`Deferred`**, **`AttachExisting`**, or **user stop/cancel**.
+    - **User-stopped check interaction on `project_opened` (never violates Spec §3.3 never-auto-resume):** When the user stops/cancels a `repo-hygiene` or `new-project` run, Desktop stores `stopped_head_oid = target_head_oid` on the local `flow_interruptions` row (`status = 'open'`) and leaves `last_hygiene_head_oid` unadvanced. On `project_opened`, before firing `RepoPulled { source: OnProjectOpen }`:
+      - If an open interruption exists for `repo-hygiene`/`new-project` and `HEAD == stopped_head_oid` (no newer commits arrived since the stopped check), Desktop does **NOT** fire `repo_pulled`—follow-up happens **only** through the Orchestrator's interruption prompt (§4 / Spec §3.3).
+      - If newer commits arrived *after* `stopped_head_oid` (`stopped_head_oid..HEAD` non-empty), Desktop evaluates only `stopped_head_oid..HEAD` as a fresh `RepoPulled { source: OnProjectOpen }` without auto-resuming the stopped run.
+  - Polling `/v1/triggers/pending` at Brain's `next_poll_ms` to claim promoted `QueuedWork` and `PullHygieneFollowUp` items idempotently.
 
 | Row | Sev | Current Desktop Decision | Status | Target Design |
 |---|---|---|---|---|
@@ -1147,6 +1176,7 @@ When the user later resolves the follow-up (`continued` or `left_undone`):
        scope               TEXT NOT NULL, -- 'flow' | 'step'
        reason              TEXT,          -- NULL when omitted
        left_undone_json    TEXT NOT NULL, -- remainingStages + localState
+       stopped_head_oid    TEXT,          -- local-only HEAD at stop time (hygiene guard; never sent to Brain)
        status              TEXT NOT NULL, -- 'open' | 'continued' | 'left_undone'
        occurred_at_ms      INTEGER NOT NULL,
        last_prompted_at_ms INTEGER,       -- anti-nagging guard within a session
