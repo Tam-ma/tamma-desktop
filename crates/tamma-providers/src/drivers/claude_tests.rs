@@ -2028,3 +2028,64 @@ fn claude_stream_json_and_agent_sdk_strict_resume_validation() {
         );
     }
 }
+
+/// Round-6 Finding 2 (High): on an ordinary non-strict turn (`expected_strict_resume = None`), a
+/// completed `Read` tool call followed by a rejected weekly `rate_limit_event` MUST still return
+/// `ErrorKind::QuotaExhausted` with `outcome_uncertain = false` on BOTH `stream-json` and
+/// `agent_sdk`, preserving mid-work account handoff in `hub.rs`.
+#[test]
+fn ordinary_claude_turn_with_completed_read_and_weekly_quota_rejection_stays_certain_for_handoff() {
+    let cases: [(&str, Value, &dyn Wire); 2] = [
+        (
+            "stream-json",
+            StreamJsonWire.user_frame("read foo"),
+            &StreamJsonWire,
+        ),
+        (
+            "agent-sdk",
+            json!({"type": "start", "protocol": BRIDGE_PROTOCOL_VERSION, "prompt": "read foo"}),
+            &BridgeWire,
+        ),
+    ];
+    for (label, opening, wire) in cases {
+        let wrap = move |msg: Value| {
+            if label == "stream-json" {
+                msg
+            } else {
+                json!({"type": "sdk_message", "message": msg})
+            }
+        };
+        let (_sink, exec) = collecting();
+        let (peer, _) = mock(move |m| {
+            let _ = m.recv();
+            m.emit(wrap(json!({
+                "type": "system", "subtype": "init", "session_id": "s-ord"
+            })));
+            m.emit(wrap(json!({
+                "type": "assistant", "session_id": "s-ord",
+                "message": {"content": [{"type": "tool_use", "id": "tu-read-1", "name": "Read", "input": {"file_path": "README.md"}}]}
+            })));
+            m.emit(wrap(json!({
+                "type": "user", "session_id": "s-ord",
+                "message": {"content": [{"type": "tool_result", "tool_use_id": "tu-read-1", "content": "# readme", "is_error": false}]}
+            })));
+            m.emit(wrap(json!({
+                "type": "rate_limit_event",
+                "rate_limit_info": {"status": "rejected", "rateLimitType": "seven_day", "resetsAt": 1_800_000_000}
+            })));
+            m.emit(wrap(json!({
+                "type": "result", "subtype": "error_during_execution", "is_error": true,
+                "session_id": "s-ord", "result": "You've hit your weekly limit"
+            })));
+            m.wait_eof();
+        });
+        let err =
+            drive_session_with_strict_resume(peer, wire, &[opening], &exec, limits(), None, None)
+                .expect_err("weekly quota rejection must return Err");
+        assert_eq!(err.kind, ErrorKind::QuotaExhausted, "{label}: {err:?}");
+        assert!(
+            !err.outcome_uncertain,
+            "{label}: ordinary non-strict turn with completed Read + weekly quota rejection must keep outcome_uncertain = false for mid-work account handoff: {err:?}"
+        );
+    }
+}

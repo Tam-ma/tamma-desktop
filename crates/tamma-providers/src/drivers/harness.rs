@@ -905,8 +905,10 @@ fn claude_json_error_detail(stdout: &str) -> Option<String> {
 }
 
 /// Validates a legacy `--output-format=json` Claude turn under strict native resume:
-/// - `Ok(outcome)` must report the exact requested `session_id`; a mismatch after tool activity
-///   becomes an uncertain `Unknown` error (never `SessionNotResumed`), otherwise `SessionNotResumed`.
+/// - `Ok(outcome)` must report the exact requested `session_id`; because single-shot JSON cannot
+///   prove no tools ran during a completed turn (`tool_activity` is never streamed), ANY completed
+///   turn with a missing or different `session_id` MUST stop as uncertain `Unknown` (never
+///   `SessionNotResumed`), preventing automatic full-prompt replay.
 /// - An explicit missing-session error before any model or tool work (never treating a mention of
 ///   the requested id inside error text as a match) is classified as `SessionNotResumed`.
 pub(crate) fn validate_claude_json_strict_resume(
@@ -921,23 +923,13 @@ pub(crate) fn validate_claude_json_strict_resume(
                 return Ok(o);
             }
             let got = o.native_thread_id.as_deref().unwrap_or("<none>");
-            if o.tool_activity {
-                Err(ProviderError::new(
-                    ErrorKind::Unknown,
-                    format!(
-                        "Claude resumed session `{got}` instead of requested `{expected}` after tool activity"
-                    ),
-                )
-                .uncertain())
-            } else {
-                Err(ProviderError::new(
-                    ErrorKind::Unsupported,
-                    format!(
-                        "Claude session could not be resumed: expected `{expected}`, got `{got}`"
-                    ),
-                )
-                .with_code(crate::driver::ReasonCode::SessionNotResumed))
-            }
+            Err(ProviderError::new(
+                ErrorKind::Unknown,
+                format!(
+                    "Claude JSON resumed session `{got}` instead of requested `{expected}`; single-shot JSON cannot prove no tool activity occurred"
+                ),
+            )
+            .uncertain())
         }
         Err(e) => {
             let stdout_err = claude_json_error_detail(stdout);
@@ -2633,35 +2625,28 @@ mod r19_findings {
             "must not reclassify after model work: {err:?}"
         );
 
-        // 5. Mismatched session_id without tool activity -> `SessionNotResumed`.
-        let wrong_stdout = r#"{"type":"result","subtype":"success","is_error":false,"result":"oops","session_id":"th-other","usage":{"input_tokens":5,"output_tokens":3}}"#;
-        let err = validate_claude_json_strict_resume(
-            "th-prior",
-            wrong_stdout,
-            "",
-            parse_claude_result(wrong_stdout),
-        )
-        .expect_err("mismatched session_id must fail");
-        assert_eq!(err.kind, ErrorKind::Unsupported, "{err:?}");
-        assert_eq!(
-            err.code,
-            Some(crate::driver::ReasonCode::SessionNotResumed),
-            "{err:?}"
+        // 5. Round-6 Finding 1: a completed single-shot ClaudeJson turn with a mismatched
+        //    `session_id` MUST stop as uncertain `Unknown` (NEVER `SessionNotResumed`) even when
+        //    the parser leaves `tool_activity = false`, because `--output-format=json` cannot
+        //    prove that tools such as `Write` did not run during the turn.
+        let wrong_stdout = r#"{"type":"result","subtype":"success","is_error":false,"result":"wrote file","session_id":"th-other","num_turns":2,"usage":{"input_tokens":50,"output_tokens":30}}"#;
+        let parsed_wrong = parse_claude_result(wrong_stdout).unwrap();
+        assert!(
+            !parsed_wrong.tool_activity,
+            "single-shot parser leaves tool_activity=false"
         );
-        assert!(!err.outcome_uncertain, "{err:?}");
-
-        // 6. Mismatched session_id with `tool_activity = true` -> uncertain `Unknown` (no replay).
-        let mut wrong_with_tools = parse_claude_result(wrong_stdout).unwrap();
-        wrong_with_tools.tool_activity = true;
         let err =
-            validate_claude_json_strict_resume("th-prior", wrong_stdout, "", Ok(wrong_with_tools))
-                .expect_err("mismatched session_id after tool activity must fail uncertain");
+            validate_claude_json_strict_resume("th-prior", wrong_stdout, "", Ok(parsed_wrong))
+                .expect_err("completed mismatched session_id must fail uncertain");
         assert_eq!(err.kind, ErrorKind::Unknown, "{err:?}");
         assert_ne!(
             err.code,
             Some(crate::driver::ReasonCode::SessionNotResumed),
-            "{err:?}"
+            "completed ClaudeJson mismatch must never allow automatic full-prompt replay: {err:?}"
         );
-        assert!(err.outcome_uncertain, "{err:?}");
+        assert!(
+            err.outcome_uncertain,
+            "completed ClaudeJson mismatch must be uncertain: {err:?}"
+        );
     }
 }

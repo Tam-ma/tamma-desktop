@@ -1072,7 +1072,11 @@ pub(crate) fn drive_session_with_strict_resume(
             }));
         }
         Err(e) => {
-            if saw_tools {
+            // Only apply strict-resume tool uncertainty under `expected_strict_resume`; ordinary
+            // non-strict turns preserve their error certainty (e.g. a completed `Read` followed by
+            // a weekly quota rejection stays `QuotaExhausted` with `outcome_uncertain = false` so
+            // mid-work account handoff works as before).
+            if expected_strict_resume.is_some() && saw_tools {
                 e.outcome_uncertain = true;
             }
             exec.sink.on_event(TurnEvent::TurnFailed(e.clone()));
