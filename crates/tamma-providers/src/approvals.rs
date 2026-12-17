@@ -6587,6 +6587,7 @@ pub const SECRET_FILE_READ_KEY: &str = "fs.read.secrets";
 /// secret into, or only secret file names (`.dev.var?`). General globs (`./*`, `src/*`, `.*`)
 /// are left to the matrix's own path and glob rules.
 pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
+    let req = &*crate::tool_actions::canonical(req);
     fn concrete_secret(p: &str) -> bool {
         if p.contains(['*', '?', '[']) {
             tamma_secrets::guard::glob_names_secret(p)
@@ -6602,16 +6603,26 @@ pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
         return true;
     }
     // Env dumps (`printenv`, `$GLM_API_KEY` …) read credential variables Tamma injected. A
-    // heredoc body that is only data (#353) is file content, not something the shell runs.
+    // quoted heredoc body that is only data (#353) is file content, not something the shell runs;
+    // unquoted heredoc delimiters (`<<EOF`, `<<-EOF`) still expand `$VAR`/`${VAR}`, so their
+    // parameter expansions stay visible to `reads_secret_env`.
     req.input["command"].as_str().is_some_and(|c| {
-        let c = without_data_heredocs(c);
+        let (stripped, unquoted_expansions) = match shell_without_data_heredocs(c) {
+            Some(data) if !data.bodies.is_empty() => {
+                (std::borrow::Cow::Owned(data.text), data.unquoted_expansions)
+            }
+            _ => (std::borrow::Cow::Borrowed(c), Vec::new()),
+        };
         // A `# …` comment is not run: words in it are not paths.
-        let c = without_shell_comments(c.as_ref());
+        let c = without_shell_comments(stripped.as_ref());
         let c = c.as_ref();
         c.split(|ch: char| ch.is_whitespace() || "<>|;&()=$`'\",{}:".contains(ch))
             .filter(|t| !t.is_empty())
             .any(concrete_secret)
             || tamma_secrets::guard::reads_secret_env(c)
+            || unquoted_expansions
+                .iter()
+                .any(|e| tamma_secrets::guard::reads_secret_env(e))
     })
 }
 
@@ -6692,6 +6703,7 @@ pub fn p4_facts(
     req: &ApprovalRequest,
     baseline: Disposition,
 ) -> (Disposition, ToolKind, ToolOperation) {
+    let req = &*crate::tool_actions::canonical(req);
     let is_gov_shell = (matches!(req.tool_name.as_str(), "shell" | "Bash")
         && req.input["command"]
             .as_str()
