@@ -289,7 +289,7 @@ export interface ReviewItem {
   kind: "review"; id: string; workflowId: string; reviewKind: ReviewKind; version: string; at: number;
 }
 
-export type CompletionVerdict = "all_done" | "not_finished" | "ready_to_merge";
+export type CompletionVerdict = "all_done" | "done_with_outside_checks" | "not_finished" | "ready_to_merge";
 
 export type CompletionNextAction =
   | "rerun_tests"
@@ -310,11 +310,15 @@ export interface CompletionAskedItem {
   text: string;
   done: boolean;
   cannotCheckHere?: boolean;
+  dependency?: string;
+  limitation?: string;
   reason?: string;
 }
 
 export interface CompletionCannotCheckHereItem {
   text: string;
+  dependency?: string;
+  limitation?: string;
   reason: string;
 }
 

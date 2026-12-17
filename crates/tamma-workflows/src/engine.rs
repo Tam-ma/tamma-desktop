@@ -4877,7 +4877,9 @@ impl Workflows {
                     return Ok(None);
                 }
                 let check = crate::completion::commit_decision(tx, wf, assessment, &now)?;
-                all_done.set(check["verdict"] == "all_done");
+                all_done.set(crate::completion::is_completed_verdict(
+                    check["verdict"].as_str(),
+                ));
                 if !all_done.get() {
                     // Not verified: the run is not done and waits for the person; it never
                     // reaches `completed`, whatever any agent said.
@@ -4889,7 +4891,10 @@ impl Workflows {
                      WHERE workflow_id = ?1 AND status = 'running' AND generation = ?3",
                     params![wf.workflow_id, now, wf.generation],
                 )?;
-                let mut completed_payload = json!({"accepted": wf.accepted.len()});
+                let mut completed_payload = json!({
+                    "accepted": wf.accepted.len(),
+                    "verdict": check["verdict"],
+                });
                 if check["overridden_checks"]
                     .as_array()
                     .is_some_and(|a| !a.is_empty())

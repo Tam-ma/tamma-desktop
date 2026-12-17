@@ -2332,6 +2332,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const workflowId = str(p, "workflow_id");
       const verdict = oneOf<CompletionVerdict>(p["verdict"], [
         "all_done",
+        "done_with_outside_checks",
         "not_finished",
         "ready_to_merge",
       ] as const);
@@ -2358,8 +2359,17 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             if (!text || done === null) return [];
             const cannotCheckHere = bool(a, "cannot_check_here") === true;
             const reason = str(a, "reason")?.trim() ?? "";
+            const dependency = str(a, "dependency")?.trim() ?? "";
+            const limitation = str(a, "limitation")?.trim() ?? "";
             if (!done && cannotCheckHere && reason.length > 0) {
-              return [{ text, done, cannotCheckHere: true, reason }];
+              return [{
+                text,
+                done,
+                cannotCheckHere: true,
+                ...(dependency ? { dependency } : {}),
+                ...(limitation ? { limitation } : {}),
+                reason,
+              }];
             }
             return [{ text, done }];
           })
@@ -2370,8 +2380,15 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             const c = raw as Payload;
             const text = str(c, "text")?.trim() ?? "";
             const reason = str(c, "reason")?.trim() ?? "";
+            const dependency = str(c, "dependency")?.trim() ?? "";
+            const limitation = str(c, "limitation")?.trim() ?? "";
             if (!text || !reason) return [];
-            return [{ text, reason }];
+            return [{
+              text,
+              ...(dependency ? { dependency } : {}),
+              ...(limitation ? { limitation } : {}),
+              reason,
+            }];
           })
         : [];
       const missingItems: string[] = Array.isArray(p["missing_items"])

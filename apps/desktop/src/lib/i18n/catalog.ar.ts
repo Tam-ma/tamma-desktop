@@ -1479,6 +1479,7 @@ export const ar: Record<MessageKey, string> = {
   "completion.askedFor": "طلبت:",
   "completion.cannotCheckHere": "لا يمكن التحقّق منه هنا",
   "completion.cannotCheckHereLabel": "لا يمكن التحقّق منه هنا:",
+  "completion.doneWithOutsideChecks": "اكتمل — بقيت فحوصات خارجية",
   "completion.notFinished": "العمل لا يزال جاريًا — {reason}",
   "completion.defaultReason": "لا تزال بعض البنود بحاجة إلى عمل.",
   "completion.nextStepError": "تعذّر تنفيذ الخطوة التالية. حاول مجددًا.",

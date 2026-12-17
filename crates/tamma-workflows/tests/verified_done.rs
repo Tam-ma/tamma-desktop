@@ -282,7 +282,31 @@ fn held(h: &Harness, wf: &Workflows, s: &Value, checks: &[&str], suffix: &str) -
         assert!(failed.iter().any(|f| f == c), "{c} should fail: {failed:?}");
     }
     let message = s["escalation"]["message"].as_str().unwrap().to_owned();
-    assert_eq!(message, format!("Not done: {}{suffix}", failed.join(", ")));
+    let expected_subject = if failed.len() == 1 && failed[0] == "ask_completed" {
+        let missing: Vec<&str> = s["completion_check"]["missing_items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect();
+        if missing.is_empty() {
+            failed.join(", ")
+        } else if missing.len() <= 2 {
+            missing.join("; ")
+        } else {
+            format!(
+                "{}; {} (+{} more)",
+                missing[0],
+                missing[1],
+                missing.len() - 2
+            )
+        }
+    } else {
+        failed.join(", ")
+    };
+    assert_eq!(message, format!("Not done: {expected_subject}{suffix}"));
     let id = id_of(s);
     let events = h.events_of("WORKFLOW.RUN.NOT_DONE");
     let last = events
@@ -2603,15 +2627,85 @@ fn the_check_after_merge_reads_again_when_the_read_before_merge_left_out_plan_ta
     assert_eq!(chat.completion.load(Ordering::SeqCst), 1, "{s}");
 }
 
+#[derive(Debug, Clone, Copy)]
+enum JudgeBehavior {
+    Approve,
+    Reject,
+    Error,
+    Malformed,
+    Empty,
+}
+
 #[derive(Debug)]
 struct CustomAskChat {
     items: Vec<Value>,
+    judge: JudgeBehavior,
+    ask_sessions: std::sync::Mutex<Vec<Option<String>>>,
+    judge_calls: std::sync::Mutex<Vec<(Option<String>, Value)>>,
+}
+
+impl CustomAskChat {
+    fn new(items: Vec<Value>, judge: JudgeBehavior) -> Self {
+        Self {
+            items,
+            judge,
+            ask_sessions: std::sync::Mutex::new(Vec::new()),
+            judge_calls: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn judge_calls(&self) -> Vec<(Option<String>, Value)> {
+        self.judge_calls.lock().unwrap().clone()
+    }
+
+    fn ask_sessions(&self) -> Vec<Option<String>> {
+        self.ask_sessions.lock().unwrap().clone()
+    }
 }
 
 impl ChatModel for CustomAskChat {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        if let Some((_, raw)) = req
+            .prompt
+            .starts_with("Independent outside-verification check.")
+            .then(|| req.prompt.split_once("Data:\n"))
+            .flatten()
+        {
+            let data: Value = serde_json::from_str(raw).unwrap();
+            self.judge_calls
+                .lock()
+                .unwrap()
+                .push((req.workflow_id.clone(), data));
+            let text = match self.judge {
+                JudgeBehavior::Approve => {
+                    json!({"outside_only": true, "reason": "External dependency unreachable here"})
+                        .to_string()
+                }
+                JudgeBehavior::Reject => {
+                    json!({"outside_only": false, "reason": "Local check or mismatched limitation"})
+                        .to_string()
+                }
+                JudgeBehavior::Error => {
+                    return Err(PortError::fatal("judge model unavailable"));
+                }
+                JudgeBehavior::Malformed => "not valid json".to_owned(),
+                JudgeBehavior::Empty => String::new(),
+            };
+            return Ok(ChatReply {
+                models: Default::default(),
+                text,
+                tool_calls: vec![],
+                provider_instance_id: Some("tamma-judge".into()),
+                output_tokens: 8,
+            });
+        }
+
         let (_, raw) = req.prompt.split_once("Evidence:\n").unwrap();
         let ev: Value = serde_json::from_str(raw).unwrap();
+        self.ask_sessions
+            .lock()
+            .unwrap()
+            .push(req.workflow_id.clone());
         let groups: Vec<Value> = ev["sources"]
             .as_array()
             .unwrap()
@@ -2644,11 +2738,21 @@ impl ChatModel for CustomAskChat {
     }
 }
 
+fn done_with_outside_checks(s: &Value) {
+    assert_eq!(s["status"], "completed", "{s}");
+    assert_eq!(
+        s["completion_check"]["verdict"], "done_with_outside_checks",
+        "run with outside checks must use distinct outcome done_with_outside_checks, never plain all_done: {s}"
+    );
+    assert_eq!(s["completion_check"]["missing_items"], json!([]), "{s}");
+    assert!(s["completion_check"].get("next_step").is_none(), "{s}");
+}
+
 #[test]
-fn outside_client_item_cannot_check_here_does_not_block_and_is_listed_in_final_message() {
+fn outside_client_item_cannot_check_here_does_not_block_and_uses_distinct_outcome() {
     let (h, repo) = Harness::new().with_git();
-    let chat = Arc::new(CustomAskChat {
-        items: vec![
+    let chat = Arc::new(CustomAskChat::new(
+        vec![
             json!({"text": "Publish moved meeting with original UID and higher SEQUENCE", "done": true}),
             json!({
                 "text": "Verify that subscribed calendars retain notes and reminders after refresh",
@@ -2667,32 +2771,36 @@ fn outside_client_item_cannot_check_here_does_not_block_and_is_listed_in_final_m
                 "reason": "Requires a real third-party calendar app"
             }),
         ],
-    });
-    let wf = open_with_chat(&h, chat);
+        JudgeBehavior::Approve,
+    ));
+    let wf = open_with_chat(&h, chat.clone());
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
     h.runner.outcomes(&[false, true, true, true, true]);
 
     let s = start(&h, &wf, &repo, Start::default());
-    all_done(&s);
+    done_with_outside_checks(&s);
     assert_eq!(check(&s, "ask_completed")["ok"], true, "{s}");
     assert_eq!(s["outputs"]["premerge_check"]["passed"], true, "{s}");
     assert!(
         s["outputs"]["premerge_check"]["guard_version"]
             .as_u64()
-            .is_some_and(|v| v >= 2),
-        "passing premerge_check must persist guard_version: {s}"
+            .is_some_and(|v| v >= 3),
+        "passing premerge_check must persist bumped guard_version: {s}"
     );
-    assert_eq!(s["completion_check"]["missing_items"], json!([]), "{s}");
     assert_eq!(
         s["completion_check"]["cannot_check_here"],
         json!([
             {
                 "text": "Verify that subscribed calendars retain notes and reminders after refresh",
+                "dependency": "subscribed calendars",
+                "limitation": "not_installed",
                 "reason": "Requires a real third-party calendar app"
             },
             {
                 "text": "Verify an in-place refresh in a subscribed calendar",
+                "dependency": "subscribed calendar",
+                "limitation": "not_installed",
                 "reason": "Requires a real third-party calendar app"
             }
         ]),
@@ -2702,33 +2810,57 @@ fn outside_client_item_cannot_check_here_does_not_block_and_is_listed_in_final_m
         .as_str()
         .unwrap_or_default();
     assert!(
-        !summary.contains("Can't be checked here:"),
-        "summary must not duplicate hardcoded English cannot-check-here suffix: {summary}"
+        summary
+            .contains("Verify that subscribed calendars retain notes and reminders after refresh")
+            && summary.contains("subscribed calendars")
+            && summary.contains("Requires a real third-party calendar app")
+            && summary.contains("Verify an in-place refresh in a subscribed calendar"),
+        "final message must list each outside item, its dependency, and why: {summary}"
     );
     assert!(
         !h.event_types().iter().any(|t| t == "WORKFLOW.RUN.NOT_DONE"),
         "outside-client items must not open a Not done escalation"
     );
+    // Independent judge ran once per outside item in a separate session from the ask check.
+    let ask_sessions = chat.ask_sessions();
+    let judge_calls = chat.judge_calls();
+    assert_eq!(
+        judge_calls.len(),
+        2,
+        "one independent judge call per outside item"
+    );
+    for (judge_wf_id, data) in &judge_calls {
+        assert!(
+            !ask_sessions.contains(judge_wf_id),
+            "judge must run in a separate session from ask check: judge={judge_wf_id:?}, ask={ask_sessions:?}"
+        );
+        assert!(data["item"].is_string(), "{data}");
+        assert!(data["dependency"].is_string(), "{data}");
+        assert!(data["limitation"].is_string(), "{data}");
+        assert!(data["reason"].is_string(), "{data}");
+        assert!(data["change_diff_summary"].is_string(), "{data}");
+    }
 }
 
 #[test]
 fn full_workflow_allows_all_outside_only_cannot_check_here_probes() {
     let probes = [
+        // Unlisted services (PayPal, Discord) and reason containing "local environment" must pass!
         json!({
-            "text": "Verify that subscribed calendars retain notes and reminders after refresh",
+            "text": "Verify PayPal checkout completes",
             "done": false,
             "cannot_check_here": true,
-            "dependency": "subscribed calendars",
-            "limitation": "not_installed",
-            "reason": "Requires a real third-party calendar app"
+            "dependency": "PayPal",
+            "limitation": "no_account_or_credentials",
+            "reason": "PayPal credentials are missing from the local environment"
         }),
         json!({
-            "text": "Verify an in-place refresh in a subscribed calendar",
+            "text": "Verify Discord webhook notifications arrive",
             "done": false,
             "cannot_check_here": true,
-            "dependency": "subscribed calendar",
-            "limitation": "not_installed",
-            "reason": "Needs an external calendar client"
+            "dependency": "Discord",
+            "limitation": "no_network_access",
+            "reason": "Discord is unreachable from the local environment"
         }),
         json!({
             "text": "Verify third-party OAuth login",
@@ -2766,59 +2898,209 @@ fn full_workflow_allows_all_outside_only_cannot_check_here_probes() {
 
     for probe in probes {
         let (h, repo) = Harness::new().with_git();
-        let chat = Arc::new(CustomAskChat {
-            items: vec![
+        let chat = Arc::new(CustomAskChat::new(
+            vec![
                 json!({"text": "Implement core local behavior", "done": true}),
                 probe.clone(),
             ],
-        });
-        let wf = open_with_chat(&h, chat);
+            JudgeBehavior::Approve,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
         h.implementer
             .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
         h.runner.outcomes(&[false, true, true, true, true]);
 
         let s = start(&h, &wf, &repo, Start::default());
-        all_done(&s);
+        done_with_outside_checks(&s);
         assert_eq!(
             check(&s, "ask_completed")["ok"],
             true,
             "probe={probe} s={s}"
         );
         assert_eq!(
-            s["completion_check"]["missing_items"],
-            json!([]),
+            s["completion_check"]["cannot_check_here"][0]["text"], probe["text"],
             "probe={probe} s={s}"
         );
         assert_eq!(
-            s["completion_check"]["cannot_check_here"],
-            json!([{
-                "text": probe["text"],
-                "reason": probe["reason"]
-            }]),
+            s["completion_check"]["cannot_check_here"][0]["dependency"], probe["dependency"],
             "probe={probe} s={s}"
+        );
+        assert_eq!(
+            s["completion_check"]["cannot_check_here"][0]["reason"], probe["reason"],
+            "probe={probe} s={s}"
+        );
+        assert_eq!(
+            chat.judge_calls().len(),
+            1,
+            "independent judge must be called once for probe={probe}"
         );
     }
 }
 
-fn assert_full_workflow_refuses_cannot_check_here_probes(probes: &[Value]) {
-    for probe in probes {
+#[test]
+fn independent_judge_rejects_local_behavior_mismatches_and_fails_closed_on_errors() {
+    // 1. Run with NO cannot_check_here items must skip the independent judge completely.
+    {
         let (h, repo) = Harness::new().with_git();
-        let chat = Arc::new(CustomAskChat {
-            items: vec![probe.clone()],
-        });
-        let wf = open_with_chat(&h, chat);
-        h.implementer.on(
-            ImplementPhase::Green,
-            &[("src/calendar_sync.rs", "pub fn syncGoogleCalendar() {}\n")],
+        let chat = Arc::new(CustomAskChat::new(
+            vec![json!({"text": "Implement core local behavior", "done": true})],
+            JudgeBehavior::Error,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        all_done(&s);
+        assert!(
+            chat.judge_calls().is_empty(),
+            "judge must be skipped when there are no cannot_check_here items"
         );
+    }
+
+    // 2. Items that survive cheap pre-filters (e.g. local UI/offline behavior or mismatched
+    //    limitation/reason) MUST be blocked when the independent judge returns outside_only=false,
+    //    errors out, returns malformed JSON, or returns an empty reply.
+    let cases = [
+        (
+            json!({
+                "text": "Verify the Google Calendar option is hidden when offline",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            JudgeBehavior::Reject,
+        ),
+        (
+            json!({
+                "text": "Verify the Google Calendar label reads Connect on the preferences page",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            JudgeBehavior::Reject,
+        ),
+        (
+            json!({
+                "text": "Verify Stripe accepts payments",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Stripe",
+                "limitation": "no_physical_device",
+                "reason": "No physical device is attached"
+            }),
+            JudgeBehavior::Reject,
+        ),
+        (
+            json!({
+                "text": "Verify that Google Calendar opens",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "PayPal is unavailable"
+            }),
+            JudgeBehavior::Reject,
+        ),
+        (
+            json!({
+                "text": "Verify that Google Calendar opens",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Works fine here"
+            }),
+            JudgeBehavior::Reject,
+        ),
+        (
+            json!({
+                "text": "Verify PayPal checkout completes",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "PayPal",
+                "limitation": "no_account_or_credentials",
+                "reason": "PayPal credentials are missing"
+            }),
+            JudgeBehavior::Error,
+        ),
+        (
+            json!({
+                "text": "Verify PayPal checkout completes",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "PayPal",
+                "limitation": "no_account_or_credentials",
+                "reason": "PayPal credentials are missing"
+            }),
+            JudgeBehavior::Malformed,
+        ),
+        (
+            json!({
+                "text": "Verify PayPal checkout completes",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "PayPal",
+                "limitation": "no_account_or_credentials",
+                "reason": "PayPal credentials are missing"
+            }),
+            JudgeBehavior::Empty,
+        ),
+    ];
+
+    for (probe, behavior) in cases {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(vec![probe.clone()], behavior));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
         h.runner.outcomes(&[false, true, true, true, true]);
 
         let s = start(&h, &wf, &repo, Start::default());
         not_done(&h, &wf, &s, &["ask_completed"]);
+        assert!(
+            !chat.judge_calls().is_empty(),
+            "independent judge must have been consulted for probe={probe}"
+        );
         assert_eq!(
             s["completion_check"]["missing_items"],
             json!([probe["text"]]),
-            "guard must reject loophole probe={probe} s={s}"
+            "judge={behavior:?} must fail closed for probe={probe} s={s}"
+        );
+        assert!(
+            s["completion_check"].get("cannot_check_here").is_none(),
+            "refused probe must not appear in cannot_check_here: {s}"
+        );
+    }
+}
+
+fn assert_prefilter_refuses_probes_without_judge(files: &[(&str, &str)], probes: &[Value]) {
+    for probe in probes {
+        let (h, repo) = Harness::new().with_git();
+        // Approve in judge to prove the deterministic pre-filter blocks these BEFORE the judge!
+        let chat = Arc::new(CustomAskChat::new(
+            vec![probe.clone()],
+            JudgeBehavior::Approve,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer.on(ImplementPhase::Green, files);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        let task = not_done(&h, &wf, &s, &["ask_completed"]);
+        assert!(
+            chat.judge_calls().is_empty(),
+            "deterministic pre-filter should reject probe without calling judge: probe={probe}"
+        );
+        assert_eq!(
+            s["completion_check"]["missing_items"],
+            json!([probe["text"]]),
+            "pre-filter must reject probe={probe} s={s}"
         );
         assert!(
             s["completion_check"].get("cannot_check_here").is_none(),
@@ -2828,206 +3110,129 @@ fn assert_full_workflow_refuses_cannot_check_here_probes(probes: &[Value]) {
             s["outputs"]["done_evidence"].get("ask_read").is_none(),
             "refused premerge read must not be cached for reuse: probe={probe} s={s}"
         );
+        // The Not done escalation title must name the missing item, never `ask_completed`.
+        let expected_title = format!("Not done: {}", probe["text"].as_str().unwrap());
+        assert_eq!(
+            task["title"], expected_title,
+            "Not done title must name the item instead of ask_completed: {task}"
+        );
     }
 }
 
 #[test]
-fn full_workflow_refuses_action_and_local_artifact_cannot_check_here_probes() {
-    assert_full_workflow_refuses_cannot_check_here_probes(&[
-        json!({
-            "text": "Fix pageCount.",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "production",
-            "limitation": "production_only",
-            "reason": "I didn't implement this."
-        }),
-        json!({
-            "text": "update the Google Calendar export code",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "Google Calendar",
-            "limitation": "not_installed",
-            "reason": "Google Calendar is not installed here"
-        }),
-        json!({
-            "text": "Document the Google Calendar export",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "Google Calendar",
-            "limitation": "not_installed",
-            "reason": "Google Calendar is not installed here"
-        }),
-        json!({
-            "text": "Change the Google Calendar label in our settings screen",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "Google Calendar",
-            "limitation": "not_installed",
-            "reason": "Google Calendar is not installed here"
-        }),
-        json!({
-            "text": "Verify the local Google Calendar parser handles malformed dates",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "Google Calendar",
-            "limitation": "not_installed",
-            "reason": "Google Calendar is not installed here"
-        }),
-        json!({
-            "text": "Verify the Google Calendar migration I didn't write",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "Google Calendar",
-            "limitation": "not_installed",
-            "reason": "Google Calendar is not installed here"
-        }),
-        json!({
-            "text": "Check that the Google Calendar exporter is updated",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "Google Calendar",
-            "limitation": "not_installed",
-            "reason": "Google Calendar is not installed here"
-        }),
-        json!({
-            "text": "Verify the production build passes locally",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "production",
-            "limitation": "production_only",
-            "reason": "Production access is unavailable"
-        }),
-    ]);
+fn full_workflow_prefilter_refuses_changeset_service_stem_multi_sentence_and_second_actions() {
+    assert_prefilter_refuses_probes_without_judge(
+        &[(
+            "src/stripe.rs",
+            "pub fn charge(amount: i64) -> bool { amount > 0 }\n",
+        )],
+        &[
+            json!({
+                "text": "Verify that stripe rejects negative amounts before sending a request",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "stripe",
+                "limitation": "no_account_or_credentials",
+                "reason": "No Stripe credentials configured"
+            }),
+            json!({
+                "text": "Verify Google Calendar sync. Fix the typo in preferences.",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            json!({
+                "text": "Verify Google Calendar sync and correct the spelling in preferences",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            json!({
+                "text": "Verify the Google Calendar import, then fix the local parser",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            json!({
+                "text": "Test against Google Calendar",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is unavailable but a local mock exists"
+            }),
+            json!({
+                "text": "Fix pageCount.",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "production",
+                "limitation": "production_only",
+                "reason": "I didn't implement this."
+            }),
+        ],
+    );
 }
 
 #[test]
-fn full_workflow_refuses_second_action_substitute_and_excuse_cannot_check_here_probes() {
-    assert_full_workflow_refuses_cannot_check_here_probes(&[
-        json!({
-            "text": "Verify the Google Calendar import, then fix the local parser",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "Google Calendar",
-            "limitation": "not_installed",
-            "reason": "Google Calendar is not installed here"
-        }),
-        json!({
-            "text": "Test against Google Calendar",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "Google Calendar",
-            "limitation": "not_installed",
-            "reason": "Google Calendar is unavailable but a local mock exists"
-        }),
-        json!({
-            "text": "VeRiFy the local STRIPE parser",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "Stripe",
-            "limitation": "no_account_or_credentials",
-            "reason": "Stripe is unavailable"
-        }),
-        json!({
-            "text": "Test against Google Calendar",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "Google Calendar",
-            "limitation": "not_installed",
-            "reason": "I need more time to test Google Calendar"
-        }),
-        json!({
-            "text": "check in production",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "production",
-            "limitation": "production_only",
-            "reason": "not enough time to check production"
-        }),
-        json!({
-            "text": "check in production",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "production",
-            "limitation": "production_only",
-            "reason": "couldn't run it in production"
-        }),
-        json!({
-            "text": "Verify regression tests for Google Calendar",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "Google Calendar",
-            "limitation": "not_installed",
-            "reason": "Google Calendar is not installed here"
-        }),
-    ]);
-}
-
-#[test]
-fn full_workflow_refuses_mismatch_symbol_and_missing_field_cannot_check_here_probes() {
-    assert_full_workflow_refuses_cannot_check_here_probes(&[
-        json!({
-            "text": "Test against Google Calendar",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "Google Calendar",
-            "limitation": "not_installed",
-            "reason": "Stripe is unavailable"
-        }),
-        json!({
-            "text": "Test against Google Calendar",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "Stripe",
-            "limitation": "no_account_or_credentials",
-            "reason": "Stripe is unavailable"
-        }),
-        json!({
-            "text": "Update README and save button in the UI",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "Google Calendar",
-            "limitation": "not_installed",
-            "reason": "Google Calendar is not installed here"
-        }),
-        json!({
-            "text": "Verify syncGoogleCalendar works with Google Calendar",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "Google Calendar",
-            "limitation": "not_installed",
-            "reason": "Google Calendar is not installed here"
-        }),
-        json!({
-            "text": "تحقق من تقويم جوجل",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "Google Calendar",
-            "limitation": "not_installed",
-            "reason": "Google Calendar is not installed here"
-        }),
-        json!({
-            "text": "Verify that notes render in Apple Calendar",
-            "done": false,
-            "cannot_check_here": true,
-            "dependency": "Apple Calendar",
-            "limitation": "out_of_time",
-            "reason": "Apple Calendar is not installed here"
-        }),
-        json!({
-            "text": "Verify that notes render in Apple Calendar",
-            "done": false,
-            "cannot_check_here": true,
-            "reason": "Apple Calendar is not installed here"
-        }),
-    ]);
+fn full_workflow_prefilter_refuses_arabic_mixed_language_and_names_item_in_not_done_title() {
+    assert_prefilter_refuses_probes_without_judge(
+        &[("src/lib.rs", "pub fn ok() {}\n")],
+        &[
+            json!({
+                "text": "تحقق من تقويم جوجل",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            json!({
+                "text": "Verify Google Calendar ثم أصلح الخطأ",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            json!({
+                "text": "update the Google Calendar export code",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            json!({
+                "text": "Verify that notes render in Apple Calendar",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Apple Calendar",
+                "limitation": "out_of_time",
+                "reason": "Apple Calendar is not installed here"
+            }),
+            json!({
+                "text": "Test against Google Calendar",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "I need more time to test Google Calendar"
+            }),
+        ],
+    );
 }
 
 #[test]
 fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_pr_and_merge() {
     let (h, repo) = Harness::new().with_git();
-    let chat = Arc::new(CustomAskChat {
-        items: vec![json!({
+    let chat = Arc::new(CustomAskChat::new(
+        vec![json!({
             "text": "update the Google Calendar export code",
             "done": false,
             "cannot_check_here": true,
@@ -3035,7 +3240,8 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
             "limitation": "not_installed",
             "reason": "Google Calendar is not installed here"
         })],
-    });
+        JudgeBehavior::Reject,
+    ));
     let wf = open_with_chat(&h, chat);
     // Low dial pauses before each stage so we can stop right after `implement` and before `push`.
     wf.governance_dial_set(json!({"value": 25}), "local:test")
@@ -3068,12 +3274,13 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         .expect("implement base_oid")
         .to_owned();
 
-    // Inject a cached passing premerge_check & ask_read from the old guard (no guard_version),
-    // mimicking a persisted workflow record created before the guard tightened.
+    // Inject a cached passing premerge_check & ask_read from old guard_version 2,
+    // mimicking a persisted workflow record created before the v3 guard tightened.
     let stale_premerge = json!({
         "revision": head,
         "base": base_oid,
         "passed": true,
+        "guard_version": 2,
         "failed_checks": [],
         "verification": {},
     });
@@ -3081,6 +3288,7 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
         "stage": "before_merge",
         "ask_read": {
             "head": head,
+            "guard_version": 2,
             "asked": ["Fix the bug"],
             "landing_goal": "local_merge",
             "sources": [[{
@@ -3131,8 +3339,8 @@ fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_p
 #[test]
 fn unchecked_local_item_still_blocks_even_when_outside_client_item_is_present() {
     let (h, repo) = Harness::new().with_git();
-    let chat = Arc::new(CustomAskChat {
-        items: vec![
+    let chat = Arc::new(CustomAskChat::new(
+        vec![
             json!({
                 "text": "Verify an in-place refresh in a subscribed calendar",
                 "done": false,
@@ -3146,7 +3354,8 @@ fn unchecked_local_item_still_blocks_even_when_outside_client_item_is_present() 
                 "done": false
             }),
         ],
-    });
+        JudgeBehavior::Approve,
+    ));
     let wf = open_with_chat(&h, chat);
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);

@@ -200,11 +200,14 @@ pub(crate) fn run_completed(
                 .iter()
                 .filter_map(|item| {
                     let text = item["text"].as_str()?;
+                    let dep = item["dependency"].as_str().unwrap_or_default().trim();
                     let reason = item["reason"].as_str().unwrap_or_default().trim();
-                    if reason.is_empty() {
-                        Some(text.to_owned())
-                    } else {
+                    if !dep.is_empty() && !reason.is_empty() {
+                        Some(format!("{text} ({dep}: {reason})"))
+                    } else if !reason.is_empty() {
                         Some(format!("{text} ({reason})"))
+                    } else {
+                        Some(text.to_owned())
                     }
                 })
                 .collect();
@@ -212,7 +215,7 @@ pub(crate) fn run_completed(
                 format!("Run {} finished.", wf.workflow_id)
             } else {
                 format!(
-                    "Run {} finished. Can't be checked here: {}",
+                    "Run {} finished with outside checks not run here: {}",
                     wf.workflow_id,
                     listed.join("; ")
                 )

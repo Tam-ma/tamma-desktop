@@ -243,9 +243,9 @@ describe("Tam golden completion stamp", () => {
     expect(screen.queryByTestId("tam-stamp")).toBeNull();
     blankView.unmount();
 
-    // Items marked cannot_check_here with a non-empty reason do NOT block the stamp and are
-    // rendered once in the structured localized section (in both English and Arabic), without
-    // duplicating the item or leaking hardcoded English into Arabic.
+    // Items marked cannot_check_here use the distinct `done_with_outside_checks` verdict (never
+    // plain `all_done` / TamStamp) and render once in the structured localized section (in both
+    // English and Arabic), without duplicating the item or leaking hardcoded English into Arabic.
     daemon.state.projects = [makeProject("cal", "roombook")];
     daemon.state.activeProjectId = "cal";
     applyStoredEvents(
@@ -255,7 +255,7 @@ describe("Tam golden completion stamp", () => {
           "WORKFLOW.COMPLETION.CHECKED",
           {
             workflow_id: "wf-cal-done",
-            verdict: "all_done",
+            verdict: "done_with_outside_checks",
             checks: [{ id: "ask_completed", ok: true }],
             asked_items: [
               { text: "Keep calendar UID", done: true },
@@ -263,17 +263,22 @@ describe("Tam golden completion stamp", () => {
                 text: "Verify an in-place refresh in a subscribed calendar",
                 done: false,
                 cannot_check_here: true,
+                dependency: "subscribed calendar",
+                limitation: "not_installed",
                 reason: "Requires a real calendar app",
               },
             ],
             cannot_check_here: [
               {
                 text: "Verify an in-place refresh in a subscribed calendar",
+                dependency: "subscribed calendar",
+                limitation: "not_installed",
                 reason: "Requires a real calendar app",
               },
             ],
             missing_items: [],
-            summary: "Merged into main · 2 of 2 checks passing",
+            summary:
+              "Merged into main · 2 of 2 checks passing — Outside checks not run here: Verify an in-place refresh in a subscribed calendar (subscribed calendar: Requires a real calendar app)",
             next_step: null,
           },
           [{ key: "projectId", value: "cal" }],
@@ -284,26 +289,35 @@ describe("Tam golden completion stamp", () => {
     );
     const calDone = render(OrcThread);
     const calCard = screen.getByTestId("run-completion-card");
-    expect(within(calCard).getByTestId("tam-stamp")).toBeInTheDocument();
+    expect(calCard).toHaveAttribute("data-verdict", "done_with_outside_checks");
+    expect(within(calCard).queryByTestId("tam-stamp")).not.toBeInTheDocument();
+    expect(within(calCard).getByTestId("completion-done-outside-checks")).toHaveTextContent(
+      "Done — outside checks remain",
+    );
     expect(within(calCard).getByTestId("completion-asked-items")).toHaveTextContent(
       "You asked for: Keep calendar UID ✓",
     );
     expect(within(calCard).getByTestId("completion-cannot-check-here")).toHaveTextContent(
-      "Can't be checked here: Verify an in-place refresh in a subscribed calendar (Requires a real calendar app)",
+      "Can't be checked here: Verify an in-place refresh in a subscribed calendar (subscribed calendar: Requires a real calendar app)",
     );
     expect(
       (calCard.textContent ?? "").split("Verify an in-place refresh in a subscribed calendar").length - 1,
     ).toBe(1);
 
-    // Switch to Arabic: localized label, no hardcoded English "Can't be checked here", rendered once.
+    // Switch to Arabic: localized heading & label, no hardcoded English "Can't be checked here" or
+    // "Outside checks not run here", rendered once.
     i18n.setExperimental(["arabic"]);
     i18n.setLocale("ar");
     await waitFor(() =>
-      expect(within(calCard).getByTestId("completion-cannot-check-here")).toHaveTextContent(
-        "لا يمكن التحقّق منه هنا: Verify an in-place refresh in a subscribed calendar (Requires a real calendar app)",
+      expect(within(calCard).getByTestId("completion-done-outside-checks")).toHaveTextContent(
+        "اكتمل — بقيت فحوصات خارجية",
       ),
     );
+    expect(within(calCard).getByTestId("completion-cannot-check-here")).toHaveTextContent(
+      "لا يمكن التحقّق منه هنا: Verify an in-place refresh in a subscribed calendar (subscribed calendar: Requires a real calendar app)",
+    );
     expect(calCard.textContent ?? "").not.toContain("Can't be checked here");
+    expect(calCard.textContent ?? "").not.toContain("Outside checks not run here");
     expect(
       (calCard.textContent ?? "").split("Verify an in-place refresh in a subscribed calendar").length - 1,
     ).toBe(1);

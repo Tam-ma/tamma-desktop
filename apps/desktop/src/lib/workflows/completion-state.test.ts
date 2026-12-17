@@ -5,6 +5,7 @@ import {
   formatStatusLabel,
   isAskedItemCannotCheckHere,
   isCompletionAllDone,
+  isCompletionDoneWithOutsideChecks,
   isLeadAllDone,
   notFinishedReason,
   plainDockErrorReason,
@@ -85,9 +86,12 @@ it("rejects whitespace-only cannot_check_here reasons in shared UI eligibility c
 
   const reportWithValid: RunCompletionItem = {
     ...finished,
+    verdict: "done_with_outside_checks",
     askedItems: [validReasonItem],
   };
-  expect(isCompletionAllDone(reportWithValid)).toBe(true);
+  expect(isCompletionAllDone(reportWithValid)).toBe(false);
+  expect(isCompletionAllDone({ ...finished, askedItems: [validReasonItem] })).toBe(false);
+  expect(isCompletionDoneWithOutsideChecks(reportWithValid)).toBe(true);
 });
 
 it("says a step stopped for a weaker model in the person's language, not the hub's words", () => {

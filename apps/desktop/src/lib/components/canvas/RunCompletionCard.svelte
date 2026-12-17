@@ -24,11 +24,13 @@
   import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
   import { ui } from "../../stores/ui.svelte";
   import {
+    baseCompletionSummary,
     completionAwaitsPerson,
     completionCannotCheckHereItems,
     completionReadyToMerge,
     isAskedItemCannotCheckHere,
     isCompletionAllDone,
+    isCompletionDoneWithOutsideChecks,
     localizedNextStepLabel,
     notFinishedReason,
   } from "../../workflows/completion";
@@ -49,15 +51,19 @@
   } = $props();
 
   const allDone = $derived(isCompletionAllDone(completion));
+  const doneWithOutsideChecks = $derived(isCompletionDoneWithOutsideChecks(completion));
   const ready = $derived(completionReadyToMerge(completion));
   const reason = $derived(notFinishedReason(completion));
   // A run that waits on the person carries the warning border, like other notices, and its step.
   // Once the run moved on, the step is gone; merge work keeps its "Check again".
   const awaitsPerson = $derived(completionAwaitsPerson(completion));
-  const missingTool = $derived(!allDone && !ready ? missingToolFromMessage(reason) : null);
+  const missingTool = $derived(!allDone && !doneWithOutsideChecks && !ready ? missingToolFromMessage(reason) : null);
   // The plan tasks still open, by name (the asked items are listed below with their state).
   const openTasks = $derived(completion.checks.find((c) => c.id === "tasks" && !c.ok)?.open ?? []);
   const cannotCheckHereItems = $derived(completionCannotCheckHereItems(completion));
+  const cardSummary = $derived(
+    cannotCheckHereItems.length > 0 ? baseCompletionSummary(completion.summary) : completion.summary,
+  );
   const checkedAskedItems = $derived(
     completion.askedItems.filter((entry) => !isAskedItemCannotCheckHere(entry)),
   );
@@ -68,7 +74,11 @@
   );
   const cannotCheckHereLine = $derived(
     cannotCheckHereItems
-      .map((entry) => `${entry.text} (${entry.reason})`)
+      .map((entry) =>
+        entry.dependency
+          ? `${entry.text} (${entry.dependency}: ${entry.reason})`
+          : `${entry.text} (${entry.reason})`,
+      )
       .join(" · "),
   );
 
@@ -143,12 +153,14 @@
 <article
   class="rounded-card border bg-surface px-4 py-3.5 text-xs {awaitsPerson ? 'border-warn/40' : 'border-line'}"
   data-testid="run-completion-card"
-  data-verdict={allDone ? "all_done" : ready ? "ready_to_merge" : "not_finished"}
+  data-verdict={allDone ? "all_done" : doneWithOutsideChecks ? "done_with_outside_checks" : ready ? "ready_to_merge" : "not_finished"}
   data-workflow-id={completion.workflowId}
 >
   <div class="flex items-start gap-3">
     {#if allDone}
       <TamStamp size={44} />
+    {:else if doneWithOutsideChecks}
+      <Icon name="check" size={16} class="mt-0.5 shrink-0 text-accent" />
     {:else if ready}
       <Icon name="merge" size={16} class="mt-0.5 shrink-0 text-accent" />
     {:else}
@@ -161,6 +173,13 @@
           <p class="text-[13px] font-semibold text-fg" data-testid="completion-summary">
             {completion.summary}
           </p>
+        {/if}
+      {:else if doneWithOutsideChecks}
+        <p class="text-[13px] font-semibold text-fg" data-testid="completion-done-outside-checks">
+          {i18n.t("completion.doneWithOutsideChecks")}
+        </p>
+        {#if cardSummary}
+          <p class="text-muted" data-testid="completion-summary">{cardSummary}</p>
         {/if}
       {:else if ready}
         <p class="text-[13px] font-semibold text-fg" data-testid="completion-ready-to-merge">

@@ -38,6 +38,8 @@ export function completionCannotCheckHereItems(
   const explicit = (completion.cannotCheckHere ?? [])
     .map((entry) => ({
       text: entry.text.trim(),
+      ...(entry.dependency?.trim() ? { dependency: entry.dependency.trim() } : {}),
+      ...(entry.limitation?.trim() ? { limitation: entry.limitation.trim() } : {}),
       reason: entry.reason.trim(),
     }))
     .filter((entry) => entry.text.length > 0 && entry.reason.length > 0);
@@ -46,22 +48,54 @@ export function completionCannotCheckHereItems(
     .filter((item) => isAskedItemCannotCheckHere(item))
     .map((item) => ({
       text: item.text.trim(),
+      ...(item.dependency?.trim() ? { dependency: item.dependency.trim() } : {}),
+      ...(item.limitation?.trim() ? { limitation: item.limitation.trim() } : {}),
       reason: (item.reason ?? "").trim(),
     }))
     .filter((entry) => entry.text.length > 0 && entry.reason.length > 0);
 }
 
 /**
+ * Strips the inline English "Outside checks not run here:" suffix appended for plain-text
+ * summaries so the card renders the structured, localized list once without duplication.
+ */
+export function baseCompletionSummary(summary: string): string {
+  const trimmed = summary.trim();
+  const marker = " — Outside checks not run here:";
+  const idx = trimmed.indexOf(marker);
+  if (idx >= 0) return trimmed.slice(0, idx).trim();
+  if (trimmed.startsWith("Outside checks not run here:")) return "";
+  return trimmed;
+}
+
+/**
  * True ONLY when a confirmed `WORKFLOW.COMPLETION.CHECKED` event reported
- * `verdict === "all_done"` with no failing checks and no unfinished asked items.
+ * `verdict === "all_done"` with no failing checks, no missing items, and no unverified
+ * outside checks remaining.
  */
 export function isCompletionAllDone(completion: RunCompletionItem | null | undefined): boolean {
   if (!completion) return false;
   if (completion.verdict !== "all_done") return false;
   if (completion.checks.some((c) => !c.ok)) return false;
-  if (completion.askedItems.some((item) => !item.done && !isAskedItemCannotCheckHere(item))) return false;
+  if (completion.askedItems.some((item) => !item.done)) return false;
+  if (completionCannotCheckHereItems(completion).length > 0) return false;
   if ((completion.missingItems?.length ?? 0) > 0) return false;
   return true;
+}
+
+/**
+ * True when all local checks passed and no local items are missing, but one or more asked
+ * items were recorded as outside-only checks (`verdict === "done_with_outside_checks"`).
+ */
+export function isCompletionDoneWithOutsideChecks(
+  completion: RunCompletionItem | null | undefined,
+): boolean {
+  if (!completion) return false;
+  if (completion.verdict !== "done_with_outside_checks") return false;
+  if (completion.checks.some((c) => !c.ok)) return false;
+  if (completion.askedItems.some((item) => !item.done && !isAskedItemCannotCheckHere(item))) return false;
+  if ((completion.missingItems?.length ?? 0) > 0) return false;
+  return completionCannotCheckHereItems(completion).length > 0;
 }
 
 /** The branch to merge when the work is finished and waits on its `tamma/` branch. */
