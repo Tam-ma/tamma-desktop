@@ -1,6 +1,6 @@
 # Full Mode: Brain-Driven Flows — Architecture
 
-**Status:** Draft (pending owner decisions in Lawh)  
+**Status:** Ready for implementation (Owner choices #1 and #2 decided in Lawh on 2026-12-17)  
 **Date:** 2026-12-17  
 **Repos:**
 - Desktop: `Tam-ma/tamma-desktop` (`crates/tamma-brain-client`, `crates/tammad`, `crates/tamma-workflows`, `crates/tamma-decide`, `apps/desktop`)
@@ -22,13 +22,13 @@ flowchart LR
         ORC["Orchestrator (Narration, Stop, Intervene, Triggers, Follow-Up)"]
         DRV["RemoteRunDriver (v3 Step Loop + Transport Retry Only)"]
         EXEC["DaemonExecutor (Facts, Probes, Tools, Git, Pinned Checks)"]
-        SAFE["Execution Safety (Sandbox Confinement, Secret-Push Block, Dial*)"]
+        SAFE["Execution Safety (Sandbox Confinement, Pin Integrity, Secret-Push Block)"]
         DCB["DCB Event Store + flow_interruptions"]
         UI <--> ORC
         ORC <--> DRV
         ORC <--> DCB
         DRV <--> EXEC
-        EXEC -. "confinement / safety / dial*" .-> SAFE
+        EXEC -. "confinement / pin / secret safety" .-> SAFE
     end
 
     subgraph Gateway["TammaBrain Gateway (tamma-brain-server + tamma-brain-core)"]
@@ -43,17 +43,15 @@ flowchart LR
         EP["/internal/brain/v1/* (BrainCellEndpoints)"]
         BR["BrainCellBridgeService (v1/v2/v3 + Auto Router)"]
         WF["Elsa Workflows (desktop-work, new-project, desktop-issue-cycle, desktop-coding, desktop-debug, desktop-triage, repo-hygiene)"]
-        SCHED["DesktopCellScheduleService (Desktop Cell Postgres)"]
+        TRIG["BrainCellTriggerService (Pull-Triggered Hygiene + Queued Work)"]
         EP <--> BR
         BR <--> WF
-        SCHED --> BR
+        TRIG --> BR
     end
 
     DRV -- "DPoP + scrubbed/closed facts" --> API
     MAP -- "HMAC-signed internal DTOs" --> EP
 ```
-
-\* Local autonomy dial placement (Rows 15–16) is Open Owner Choice #1 (§7).
 
 ### Non-Negotiable Invariants
 
@@ -150,10 +148,37 @@ pub enum TriggerKind {
     ProjectAdded,
     ProjectOpened,
     ProjectRemoved,
+    RepoPulled,
     IssueQueued,
     ManualProjectCheck,
-    ScheduledFire,
     QueuedWorkReady,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullSource {
+    /// New commits arrived on the local branch while Desktop was running (user, IDE, or Tamma).
+    LivePull,
+    /// New commits arrived while Desktop was closed, detected on project open.
+    OnProjectOpen,
+}
+
+/// Closed, fact-only summary of incoming commits from a pull (never paths, filenames, or diffs).
+/// Permitted on `FireTriggerRequest` only when `trigger == TriggerKind::RepoPulled`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullFacts {
+    pub source: PullSource,
+    /// Number of incoming commits received on the local branch since last checked HEAD.
+    pub commits_received: u32,
+    /// Number of files added or modified across the incoming commit range.
+    pub files_changed: u32,
+    /// True when `.gitignore` or another ignore-config file changed in the range.
+    pub ignore_files_changed: bool,
+    /// True when any added/modified file matches `secret-paths.v1.json` or generated/local hygiene rules.
+    pub hygiene_relevant_files_changed: bool,
+    /// True when any newly tracked file was added in the incoming range.
+    pub tracked_files_added: bool,
 }
 
 /// Note: derives `PartialEq` (not `Eq`) because `ClientStartFacts` contains `ProviderOffer`
@@ -163,12 +188,15 @@ pub enum TriggerKind {
 pub struct FireTriggerRequest {
     pub trigger: TriggerKind,
     pub run_context: RunContext,
-    /// Present when claiming a due fire or promoted queued item from `/v1/triggers/pending`.
+    /// Present when claiming a promoted queued item from `/v1/triggers/pending`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_fire_id: Option<String>,
     /// Present when claiming promoted queued work (`TriggerKind::QueuedWorkReady`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_id: Option<String>,
+    /// Present only when `trigger == TriggerKind::RepoPulled` (closed pull facts; zero paths).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_facts: Option<PullFacts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -212,7 +240,7 @@ pub enum TriggerDecision {
     },
 }
 
-/// Polling check for server-owned scheduled triggers due for this seat's attached projects.
+/// Polling check for Brain-promoted pending work (e.g., queued issues whose concurrency slot freed).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingTriggersRequest {
@@ -232,7 +260,6 @@ pub struct PendingTriggersResponse {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PendingTriggerKind {
-    ScheduledFire,
     QueuedWork,
 }
 
@@ -242,12 +269,8 @@ pub struct DueTrigger {
     pub trigger_fire_id: String,
     pub project_id: String,
     pub workflow_id: String,
-    /// Present when `kind == ScheduledFire` (e.g. `"repo_hygiene_weekly"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub schedule_kind: Option<String>,
-    /// Present when `kind == QueuedWork` (matches `TriggerDecision::Queued.queue_id`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queue_id: Option<String>,
+    /// Matches `TriggerDecision::Queued.queue_id`.
+    pub queue_id: String,
     pub narration: NarrationCue,
 }
 ```
@@ -389,11 +412,10 @@ pub struct StepRetryPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepApprovalMode {
-    /// Brain says run without a confirmation prompt (subject to Owner Choice #1 if local dial applies).
+    /// Brain authorizes direct execution without asking (zero local dial check in Full mode;
+    /// Desktop enforces only hard execution-safety limits: confinement, pin integrity, secret-push block).
     Auto,
-    /// Brain defers to the Action Catalog level + dial.
-    FollowDial,
-    /// Brain requires human approval before execution.
+    /// Brain requires human approval (emitted via `AwaitHuman` before execution).
     AlwaysAsk,
 }
 
@@ -761,6 +783,10 @@ pub struct StepReceipt {
     pub timed_out: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempts_used: Option<u8>,
+    /// Current user autonomy dial setting (0..=100), reported as fact when changed mid-run
+    /// so Brain updates its ask-or-run decisions (no local dial check in Full mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy_dial: Option<u8>,
 }
 
 // Additions to RunSummary:
@@ -787,25 +813,23 @@ pub mod event_kind {
 
 Today two separate checks in Desktop block an unconfirmed test command even when the user's dial is 75:
 1. `brain_exec.rs:813` rejects any argv not in `confirmed` (`!confirmed.contains(&argv)` → `governance.denied`).
-2. `shell_gate` (`crates/tammad/src/brain_exec.rs:2421`, invoked with `authorize_cloud_action_at_level` in `engine.rs:7299`) classifies only confirmed pinned checks as `test.run` (level 30) and classifies unconfirmed commands as `shell.run.local` (level 40 inside a verified sandbox, level 85 unsandboxed—which also auto-runs at dial ≥ 90 per `tamma-decide/src/matrix/env_facts.rs:389`).
+2. `shell_gate` (`crates/tammad/src/brain_exec.rs:2421`, invoked with `authorize_cloud_action_at_level` in `engine.rs:7299`) performs local dial checks and classifies only confirmed pinned checks as `test.run` (level 30) while classifying unconfirmed commands as `shell.run.local` (level 40 inside a verified sandbox, level 85 unsandboxed—which also auto-runs at dial ≥ 90 per `tamma-decide/src/matrix/env_facts.rs:389`).
 
-Under Full mode v3, **selection**, **execution-safety pin/confinement enforcement**, and **dial authorization** are cleanly separated:
+Under Full mode v3 (with Choice #1 decided: **Brain decides ask-or-run per step**, zero local dial check in Desktop), **command selection**, **Brain authorization**, and **Desktop execution safety** are cleanly separated:
 
 1. **Command Selection (Brain):**
    - Desktop reads tracked manifests at the pinned base commit (`check_pin::at_commit` at `resolved_base_oid`—never from agent-edited working-tree files, symlinks, submodules, or repo overrides) and reports `ProjectCheckFacts`.
    - Brain selects the command: if `has_confirmed_test && pin_intact` OR (`test_candidate_count == 1 && test_unambiguous && test_pin_eligible && pin_intact`), Brain selects it automatically with no confirmation card (`CheckSpec { source: ManifestDiscovered, ... }`). Only if missing (`0`), ambiguous (`>= 2`), ineligible, or `!pin_intact` does Brain emit `AwaitHuman`.
-2. **Eligible Pinned Check Admission (`brain_exec.rs:813` + `brain_exec.rs:2421` `shell_gate`):**
-   - A command enters the run's `eligible_pinned_checks` set if and only if **either** (a) the user confirmed it and its pin matches `resolved_base_oid`, **or** (b) Brain selected `CheckSource::ManifestDiscovered`, the command was discovered strictly from `ProjectChecks::tracks` at `resolved_base_oid` (unmodified since base commit, no symlinks), and the command matches the Action Catalog's known test-runner map.
-   - `brain_exec.rs:813` checks `eligible_pinned_checks.contains(&argv)`.
-   - `shell_gate` (`brain_exec.rs:2421`) classifies an `eligible_pinned_checks` command as **`test.run` (level 30)** **only while confinement holds**: `CheckConfinement::Sandboxed` (verified sandbox + scratch dir) OR on a host without a sandbox only while the worktree matches the base commit with zero gitignored entries (`brain_exec.rs:2452-2465`, preserving TAM-110).
-3. **Explicit Failed-Pin / Failed-Confinement Refusal (Independent of Dial):**
-   - Because `shell.run.local` is level 40 inside a verified sandbox (`brain_exec.rs:2421`) and level 85 auto-runs at dial ≥ 90 (`env_facts.rs:389`), a broken pin (`!pin_intact` / `pin.verify(...) != Some(Verdict::Unchanged)`) or failed confinement (`CheckConfinement::SandboxFailed`, or unsandboxed with dirty worktree / gitignored entries) MUST **never** fall through to normal `shell.run.local` dial scoring.
-   - Instead, before dial classification, `DaemonExecutor::verify_gate` executes an **explicit execution-safety refusal**:
-     - Returns `CallOutcome::blocked("verify_gate.pin_broken")` or `CallOutcome::blocked("verify_gate.confinement_failed")` (added to `receipt_reason()` allowlist in `protocol.rs`) along with `check_facts.pin_intact = false`—OR triggers an explicit `ALWAYS_HUMAN` (level 101, immune to every dial 0..100) human re-authorization gate.
-     - Brain receives the structured refusal fact and emits `AwaitHuman` asking the user to inspect/re-authorize or halt. Pin integrity and confinement are never bypassed at any dial (75, 90, or 100).
-4. **Authorization (`test.run` level 30 vs. dial):**
+2. **Action Authorization (Brain — `test.run` Level 30 vs. Reported Dial):**
    - Remove `always_escalate: true` from `test_command.rs:551`.
-   - At default dial 75 (≥ 30), an eligible confined `test.run` executes automatically and is narrated in chat. At dial < 30 (e.g., dial 25), authorization asks per Owner Choice #1.
+   - Desktop reports `autonomy_dial` (default 75) in `ClientStartFacts` (and on `StepReceipt` if changed mid-run) and performs **no local dial check** in Full mode.
+   - **Brain** compares `test.run` (level 30) against the user's reported `autonomy_dial`:
+     - At dial ≥ 30 (including default 75), Brain emits `StepApprovalMode::Auto` and narrates execution directly.
+     - At dial < 30 (e.g., dial 25), Brain emits `AwaitHuman(ActionApproval)` before dispatching `VerifyGate`.
+3. **Desktop Execution Safety — Eligible Pinned Check & Confinement Enforcement (`brain_exec.rs:813, 2421`):**
+   - A command enters the run's `eligible_pinned_checks` set if and only if **either** (a) the user confirmed it and its pin matches `resolved_base_oid`, **or** (b) Brain selected `CheckSource::ManifestDiscovered`, the command was discovered strictly from `ProjectChecks::tracks` at `resolved_base_oid` (unmodified since base commit, no symlinks), and the command matches the Action Catalog's known test-runner map.
+   - `brain_exec.rs:813` checks `eligible_pinned_checks.contains(&argv)` and verifies confinement (`CheckConfinement::Sandboxed` with verified sandbox + scratch dir, OR on a host without a sandbox only while the worktree matches the base commit with zero gitignored entries per `brain_exec.rs:2452-2465` / TAM-110).
+   - **Explicit failed-pin / failed-confinement refusal (independent of dial):** Because Desktop performs no local dial check in Full mode—and normal `shell.run.local` scoring would auto-run at 40 sandboxed or 85 at dial ≥ 90 (`env_facts.rs:389`)—when `!pin_intact` (`pin.verify(...) != Some(Verdict::Unchanged)`) or confinement fails (`CheckConfinement::SandboxFailed`, or dirty/ignored unsandboxed worktree), `DaemonExecutor::verify_gate` MUST **refuse execution immediately** with `CallOutcome::blocked("verify_gate.pin_broken")` or `CallOutcome::blocked("verify_gate.confinement_failed")` (allowlisted in `protocol.rs`) plus `check_facts.pin_intact = false`. Brain receives the structured refusal fact and emits `AwaitHuman` asking the user to inspect/re-authorize or halt. Pin integrity and confinement are never bypassed at any dial (75, 90, or 100).
 
 ---
 
@@ -816,7 +840,7 @@ Every row from `.claude/scratch/full-mode/hardcoded-audit-2026-12-17.md` (rows *
 - **`kept-as-fact`** — Remains in Desktop as local fact reporting, user control propagation, or unreachable-Brain HTTP transport retry.
 - **`needs-owner-decision`** — Requires explicit owner choice in Lawh (§7).
 
-**Totals:** **44 `moved` · 3 `kept-as-fact` · 2 `needs-owner-decision` = 49 / 49 rows.**
+**Totals:** **46 `moved` · 3 `kept-as-fact` · 0 `needs-owner-decision` = 49 / 49 rows.** (Both Owner Choice #1 and Owner Choice #2 were decided on Lawh on 2026-12-17; see §7.)
 
 ---
 
@@ -841,26 +865,33 @@ Every row from `.claude/scratch/full-mode/hardcoded-audit-2026-12-17.md` (rows *
 
 ---
 
-### Group 2: Triggers & Schedules (Rows 21, 22, 43)
+### Group 2: Triggers & Pull-Driven Hygiene (Rows 21, 22, 43)
 
-- **Protocol changes:** `POST /v1/triggers/fire` (`TriggerKind`, `trigger_fire_id`, `TriggerDecision::{StartRun, AttachExisting, Queued, Deferred, NoOp}`) and `POST /v1/triggers/pending` (`DueTrigger`, `next_poll_ms`).
+- **Protocol changes:** `POST /v1/triggers/fire` (`TriggerKind::{ProjectAdded, ProjectOpened, ProjectRemoved, RepoPulled, IssueQueued, ManualProjectCheck, QueuedWorkReady}`, `PullFacts`, `trigger_fire_id`, `queue_id`, `TriggerDecision::{StartRun, AttachExisting, Queued, Deferred, NoOp}`) and `POST /v1/triggers/pending` (`DueTrigger` for promoted queued work, `next_poll_ms`).
 - **Moves to Brain (Elsa Desktop Cell):**
-  - `BrainCellTriggerService` in `Tamma.ElsaServer` handles `project_added`, `project_opened`, `project_removed`, `issue_queued`, `manual_project_check`, and `scheduled_fire`.
-  - **Desktop-cell scheduler & work queue (`DesktopCellScheduleService`):** Because `TenantScheduledTriggerService` and `ControlPlaneDbContext` are intentionally not registered in Desktop cells (`Program.cs:406-450`), Desktop cells run `DesktopCellScheduleService` against three tables in the cell's own Postgres database:
-    - `desktop_schedules`: keyed by `(tenant_id, seat_id, project_id, workflow_id)` with `cron_expr`, `enabled`, `next_fire_at_utc`.
-    - `desktop_queued_work`: keyed by `queue_id` (UUIDv7) for concurrency-queued triggers (`TriggerDecision::Queued`, Row 38) with `(tenant_id, seat_id, project_id, workflow_id, priority, enqueued_at_utc, status [queued|promoted|claimed|cancelled])`.
-    - `desktop_schedule_fires`: unified pending delivery ledger keyed by `trigger_fire_id` (UUIDv7) carrying `kind` (`scheduled_fire | queued_work`), optional `schedule_id` (`UNIQUE (schedule_id, fire_window_utc)` for at-most-once schedule firing), optional `queue_id` (`UNIQUE (queue_id)` for at-most-once queue promotion), `status` (`pending | claimed | expired | cancelled`), `claimed_by_device_id`, `run_id`.
-    - **Queue promotion when slots free:** Whenever an active run finishes (`Complete`/`Halt`/`Escalate`/`Cancel`), `BrainCellBridgeService` invokes `BrainCellTriggerService.PromoteQueuedWorkAsync(tenant_id, seat_id, project_id)` under an advisory lock to promote the highest-priority `queued` item from `desktop_queued_work` into a `pending` `desktop_schedule_fires` row (`kind = 'queued_work'`).
-    - **Ownership & idempotent delivery:** `POST /v1/triggers/pending` returns only `pending` fires (both `ScheduledFire` and promoted `QueuedWork`) owned by the authenticated `(tenant_id, seat_id)` whose `project_id` is in the device's `project_ids`. Claiming via `POST /v1/triggers/fire { trigger: ScheduledFire | QueuedWorkReady, trigger_fire_id, queue_id? }` atomically transitions `pending` → `claimed` under an advisory lock: concurrent devices get `AttachExisting` / `NoOp("already_claimed")`, and retries by the claiming device replay the same `StartRunResponse`.
-    - `project_removed` disables the `(tenant_id, seat_id, project_id)` schedule and cancels unclaimed `pending` fires and queued items.
-  - Active-run deduplication and `project_opened` cooldown checks run in Brain.
-- **Desktop keeps as fact-reporting:** Emitting `project_added` / `project_opened` / `project_removed` from `ipc/threads.rs` to the Orchestrator, forwarding to `/v1/triggers/fire`, and polling `/v1/triggers/pending` at Brain's `next_poll_ms`.
+  - `BrainCellTriggerService` in `Tamma.ElsaServer` handles `project_added`, `project_opened`, `project_removed`, `repo_pulled`, `issue_queued`, `manual_project_check`, and `queued_work_ready`.
+  - **No weekly hygiene cron schedule (Choice #2 decided 2026-12-17, Lawh: "smarter than weekly, on pull"):** Neither Desktop nor Brain creates a weekly cron schedule for `repo-hygiene`. Instead, ongoing hygiene is driven by **`TriggerKind::RepoPulled`**:
+    - **Relevance filter:** Brain skips silently (`TriggerDecision::NoOp { reason_code: "no_hygiene_relevant_changes" }`) when `commits_received == 0` or none of `ignore_files_changed`, `hygiene_relevant_files_changed`, or `tracked_files_added` is true.
+    - **No overlapping checks:** If a `repo-hygiene` or `new-project` run is already active for `(seat_id, project_id)`, Brain returns `TriggerDecision::AttachExisting` (never starting a second overlapping run).
+    - **Collapse repeated pulls:** Rapid back-to-back pulls within Brain's debounce/coalescing window return `TriggerDecision::NoOp { reason_code: "coalesced" }` or `Deferred { retry_after_ms }`.
+    - **Run & narrate when needed:** When Brain decides a hygiene run is warranted, it returns `TriggerDecision::StartRun` for `repo-hygiene` with a plain-English `NarrationCue`.
+  - **Desktop-cell work queue (`BrainCellTriggerService` + Desktop-cell Postgres, Row 38):** Because `TenantScheduledTriggerService` and `ControlPlaneDbContext` are not registered in Desktop cells (`Program.cs:406-450`), concurrency-queued work (`TriggerDecision::Queued`) uses two cell-local Postgres tables:
+    - `desktop_queued_work`: keyed by `queue_id` (UUIDv7) with `(tenant_id, seat_id, project_id, workflow_id, priority, enqueued_at_utc, status [queued|promoted|claimed|cancelled])`.
+    - `desktop_pending_triggers`: delivery ledger keyed by `trigger_fire_id` (UUIDv7) with `UNIQUE (queue_id)`, `status` (`pending | claimed | expired | cancelled`), `claimed_by_device_id`, `run_id`.
+    - **Queue promotion when slots free:** Whenever an active run finishes (`Complete`/`Halt`/`Escalate`/`Cancel`), `BrainCellBridgeService` invokes `BrainCellTriggerService.PromoteQueuedWorkAsync(tenant_id, seat_id, project_id)` under an advisory lock to promote the highest-priority `queued` item into a `pending` `desktop_pending_triggers` row.
+    - **Ownership & idempotent delivery:** `POST /v1/triggers/pending` returns only `pending` items owned by the authenticated `(tenant_id, seat_id)` whose `project_id` is in the device's `project_ids`. Claiming via `POST /v1/triggers/fire { trigger: QueuedWorkReady, trigger_fire_id, queue_id }` atomically transitions `pending` → `claimed` under an advisory lock: concurrent devices get `AttachExisting` / `NoOp("already_claimed")`, and retries by the claiming device replay the same `StartRunResponse`.
+    - `project_removed` cancels unclaimed `pending` triggers and `desktop_queued_work` items for `(tenant_id, seat_id, project_id)`.
+- **Desktop keeps as fact-reporting:**
+  - Emitting `project_added`, `project_opened`, and `project_removed` from `ipc/threads.rs` to the Orchestrator.
+  - Detecting incoming commits on a project's local branch from pulls (`git pull` or `git fetch` + merge/rebase, by the user, an IDE, or Tamma) via local git ref watching and computing closed `PullFacts` (zero paths/diffs) → `POST /v1/triggers/fire(repo_pulled)`.
+  - Persisting `last_hygiene_head_oid` locally per project (SQLite, never sent to Brain): on `project_opened`, if new commits arrived while Desktop was closed, computing `PullFacts { source: PullSource::OnProjectOpen, ... }` over `last_hygiene_head_oid..HEAD` and firing the same `TriggerKind::RepoPulled` trigger.
+  - Polling `/v1/triggers/pending` at Brain's `next_poll_ms` to claim promoted queued work.
 
 | Row | Sev | Current Desktop Decision | Status | Target Design |
 |---|---|---|---|---|
 | 21 | High | `project.add` directly starts local `repo-hygiene` (`ipc/threads.rs:386`) | **moved** | `project.add` notifies Orchestrator → `POST /v1/triggers/fire(project_added)` → Brain `new-project`. |
-| 22 | High | `project.add` creates local weekly Monday 09:00 UTC schedule (`repo_hygiene.rs:809`) | **moved** | Brain `DesktopCellScheduleService` owns Desktop-cell schedules; `project_removed` disables them. |
-| 43 | Medium | Local hygiene dedup & 10-min `project-opened` cooldown (`repo_hygiene.rs:858`) | **moved** | Brain deduplicates active runs and enforces cooldown via `AttachExisting` / `NoOp`. |
+| 22 | High | `project.add` creates local weekly Monday 09:00 UTC schedule (`repo_hygiene.rs:809`) | **moved** | Decided (2026-12-17, Lawh): Remove weekly cron completely (no Desktop or Brain cron); ongoing hygiene is Brain-decided on `TriggerKind::RepoPulled` (live pulls + offline pulls detected on project open). |
+| 43 | Medium | Local hygiene dedup & 10-min `project-opened` cooldown (`repo_hygiene.rs:858`) | **moved** | Brain deduplicates active runs (`AttachExisting`), collapses rapid pulls, and skips irrelevant pulls (`NoOp`). |
 
 ---
 
@@ -876,7 +907,7 @@ Every row from `.claude/scratch/full-mode/hardcoded-audit-2026-12-17.md` (rows *
     - Row 14: Brain sends `CheckSpec.required`; Desktop reports per-check `CheckResultFact[]`; Brain evaluates pass/fail.
     - Row 39: Brain emits `ExactCall::TrackerAction { action: "close_issue" }` after deciding completion.
   - **Repo-hygiene approval (Row 23):** Driven by Brain's `new-project` / `repo-hygiene` `propose` → `approve` → `apply` flow, with local proposal fingerprinting (§5).
-  - **Local autonomy dial (Rows 15–16 — `needs-owner-decision`):** Open Owner Choice #1 (§7): Option 1 — Brain decides ask-or-run per step (matches Rule 1); Option 2 — Desktop's local dial stays as a tighten-only safety floor.
+  - **Local autonomy dial (Rows 15–16 — `moved`, Owner decision 2026-12-17, Lawh):** Desktop reports `autonomy_dial` as a fact (`ClientStartFacts` and `StepReceipt` if changed mid-run) with **zero local dial check and no local floor** in Full mode. Brain decides ask-or-run for every step (and Orchestrator tool calls in Full mode), emitting `AwaitHuman` whenever confirmation is needed.
 - **Desktop keeps as fact-reporting & execution safety:** Base-commit check pinning (`check_pin::at_commit`), sandbox confinement enforcement (`CheckConfinement`), secret-push refusal (`blocked-secret`), proposal fingerprint verification (`repo_hygiene.rs:446`), measuring `DoneCheckFact[]`/`PreMergeFacts`/`CheckResultFact[]`/`ReviewVerdict`, inventorying `provider_offers`, and wire scrubbing.
 
 | Row | Sev | Current Desktop Decision | Status | Target Design |
@@ -891,8 +922,8 @@ Every row from `.claude/scratch/full-mode/hardcoded-audit-2026-12-17.md` (rows *
 | 12 | High | Private `delivery.verified && approved` flags + local ask (`brain_exec.rs:1091`) | **moved** | Brain tracks verify/review state and emits `AwaitHuman(ActionApproval)`; Desktop reports `checked_tree_matches`. |
 | 13 | High | Desktop computes `review_approved` from reviewer text (`brain_exec.rs:619`) | **moved** | Desktop reports closed factual `ReviewVerdict` (`approved`/`changes_requested`/`needs_discussion`/`rejected`/`unclear`) + `review_issues`; Brain decides approval/routing. |
 | 14 | High | Desktop rule: tests+lint required, build optional (`brain_exec.rs:924`) | **moved** | Brain sends `CheckSpec.required`; Desktop reports per-check `CheckResultFact[]`; Brain evaluates gate. |
-| 15 | High | Local autonomy dial checked before every Brain step (`brain_exec.rs:176`) | **needs-owner-decision** | Owner Choice #1: Brain decides ask-or-run per step (Option 1, matches Rule 1) vs Desktop dial as tighten-only safety floor (Option 2). |
-| 16 | High | Local Orchestrator tool calls checked against local dial (`orc.rs:2387`) | **needs-owner-decision** | Paired with Row 15 (Owner Choice #1). |
+| 15 | High | Local autonomy dial checked before every Brain step (`brain_exec.rs:176`) | **moved** | Decided (2026-12-17, Lawh): Desktop reports `autonomy_dial` as fact with zero local dial check/floor in Full mode; Brain decides ask-or-run per step. |
+| 16 | High | Local Orchestrator tool calls checked against local dial (`orc.rs:2387`) | **moved** | Decided (2026-12-17, Lawh): Paired with Row 15—Desktop reports `autonomy_dial`; Brain governs ask-or-run in Full mode. |
 | 17 | High | Unconfirmed checks turn start into proposal card (`orc.rs:2453`) | **moved** | Removed in Full mode; start goes to Brain with `ProjectCheckFacts`. |
 | 19 | High | Local up-front readiness verdict blocking issue start (`intake.rs:983`) | **moved** | Brain computes readiness from issue + client facts. |
 | 23 | High | Local hygiene "suggested fixes" approval (`repo_hygiene.rs:386`) | **moved** | Brain drives `propose` → `approve` (with Brain insistence for secrets) → `apply` (Desktop checks proposal fingerprint). |
@@ -1180,16 +1211,15 @@ flowchart TD
     HYG_GATE -- No --> REPORT
     HYG_GATE -- Yes --> HYG_SCAN["repo-hygiene step: HygieneAction(Scan)"]
     HYG_SCAN --> HYG_RES{"Hygiene outcome"}
-    HYG_RES -- clean --> SCHED_STEP
+    HYG_RES -- clean --> REPORT
     HYG_RES -- "secret-staged / secret-tracked / gaps-found" --> HYG_PROP["HygieneAction(Propose) -> builds local proposal + fingerprint"]
     HYG_PROP --> HYG_APPROVE["AwaitHuman: Approve fingerprinted proposal (Brain insists if secret)"]
     HYG_APPROVE -- "approved (records approved_fingerprint)" --> HYG_APPLY["HygieneAction(Apply) -> verifies fingerprint still matches"]
     HYG_APPLY -- "outcome: proposal-changed" --> HYG_PROP
-    HYG_APPLY -- applied --> SCHED_STEP
-    HYG_APPROVE -- "declined (confirmed skip)" --> SCHED_STEP
+    HYG_APPLY -- applied --> REPORT
+    HYG_APPROVE -- "declined (confirmed skip)" --> REPORT
 
-    SCHED_STEP["DesktopCellScheduleService: register/offer weekly schedule"] --> REPORT["report: Narrate onboarding summary"]
-    REPORT --> DONE(["Complete"])
+    REPORT["report: Narrate onboarding summary (no weekly schedule)"] --> DONE(["Complete"])
 ```
 
 ### Proposal Fingerprint Invariant & Hygiene Receipt Mapping (`repo_hygiene.rs:446-470`, `protocol.rs:506`, `tamma-brain-protocol/src/repo_hygiene.rs:306-336`, `BrainCellBridgeService.cs:370`, `RepoGitPolicy.cs:113-177`)
@@ -1231,7 +1261,7 @@ Because `protocol.rs:420, 577` strips any `notes` string outside the `receipt_re
 ### Rollout Order & Capability Gate
 
 1. **Phase 1 (`Tam-ma/tamma-brain`):** Protocol v3 DTOs, `PLAINTEXT_VERSION_V5` token extension (`FLAG_EXT_PROTOCOL_V3` + `FLAG_EXT_WAIT_ANSWER_STAYS_LOCAL`), `workflow_id` resolution sealing, preflight `Decision` on `StartRunResponse`, `NextStepResponse.remaining_stages` / `skipped_stage`, `proposal-changed` hygiene outcome, internal-to-public directive mapping, `desktop-work` receipt/privacy rules, and `/v1/triggers/*` + `/v1/workflows/intervene` routes.
-2. **Phase 2 (`Tam-ma/tamma` — `apps/tamma-elsa`):** `BrainCellDtos.cs`, shared `BrainCellProtocolVersion` across bridge + all policies (`DesktopCyclePolicy`, `DesktopCodingPolicy`, `DesktopTriagePolicy`, etc.), `DesktopWorkWorkflow`, `DesktopNewProjectWorkflow`, `BrainCellWorkflowRouter`, `BrainCellTriggerService`, `DesktopCellScheduleService` + `desktop_queued_work` promotion (Desktop-cell Postgres), `RepoGitPolicy` `"proposal-changed"` handling, `InterveneAsync`, and fact-based gate evaluators—gated behind `BrainCellOptions.EnableFullV3`.
+2. **Phase 2 (`Tam-ma/tamma` — `apps/tamma-elsa`):** `BrainCellDtos.cs`, shared `BrainCellProtocolVersion` across bridge + all policies (`DesktopCyclePolicy`, `DesktopCodingPolicy`, `DesktopTriagePolicy`, etc.), `DesktopWorkWorkflow`, `DesktopNewProjectWorkflow`, `BrainCellWorkflowRouter`, `BrainCellTriggerService` (pull-triggered `repo_pulled` hygiene + `desktop_queued_work` / `desktop_pending_triggers` promotion in Desktop-cell Postgres), `RepoGitPolicy` `"proposal-changed"` handling, `InterveneAsync`, and fact-based gate evaluators—gated behind `BrainCellOptions.EnableFullV3`.
 3. **Phase 3 (`Tam-ma/tamma-desktop`):** Mirror v3 DTOs, update `client.rs:827`, `driver.rs:671`, and `projection.ts:1399` (`brainWaitId`), wire narration envelope / multi-run targeting / Stop / Intervene / interruption events, implement separated test-command selection & explicit broken-pin/confinement refusal, remove hardcoded Full-mode flow logic, and enable `capabilities::FULL_V3` once end-to-end verification passes.
 
 ### Mandatory 3-Repo End-to-End Integration Test
@@ -1248,13 +1278,10 @@ Before enabling `capabilities::FULL_V3` by default, a live 3-repo integration te
 
 ---
 
-## 7. Open Owner Choices (For Lawh Approval Before Code)
+## 7. Owner Decisions (Lawh)
 
-After applying Owner Rule 1 (which settles completion/delivery verdicts for Rows 10–14 and removes Desktop recovery/auto-restart for Row 24), **two genuine owner choices** remain for Lawh approval:
-
-1. **Local autonomy dial (Audit Rows 15–16):** Should Brain decide ask-or-run for every step (matching Rule 1 with zero exceptions), or should Desktop's local autonomy dial remain as a tighten-only machine-level safety floor?
-   - **Option 1 (Matches Rule 1):** **Brain decides ask-or-run per step.** Desktop reports `autonomy_dial` (and policy summary) in `ClientStartFacts`; Brain computes ask vs. run for every step and emits `AwaitHuman` whenever confirmation is needed, with zero local dial checks in Full mode.
-   - **Option 2 (Machine safety floor exception):** **Desktop keeps the local autonomy dial as a tighten-only safety floor.** Brain sends `StepApprovalPolicy`, and Desktop's Action Catalog + local dial may escalate `run → ask/deny` (reporting `ActionOutcome`), never loosening Brain's `AlwaysAsk`.
-2. **Weekly `repo-hygiene` schedule activation in `new-project` (Audit Row 22):** When `new-project` finishes onboarding a git repository, should Brain enable the weekly schedule automatically or ask first?
-   - **Option 1 (Recommended):** **Auto-enable in Brain's `DesktopCellScheduleService` and narrate** in the onboarding summary (user can pause/disable anytime in chat or settings).
-   - **Option 2:** **Ask the user to opt in** via `AwaitHuman` at the end of `new-project` before creating the weekly schedule.
+1. **Local autonomy dial (Audit Rows 15–16) — DECIDED (Owner, 2026-12-17, Lawh): Brain decides ask-or-run per step.**
+   - Desktop only reports the user's `autonomy_dial` setting (`ClientStartFacts.autonomy_dial`, plus `StepReceipt.autonomy_dial` if changed mid-run). There is **no local floor and no local dial check in Full mode** (Desktop enforces only hard execution-safety limits: sandbox confinement, pin integrity, and secret-push refusal). Brain computes ask vs. run for every step and emits `AwaitHuman` whenever confirmation is needed.
+2. **Ongoing `repo-hygiene` trigger (Audit Row 22) — DECIDED (Owner, 2026-12-17, Lawh: "smarter than weekly, on pull"):**
+   - Remove the weekly `repo-hygiene` cron schedule completely (no Desktop cron, no Brain cron, and no "enable weekly checks?" prompt during `new-project`).
+   - Instead, ongoing `repo-hygiene` is triggered by pulls (`TriggerKind::RepoPulled` with closed `PullFacts`: `source`, `commits_received`, `files_changed`, `ignore_files_changed`, `hygiene_relevant_files_changed`, `tracked_files_added` — zero paths) whenever the local branch receives new commits from a pull (user, IDE, or Tamma) OR on project open when commits arrived while Desktop was closed. Brain decides whether a hygiene run is needed (skipping irrelevant pulls, collapsing rapid pulls, never overlapping an active check) and narrates it whenever it runs.

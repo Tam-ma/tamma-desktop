@@ -1,6 +1,6 @@
 # Full Mode: Brain-Driven Flows — Product Specification
 
-**Status:** Draft (pending owner decisions in Lawh)  
+**Status:** Ready for implementation (Owner choices #1 and #2 decided in Lawh on 2026-12-17)  
 **Date:** 2026-12-17  
 **Repos:** `Tam-ma/tamma-desktop` (Desktop), `Tam-ma/tamma` (`apps/tamma-elsa`, Brain/Elsa), `Tam-ma/tamma-brain` (Brain gateway & protocol)  
 **Companion docs:** [Architecture](../architecture/FULL-MODE-BRAIN-DRIVEN.md) · [Epic D14 Stories](../stories/epic-D14/README.md) · [Repo Hygiene Contract](REPO-HYGIENE-CONTRACT.md)
@@ -89,7 +89,7 @@ Whenever the user **stops**, **cancels**, or **skips** a flow or an individual s
 - **What was left undone** (remaining steps and any preserved local state, such as an unpushed branch or unresolved hygiene gaps).
 
 Later—for example, on the **next chat message** in that project or before the **next flow starts**—the Orchestrator checks for open unresolved interruption events and asks the user in plain English whether to **continue** or **leave it**:
-> Earlier you stopped **New project check** before **Repository hygiene** (reason: *"in a hurry before standup"*). Remaining: repository hygiene scan and weekly schedule setup. Would you like to **continue where it left off**, or **leave it undone**?
+> Earlier you stopped **New project check** before **Repository hygiene** (reason: *"in a hurry before standup"*). Remaining: repository hygiene scan and onboarding summary. Would you like to **continue where it left off**, or **leave it undone**?
 
 Rules for follow-up:
 - **Never resumes on its own.** Tamma must never automatically restart or resume a stopped, cancelled, or skipped flow or step without explicit user confirmation.
@@ -136,12 +136,13 @@ Adding a project to Tamma Desktop no longer kicks off a hardcoded local `repo-hy
 | **Project type: Code / Monorepo** | Runs test & lint command selection following §6. | Auto-selects an unambiguous base-pinned manifest command with narration, or asks if missing/ambiguous. |
 | **Project type: Docs-only / Config-only** | Skips test-command setup entirely; narrates why. | *"This looks like a docs-only repository, so I'm skipping test-command setup."* |
 | **Repository hygiene (`repo-hygiene` step)** | Runs inside `new-project` for git projects: scans for staged/tracked secrets, generated artifacts, and local files missing from `.gitignore`. Any fix—including secret fixes—generates a fingerprinted proposal, asks via **Insist, never force** (§4) when secrets are detected, and applies only if the approved fingerprint still matches on disk. | *"Running repository hygiene check..."* → reports clean, proposes `.gitignore`/untrack fixes, or insists on addressing tracked/staged secrets. |
-| **Recurring hygiene schedule** | Managed by Brain's Desktop-cell scheduler (not Desktop). Registered/activated by Brain policy (or user opt-in — see Open Choices in Architecture §7) and automatically paused if the project is removed. | *"Setup complete. Weekly hygiene checks are scheduled"* (or *"enable weekly checks?"* per owner choice). |
+| **Ongoing hygiene (on pull)** | No weekly cron or recurring schedule prompt. Ongoing `repo-hygiene` is triggered only when new commits arrive on the project's local branch from a pull (see §5.2). | No weekly-schedule prompt; onboarding finishes cleanly with the summary. |
 
-### 5.2 Re-running or Removing a Project
+### 5.2 Pull-Triggered Hygiene, Project Open, and Project Removal
 
-- **Opening a project** fires a `project_opened` trigger to Brain; Brain decides whether any check is due (no hardcoded 10-minute cooldown in Desktop).
-- **Removing a project** fires a `project_removed` trigger to Brain; Brain disables any server-owned schedules and cancels unclaimed pending fires for that project.
+- **On pull (live):** Whenever a project's local branch receives new commits from a pull (`git pull` or `git fetch` + merge/rebase—whether run by the user, an IDE, or Tamma), Desktop sends a fact-only `repo_pulled` trigger to Brain (counts and closed booleans only, such as commits received and whether tracked or ignore-relevant files changed; never paths or diffs). Brain decides whether a `repo-hygiene` run is needed—skipping silently when nothing hygiene-relevant changed, collapsing rapid repeated pulls, and never overlapping an already-running check—and narrates the check in chat whenever it runs.
+- **Pulls while the app was closed (on project open):** When the user opens a project, Desktop checks whether new commits arrived on the local branch since the last checked commit. If so, it fires the same fact-only `repo_pulled` trigger so Brain evaluates those incoming commits the exact same way; otherwise `project_opened` fires with no unnecessary check.
+- **Removing a project** fires a `project_removed` trigger to Brain; Brain cancels any pending queued work for that project.
 - **Manual check** (e.g., user says *"Run a project check"* or *"Check repo hygiene"*) starts Brain's flow directly through the Orchestrator with full narration.
 
 ---
@@ -162,10 +163,10 @@ Which command checks this project?
 
 May Tamma execute the selected test command without asking?
 - `test.run` is **level 30** in the Action Catalog (default autonomy dial is **75**).
-- A **safely discovered, base-commit-pinned manifest command** (read from tracked manifests at `resolved_base_oid`—never from agent-edited working-tree files, symlinks, or repo overrides—and matching a known test runner) is eligible for `test.run` (level 30) **only while confinement holds** (verified sandbox, or on an unsandboxed host only while the worktree matches the base commit).
-- **At dial ≥ 30 (including default 75):** An eligible `test.run` runs automatically with narration—no confirmation card, no `always_escalate: true`.
-- **At dial < 30 (e.g., dial 25):** Authorization asks the user per the autonomy policy (see Open Choice #1).
-- **If confinement fails or the pin breaks:** The check is **refused immediately** (or requires explicit human re-authorization immune to every dial level)—it never falls back to normal shell dial scoring (which could otherwise auto-run in a sandbox or at dial ≥ 90). Confinement and pin integrity are never bypassed.
+- Desktop reports the user's autonomy dial setting to Brain and performs **no local dial check and enforces no local dial floor** in Full mode (Owner decision, 2026-12-17, Lawh). **Brain** compares `test.run` (level 30) against the user's reported dial:
+  - **At dial ≥ 30 (including default 75):** Brain authorizes direct execution with narration—no confirmation card, no `always_escalate: true`.
+  - **At dial < 30 (e.g., dial 25):** Brain emits `AwaitHuman` asking the user before executing the check.
+- **Desktop execution safety (pin integrity & confinement):** A safely discovered, base-commit-pinned manifest command (read from tracked manifests at `resolved_base_oid`—never from agent-edited working-tree files, symlinks, or repo overrides—and matching a known test runner) executes **only while confinement holds** (verified sandbox, or on an unsandboxed host only while the worktree matches the base commit). If confinement fails or the pin breaks, Desktop **refuses immediately** and reports the refusal fact to Brain—confinement and pin integrity are never bypassed at any dial.
 
 Lint commands follow the exact same separation: unambiguous base-pinned manifest lint commands are eligible for level 30 inside confinement; missing or ambiguous lint commands follow Brain's policy without blocking unrelated work.
 
@@ -178,8 +179,8 @@ Lint commands follow the exact same separation: unambiguous base-pinned manifest
 3. **AC-3 · Stop works at any step.** Triggering Stop during a running or paused step cancels the run's execution token, cleanly tears down active local execution, cancels the Brain run (`POST /v1/workflows/cancel`), narrates the clean stop, and never auto-restarts.
 4. **AC-4 · Intervene steers active runs.** Sending an intervention while a flow is active reaches Brain (`POST /v1/workflows/intervene`), adjusts or skips/replans the flow without discarding prior state, and narrates the change in chat.
 5. **AC-5 · Insist, never force (Brain-driven).** When a user declines an important wait, Desktop reports the decline to Brain; Brain decides whether to insist by sending a follow-up `AwaitHuman` prompt explaining the risk, and advances cleanly once the user confirms they want to skip—never forcing or hardcoding a pushback counter in Desktop.
-6. **AC-6 · `new-project` flow on project add.** Adding a project triggers the Orchestrator, which fires `project_added` to Brain and runs `new-project`. All branches (empty, non-git, git without remote, git with remote, code/monorepo, docs-only) execute correctly with `repo-hygiene` (including fingerprinted proposal approval before applying secret or gap fixes) as a step and zero Desktop-created schedules.
-7. **AC-7 · Separated test-command selection and level-30 authorization.** `test_command.rs` has no `always_escalate: true`. At dial 75, an unambiguous base-commit-pinned manifest test command executes automatically inside confinement as `test.run` (level 30) with narration and no confirmation card. Missing commands, ambiguous candidates, broken pins, failed confinement, or dial < 30 ask appropriately.
+6. **AC-6 · `new-project` flow on project add & pull-triggered ongoing hygiene.** Adding a project triggers the Orchestrator, which fires `project_added` to Brain and runs `new-project`. All branches (empty, non-git, git without remote, git with remote, code/monorepo, docs-only) execute correctly with `repo-hygiene` (including fingerprinted proposal approval before applying secret or gap fixes) as a step and zero cron schedules in Desktop or Brain. Ongoing hygiene is triggered by `repo_pulled` (live pulls by user, IDE, or Tamma, and offline pulls detected on project open), with Brain skipping irrelevant pulls, collapsing rapid pulls, never overlapping an active check, and narrating when it runs.
+7. **AC-7 · Separated test-command selection and Brain-decided level-30 authorization.** `test_command.rs` has no `always_escalate: true`. Desktop reports the user's autonomy dial setting with zero local dial check in Full mode; Brain authorizes an unambiguous base-commit-pinned manifest test command directly (`test.run`, level 30) when dial ≥ 30 (including default 75) and emits `AwaitHuman` when dial < 30, missing, or ambiguous. Desktop enforces pin integrity and confinement unconditionally, refusing broken pins or failed confinement regardless of dial.
 8. **AC-8 · Brain-owned retries, timeouts, recovery, and completion/delivery verdicts.** Desktop honours `StepDirective.max_retries`, `timeout_ms`, `poll_interval_ms`, and `AwaitHumanDirective.expires_at_ms` from Brain; Desktop performs transport-only HTTP retries when Brain is unreachable and never auto-restarts lost/failed runs on its own; Brain makes all completion, review, verification, and delivery verdicts from Desktop's reported facts.
 9. **AC-9 · Privacy boundary intact.** No source code, file paths, file names, raw diffs, or secret values are added to any wire request or receipt sent to Brain. All new fact structures use closed enums, booleans, counts, or SHA-256 digests.
 10. **AC-10 · No regression to Lite or Local modes.** Free seats (`Engine::Lite`), paid seats explicitly selecting Lite, and offline Local-only workflows continue working without breaking changes.

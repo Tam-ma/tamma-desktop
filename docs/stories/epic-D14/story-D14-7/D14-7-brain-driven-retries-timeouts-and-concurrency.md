@@ -1,20 +1,14 @@
-# Story D14-7: Brain-Driven Retries, Timeouts, Concurrency, Dial & 3-Repo E2E
+# Story D14-7: Brain-Driven Retries, Timeouts, Concurrency, Ask-or-Run & 3-Repo E2E
 
 **Status:** drafted · **Priority:** P0 · **Audit Rows:** 15, 16, 24, 26, 27, 28, 29, 30, 31, 38, 45 · **Est. Effort:** 6–8 days
 
 ## User Story
 
 As a **Full-mode user running long or concurrent workflows**,  
-I want Brain to own step retries, command timeouts, wait deadlines, polling cadence, run recovery, and issue concurrency—while Desktop performs only HTTP transport retries when Brain is unreachable, implements the owner's autonomy-dial ruling, and enables `full_v3` only after a real 3-repo integration test passes,  
-So that Full-mode execution has zero hidden Desktop flow loops and is verified end to end across Desktop, Gateway, and Elsa.
+I want Brain to own step retries, command timeouts, wait deadlines, polling cadence, run recovery, issue concurrency, and ask-or-run per step (using my reported autonomy dial setting with zero local dial checks in Full mode)—while Desktop performs only HTTP transport retries when Brain is unreachable and enables `full_v3` only after a real 3-repo integration test passes,  
+So that Full-mode execution has zero hidden Desktop flow loops or local dial overrides and is verified end to end across Desktop, Gateway, and Elsa.
 
 ## Scope
-
-> **Owner Choice Dependency (#1, Rows 15–16 — Local Autonomy Dial):**
-> - **Option 1 (Matches Rule 1):** Brain decides ask-or-run for every step from `ClientStartFacts.autonomy_dial` and emits `AwaitHuman` whenever confirmation is needed; Desktop removes local dial checks on Brain steps and Orchestrator tool calls in Full mode (keeping only hard execution-safety limits: sandbox confinement and secret-push refusal).
-> - **Option 2 (Machine safety floor exception):** Desktop keeps the local autonomy dial + Action Catalog as a tighten-only safety floor that can escalate `run → ask/deny` (reporting `ActionOutcome`), never loosening Brain's `AlwaysAsk`.
->
-> Implementation wires whichever option the owner approves in Lawh.
 
 ### Brain / Elsa (`Tam-ma/tamma` — `apps/tamma-elsa`)
 - **Per-step retry, timeout, and poll budgets (`DesktopCyclePolicy.cs`, `DesktopDebugPolicy.cs`, `DesktopCodingPolicy.cs`, `DesktopNewProjectPolicy.cs`):**
@@ -23,9 +17,9 @@ So that Full-mode execution has zero hidden Desktop flow loops and is verified e
   - Evaluate `StepReceipt.timed_out`, `interrupted`, and `attempts_used` in workflow retry/escalation branches.
 - **Seat-level concurrency & queued work promotion (`BrainCellTriggerService.cs` — Row 38):**
   - Enforce per-project and per-seat concurrency limits and issue queue ordering server-side using `desktop_queued_work` in the Desktop cell DB; return `TriggerDecision::Queued` / `Deferred` when full.
-  - When an active run finishes (`Complete`/`Halt`/`Escalate`/`Cancel`), promote the next queued item from `desktop_queued_work` into a `pending` `desktop_schedule_fires` row (`kind = 'queued_work'`, carrying `queue_id` + `trigger_fire_id`) so Desktop receives it via `POST /v1/triggers/pending` (`PendingTriggerKind::QueuedWork`) and claims it idempotently via `POST /v1/triggers/fire { trigger: QueuedWorkReady, trigger_fire_id, queue_id }`.
-- **Step approval policy (`StepDirective.approval_policy` — Rows 15–16):**
-  - Emit `StepApprovalPolicy { mode, action_id, action_level }` (and `AwaitHuman` directly under Option 1).
+  - When an active run finishes (`Complete`/`Halt`/`Escalate`/`Cancel`), promote the next queued item from `desktop_queued_work` into a `pending` `desktop_pending_triggers` row (`kind = 'queued_work'`, carrying `queue_id` + `trigger_fire_id`) so Desktop receives it via `POST /v1/triggers/pending` (`PendingTriggerKind::QueuedWork`) and claims it idempotently via `POST /v1/triggers/fire { trigger: QueuedWorkReady, trigger_fire_id, queue_id }`.
+- **Brain-decided ask-or-run per step (`StepDirective.approval_policy` — Rows 15–16, Owner decision 2026-12-17, Lawh):**
+  - Read `ClientStartFacts.autonomy_dial` (and `StepReceipt.autonomy_dial` if the user changes the dial mid-run) and decide ask-or-run for every step (and Full-mode Orchestrator tool calls): emit `AwaitHuman` before any step that needs user confirmation, and emit `StepApprovalMode::Auto` on steps that run without asking.
 - **Rollout gate:** Enable `BrainCellOptions.EnableFullV3` once D14-1..D14-7 pass the 3-repo integration suite.
 
 ### Desktop (`Tam-ma/tamma-desktop`) & Gateway (`Tam-ma/tamma-brain`)
@@ -37,21 +31,21 @@ So that Full-mode execution has zero hidden Desktop flow loops and is verified e
   - Honour `AwaitHumanDirective.expires_at_ms` (`driver.rs:1108`, Row 27: `0` = explicit no deadline; non-zero = countdown + expiry poll) and `poll_interval_ms`; delete the 250 ms polling loop in `drive_cloud` (`engine.rs:7199`, Row 45).
 - **Concurrency delegation (`crates/tamma-workflows/src/intake.rs` — Row 38):**
   - Remove local `2 per project / 4 total` and oldest-first limits in Full mode; forward queued issues to Brain via `/v1/triggers/fire(issue_queued)`, narrate `TriggerDecision::Queued` / `Deferred`, and claim promoted `PendingTriggerKind::QueuedWork` items returned by `/v1/triggers/pending` via `POST /v1/triggers/fire(queued_work_ready)`.
-- **Autonomy dial wiring (`brain_exec.rs:176`, `orc.rs:2387` — Rows 15–16):**
-  - Implement Owner Choice #1 (Option 1: Brain-decided ask-or-run per step; or Option 2: Desktop tighten-only safety floor reporting `ActionOutcome`).
+- **Remove local autonomy dial checks in Full mode (`brain_exec.rs:176`, `orc.rs:2387` — Rows 15–16):**
+  - Report `autonomy_dial` in `ClientStartFacts` (and `StepReceipt.autonomy_dial` when changed mid-run) with **zero local dial check and no local floor** on Brain steps or Full-mode Orchestrator tool calls. Keep only hard execution-safety limits (sandbox confinement, pin integrity, secret-push refusal) reported as structured refusal receipts.
 - **Capability gate activation & 3-repo E2E harness:**
   - Flip Desktop's `capabilities::FULL_V3` flag on for Full mode once the 3-repo E2E test passes.
 
 ## Architectural Context
 
-Follow [Architecture §3 Group 5](../../../architecture/FULL-MODE-BRAIN-DRIVEN.md#group-5-retries-timeouts-polling--concurrency-rows-2431-38-45), [§6 Rollout & 3-Repo Integration Test](../../../architecture/FULL-MODE-BRAIN-DRIVEN.md#6-cross-repo-rollout-capability-gate--3-repo-integration-test), and [§7 Open Owner Choices](../../../architecture/FULL-MODE-BRAIN-DRIVEN.md#7-open-owner-choices-for-lawh-approval-before-code).
+Follow [Architecture §3 Group 5](../../../architecture/FULL-MODE-BRAIN-DRIVEN.md#group-5-retries-timeouts-polling--concurrency-rows-2431-38-45), [§6 Rollout & 3-Repo Integration Test](../../../architecture/FULL-MODE-BRAIN-DRIVEN.md#6-cross-repo-rollout-capability-gate--3-repo-integration-test), and [§7 Owner Decisions](../../../architecture/FULL-MODE-BRAIN-DRIVEN.md#7-owner-decisions-lawh).
 
 ## Acceptance Criteria
 
 1. **D14-7.AC1 · Zero Desktop auto-restart; transport vs. workflow retry separated (Rows 24, 26, 29).** A `Halt`, `Failed`, or `BRAIN.UNKNOWN_INSTANCE` response starts **0** new Brain runs from Desktop and surfaces the verbatim code in chat. Unreachable-Brain HTTP `503`/`429` responses retry at the transport layer honouring `retry_after_ms` with the same `client_request_id`.
 2. **D14-7.AC2 · Brain controls retries, resumes, timeouts, wait expiry, and polling (Rows 27, 28, 30, 31, 45).** Setting `timeout_ms: 500` times out a `VerifyGate` check and reports `timed_out: true`; `max_retries: 2` retries twice and reports `attempts_used: 3`; `expires_at_ms == 0` stays open indefinitely while a timed wait closes on expiry; zero 250 ms wrapper polling loop exists in Full mode.
 3. **D14-7.AC3 · Brain owns issue concurrency, ordering & queued-work dispatch (Row 38).** Submitting 5 issues in Full mode forwards all 5 to Brain without Desktop dropping or reordering them locally; `TriggerDecision::Queued` is narrated cleanly; when an active run finishes, Brain promotes the next queued item onto `/v1/triggers/pending` (`PendingTriggerKind::QueuedWork`) and Desktop claims and starts it idempotently via `/v1/triggers/fire(queued_work_ready)`.
-4. **D14-7.AC4 · Owner Choice #1 enforced (Rows 15–16).** Under Option 1, Desktop executes Brain's per-step ask-or-run policy with zero local dial checks (keeping only execution-safety confinement & secret-push refusal); under Option 2, property tests prove Desktop's local dial never loosens Brain's `AlwaysAsk`.
+4. **D14-7.AC4 · Brain decides ask-or-run per step with zero local dial check (Rows 15–16).** Desktop reports `autonomy_dial` in `ClientStartFacts` (and `StepReceipt.autonomy_dial` on mid-run change) and performs zero local dial check or local floor enforcement in Full mode; Brain emits `AwaitHuman` whenever confirmation is needed for the reported dial and `StepApprovalMode::Auto` otherwise, while Desktop still enforces hard execution safety (confinement, pin integrity, secret-push refusal).
 5. **D14-7.AC5 · Real 3-repo integration test passes before enabling `full_v3`.** Desktop `RemoteRunDriver` + `tamma-brain-server` + `Tamma.ElsaServer` Desktop cell pass: routed start (`auto` → resolved `workflow_id`, v5 token) → receipt → identical replay (cached 200) → conflicting receipt (409 `Conflict`) → `AwaitHuman` wait → stale cursor (`StaleStep`) → mid-run `/v1/workflows/intervene` → completion, and all 11 spec ACs (`AC-1`–`AC-11`) pass with Lite and Local suites green.
 
 ## Tests
@@ -65,11 +59,10 @@ Follow [Architecture §3 Group 5](../../../architecture/FULL-MODE-BRAIN-DRIVEN.m
     5. **Stale cursor (`routes.rs:685-690`):** After advancing the run's high-water mark (e.g., to `step_seq >= 2` or past a wait/respond), submit an **uncached** `step_seq` below `high_water` (e.g., `step_seq = 0`, yielding `IdemOutcome::Miss`) → assert it reaches `high_water >= req.step_seq`, returns `StaleStep`, and leaves Elsa state unchanged.
     6. Answer wait via `/v1/workflows/respond` (asserting v5 `FLAG_EXT_PROTOCOL_V3` preserved, `FLAG_EXT_WAIT_ANSWER_STAYS_LOCAL` enforced, and `NextStepResponse.remaining_stages` populated on decline/skip), then call `/v1/workflows/intervene` (`SkipStep`) → assert adapted directive, `remaining_stages`, and `FLOW.INTERRUPTION.RECORDED`.
     7. Submit final `DoneFacts` receipt → assert `Decision::Complete` ends the run cleanly with full `projection.ts` chat narration envelope.
-- **Elsa tests:** `BrainCellConcurrencyTests` (`Queued`/`Deferred` + `desktop_queued_work` promotion into `/v1/triggers/pending` `QueuedWork` + idempotent claim when an active run completes), `BrainCellStepBudgetTests` (timeout/interrupted/retry receipts), `BrainCellWaitExpiryTests`.
-- **Desktop tests:** `driver.rs` transport-only retry (`503`/`429`/`retry_after_ms`), `max_retries`, `timeout_ms`, `expires_at_ms`, `poll_interval_ms`; `engine.rs` / `brain_exec.rs` asserting 0 auto-restarts on `UNKNOWN_INSTANCE`/`Halt`/`Failed`; `intake.rs` concurrency delegation; autonomy-dial tests matching Owner Choice #1.
+- **Elsa tests:** `BrainCellConcurrencyTests` (`Queued`/`Deferred` + `desktop_queued_work` promotion into `desktop_pending_triggers` / `/v1/triggers/pending` `QueuedWork` + idempotent claim when an active run completes), `BrainCellStepBudgetTests` (timeout/interrupted/retry receipts), `BrainCellWaitExpiryTests`, and `BrainCellAskOrRunTests` verifying ask-or-run changes cleanly when `autonomy_dial` is reported at start or updated mid-run.
+- **Desktop tests:** `driver.rs` transport-only retry (`503`/`429`/`retry_after_ms`), `max_retries`, `timeout_ms`, `expires_at_ms`, `poll_interval_ms`; `engine.rs` / `brain_exec.rs` asserting 0 auto-restarts on `UNKNOWN_INSTANCE`/`Halt`/`Failed` and 0 local dial checks on Full-mode Brain steps / Orchestrator tool calls (while execution-safety refusals still hold); `intake.rs` concurrency delegation.
 
 ## Dependencies
 
 - [D14-5](../story-D14-5/D14-5-brain-driven-new-project-flow-and-triggers.md)
 - [D14-6](../story-D14-6/D14-6-typed-step-execution-checks-and-delivery-facts.md)
-- **Owner Choice:** #1 (Rows 15–16: Brain decides ask-or-run per step vs. Desktop dial as tighten-only safety floor).
