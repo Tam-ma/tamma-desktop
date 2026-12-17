@@ -398,6 +398,11 @@ async fn held_edit_preserves_matrix_action_and_strictest_level_across_targets() 
         suggestions: None,
         tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
     };
+    // Warm up one-time lazy statics (matrix/command-map TOML parse) before calling the 100 ms
+    // deadline-enforced rules path so cold process init under parallel test load doesn't trip 100 ms.
+    let _ = handler
+        .policy
+        .classify("", "", handler.scope.as_deref(), &src_req);
     let (dec_src, _) = handler.decide_outside_allowlist(&src_req, &violation, &ApprovalGate::new());
     assert!(
         dec_src.is_allow(),
@@ -785,5 +790,235 @@ async fn driver_to_decision_on_15k_file_repo_stays_under_100ms_from_gate_entry()
             ms <= 100,
             "recorded decisionMs={ms} exceeded 100 ms on 15k-file fixture: {ev}"
         );
+    }
+}
+
+/// R3-4: Under SQLite write contention (>100 ms), a held `Read` that would normally auto-approve
+/// at dial 75 MUST NEVER auto-approve after its 100 ms gate deadline expires (it denies fail-closed
+/// when no inbox is attached and records `deadlineExceeded: true`), while a hard refusal (`Read .env`)
+/// still refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_tool_call_expired_deadline_never_auto_approves_under_sqlite_contention() {
+    use std::sync::Barrier;
+    use tamma_providers::driver::{ApprovalDecision, ApprovalRequest, TurnExecutionContext};
+    use tamma_providers::tool_actions::ToolSet;
+    use tamma_providers::tool_allowlist;
+
+    let w = world().await;
+    w.wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+
+    let repo = tempfile::tempdir().unwrap();
+    let repo_root = tamma_core::paths::canonicalize(repo.path()).unwrap();
+    let readme = repo_root.join("README.md");
+    let env_file = repo_root.join(".env");
+    std::fs::write(&readme, "hello\n").unwrap();
+    std::fs::write(&env_file, "SECRET=1\n").unwrap();
+
+    let handler = Arc::new(BrainStepApprovals {
+        step: "plan".into(),
+        role: Role::Planner,
+        in_worktree: false,
+        workflows: Arc::downgrade(&w.wf),
+        workflow: None,
+        policy: tamma_providers::approvals::ReadPolicy {
+            dial: 75,
+            worktree_edits: false,
+            ..Default::default()
+        },
+        scope: Some(repo_root.clone()),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+    });
+    let exec = TurnExecutionContext::default().with_approvals(handler);
+    let empty_allowlist: Vec<String> = Vec::new();
+
+    // Hold a 160 ms SQLite write lock so the rules tx commits past the 100 ms gate deadline.
+    let db_path = w.workflows_db.clone();
+    let lock_acquired = Arc::new(Barrier::new(2));
+    let lock_acq_c = Arc::clone(&lock_acquired);
+    let locker = std::thread::spawn(move || {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        lock_acq_c.wait();
+        std::thread::sleep(std::time::Duration::from_millis(160));
+        conn.execute_batch("ROLLBACK;").unwrap();
+    });
+    lock_acquired.wait();
+
+    let read_req = ApprovalRequest {
+        request_id: "r-contended-read".into(),
+        tool_name: "Read".into(),
+        input: json!({"file_path": readme.to_string_lossy()}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(ToolSet::Claude),
+    };
+    let dec = tool_allowlist::decide(&exec, Some(&empty_allowlist), Some(&repo_root), &read_req);
+    locker.join().unwrap();
+
+    assert!(
+        matches!(dec, ApprovalDecision::Deny { .. }),
+        "contended held Read past 100 ms deadline MUST NOT auto-approve: {dec:?}"
+    );
+    let audits = held_audit_payloads(&w);
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    assert_eq!(audits[0]["actionKey"], "fs.read");
+    assert_eq!(audits[0]["outcome"], "escalate");
+    assert_eq!(audits[0]["deadlineExceeded"], true);
+
+    // Hard refusal (`Read .env`) still wins even under 160 ms SQLite write contention.
+    let db_path2 = w.workflows_db.clone();
+    let lock_acquired2 = Arc::new(Barrier::new(2));
+    let lock_acq2_c = Arc::clone(&lock_acquired2);
+    let locker2 = std::thread::spawn(move || {
+        let conn = rusqlite::Connection::open(&db_path2).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        lock_acq2_c.wait();
+        std::thread::sleep(std::time::Duration::from_millis(160));
+        conn.execute_batch("ROLLBACK;").unwrap();
+    });
+    lock_acquired2.wait();
+
+    let env_req = ApprovalRequest {
+        request_id: "r-contended-secret".into(),
+        tool_name: "Read".into(),
+        input: json!({"file_path": env_file.to_string_lossy()}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(ToolSet::Claude),
+    };
+    let env_dec = tool_allowlist::decide(&exec, Some(&empty_allowlist), Some(&repo_root), &env_req);
+    locker2.join().unwrap();
+    assert!(
+        matches!(env_dec, ApprovalDecision::Deny { ref reason } if reason.to_ascii_lowercase().contains("secret")),
+        "hard refusal must still win after deadline expiry: {env_dec:?}"
+    );
+}
+
+/// R3-4: On a fully tracked 15,000-file git repository with a pinned `cargo test` check
+/// (`ProjectChecks::live`), driver-to-decision for BOTH `Role::Planner` and unsandboxed
+/// `Role::Tester` stays <= 100 ms (no unbounded 460-520 ms synchronous checkout verification).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn driver_to_decision_on_tracked_15k_repo_with_pinned_cargo_check_stays_under_100ms() {
+    use std::time::Instant;
+    use tamma_providers::driver::{ApprovalRequest, TurnExecutionContext};
+    use tamma_providers::project_checks::ProjectChecks;
+    use tamma_providers::tool_actions::ToolSet;
+    use tamma_providers::tool_allowlist;
+
+    let w = world().await;
+    w.wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+
+    let repo = tempfile::tempdir().unwrap();
+    let repo_root = tamma_core::paths::canonicalize(repo.path()).unwrap();
+    std::fs::write(
+        repo_root.join("Cargo.toml"),
+        "[package]\nname = \"big\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo_root.join("src")).unwrap();
+    std::fs::write(repo_root.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    for dir_idx in 0..150 {
+        let dir = repo_root.join(format!("packages/pkg_{dir_idx:03}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f_idx in 0..100 {
+            std::fs::write(
+                dir.join(format!("m_{f_idx:03}.rs")),
+                "pub const X: u8 = 1;\n",
+            )
+            .unwrap();
+        }
+    }
+    let git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_root)
+            .env("GIT_AUTHOR_NAME", "Tamma Test")
+            .env("GIT_AUTHOR_EMAIL", "test@tamma.local")
+            .env("GIT_COMMITTER_NAME", "Tamma Test")
+            .env("GIT_COMMITTER_EMAIL", "test@tamma.local")
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?} failed: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "track 15k files"]);
+    let head = git(&["rev-parse", "HEAD"]);
+
+    let mut pin = ProjectChecks::live(&repo_root, true).expect("project checks pin");
+    pin.base_oid = Some(head);
+    let read_only = tools(&["Read", "Grep", "Glob"]);
+
+    for (role, step) in [(Role::Planner, "plan"), (Role::Tester, "verify")] {
+        let handler = Arc::new(BrainStepApprovals {
+            step: step.into(),
+            role,
+            in_worktree: false,
+            workflows: Arc::downgrade(&w.wf),
+            workflow: None,
+            policy: tamma_providers::approvals::ReadPolicy {
+                dial: 75,
+                worktree_edits: false,
+                commands: vec![vec!["cargo".into(), "test".into()]],
+                project_checks: Some(pin.clone()),
+                ..Default::default()
+            },
+            scope: Some(repo_root.clone()),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            confined_turn: Arc::new(tamma_providers::sandbox::TurnSandboxController::new()),
+        });
+        let exec = TurnExecutionContext::default().with_approvals(handler);
+
+        let requests = [
+            (
+                "rg_and_cargo_test",
+                ApprovalRequest {
+                    request_id: format!("r-pin-rg-{step}"),
+                    tool_name: "shell".into(),
+                    input: json!({"command": "rg --files --hidden -g '!.git' && cargo test"}),
+                    tool_use_id: None,
+                    suggestions: None,
+                    tool_set: Some(ToolSet::Codex),
+                },
+            ),
+            (
+                "ls_and_cargo_test",
+                ApprovalRequest {
+                    request_id: format!("r-pin-ls-{step}"),
+                    tool_name: "shell".into(),
+                    input: json!({"command": "ls packages && cargo test"}),
+                    tool_use_id: None,
+                    suggestions: None,
+                    tool_set: Some(ToolSet::Codex),
+                },
+            ),
+        ];
+
+        // Warm up one-time TOML statics once.
+        let _ = tool_allowlist::decide(&exec, Some(&read_only), Some(&repo_root), &requests[0].1);
+
+        for (label, req) in &requests {
+            let mut max_ms = 0.0f64;
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                let dec = tool_allowlist::decide(&exec, Some(&read_only), Some(&repo_root), req);
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                max_ms = max_ms.max(ms);
+                // Neither Planner nor unsandboxed cold 15k Tester may auto-approve past budget.
+                assert!(
+                    !dec.is_allow(),
+                    "{role:?} [{label}] must fail closed / deny rather than auto-approve: {dec:?}"
+                );
+            }
+            eprintln!("tracked 15k pinned [{role:?}/{label}]: max={max_ms:.2} ms");
+            assert!(
+                max_ms <= 100.0,
+                "tracked 15k pinned [{role:?}/{label}] exceeded 100 ms budget: max={max_ms:.2} ms"
+            );
+        }
     }
 }

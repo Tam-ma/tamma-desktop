@@ -219,6 +219,10 @@ pub struct ReadPolicy {
     /// matcher's default 150 ms budget.
     #[serde(skip)]
     pub walk_cap: Option<std::time::Duration>,
+    /// Optional absolute deadline shared across ALL filesystem walks and checkout/pin checks
+    /// inside a single gate evaluation so multiple sub-checks never add up past the budget.
+    #[serde(skip)]
+    pub walk_deadline: Option<std::time::Instant>,
     /// The turn is a workflow step's (research, plan, implement, a review, a coding or debug
     /// step, a requirements step), never the Orchestrator's chat or a person's own turn. An
     /// agent putting itself to sleep there is never right (supervisor's ruling): a wake-up or
@@ -561,7 +565,7 @@ impl ReadPolicy {
         if let Some(sr) = &tamma_endpoints.state_root {
             match_ctx = match_ctx.with_state_root(sr);
         }
-        if let Some(cap) = self.walk_cap {
+        if let Some(cap) = self.effective_walk_cap() {
             match_ctx = match_ctx.with_walk_cap(cap);
         }
 
@@ -2418,10 +2422,13 @@ impl ReadPolicy {
         };
         let reviewed = checks.reviewed_checkout.as_deref();
         let baseline = checks.ignored_baseline.as_ref();
+        let deadline = self.effective_walk_deadline();
         self.checkout_memo
             .clean(root, base_oid, baseline, reviewed, || match reviewed {
-                Some(reviewed) => reviewed.matches(root),
-                None => crate::project_checks::worktree_clean_at_base(root, base_oid, baseline),
+                Some(reviewed) => reviewed.matches_until(root, deadline),
+                None => crate::project_checks::worktree_clean_at_base_until(
+                    root, base_oid, baseline, deadline,
+                ),
             })
     }
 
@@ -2719,7 +2726,7 @@ impl ReadPolicy {
         if let Some(sr) = &tamma_endpoints.state_root {
             ctx = ctx.with_state_root(sr);
         }
-        if let Some(cap) = self.walk_cap {
+        if let Some(cap) = self.effective_walk_cap() {
             ctx = ctx.with_walk_cap(cap);
         }
         if crate::run_ports::mentions_loopback(command)
@@ -3134,10 +3141,39 @@ impl ReadPolicy {
         })
     }
 
+    fn effective_walk_deadline(&self) -> Option<std::time::Instant> {
+        let from_cap = self.walk_cap.map(|cap| std::time::Instant::now() + cap);
+        match (self.walk_deadline, from_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn effective_walk_cap(&self) -> Option<std::time::Duration> {
+        let from_deadline = self
+            .walk_deadline
+            .map(|d| d.saturating_duration_since(std::time::Instant::now()));
+        match (self.walk_cap, from_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
     /// `Some(true)` when `argv` is a pinned project check whose script, hooks and files are
     /// all as pinned; `Some(false)` when it is one but something changed; `None` otherwise.
     fn pinned_check(&self, root: &Path, argv: &[String]) -> Option<bool> {
-        let verdict = self.project_checks.as_ref()?.verify(root, argv)?;
+        let pin = self.project_checks.as_ref()?;
+        let canon = tamma_core::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let deadline = self.effective_walk_deadline();
+        let verdict = self.checkout_memo.verify_pinned(&canon, argv, || {
+            let v = pin.verify_until(&canon, argv, deadline);
+            let timed_out = deadline.is_some_and(|d| std::time::Instant::now() >= d);
+            (v, !timed_out)
+        })?;
         Some(verdict == Verdict::Unchanged)
     }
 
@@ -3164,8 +3200,14 @@ impl ReadPolicy {
                 }
             }
         }
+        let deadline = self.effective_walk_deadline();
         for argv in argvs {
-            if let Some(Verdict::Changed { changes, confirmed }) = pin.verify(&root, &argv) {
+            let verdict = self.checkout_memo.verify_pinned(&root, &argv, || {
+                let v = pin.verify_until(&root, &argv, deadline);
+                let timed_out = deadline.is_some_and(|d| std::time::Instant::now() >= d);
+                (v, !timed_out)
+            });
+            if let Some(Verdict::Changed { changes, confirmed }) = verdict {
                 review.changes.extend(changes);
                 match confirmed {
                     Some(next) => pin = next,

@@ -2578,11 +2578,13 @@ fn decide_outside_allowlist_call(
     // Never credit `sandbox_verified` unless confinement is actually `Sandboxed`.
     // Cap the matcher walk budget from the shared gate-entry deadline so end-to-end rules
     // decisions stay <= 100 ms.
+    policy.checkout_memo.asking(&request.request_id);
     let eff_worktree_edits = step_allows_writes && in_worktree;
     let classify_policy = tamma_providers::approvals::ReadPolicy {
         worktree_edits: eff_worktree_edits,
         sandbox_verified: policy.sandbox_verified && confinement == CheckConfinement::Sandboxed,
         walk_cap: Some(gate_ctx.remaining_walk_cap()),
+        walk_deadline: Some(gate_ctx.walk_deadline()),
         ..policy.clone()
     };
     let canonical = tamma_providers::tool_actions::canonical(request);
@@ -2626,32 +2628,45 @@ fn decide_outside_allowlist_call(
                     "Run this project command?",
                 )
             } else if in_scope && decision_is_bounded(&classified, classify_policy.dial) {
-                // `test.run`: consult `shell_gate` reusing the already-classified result so
-                // pinned-check / clean-worktree confinement rules hold without a second walk.
-                match shell_gate_from_classified(
-                    &classify_policy,
-                    scope,
-                    request,
-                    confinement,
-                    &classified,
-                    winning.clone(),
-                ) {
-                    Some((act, lvl)) => {
-                        summary = Some(shell_card_summary_from_value(
-                            &canonical.input["command"],
-                            &act,
-                            &classify_policy.commands,
-                        ));
-                        (act, Some(lvl), "Run this project command?")
-                    }
-                    None => {
-                        hard_refusal =
-                            Some(held_refusal_message(&classified, &winning, ask_reason));
-                        (
-                            winning.action_id,
-                            Some(winning.level),
-                            "Run this project command?",
-                        )
+                // Fast-path role denial BEFORE expensive clean-checkout git verification:
+                // if this role cannot execute commands at all (e.g. Planner on `test.run`),
+                // skip `shell_gate_from_classified` completely.
+                if role_denial_reason(role, &violation.category, &winning.action_id).is_some() {
+                    (
+                        winning.action_id,
+                        Some(winning.level),
+                        "Run this project command?",
+                    )
+                } else {
+                    // `test.run`: consult `shell_gate` reusing the already-classified result and
+                    // bounded by the shared gate-entry deadline so pinned-check / clean-worktree
+                    // verification never escapes the 100 ms budget.
+                    match shell_gate_from_classified(
+                        &classify_policy,
+                        scope,
+                        request,
+                        confinement,
+                        &classified,
+                        winning.clone(),
+                        Some(gate_ctx.deadline),
+                    ) {
+                        Some((act, lvl)) => {
+                            summary = Some(shell_card_summary_from_value(
+                                &canonical.input["command"],
+                                &act,
+                                &classify_policy.commands,
+                            ));
+                            (act, Some(lvl), "Run this project command?")
+                        }
+                        None => {
+                            hard_refusal =
+                                Some(held_refusal_message(&classified, &winning, ask_reason));
+                            (
+                                winning.action_id,
+                                Some(winning.level),
+                                "Run this project command?",
+                            )
+                        }
                     }
                 }
             } else {
@@ -2768,6 +2783,7 @@ fn decide_outside_allowlist_call(
         title,
         card: summary.as_ref().map(|c| c.as_summary()),
         started_at: Some(gate_ctx.started_at),
+        deadline: Some(gate_ctx.deadline),
     };
     match w.authorize_held_tool_call_with_commit(
         workflow,
@@ -2976,7 +2992,15 @@ fn shell_gate_with_preclassified(
     let classified =
         bounded_classification_with_preclassified(&policy, scope, request, preclassified)?;
     let winning = DecisionModule::with_rules(policy.dial).preview(&classified);
-    shell_gate_from_classified(&policy, scope, request, confinement, &classified, winning)
+    shell_gate_from_classified(
+        &policy,
+        scope,
+        request,
+        confinement,
+        &classified,
+        winning,
+        None,
+    )
 }
 
 fn shell_gate_from_classified(
@@ -2986,12 +3010,19 @@ fn shell_gate_from_classified(
     confinement: CheckConfinement,
     _classified: &tamma_decide::decision::DecisionRequest,
     winning: tamma_decide::decision::Decision,
+    deadline: Option<std::time::Instant>,
 ) -> Option<(String, u8)> {
     use tamma_decide::decision::DecisionModule;
     use tamma_providers::project_checks::Verdict;
     if winning.action_id != TEST_RUN {
         return Some((winning.action_id, winning.level));
     }
+    // Leave >= 35 ms headroom for subprocess teardown, fallback classification, SQLite rules
+    // evaluation, and audit commit when running under a shared 100 ms gate deadline.
+    let check_deadline = deadline.map(|d| {
+        d.checked_sub(std::time::Duration::from_millis(35))
+            .unwrap_or(d)
+    });
     // Unconfined, agent-written code must not be able to run: the worktree is exactly as at
     // the base commit (`HEAD` there, every tracked file's content as there whatever the
     // repository's stat-cache or submodule settings say, nothing untracked, no submodule) and
@@ -3000,27 +3031,41 @@ fn shell_gate_from_classified(
     // wrote where Git does not look) could hold code a check loads: fail closed and ask.
     // Files outside the worktree (`../x.js`, a parent folder's `node_modules`, `~/.npmrc`)
     // are NOT covered: on a host with no sandbox a check could still load them. Asked once
-    // per call, and only when it can matter.
+    // per call, cached per turn generation (invalidated on any write tool), and bounded by
+    // `check_deadline` (failing closed if cold git verification exceeds the budget).
     let clean_at_base = std::cell::OnceCell::new();
-    let confined_or_clean =
-        |root: &Path, pin: &tamma_providers::project_checks::ProjectChecks| match confinement {
+    let confined_or_clean = |root: &Path, pin: &tamma_providers::project_checks::ProjectChecks| {
+        match confinement {
             CheckConfinement::Sandboxed => true,
             CheckConfinement::SandboxFailed => false,
             CheckConfinement::Unsandboxed => *clean_at_base.get_or_init(|| {
                 pin.base_oid.as_deref().is_some_and(|base| {
-                    tamma_providers::project_checks::capture_clean_ignored_baseline_by_content(
-                        root, base,
-                    )
-                    .is_some_and(|ignored| ignored.is_empty())
+                    policy
+                        .checkout_memo
+                        .clean_by_content_turn(root, base, || {
+                            tamma_providers::project_checks::capture_clean_ignored_baseline_by_content_until(
+                                root,
+                                base,
+                                check_deadline,
+                            )
+                            .map(|ignored| ignored.is_empty())
+                        })
+                        .unwrap_or(false)
                 })
             }),
-        };
+        }
+    };
     // The same call with only the confirmed commands that are unchanged pinned checks.
     let unchanged = |argv: &Vec<String>| {
         scope
             .zip(policy.project_checks.as_ref())
             .is_some_and(|(root, pin)| {
-                pin.verify(root, argv) == Some(Verdict::Unchanged) && confined_or_clean(root, pin)
+                let verdict = policy.checkout_memo.verify_pinned(root, argv, || {
+                    let v = pin.verify_until(root, argv, check_deadline);
+                    let timed_out = check_deadline.is_some_and(|d| std::time::Instant::now() >= d);
+                    (v, !timed_out)
+                });
+                verdict == Some(Verdict::Unchanged) && confined_or_clean(root, pin)
             })
     };
     let pinned_cmds: Vec<Vec<String>> = policy
@@ -3034,8 +3079,19 @@ fn shell_gate_from_classified(
     if pinned_cmds.len() == policy.commands.len() {
         return Some((winning.action_id, winning.level));
     }
+    // If no pinned check could be verified within the checkout-check deadline, `winning` was
+    // `test.run` (so every other shell part had level <= `test.run`). Fail closed immediately to
+    // `shell.run.local` (level 85) without running a second classification pass past the deadline.
+    if pinned_cmds.is_empty() && check_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Some(("shell.run.local".to_owned(), 85));
+    }
+    let fallback_walk_cap = check_deadline.map(|d| {
+        d.saturating_duration_since(std::time::Instant::now())
+            .max(std::time::Duration::from_millis(1))
+    });
     let pinned_only = tamma_providers::approvals::ReadPolicy {
         commands: pinned_cmds,
+        walk_cap: fallback_walk_cap.or(policy.walk_cap),
         ..policy.clone()
     };
     let strict = DecisionModule::with_rules(policy.dial)

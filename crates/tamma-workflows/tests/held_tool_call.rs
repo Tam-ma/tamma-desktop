@@ -59,6 +59,7 @@ fn held_tool_call_allows_within_dial_and_records_audit_event() {
         title: "Apply this edit in the project worktree?",
         card: None,
         started_at: None,
+        deadline: None,
     };
     let decision = wf
         .authorize_held_tool_call(Some(&row), &call, || false)
@@ -107,6 +108,7 @@ fn held_tool_call_denies_hard_refusal_and_disabled_policy_immediately() {
         title: "Read this file?",
         card: None,
         started_at: None,
+        deadline: None,
     };
     let res = wf
         .authorize_held_tool_call(Some(&row), &secret_call, || false)
@@ -135,6 +137,7 @@ fn held_tool_call_denies_hard_refusal_and_disabled_policy_immediately() {
         title: "Run command?",
         card: None,
         started_at: None,
+        deadline: None,
     };
     let res = wf
         .authorize_held_tool_call(Some(&row), &role_call, || false)
@@ -184,6 +187,7 @@ fn held_tool_call_escalates_above_dial_and_honors_person_accept_and_deny() {
                 title: "Run this project command?",
                 card: None,
                 started_at: None,
+                deadline: None,
             };
             wf_worker
                 .authorize_held_tool_call(Some(&row_worker), &call, || false)
@@ -283,6 +287,7 @@ fn held_tool_call_rules_decision_p99_is_under_100ms() {
                 title: "Edit file?",
                 card: None,
                 started_at: None,
+                deadline: None,
             }
         } else {
             HeldToolCall {
@@ -295,6 +300,7 @@ fn held_tool_call_rules_decision_p99_is_under_100ms() {
                 title: "Read secret?",
                 card: None,
                 started_at: None,
+                deadline: None,
             }
         };
         let t0 = Instant::now();
@@ -377,6 +383,7 @@ impl tamma_providers::driver::ApprovalHandler for EscalatingHeldHandler {
             title: "Run this project command?",
             card: None,
             started_at: Some(Instant::now()),
+            deadline: None,
         };
         match self.wf.authorize_held_tool_call_with_commit(
             Some(&self.row),
@@ -510,6 +517,7 @@ fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
                 title: "Run this project command?",
                 card: None,
                 started_at: Some(Instant::now()),
+                deadline: None,
             };
             wf_worker
                 .authorize_held_tool_call_with_commit(
@@ -568,15 +576,26 @@ fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
         );
     }
 
-    // Part 2: 12 concurrent accept-vs-timeout stress iterations through `TurnExecutionContext`:
-    // caller decision and committed `DECISION.AUDIT.MADE` (`outcome == "proceed"`) must ALWAYS agree.
-    for iter in 0..12u64 {
+    // Part 2: 16 concurrent accept-vs-timeout stress iterations through `TurnExecutionContext`:
+    // uses the real `task_respond` wire shape (`expected_revision`, `command_id`, `response: "accept"`),
+    // checks every response (panicking on invalid params), asserts BOTH accept AND timeout/deny
+    // outcomes actually occur, and verifies caller decision and `DECISION.AUDIT.MADE` ALWAYS agree.
+    let mut allowed_count = 0usize;
+    let mut denied_count = 0usize;
+    for iter in 0..16u64 {
         let h = Harness::new();
         let wf = Arc::new(h.open());
         wf.governance_dial_set(json!({"value": 75}), "local:test")
             .unwrap();
         let row = start_running_workflow(&h, &wf);
-        let timeout_ms = 25 + (iter % 5) * 10;
+        // Mix short timeouts (timeout wins), mid-range race windows, and generous timeouts
+        // (accept wins) so both outcomes and the race boundary are exercised deterministically.
+        let (timeout_ms, accept_delay_ms) = match iter % 4 {
+            0 => (5, 40),  // timeout wins
+            1 => (400, 0), // accept wins
+            2 => (25, 10), // tight race window
+            _ => (45, 20), // tight race window
+        };
         let exec = tamma_providers::driver::TurnExecutionContext::default()
             .with_approval_timeout(std::time::Duration::from_millis(timeout_ms))
             .with_approvals(Arc::new(EscalatingHeldHandler {
@@ -594,15 +613,29 @@ fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
                         .as_array()
                         .and_then(|arr| arr.iter().find(|t| t["action_key"] == "shell.run.local"))
                     {
-                        let _ = wf_accepter.task_respond(
-                            json!({
-                                "task_id": t["task_id"],
-                                "kind": "action",
-                                "response": { "decision": "accept" },
-                            }),
-                            "local:user",
-                        );
-                        return;
+                        if accept_delay_ms > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(accept_delay_ms));
+                        }
+                        let payload = json!({
+                            "task_id": t["task_id"],
+                            "expected_revision": t["revision"],
+                            "command_id": format!("cmd-race-{iter}-{}", t["task_id"].as_str().unwrap()),
+                            "response": "accept",
+                        });
+                        match wf_accepter.task_respond(payload, "local:user") {
+                            Ok(_) => return,
+                            Err(err) => {
+                                // Only task-already-closed/cancelled conflicts are valid when
+                                // timeout raced ahead; any schema/param error must fail the test!
+                                let msg = format!("{err:?}");
+                                assert!(
+                                    !msg.contains("InvalidParams")
+                                        && !msg.contains("expected_revision"),
+                                    "iter {iter}: invalid task_respond call: {msg}"
+                                );
+                                return;
+                            }
+                        }
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(2));
@@ -623,8 +656,7 @@ fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
             allowed_tools: vec!["Read".into()],
         };
         let decision = exec.decide_outside_allowlist(&req, &violation);
-        let _ = accepter.join();
-        // Give any finishing worker thread a moment to settle before inspecting SQLite.
+        accepter.join().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(30));
 
         let proceeded: Vec<_> = h
@@ -632,6 +664,11 @@ fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
             .into_iter()
             .filter(|e| e["outsideAllowlist"] == true && e["outcome"] == "proceed")
             .collect();
+        if decision.is_allow() {
+            allowed_count += 1;
+        } else {
+            denied_count += 1;
+        }
         assert_eq!(
             decision.is_allow(),
             proceeded.len() == 1,
@@ -639,5 +676,281 @@ fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
             decision.is_allow(),
             proceeded.len(),
         );
+    }
+    assert!(
+        allowed_count > 0 && denied_count > 0,
+        "race stress test must exercise BOTH accept and timeout outcomes (allowed={allowed_count}, denied={denied_count})"
+    );
+}
+
+struct DelayedPostClaimHandler {
+    wf: Arc<tamma_workflows::service::Workflows>,
+    row: WorkflowRow,
+    post_claim_delay: std::time::Duration,
+}
+
+impl tamma_providers::driver::ApprovalHandler for DelayedPostClaimHandler {
+    fn decide(
+        &self,
+        _req: &tamma_providers::driver::ApprovalRequest,
+    ) -> tamma_providers::driver::ApprovalDecision {
+        tamma_providers::driver::ApprovalDecision::deny("unused")
+    }
+
+    fn decide_outside_allowlist(
+        &self,
+        _req: &tamma_providers::driver::ApprovalRequest,
+        violation: &tamma_providers::tool_allowlist::AllowlistViolation,
+        gate: &tamma_providers::driver::ApprovalGate,
+    ) -> (tamma_providers::driver::ApprovalDecision, bool) {
+        let call = HeldToolCall {
+            step: "plan",
+            tool_call: &violation.tool_name,
+            action_key: "tool:file_write", // level 25 <= dial 75 (automated)
+            level: None,
+            hard_refusal: None,
+            role_denied: None,
+            title: "Edit file?",
+            card: None,
+            started_at: Some(Instant::now()),
+            deadline: None,
+        };
+        let res = self.wf.authorize_held_tool_call_with_commit(
+            Some(&self.row),
+            &call,
+            || gate.is_timed_out(),
+            || gate.try_claim_worker(),
+        );
+        // Simulate a >2 s scheduling / I/O pause AFTER the worker already claimed `WORKER_WON`
+        // and committed `Proceed` in SQLite. Caller MUST wait for the committed result instead of
+        // returning a separate timeout deny.
+        std::thread::sleep(self.post_claim_delay);
+        match res {
+            Ok(HeldToolDecision::Allow { .. }) => {
+                (tamma_providers::driver::ApprovalDecision::AllowOnce, true)
+            }
+            Ok(HeldToolDecision::Deny { reason, .. }) => (
+                tamma_providers::driver::ApprovalDecision::deny(reason),
+                false,
+            ),
+            Err(e) => (
+                tamma_providers::driver::ApprovalDecision::deny(format!("{e}")),
+                false,
+            ),
+        }
+    }
+}
+
+#[test]
+fn held_tool_call_worker_win_waits_past_2s_and_automated_approval_respects_timeout_claim() {
+    // 1) Worker wins `WORKER_WON` and commits `Proceed`, then stalls 2.2 s (past the old 2 s
+    //    wait). Caller MUST receive `AllowOnce` matching the committed `Proceed` audit.
+    {
+        let h = Harness::new();
+        let wf = Arc::new(h.open());
+        wf.governance_dial_set(json!({"value": 75}), "local:test")
+            .unwrap();
+        let row = start_running_workflow(&h, &wf);
+        let exec = tamma_providers::driver::TurnExecutionContext::default()
+            .with_approval_timeout(std::time::Duration::from_millis(200))
+            .with_approvals(Arc::new(DelayedPostClaimHandler {
+                wf: Arc::clone(&wf),
+                row: row.clone(),
+                post_claim_delay: std::time::Duration::from_millis(2200),
+            }));
+        let req = tamma_providers::driver::ApprovalRequest {
+            request_id: "r-post-claim".into(),
+            tool_name: "Edit".into(),
+            input: json!({"file_path": "src/lib.rs"}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
+        };
+        let violation = tamma_providers::tool_allowlist::AllowlistViolation {
+            tool_name: "Edit".into(),
+            category: tamma_providers::tool_allowlist::ToolCategory::Write,
+            allowed_tools: vec!["Read".into()],
+        };
+        let decision = exec.decide_outside_allowlist(&req, &violation);
+        let proceeded: Vec<_> = h
+            .events_of(DECISION_MADE_EVENT)
+            .into_iter()
+            .filter(|e| e["outsideAllowlist"] == true && e["outcome"] == "proceed")
+            .collect();
+        assert_eq!(proceeded.len(), 1, "worker committed Proceed");
+        assert!(
+            decision.is_allow(),
+            "caller must take worker's committed AllowOnce even after >2 s delay: {decision:?}"
+        );
+    }
+
+    // 2) Automated approval when caller already claimed `TIMED_OUT`: worker MUST NOT emit
+    //    `Proceed` and MUST return `Deny`.
+    {
+        let h = Harness::new();
+        let wf = h.open();
+        wf.governance_dial_set(json!({"value": 75}), "local:test")
+            .unwrap();
+        let row = start_running_workflow(&h, &wf);
+        let gate = tamma_providers::driver::ApprovalGate::new();
+        assert!(gate.try_claim_timeout());
+        let call = HeldToolCall {
+            step: "plan",
+            tool_call: "Read",
+            action_key: "fs.read",
+            level: Some(0),
+            hard_refusal: None,
+            role_denied: None,
+            title: "Read file?",
+            card: None,
+            started_at: Some(Instant::now()),
+            deadline: None,
+        };
+        let decision = wf
+            .authorize_held_tool_call_with_commit(
+                Some(&row),
+                &call,
+                || false, // Simulate race where outer check missed timeout
+                || gate.try_claim_worker(),
+            )
+            .unwrap();
+        assert!(
+            matches!(decision, HeldToolDecision::Deny { .. }),
+            "automated approval must return Deny when caller won timeout: {decision:?}"
+        );
+        let proceeded: Vec<_> = h
+            .events_of(DECISION_MADE_EVENT)
+            .into_iter()
+            .filter(|e| e["outsideAllowlist"] == true && e["outcome"] == "proceed")
+            .collect();
+        assert!(
+            proceeded.is_empty(),
+            "automated approval must NOT emit Proceed after caller won timeout: {proceeded:?}"
+        );
+    }
+}
+
+#[test]
+fn held_tool_call_expired_deadline_never_auto_approves() {
+    let past_deadline = Instant::now() - std::time::Duration::from_millis(50);
+
+    // 1) Expired deadline with NO workflow inbox -> denies fail-closed (never auto-approves).
+    {
+        let h = Harness::new();
+        let wf = h.open();
+        wf.governance_dial_set(json!({"value": 75}), "local:test")
+            .unwrap();
+        let call = HeldToolCall {
+            step: "plan",
+            tool_call: "Read",
+            action_key: "fs.read",
+            level: Some(0), // normally auto-approved!
+            hard_refusal: None,
+            role_denied: None,
+            title: "Read file?",
+            card: None,
+            started_at: Some(past_deadline - std::time::Duration::from_millis(100)),
+            deadline: Some(past_deadline),
+        };
+        let res = wf.authorize_held_tool_call(None, &call, || false).unwrap();
+        assert!(
+            matches!(res, HeldToolDecision::Deny { .. }),
+            "expired deadline with no inbox must deny instead of auto-approving: {res:?}"
+        );
+        let audits: Vec<_> = h
+            .events_of(DECISION_MADE_EVENT)
+            .into_iter()
+            .filter(|e| e["outsideAllowlist"] == true)
+            .collect();
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0]["outcome"], "escalate");
+        assert_eq!(audits[0]["deadlineExceeded"], true);
+    }
+
+    // 2) Expired deadline WITH workflow inbox -> escalates to person (opens task, never auto-approves).
+    {
+        let h = Harness::new();
+        let wf = Arc::new(h.open());
+        wf.governance_dial_set(json!({"value": 75}), "local:test")
+            .unwrap();
+        let row = start_running_workflow(&h, &wf);
+        let wf_w = Arc::clone(&wf);
+        let row_w = row.clone();
+        let worker = std::thread::spawn(move || {
+            let call = HeldToolCall {
+                step: "plan",
+                tool_call: "Read",
+                action_key: "fs.read",
+                level: Some(0), // normally auto-approved!
+                hard_refusal: None,
+                role_denied: None,
+                title: "Read file?",
+                card: None,
+                started_at: Some(past_deadline - std::time::Duration::from_millis(100)),
+                deadline: Some(past_deadline),
+            };
+            wf_w.authorize_held_tool_call(Some(&row_w), &call, || false)
+                .unwrap()
+        });
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let task = loop {
+            let inbox = wf
+                .task_inbox(json!({"workflow_id": row.workflow_id}))
+                .unwrap();
+            if let Some(t) = inbox["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["action_key"] == "fs.read")
+            {
+                break t.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expired-deadline escalation task never opened"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        respond(&wf, &task, "reject", json!({}));
+        let res = worker.join().unwrap();
+        assert!(matches!(
+            res,
+            HeldToolDecision::Deny {
+                decider: "user",
+                ..
+            }
+        ));
+    }
+
+    // 3) Hard refusal STILL wins even when the deadline is expired!
+    {
+        let h = Harness::new();
+        let wf = h.open();
+        wf.governance_dial_set(json!({"value": 75}), "local:test")
+            .unwrap();
+        let row = start_running_workflow(&h, &wf);
+        let call = HeldToolCall {
+            step: "plan",
+            tool_call: "Read",
+            action_key: "fs.read.secrets",
+            level: Some(101),
+            hard_refusal: Some("Refused: secret file"),
+            role_denied: None,
+            title: "Read secret?",
+            card: None,
+            started_at: Some(past_deadline - std::time::Duration::from_millis(100)),
+            deadline: Some(past_deadline),
+        };
+        let res = wf
+            .authorize_held_tool_call(Some(&row), &call, || false)
+            .unwrap();
+        match res {
+            HeldToolDecision::Deny {
+                decider: "rules",
+                reason,
+                ..
+            } => assert!(reason.contains("secret")),
+            other => panic!("hard refusal must still win after deadline expiry: {other:?}"),
+        }
     }
 }

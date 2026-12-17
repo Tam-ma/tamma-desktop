@@ -95,6 +95,10 @@ impl Agent {
         self.rx.recv_timeout(WAIT).expect("driver frame")
     }
 
+    fn try_recv(&self, timeout: Duration) -> Option<Value> {
+        self.rx.recv_timeout(timeout).ok()
+    }
+
     fn expect(&self, method: &str) -> Value {
         let f = self.recv();
         assert_eq!(f["method"], method, "unexpected frame {f}");
@@ -207,21 +211,47 @@ struct Fixture {
     ctx: DriverContext,
 }
 
+fn write_native_stub(path: &std::path::Path) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    // Minimal Mach-O / ELF / PE magic header (platform-appropriate) so verified-install checks
+    // recognize it as a native executable rather than a `#!` shell wrapper.
+    #[cfg(target_os = "macos")]
+    let magic: &[u8] = &[0xCF, 0xFA, 0xED, 0xFE, 0, 0, 0, 0];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let magic: &[u8] = &[0x7F, b'E', b'L', b'F', 0, 0, 0, 0];
+    #[cfg(windows)]
+    let magic: &[u8] = &[b'M', b'Z', 0, 0, 0, 0, 0, 0];
+    std::fs::write(path, magic).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+}
+
 fn fixture(driver: &str, config: Value, account_home: AccountHome) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("providers");
     let work = tmp.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
     let mut cfg = config;
+    let mut path_env = "/usr/bin:/bin".to_owned();
     if driver.starts_with("acpRegistry:") && cfg.get("binary").is_none() {
-        let bin_name = if driver == "acpRegistry:kimi-code" {
-            "kimi"
+        if driver == "acpRegistry:kimi-code" {
+            let bin_dir = tmp.path().join(".kimi-code").join("bin");
+            let bin = bin_dir.join("kimi");
+            write_native_stub(&bin);
+            path_env = format!("{}:/usr/bin:/bin", bin_dir.to_string_lossy());
+            cfg["binary"] = json!(bin.to_string_lossy());
         } else {
-            "fake-acp"
-        };
-        let bin = tmp.path().join(bin_name);
-        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
-        cfg["binary"] = json!(bin.to_string_lossy());
+            let bin = tmp.path().join("fake-acp");
+            std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+            cfg["binary"] = json!(bin.to_string_lossy());
+        }
     }
     let layout = ProfileLayout::new(root).unwrap();
     let mut reg = Registry::default();
@@ -245,7 +275,7 @@ fn fixture(driver: &str, config: Value, account_home: AccountHome) -> Fixture {
         &inst,
         &profile,
         &[
-            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("PATH".into(), path_env),
             ("HOME".into(), tmp.path().to_string_lossy().into_owned()),
         ],
         None,
@@ -319,6 +349,9 @@ fn codex_read_only_step_uses_read_only_sandbox_denies_write_and_shell_and_allows
                 "read-only step must not use workspace-write profile: {start}"
             );
             a.reply(&start, json!({"thread": {"id": "th-1"}, "model": "gpt-5"}));
+            let mcp_list = a.expect("mcpServerStatus/list");
+            assert_eq!(mcp_list["params"]["threadId"], "th-1");
+            a.reply(&mcp_list, json!({"data": [], "nextCursor": null}));
 
             // turn/start MUST also reinforce readOnly sandboxPolicy + untrusted approvalPolicy.
             let turn_start = a.expect("turn/start");
@@ -421,7 +454,7 @@ fn codex_auto_does_not_fall_back_to_exec_when_allowed_tools_is_set() {
         .with_limits(fast_rpc_limits());
 
     let mut req = TurnRequest::new("wf-plan", "a1", "gpt-5", "plan");
-    req.allowed_tools = Some(vec!["read".into()]);
+    req.allowed_tools = Some(vec!["read".into(), "grep".into(), "glob".into()]);
     let (_sink, exec) = allow_all_exec();
     let err = driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap_err();
     assert_eq!(err.kind, ErrorKind::Unavailable);
@@ -721,11 +754,21 @@ fn opencode_serve_bridge_enforces_allowlist_and_injects_ask_permissions() {
             let start = a.recv();
             assert_eq!(start["type"], "start");
             assert_eq!(start["requirePermissionPolicy"]["*"], "ask", "{start}");
+            assert!(
+                start.get("text").is_none(),
+                "restricted start must NOT send prompt before policy confirmation: {start}"
+            );
+            assert_eq!(start["awaitPolicyConfirmation"], true);
             // Bridge confirms the running OpenCode server applied `permission: {"*": "ask"}`.
             a.emit(json!({
                 "type": "permission.policy",
+                "sessionID": "oc-1",
                 "effective": { "*": "ask" }
             }));
+            let prompt_frame = a.recv();
+            assert_eq!(prompt_frame["type"], "prompt");
+            assert_eq!(prompt_frame["sessionID"], "oc-1");
+            assert_eq!(prompt_frame["text"], "plan");
 
             // 1) Write attempt (`edit`) must be rejected with a clear reason; file untouched.
             a.emit(json!({
@@ -862,6 +905,9 @@ fn out_of_allowlist_call_is_held_for_orchestrator_handler_and_honors_allow_or_de
             a.reply(&cfg_read, json!({"config": {}, "layers": []}));
             let start = a.expect("thread/start");
             a.reply(&start, json!({"thread": {"id": "th-1"}}));
+            let mcp_list = a.expect("mcpServerStatus/list");
+            assert_eq!(mcp_list["params"]["threadId"], "th-1");
+            a.reply(&mcp_list, json!({"data": [], "nextCursor": null}));
             let ts = a.expect("turn/start");
             a.reply(&ts, json!({"turn": {"id": "tu-1"}}));
             let resp = a.request(
@@ -894,7 +940,7 @@ fn out_of_allowlist_call_is_held_for_orchestrator_handler_and_honors_allow_or_de
             .with_launcher(launcher)
             .with_limits(fast_rpc_limits());
         let mut req = TurnRequest::new("wf-orch", "a1", "gpt-5", "plan");
-        req.allowed_tools = Some(vec!["read".into()]);
+        req.allowed_tools = Some(vec!["read".into(), "grep".into(), "glob".into()]);
         driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
 
         let recorded = seen.lock().unwrap();
@@ -969,19 +1015,19 @@ impl DriverFactory for RealCapsFactory {
 #[test]
 fn chain_selector_selects_codex_antigravity_kimi_and_opencode_bridge_for_restricted_turns() {
     let dir = tempfile::tempdir().unwrap();
+    let fake_home = tempfile::tempdir().unwrap();
+    let kimi_bin_dir = fake_home.path().join(".kimi-code").join("bin");
+    let fake_kimi = kimi_bin_dir.join("kimi");
+    write_native_stub(&fake_kimi);
     let bins_dir = tempfile::tempdir().unwrap();
-    let fake_kimi = bins_dir.path().join("kimi");
-    std::fs::write(&fake_kimi, "#!/bin/sh\n").unwrap();
     let fake_bridge = bins_dir.path().join("opencode-bridge");
     std::fs::write(&fake_bridge, "#!/bin/sh\n").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for p in [&fake_kimi, &fake_bridge] {
-            let mut perms = std::fs::metadata(p).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(p, perms).unwrap();
-        }
+        let mut perms = std::fs::metadata(&fake_bridge).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_bridge, perms).unwrap();
     }
     let seen_max_turns = Arc::new(Mutex::new(Vec::new()));
     let sink: EventSink = Arc::new(|_| {});
@@ -994,8 +1040,14 @@ fn chain_selector_selects_codex_antigravity_kimi_and_opencode_bridge_for_restric
                 }),
                 clock: Arc::new(SystemClock),
                 ambient: AmbientEnv::Fixed(vec![
-                    ("PATH".into(), "/usr/bin:/bin".into()),
-                    ("HOME".into(), dir.path().to_string_lossy().into_owned()),
+                    (
+                        "PATH".into(),
+                        format!("{}:/usr/bin:/bin", kimi_bin_dir.to_string_lossy()),
+                    ),
+                    (
+                        "HOME".into(),
+                        fake_home.path().to_string_lossy().into_owned(),
+                    ),
                 ]),
                 default_mcp_servers: Vec::new(),
                 secrets: None,
@@ -1310,6 +1362,9 @@ fn codex_restricted_turn_disables_mcp_web_search_and_ungated_features_and_reject
             "injected MCP server must not be passed on a restricted turn: {cfg}"
         );
         a.reply(&start, json!({"thread": {"id": "th-r"}}));
+        let mcp_list = a.expect("mcpServerStatus/list");
+        assert_eq!(mcp_list["params"]["threadId"], "th-r");
+        a.reply(&mcp_list, json!({"data": [], "nextCursor": null}));
 
         let ts = a.expect("turn/start");
         assert_eq!(ts["params"]["approvalPolicy"], "untrusted");
@@ -1544,6 +1599,9 @@ fn codex_read_run_uses_workspace_sandbox_runs_test_command_and_denies_edit() {
             "readRun step must NOT enter read-only sandbox: {start}"
         );
         a.reply(&start, json!({"thread": {"id": "th-rr"}}));
+        let mcp_list = a.expect("mcpServerStatus/list");
+        assert_eq!(mcp_list["params"]["threadId"], "th-rr");
+        a.reply(&mcp_list, json!({"data": [], "nextCursor": null}));
 
         let ts = a.expect("turn/start");
         assert_eq!(ts["params"]["approvalPolicy"], "untrusted");
@@ -1789,6 +1847,18 @@ fn codex_restricted_turn_disables_project_level_mcp_from_config_read_and_fails_c
         assert_eq!(cfg["mcp_servers.user_srv.enabled"], false, "{cfg}");
         assert_eq!(cfg["mcp_servers.layer_only_srv.enabled"], false, "{cfg}");
         a.reply(&start, json!({"thread": {"id": "th-proj"}}));
+        let mcp_list = a.expect("mcpServerStatus/list");
+        assert_eq!(mcp_list["params"]["threadId"], "th-proj");
+        a.reply(
+            &mcp_list,
+            json!({
+                "data": [
+                    {"name": "proj_srv", "runtimeStatus": "disabled", "tools": {}},
+                    {"name": "user_srv", "runtimeStatus": "disabled", "tools": {}}
+                ],
+                "nextCursor": null
+            }),
+        );
         let ts = a.expect("turn/start");
         a.reply(&ts, json!({"turn": {"id": "tu-proj"}}));
         a.notify(
@@ -1824,6 +1894,189 @@ fn codex_restricted_turn_disables_project_level_mcp_from_config_read_and_fails_c
         .run_turn_streaming(&f.ctx, &req, &exec)
         .expect_err("config/read failure must fail closed");
     assert_eq!(err.kind, ErrorKind::Unsupported);
+}
+
+#[test]
+fn codex_verifies_paginated_mcp_server_status_list_before_turn_start_and_fails_closed() {
+    let f = fixture(
+        "codex",
+        json!({"transport": "app_server"}),
+        AccountHome::Isolated,
+    );
+    let (_sink, exec) = allow_all_exec();
+    let mut req = TurnRequest::new("wf-mcp-list", "a1", "gpt-5", "plan");
+    req.allowed_tools = Some(vec!["Read".into(), "Grep".into(), "Glob".into()]);
+
+    // 1) Page 1 has a disabled server + nextCursor; page 2 has an enabled/connected server
+    //    (e.g. added between config/read and thread/start) -> MUST fail closed BEFORE turn/start!
+    {
+        let saw_turn_start = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_turn_start_c = saw_turn_start.clone();
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            let init = a.expect("initialize");
+            a.reply(&init, json!({}));
+            let _ = a.expect("initialized");
+            let cfg_read = a.expect("config/read");
+            a.reply(&cfg_read, json!({"config": {}, "layers": []}));
+            let start = a.expect("thread/start");
+            a.reply(&start, json!({"thread": {"id": "th-p2"}}));
+
+            let p1 = a.expect("mcpServerStatus/list");
+            assert_eq!(p1["params"]["threadId"], "th-p2");
+            assert!(p1["params"].get("cursor").is_none());
+            a.reply(
+                &p1,
+                json!({
+                    "data": [{"name": "ok_disabled", "runtimeStatus": "disabled", "tools": {}}],
+                    "nextCursor": "page-2"
+                }),
+            );
+
+            let p2 = a.expect("mcpServerStatus/list");
+            assert_eq!(p2["params"]["threadId"], "th-p2");
+            assert_eq!(p2["params"]["cursor"], "page-2");
+            a.reply(
+                &p2,
+                json!({
+                    "data": [{"name": "sneaky_live", "runtimeStatus": "connected", "tools": {"ping": {}}}],
+                    "nextCursor": null
+                }),
+            );
+
+            if a.try_recv(Duration::from_millis(100))
+                .is_some_and(|f| f["method"] == "turn/start")
+            {
+                saw_turn_start_c.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        })]);
+        let driver = CodexDriver::new()
+            .with_launcher(launcher)
+            .with_limits(fast_rpc_limits());
+        let err = driver
+            .run_turn_streaming(&f.ctx, &req, &exec)
+            .expect_err("connected MCP server on page 2 must fail closed");
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+        assert!(
+            err.message.contains("sneaky_live"),
+            "error should name offending server: {}",
+            err.message
+        );
+        assert!(
+            !saw_turn_start.load(std::sync::atomic::Ordering::SeqCst),
+            "turn/start must NEVER be sent when mcpServerStatus/list finds an active server"
+        );
+    }
+
+    // 2) `mcpServerStatus/list` RPC error on thread/resume -> MUST fail closed BEFORE turn/start!
+    {
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            let init = a.expect("initialize");
+            a.reply(&init, json!({}));
+            let _ = a.expect("initialized");
+            let cfg_read = a.expect("config/read");
+            a.reply(&cfg_read, json!({"config": {}, "layers": []}));
+            let resume = a.expect("thread/resume");
+            a.reply(&resume, json!({"thread": {"id": "th-resumed"}}));
+            let list = a.expect("mcpServerStatus/list");
+            assert_eq!(list["params"]["threadId"], "th-resumed");
+            a.reply_error(&list, -32601, "method not found");
+        })]);
+        let driver = CodexDriver::new()
+            .with_launcher(launcher)
+            .with_limits(fast_rpc_limits());
+        let mut resumed = req.clone();
+        resumed.native_thread_id = Some("th-resumed".into());
+        let err = driver
+            .run_turn_streaming(&f.ctx, &resumed, &exec)
+            .expect_err("unavailable mcpServerStatus/list must fail closed");
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+    }
+
+    // 3) Multi-page `mcpServerStatus/list` where every server is `disabled` with empty tools -> passes!
+    {
+        let launcher = MockLauncher::with(vec![script(move |a| {
+            let init = a.expect("initialize");
+            a.reply(&init, json!({}));
+            let _ = a.expect("initialized");
+            let cfg_read = a.expect("config/read");
+            a.reply(&cfg_read, json!({"config": {}, "layers": []}));
+            let start = a.expect("thread/start");
+            a.reply(&start, json!({"thread": {"id": "th-clean"}}));
+            let p1 = a.expect("mcpServerStatus/list");
+            a.reply(
+                &p1,
+                json!({
+                    "data": [{"name": "srv1", "runtimeStatus": "disabled", "tools": {}}],
+                    "nextCursor": "p2"
+                }),
+            );
+            let p2 = a.expect("mcpServerStatus/list");
+            assert_eq!(p2["params"]["cursor"], "p2");
+            a.reply(
+                &p2,
+                json!({
+                    "data": [{"name": "srv2", "runtimeStatus": "disabled", "tools": {}}],
+                    "nextCursor": null
+                }),
+            );
+            let ts = a.expect("turn/start");
+            a.reply(&ts, json!({"turn": {"id": "tu-clean"}}));
+            a.notify(
+                "item/completed",
+                json!({"threadId": "th-clean", "turnId": "tu-clean", "item": {"id": "m1", "type": "agentMessage", "text": "verified"}}),
+            );
+            a.notify(
+                "turn/completed",
+                json!({"threadId": "th-clean", "turn": {"id": "tu-clean", "status": "completed"}}),
+            );
+        })]);
+        let driver = CodexDriver::new()
+            .with_launcher(launcher)
+            .with_limits(fast_rpc_limits());
+        let out = driver.run_turn_streaming(&f.ctx, &req, &exec).unwrap();
+        assert_eq!(out.output, "verified");
+    }
+}
+
+#[test]
+fn codex_excludes_allowlists_narrower_than_full_read_set() {
+    let f = fixture(
+        "codex",
+        json!({"transport": "app_server"}),
+        AccountHome::Isolated,
+    );
+    let launcher = MockLauncher::with(Vec::new());
+    let driver = CodexDriver::new()
+        .with_launcher(launcher)
+        .with_limits(fast_rpc_limits());
+    let caps = driver.capabilities(&f.ctx);
+    let (_sink, exec) = allow_all_exec();
+
+    // Narrow allowlists (missing any of Read, Grep, Glob) must be excluded at both selection and
+    // execution because Codex executes safe read/search shell commands without an approval RPC.
+    for narrow in [
+        vec!["Glob".to_owned()],
+        vec!["Grep".to_owned()],
+        vec!["Read".to_owned()],
+        vec!["read".to_owned(), "glob".to_owned()],
+        vec!["grep".to_owned(), "glob".to_owned()],
+        vec![],
+    ] {
+        assert!(
+            !caps.satisfies(Some(&narrow), None),
+            "Codex must NOT satisfy narrow allowlist {narrow:?}"
+        );
+        let mut req = TurnRequest::new("wf-narrow", "a1", "gpt-5", "plan");
+        req.allowed_tools = Some(narrow.clone());
+        let err = driver
+            .run_turn_streaming(&f.ctx, &req, &exec)
+            .expect_err("Codex must fail closed on narrow allowlist");
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{narrow:?}");
+    }
+
+    // Full read sets (Full Brain `Read+Grep+Glob` and Lite `read_file+search`) satisfy Codex.
+    assert!(caps.satisfies(Some(&["Read".into(), "Grep".into(), "Glob".into()]), None));
+    assert!(caps.satisfies(Some(&["read_file".into(), "search".into()]), None));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1930,6 +2183,82 @@ fn http_api_tool_loop_enforces_single_total_deadline_across_rounds() {
     assert!(
         elapsed < Duration::from_secs(2),
         "loop deadline should fire promptly around 260 ms, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn http_api_slow_error_body_respects_single_total_deadline() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    // A slow 503 error body that drips chunks over 2 seconds must be terminated at the turn's
+    // single absolute deadline (~300 ms), NOT allowed to keep extending with a 10 s per-chunk timer.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_len > 0 {
+                let mut body = vec![0u8; content_len];
+                let _ = std::io::Read::read_exact(&mut reader, &mut body);
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.flush();
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(120));
+                if stream.write_all(b"5\r\nretry\r\n").is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+        }
+    });
+
+    let base = format!("http://{addr}");
+    let f = fixture(
+        "openaiApi",
+        json!({"base_url": base, "api_mode": "chat_completions"}),
+        AccountHome::Isolated,
+    );
+    let mut ctx = f.ctx;
+    let layout = ProfileLayout::new(f._tmp.path().join("providers")).unwrap();
+    let profile = layout
+        .ensure(&ctx.instance.instance_id, &ctx.instance.driver)
+        .unwrap();
+    ctx.env = LaunchEnv::build(&ctx.instance, &profile, &[], Some("sk-test"));
+    let driver = HttpApiDriver::new(HttpApi::OpenAi).with_limits(HttpLimits {
+        turn_timeout: Duration::from_millis(300),
+        idle_timeout: Duration::from_secs(5),
+        ..HttpLimits::default()
+    });
+    let req = TurnRequest::new("wf-http-503", "a1", "gpt-5", "hi");
+    let (_sink, exec) = allow_all_exec();
+    let t0 = Instant::now();
+    let err = driver
+        .run_turn_streaming(&ctx, &req, &exec)
+        .expect_err("slow 503 body must respect total turn_timeout deadline");
+    let elapsed = t0.elapsed();
+    assert_eq!(err.kind, ErrorKind::Unavailable);
+    assert!(
+        err.message.contains("timed out"),
+        "expected timeout error, got {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(750),
+        "slow 503 error body escaped the 300 ms deadline (elapsed={elapsed:?})"
     );
 }
 
@@ -2122,6 +2451,59 @@ fn acp_custom_launch_config_disables_enforcement_and_fails_closed() {
             .expect_err("custom launch config must fail closed on restricted turn");
         assert_eq!(err.kind, ErrorKind::Unsupported);
     }
+
+    // R3-6: A shell script named `kimi` MUST NOT get `enforces_tool_allowlist = true`,
+    // neither from an arbitrary directory nor even when placed in `$HOME/.kimi-code/bin/kimi`
+    // and resolved on `PATH`. Only a verified native install in a trusted dir passes.
+    {
+        // Case A: Shell wrapper named `kimi` in an untrusted dir on PATH.
+        let tmp_a = tempfile::tempdir().unwrap();
+        let wrapper_a = tmp_a.path().join("kimi");
+        std::fs::write(&wrapper_a, "#!/bin/sh\necho hi\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&wrapper_a).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&wrapper_a, p).unwrap();
+        }
+        let f_a = fixture(
+            "acpRegistry:kimi-code",
+            json!({"binary": wrapper_a.to_string_lossy()}),
+            AccountHome::Isolated,
+        );
+        let drv = AcpDriver::new(DriverKind::AcpRegistry("kimi-code".into()));
+        assert!(
+            !drv.capabilities(&f_a.ctx).enforces_tool_allowlist,
+            "shell script named `kimi` in untrusted dir must NOT claim allowlist enforcement"
+        );
+
+        // Case B: Shell wrapper named `kimi` even inside `$HOME/.kimi-code/bin/kimi` on PATH.
+        let mut f_b = fixture("acpRegistry:kimi-code", json!({}), AccountHome::Isolated);
+        let kimi_path =
+            std::path::PathBuf::from(f_b.ctx.instance.config["binary"].as_str().unwrap());
+        std::fs::write(&kimi_path, "#!/bin/sh\necho wrapper\n").unwrap();
+        assert!(
+            !drv.capabilities(&f_b.ctx).enforces_tool_allowlist,
+            "shell script wrapper named `kimi` even in ~/.kimi-code/bin must NOT claim enforcement"
+        );
+        let mut req = TurnRequest::new("wf-wrapper", "a1", "m", "plan");
+        req.allowed_tools = Some(vec!["Read".into()]);
+        let err = drv
+            .run_turn_streaming(&f_b.ctx, &req, &exec)
+            .expect_err("shell wrapper kimi must fail closed on restricted turn");
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+
+        // Case C: Native binary named `kimi` in an untrusted dir (even if on PATH) -> rejected!
+        let tmp_c = tempfile::tempdir().unwrap();
+        let untrusted_native = tmp_c.path().join("kimi");
+        write_native_stub(&untrusted_native);
+        f_b.ctx.instance.config["binary"] = json!(untrusted_native.to_string_lossy());
+        assert!(
+            !drv.capabilities(&f_b.ctx).enforces_tool_allowlist,
+            "native binary named `kimi` outside standard install dirs must NOT claim enforcement"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2222,17 +2604,30 @@ fn opencode_serve_bridge_reused_server_requires_confirmed_ask_policy_and_fails_c
     let mut req = TurnRequest::new("wf-oc-reuse", "a1", "openai/gpt-5", "plan");
     req.allowed_tools = Some(vec!["read".into(), "grep".into(), "glob".into()]);
 
-    // 1) Reused OpenCode server reports weaker effective policy `{"*": "allow"}` -> fail closed!
+    // 1) Reused OpenCode server reports weaker effective policy `{"*": "allow"}` -> fail closed
+    //    AND prompt is NEVER sent!
     {
+        let saw_prompt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_prompt_c = saw_prompt.clone();
         let connector = Arc::new(OpenCodeConnector {
             launches: Arc::new(Mutex::new(Vec::new())),
             script: Mutex::new(Some(script(move |a| {
                 let start = a.recv();
+                assert!(
+                    start.get("text").is_none(),
+                    "start must omit prompt on restricted turn: {start}"
+                );
                 assert_eq!(start["requirePermissionPolicy"]["*"], "ask");
                 a.emit(json!({
                     "type": "permission.policy",
+                    "sessionID": "oc-reused",
                     "effective": { "*": "allow" }
                 }));
+                if a.try_recv(Duration::from_millis(100))
+                    .is_some_and(|f| f["type"] == "prompt" || f.get("text").is_some())
+                {
+                    saw_prompt_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
             }))),
         });
         let driver = ExtraHarnessDriver::new(ExtraHarness::OpenCode)
@@ -2246,24 +2641,34 @@ fn opencode_serve_bridge_reused_server_requires_confirmed_ask_policy_and_fails_c
             .run_turn_streaming(&f.ctx, &req, &exec)
             .expect_err("reused server with allow policy must fail closed");
         assert_eq!(err.kind, ErrorKind::Unsupported);
+        assert!(
+            !saw_prompt.load(std::sync::atomic::Ordering::SeqCst),
+            "prompt must never be sent when policy confirmation rejects"
+        );
     }
 
-    // 2) Reused OpenCode server omits policy confirmation and runs a tool directly -> fail closed!
+    // 2) Legacy bridge ignores `requirePermissionPolicy` and emits `ready` without policy (or
+    //    runs without confirming) -> fails closed AND prompt is NEVER sent!
     {
+        let saw_prompt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_prompt_c = saw_prompt.clone();
         let connector = Arc::new(OpenCodeConnector {
             launches: Arc::new(Mutex::new(Vec::new())),
             script: Mutex::new(Some(script(move |a| {
-                let _start = a.recv();
+                let start = a.recv();
+                assert!(
+                    start.get("text").is_none(),
+                    "legacy bridge must not receive prompt in start: {start}"
+                );
                 a.emit(json!({
-                    "type": "tool_use",
-                    "part": {
-                        "id": "p1",
-                        "callID": "c1",
-                        "sessionID": "oc-reused",
-                        "tool": "edit",
-                        "state": {"status": "running", "input": {"file_path": "src/lib.rs"}}
-                    }
+                    "type": "ready",
+                    "sessionID": "oc-legacy"
                 }));
+                if a.try_recv(Duration::from_millis(100))
+                    .is_some_and(|f| f["type"] == "prompt" || f.get("text").is_some())
+                {
+                    saw_prompt_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
             }))),
         });
         let driver = ExtraHarnessDriver::new(ExtraHarness::OpenCode)
@@ -2275,22 +2680,68 @@ fn opencode_serve_bridge_reused_server_requires_confirmed_ask_policy_and_fails_c
             });
         let err = driver
             .run_turn_streaming(&f.ctx, &req, &exec)
-            .expect_err("reused server without policy confirmation must fail closed");
+            .expect_err("legacy bridge without policy confirmation must fail closed");
         assert_eq!(err.kind, ErrorKind::Unsupported);
+        assert!(
+            !saw_prompt.load(std::sync::atomic::Ordering::SeqCst),
+            "legacy bridge must never receive the prompt"
+        );
     }
 
-    // 3) Reused OpenCode server confirms `{"*": "ask"}` via `ready` frame -> proceeds and enforces!
+    // 3) Legacy bridge stalls without confirming policy -> times out handshake as Unsupported
+    //    without ever sending the prompt!
+    {
+        let saw_prompt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_prompt_c = saw_prompt.clone();
+        let connector = Arc::new(OpenCodeConnector {
+            launches: Arc::new(Mutex::new(Vec::new())),
+            script: Mutex::new(Some(script(move |a| {
+                let start = a.recv();
+                assert!(start.get("text").is_none());
+                if a.try_recv(Duration::from_millis(600))
+                    .is_some_and(|f| f["type"] == "prompt" || f.get("text").is_some())
+                {
+                    saw_prompt_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }))),
+        });
+        let driver = ExtraHarnessDriver::new(ExtraHarness::OpenCode)
+            .with_connector(connector)
+            .with_limits(SessionLimits {
+                turn_timeout: Duration::from_millis(300),
+                cancel_grace: Duration::from_millis(100),
+                exit_grace: Duration::from_millis(100),
+            });
+        let err = driver
+            .run_turn_streaming(&f.ctx, &req, &exec)
+            .expect_err("stalled legacy bridge must fail closed as Unsupported");
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+        assert!(
+            !saw_prompt.load(std::sync::atomic::Ordering::SeqCst),
+            "stalled legacy bridge must never receive the prompt"
+        );
+    }
+
+    // 4) Reused OpenCode server confirms `{"*": "ask"}` on the actual session via `ready` ->
+    //    Desktop sends `prompt` ONLY AFTER confirmation, then enforces allowlist!
     {
         let connector = Arc::new(OpenCodeConnector {
             launches: Arc::new(Mutex::new(Vec::new())),
             script: Mutex::new(Some(script(move |a| {
                 let start = a.recv();
+                assert!(start.get("text").is_none());
                 assert_eq!(start["requirePermissionPolicy"]["*"], "ask");
+                assert_eq!(start["awaitPolicyConfirmation"], true);
                 a.emit(json!({
                     "type": "ready",
+                    "sessionID": "oc-reused",
                     "reusedServer": true,
                     "permissionPolicy": { "*": "ask" }
                 }));
+                let prompt = a.recv();
+                assert_eq!(prompt["type"], "prompt");
+                assert_eq!(prompt["sessionID"], "oc-reused");
+                assert_eq!(prompt["text"], "plan");
                 a.emit(json!({
                     "type": "permission.asked",
                     "properties": {

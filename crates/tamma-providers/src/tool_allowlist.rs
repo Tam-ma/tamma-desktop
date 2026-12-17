@@ -123,6 +123,26 @@ pub fn allows_read(allowed_tools: &[String]) -> bool {
     })
 }
 
+/// Whether `allowed_tools` permits the full read/search set (`read` AND `grep` AND `glob`, or
+/// Lite's `read_file` + `search`).
+///
+/// Codex app-server executes built-in safe read/search shell commands (`cat`, `rg`, `find`, `ls`,
+/// …) without sending an approval RPC even under `approvalPolicy = "untrusted"`. Therefore Codex
+/// can only enforce allowlists that permit the full read/grep/glob set; narrower allowlists such
+/// as `["Glob"]`, `["Grep"]`, `["Read"]` alone, or `[]` must exclude Codex (fail closed).
+pub fn allows_full_read_set(allowed_tools: &[String]) -> bool {
+    let has_read = allowed_tools
+        .iter()
+        .any(|t| matches!(t.as_str(), "read" | "Read" | "read_file"));
+    let has_grep = allowed_tools
+        .iter()
+        .any(|t| matches!(t.as_str(), "grep" | "Grep" | "search"));
+    let has_glob = allowed_tools
+        .iter()
+        .any(|t| matches!(t.as_str(), "glob" | "Glob" | "search" | "find"));
+    has_read && has_grep && has_glob
+}
+
 /// Whether `allowed_tools` permits neither writes nor shell execution (`plan`, `review`, etc.).
 ///
 /// Drivers enable native read-only / plan modes (Codex `sandbox: "read-only"`, ACP
@@ -311,12 +331,19 @@ impl AllowlistGateContext {
         }
     }
 
+    /// Absolute walk deadline derived from [`Self::deadline`] (reserving 45 ms headroom for
+    /// git checks, rules evaluation, and SQLite audit commit).
+    pub fn walk_deadline(&self) -> std::time::Instant {
+        self.deadline
+            .checked_sub(std::time::Duration::from_millis(45))
+            .unwrap_or(self.started_at)
+    }
+
     /// Remaining recursive-walk budget under [`Self::deadline`], leaving headroom for rules
     /// evaluation and SQLite audit commit.
     pub fn remaining_walk_cap(&self) -> std::time::Duration {
-        self.deadline
+        self.walk_deadline()
             .saturating_duration_since(std::time::Instant::now())
-            .saturating_sub(std::time::Duration::from_millis(25))
             .min(GATE_WALK_CAP)
             .max(std::time::Duration::from_millis(1))
     }
@@ -462,9 +489,12 @@ pub fn decide(
         && permits(allowed, &req.tool_name, &ToolCategory::Read)
     {
         let walk_cap = gate_ctx.remaining_walk_cap();
+        let walk_deadline = gate_ctx.walk_deadline();
         let classified_opt = match exec.allowlist_read_policy(req) {
             Some((mut live_policy, live_scope)) => {
+                live_policy.checkout_memo.asking(&req.request_id);
                 live_policy.walk_cap = Some(walk_cap);
+                live_policy.walk_deadline = Some(walk_deadline);
                 let scope = live_scope.as_deref().or(cwd);
                 let c = live_policy.classify("", "", scope, req);
                 gate_ctx.preclassified = Some(c.clone());
@@ -474,6 +504,7 @@ pub fn decide(
                 let policy = crate::approvals::ReadPolicy {
                     worktree_edits: false,
                     walk_cap: Some(walk_cap),
+                    walk_deadline: Some(walk_deadline),
                     ..Default::default()
                 };
                 policy.classify("", "", Some(root), req)

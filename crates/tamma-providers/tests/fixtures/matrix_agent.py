@@ -98,6 +98,8 @@ else:
             continue
         elif method == "config/read":
             result = {"config": {}, "layers": []}
+        elif method == "mcpServerStatus/list":
+            result = {"data": [], "nextCursor": None}
         elif method in ("authenticate", "thread/rollback", "thread/resume", "thread/start"):
             result = {"thread": {"id": "fixture-session"}}
         else:

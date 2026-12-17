@@ -21,6 +21,11 @@ pub const PROTOCOL_VERSION: &str = "v1";
 pub const PROTOCOL_VERSION_V2: &str = "v2";
 /// Request header negotiating the protocol version on `POST /v1/workflows/start`.
 pub const PROTOCOL_VERSION_HEADER: &str = "x-tamma-protocol-version";
+/// Request header advertising comma-separated client capabilities (such as `optional_max_turns`)
+/// on every `POST /v1/workflows/start` and `POST /v1/lite/workflows/start`. Carried as a header
+/// (like [`PROTOCOL_VERSION_HEADER`]) so plain v1 start bodies stay compatible with strict v1-only
+/// servers that reject unknown body fields.
+pub const CLIENT_CAPABILITIES_HEADER: &str = "x-tamma-client-capabilities";
 
 /// Header carrying the device-bound DPoP proof.
 pub const DPOP_HEADER: &str = "x-tamma-dpop";
@@ -269,8 +274,9 @@ pub const CAPABILITY_FILE_ISSUE: &str = "file_issue";
 /// `max_turns` from the gateway so strict older decoders do not break.
 pub const CAPABILITY_OPTIONAL_MAX_TURNS: &str = "optional_max_turns";
 
-/// The capabilities a start declares: `file_issue` and `optional_max_turns` on v2 runs only
-/// (a v1 run never sends the v2 `capabilities` field).
+/// The capabilities a v2 start body declares: `file_issue` and `optional_max_turns` on v2 runs
+/// only (a v1 start body never sends the v2 `capabilities` field so strict v1-only servers still
+/// accept it; every start also advertises `optional_max_turns` via [`CLIENT_CAPABILITIES_HEADER`]).
 pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
     (protocol_version == Some(PROTOCOL_VERSION_V2)).then(|| {
         vec![

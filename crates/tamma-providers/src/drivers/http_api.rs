@@ -1561,14 +1561,27 @@ impl Framer {
 // The turn.
 // ---------------------------------------------------------------------------------------------
 
-async fn read_error_body(resp: reqwest::Response, control: &TurnControl) -> String {
+async fn read_error_body(
+    resp: reqwest::Response,
+    control: &TurnControl,
+    deadline: tokio::time::Instant,
+) -> Result<String, ProviderError> {
     let mut stream = resp.bytes_stream();
     let mut buf = Vec::new();
+    let read_cap = (tokio::time::Instant::now() + Duration::from_secs(10)).min(deadline);
     loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+        }
         let next = tokio::select! {
             n = stream.next() => n,
-            () = wait_cancelled(control) => None,
-            () = tokio::time::sleep(Duration::from_secs(10)) => None,
+            () = wait_cancelled(control) => return Err(cancelled_error(false)),
+            () = tokio::time::sleep_until(read_cap) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+                }
+                None
+            }
         };
         match next {
             Some(Ok(chunk)) => {
@@ -1581,7 +1594,7 @@ async fn read_error_body(resp: reqwest::Response, control: &TurnControl) -> Stri
             _ => break,
         }
     }
-    String::from_utf8_lossy(&buf).into_owned()
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 async fn stream_turn(
@@ -1596,7 +1609,11 @@ async fn stream_turn(
         return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
     }
     let deadline = tokio::time::Instant::now() + remaining;
-    let client = client(limits)?;
+    let bounded_limits = HttpLimits {
+        connect_timeout: limits.connect_timeout.min(remaining),
+        ..limits
+    };
+    let client = client(bounded_limits)?;
     let model = requested_model(&plan);
     let send = client
         .post(&plan.url)
@@ -1616,7 +1633,7 @@ async fn stream_turn(
         sink.on_event(e);
     }
     if !(200..300).contains(&status) {
-        let body = read_error_body(resp, control).await;
+        let body = read_error_body(resp, control, deadline).await?;
         if control.is_cancelled() {
             return Err(cancelled_error(false));
         }
@@ -1946,6 +1963,10 @@ impl HttpApiDriver {
         validate_servers(&servers)?;
         let budget = req.max_turns.map(|n| u64::from(n.max(1)));
         let tools_allowed = req.allowed_tools.is_none() && budget.is_none_or(|b| b > 1);
+        // One absolute deadline across the entire turn (tool host setup, all HTTP rounds,
+        // error body reads, approvals, and tool executions). Rounds inside this window are
+        // unlimited when `max_turns` is `None`.
+        let loop_deadline = std::time::Instant::now() + self.limits.turn_timeout;
         let mut host = if tools_allowed {
             self.tools.open(ctx, &servers)?
         } else {
@@ -1968,9 +1989,6 @@ impl HttpApiDriver {
         let mut tool_activity = false;
         let mut plan = Some(first);
         let mut round: u64 = 0;
-        // One absolute deadline across the entire tool loop (all HTTP rounds, approvals, and
-        // tool executions). Rounds inside this window are unlimited when `max_turns` is `None`.
-        let loop_deadline = std::time::Instant::now() + self.limits.turn_timeout;
         loop {
             if exec.cancel.is_cancelled() {
                 return Err(cancelled_error(tool_activity));

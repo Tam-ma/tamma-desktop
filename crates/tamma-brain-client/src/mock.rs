@@ -157,6 +157,7 @@ struct State {
     receipts: Vec<Value>,
     request_bodies: Vec<Value>,
     request_paths: Vec<String>,
+    request_headers: Vec<HashMap<String, String>>,
     playbooks: HashMap<String, VecDeque<StepDirective>>,
     routes: HashMap<String, PlaybookRoutes>,
     v1_only: bool,
@@ -346,6 +347,20 @@ impl MockBrain {
                     .iter()
                     .cloned()
                     .zip(s.request_bodies.iter().cloned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Workflow API request headers alongside paths (excluding authorization/DPoP secrets).
+    pub fn request_headers(&self) -> Vec<(String, HashMap<String, String>)> {
+        self.state
+            .lock()
+            .map(|s| {
+                s.request_paths
+                    .iter()
+                    .cloned()
+                    .zip(s.request_headers.iter().cloned())
                     .collect()
             })
             .unwrap_or_default()
@@ -646,6 +661,13 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
     };
     st.request_bodies.push(body.clone());
     st.request_paths.push(req.path.clone());
+    st.request_headers.push(
+        req.headers
+            .iter()
+            .filter(|(k, _)| k.as_str() != "authorization" && k.as_str() != DPOP_HEADER)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    );
     let proof = req.headers.get(DPOP_HEADER).cloned().unwrap_or_default();
     // The explicit-Lite paths are served like the ordinary ones here; the proof still has to
     // name the path it was sent to (the choice is signed).
@@ -843,6 +865,13 @@ fn gh_handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
     if req.method == "POST" {
         st.request_bodies.push(body.clone());
         st.request_paths.push(req.path.clone());
+        st.request_headers.push(
+            req.headers
+                .iter()
+                .filter(|(k, _)| k.as_str() != "authorization" && k.as_str() != DPOP_HEADER)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        );
     }
     let json_accept = req
         .headers

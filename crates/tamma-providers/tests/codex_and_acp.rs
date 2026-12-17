@@ -1970,7 +1970,14 @@ fn codex_exec_fails_closed_while_app_server_advertises_allowlist_enforcement() {
         assert!(caps.enforces_tool_allowlist, "{transport}");
         assert!(caps.tool_allowlist_requires_read, "{transport}");
         assert!(!caps.enforces_max_turns, "{transport}");
-        assert!(caps.satisfies(Some(&["read".into()]), Some(24)));
+        assert!(caps.satisfies(
+            Some(&["read".into(), "grep".into(), "glob".into()]),
+            Some(24)
+        ));
+        assert!(caps.satisfies(Some(&["read_file".into(), "search".into()]), None));
+        assert!(!caps.satisfies(Some(&["read".into()]), Some(24)));
+        assert!(!caps.satisfies(Some(&["Glob".into()]), None));
+        assert!(!caps.satisfies(Some(&["Grep".into()]), None));
         assert!(!caps.satisfies(Some(&[]), None));
         assert!(caps.satisfies(None, Some(24)));
     }

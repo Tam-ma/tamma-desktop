@@ -329,7 +329,7 @@ impl Capabilities {
                 self.enforces_tool_allowlist
                     && (tools.is_empty() || !self.tool_allowlist_empty_only)
                     && (!self.tool_allowlist_requires_read
-                        || crate::tool_allowlist::allows_read(tools))
+                        || crate::tool_allowlist::allows_full_read_set(tools))
             }
         }
     }
@@ -2091,10 +2091,11 @@ impl TurnExecutionContext {
                     (ApprovalDecision::deny("approval timed out"), false)
                 } else {
                     // Worker already claimed `WORKER_WON` inside its commit transaction; wait
-                    // for its committed decision so caller and audit log stay 100% consistent.
-                    let res = rx
-                        .recv_timeout(Duration::from_secs(2))
-                        .unwrap_or_else(|_| (ApprovalDecision::deny("approval timed out"), false));
+                    // for its committed terminal result with no separate timeout deny so caller
+                    // and audit log ALWAYS agree.
+                    let res = rx.recv().unwrap_or_else(|_| {
+                        (ApprovalDecision::deny("approval worker exited"), false)
+                    });
                     drop(handle);
                     res
                 }

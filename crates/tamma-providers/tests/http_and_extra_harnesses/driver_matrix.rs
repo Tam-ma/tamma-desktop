@@ -202,10 +202,17 @@ fn saved_accounts_drive_launch_restrictions_and_context_continuity() {
         let enforces_empty = protocol == Http || matches!(kind, DriverKind::ClaudeAgent);
         assert_eq!(caps.satisfies(Some(&[]), None), enforces_empty, "{wire}");
         assert_eq!(
-            caps.satisfies(Some(&["Read".into()]), Some(1)),
+            caps.satisfies(
+                Some(&["Read".into(), "Grep".into(), "Glob".into()]),
+                Some(1)
+            ),
             enforces_named,
             "{wire}"
         );
+        if kind == DriverKind::Codex {
+            assert!(!caps.satisfies(Some(&["Read".into()]), Some(1)), "{wire}");
+            assert!(!caps.satisfies(Some(&["Glob".into()]), Some(1)), "{wire}");
+        }
 
         let mut history = Lineage::new("workflow");
         history.record_run(
@@ -517,7 +524,7 @@ fn check_cli_methods(kind: &DriverKind, driver: &dyn ProviderDriver, ctx: &Drive
     } else {
         assert_eq!(result.unwrap_err().kind, ErrorKind::Unsupported, "{kind}");
     }
-    req.allowed_tools = Some(vec!["Read".into()]);
+    req.allowed_tools = Some(vec!["Read".into(), "Grep".into(), "Glob".into()]);
     let restricted_result = driver.run_turn(ctx, &req);
     // In this matrix, every account uses a custom fixture `config.binary` (`matrix_agent.py`),
     // so ACP drivers (`Antigravity` / `kimi-code`) reject custom launch configs for allowlist

@@ -7316,6 +7316,11 @@ pub struct HeldToolCall<'a> {
     /// `decisionMs` records end-to-end decision time (classification + matcher walks +
     /// git checks + rules evaluation + audit write). Defaults to `Instant::now()`.
     pub started_at: Option<std::time::Instant>,
+    /// Optional absolute deadline for automated rules decisions (owner rule: <= 100 ms).
+    /// When expired, hard refusals / role denials / policy denials still win, while an
+    /// otherwise `Decision::Automated` call MUST NEVER auto-approve (escalates to the person
+    /// if a workflow inbox is attached, else denies fail-closed).
+    pub deadline: Option<std::time::Instant>,
 }
 
 /// Outcome of the orchestrator's rules-only decision on a held tool call.
@@ -7462,14 +7467,38 @@ impl Workflows {
             };
             let (_decision, mut audit) =
                 DecisionModule::with_rules(resolved.dial).decide_with_audit(&decision_req);
+            let deadline_exceeded = call
+                .deadline
+                .is_some_and(|d| std::time::Instant::now() > d);
+            // Effective rules decision: hard refusals, role denials, and policy `Denied` always
+            // win; if the 100 ms deadline expired before committing, NEVER auto-approve —
+            // downgrade `Automated` to `Human` (escalate to inbox if present, else fail closed).
+            let effective_decision = if call.hard_refusal.is_some() || call.role_denied.is_some() {
+                Decision::Denied
+            } else if resolved.decision == Decision::Automated && deadline_exceeded {
+                Decision::Human
+            } else {
+                resolved.decision
+            };
+
+            let decision_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             if call.hard_refusal.is_some() || call.role_denied.is_some() {
                 audit.decider = DeciderKind::Rules;
                 audit.escalate = false;
                 audit.outcome = DecisionOutcome::Refuse;
                 audit.choice = Some(ChoiceId::deny());
             } else {
-                match resolved.decision {
+                match effective_decision {
                     Decision::Automated => {
+                        // Coordinate automated approvals through the exact same atomic terminal
+                        // claim as escalated approvals so a timed-out caller and the audit log
+                        // can NEVER disagree.
+                        if cancelled() || !try_claim_commit() {
+                            return Ok(RulesStep::Deny {
+                                reason: "approval timed out or step cancelled".to_owned(),
+                                decision_ms,
+                            });
+                        }
                         audit.decider = DeciderKind::Rules;
                         audit.escalate = false;
                         audit.outcome = DecisionOutcome::Proceed;
@@ -7490,7 +7519,6 @@ impl Workflows {
                 }
             }
 
-            let decision_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             emit_decision_audit_with_extra(
                 tx,
                 &audit,
@@ -7500,6 +7528,7 @@ impl Workflows {
                     ("actionKey", json!(call.action_key)),
                     ("decisionMs", json!(decision_ms)),
                     ("outsideAllowlist", json!(true)),
+                    ("deadlineExceeded", json!(deadline_exceeded)),
                 ],
             )?;
 
@@ -7510,7 +7539,7 @@ impl Workflows {
                 });
             }
 
-            match resolved.decision {
+            match effective_decision {
                 Decision::Automated => Ok(RulesStep::Allow(decision_ms)),
                 Decision::Denied => Ok(RulesStep::Deny {
                     reason: format!(
@@ -7522,13 +7551,23 @@ impl Workflows {
                 }),
                 Decision::Human => {
                     let Some(wf) = workflow else {
-                        return Ok(RulesStep::Deny {
-                            reason: format!(
+                        let reason = if deadline_exceeded {
+                            format!(
+                                "Orchestrator denied '{}' ({}): rules decision exceeded 100 ms \
+                                 deadline ({decision_ms} ms) and no workflow inbox is attached to \
+                                 ask the person. Continue without using it.",
+                                call.tool_call, call.action_key,
+                            )
+                        } else {
+                            format!(
                                 "Orchestrator denied '{}' ({}): action level {} exceeds automation \
                                  dial {} and no workflow inbox is attached to ask the person. \
                                  Continue without using it.",
                                 call.tool_call, call.action_key, resolved.min_autonomy, resolved.dial,
-                            ),
+                            )
+                        };
+                        return Ok(RulesStep::Deny {
+                            reason,
                             decision_ms,
                         });
                     };
@@ -7615,6 +7654,12 @@ impl Workflows {
                         .as_ref()
                         .is_some_and(|r| r["decision"] == "accept")
                     {
+                        if cancelled() || !try_claim_commit() {
+                            return Ok(RulesStep::Deny {
+                                reason: "approval timed out or step cancelled".to_owned(),
+                                decision_ms,
+                            });
+                        }
                         Ok(RulesStep::Allow(decision_ms))
                     } else {
                         Ok(RulesStep::Deny {

@@ -1469,22 +1469,76 @@ fn mcp_server_names_from_config_read(v: &Value) -> Result<Vec<String>, ProviderE
     Ok(names.into_iter().collect())
 }
 
-/// Checks whether a `thread/start` response still reports any enabled MCP server on a
-/// restricted turn (fails closed if so).
-fn verify_no_enabled_mcp_in_thread_response(v: &Value) -> Result<(), ProviderError> {
-    for ptr in ["/config/mcp_servers", "/thread/mcp_servers"] {
-        if let Some(tbl) = v.pointer(ptr).and_then(Value::as_object) {
-            for (name, spec) in tbl {
-                let enabled = spec.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-                if enabled {
-                    return Err(ProviderError::unsupported(format!(
-                        "Codex restricted turn still has enabled MCP server `{name}` after disabling overrides; failing closed"
-                    )));
+/// Paginates `mcpServerStatus/list` for `thread_id` BEFORE `turn/start` on a restricted turn and
+/// fails closed unless every reported server is `runtimeStatus == "disabled"` with no exposed
+/// tools (or the list is empty). Rejects RPC errors, missing `data`, repeated cursors, or
+/// truncated pagination.
+fn verify_thread_has_no_enabled_mcp(
+    conn: &mut RpcConn,
+    thread_id: &str,
+    timeout: Duration,
+    cancel: &TurnControl,
+) -> Result<(), ProviderError> {
+    const MAX_MCP_STATUS_PAGES: usize = 64;
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = std::collections::HashSet::new();
+
+    for _ in 0..MAX_MCP_STATUS_PAGES {
+        let mut params = json!({"threadId": thread_id});
+        if let Some(c) = &cursor {
+            params["cursor"] = json!(c);
+        }
+        let v = conn
+            .call("mcpServerStatus/list", params, timeout, cancel)
+            .map_err(|e| match e {
+                CallError::Cancelled => cancelled(),
+                other => ProviderError::unsupported(format!(
+                    "Codex restricted turn could not verify thread MCP servers via mcpServerStatus/list ({other:?}); failing closed before turn/start"
+                )),
+            })?;
+        let Some(entries) = v.get("data").and_then(Value::as_array) else {
+            return Err(ProviderError::unsupported(
+                "Codex mcpServerStatus/list returned no `data` array; failing closed before turn/start",
+            ));
+        };
+        for entry in entries {
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("<unnamed>");
+            let status = entry.get("runtimeStatus").and_then(Value::as_str);
+            let has_tools = entry
+                .get("tools")
+                .and_then(Value::as_object)
+                .is_some_and(|t| !t.is_empty());
+            if status != Some("disabled") || has_tools {
+                return Err(ProviderError::unsupported(format!(
+                    "Codex restricted turn has active/unverified MCP server `{name}` \
+                     (runtimeStatus={status:?}, has_tools={has_tools}); failing closed before turn/start"
+                )));
+            }
+        }
+        match v.get("nextCursor") {
+            None | Some(Value::Null) => return Ok(()),
+            Some(Value::String(next)) if next.is_empty() => return Ok(()),
+            Some(Value::String(next)) => {
+                if !seen_cursors.insert(next.clone()) {
+                    return Err(ProviderError::unsupported(
+                        "Codex mcpServerStatus/list returned a repeated pagination cursor; failing closed",
+                    ));
                 }
+                cursor = Some(next.clone());
+            }
+            Some(_) => {
+                return Err(ProviderError::unsupported(
+                    "Codex mcpServerStatus/list returned a non-string nextCursor; failing closed",
+                ));
             }
         }
     }
-    Ok(())
+    Err(ProviderError::unsupported(
+        "Codex mcpServerStatus/list exceeded pagination cap without finishing; failing closed",
+    ))
 }
 
 /// Encodes the JSON-RPC response body for one of Codex's three approval request methods per
@@ -1876,9 +1930,6 @@ impl CodexDriver {
             other => other,
         }
         .map_err(|e| call_error(method, e, conn))?;
-        if req.allowed_tools.is_some() {
-            verify_no_enabled_mcp_in_thread_response(&v)?;
-        }
         let id = v
             .pointer("/thread/id")
             .and_then(Value::as_str)
@@ -1891,6 +1942,9 @@ impl CodexDriver {
                 )
                 .uncertain()
             })?;
+        if req.allowed_tools.is_some() {
+            verify_thread_has_no_enabled_mcp(conn, id, self.limits.request_timeout, &exec.cancel)?;
+        }
         // The model the thread actually runs (the account default when none was asked for).
         let model = str_at(&v, "model")
             .and_then(|m| safe_token("model", m).ok())
@@ -2167,9 +2221,9 @@ impl CodexDriver {
             ));
         }
         if let Some(tools) = req.allowed_tools.as_deref() {
-            if !crate::tool_allowlist::allows_read(tools) {
+            if !crate::tool_allowlist::allows_full_read_set(tools) {
                 return Err(ProviderError::unsupported(
-                    "Codex app-server cannot enforce a zero-read tool allowlist (built-in safe read commands run without approval)",
+                    "Codex app-server requires the full read/grep/glob set on restricted turns (built-in safe read/search commands run without approval)",
                 ));
             }
         }
