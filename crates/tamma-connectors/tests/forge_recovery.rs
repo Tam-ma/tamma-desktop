@@ -178,6 +178,54 @@ fn incomplete_advertisements_refuse_the_workflow_push_before_any_pack_is_sent() 
     assert!(transport.requests().iter().all(|req| req.method == "GET"));
 }
 
+/// The real push path refuses a range whose added lines carry a value Tamma holds, even in a
+/// file whose name is ordinary: the name check in `publish` would let it through, so only the
+/// push-range secret guard stops it, before any request reaches the remote.
+#[test]
+fn a_held_value_in_an_ordinary_file_is_never_pushed() {
+    use std::sync::Arc;
+    use tamma_connectors::{null_sink, testing::Scripted, Connectors, ConnectorsConfig};
+    const HELD: &str = "held-push-value-6f2c9e81d4a7b350";
+    let fx = project();
+    let repo = common::stacked_repo(fx.dir.path());
+    let base = common::rev(&repo, "main");
+    // Committed with plain git, as a person might outside Tamma; Tamma's own commit guard is
+    // not on this path.
+    std::fs::write(repo.join("notes.txt"), format!("endpoint key: {HELD}\n")).unwrap();
+    common::git(&repo, &["add", "notes.txt"]);
+    common::git(&repo, &["commit", "-q", "-m", "notes"]);
+    let head = common::rev(&repo, "HEAD");
+    tamma_secrets::guard::remember(HELD);
+
+    let transport = Arc::new(Scripted::new());
+    let mut cfg = ConnectorsConfig::new(fx.dir.path().join("connectors"));
+    cfg.transport = transport.clone();
+    cfg.vault = Some(fx.vault.clone());
+    let svc = Connectors::open(cfg, null_sink()).unwrap();
+    let git = tamma_git::Git::system().unwrap();
+    let err = svc
+        .push_workflow_branch(
+            "gh",
+            REPO,
+            &git,
+            &repo,
+            "refs/heads/tamma/fixture",
+            &head,
+            &base,
+        )
+        .unwrap_err();
+    assert_eq!(err.stable_code(), Some("REPO.BLOCKED_SECRET"));
+    assert!(
+        !format!("{err} {:?}", err.data).contains(HELD),
+        "the refusal never names the value"
+    );
+    assert!(
+        transport.requests().is_empty(),
+        "nothing reached the remote: {:?}",
+        transport.requests()
+    );
+}
+
 #[test]
 fn legacy_merge_receipts_restore_the_missing_head_from_the_cached_pr() {
     let fx = project();

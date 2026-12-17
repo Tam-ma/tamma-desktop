@@ -30,9 +30,11 @@
     /**
      * The rows waiting on the person, with when each started to wait. A row that newly appears
      * here (or waits again, later) is brought into view: the last row by following the tail
-     * again, an earlier row by scrolling to its start. A row that stops waiting moves nothing.
+     * again, an earlier row by scrolling to its start. When `onlyWhenAtBottom` is set, only
+     * auto-scroll while the reader is already at or near the bottom, leaving history readers in
+     * place with the "jump to latest" affordance. A row that stops waiting moves nothing.
      */
-    waiting?: readonly { id: string; since: number }[];
+    waiting?: readonly { id: string; since: number; onlyWhenAtBottom?: boolean }[];
   }
 
   let {
@@ -338,7 +340,7 @@
   let revealed = new Map<string, number>(untrack(() => waiting.map((w) => [w.id, w.since] as const)));
   $effect(() => {
     const now = waiting;
-    let news: { id: string; since: number } | null = null;
+    let news: { id: string; since: number; onlyWhenAtBottom?: boolean } | null = null;
     for (const w of now) {
       const before = revealed.get(w.id);
       if (before !== undefined && w.since <= before) continue;
@@ -348,7 +350,9 @@
     revealed = new Map(now.map((w) => [w.id, w.since] as const));
     if (!news) return;
     const id = news.id;
+    const onlyWhenAtBottom = news.onlyWhenAtBottom === true;
     untrack(() => {
+      if (onlyWhenAtBottom && !atBottom) return;
       const index = items.findIndex((i) => i.id === id);
       if (index >= 0 && index < items.length - 1) scrollToRow(index);
       else jumpToLatest();

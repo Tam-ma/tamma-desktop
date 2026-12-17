@@ -183,6 +183,12 @@
     escalate: "devruns.choice.escalate",
     retry: "devruns.choice.retry",
     abort: "devruns.choice.abort",
+    known_issue: "devruns.choice.known_issue",
+    known_issue_fix_next: "devruns.choice.known_issue_fix_next",
+    tech_debt: "devruns.choice.tech_debt",
+    tech_debt_fix_next: "devruns.choice.tech_debt_fix_next",
+    approve: "devruns.choice.approve",
+    skip: "devruns.choice.skip",
   };
   const extraChoices = $derived((Object.keys(CHOICE_KEYS) as Exclude<DevChoice, "answer">[]).filter((c) => offers.has(c)));
 </script>
@@ -206,6 +212,9 @@
     </div>
   {:else if run.lastError && active}
     <p class="mt-1 text-2xs text-faint" data-testid="devrun-retrying">{i18n.t("devruns.status.error", { message: run.lastError })}</p>
+  {/if}
+  {#if run.fileIssueFailure}
+    <p class="mt-1 text-2xs text-warn" data-testid="devrun-file-issue-failed">{i18n.t(`devruns.fileIssueFailed.${run.fileIssueFailure}` as MessageKey)}</p>
   {/if}
 
   <ol class="mt-1.5 flex flex-wrap gap-1" aria-label={i18n.t("devruns.stagesLabel", { name })} data-testid="devrun-stages">

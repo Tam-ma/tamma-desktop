@@ -1659,7 +1659,11 @@ fn orc_start_args(args: &Value, project: &str, root: Option<&(String, String)>) 
     out["project_id"] = json!(project);
     if let Some((_, path)) = root {
         out["repo_path"] = json!(path);
-    } else if out["definition_id"] == "adl.issue-to-pr" {
+    } else if out["definition_id"]
+        .as_str()
+        .and_then(crate::engine::definition)
+        .is_some_and(|d| d.writes_repo())
+    {
         return Err(WorkflowError::coded(
             tamma_core::ErrorCode::InvalidParams,
             START_NO_FOLDER,

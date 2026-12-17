@@ -34,6 +34,7 @@ use super::missing_tool::{self, MISSING_TOOL};
 use super::receipt::{
     is_sha256, CodingReceipt, DocKind, DocSummary, MissingTool, Outcome, ReviewIssue, StepReceipt,
 };
+use super::review_loop::{self, Assessment, ReviewLoop, Verdict};
 use super::DevDecision;
 use crate::requirements::policy::PendingWait;
 use crate::requirements::{ReqWait, WaitChoice};
@@ -70,6 +71,98 @@ pub const MAX_STEPS: u32 = 40;
 /// its debug runs; time spent waiting on the person does not count).
 pub const MAX_WORK_MS: i64 = 2 * 60 * 60 * 1_000;
 pub const DEFAULT_MAX_GREEN_ATTEMPTS: u32 = 3;
+/// Self-review rounds before the runaway guard asks for a decision. A last resort: a run that
+/// keeps making progress normally finishes well before it (see [`review_loop`]).
+pub const DEFAULT_REVIEW_ROUND_CAP: u32 = review_loop::DEFAULT_MAX_ROUNDS;
+
+/// The self-review loop is stuck: a second round in a row made no progress (see
+/// [`review_loop::judge`]). The Orchestrator decides when it has the authority, else the person.
+pub const REVIEW_STUCK: &str = "stuck";
+/// The runaway guard: more self-review rounds than the cap, though they still progressed.
+/// Decided the same way as [`REVIEW_STUCK`].
+pub const ROUND_CAP_REACHED: &str = "round_cap_reached";
+/// Re-design with a direction, then go on (the Orchestrator's choice; the person's card offers
+/// a direction only).
+pub const CHOICE_REPLAN: &str = "replan";
+/// Done: the open findings are an accepted limitation, recorded as a known issue.
+pub const CHOICE_KNOWN_ISSUE: &str = "known_issue";
+/// Done with a known issue, and its fix runs next.
+pub const CHOICE_KNOWN_ISSUE_FIX_NEXT: &str = "known_issue_fix_next";
+/// Done, the fix deferred as tech debt.
+pub const CHOICE_TECH_DEBT: &str = "tech_debt";
+/// Defer as tech debt, and its fix runs next.
+pub const CHOICE_TECH_DEBT_FIX_NEXT: &str = "tech_debt_fix_next";
+/// Who decided a stuck review.
+pub const BY_ORCHESTRATOR: &str = "orchestrator";
+pub const BY_PERSON: &str = "person";
+
+/// Whether a wait is a stuck or capped self-review's decision.
+pub fn is_review_decision(reason: Option<&str>) -> bool {
+    matches!(reason, Some(REVIEW_STUCK | ROUND_CAP_REACHED))
+}
+
+/// One judged self-review round, for the card and the `REVIEW.LOOP.ROUND_JUDGED` event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoundJudged {
+    pub round: u32,
+    /// `progress`, `try_different`, `stuck` or `round_cap_reached`.
+    pub verdict: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repeated: Vec<String>,
+    /// `checked` or `skipped` (a round without a test count or a change hash).
+    pub tests_count_check: String,
+    pub change_check: String,
+}
+
+/// How a stuck or capped review was resolved, for the `REVIEW.LOOP.RESOLVED` event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopResolution {
+    /// The stop it answered: `stuck` or `round_cap_reached`.
+    pub on: String,
+    /// `direction`, `replan`, `known_issue`, `tech_debt` or `cancel`.
+    pub decision: String,
+    /// `orchestrator` or `person`.
+    pub by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+}
+
+/// An open finding's rating, by id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rated {
+    pub id: String,
+    #[serde(flatten)]
+    pub assessment: Assessment,
+}
+
+/// How a stuck or capped review ended the run (a known issue or tech debt).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewDecision {
+    /// `known_issue` or `tech_debt`.
+    pub deferred_as: String,
+    /// `backlog` or `fix_next`.
+    pub fix_when: String,
+    /// `orchestrator` or `person`.
+    pub deferred_by: String,
+    /// `p0`–`p3` from the assessment, when the findings were rated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    /// The stop it answered: `stuck` or `round_cap_reached`.
+    pub on: String,
+    /// The decider's reason, or for tech debt its suggested fix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The open findings (ids and closed values) and their ratings (with the reviewer's floor).
+    pub findings: Vec<ReviewIssue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assessment: Vec<Rated>,
+    /// What the assessment recommended (`revise`, `tech_debt` or `known_issue`) and when.
+    pub recommended: String,
+    pub recommended_when: String,
+}
+
 pub const MAX_DEBUG_ROUNDS: u32 = 2;
 pub const DEFAULT_WAIT_SECS: u64 = 3_600;
 pub const MAX_CHECKS: usize = 16;
@@ -525,26 +618,67 @@ pub struct State {
     /// run and the runs of its chain): asked once, and the checks they chose to skip.
     #[serde(default)]
     pub tools: missing_tool::Answered,
-    /// The first self-review rejection's findings (ids and closed values only). Later rounds
-    /// re-check these; a new finding counts only when it blocks, and on the last attempt only
-    /// a blocking finding that repeats one of these may settle.
+    /// Every finding the self-review rounds have raised so far (ids and closed values). Later
+    /// rounds re-check these and the code the latest fix touched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_review_baseline: Option<Vec<ReviewIssue>>,
     /// Self-review findings that did not block: passed on as notes, not fixed now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_notes: Vec<ReviewIssue>,
-    /// The last self-review attempt settled on findings that kept coming back with the tests
-    /// green.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub review_settled: bool,
+    /// The runaway guard ([`DEFAULT_REVIEW_ROUND_CAP`], kept to 1–50).
+    #[serde(default = "default_review_round_cap")]
+    pub max_review_rounds: u32,
+    /// The self-review loop's memory: rounds, strikes, ids, counts and hashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_loop: Option<ReviewLoop>,
+    /// Every judged self-review round, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_tried: Vec<RoundJudged>,
+    /// The open blocking findings of the last rejecting review.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_open: Vec<ReviewIssue>,
+    /// The direction a stuck review goes on with: every later fix and review is told it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_direction: Option<String>,
+    /// Who gave `review_direction` (`person` or `orchestrator`). Only a person's direction may
+    /// drop a critical or security finding as out of scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_direction_by: Option<String>,
+    /// Directions the Orchestrator has given this run (it may give one; then done or a person).
+    #[serde(default)]
+    pub review_orc_directions: u32,
+    /// Who is answering the review decision being applied (set by the driver with the answer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_answer_by: Option<String>,
+    /// Every resolved stuck or capped review, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_resolutions: Vec<LoopResolution>,
+    /// How a stuck or capped review ended the run (a known issue or tech debt).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_decision: Option<ReviewDecision>,
     /// The clock of the receipt or answer being applied (stamps a wait's expiry).
     #[serde(skip)]
     now_ms: i64,
 }
 
 /// What blocks a self-review, and how it reports its findings: the cell's `SelfReviewRules`
-/// (Tamma PR #739) word for word, so the local and the full setup ask the same thing.
-pub const SELF_REVIEW_RULES: &str = "Report every finding in review_issues as {\"id\", \"severity\", \"category\"}: id is short and stable (letters, digits, _ or -; keep an earlier finding's id when you see it again); severity is blocking | major | minor | nit; category is acceptance (an acceptance criterion is not met) | plan (the design notes are not followed) | regression (existing behaviour broke) | security | edge_case | test | maintainability | style | documentation | performance | other. Only these block: a security finding, or a major or blocking finding in acceptance, plan or regression. Report review_approved: false only when one of those is open, with the findings in notes; otherwise report review_approved: true and still list the other findings: they are passed on as notes, not fixed now. Do not look for edge cases the task, its acceptance criteria and the design notes did not ask for. A failing test always blocks: report tests_passed: false.";
+/// (Tamma PR #743) word for word, but for its last sentence ([`CELL_RULES_MEASURES`]): on this
+/// computer Tamma runs the tests and hashes the change itself, so the agent is not asked for them.
+pub const SELF_REVIEW_RULES: &str = "Report every finding in review_issues as {\"id\", \"severity\", \"category\"}: id is short and stable (letters, digits, _ or -); a new finding gets an id not used before in this run, and an earlier finding keeps its id when you see it again; severity is blocking | major | minor | nit; category is acceptance (an acceptance criterion is not met) | plan (the design notes are not followed) | regression (existing behaviour broke) | security | edge_case | test | maintainability | style | documentation | performance | other. Only these block: a security finding, or a major or blocking finding in acceptance, plan or regression. Report review_approved: false only when one of those is open, with the findings in notes; otherwise report review_approved: true and still list the other findings: they are passed on as notes, not fixed now. Do not look for edge cases the task, its acceptance criteria and the design notes did not ask for. A failing test always blocks: report tests_passed: false. Report everything at once: when you find a problem, look for every other place with the same pattern (the sibling function, the other branch, the other direction) and report each instance now, not in a later round.";
+/// The sentence the cell's rules end with, which this computer leaves out (it measures both).
+pub const CELL_RULES_MEASURES: &str = "Report coding.tests_total (tests passing in the full run) and coding.change_sha256 (sha256 of `git diff base...HEAD`).";
+/// Local only: the reviewer rates each finding, since a local Orchestrator answers with a choice
+/// and a reason, not a rating. Named as the cell's assessment (Tamma PR #743).
+pub const SELF_REVIEW_RISK: &str = "For each finding in review_issues also give assessment: {\"impact\": data_loss | wrong_results | broken_feature | degraded | cosmetic | internal, \"probability\": common | specific_inputs | rare | theoretical, \"severity\": critical | major | minor | trivial, \"workaround\", \"detectable\", \"reversible\", \"by_design\" (true or false), and a short impact_reason, probability_reason and severity_reason}. A finding you do not rate is treated as critical if the review gets stuck.";
+/// The fix brief's whole-class instruction (the cell's `FixWholeClassNote`).
+const FIX_WHOLE_CLASS_NOTE: &str = " Fix each finding everywhere the same pattern occurs (for example the same bug in a sibling function), not only the line named, and add a test for each place you fix.";
+/// The fix brief after failing tests at self-review (the cell's `SelfReviewTestsFailedNote`).
+const SELF_REVIEW_TESTS_FAILED_NOTE: &str =
+    "Self-review found failing tests. Make the full suite pass without editing the red tests.";
+
+fn default_review_round_cap() -> u32 {
+    DEFAULT_REVIEW_ROUND_CAP
+}
 
 /// How an `n/a` on error handling, logging or data is given (shown in the step brief).
 pub const NA_RULE: &str = "An n/a on error_handling, logging, logs or data needs a reason Tamma can check, in the item's `na`: {\"kind\": \"no_write_or_fail_path\"} when the change touches no code that writes or fails (Tamma reads the run's change from git), or {\"kind\": \"repo_rule\", \"file\": \"a document, config file or linter config the repository tracks at the run's base, unchanged by this run\", \"quote\": \"the rule's own words in that file\"}. The quote must forbid something (never, must not, do not, forbid, or a linter's no-… rule) and name what it is about (console, log or print for logging; throw, catch, error or exception for error handling; write, store, persist, save or database for data). Code that already logs disproves a logging rule; for error handling and data, a touched line that writes or fails means the item applies. At design there is no change yet: mark the item done with the plan, or cite a repo_rule. An n/a Tamma cannot check is sent back.";
@@ -802,7 +936,16 @@ impl State {
             tools: missing_tool::Answered::default(),
             self_review_baseline: None,
             review_notes: Vec::new(),
-            review_settled: false,
+            max_review_rounds: DEFAULT_REVIEW_ROUND_CAP,
+            review_loop: None,
+            review_tried: Vec::new(),
+            review_open: Vec::new(),
+            review_direction: None,
+            review_direction_by: None,
+            review_orc_directions: 0,
+            review_answer_by: None,
+            review_resolutions: Vec::new(),
+            review_decision: None,
             now_ms: 0,
         }
     }
@@ -931,6 +1074,7 @@ impl State {
                 step_seq: self.steps + 1,
                 brief: self.brief(),
                 round: self.debug_rounds,
+                file_issue: None,
             },
         }
     }
@@ -953,8 +1097,19 @@ impl State {
         if !self.review_notes.is_empty() {
             out["review_notes"] = json!(self.review_notes);
         }
-        if self.review_settled {
-            out["review_settled"] = json!(true);
+        if let Some(d) = &self.review_decision {
+            // As the cell's coding result: deferred_as, fix_when, deferred_by, priority.
+            out["deferred_as"] = json!(d.deferred_as);
+            out["fix_when"] = json!(d.fix_when);
+            out["deferred_by"] = json!(d.deferred_by);
+            if let Some(p) = &d.priority {
+                out["priority"] = json!(p);
+            }
+            out["review_decision"] = json!(d);
+            out["outcome"] = json!(match d.deferred_as.as_str() {
+                CHOICE_KNOWN_ISSUE => "done_known_issue",
+                _ => "done_tech_debt",
+            });
         }
         if let Some(reason) = &self.direct_fix_reason {
             out["sendback_reason"] = json!(reason);
@@ -1044,10 +1199,11 @@ impl State {
                         r.status == super::receipt::Status::Succeeded
                             && r.tests_passed == Some(false)
                     }) => {}
-            // A self-review that rejected the work with a finding list is judged by its
-            // findings (`judge_self_review`), not sent back for the rejection alone.
+            // A self-review that answered (approved or not, tests green or not) is judged by
+            // its findings and the progress since the last round (`judge_self_review`), not
+            // sent back for the rejection alone.
             Outcome::NeedsRevision
-                if stage == SELF_REVIEW && receipt.is_some_and(Self::is_listed_rejection) => {}
+                if stage == SELF_REVIEW && receipt.is_some_and(Self::is_review_answer) => {}
             Outcome::Failed | Outcome::NeedsRevision => {
                 let code = match (receipt, outcome) {
                     (None, _) => "receipt_unreadable",
@@ -1573,6 +1729,15 @@ impl State {
                 "The run was not waiting for an answer.",
             );
         }
+        if let Some(code) = self
+            .pending
+            .as_ref()
+            .map(|w| w.reason_code.clone())
+            .filter(|c| is_review_decision(Some(c)))
+        {
+            let c = choice.trim().to_ascii_lowercase();
+            return next.apply_review_decision(&code, &c, answer);
+        }
         if self
             .pending
             .as_ref()
@@ -1679,7 +1844,7 @@ impl State {
     }
 
     /// A self-review that rejected the work and listed its findings, with the tests not
-    /// failing: its findings decide, not the rejection alone.
+    /// failing: a failed checklist item is then not an evidence gap (the list says what failed).
     fn is_listed_rejection(r: &StepReceipt) -> bool {
         r.status == super::receipt::Status::Succeeded
             && !r.turn_stopped
@@ -1688,79 +1853,439 @@ impl State {
             && r.review_issues.is_some()
     }
 
-    /// Where a self-review leads (Tamma PR #739's `JudgeSelfReview`, so the local and the full
-    /// setup behave alike). `self` is the state before the step, `next` after it.
-    /// - No finding list: approved completes, anything else goes back to green, as before.
-    /// - Nothing blocks ([`ReviewIssue::is_blocking`]): complete, the findings kept as notes.
-    /// - The last attempt, and every blocking finding repeats one of the first rejection's and
-    ///   is not acceptance, regression or security: settle, complete with the findings noted.
-    /// - Otherwise back to green with the blocking findings named.
-    ///
-    /// Failing tests never get here: they send the step back to green first.
+    /// A self-review that gave its verdict (the tests may have failed).
+    fn is_review_answer(r: &StepReceipt) -> bool {
+        r.status == super::receipt::Status::Succeeded
+            && !r.turn_stopped
+            && r.review_approved.is_some()
+    }
+
+    /// Where a self-review leads. What blocks follows Tamma PR #739: a security finding, or a
+    /// major finding tied to an acceptance criterion, the plan or a regression; anything else
+    /// is a note. How long the loop runs follows progress, not a count ([`review_loop::judge`],
+    /// the cell's `DesktopReviewProgress`, Tamma PR #743):
+    /// - Nothing blocks: complete, the findings kept as notes.
+    /// - Progress: the next fix round, with no limit but the runaway guard.
+    /// - The first round without progress: a fix round told why, and to take another approach.
+    /// - A second in a row: stuck ([`REVIEW_STUCK`]); past the cap, [`ROUND_CAP_REACHED`]. Both
+    ///   ask for a decision, the Orchestrator's first when it has the authority.
     fn judge_self_review(self, before: &State, receipt: &StepReceipt) -> State {
         // No `review_approved` is no answer: back to green, whatever the list says (the cell's
         // `answered`), so a reply that leaves the field out and lists only nits cannot pass.
         if receipt.review_approved.is_none() {
             return self.revise(SELF_REVIEW, GREEN, None, true, "review_not_approved");
         }
-        let Some(issues) = receipt.review_issues.clone() else {
-            if receipt.review_approved != Some(true) {
-                return self.revise(SELF_REVIEW, GREEN, None, true, "review_not_approved");
+        let tests_failed = receipt.tests_passed == Some(false);
+        if !tests_failed {
+            match &receipt.review_issues {
+                None if receipt.review_approved == Some(true) => {
+                    return self.terminal(
+                        COMPLETE,
+                        "completed",
+                        "The change is tested and reviewed.",
+                    );
+                }
+                Some(list) if !list.iter().any(ReviewIssue::is_blocking) => {
+                    return self.complete_self_review(receipt, list.clone());
+                }
+                _ => {}
             }
-            return self.terminal(COMPLETE, "completed", "The change is tested and reviewed.");
-        };
-        let blocking: Vec<&ReviewIssue> = issues.iter().filter(|i| i.is_blocking()).collect();
-        if blocking.is_empty() {
-            return self.complete_self_review(receipt, issues, false);
         }
-        let baseline = before
-            .self_review_baseline
-            .clone()
-            .unwrap_or_else(|| issues.clone());
-        let used = before.attempts.get(SELF_REVIEW).copied().unwrap_or(0) + 1;
-        if used >= before.max_retries_for(SELF_REVIEW)
-            && blocking
-                .iter()
-                .all(|i| i.may_settle() && baseline.iter().any(|b| b.id == i.id))
-        {
-            return self.complete_self_review(receipt, issues, true);
+        let issues = receipt.review_issues.clone().unwrap_or_default();
+        let blocking: Vec<ReviewIssue> =
+            issues.iter().filter(|i| i.is_blocking()).cloned().collect();
+        let ids: Option<Vec<String>> = receipt
+            .review_issues
+            .as_ref()
+            .map(|_| blocking.iter().map(|i| i.id.clone()).collect());
+        let measured = receipt.coding.as_ref();
+        let (verdict, l) = review_loop::judge(
+            before.review_loop.as_ref(),
+            ids.as_deref(),
+            !tests_failed,
+            measured.and_then(|c| c.tests_total),
+            measured.and_then(|c| c.change_sha256.as_deref()),
+            before.max_review_rounds,
+        );
+        let mut next = self;
+        let mut seen = before.self_review_baseline.clone().unwrap_or_default();
+        for i in &issues {
+            if !seen.iter().any(|b| b.id == i.id) {
+                seen.push(i.clone());
+            }
         }
-        let notes: Vec<ReviewIssue> = issues
+        next.self_review_baseline = Some(seen);
+        next.review_notes = issues
             .iter()
             .filter(|i| !i.is_blocking())
             .cloned()
             .collect();
-        let mut note = format!(
-            "Self-review found blocking findings: {}. Fix these first.",
-            describe(blocking.iter().copied())
+        if ids.is_some() {
+            next.review_open = blocking.clone();
+        }
+        let check = |done: bool| if done { "checked" } else { "skipped" }.to_owned();
+        next.review_tried.push(RoundJudged {
+            round: l.rounds,
+            verdict: verdict.as_str().into(),
+            reason: l.last_reason.clone(),
+            repeated: l.repeated.clone(),
+            tests_count_check: check(l.tests_count_checked),
+            change_check: check(l.change_checked),
+        });
+        next.review_loop = Some(l.clone());
+        let prefix = match verdict {
+            Verdict::Stuck => return next.review_decision_wait(REVIEW_STUCK, ""),
+            Verdict::CapReached => return next.review_decision_wait(ROUND_CAP_REACHED, ""),
+            Verdict::TryDifferent => Some(review_loop::different_approach_note(&l)),
+            Verdict::Progress => None,
+        };
+        let note = next.fix_note(&blocking, tests_failed, prefix.as_deref());
+        let code = format!(
+            "self_review_{}",
+            l.last_reason.as_deref().unwrap_or("blocking")
         );
-        if !notes.is_empty() {
-            note.push_str(&format!(
+        next.send_back_from_review(&note, &code, l.rounds)
+    }
+
+    /// The note a fix round gets after a rejecting review (the cell's wording): the findings,
+    /// fix every place and test every place; after a round without progress, why it was
+    /// rejected and to take another approach first.
+    fn fix_note(
+        &self,
+        blocking: &[ReviewIssue],
+        tests_failed: bool,
+        prefix: Option<&str>,
+    ) -> String {
+        let mut n = prefix.map(|p| format!("{p} ")).unwrap_or_default();
+        if !blocking.is_empty() {
+            n.push_str(&format!(
+                "Self-review found blocking findings: {}. Fix these first.{FIX_WHOLE_CLASS_NOTE}",
+                describe(blocking.iter())
+            ));
+        } else if tests_failed {
+            n.push_str(SELF_REVIEW_TESTS_FAILED_NOTE);
+        } else {
+            n.push_str(&format!("Self-review rejected the change without a finding list. Read its notes on this computer and fix what it found.{FIX_WHOLE_CLASS_NOTE}"));
+        }
+        if !self.review_notes.is_empty() {
+            n.push_str(&format!(
                 " Noted, not required now: {}.",
-                describe(notes.iter())
+                describe(self.review_notes.iter())
             ));
         }
-        let mut next = self;
-        next.self_review_baseline = Some(baseline);
-        next.review_notes = notes;
-        next.revise(
-            SELF_REVIEW,
-            GREEN,
-            Some(&note),
-            true,
-            "self_review_blocking",
+        if let Some(d) = &self.review_direction {
+            n.push_str(&format!(" Keep to this direction: {d}"));
+        }
+        truncate(&n, MAX_NOTES_CHARS)
+    }
+
+    /// Back to green from a rejecting review. No fixed budget is spent: progress decides.
+    fn send_back_from_review(mut self, note: &str, code: &str, round: u32) -> State {
+        self.rerun = Some(Rerun {
+            reason: code.to_owned(),
+            of: Some(SELF_REVIEW.to_owned()),
+            attempt: round,
+        });
+        self.last_notes = Some(note.to_owned());
+        self.stage = GREEN.into();
+        self.is_revision = true;
+        self
+    }
+
+    /// The open findings' ratings, with the reviewer's view as a floor (`None`: some open
+    /// finding is unrated, or the review gave no ids).
+    pub fn review_assessment(&self) -> Option<Vec<(String, Assessment)>> {
+        if self.review_open.is_empty() {
+            return None;
+        }
+        review_loop::assess(&self.review_open)
+    }
+
+    /// What the assessment recommends, and when.
+    fn review_recommendation(&self) -> (&'static str, &'static str) {
+        let a = self.review_assessment();
+        (
+            review_loop::recommend(a.as_deref()),
+            review_loop::recommend_when(a.as_deref()),
         )
     }
 
-    /// The self-review passes with `notes` kept. A listed rejection reaches here before any
-    /// evidence check: it must still show evidence for its checklist (a failed item is allowed,
-    /// the finding list says what failed), and its checks and documents are merged now.
-    fn complete_self_review(
-        mut self,
-        receipt: &StepReceipt,
-        notes: Vec<ReviewIssue>,
-        settled: bool,
-    ) -> State {
+    /// Whether only a person may accept the open findings as done: one is critical (after the
+    /// reviewer's floor), they are unrated, or the last round left them unknown (no finding
+    /// ids, or failing or fewer tests).
+    /// The cell's `DirectionForReview`. A person may drop findings as out of scope (they may
+    /// also accept critical work as done). The Orchestrator may not: under its direction every
+    /// critical or security finding still blocks, whatever the direction says.
+    fn direction_for_review(&self, d: &str) -> String {
+        if self.review_direction_by.as_deref() == Some(BY_PERSON) {
+            format!(" The work carries on under this direction from the person; judge it by it (a finding it drops as out of scope does not block): \"{d}\".")
+        } else {
+            format!(" The work carries on under this direction from the Orchestrator: \"{d}\". It does not change what blocks: every critical or security finding still blocks, even one the direction calls out of scope.")
+        }
+    }
+
+    pub fn review_needs_person_to_accept(&self) -> bool {
+        // The last round gave no finding ids, or its tests failed or shrank: what is open now
+        // is not known, so the earlier ratings cannot decide that the work is done.
+        let stale = self.review_loop.as_ref().is_some_and(|l| {
+            matches!(
+                l.last_reason.as_deref(),
+                Some(review_loop::NO_IDS | review_loop::TESTS_REGRESSED)
+            )
+        });
+        if stale {
+            return true;
+        }
+        match self.review_assessment() {
+            None => true,
+            Some(a) => a.iter().any(|(_, x)| review_loop::is_critical(x)),
+        }
+    }
+
+    /// Whether the Orchestrator can do anything with this stuck review: give its one direction,
+    /// or accept within its authority. If not, the card goes straight to the person.
+    pub fn orchestrator_can_settle(&self) -> bool {
+        self.review_orc_directions == 0 || !self.review_needs_person_to_accept()
+    }
+
+    /// The Orchestrator's answer to a stuck review, checked against its authority (the cell's
+    /// settle rules): a person-only cancel; a direction needs text and is given once per run;
+    /// a critical or unrated finding is never accepted as done by it; going against the
+    /// recommendation needs a reason. `Err` says why, in words for its next turn.
+    pub fn orchestrator_may_decide(&self, choice: &str, note: Option<&str>) -> Result<(), String> {
+        let note = note.map(str::trim).filter(|n| !n.is_empty());
+        let (recommended, _) = self.review_recommendation();
+        match choice {
+            CHOICE_ABORT => Err("Only the person can cancel the run: give it to them with workflow.ask_person.".into()),
+            CHOICE_RETRY | CHOICE_REPLAN if note.is_none() => {
+                Err("A direction needs text: give it as the note.".into())
+            }
+            CHOICE_RETRY | CHOICE_REPLAN if self.review_orc_directions > 0 => Err(
+                "You gave this run its one direction already: accept it as done (if you may) or give it to the person with workflow.ask_person.".into(),
+            ),
+            CHOICE_RETRY | CHOICE_REPLAN => Ok(()),
+            CHOICE_KNOWN_ISSUE | CHOICE_KNOWN_ISSUE_FIX_NEXT | CHOICE_TECH_DEBT | CHOICE_TECH_DEBT_FIX_NEXT => {
+                if self.review_needs_person_to_accept() {
+                    return Err("A finding is critical, not rated, or not known after the last round (no finding ids, or failing tests), so only a person can accept the work as done: give a direction, or give it to the person with workflow.ask_person.".into());
+                }
+                let kind = if choice.starts_with(CHOICE_TECH_DEBT) { CHOICE_TECH_DEBT } else { CHOICE_KNOWN_ISSUE };
+                if kind != recommended && note.is_none() {
+                    return Err(format!(
+                        "The assessment recommends: {}. Going against it needs your reason in the note.",
+                        review_loop::option_label(recommended)
+                    ));
+                }
+                Ok(())
+            }
+            _ => Err("That is not one of the choices.".into()),
+        }
+    }
+
+    /// The decision a stuck or capped review asks for (the cell's `DesktopLoopSettle` card):
+    /// the open findings with their ratings, what was tried, and every option, the
+    /// recommended one first. `prefix` says why it is asked again, when it is.
+    fn review_decision_wait(mut self, code: &str, prefix: &str) -> State {
+        let assessed = self.review_assessment();
+        let (recommended, when) = self.review_recommendation();
+        let mut q = String::from(prefix);
+        q.push_str(match code {
+            ROUND_CAP_REACHED => "Self-review was still making progress but reached the runaway guard (the round cap).",
+            _ => "Self-review is stuck: two rounds in a row made no progress.",
+        });
+        if self.review_open.is_empty() {
+            q.push_str(" The review gave no finding ids.");
+        } else {
+            q.push_str(&format!(
+                " Open findings: {}.",
+                describe(self.review_open.iter())
+            ));
+        }
+        match &assessed {
+            Some(a) => q.push_str(&format!(
+                " Risk (the reviewer's words, untrusted): {}. Recommended: {}, {when}.",
+                a.iter()
+                    .map(|(id, x)| review_loop::describe(id, x))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                review_loop::option_label(recommended),
+            )),
+            None => q.push_str(" The findings were not rated."),
+        }
+        q.push_str(&format!(" Tried: {}.", self.tried_text()));
+        if self.review_needs_person_to_accept() {
+            q.push_str(" A finding is critical or not rated, so only a person can accept the work as done.");
+        }
+        q.push_str(
+            " Give the agents a direction, record it as a known issue, or defer it as tech debt?",
+        );
+        let options = person_options(recommended, when);
+        self.wait_seq += 1;
+        let stage = self.stage.clone();
+        self.stage = GREEN.into();
+        self.is_revision = true;
+        self.pending = Some(PendingWait {
+            wait_id: format!("wait-{stage}-{}", self.wait_seq),
+            kind: "escalation".into(),
+            reason_code: code.into(),
+            question: truncate(&q, 4_000),
+            options,
+            questions: Vec::new(),
+            expires_at_ms: 0,
+        });
+        self
+    }
+
+    /// What each round came to, for the card.
+    fn tried_text(&self) -> String {
+        let rounds: Vec<String> = self
+            .review_tried
+            .iter()
+            .map(|r| match &r.reason {
+                Some(why) => format!("round {}: {} ({why})", r.round, r.verdict),
+                None => format!("round {}: {}", r.round, r.verdict),
+            })
+            .collect();
+        if rounds.is_empty() {
+            "nothing yet".into()
+        } else {
+            rounds.join("; ")
+        }
+    }
+
+    /// The answer to a stuck or capped review (the cell's `DesktopLoopSettle.Answer`). Only an
+    /// explicit cancel cancels; a direction without text, a typo or an empty answer asks again.
+    fn apply_review_decision(mut self, code: &str, choice: &str, answer: Option<&str>) -> State {
+        let by = self
+            .review_answer_by
+            .take()
+            .unwrap_or_else(|| BY_PERSON.into());
+        let text = answer
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(|a| truncate(a, MAX_NOTES_CHARS));
+        let resolved = |s: &mut State, decision: &str, direction: Option<String>| {
+            s.review_resolutions.push(LoopResolution {
+                on: code.into(),
+                decision: decision.into(),
+                by: by.clone(),
+                direction,
+            });
+        };
+        let (kind, when) = match choice {
+            CHOICE_RETRY | CHOICE_REPLAN => {
+                let Some(d) = text else {
+                    self.pending = None;
+                    return self.review_decision_wait(
+                        code,
+                        "A direction needs text: write it as the answer. ",
+                    );
+                };
+                let replan = choice == CHOICE_REPLAN;
+                resolved(
+                    &mut self,
+                    if replan { "replan" } else { "direction" },
+                    Some(d.clone()),
+                );
+                if by == BY_ORCHESTRATOR {
+                    self.review_orc_directions += 1;
+                }
+                self.review_loop = self.review_loop.as_ref().map(review_loop::after_direction);
+                self.review_direction = Some(d.clone());
+                self.review_direction_by = Some(by.clone());
+                let who = if by == BY_ORCHESTRATOR {
+                    "Orchestrator"
+                } else {
+                    "person"
+                };
+                let open = if self.review_open.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Open findings: {}.", describe(self.review_open.iter()))
+                };
+                let then = if replan {
+                    " Write new design notes that follow it; keep the red tests.".to_owned()
+                } else {
+                    FIX_WHOLE_CLASS_NOTE.to_owned()
+                };
+                self.last_notes = Some(truncate(
+                    &format!("The self-review loop was stuck. Direction from the {who}: {d}.{open}{then}"),
+                    MAX_NOTES_CHARS,
+                ));
+                self.pending = None;
+                self.stage = if replan { DESIGN.into() } else { GREEN.into() };
+                self.is_revision = true;
+                self.rerun = Some(Rerun {
+                    reason: if replan {
+                        "replan_given"
+                    } else {
+                        "direction_given"
+                    }
+                    .into(),
+                    of: Some(SELF_REVIEW.into()),
+                    attempt: 0,
+                });
+                return self;
+            }
+            CHOICE_KNOWN_ISSUE => (CHOICE_KNOWN_ISSUE, review_loop::WHEN_BACKLOG),
+            CHOICE_KNOWN_ISSUE_FIX_NEXT => (CHOICE_KNOWN_ISSUE, review_loop::WHEN_FIX_NEXT),
+            CHOICE_TECH_DEBT => (CHOICE_TECH_DEBT, review_loop::WHEN_BACKLOG),
+            CHOICE_TECH_DEBT_FIX_NEXT => (CHOICE_TECH_DEBT, review_loop::WHEN_FIX_NEXT),
+            CHOICE_ABORT => {
+                resolved(&mut self, "cancel", None);
+                return self.terminal(HALT, "stopped", "Stopped by the person.");
+            }
+            other => {
+                self.pending = None;
+                let why = if other.is_empty() {
+                    "No option was chosen. ".to_owned()
+                } else {
+                    format!("\"{}\" is not one of the options. ", truncate(other, 40))
+                };
+                return self.review_decision_wait(code, &why);
+            }
+        };
+        let assessed = self.review_assessment();
+        let (recommended, recommended_when) = self.review_recommendation();
+        resolved(&mut self, kind, None);
+        let findings = self.review_open.clone();
+        self.review_decision = Some(ReviewDecision {
+            deferred_as: kind.into(),
+            fix_when: when.into(),
+            deferred_by: by.clone(),
+            priority: review_loop::priority(assessed.as_deref()).map(str::to_owned),
+            on: code.into(),
+            reason: text,
+            findings: findings.clone(),
+            assessment: assessed
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(id, assessment)| Rated { id, assessment })
+                .collect(),
+            recommended: recommended.into(),
+            recommended_when: recommended_when.into(),
+        });
+        let mut notes = findings;
+        notes.append(&mut self.review_notes);
+        self.review_notes = notes;
+        self.pending = None;
+        let queued = if when == review_loop::WHEN_FIX_NEXT {
+            "fix queued next"
+        } else {
+            "backlog"
+        };
+        let message = if kind == CHOICE_KNOWN_ISSUE {
+            format!("Done with a known issue ({queued}): the open self-review findings are recorded as an accepted limitation.")
+        } else {
+            format!("Done, deferred as tech debt ({queued}): the open self-review findings are recorded with a suggested fix.")
+        };
+        self.terminal(COMPLETE, "completed", &message)
+    }
+
+    /// The self-review passes with `notes` kept for the parent and the PR. A listed rejection
+    /// reaches here before any evidence check: it must still show evidence for its checklist
+    /// (a failed item is allowed, the finding list says what failed), and its checks and
+    /// documents are merged now.
+    fn complete_self_review(mut self, receipt: &StepReceipt, notes: Vec<ReviewIssue>) -> State {
         if Self::is_listed_rejection(receipt) {
             let gaps = evidence_gaps_for_mode(
                 SELF_REVIEW,
@@ -1775,15 +2300,12 @@ impl State {
             self.merge_checks(SELF_REVIEW, receipt.coding.as_ref());
             self.merge_documents(receipt);
         }
-        let message = if settled {
-            "The change is tested. Self-review settled on its last attempt: the remaining findings repeated with the tests green and are noted."
-        } else if notes.is_empty() {
+        let message = if notes.is_empty() {
             "The change is tested and reviewed."
         } else {
             "The change is tested and reviewed; the self-review findings that do not block are noted."
         };
         self.review_notes = notes;
-        self.review_settled = settled;
         self.terminal(COMPLETE, "completed", message)
     }
 
@@ -2320,10 +2842,14 @@ impl State {
             REFACTOR => "Refactor the new code for clarity without changing behaviour. Keep every test green and leave the red tests unchanged (Tamma checks their hash itself; do not compute one). Report tests_passed from the full run.".into(),
             VERIFY => "Run the project's own build, full test suite and linter, then run the change itself and check the real output: read the logs it produces, confirm its traces or metrics show up, and read back the data it writes (apply and revert a migration where there is one). Prefer in-process verification (project test runner, in-process scripts, or local browser checks) and shut down any server you started using its own process handle/PID rather than `pkill -f` or external `curl -X POST` probes. If an optional manual probe command is denied while build, tests, and lint pass, use an alternative in-process verification method or explain the limitation clearly instead of reporting `blocked`. Report tests_passed and lint_passed. Change no files.".into(),
             SELF_REVIEW => {
-                let mut g = format!("Review the whole change (`git diff base...HEAD`) as its author against the design notes and the checklist. Give the diff summary and the test list in `document`. {SELF_REVIEW_RULES}");
-                if let Some(baseline) = self.self_review_baseline.as_ref().filter(|b| !b.is_empty()) {
-                    let ids: Vec<&str> = baseline.iter().map(|i| i.id.as_str()).collect();
-                    g.push_str(&format!(" This is a re-check. Re-check only the earlier findings ({}) and keep their ids. Add a new finding only if it blocks.", ids.join(", ")));
+                let mut g = format!("Review the whole change (`git diff base...HEAD`) as its author against the design notes and the checklist. Give the diff summary and the test list in `document`. {SELF_REVIEW_RULES} {SELF_REVIEW_RISK}");
+                // The cell's `RecheckOnly`: every blocking id any round raised.
+                if let Some(l) = self.review_loop.as_ref().filter(|l| !l.seen_ids.is_empty()) {
+                    g.push_str(&format!(" This is a re-check. Re-check every earlier finding ({}) and keep their ids, and review everything the latest fix touched for the same kind of problem. Add a new finding only if it blocks.", l.seen_ids.join(", ")));
+                }
+                // The cell's `DirectionForReview`.
+                if let Some(d) = &self.review_direction {
+                    g.push_str(&self.direction_for_review(d));
                 }
                 g
             }
@@ -2338,6 +2864,53 @@ fn describe<'a>(issues: impl Iterator<Item = &'a ReviewIssue>) -> String {
         .map(|i| format!("{} ({}, {})", i.id, i.severity, i.category))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// The person's choices at a stuck review (the cell's `DesktopLoopSettle.PersonOptions`): continue
+/// with a direction, tech debt and known issue (each backlog or fix next), cancel; the
+/// recommended group first, its `when` first.
+fn person_options(recommended: &str, when: &str) -> Vec<WaitChoice> {
+    let next = when == review_loop::WHEN_FIX_NEXT;
+    let pair = |backlog: WaitChoice, fix_next: WaitChoice| {
+        if next {
+            vec![fix_next, backlog]
+        } else {
+            vec![backlog, fix_next]
+        }
+    };
+    let group = |k: &str| match k {
+        review_loop::TECH_DEBT => pair(
+            WaitChoice::new(CHOICE_TECH_DEBT, "Done, defer as tech debt (backlog)"),
+            WaitChoice::new(
+                CHOICE_TECH_DEBT_FIX_NEXT,
+                "Done, defer as tech debt and fix it next",
+            ),
+        ),
+        review_loop::KNOWN_ISSUE => pair(
+            WaitChoice::new(CHOICE_KNOWN_ISSUE, "Done with a known issue (backlog)"),
+            WaitChoice::new(
+                CHOICE_KNOWN_ISSUE_FIX_NEXT,
+                "Done with a known issue and fix it next",
+            ),
+        ),
+        _ => vec![WaitChoice::new(
+            CHOICE_RETRY,
+            "Continue with my direction (write it as the answer)",
+        )],
+    };
+    let mut order: Vec<&str> = vec![recommended];
+    for k in [
+        review_loop::REVISE,
+        review_loop::TECH_DEBT,
+        review_loop::KNOWN_ISSUE,
+    ] {
+        if !order.contains(&k) {
+            order.push(k);
+        }
+    }
+    let mut options: Vec<WaitChoice> = order.into_iter().flat_map(group).collect();
+    options.push(WaitChoice::new(CHOICE_ABORT, "Cancel the run"));
+    options
 }
 
 /// A short label for the stage, for the thread's status line.
@@ -4140,6 +4713,7 @@ mod tests {
             id: id.into(),
             severity: severity.into(),
             category: category.into(),
+            assessment: None,
         }
     }
 
@@ -4215,7 +4789,6 @@ mod tests {
             s.review_notes,
             [issue("sum-fp-cancel", "major", "edge_case")]
         );
-        assert!(!s.review_settled);
         let result = s.result();
         assert_eq!(result["review_notes"][0]["id"], "sum-fp-cancel");
         assert_eq!(result["review_notes"][0]["category"], "edge_case");
@@ -4286,58 +4859,12 @@ mod tests {
         let again = back_to_self_review(s);
         let brief = again.brief();
         assert!(
-            brief.contains("Re-check only the earlier findings (ac2-empty, naming)"),
+            brief.contains("Re-check every earlier finding (ac2-empty) and keep their ids"),
             "{brief}"
         );
         assert!(brief.contains(SELF_REVIEW_RULES), "{brief}");
         // The first round has no re-check line.
         assert!(!at_self_review().brief().contains("This is a re-check"));
-    }
-
-    #[test]
-    fn the_last_attempt_settles_when_only_repeats_remain_with_green_tests() {
-        let s = rounds(&[
-            (
-                false,
-                vec![
-                    issue("p1", "major", "plan"),
-                    issue("r1", "major", "regression"),
-                ],
-            ),
-            (false, vec![issue("p1", "major", "plan")]),
-            (
-                false,
-                vec![issue("p1", "major", "plan"), issue("x", "minor", "other")],
-            ),
-        ]);
-        assert_eq!(s.stage, COMPLETE, "{:?}", s.failures);
-        assert!(s.review_settled);
-        assert_eq!(
-            s.review_notes,
-            [issue("p1", "major", "plan"), issue("x", "minor", "other")]
-        );
-        assert_eq!(s.result()["review_settled"], true);
-    }
-
-    #[test]
-    fn acceptance_regression_and_security_findings_never_settle() {
-        for category in ["acceptance", "regression", "security"] {
-            let f = vec![issue("f1", "major", category)];
-            let s = rounds(&[(false, f.clone()), (false, f.clone()), (false, f)]);
-            assert_ne!(s.stage, COMPLETE, "{category}");
-            assert!(!s.review_settled);
-        }
-    }
-
-    #[test]
-    fn a_new_blocking_finding_on_the_last_attempt_does_not_settle() {
-        let s = rounds(&[
-            (false, vec![issue("p1", "major", "plan")]),
-            (false, vec![issue("p1", "major", "plan")]),
-            (false, vec![issue("p2", "major", "regression")]),
-        ]);
-        assert_ne!(s.stage, COMPLETE);
-        assert!(!s.review_settled);
     }
 
     #[test]
@@ -4350,16 +4877,16 @@ mod tests {
             0,
         );
         assert_eq!(s.stage, GREEN);
-        assert_eq!(rerun(&s).0, Some("tests_not_passing"));
+        assert_eq!(rerun(&s).0, Some("self_review_tests_regressed"));
     }
 
     #[test]
-    fn without_a_finding_list_the_review_decides_as_before() {
+    fn without_a_finding_list_an_approval_completes_and_a_rejection_is_a_setback() {
         let mut rejected = self_review(false, Vec::new());
         rejected.review_issues = None;
         let s = at_self_review().advance(Some(&rejected), 0);
         assert_eq!(s.stage, GREEN);
-        assert_eq!(rerun(&s).0, Some("needs_revision"));
+        assert_eq!(rerun(&s).0, Some("self_review_no_ids"));
         rejected.review_approved = Some(true);
         let s = at_self_review().advance(Some(&rejected), 0);
         assert_eq!(s.stage, COMPLETE);
@@ -4381,56 +4908,598 @@ mod tests {
         assert_eq!(rerun(&s).0, Some("evidence_missing"));
     }
 
-    /// The person's guidance after self-review kept blocking starts self-review over: a full
-    /// budget and a fresh baseline, so the next round is not a last-attempt settle.
-    #[test]
-    fn guidance_after_a_blocking_self_review_starts_it_over() {
-        let f = vec![issue("ac2", "major", "acceptance")];
-        let s = rounds(&[(false, f.clone()), (false, f.clone()), (false, f)]);
-        assert!(s.pending.is_some(), "the person is asked");
-        let s = s.apply_human(Some(CHOICE_MORE_INFO), Some("ac2 means empty input"), 0);
-        assert!(s.self_review_baseline.is_none());
-        assert!(!s.attempts.contains_key(SELF_REVIEW));
-        let s = back_to_self_review(s);
-        assert!(!s.brief().contains("This is a re-check"));
-        let s = s.advance(
-            Some(&self_review(false, vec![issue("p1", "major", "plan")])),
-            0,
-        );
-        assert_eq!(s.stage, GREEN);
+    // ── Progress-based self-review (Tamma PR #743's rule) ────────────────
+
+    /// A self-review round as Tamma measured it: its findings, the test count and the change.
+    fn reviewed(
+        approved: bool,
+        issues: Option<Vec<ReviewIssue>>,
+        tests: u32,
+        change: &str,
+    ) -> StepReceipt {
+        let mut r = StepReceipt {
+            tests_passed: Some(true),
+            review_approved: Some(approved),
+            review_issues: issues,
+            ..ok(SELF_REVIEW, hashed())
+        };
+        let c = r.coding.get_or_insert_with(Default::default);
+        c.tests_total = Some(tests);
+        c.change_sha256 = Some(change.into());
+        r
+    }
+
+    /// Plays self-review rounds (going back through green between them) until the run leaves
+    /// the loop: it completes, waits on someone, or stops.
+    fn review_rounds(rounds: Vec<StepReceipt>) -> State {
+        let mut s = at_self_review();
+        for (i, r) in rounds.into_iter().enumerate() {
+            if i > 0 {
+                s = back_to_self_review(s);
+            }
+            s = s.advance(Some(&r), 0);
+            if s.stage != GREEN || s.pending.is_some() {
+                break;
+            }
+        }
+        s
+    }
+
+    fn rate(impact: &str, probability: &str, severity: &str) -> Assessment {
+        Assessment {
+            impact: impact.into(),
+            probability: probability.into(),
+            severity: severity.into(),
+            workaround: Some(true),
+            detectable: None,
+            reversible: None,
+            by_design: false,
+            impact_reason: "IMPACT_WHY".into(),
+            probability_reason: "PROB_WHY".into(),
+            severity_reason: "SEV_WHY".into(),
+        }
+    }
+
+    /// A major acceptance finding with a rating.
+    fn rated(id: &str, a: Assessment) -> ReviewIssue {
+        ReviewIssue {
+            assessment: Some(a),
+            ..issue(id, "major", "acceptance")
+        }
+    }
+
+    /// The same finding after a fix and after a different approach: stuck.
+    fn stuck_on(f: ReviewIssue) -> State {
+        let s = review_rounds(vec![
+            reviewed(false, Some(vec![f.clone()]), 40, "c1"),
+            reviewed(false, Some(vec![f.clone()]), 41, "c2"),
+            reviewed(false, Some(vec![f]), 42, "c3"),
+        ]);
         assert_eq!(
-            rerun(&s),
-            (Some("self_review_blocking"), Some(SELF_REVIEW), 1)
+            s.pending.as_ref().map(|w| w.reason_code.as_str()),
+            Some(REVIEW_STUCK),
+            "{:?}",
+            s.review_tried
+        );
+        s
+    }
+
+    fn option_ids(s: &State) -> Vec<String> {
+        s.pending
+            .as_ref()
+            .unwrap()
+            .options
+            .iter()
+            .map(|o| o.id.clone())
+            .collect()
+    }
+
+    fn answer(s: &State, by: &str, choice: &str, text: Option<&str>) -> State {
+        let mut s = s.clone();
+        s.review_answer_by = Some(by.into());
+        s.apply_human(Some(choice), text, 0)
+    }
+
+    /// Benchmark cmp7: every round fixed its finding and found the next one (SUM, then AVERAGE,
+    /// then a NaN sort key), the tests grew 40 → 42 → 44, and the run still stopped after three
+    /// attempts. Each round made progress, so the run goes on until the review approves.
+    #[test]
+    fn cmp7_a_run_that_fixes_each_finding_goes_on_until_the_review_approves() {
+        let s = review_rounds(vec![
+            reviewed(
+                false,
+                Some(vec![issue("sum-fp", "major", "acceptance")]),
+                40,
+                "c1",
+            ),
+            reviewed(
+                false,
+                Some(vec![issue("avg-fp", "major", "acceptance")]),
+                42,
+                "c2",
+            ),
+            reviewed(
+                false,
+                Some(vec![issue("nan-sort", "major", "acceptance")]),
+                44,
+                "c3",
+            ),
+            reviewed(true, Some(vec![]), 46, "c4"),
+        ]);
+        assert_eq!(s.stage, COMPLETE, "{:?} {:?}", s.failures, s.pending);
+        let verdicts: Vec<&str> = s.review_tried.iter().map(|r| r.verdict.as_str()).collect();
+        assert_eq!(verdicts, ["progress", "progress", "progress"]);
+        assert!(s.review_tried[1..]
+            .iter()
+            .all(|r| r.tests_count_check == "checked" && r.change_check == "checked"));
+    }
+
+    #[test]
+    fn each_no_progress_round_first_takes_a_different_approach_then_is_stuck() {
+        let f = || issue("sum-fp", "major", "acceptance");
+        let g = || issue("other", "major", "acceptance");
+        for (second, reason) in [
+            (
+                reviewed(false, Some(vec![f()]), 41, "c2"),
+                review_loop::FINDING_REPEATED,
+            ),
+            (
+                reviewed(false, Some(vec![g()]), 39, "c2"),
+                review_loop::TESTS_REGRESSED,
+            ),
+            (
+                reviewed(false, Some(vec![g()]), 41, "c1"),
+                review_loop::NO_CHANGE,
+            ),
+            (
+                StepReceipt {
+                    tests_passed: Some(false),
+                    ..reviewed(false, Some(vec![g()]), 41, "c2")
+                },
+                review_loop::TESTS_REGRESSED,
+            ),
+            (reviewed(false, None, 41, "c2"), review_loop::NO_IDS),
+        ] {
+            let s = review_rounds(vec![reviewed(false, Some(vec![f()]), 40, "c1"), second]);
+            assert_eq!(s.stage, GREEN, "{reason}");
+            assert_eq!(rerun(&s).0, Some(format!("self_review_{reason}").as_str()));
+            let notes = s.last_notes.clone().unwrap_or_default();
+            assert!(
+                notes.starts_with("The previous fix was rejected: ")
+                    && notes.contains("take a different approach"),
+                "{notes}"
+            );
+            // No progress again right after: stuck.
+            let s = s.advance(Some(&green(true, SHA)), 0);
+            let s = s.advance(
+                Some(&StepReceipt {
+                    tests_passed: Some(true),
+                    lint_passed: Some(true),
+                    ..ok(VERIFY, hashed())
+                }),
+                0,
+            );
+            let s = s.advance(Some(&reviewed(false, Some(vec![f()]), 41, "c3")), 0);
+            assert_eq!(
+                s.pending.as_ref().map(|w| w.reason_code.as_str()),
+                Some(REVIEW_STUCK),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_repeat_followed_by_a_successful_alternative_goes_on() {
+        let s = review_rounds(vec![
+            reviewed(
+                false,
+                Some(vec![issue("sum-fp", "major", "acceptance")]),
+                40,
+                "c1",
+            ),
+            reviewed(
+                false,
+                Some(vec![issue("sum-fp", "major", "acceptance")]),
+                41,
+                "c2",
+            ),
+            reviewed(
+                false,
+                Some(vec![issue("avg-fp", "major", "acceptance")]),
+                42,
+                "c3",
+            ),
+            reviewed(true, Some(vec![]), 43, "c4"),
+        ]);
+        assert_eq!(s.stage, COMPLETE, "{:?}", s.review_tried);
+        let verdicts: Vec<&str> = s.review_tried.iter().map(|r| r.verdict.as_str()).collect();
+        assert_eq!(verdicts, ["progress", "try_different", "progress"]);
+    }
+
+    #[test]
+    fn findings_that_alternate_are_stuck_not_left_to_the_cap() {
+        let a = || Some(vec![issue("a", "major", "acceptance")]);
+        let b = || Some(vec![issue("b", "major", "acceptance")]);
+        let s = review_rounds(vec![
+            reviewed(false, a(), 40, "c1"),
+            reviewed(false, b(), 41, "c2"),
+            reviewed(false, a(), 42, "c3"),
+            reviewed(false, b(), 43, "c4"),
+        ]);
+        assert_eq!(
+            s.pending.as_ref().map(|w| w.reason_code.as_str()),
+            Some(REVIEW_STUCK)
         );
     }
 
-    /// #739's final rule: a regression never settles, however often it repeats. A repeated
-    /// major regression with the tests green is still blocking on the last attempt.
     #[test]
-    fn a_repeated_major_regression_with_green_tests_blocks_on_the_last_attempt() {
-        let f = vec![issue("r1", "major", "regression")];
+    fn the_round_cap_is_a_runaway_guard_with_its_own_reason() {
         let mut s = at_self_review();
-        for round in 1..=3 {
-            if round > 1 {
+        s.max_review_rounds = 3;
+        let mut n = 0;
+        while s.pending.is_none() {
+            if n > 0 {
                 s = back_to_self_review(s);
             }
-            assert_eq!(s.attempts.get(SELF_REVIEW).copied().unwrap_or(0) + 1, round);
-            s = s.advance(Some(&self_review(false, f.clone())), 0);
-            assert_eq!(s.stage, GREEN, "round {round}");
-            assert_eq!(
-                s.failures[SELF_REVIEW].last().map(String::as_str),
-                Some("self_review_blocking")
+            s = s.advance(
+                Some(&reviewed(
+                    false,
+                    Some(vec![issue(&format!("f{n}"), "major", "acceptance")]),
+                    40 + n,
+                    &format!("c{n}"),
+                )),
+                0,
             );
+            n += 1;
+            assert!(n <= 4, "the cap never asked");
         }
-        // The third round was the last attempt: no settle, the person is asked.
-        assert!(!s.review_settled);
-        assert_ne!(s.stage, COMPLETE);
-        assert!(s.pending.is_some());
-        // A repeated plan finding is the one that settles.
-        let p = vec![issue("p1", "major", "plan")];
-        let s = rounds(&[(false, p.clone()), (false, p.clone()), (false, p)]);
-        assert_eq!(s.stage, COMPLETE);
-        assert!(s.review_settled);
+        let w = s.pending.as_ref().unwrap();
+        assert_eq!(w.reason_code, ROUND_CAP_REACHED);
+        assert_eq!(n, 4);
+        assert!(w.question.contains("runaway guard"), "{}", w.question);
+        assert!(!w.question.contains("stuck"), "{}", w.question);
+        // A direction starts the count again.
+        let s = answer(
+            &s,
+            BY_PERSON,
+            CHOICE_RETRY,
+            Some("Keep going, the end is near."),
+        );
+        assert_eq!(s.stage, GREEN);
+        assert_eq!(s.review_loop.as_ref().unwrap().rounds, 0);
+    }
+
+    #[test]
+    fn the_card_shows_the_assessment_and_every_option_the_recommended_first() {
+        // Low and unlikely: a known issue first. The reviewer called it major,
+        // and that is a floor: priority p1, so it is fixed next.
+        let s = stuck_on(rated("cosmetic-x", rate("cosmetic", "rare", "trivial")));
+        assert_eq!(
+            option_ids(&s),
+            [
+                CHOICE_KNOWN_ISSUE_FIX_NEXT,
+                CHOICE_KNOWN_ISSUE,
+                CHOICE_RETRY,
+                CHOICE_TECH_DEBT_FIX_NEXT,
+                CHOICE_TECH_DEBT,
+                CHOICE_ABORT
+            ]
+        );
+        let q = &s.pending.as_ref().unwrap().question;
+        assert!(
+            q.contains("cosmetic-x: impact cosmetic (IMPACT_WHY); probability rare (PROB_WHY)"),
+            "{q}"
+        );
+        assert!(
+            q.contains("Recommended: record as a known issue, fix_next."),
+            "{q}"
+        );
+        assert!(q.contains("Tried: round 1: progress; round 2: try_different (finding_repeated); round 3: stuck (finding_repeated)."), "{q}");
+        assert!(q.contains("untrusted"), "{q}");
+        // Real impact but unlikely, rated major: tech debt, fixed next.
+        let s = stuck_on(rated("sum-fp", rate("broken_feature", "rare", "major")));
+        assert_eq!(
+            option_ids(&s)[..3],
+            [CHOICE_TECH_DEBT_FIX_NEXT, CHOICE_TECH_DEBT, CHOICE_RETRY]
+        );
+        // Critical: a direction first; the person may still accept it.
+        let s = stuck_on(rated("loss", rate("data_loss", "common", "critical")));
+        assert_eq!(option_ids(&s)[0], CHOICE_RETRY);
+        assert!(option_ids(&s).contains(&CHOICE_TECH_DEBT.to_owned()));
+        assert!(s
+            .pending
+            .as_ref()
+            .unwrap()
+            .question
+            .contains("only a person can accept"));
+    }
+
+    #[test]
+    fn a_direction_resumes_the_loop_and_reaches_the_next_fix_and_review() {
+        let s = stuck_on(rated("sum-fp", rate("broken_feature", "rare", "major")));
+        let direction = "Sum in integer cents, then format once.";
+        let s = answer(&s, BY_ORCHESTRATOR, CHOICE_RETRY, Some(direction));
+        assert_eq!(s.stage, GREEN);
+        assert!(s.pending.is_none());
+        assert_eq!(s.review_orc_directions, 1);
+        assert_eq!(
+            s.review_resolutions
+                .last()
+                .map(|r| (r.decision.as_str(), r.by.as_str())),
+            Some(("direction", BY_ORCHESTRATOR))
+        );
+        assert!(s.brief().contains(direction), "{}", s.brief());
+        let notes = s.last_notes.clone().unwrap();
+        assert!(
+            notes.starts_with("The self-review loop was stuck. Direction from the Orchestrator: "),
+            "{notes}"
+        );
+        let again = back_to_self_review(s);
+        assert!(
+            again.brief().contains(&format!(
+                "direction from the Orchestrator: \"{direction}\". It does not change what blocks"
+            )),
+            "{}",
+            again.brief()
+        );
+        // The same finding coming back after the direction still counts against it.
+        let again = again.advance(
+            Some(&reviewed(
+                false,
+                Some(vec![rated(
+                    "sum-fp",
+                    rate("broken_feature", "rare", "major"),
+                )]),
+                43,
+                "c4",
+            )),
+            0,
+        );
+        assert_eq!(rerun(&again).0, Some("self_review_finding_repeated"));
+    }
+
+    #[test]
+    fn a_replan_goes_back_to_design_with_the_direction() {
+        let s = stuck_on(rated("sum-fp", rate("broken_feature", "rare", "major")));
+        let s = answer(
+            &s,
+            BY_ORCHESTRATOR,
+            CHOICE_REPLAN,
+            Some("Model money as integer cents."),
+        );
+        assert_eq!(s.stage, DESIGN);
+        assert!(s
+            .last_notes
+            .as_deref()
+            .unwrap()
+            .contains("Write new design notes that follow it; keep the red tests."));
+        assert_eq!(s.review_resolutions.last().unwrap().decision, "replan");
+    }
+
+    #[test]
+    fn done_with_a_known_issue_or_tech_debt_completes_with_the_decision_recorded() {
+        let s = stuck_on(rated("sum-fp", rate("broken_feature", "rare", "major")));
+        let done = answer(
+            &s,
+            BY_ORCHESTRATOR,
+            CHOICE_TECH_DEBT_FIX_NEXT,
+            Some("Round to cents at the edge."),
+        );
+        assert_eq!(done.stage, COMPLETE);
+        let r = done.result();
+        assert_eq!(
+            (
+                r["deferred_as"].as_str(),
+                r["fix_when"].as_str(),
+                r["deferred_by"].as_str(),
+                r["priority"].as_str()
+            ),
+            (
+                Some("tech_debt"),
+                Some("fix_next"),
+                Some("orchestrator"),
+                Some("p1")
+            )
+        );
+        assert_eq!(r["outcome"], "done_tech_debt");
+        assert_eq!(
+            r["review_decision"]["assessment"][0]["impact_reason"],
+            "IMPACT_WHY"
+        );
+        assert_eq!(r["review_notes"][0]["id"], "sum-fp");
+        assert!(done.message.as_deref().unwrap().contains("fix queued next"));
+        let ki = answer(&s, BY_PERSON, CHOICE_KNOWN_ISSUE, None);
+        let r = ki.result();
+        assert_eq!(
+            (
+                r["deferred_as"].as_str(),
+                r["fix_when"].as_str(),
+                r["deferred_by"].as_str()
+            ),
+            (Some("known_issue"), Some("backlog"), Some("person"))
+        );
+        assert_eq!(r["outcome"], "done_known_issue");
+    }
+
+    #[test]
+    fn only_an_explicit_cancel_cancels_and_a_direction_needs_text() {
+        let s = stuck_on(rated("sum-fp", rate("broken_feature", "rare", "major")));
+        for (choice, text, says) in [
+            (CHOICE_RETRY, None, "A direction needs text"),
+            ("aprove", None, "\"aprove\" is not one of the options"),
+            ("", None, "No option was chosen"),
+        ] {
+            let again = answer(&s, BY_PERSON, choice, text);
+            let w = again.pending.as_ref().expect("asks again");
+            assert_eq!(w.reason_code, REVIEW_STUCK);
+            assert!(w.question.starts_with(says), "{}", w.question);
+            assert_ne!(w.wait_id, s.pending.as_ref().unwrap().wait_id);
+        }
+        let stopped = answer(&s, BY_PERSON, CHOICE_ABORT, None);
+        assert_eq!(stopped.stage, HALT);
+        assert_eq!(
+            stopped.review_resolutions.last().unwrap().decision,
+            "cancel"
+        );
+    }
+
+    #[test]
+    fn the_orchestrator_decides_only_within_its_authority() {
+        let s = stuck_on(rated("sum-fp", rate("broken_feature", "rare", "major")));
+        assert!(s.orchestrator_can_settle());
+        assert!(s
+            .orchestrator_may_decide(CHOICE_ABORT, Some("stop"))
+            .unwrap_err()
+            .contains("Only the person can cancel"));
+        assert!(s
+            .orchestrator_may_decide(CHOICE_RETRY, None)
+            .unwrap_err()
+            .contains("needs text"));
+        assert!(s
+            .orchestrator_may_decide(CHOICE_RETRY, Some("do x"))
+            .is_ok());
+        assert!(
+            s.orchestrator_may_decide(CHOICE_TECH_DEBT, None).is_ok(),
+            "the recommendation needs no reason"
+        );
+        // Going against the recommendation needs a reason.
+        assert!(s
+            .orchestrator_may_decide(CHOICE_KNOWN_ISSUE, None)
+            .unwrap_err()
+            .contains("needs your reason"));
+        assert!(s
+            .orchestrator_may_decide(CHOICE_KNOWN_ISSUE, Some("by design: cents only"))
+            .is_ok());
+        // One direction per run.
+        let mut used = s.clone();
+        used.review_orc_directions = 1;
+        assert!(used
+            .orchestrator_may_decide(CHOICE_RETRY, Some("again"))
+            .unwrap_err()
+            .contains("one direction"));
+        assert!(
+            used.orchestrator_can_settle(),
+            "it can still accept non-critical findings"
+        );
+        // Critical, or unrated: never accepted as done by the Orchestrator.
+        let c = stuck_on(rated("loss", rate("data_loss", "common", "major")));
+        assert!(c
+            .orchestrator_may_decide(CHOICE_TECH_DEBT, Some("ship it"))
+            .unwrap_err()
+            .contains("only a person can accept"));
+        assert!(c
+            .orchestrator_may_decide(CHOICE_RETRY, Some("use a transaction"))
+            .is_ok());
+        let unrated = stuck_on(issue("x", "major", "acceptance"));
+        assert!(unrated
+            .orchestrator_may_decide(CHOICE_KNOWN_ISSUE, Some("fine"))
+            .is_err());
+        let mut done_with_it = c.clone();
+        done_with_it.review_orc_directions = 1;
+        assert!(!done_with_it.orchestrator_can_settle());
+    }
+
+    #[test]
+    fn the_reviewers_view_is_a_floor_security_is_critical() {
+        // The reviewer rated it trivial and cosmetic; the category is security: critical.
+        let f = ReviewIssue {
+            assessment: Some(rate("cosmetic", "theoretical", "trivial")),
+            ..issue("sql-inject", "minor", "appsec")
+        };
+        let s = stuck_on(f);
+        assert!(s.review_needs_person_to_accept());
+        assert!(s
+            .orchestrator_may_decide(CHOICE_KNOWN_ISSUE, Some("unlikely"))
+            .is_err());
+        assert_eq!(option_ids(&s)[0], CHOICE_RETRY);
+        // The person may still accept it: recorded as theirs.
+        let done = answer(
+            &s,
+            BY_PERSON,
+            CHOICE_KNOWN_ISSUE,
+            Some("Internal tool, no user input."),
+        );
+        assert_eq!(done.stage, COMPLETE);
+        assert_eq!(done.result()["priority"], "p0");
+    }
+
+    #[test]
+    fn only_a_persons_direction_may_drop_a_critical_or_security_finding() {
+        // The Orchestrator's direction cannot make the reviewer drop a security finding as out
+        // of scope: under it every critical or security finding still blocks.
+        let s = stuck_on(rated("sqli", rate("security", "rare", "major")));
+        let direction = "Only fix the report page; leave the query layer.";
+        let orc = back_to_self_review(answer(&s, BY_ORCHESTRATOR, CHOICE_RETRY, Some(direction)));
+        let brief = orc.brief();
+        assert!(
+            brief.contains("every critical or security finding still blocks"),
+            "{brief}"
+        );
+        assert!(!brief.contains("does not block"), "{brief}");
+        // A person may accept critical work as done, so their direction may drop it.
+        let person = back_to_self_review(answer(&s, BY_PERSON, CHOICE_RETRY, Some(direction)));
+        let brief = person.brief();
+        assert!(
+            brief.contains(&format!("from the person; judge it by it (a finding it drops as out of scope does not block): \"{direction}\"")),
+            "{brief}"
+        );
+    }
+
+    #[test]
+    fn a_stale_rating_never_lets_the_orchestrator_accept() {
+        // The first round rated its finding low; the later rounds gave no finding ids, so what
+        // is open now is not known. Only a person can accept that as done.
+        let low = || rated("cosmetic-x", rate("cosmetic", "rare", "trivial"));
+        let s = review_rounds(vec![
+            reviewed(false, Some(vec![low()]), 40, "c1"),
+            reviewed(false, None, 41, "c2"),
+            reviewed(false, None, 42, "c3"),
+        ]);
+        assert_eq!(
+            s.pending.as_ref().map(|w| w.reason_code.as_str()),
+            Some(REVIEW_STUCK)
+        );
+        assert!(s.review_needs_person_to_accept());
+        assert!(s
+            .orchestrator_may_decide(CHOICE_KNOWN_ISSUE, Some("low"))
+            .is_err());
+        // The same when the last round's tests failed.
+        let mut red = reviewed(false, Some(vec![low()]), 42, "c3");
+        red.tests_passed = Some(false);
+        let s = review_rounds(vec![
+            reviewed(false, Some(vec![low()]), 40, "c1"),
+            reviewed(false, Some(vec![low()]), 41, "c2"),
+            red,
+        ]);
+        assert!(s.pending.is_some(), "{:?}", s.review_tried);
+        assert!(s.review_needs_person_to_accept());
+        assert!(s
+            .orchestrator_may_decide(CHOICE_TECH_DEBT, Some("low"))
+            .is_err());
+    }
+
+    #[test]
+    fn the_fix_and_review_prompts_ask_for_every_place_at_once() {
+        let s = review_rounds(vec![reviewed(
+            false,
+            Some(vec![issue("sum-fp", "major", "acceptance")]),
+            40,
+            "c1",
+        )]);
+        let notes = s.last_notes.clone().unwrap();
+        assert!(notes.contains(FIX_WHOLE_CLASS_NOTE.trim()), "{notes}");
+        let brief = at_self_review().brief();
+        assert!(
+            brief.contains(SELF_REVIEW_RULES) && brief.contains(SELF_REVIEW_RISK),
+            "{brief}"
+        );
+        assert!(SELF_REVIEW_RULES.contains("report each instance now, not in a later round"));
+        assert!(
+            !brief.contains(CELL_RULES_MEASURES),
+            "Tamma measures the tests and the change itself"
+        );
+        let again = back_to_self_review(s);
+        assert!(again.brief().contains("Re-check every earlier finding (sum-fp) and keep their ids, and review everything the latest fix touched"), "{}", again.brief());
     }
 
     /// The cell's `A_receipt_without_review_approved_never_passes_even_with_only_minor_findings`:
@@ -4477,25 +5546,17 @@ mod tests {
         assert!(!s.last_gaps.is_empty());
     }
 
-    /// A new plan finding on the last attempt may settle by category, but it repeats nothing
-    /// from the first rejection: the run stays at green. Fails if the baseline is not kept, or
-    /// if the settle stops asking that a finding repeat an earlier id.
+    /// #819's `a_new_plan_finding_on_the_last_attempt_does_not_settle`, under the progress
+    /// rule: nothing settles on a count, so a new plan finding after a repeated one is another
+    /// fix round at green, never a completed run.
     #[test]
-    fn a_new_plan_finding_on_the_last_attempt_does_not_settle() {
+    fn a_new_plan_finding_after_a_repeated_one_is_another_fix_round() {
         let s = rounds(&[
             (false, vec![issue("p1", "major", "plan")]),
             (false, vec![issue("p1", "major", "plan")]),
             (false, vec![issue("p2", "major", "plan")]),
         ]);
         assert_eq!(s.stage, GREEN, "{:?}", s.failures);
-        assert!(!s.review_settled);
-        assert_eq!(
-            s.failures[SELF_REVIEW].last().map(String::as_str),
-            Some("self_review_blocking")
-        );
-        assert_eq!(
-            s.self_review_baseline,
-            Some(vec![issue("p1", "major", "plan")])
-        );
+        assert!(s.pending.is_none());
     }
 }

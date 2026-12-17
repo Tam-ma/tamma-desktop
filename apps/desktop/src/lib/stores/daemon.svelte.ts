@@ -1494,6 +1494,22 @@ export class DaemonStore {
     const hookOpaque = hookFound && Array.isArray(hookFound["opaque"]) ? hookFound["opaque"].length : undefined;
     const hookLevel = commitPush && typeof subject["hook_level"] === "number" ? subject["hook_level"] : undefined;
     const lawhStatus = state === "cancelled" ? ("withdrawn" as const) : existing?.lawhStatus;
+    const localCommand = sOrNull(subject["local_command"]);
+    const sharedCommand = sOrNull(subject["command"]);
+    const command = localCommand ?? sharedCommand ?? existing?.command;
+    const localTruncated =
+      typeof subject["local_command_truncated"] === "number" && subject["local_command_truncated"] > 0
+        ? subject["local_command_truncated"]
+        : undefined;
+    const sharedTruncated =
+      typeof subject["command_truncated"] === "number" && subject["command_truncated"] > 0
+        ? subject["command_truncated"]
+        : undefined;
+    const commandTruncated = localCommand
+      ? localTruncated
+      : sharedCommand
+        ? sharedTruncated
+        : existing?.commandTruncated;
     return {
       id,
       projectId: sOrNull(o["project_id"]) ?? existing?.projectId ?? "default",
@@ -1504,6 +1520,8 @@ export class DaemonStore {
         sOrNull(subject["local_summary"]) ?? sOrNull(o["summary"]) ?? existing?.summary ?? "",
         existing,
       ),
+      ...(command ? { command } : {}),
+      ...(commandTruncated ? { commandTruncated } : {}),
       url: existing?.url ?? "",
       status: state === "pending" ? "pending" : "decided",
       at: Number.isNaN(createdAt) ? (existing?.at ?? Date.now()) : createdAt,
