@@ -2518,6 +2518,16 @@ struct PendingConsole404 {
     entry_url: Option<String>,
 }
 
+struct SuppressedFaviconProbe {
+    state: String,
+    method: String,
+    url: String,
+    loader_id: Option<String>,
+    console_text: String,
+}
+
+const MAX_SUPPRESSED_FAVICON_PROBES: usize = 32;
+
 #[derive(Default)]
 struct ConsoleErrorCursor {
     seen_console: usize,
@@ -2543,6 +2553,11 @@ struct ConsoleErrorCursor {
     /// a document that is no longer current — is a real broken asset and is never ignored.
     declared_icons_by_loader:
         std::collections::HashMap<Option<String>, std::collections::HashSet<String>>,
+    /// Automatic `/favicon.ico` 404 probes suppressed in earlier collections on the current
+    /// document, retained for same-loader revalidation so a later interaction (e.g. a button
+    /// click) that explicitly declares `<link rel="icon" href="/favicon.ico">` without Chrome
+    /// retrying the cached 404 still blocks.
+    suppressed_favicon_probes: Vec<SuppressedFaviconProbe>,
 }
 
 impl ConsoleErrorCursor {
@@ -2553,6 +2568,33 @@ impl ConsoleErrorCursor {
         self.known_requests.clear();
         self.pending_404s.clear();
         self.declared_icons_by_loader.clear();
+        self.suppressed_favicon_probes.clear();
+    }
+
+    fn record_suppressed_favicon_probe(
+        &mut self,
+        state: &str,
+        method: &str,
+        url: &str,
+        loader_id: Option<&str>,
+        console_text: &str,
+    ) {
+        let already_recorded = self.suppressed_favicon_probes.iter().any(|p| {
+            p.loader_id.as_deref() == loader_id && p.url == url && p.console_text == console_text
+        });
+        if already_recorded {
+            return;
+        }
+        if self.suppressed_favicon_probes.len() >= MAX_SUPPRESSED_FAVICON_PROBES {
+            self.suppressed_favicon_probes.remove(0);
+        }
+        self.suppressed_favicon_probes.push(SuppressedFaviconProbe {
+            state: state.to_owned(),
+            method: method.to_owned(),
+            url: url.to_owned(),
+            loader_id: loader_id.map(str::to_owned),
+            console_text: console_text.to_owned(),
+        });
     }
 }
 
@@ -2806,7 +2848,7 @@ fn collect_console_errors(
                     r.initiator_type.as_deref(),
                 )
             })
-    });
+    }) || !cursor.suppressed_favicon_probes.is_empty();
 
     // Only pay for the DOM icon declaration read when there is an actual candidate `/favicon.ico`
     // 404 probe in this collection (avoiding per-collection DOM eval overhead on clean pages).
@@ -2840,6 +2882,69 @@ fn collect_console_errors(
             .get(&key)
             .is_some_and(|urls| urls.contains(url))
     };
+
+    let mut blocking_added = 0usize;
+    // Revalidate previously suppressed automatic `/favicon.ico` 404 probes on the same document
+    // loader: if a later interaction (e.g. click) declared `<link rel="icon" href="/favicon.ico">`
+    // — or declared-icon inspection now fails — promote the suppressed probe to a blocking error
+    // even though Chrome does not retry the cached 404.
+    if !cursor.suppressed_favicon_probes.is_empty() {
+        let mut still_suppressed = Vec::with_capacity(cursor.suppressed_favicon_probes.len());
+        let pending_ids: Vec<String> = cursor
+            .pending_404s
+            .iter()
+            .map(|p| p.finding_id.clone())
+            .collect();
+        let pending_id_refs: Vec<&str> = pending_ids.iter().map(String::as_str).collect();
+        for probe in cursor.suppressed_favicon_probes.drain(..) {
+            if !declared_icons_checked {
+                let message = if probe.console_text.contains(&probe.url) {
+                    format!("[{}] console error: {}", probe.state, probe.console_text)
+                } else {
+                    format!(
+                        "[{}] console error: {} — {} {}",
+                        probe.state, probe.console_text, probe.method, probe.url
+                    )
+                };
+                let _ = push_finding_with_seq(
+                    out,
+                    &mut cursor.next_finding_seq,
+                    "console_errors",
+                    "blocking",
+                    message,
+                    &pending_id_refs,
+                );
+                blocking_added += 1;
+            } else if probe.loader_id != current_loader_id {
+                // Document navigated away after the earlier loader was verified clean; drop probe.
+            } else if cursor
+                .declared_icons_by_loader
+                .get(&probe.loader_id)
+                .is_some_and(|urls| urls.contains(&probe.url))
+            {
+                let message = if probe.console_text.contains(&probe.url) {
+                    format!("[{}] console error: {}", probe.state, probe.console_text)
+                } else {
+                    format!(
+                        "[{}] console error: {} — {} {}",
+                        probe.state, probe.console_text, probe.method, probe.url
+                    )
+                };
+                let _ = push_finding_with_seq(
+                    out,
+                    &mut cursor.next_finding_seq,
+                    "console_errors",
+                    "blocking",
+                    message,
+                    &pending_id_refs,
+                );
+                blocking_added += 1;
+            } else {
+                still_suppressed.push(probe);
+            }
+        }
+        cursor.suppressed_favicon_probes = still_suppressed;
+    }
 
     let mut failed_network: Vec<FailedNetworkEntry> = raw_parsed_network
         .into_iter()
@@ -2881,6 +2986,8 @@ fn collect_console_errors(
         status_hint: Option<u16>,
     }
 
+    let mut newly_suppressed_probes: Vec<(String, String, String, Option<String>, String)> =
+        Vec::new();
     let parsed: Vec<ParsedConsoleError<'_>> = new_entries
         .iter()
         .filter_map(|e| {
@@ -2913,12 +3020,21 @@ fn collect_console_errors(
                 resource_type: r.resource_type.as_str(),
                 initiator_type: r.initiator_type.as_deref(),
             });
-            if known_req.is_some_and(|r| !is_declared_or_stale_doc(&r.url, r.loader_id.as_deref()))
-                && tamma_computer_use::browser::backend::is_sole_favicon_get_404_message(
-                    text, probe,
-                )
-            {
-                return None;
+            if let Some(r) = known_req {
+                if !is_declared_or_stale_doc(&r.url, r.loader_id.as_deref())
+                    && tamma_computer_use::browser::backend::is_sole_favicon_get_404_message(
+                        text, probe,
+                    )
+                {
+                    newly_suppressed_probes.push((
+                        state.to_owned(),
+                        r.method.clone(),
+                        r.url.clone(),
+                        r.loader_id.clone(),
+                        text.to_owned(),
+                    ));
+                    return None;
+                }
             }
 
             let effective_url = entry_url
@@ -3081,6 +3197,13 @@ fn collect_console_errors(
                         out.retain(|f| {
                             !(f.id == pending.finding_id && f.message == pending.pending_message)
                         });
+                        newly_suppressed_probes.push((
+                            pending.state.clone(),
+                            net.method.clone(),
+                            net.url.clone(),
+                            net.loader_id.clone(),
+                            pending.text.clone(),
+                        ));
                     } else {
                         let resolved_msg = scrub_text(&if net.status == 404 {
                             format!(
@@ -3161,7 +3284,16 @@ fn collect_console_errors(
         cursor.pending_404s = remaining;
     }
 
-    let mut blocking_added = 0usize;
+    for (probe_state, method, url, loader_id, console_text) in newly_suppressed_probes {
+        cursor.record_suppressed_favicon_probe(
+            &probe_state,
+            &method,
+            &url,
+            loader_id.as_deref(),
+            &console_text,
+        );
+    }
+
     for (idx, item) in parsed.iter().enumerate() {
         let pending_ids: Vec<&str> = cursor
             .pending_404s

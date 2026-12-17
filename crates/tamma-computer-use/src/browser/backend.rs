@@ -285,6 +285,12 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
         const getDocUrl = () => (docUrlGet ? docUrlGet.call(document) : document.URL);
         let lastDocUrl = getDocUrl();
         const getBase = () => (baseUriGet ? baseUriGet.call(document) : document.baseURI);
+        const findLiveWinningBase = () => {
+            const bases = qsa.call(document, 'base[href]');
+            return bases.length > 0 ? bases[0] : null;
+        };
+        let lastKnownBase = getBase();
+        let lastWinningBase = findLiveWinningBase();
         const isElem = (n) => !!n && (nodeTypeGet ? nodeTypeGet.call(n) : n.nodeType) === 1;
         const tagOf = (n) => toLower.call(tagNameGet.call(n));
 
@@ -343,18 +349,27 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                     recordHref(getAttr.call(el, 'href'), base);
                 }
                 lastDocUrl = getDocUrl();
+                lastKnownBase = base;
+                lastWinningBase = findLiveWinningBase();
             } catch (_) {
                 failed = true;
             }
         };
 
-        const processRecords = (records) => {
+        const processRecords = (records, forcedDocUrl) => {
             if (failed || !records || records.length === 0) return;
             try {
-                const docUrl = getDocUrl();
+                const hasForcedDocUrl =
+                    typeof forcedDocUrl === 'string' && forcedDocUrl.length > 0;
+                const docUrl = hasForcedDocUrl ? forcedDocUrl : getDocUrl();
                 const prevDocUrl = lastDocUrl;
+                const prevKnownBase = lastKnownBase;
+                const prevWinningBase = lastWinningBase;
+                const liveBase = getBase();
                 const docUrlChanged =
-                    isHttpUrl(prevDocUrl) && stripFragment(docUrl) !== stripFragment(prevDocUrl);
+                    !hasForcedDocUrl &&
+                    isHttpUrl(prevDocUrl) &&
+                    stripFragment(docUrl) !== stripFragment(prevDocUrl);
                 const linkState = new MapCtor();
                 const baseAttr = new MapCtor();
                 const trackedLinks = new SetCtor();
@@ -365,6 +380,9 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                 // This accurately handles transient observer records on detached subtrees as
                 // well as descendants removed from newly-inserted clones before delivery.
                 const parentOf = new MapCtor();
+                const baseHrefMutRemaining = new MapCtor();
+                const recTouchesBase = [];
+                let baseChildListRemaining = 0;
                 let anyBaseMovedInBatch = false;
 
                 const ensureLink = (el) => {
@@ -424,6 +442,7 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                 // (including detached/transient targets and removed subtrees) and seed final attrs.
                 for (let r = 0; r < records.length; r++) {
                     const rec = records[r];
+                    let touchedBase = false;
                     if (rec.type === 'childList') {
                         const tmpLinks = [];
                         const tmpBases = [];
@@ -433,14 +452,25 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                         for (let i = 0; i < rec.removedNodes.length; i++) {
                             collectElements(rec.removedNodes[i], tmpLinks, tmpBases);
                         }
-                        if (tmpBases.length > 0) anyBaseMovedInBatch = true;
+                        if (tmpBases.length > 0) {
+                            touchedBase = true;
+                            baseChildListRemaining += 1;
+                            anyBaseMovedInBatch = true;
+                        }
                         for (let i = 0; i < tmpLinks.length; i++) ensureLink(tmpLinks[i]);
                         for (let i = 0; i < tmpBases.length; i++) ensureBase(tmpBases[i]);
                     } else if (rec.type === 'attributes' && isElem(rec.target)) {
                         const tag = tagOf(rec.target);
                         if (tag === 'link') ensureLink(rec.target);
-                        else if (tag === 'base') ensureBase(rec.target);
+                        else if (tag === 'base') {
+                            ensureBase(rec.target);
+                            if (rec.attributeName === 'href') {
+                                const prevCount = mapGet.call(baseHrefMutRemaining, rec.target) || 0;
+                                mapSet.call(baseHrefMutRemaining, rec.target, prevCount + 1);
+                            }
+                        }
                     }
+                    recTouchesBase.push(touchedBase);
                 }
 
                 const resolveActiveBases = (isHistoricalStep) => {
@@ -479,6 +509,21 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                                 winner = withHref[i];
                             }
                         }
+                    }
+                    if (!isHistoricalStep && !hasForcedDocUrl) {
+                        // Exact live end-of-batch state: preserve Chromium's frozen `document.baseURI`
+                        // verbatim instead of re-resolving relative `<base href>` against `docUrl`.
+                        return [liveBase];
+                    }
+                    if (
+                        winner === prevWinningBase &&
+                        baseChildListRemaining === 0 &&
+                        (mapGet.call(baseHrefMutRemaining, winner) || 0) === 0
+                    ) {
+                        // Back at the exact pre-batch state of the winning `<base>` element:
+                        // Chromium freezes a relative `<base href>` across `history.replaceState`
+                        // / `pushState` until `<base>` is inserted, removed, or `href`-mutated.
+                        return [prevKnownBase];
                     }
                     const raw = mapGet.call(baseAttr, winner);
                     if (raw === null || raw === undefined) {
@@ -547,6 +592,10 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                             }
                         } else if (tag === 'base' && rec.attributeName === 'href') {
                             mapSet.call(baseAttr, rec.target, rec.oldValue);
+                            const prevCount = mapGet.call(baseHrefMutRemaining, rec.target) || 0;
+                            if (prevCount > 0) {
+                                mapSet.call(baseHrefMutRemaining, rec.target, prevCount - 1);
+                            }
                             if (isInDoc(rec.target)) {
                                 recordActiveLinks(true);
                             }
@@ -561,6 +610,9 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                         for (let i = 0; i < rec.removedNodes.length; i++) {
                             mapSet.call(parentOf, rec.removedNodes[i], rec.target);
                         }
+                        if (recTouchesBase[r] && baseChildListRemaining > 0) {
+                            baseChildListRemaining -= 1;
+                        }
                         if (
                             (rec.removedNodes.length > 0 || anyBaseMovedInBatch) &&
                             isInDoc(rec.target)
@@ -569,7 +621,11 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
                         }
                     }
                 }
-                lastDocUrl = docUrl;
+                if (!hasForcedDocUrl) {
+                    lastDocUrl = docUrl;
+                    lastKnownBase = liveBase;
+                    lastWinningBase = findLiveWinningBase();
+                }
             } catch (_) {
                 failed = true;
             }
@@ -592,6 +648,21 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
             scan();
         };
 
+        const flushCurrentEntryChange = () => {
+            if (failed) return;
+            try {
+                // Any pending mutations between our `navigate` capture listener and our
+                // `currententrychange` capture listener happened inside page `navigate`
+                // listeners — strictly BEFORE `document.URL` changed — so resolve them
+                // exclusively against `lastDocUrl`, then `scan()` advances to the new URL.
+                const taken = moTakeRecords.call(observer);
+                if (taken.length > 0) processRecords(taken, lastDocUrl);
+                scan();
+            } catch (_) {
+                failed = true;
+            }
+        };
+
         moObserve.call(observer, document, {
             childList: true,
             subtree: true,
@@ -606,10 +677,11 @@ pub const DECLARED_ICONS_OBSERVER_JS: &str = r#"(() => {
             // `window.navigation` fires `navigate` synchronously BEFORE `history.replaceState`
             // / `pushState` updates `document.URL`, and `currententrychange` synchronously right
             // AFTER. Flushing pending DOM records on `navigate` preserves exact pre-navigation
-            // URL resolution even across multiple same-turn history changes, while `flushAndScan`
-            // on `currententrychange` advances `lastDocUrl` before any subsequent mutations.
+            // URL resolution even across multiple same-turn history changes, while
+            // `flushCurrentEntryChange` resolves `navigate`-listener mutations against the old
+            // URL and advances `lastDocUrl` before any subsequent mutations.
             addEv.call(navObj, 'navigate', flushPending, true);
-            addEv.call(navObj, 'currententrychange', flushAndScan, true);
+            addEv.call(navObj, 'currententrychange', flushCurrentEntryChange, true);
         }
         scan();
 

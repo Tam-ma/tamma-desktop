@@ -3081,10 +3081,11 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
         0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
     ];
 
-    let run_custom_at = |start_path: &'static str,
-                         html: String,
-                         issue_id: &str,
-                         ok_paths: &'static [&'static str]| {
+    let run_custom_full = |start_path: &'static str,
+                           html: String,
+                           issue_id: &str,
+                           ok_paths: &'static [&'static str],
+                           interactions: Option<serde_json::Value>| {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -3139,6 +3140,10 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
         h.implementer
             .on(ImplementPhase::Green, &[("src/r8case.txt", "ok\n")]);
         h.runner.outcomes(&[false, true]);
+        let visual_verify_cfg = match interactions {
+            Some(list) => json!({ "enabled": true, "interactions": list }),
+            None => json!("enabled"),
+        };
         let s = wf
             .workflow_start(
                 json!({
@@ -3148,7 +3153,7 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
                     "repo_path": repo.to_string_lossy(),
                     "test_command": ["cargo", "test"],
                     "preview_url": format!("http://127.0.0.1:{}{}", addr.port(), start_path),
-                    "visual_verify": "enabled",
+                    "visual_verify": visual_verify_cfg,
                 }),
                 "local:test",
             )
@@ -3160,8 +3165,14 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
         let paths = seen_paths.lock().unwrap().clone();
         (vv, paths)
     };
+    let run_custom_at = |start_path: &'static str,
+                         html: String,
+                         issue_id: &str,
+                         ok_paths: &'static [&'static str]| {
+        run_custom_full(start_path, html, issue_id, ok_paths, None)
+    };
     let run_custom = |html: String, issue_id: &str, ok_paths: &'static [&'static str]| {
-        run_custom_at("/", html, issue_id, ok_paths)
+        run_custom_full("/", html, issue_id, ok_paths, None)
     };
 
     // Case 1: Start with valid `/ok.ico`. After load, append `<link rel="icon" href="/favicon.ico">`,
@@ -3414,6 +3425,105 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
         "round-trip replaceState /app/ -> / -> /app/ with relative favicon.ico must block: {vv_rt}"
     );
     assert_eq!(vv_rt["blocks_completion"], true, "{vv_rt}");
+
+    // Case 13a: Relative `<base href="./">` frozen at `/` stays frozen across
+    // `history.replaceState(null, '', '/app/')`. Appending and removing `favicon.ico` in one
+    // turn requests `/favicon.ico` (404) and MUST block.
+    let frozen_base_fwd_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Frozen Base Forward</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Frozen Base Forward</h1><p>Relative base frozen at / across replaceState /app/.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/app/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, 50); });</script></body></html>".to_owned();
+    let (vv_fb_fwd, paths_fb_fwd) = run_custom(
+        frozen_base_fwd_html,
+        "UI-FROZEN-BASE-FWD",
+        &["/ok.ico", "/app/favicon.ico"],
+    );
+    assert!(
+        paths_fb_fwd.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should resolve favicon.ico against frozen / base; seen={paths_fb_fwd:?}, vv={vv_fb_fwd}"
+    );
+    assert_eq!(
+        vv_fb_fwd["passed"], false,
+        "relative <base href=\"./\"> frozen at / across replaceState('/app/') must block: {vv_fb_fwd}"
+    );
+    assert_eq!(vv_fb_fwd["blocks_completion"], true, "{vv_fb_fwd}");
+
+    // Case 13b: Reverse transition: relative `<base href="./">` frozen at `/app/` stays frozen
+    // across `history.replaceState(null, '', '/')`. Appending and removing `favicon.ico` resolves
+    // solely to `/app/favicon.ico` (200 OK) and MUST NOT false-positive on the automatic `/favicon.ico` 404.
+    let frozen_base_rev_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Frozen Base Reverse</title><base href=\"./\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Frozen Base Reverse</h1><p>Relative base frozen at /app/ across replaceState /.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); const t0 = performance.now(); while (performance.now() - t0 < 25) {} el.remove(); }, 50); });</script></body></html>".to_owned();
+    let (vv_fb_rev, paths_fb_rev) = run_custom_at(
+        "/app/",
+        frozen_base_rev_html,
+        "UI-FROZEN-BASE-REV",
+        &["/app/favicon.ico"],
+    );
+    assert!(
+        paths_fb_rev.iter().any(|p| p == "/favicon.ico")
+            && paths_fb_rev.iter().any(|p| p == "/app/favicon.ico"),
+        "Chrome should auto-probe /favicon.ico and fetch /app/favicon.ico; seen={paths_fb_rev:?}, vv={vv_fb_rev}"
+    );
+    assert_eq!(
+        vv_fb_rev["passed"], true,
+        "relative <base href=\"./\"> frozen at /app/ across replaceState('/') must not false-positive: {vv_fb_rev}"
+    );
+    assert_eq!(vv_fb_rev["blocks_completion"], false, "{vv_fb_rev}");
+    assert!(
+        vv_fb_rev["findings"].as_array().unwrap().is_empty(),
+        "expected zero findings for frozen-base reverse: {vv_fb_rev}"
+    );
+
+    // Case 14: Appending and removing relative `favicon.ico` inside a page `navigate` listener
+    // during `history.pushState` (14a) or `history.replaceState` (14b) from `/app/` to `/`
+    // resolves solely against `/app/` (`/app/favicon.ico` 200 OK) and MUST NOT false-positive on
+    // automatic `/favicon.ico` 404.
+    for (issue_id, method) in [
+        ("UI-NAV-LISTENER-PUSH", "pushState"),
+        ("UI-NAV-LISTENER-REPLACE", "replaceState"),
+    ] {
+        let nav_listener_html = format!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Navigate Listener Icon</title><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Navigate Listener Icon</h1><p>Mutates relative icon inside navigate listener.</p><script>if (window.navigation) {{ window.navigation.addEventListener('navigate', () => {{ const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); el.remove(); }}); }} window.addEventListener('load', () => {{ setTimeout(() => {{ history.{method}(null, '', '/'); }}, 50); }});</script></body></html>"
+        );
+        let (vv_nav_l, paths_nav_l) =
+            run_custom_at("/app/", nav_listener_html, issue_id, &["/app/favicon.ico"]);
+        assert!(
+            paths_nav_l.iter().any(|p| p == "/favicon.ico"),
+            "Chrome should auto-probe /favicon.ico ({method}); seen={paths_nav_l:?}, vv={vv_nav_l}"
+        );
+        assert_eq!(
+            vv_nav_l["passed"], true,
+            "icon mutated inside navigate listener ({method}) from /app/ to / must resolve only against /app/: {vv_nav_l}"
+        );
+        assert_eq!(vv_nav_l["blocks_completion"], false, "{vv_nav_l}");
+        assert!(
+            vv_nav_l["findings"].as_array().unwrap().is_empty(),
+            "expected zero findings for navigate-listener ({method}): {vv_nav_l}"
+        );
+    }
+
+    // Case 15: Explicit `<link rel="icon" href="/favicon.ico">` introduced by a workflow click
+    // interaction AFTER initial collection suppressed the automatic `/favicon.ico` 404 (with no
+    // retry by Chrome) MUST still block via same-loader probe revalidation.
+    let click_icon_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Click Declares Icon</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}button{padding:8px 16px;background:#111;color:#fff;border:0;font-size:16px}</style></head><body><h1>Click Declares Icon</h1><button id=\"add-icon\" type=\"button\" onclick=\"const el=document.createElement('link');el.rel='icon';el.href='/favicon.ico';document.head.append(el);document.getElementById('status').textContent='Icon Added';\">Add Icon</button><p id=\"status\">Ready</p></body></html>".to_owned();
+    let (vv_click, paths_click) = run_custom_full(
+        "/",
+        click_icon_html,
+        "UI-CLICK-DECLARES-ICON",
+        &[],
+        Some(json!([
+            { "kind": "click", "target": "Add Icon", "expect_text": "Icon Added", "label": "clicked-add-icon" }
+        ])),
+    );
+    assert!(
+        paths_click.iter().any(|p| p == "/favicon.ico"),
+        "Chrome should have requested /favicon.ico; seen={paths_click:?}, vv={vv_click}"
+    );
+    assert_eq!(
+        vv_click["checks"]["interactions"]["executed_count"], 1,
+        "click interaction should have executed: {vv_click}"
+    );
+    assert_eq!(
+        vv_click["passed"], false,
+        "explicit /favicon.ico added during click interaction after initial 404 must block: {vv_click}"
+    );
+    assert_eq!(vv_click["blocks_completion"], true, "{vv_click}");
 }
 
 #[test]
