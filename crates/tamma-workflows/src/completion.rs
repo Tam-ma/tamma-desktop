@@ -3877,10 +3877,12 @@ impl AskInputs {
                 }
             };
             let got_len = assessment.sources.len();
-            let (groups, items, verdict) =
-                ask_verdict_with_judge(assessment.sources.clone(), &asked, &local_scope, |idx, item| {
-                    judge_outside_only_item(workflows, chat, req, idx, item, &diff_summary)
-                });
+            let (groups, items, verdict) = ask_verdict_with_judge(
+                assessment.sources.clone(),
+                &asked,
+                &local_scope,
+                |idx, item| judge_outside_only_item(workflows, chat, req, idx, item, &diff_summary),
+            );
             if verdict.is_err() && items.is_empty() {
                 let correction = if got_len != asked.len() {
                     format!(
@@ -8244,7 +8246,10 @@ mod tests {
         let failed = make_inputs()
             .asked_before_merge(&r.wf, git, &still_bad, make_req(), true)
             .expect("fail-closed read");
-        assert!(!failed.check.ok, "must fail closed when retry still mismatches");
+        assert!(
+            !failed.check.ok,
+            "must fail closed when retry still mismatches"
+        );
         assert_eq!(still_bad.prompts.lock().unwrap().len(), 2);
 
         // A genuine missing item (done:false) must NOT trigger a format retry.
