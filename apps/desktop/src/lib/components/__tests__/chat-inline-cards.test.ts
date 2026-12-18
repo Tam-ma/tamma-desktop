@@ -338,3 +338,23 @@ describe("the dock's link to the approval card in the thread", () => {
     expect(document.activeElement).toBe(within(screen.getByTestId("orc-stream")).getByTestId("approval-card"));
   });
 });
+
+it("does not remove a review above the next message when the approvals poll publishes another empty list", async () => {
+  daemon.state.threads["p"] = [
+    { kind: "review", id: "review", workflowId: "w", reviewKind: "diff", version: "v1", at: T0 },
+    message(1),
+  ];
+  const status = vi.mocked(daemon.call).mockResolvedValue({
+    review_history: [{
+      kind: "diff", document_id: "r", subject_id: "changes", verdict: "approve",
+      summary: "Ready", issues: [], reviewers: [], responses: [], changes: [],
+    }],
+  });
+  render(OrcThread);
+  const review = await screen.findByTestId("review-thread-toggle");
+  status.mockClear().mockReturnValue(new Promise(() => {}));
+  daemon.approvals = [];
+  await tick();
+  expect(review).toBeInTheDocument();
+  expect(status).not.toHaveBeenCalled();
+});
