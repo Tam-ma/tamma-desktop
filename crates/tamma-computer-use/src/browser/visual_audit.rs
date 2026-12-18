@@ -85,6 +85,22 @@ pub fn parse_page_audit(value: Value) -> Result<PageVisualAudit> {
         .map_err(|e| CuError::internal(format!("invalid visual audit result: {e}")))
 }
 
+/// Returns the visual-audit JavaScript expression with HTTP same-origin link probing
+/// enabled (`probe_links = true`) or disabled (`probe_links = false`, keeping layout,
+/// images, static link syntax/anchor checks, and WCAG AA contrast while avoiding repeated
+/// GET requests with session cookies across interactive flow turns).
+pub fn visual_audit_script(probe_links: bool) -> std::borrow::Cow<'static, str> {
+    if probe_links {
+        std::borrow::Cow::Borrowed(VISUAL_AUDIT_SCRIPT)
+    } else {
+        std::borrow::Cow::Owned(VISUAL_AUDIT_SCRIPT.replacen(
+            "const MAX_LINK_CHECKS = 20;",
+            "const MAX_LINK_CHECKS = 0;",
+            1,
+        ))
+    }
+}
+
 /// Async JavaScript audit expression evaluated in the headless page (`awaitPromise: true`).
 ///
 /// Link checks are strictly same-origin loopback only, capped by count (20), concurrency (4),
@@ -599,5 +615,18 @@ mod tests {
             !VISUAL_AUDIT_SCRIPT.contains("timedFetch(job.checkUrl, 'HEAD')"),
             "link probe must not send HEAD"
         );
+    }
+
+    #[test]
+    fn visual_audit_script_can_disable_http_link_probes() {
+        let with_probes = visual_audit_script(true);
+        assert!(with_probes.contains("const MAX_LINK_CHECKS = 20;"));
+
+        let without_probes = visual_audit_script(false);
+        assert!(without_probes.contains("const MAX_LINK_CHECKS = 0;"));
+        assert!(!without_probes.contains("const MAX_LINK_CHECKS = 20;"));
+        // Layout, images, static link syntax, and contrast checks remain intact.
+        assert!(without_probes.contains("brokenLinks.push"));
+        assert!(without_probes.contains("contrastIssues.push"));
     }
 }

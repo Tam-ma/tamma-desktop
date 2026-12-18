@@ -1385,6 +1385,9 @@ const SETTLE_JS: &str = r##"(async () => {
 })()"##;
 
 const SNAPSHOT_JS: &str = r##"(() => {
+  for (const prev of document.querySelectorAll('[data-tamma-node]')) {
+    prev.removeAttribute('data-tamma-node');
+  }
   const sel = 'button, a[href], input:not([type="hidden"]), select, textarea, [role="button"], [role="link"], [role="textbox"], [role="combobox"], [role="checkbox"], [role="radio"]';
   const nodes = [];
   let idx = 0;
@@ -2345,6 +2348,24 @@ mod tests {
             "ERROR:browser_main_loop.cc: segmentation fault"
         ));
         assert!(!is_sandbox_launch_failure("timed out waiting for DevTools"));
+    }
+
+    #[test]
+    fn snapshot_js_clears_stale_node_ids_before_retagging_visible_elements() {
+        let clear_pos = SNAPSHOT_JS
+            .find("removeAttribute('data-tamma-node')")
+            .expect("SNAPSHOT_JS must clear stale data-tamma-node ids");
+        let assign_pos = SNAPSHOT_JS
+            .find("setAttribute('data-tamma-node'")
+            .expect("SNAPSHOT_JS must assign fresh data-tamma-node ids");
+        assert!(
+            clear_pos < assign_pos,
+            "stale data-tamma-node attributes must be cleared before assigning new ids so hidden elements never collide with visible ones"
+        );
+        assert!(
+            SNAPSHOT_JS.contains("document.querySelectorAll('[data-tamma-node]')"),
+            "clearing pass must cover all previously tagged nodes, including hidden ones"
+        );
     }
 }
 

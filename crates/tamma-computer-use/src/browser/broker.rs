@@ -876,6 +876,20 @@ impl BrowserBroker {
         super::visual_audit::parse_page_audit(val)
     }
 
+    /// Runs the visual audit (layout, broken images, static link syntax/anchors, WCAG AA
+    /// contrast) WITHOUT firing HTTP GET link probes. Used on follow-up interactive flow turns
+    /// after the initial page load already probed same-origin links, avoiding repeated
+    /// authenticated GETs to endpoints like `/logout` or `/reset`.
+    pub fn visual_audit_without_link_probes(
+        &self,
+        thread_id: &str,
+        session_id: &str,
+    ) -> Result<super::visual_audit::PageVisualAudit> {
+        let script = super::visual_audit::visual_audit_script(false);
+        let val = self.evaluate_headless_json(thread_id, session_id, &script)?;
+        super::visual_audit::parse_page_audit(val)
+    }
+
     /// Returns the current top-level document's CDP `loader_id` (if available) after draining
     /// pending backend events, without evaluating JavaScript in the page.
     pub fn current_loader_id(&self, thread_id: &str, session_id: &str) -> Result<Option<String>> {

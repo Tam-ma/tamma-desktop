@@ -1657,7 +1657,20 @@ impl Workflows {
             }
         }
 
-        // Build transparent approval prompt stating target URL, full escaped preview command, and interactions.
+        let design = design_checks(wf);
+        let flow_context = build_flow_context(&asked, &plan, &design);
+        let allow_remote_interactions =
+            wf.params["visual_verify"]["allow_remote_interactions"] == true;
+        let allow_external_flow = wf.params["visual_verify"]["allow_interactive_flow"] == true;
+        let will_run_isolated_flow = preview_command.is_some() && !flow_context.is_empty();
+        let will_run_external_flow = preview_command.is_none()
+            && preview_url.is_some()
+            && !flow_context.is_empty()
+            && allow_external_flow;
+        let interactive_flow_planned = will_run_isolated_flow || will_run_external_flow;
+
+        // Build transparent approval prompt stating target URL, full escaped preview command,
+        // configured interactions, and whether an automatic end-to-end UI flow will run.
         let target_desc = match (&preview_url, &preview_command_display) {
             (Some(u), Some(cmd)) => format!(
                 "Starts the command `{cmd}` and opens {}",
@@ -1669,14 +1682,20 @@ impl Workflows {
             }
             (None, None) => "Serves the project's local HTML page on loopback".to_owned(),
         };
-        let design = design_checks(wf);
         let design_note = match design.len() {
             0 => String::new(),
             1 => " The reviewer will also confirm 1 check from the design brief.".to_owned(),
             n => format!(" The reviewer will also confirm {n} checks from the design brief."),
         };
+        let flow_note = if will_run_isolated_flow {
+            " Also runs an automated end-to-end interactive flow (which may create test data) against an isolated temporary preview copy."
+        } else if will_run_external_flow {
+            " Also runs an automated end-to-end interactive flow (which may create or modify data) against the target URL."
+        } else {
+            ""
+        };
         let gate_summary = format!(
-            "{target_desc} in a background browser (no visible window), checks layout, links, images, and contrast, and saves screenshots outside the project.{}{design_note}",
+            "{target_desc} in a background browser (no visible window), checks layout, links, images, and contrast, and saves screenshots outside the project.{}{flow_note}{design_note}",
             describe_interactions_for_gate(&interactions)
         );
         let gate_subject = json!({
@@ -1684,6 +1703,7 @@ impl Workflows {
             "id": stage_id,
             "action_key": ACTION_VISUAL_VERIFY,
             "design_checks": design,
+            "interactive_flow": interactive_flow_planned,
             "target_url": preview_url.as_deref().map(strip_url_credentials),
             "preview_command": preview_command_display,
             "interactions": interactions.iter().map(|i| json!({
@@ -1702,10 +1722,9 @@ impl Workflows {
             )
         });
         let remote_target = preview_url.as_deref().is_some_and(|u| !is_loopback_url(u));
-        let allow_remote_interactions =
-            wf.params["visual_verify"]["allow_remote_interactions"] == true;
         let force_human_gate =
-            remote_target && has_mutating_interactions && !allow_remote_interactions;
+            (remote_target && has_mutating_interactions && !allow_remote_interactions)
+                || will_run_external_flow;
 
         // Governance gate for the visual verify step (provisional browser automation level).
         let gate_step = if force_human_gate {
@@ -1863,18 +1882,35 @@ impl Workflows {
         )?;
 
         // When running a live `preview_command` against a git implementation commit, spin up an
-        // isolated detached worktree (sharing `node_modules`/deps) so interactive UI flows that
-        // write app data (JSON/SQLite/cache files) never dirty the sealed implementation worktree.
-        let preview_worktree_guard = preview_command.as_ref().and_then(|_| {
-            let ws = self.cfg.ports.workspace.as_ref()?;
-            let repo = repo_path.as_deref()?;
-            let head = wf
-                .outputs
-                .get(implement_stage)
-                .and_then(|o| o["head"].as_str())
-                .filter(|h| tamma_git::runner::is_full_oid(h))?;
-            VisualPreviewWorktree::create(ws, repo, head)
-        });
+        // isolated detached worktree (reusing installed deps from the implementation worktree or
+        // repo root, plus local git-ignored `.env*` files) so interactive UI flows that write app
+        // data (JSON/SQLite/cache files) never dirty the sealed implementation worktree.
+        let mut preview_worktree_guard: Option<VisualPreviewWorktree> = None;
+        let mut preview_worktree_fallback_reason: Option<String> = None;
+        if preview_command.is_some() {
+            if let (Some(ws), Some(repo), Some(head)) = (
+                self.cfg.ports.workspace.as_ref(),
+                repo_path.as_deref(),
+                wf.outputs
+                    .get(implement_stage)
+                    .and_then(|o| o["head"].as_str())
+                    .filter(|h| tamma_git::runner::is_full_oid(h)),
+            ) {
+                match VisualPreviewWorktree::create(ws, repo, worktree_path.as_deref(), head) {
+                    Ok(guard) => {
+                        preview_worktree_guard = Some(guard);
+                    }
+                    Err(reason) => {
+                        tracing::warn!(
+                            workflow_id = %wf.workflow_id,
+                            error = %reason,
+                            "could not create isolated preview worktree; falling back to read-only preview without mutating interactive flow"
+                        );
+                        preview_worktree_fallback_reason = Some(reason);
+                    }
+                }
+            }
+        }
         let preview_root = preview_worktree_guard
             .as_ref()
             .map(VisualPreviewWorktree::path)
@@ -1895,15 +1931,28 @@ impl Workflows {
                 return self.finish_visual_verify(wf, stage_id, skipped);
             }
             Err(AppResolveError::StartFailed(reason)) => {
-                let result = failed_setup_result(&wf.workflow_id, &reason);
+                let detail = match preview_worktree_guard
+                    .as_ref()
+                    .and_then(|g| g.deps_note.as_deref())
+                {
+                    Some(note) => format!("{reason} ({note})"),
+                    None => reason,
+                };
+                let result = failed_setup_result(&wf.workflow_id, &detail);
                 return self.finish_visual_verify(wf, stage_id, result);
             }
         };
 
-        let flow_context = build_flow_context(&asked, &plan, &design);
-        let allow_interactive_flow = is_loopback_url(&target_url) || allow_remote_interactions;
+        // Only run the automatic data-changing interactive flow against:
+        // - an app Tamma itself started from `preview_command` inside an isolated temp preview
+        //   worktree (never silently inside the sealed implementation worktree), OR
+        // - an external URL where the user explicitly opted in (`allow_interactive_flow: true`,
+        //   which also forced a human consent gate above).
+        let allow_interactive_flow = (has_preview_command && preview_worktree_guard.is_some())
+            || (will_run_external_flow
+                && (is_loopback_url(&target_url) || allow_remote_interactions));
 
-        let result = self.execute_headless_checks(
+        let mut result = self.execute_headless_checks(
             wf,
             stage_id,
             broker,
@@ -1917,6 +1966,28 @@ impl Workflows {
             app_guard.origin_secret(),
             allow_interactive_flow.then_some(flow_context.as_str()),
         )?;
+        if let Some(reason) = preview_worktree_fallback_reason {
+            if !flow_context.is_empty() {
+                result.checks.interactions.passed = false;
+                result.checks.interactions.issue_count += 1;
+                push_finding(
+                    &mut result.findings,
+                    "interactions",
+                    "blocking",
+                    format!(
+                        "[flow] isolated preview worktree could not be created ({reason}); skipped mutating interactive flow to avoid dirtying the implementation worktree"
+                    ),
+                );
+                result.passed = false;
+                result.blocks_completion = true;
+                result.summary = format!(
+                    "App screen checks could not verify the interactive flow in an isolated preview ({reason})."
+                );
+                result.flow_summary = Some(format!(
+                    "Skipped interactive flow: isolated preview worktree failed ({reason})."
+                ));
+            }
+        }
         drop(app_guard);
         drop(preview_worktree_guard);
         self.finish_visual_verify(wf, stage_id, result)
@@ -2263,7 +2334,7 @@ impl Workflows {
                     );
                 }
             }
-            match broker.visual_audit(&thread_id, &session.session_id) {
+            match broker.visual_audit_without_link_probes(&thread_id, &session.session_id) {
                 Ok(audit) => {
                     layout_issues += audit.layout_issues.len();
                     broken_images += audit.broken_images.len();
@@ -2292,38 +2363,36 @@ impl Workflows {
             );
         }
 
-        // 5. When no explicit interactions were configured, exercise the primary user flow(s)
-        //    asked for in the brief/requirements/design checks end-to-end on the live page.
+        // 5. Exercise the primary user flow(s) asked for in the brief/requirements/design checks
+        //    end-to-end on the live page — even when configured interactions also ran.
         let mut flow_summary: Option<String> = None;
-        if interactions.is_empty() {
-            if let Some(ctx_text) = interactive_flow_context.filter(|s| !s.trim().is_empty()) {
-                let mut flow_state = InteractiveFlowState {
-                    governed_actions: &mut governed_actions,
-                    screenshots: &mut screenshots,
-                    findings: &mut findings,
-                    console_cursor: &mut console_cursor,
-                    layout_issues: &mut layout_issues,
-                    broken_images: &mut broken_images,
-                    broken_links: &mut broken_links,
-                    contrast_issues: &mut contrast_issues,
-                    contrast_measured: &mut contrast_measured,
-                    interaction_failures: &mut interaction_failures,
-                    interactions_executed: &mut interactions_executed,
-                    shot_index: &mut shot_index,
-                };
-                flow_summary = self.run_interactive_flow_check(
-                    wf,
-                    stage_id,
-                    broker,
-                    &thread_id,
-                    &session.session_id,
-                    target_url,
-                    artifacts_dir,
-                    stage_approved_by_user,
-                    ctx_text,
-                    &mut flow_state,
-                )?;
-            }
+        if let Some(ctx_text) = interactive_flow_context.filter(|s| !s.trim().is_empty()) {
+            let mut flow_state = InteractiveFlowState {
+                governed_actions: &mut governed_actions,
+                screenshots: &mut screenshots,
+                findings: &mut findings,
+                console_cursor: &mut console_cursor,
+                layout_issues: &mut layout_issues,
+                broken_images: &mut broken_images,
+                broken_links: &mut broken_links,
+                contrast_issues: &mut contrast_issues,
+                contrast_measured: &mut contrast_measured,
+                interaction_failures: &mut interaction_failures,
+                interactions_executed: &mut interactions_executed,
+                shot_index: &mut shot_index,
+            };
+            flow_summary = self.run_interactive_flow_check(
+                wf,
+                stage_id,
+                broker,
+                &thread_id,
+                &session.session_id,
+                target_url,
+                artifacts_dir,
+                stage_approved_by_user,
+                ctx_text,
+                &mut flow_state,
+            )?;
         }
 
         deduplicate_findings(&mut findings);
@@ -2442,52 +2511,115 @@ impl Workflows {
         flow_context: &str,
         state: &mut InteractiveFlowState<'_>,
     ) -> Result<Option<String>> {
+        const MAX_FLOW_DURATION: std::time::Duration = std::time::Duration::from_secs(90);
+        self.run_interactive_flow_check_with_deadline(
+            wf,
+            stage_id,
+            broker,
+            thread_id,
+            session_id,
+            target_url,
+            artifacts_dir,
+            stage_approved_by_user,
+            flow_context,
+            state,
+            std::time::Instant::now() + MAX_FLOW_DURATION,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_interactive_flow_check_with_deadline(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        broker: &BrowserBroker,
+        thread_id: &str,
+        session_id: &str,
+        target_url: &str,
+        artifacts_dir: &Path,
+        stage_approved_by_user: bool,
+        flow_context: &str,
+        state: &mut InteractiveFlowState<'_>,
+        deadline: std::time::Instant,
+    ) -> Result<Option<String>> {
         const MAX_FLOW_TURNS: usize = 6;
         const MAX_FLOW_ACTIONS_PER_TURN: usize = 6;
         const MAX_FLOW_TOTAL_ACTIONS: usize = 20;
         const MAX_FLOW_SCREENSHOTS: usize = 8;
 
-        let policy = self.person_checkout_policy(wf)?;
+        enum FlowVerdict {
+            Passed,
+            Failed,
+            Inconclusive(String),
+        }
+
         let mut history: Vec<Value> = Vec::new();
-        let mut total_actions = 0usize;
+        let mut total_actions_attempted = 0usize;
+        let mut total_actions_succeeded = 0usize;
         let mut last_summary: Option<String> = None;
+        let mut verdict: Option<FlowVerdict> = None;
 
         for turn in 1..=MAX_FLOW_TURNS {
+            if std::time::Instant::now() >= deadline {
+                verdict = Some(FlowVerdict::Inconclusive(
+                    "interactive flow check exceeded time limit".to_owned(),
+                ));
+                break;
+            }
             let (snapshot, observation) =
                 observe_page_for_flow(broker, thread_id, session_id, target_url);
             let turn_payload = json!({
                 "turn": turn,
                 "max_turns": MAX_FLOW_TURNS,
-                "remaining_actions": MAX_FLOW_TOTAL_ACTIONS.saturating_sub(total_actions),
+                "remaining_actions": MAX_FLOW_TOTAL_ACTIONS.saturating_sub(total_actions_attempted),
                 "asked_context": flow_context,
                 "page": observation,
                 "history": history,
             });
             let data = tamma_core::redact::redact(&turn_payload.to_string());
             let prompt = format!("{FLOW_VERIFY_PROMPT}\n\nState:\n{data}");
+            // Advisory turn matching `engine.rs` (`size_fix_round`): `cwd: None`, default approval
+            // policy, per-turn stateless `workflow_id`, and `forget_turn` prevent the turn from
+            // accessing repo files or accumulating unbounded multi-turn session history while
+            // reading untrusted page content. `allowed_tools: None` avoids failing closed
+            // (`restrictions_unenforced`) on drivers without native tool allowlists (Codex, ACP),
+            // and any reply containing tool calls is rejected below as inconclusive.
             let req = crate::ports::ChatRequest {
                 message_id: format!("{}:{stage_id}:flow:{turn}", wf.workflow_id),
                 project_id: wf.project_id.clone(),
-                cwd: wf.params["repo_path"].as_str().map(Into::into),
-                approval_policy: policy.clone(),
+                cwd: None,
+                approval_policy: Default::default(),
                 text: format!("Visual flow check (turn {turn})"),
                 prompt,
                 allowed_tools: None,
-                workflow_id: Some(format!("{}:{stage_id}:flow", wf.workflow_id)),
+                workflow_id: Some(format!("{}:{stage_id}:flow:{turn}", wf.workflow_id)),
                 run_id: Some(wf.workflow_id.clone()),
                 model: None,
                 options: None,
                 strict_pin: false,
             };
-            let Ok(reply) = self.cfg.ports.chat.reply(&req) else {
-                break;
+            let reply_res = self.cfg.ports.chat.reply(&req);
+            self.cfg.ports.chat.forget_turn(&req);
+            let reply = match reply_res {
+                Ok(r) => r,
+                Err(err) => {
+                    verdict = Some(FlowVerdict::Inconclusive(format!(
+                        "flow planner chat error: {}",
+                        scrub_text(&err.message)
+                    )));
+                    break;
+                }
             };
             if !reply.tool_calls.is_empty() {
+                verdict = Some(FlowVerdict::Inconclusive(
+                    "flow planner returned tool calls instead of JSON actions".to_owned(),
+                ));
                 break;
             }
             let Some(parsed) = extract_flow_turn_reply(&reply.text) else {
-                // Non-JSON prose (for example synthetic `ScriptedChat` defaults in unit tests)
-                // degrades cleanly without breaking deterministic visual audits.
+                verdict = Some(FlowVerdict::Inconclusive(
+                    "flow planner reply was not valid JSON flow instructions".to_owned(),
+                ));
                 break;
             };
 
@@ -2501,37 +2633,57 @@ impl Workflows {
             }
 
             if parsed.done {
-                if parsed.passed == Some(false) {
-                    if parsed.findings.is_empty() {
-                        *state.interaction_failures += 1;
-                        let msg = last_summary.clone().unwrap_or_else(|| {
-                            "primary UI flow verification reported failure".to_owned()
-                        });
-                        push_finding(
-                            state.findings,
-                            "interactions",
-                            "blocking",
-                            format!("[flow] {msg}"),
-                        );
-                    } else {
-                        for f in parsed.findings.iter().take(8) {
-                            let clean = scrub_text(f.trim());
-                            if !clean.is_empty() {
-                                *state.interaction_failures += 1;
-                                push_finding(
-                                    state.findings,
-                                    "interactions",
-                                    "blocking",
-                                    format!("[flow] {clean}"),
-                                );
+                match parsed.passed {
+                    Some(true) => {
+                        verdict = Some(FlowVerdict::Passed);
+                    }
+                    Some(false) => {
+                        if parsed.findings.is_empty() {
+                            *state.interaction_failures += 1;
+                            let msg = last_summary.clone().unwrap_or_else(|| {
+                                "primary UI flow verification reported failure".to_owned()
+                            });
+                            push_finding(
+                                state.findings,
+                                "interactions",
+                                "blocking",
+                                format!("[flow] {msg}"),
+                            );
+                        } else {
+                            for f in parsed.findings.iter().take(8) {
+                                let clean = scrub_text(f.trim());
+                                if !clean.is_empty() {
+                                    *state.interaction_failures += 1;
+                                    push_finding(
+                                        state.findings,
+                                        "interactions",
+                                        "blocking",
+                                        format!("[flow] {clean}"),
+                                    );
+                                }
                             }
                         }
+                        verdict = Some(FlowVerdict::Failed);
+                    }
+                    None => {
+                        verdict = Some(FlowVerdict::Inconclusive(
+                            "flow planner returned done:true without a passed verdict".to_owned(),
+                        ));
                     }
                 }
                 break;
             }
 
-            if parsed.actions.is_empty() || total_actions >= MAX_FLOW_TOTAL_ACTIONS {
+            if parsed.actions.is_empty() {
+                verdict = Some(FlowVerdict::Inconclusive(
+                    "flow planner returned done:false with no actions".to_owned(),
+                ));
+                break;
+            }
+            if total_actions_attempted >= MAX_FLOW_TOTAL_ACTIONS {
+                verdict = Some(FlowVerdict::Inconclusive(
+                    "action budget exhausted before flow completed".to_owned(),
+                ));
                 break;
             }
 
@@ -2544,7 +2696,13 @@ impl Workflows {
 
             let mut turn_outcomes: Vec<Value> = Vec::new();
             for act in parsed.actions.into_iter().take(MAX_FLOW_ACTIONS_PER_TURN) {
-                if total_actions >= MAX_FLOW_TOTAL_ACTIONS {
+                if total_actions_attempted >= MAX_FLOW_TOTAL_ACTIONS {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    verdict = Some(FlowVerdict::Inconclusive(
+                        "interactive flow check exceeded time limit".to_owned(),
+                    ));
                     break;
                 }
                 let kind = act.kind.trim().to_ascii_lowercase();
@@ -2553,6 +2711,7 @@ impl Workflows {
                     "type" | "select" => ACTION_BROWSER_TYPE,
                     "reload" => ACTION_BROWSER_OPEN,
                     _ => {
+                        total_actions_attempted += 1;
                         turn_outcomes.push(json!({
                             "kind": kind,
                             "ok": false,
@@ -2565,8 +2724,7 @@ impl Workflows {
                 if !state.governed_actions.iter().any(|k| k == action_key) {
                     state.governed_actions.push(action_key.to_owned());
                 }
-                total_actions += 1;
-                *state.interactions_executed += 1;
+                total_actions_attempted += 1;
 
                 let resolve_ref = |prefer_input: bool| -> std::result::Result<String, String> {
                     if let Some(r) = act
@@ -2635,6 +2793,8 @@ impl Workflows {
 
                 match exec_res {
                     Ok(()) => {
+                        total_actions_succeeded += 1;
+                        *state.interactions_executed += 1;
                         turn_outcomes.push(json!({
                             "kind": kind,
                             "ref": act.node_ref,
@@ -2657,6 +2817,10 @@ impl Workflows {
                 }
             }
 
+            if verdict.is_some() {
+                break;
+            }
+
             if state.screenshots.len() < MAX_FLOW_SCREENSHOTS {
                 self.audit_browser_action(
                     wf,
@@ -2677,7 +2841,9 @@ impl Workflows {
                     *state.shot_index += 1;
                 }
             }
-            if let Ok(audit) = broker.visual_audit(thread_id, session_id) {
+            // Skip repeated HTTP GET link probes on flow turns: the initial page load already
+            // probed links once, and re-fetching links with cookies could trigger `/logout` etc.
+            if let Ok(audit) = broker.visual_audit_without_link_probes(thread_id, session_id) {
                 *state.layout_issues += audit.layout_issues.len();
                 *state.broken_images += audit.broken_images.len();
                 *state.broken_links += audit.broken_links.len();
@@ -2702,10 +2868,41 @@ impl Workflows {
             }));
         }
 
-        if last_summary.is_none() && total_actions > 0 {
-            last_summary = Some(format!(
-                "Executed {total_actions} interactive browser step(s)."
-            ));
+        let final_verdict = verdict.unwrap_or_else(|| {
+            if total_actions_attempted >= MAX_FLOW_TOTAL_ACTIONS {
+                FlowVerdict::Inconclusive(
+                    "action budget exhausted before flow completed".to_owned(),
+                )
+            } else {
+                FlowVerdict::Inconclusive("turn budget exhausted before flow completed".to_owned())
+            }
+        });
+
+        match final_verdict {
+            FlowVerdict::Passed => {
+                if last_summary.is_none() {
+                    last_summary = Some(format!(
+                        "Verified primary UI flow across {total_actions_succeeded} browser step(s)."
+                    ));
+                }
+            }
+            FlowVerdict::Failed => {}
+            FlowVerdict::Inconclusive(reason) => {
+                // Inconclusive is NEVER a pass: emit a blocking "not verified" finding on
+                // `interactions` (which a person can explicitly accept via `accept_findings`).
+                *state.interaction_failures += 1;
+                push_finding(
+                    state.findings,
+                    "interactions",
+                    "blocking",
+                    format!("[flow] primary UI flow not verified (inconclusive: {reason})"),
+                );
+                let note = match last_summary.take() {
+                    Some(prev) => format!("Inconclusive ({reason}): {prev}"),
+                    None => format!("Inconclusive ({reason})."),
+                };
+                last_summary = Some(note);
+            }
         }
         Ok(last_summary)
     }
@@ -2726,6 +2923,99 @@ struct InteractiveFlowState<'a> {
     shot_index: &'a mut usize,
 }
 
+const PREVIEW_WORKTREE_PREFIX: &str = "tamma-vv-";
+const STALE_PREVIEW_WORKTREE_AGE: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
+const IGNORED_ENV_FILES: &[&str] = &[
+    ".env",
+    ".env.local",
+    ".env.development",
+    ".env.development.local",
+];
+const MAX_IGNORED_ENV_FILE_BYTES: u64 = 256 * 1024;
+
+/// Sweeps stale `tamma-vv-*` temp directories left behind by crashes or Windows file locks when
+/// older than `max_age`. Never removes fresh directories belonging to active runs.
+fn sweep_stale_preview_worktrees(
+    git: &tamma_git::Git,
+    repo: &Path,
+    temp_root: &Path,
+    max_age: std::time::Duration,
+) {
+    let Ok(entries) = std::fs::read_dir(temp_root) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(PREVIEW_WORKTREE_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .unwrap_or_default();
+        if age < max_age {
+            continue;
+        }
+        let checkout = path.join("checkout");
+        if checkout.exists() {
+            let _ = git
+                .cmd(repo)
+                .args([
+                    "worktree",
+                    "remove",
+                    "--force",
+                    checkout.to_string_lossy().as_ref(),
+                ])
+                .run_allow_fail();
+        }
+        if let Err(err) = tamma_git::deps::remove_worktree_dep_entry(temp_root, name_str) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to sweep stale visual-verify preview directory"
+            );
+        }
+    }
+}
+
+/// Copies git-ignored local `.env*` files (regular files only, never symlinks or tracked files)
+/// from `sources` (in priority order) into `dst`. Returns the list of copied filenames.
+fn copy_ignored_env_files(sources: &[&Path], dst: &Path) -> Vec<String> {
+    let mut copied = Vec::new();
+    for rel in IGNORED_ENV_FILES {
+        let dst_file = dst.join(rel);
+        if dst_file.exists() || dst_file.symlink_metadata().is_ok() {
+            continue;
+        }
+        for src_root in sources {
+            let src_file = src_root.join(rel);
+            let Ok(meta) = std::fs::symlink_metadata(&src_file) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_IGNORED_ENV_FILE_BYTES {
+                continue;
+            }
+            if tamma_git::deps::copy_tree_isolated(&src_file, &dst_file).is_ok() {
+                copied.push((*rel).to_owned());
+                break;
+            }
+        }
+    }
+    copied
+}
+
 /// Isolated detached git worktree used while running `preview_command` so interactive UI tests
 /// that mutate local app data never dirty the implementation worktree.
 struct VisualPreviewWorktree {
@@ -2733,17 +3023,30 @@ struct VisualPreviewWorktree {
     repo: PathBuf,
     path: PathBuf,
     shared_entries: Vec<String>,
-    _parent: tempfile::TempDir,
+    copied_env_files: Vec<String>,
+    deps_note: Option<String>,
+    parent: Option<tempfile::TempDir>,
 }
 
 impl VisualPreviewWorktree {
-    fn create(ws: &tamma_git::Workspace, repo: &Path, commit: &str) -> Option<Self> {
+    fn create(
+        ws: &tamma_git::Workspace,
+        repo: &Path,
+        impl_worktree: Option<&Path>,
+        commit: &str,
+    ) -> std::result::Result<Self, String> {
         let git = ws.git().clone();
+        sweep_stale_preview_worktrees(
+            &git,
+            repo,
+            &std::env::temp_dir(),
+            STALE_PREVIEW_WORKTREE_AGE,
+        );
         let _ = git.cmd(repo).args(["worktree", "prune"]).run_allow_fail();
         let parent = tempfile::Builder::new()
-            .prefix("tamma-vv-")
+            .prefix(PREVIEW_WORKTREE_PREFIX)
             .tempdir()
-            .ok()?;
+            .map_err(|e| format!("tempdir creation failed: {e}"))?;
         let path = parent.path().join("checkout");
         let added = git
             .cmd(repo)
@@ -2755,17 +3058,51 @@ impl VisualPreviewWorktree {
                 commit,
             ])
             .run_allow_fail()
-            .ok()?;
+            .map_err(|e| format!("git worktree add failed: {e}"))?;
         if !added.success() {
-            return None;
+            let detail = added.stderr.trim().to_owned();
+            return Err(if detail.is_empty() {
+                format!("git worktree add exited with code {:?}", added.code)
+            } else {
+                format!("git worktree add failed: {detail}")
+            });
         }
-        let shared_entries = ws.share_deps_into_checkout(repo, &path);
-        Some(Self {
+        // Prefer sharing dependencies from the implementation worktree (which matches `commit`'s
+        // lockfile even when the branch added/updated dependencies or when `repo` has no install),
+        // then fall back to `repo`.
+        let mut shared_entries = impl_worktree
+            .map(|wt| ws.share_deps_into_checkout(wt, &path))
+            .unwrap_or_default();
+        if shared_entries.is_empty() {
+            shared_entries = ws.share_deps_into_checkout(repo, &path);
+        }
+        let detected = tamma_git::deps::detect_ecosystem(&path);
+        let deps_note = if detected.ecosystem.needs_worktree_deps()
+            && shared_entries.is_empty()
+            && tamma_git::deps::complete_install_entries(&path, detected.ecosystem).is_none()
+        {
+            Some(
+                "preview worktree had no matching installed dependencies to share from the implementation worktree or repo root"
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let mut env_sources: Vec<&Path> = Vec::new();
+        if let Some(wt) = impl_worktree {
+            env_sources.push(wt);
+        }
+        env_sources.push(repo);
+        let copied_env_files = copy_ignored_env_files(&env_sources, &path);
+
+        Ok(Self {
             git,
             repo: repo.to_path_buf(),
             path,
             shared_entries,
-            _parent: parent,
+            copied_env_files,
+            deps_note,
+            parent: Some(parent),
         })
     }
 
@@ -2776,10 +3113,27 @@ impl VisualPreviewWorktree {
 
 impl Drop for VisualPreviewWorktree {
     fn drop(&mut self) {
-        for rel in &self.shared_entries {
-            let _ = tamma_git::deps::remove_worktree_dep_entry(&self.path, rel);
+        for rel in &self.copied_env_files {
+            if let Err(err) = tamma_git::deps::remove_worktree_dep_entry(&self.path, rel) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        path = %self.path.join(rel).display(),
+                        error = %err,
+                        "failed to remove copied env file from visual-verify preview worktree"
+                    );
+                }
+            }
         }
-        let _ = self
+        for rel in &self.shared_entries {
+            if let Err(err) = tamma_git::deps::remove_worktree_dep_entry(&self.path, rel) {
+                tracing::warn!(
+                    path = %self.path.join(rel).display(),
+                    error = %err,
+                    "failed to remove shared dep entry from visual-verify preview worktree"
+                );
+            }
+        }
+        match self
             .git
             .cmd(&self.repo)
             .args([
@@ -2788,7 +3142,34 @@ impl Drop for VisualPreviewWorktree {
                 "--force",
                 self.path.to_string_lossy().as_ref(),
             ])
-            .run_allow_fail();
+            .run_allow_fail()
+        {
+            Ok(out) if !out.success() => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    stderr = %out.stderr.trim(),
+                    "git worktree remove failed for visual-verify preview worktree"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %err,
+                    "git worktree remove errored for visual-verify preview worktree"
+                );
+            }
+            Ok(_) => {}
+        }
+        if let Some(parent) = self.parent.take() {
+            let dir_path = parent.path().to_path_buf();
+            if let Err(err) = parent.close() {
+                tracing::warn!(
+                    path = %dir_path.display(),
+                    error = %err,
+                    "failed to remove visual-verify preview tempdir"
+                );
+            }
+        }
     }
 }
 
@@ -2802,6 +3183,7 @@ const FLOW_VERIFY_PROMPT: &str = concat!(
     "2. Trigger the primary requested interaction (e.g., select the item, change dependent controls such as room/date/time/category/filter, and submit).\n",
     "3. Specifically probe dependent controls: after picking a value in one control, change a related control if relevant, or pick a target in another category/room/date, and verify the chosen value is not silently reset or ignored.\n",
     "4. After submitting, verify the rendered page state ACTUALLY reflects the new state (e.g., moved to the new slot/room/time and gone from the old one), AND reload or inspect updated controls/list items to confirm the change persisted rather than silently no-oping on a 200 response.\n",
+    "Batch consecutive deterministic actions (such as filling controls and submitting, or reloading right after verifying the immediate state) into one turn (up to 6 actions) to stay within the turn budget.\n",
     "Return JSON in one of two shapes:\n",
     "- To execute up to 6 browser actions: {\"done\":false,\"label\":\"short-name\",\"actions\":[{\"kind\":\"click\"|\"type\"|\"select\"|\"reload\",\"ref\":\"<ref from page.controls>\",\"value\":\"...\"}]}\n",
     "- When finished (or when a bug is reproduced): {\"done\":true,\"passed\":true|false,\"summary\":\"what was tested and observed\",\"findings\":[\"concrete bug description if passed is false\"]}\n",
@@ -7751,5 +8133,647 @@ mod rev580r6 {
             let brief = format_review_brief(&res);
             assert!(brief.contains("interactions=pass (4 executed)"), "{brief}");
         }
+    }
+
+    #[test]
+    fn interactive_flow_inconclusive_endings_never_pass_and_failed_actions_not_counted() {
+        use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
+        use tamma_computer_use::{
+            memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig,
+        };
+
+        #[derive(Debug)]
+        struct ErrorChat;
+        impl crate::ports::ChatModel for ErrorChat {
+            fn reply(
+                &self,
+                _req: &crate::ports::ChatRequest,
+            ) -> std::result::Result<crate::ports::ChatReply, crate::ports::PortError> {
+                Err(crate::ports::PortError::retryable("upstream unavailable"))
+            }
+        }
+
+        let make_wf = |chat: Arc<dyn crate::ports::ChatModel>| {
+            let tmp = tempfile::tempdir().unwrap();
+            let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+            fake.set_console(vec![]);
+            fake.set_network(vec![]);
+            let mut rt_cfg = RuntimeConfig::new(tmp.path().join("native"));
+            let mut backends = Backends::platform_default();
+            backends.browser = vec![Arc::new(fake.clone())];
+            rt_cfg.backends = backends;
+            rt_cfg.clock = Arc::new(ManualClock::new(0));
+            let rt = Arc::new(NativeRuntime::open(rt_cfg, memory_sink().0).unwrap());
+
+            let mut wf_cfg = crate::WorkflowsConfig::new(
+                tmp.path().join("workflows"),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            );
+            wf_cfg.ports.native = Some(rt);
+            wf_cfg.ports.chat = chat;
+            let wf_svc = Workflows::open(wf_cfg, Arc::new(|_| Ok(()))).unwrap();
+            let artifacts = tmp.path().join("artifacts");
+            std::fs::create_dir_all(&artifacts).unwrap();
+            let row = WorkflowRow {
+                workflow_id: "wf-inconclusive-test".into(),
+                definition_id: "adl.issue-to-pr".into(),
+                definition_version: 1,
+                issue_id: "ISSUE-INC".into(),
+                project_id: "proj".into(),
+                correlation_id: "corr".into(),
+                status: "running".into(),
+                stage_index: 0,
+                generation: 1,
+                dry_run: false,
+                params: json!({
+                    "repo_path": tmp.path().to_string_lossy(),
+                    "brief": "Move a booking"
+                }),
+                outputs: Default::default(),
+                accepted: Default::default(),
+                graph: Vec::new(),
+                escalation: None,
+                occurrence_id: None,
+                created_at: "2026-12-18T00:00:00Z".into(),
+                updated_at: "2026-12-18T00:00:00Z".into(),
+            };
+            (tmp, wf_svc, row, artifacts, fake)
+        };
+
+        let assert_inconclusive = |res: &VisualVerifyResult, label: &str, expected_reason: &str| {
+            assert!(
+                !res.passed,
+                "{label}: inconclusive flow must NEVER pass: {:?}",
+                res.findings
+            );
+            assert!(
+                res.blocks_completion,
+                "{label}: inconclusive flow must block completion until fixed or accepted"
+            );
+            assert!(
+                !res.checks.interactions.passed,
+                "{label}: interactions check must not pass"
+            );
+            assert!(
+                res.findings.iter().any(|f| f.severity == "blocking"
+                    && f.check == "interactions"
+                    && f.message.contains("inconclusive")
+                    && f.message.contains(expected_reason)),
+                "{label}: expected blocking inconclusive finding mentioning {expected_reason:?}, got {:?}",
+                res.findings
+            );
+            let brief = format_review_brief(res);
+            assert!(
+                !brief.contains("interactions=pass"),
+                "{label}: brief must never claim interactions=pass: {brief}"
+            );
+        };
+
+        // 1. Chat error
+        {
+            let (_tmp, wf_svc, row, artifacts, _fake) = make_wf(Arc::new(ErrorChat));
+            let broker_handle = wf_svc.resolve_headless_broker().unwrap();
+            let res = wf_svc
+                .execute_headless_checks(
+                    &row,
+                    "visual_verify",
+                    broker_handle.broker(),
+                    "http://127.0.0.1:49154/",
+                    &[],
+                    &HashSet::new(),
+                    &HashSet::new(),
+                    &artifacts,
+                    true,
+                    false,
+                    None,
+                    Some("AC-1: Move a booking."),
+                )
+                .unwrap();
+            assert_inconclusive(&res, "chat_error", "chat error");
+        }
+
+        // 2. Stray tool call reply
+        {
+            let chat = crate::ports::ScriptedChat::new();
+            chat.push(crate::ports::ChatReply {
+                text: r#"{"done":true,"passed":true}"#.into(),
+                tool_calls: vec![crate::ports::ToolCall {
+                    tool: "workflow.status".into(),
+                    args: json!({}),
+                }],
+                provider_instance_id: Some("scripted".into()),
+                output_tokens: 10,
+                models: Default::default(),
+            });
+            let (_tmp, wf_svc, row, artifacts, _fake) = make_wf(chat.clone());
+            let broker_handle = wf_svc.resolve_headless_broker().unwrap();
+            let res = wf_svc
+                .execute_headless_checks(
+                    &row,
+                    "visual_verify",
+                    broker_handle.broker(),
+                    "http://127.0.0.1:49154/",
+                    &[],
+                    &HashSet::new(),
+                    &HashSet::new(),
+                    &artifacts,
+                    true,
+                    false,
+                    None,
+                    Some("AC-1: Move a booking."),
+                )
+                .unwrap();
+            assert_inconclusive(&res, "tool_calls", "tool calls");
+            // Advisory turn checks (Finding 5): cwd is None, default policy, forget_turn called.
+            let calls = chat.calls();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].cwd, None);
+            assert_eq!(calls[0].approval_policy, Default::default());
+            assert_eq!(chat.forgotten().len(), 1);
+        }
+
+        // 3. Non-JSON / prose reply (exact reviewer probe case)
+        {
+            let chat = crate::ports::ScriptedChat::new();
+            chat.push(crate::ports::ChatReply {
+                text: r#"{"done":false,"label":"move","actions":[{"kind":"click","target":"Sign in"}]}"#.into(),
+                tool_calls: Vec::new(),
+                provider_instance_id: Some("scripted".into()),
+                output_tokens: 16,
+                models: Default::default(),
+            });
+            chat.push(crate::ports::ChatReply {
+                text: "I could not finish.".into(),
+                tool_calls: Vec::new(),
+                provider_instance_id: Some("scripted".into()),
+                output_tokens: 8,
+                models: Default::default(),
+            });
+            let (_tmp, wf_svc, row, artifacts, _fake) = make_wf(chat.clone());
+            let broker_handle = wf_svc.resolve_headless_broker().unwrap();
+            let res = wf_svc
+                .execute_headless_checks(
+                    &row,
+                    "visual_verify",
+                    broker_handle.broker(),
+                    "http://127.0.0.1:49154/",
+                    &[],
+                    &HashSet::new(),
+                    &HashSet::new(),
+                    &artifacts,
+                    true,
+                    false,
+                    None,
+                    Some("AC-1: Move a booking."),
+                )
+                .unwrap();
+            assert_inconclusive(&res, "prose_reply", "not valid JSON");
+            // Distinct per-turn stateless workflow_id + forget_turn on every turn.
+            let calls = chat.calls();
+            assert_eq!(calls.len(), 2);
+            assert_ne!(calls[0].workflow_id, calls[1].workflow_id);
+            assert_eq!(chat.forgotten().len(), 2);
+        }
+
+        // 4. done:true without passed field
+        {
+            let chat = crate::ports::ScriptedChat::new();
+            chat.push(crate::ports::ChatReply {
+                text: r#"{"done":true,"summary":"Looked at page"}"#.into(),
+                tool_calls: Vec::new(),
+                provider_instance_id: Some("scripted".into()),
+                output_tokens: 10,
+                models: Default::default(),
+            });
+            let (_tmp, wf_svc, row, artifacts, _fake) = make_wf(chat);
+            let broker_handle = wf_svc.resolve_headless_broker().unwrap();
+            let res = wf_svc
+                .execute_headless_checks(
+                    &row,
+                    "visual_verify",
+                    broker_handle.broker(),
+                    "http://127.0.0.1:49154/",
+                    &[],
+                    &HashSet::new(),
+                    &HashSet::new(),
+                    &artifacts,
+                    true,
+                    false,
+                    None,
+                    Some("AC-1: Move a booking."),
+                )
+                .unwrap();
+            assert_inconclusive(&res, "done_without_passed", "without a passed verdict");
+        }
+
+        // 5. done:false with empty actions
+        {
+            let chat = crate::ports::ScriptedChat::new();
+            chat.push(crate::ports::ChatReply {
+                text: r#"{"done":false,"actions":[]}"#.into(),
+                tool_calls: Vec::new(),
+                provider_instance_id: Some("scripted".into()),
+                output_tokens: 10,
+                models: Default::default(),
+            });
+            let (_tmp, wf_svc, row, artifacts, _fake) = make_wf(chat);
+            let broker_handle = wf_svc.resolve_headless_broker().unwrap();
+            let res = wf_svc
+                .execute_headless_checks(
+                    &row,
+                    "visual_verify",
+                    broker_handle.broker(),
+                    "http://127.0.0.1:49154/",
+                    &[],
+                    &HashSet::new(),
+                    &HashSet::new(),
+                    &artifacts,
+                    true,
+                    false,
+                    None,
+                    Some("AC-1: Move a booking."),
+                )
+                .unwrap();
+            assert_inconclusive(&res, "empty_actions", "no actions");
+        }
+
+        // 6. Turn budget exhausted + failed actions MUST NOT be counted as executed
+        {
+            let chat = crate::ports::ScriptedChat::new();
+            for _ in 0..6 {
+                chat.push(crate::ports::ChatReply {
+                    text: r#"{"done":false,"label":"missing","actions":[{"kind":"click","target":"DoesNotExistButton"}]}"#.into(),
+                    tool_calls: Vec::new(),
+                    provider_instance_id: Some("scripted".into()),
+                    output_tokens: 12,
+                    models: Default::default(),
+                });
+            }
+            let (_tmp, wf_svc, row, artifacts, _fake) = make_wf(chat);
+            let broker_handle = wf_svc.resolve_headless_broker().unwrap();
+            let res = wf_svc
+                .execute_headless_checks(
+                    &row,
+                    "visual_verify",
+                    broker_handle.broker(),
+                    "http://127.0.0.1:49154/",
+                    &[],
+                    &HashSet::new(),
+                    &HashSet::new(),
+                    &artifacts,
+                    true,
+                    false,
+                    None,
+                    Some("AC-1: Move a booking."),
+                )
+                .unwrap();
+            assert_inconclusive(&res, "turn_budget", "turn budget exhausted");
+            assert_eq!(
+                res.checks.interactions.executed_count,
+                Some(0),
+                "failed actions (missing element) must not count as executed"
+            );
+        }
+
+        // 7. Action budget exhausted (4 turns x 5 actions = 20 actions, 5th turn still done:false)
+        {
+            let chat = crate::ports::ScriptedChat::new();
+            let five_clicks = r#"{"done":false,"label":"batch","actions":[{"kind":"click","target":"Sign in"},{"kind":"click","target":"Sign in"},{"kind":"click","target":"Sign in"},{"kind":"click","target":"Sign in"},{"kind":"click","target":"Sign in"}]}"#;
+            for _ in 0..5 {
+                chat.push(crate::ports::ChatReply {
+                    text: five_clicks.into(),
+                    tool_calls: Vec::new(),
+                    provider_instance_id: Some("scripted".into()),
+                    output_tokens: 20,
+                    models: Default::default(),
+                });
+            }
+            let (_tmp, wf_svc, row, artifacts, _fake) = make_wf(chat);
+            let broker_handle = wf_svc.resolve_headless_broker().unwrap();
+            let res = wf_svc
+                .execute_headless_checks(
+                    &row,
+                    "visual_verify",
+                    broker_handle.broker(),
+                    "http://127.0.0.1:49154/",
+                    &[],
+                    &HashSet::new(),
+                    &HashSet::new(),
+                    &artifacts,
+                    true,
+                    false,
+                    None,
+                    Some("AC-1: Move a booking."),
+                )
+                .unwrap();
+            assert_inconclusive(&res, "action_budget", "action budget exhausted");
+            assert_eq!(res.checks.interactions.executed_count, Some(20));
+        }
+
+        // 8. Overall flow deadline already expired -> immediate inconclusive without hanging
+        {
+            let chat = crate::ports::ScriptedChat::new();
+            let (_tmp, wf_svc, row, artifacts, _fake) = make_wf(chat.clone());
+            let broker_handle = wf_svc.resolve_headless_broker().unwrap();
+            let session = broker_handle
+                .broker()
+                .open_headless_session("t-deadline", Some("http://127.0.0.1:49154/".into()))
+                .unwrap();
+            let mut governed = Vec::new();
+            let mut shots = Vec::new();
+            let mut findings = Vec::new();
+            let mut cursor = ConsoleErrorCursor::default();
+            let (
+                mut layout,
+                mut imgs,
+                mut links,
+                mut contrast,
+                mut measured,
+                mut fails,
+                mut exec,
+                mut shot_idx,
+            ) = (0, 0, 0, 0, 0, 0, 0, 1);
+            let mut state = InteractiveFlowState {
+                governed_actions: &mut governed,
+                screenshots: &mut shots,
+                findings: &mut findings,
+                console_cursor: &mut cursor,
+                layout_issues: &mut layout,
+                broken_images: &mut imgs,
+                broken_links: &mut links,
+                contrast_issues: &mut contrast,
+                contrast_measured: &mut measured,
+                interaction_failures: &mut fails,
+                interactions_executed: &mut exec,
+                shot_index: &mut shot_idx,
+            };
+            let summary = wf_svc
+                .run_interactive_flow_check_with_deadline(
+                    &row,
+                    "visual_verify",
+                    broker_handle.broker(),
+                    "t-deadline",
+                    &session.session_id,
+                    "http://127.0.0.1:49154/",
+                    &artifacts,
+                    true,
+                    "AC-1: Move a booking.",
+                    &mut state,
+                    std::time::Instant::now(),
+                )
+                .unwrap();
+            assert_eq!(chat.calls().len(), 0, "expired deadline must not call chat");
+            assert_eq!(fails, 1);
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.severity == "blocking" && f.message.contains("exceeded time limit")),
+                "{findings:?}"
+            );
+            assert!(summary
+                .as_deref()
+                .is_some_and(|s| s.contains("Inconclusive")));
+        }
+    }
+
+    #[test]
+    fn interactive_flow_still_runs_when_configured_interactions_exist() {
+        use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
+        use tamma_computer_use::{
+            memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        fake.set_console(vec![]);
+        fake.set_network(vec![]);
+        let mut rt_cfg = RuntimeConfig::new(tmp.path().join("native"));
+        let mut backends = Backends::platform_default();
+        backends.browser = vec![Arc::new(fake.clone())];
+        rt_cfg.backends = backends;
+        rt_cfg.clock = Arc::new(ManualClock::new(0));
+        let rt = Arc::new(NativeRuntime::open(rt_cfg, memory_sink().0).unwrap());
+
+        let chat = crate::ports::ScriptedChat::new();
+        chat.push(crate::ports::ChatReply {
+            text: r#"{"done":false,"label":"flow-step","actions":[{"kind":"type","target":"Email","value":"a@b.com"}]}"#.into(),
+            tool_calls: Vec::new(),
+            provider_instance_id: Some("scripted".into()),
+            output_tokens: 16,
+            models: Default::default(),
+        });
+        chat.push(crate::ports::ChatReply {
+            text: r#"{"done":true,"passed":false,"summary":"Flow broke after configured interaction","findings":["Dependent select reset on change"]}"#.into(),
+            tool_calls: Vec::new(),
+            provider_instance_id: Some("scripted".into()),
+            output_tokens: 16,
+            models: Default::default(),
+        });
+
+        let mut wf_cfg = crate::WorkflowsConfig::new(
+            tmp.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        wf_cfg.ports.native = Some(rt);
+        wf_cfg.ports.chat = chat.clone();
+        let wf_svc = Workflows::open(wf_cfg, Arc::new(|_| Ok(()))).unwrap();
+        let artifacts = tmp.path().join("artifacts");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        let row = WorkflowRow {
+            workflow_id: "wf-both-interactions".into(),
+            definition_id: "adl.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "ISSUE-2".into(),
+            project_id: "proj".into(),
+            correlation_id: "corr".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: json!({"brief": "Move a booking"}),
+            outputs: Default::default(),
+            accepted: Default::default(),
+            graph: Vec::new(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: "2026-12-18T00:00:00Z".into(),
+            updated_at: "2026-12-18T00:00:00Z".into(),
+        };
+
+        let configured = vec![VisualInteraction {
+            kind: InteractionKind::Click,
+            target: "Sign in".into(),
+            value: None,
+            expect_text: None,
+            label: Some("click-sign-in".into()),
+        }];
+        let broker_handle = wf_svc.resolve_headless_broker().unwrap();
+        let res = wf_svc
+            .execute_headless_checks(
+                &row,
+                "visual_verify",
+                broker_handle.broker(),
+                "http://127.0.0.1:49154/",
+                &configured,
+                &HashSet::new(),
+                &HashSet::new(),
+                &artifacts,
+                true,
+                false,
+                None,
+                Some("AC-1: Move a booking end to end."),
+            )
+            .unwrap();
+        assert_eq!(
+            chat.calls().len(),
+            2,
+            "interactive flow must run even when configured interactions are present"
+        );
+        assert_eq!(
+            res.checks.interactions.executed_count,
+            Some(2),
+            "should count 1 configured click + 1 flow action"
+        );
+        assert!(!res.passed, "flow finding must still fail visual_verify");
+        assert!(res.blocks_completion);
+    }
+
+    #[test]
+    fn preview_worktree_reuses_impl_deps_copies_env_handles_failure_and_sweeps_stale() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = tamma_git::Git::system().unwrap();
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = git.cmd(dir).args(args).run_allow_fail().unwrap();
+            assert!(out.success(), "git {args:?} failed: {}", out.stderr);
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run_git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join(".gitignore"), ".env\nnode_modules/\n").unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"app","dependencies":{"a":"1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("package-lock.json"),
+            r#"{"name":"app","lockfileVersion":3,"packages":{"":{"name":"app"}}}"#,
+        )
+        .unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+
+        // Create an implementation worktree with a DIFFERENT lockfile (new dep added on branch)
+        // and installed node_modules + git-ignored `.env` that do NOT exist in `repo`.
+        let impl_wt = tmp.path().join("impl-wt");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/new-dep",
+                impl_wt.to_string_lossy().as_ref(),
+            ],
+        );
+        let branch_lock = r#"{"name":"app","lockfileVersion":3,"packages":{"":{"name":"app","dependencies":{"b":"2.0.0"}},"node_modules/b":{"version":"2.0.0"}}}"#;
+        std::fs::write(impl_wt.join("package-lock.json"), branch_lock).unwrap();
+        run_git(&impl_wt, &["add", "package-lock.json"]);
+        run_git(
+            &impl_wt,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "add dep b",
+            ],
+        );
+        let head = run_git(&impl_wt, &["rev-parse", "HEAD"]);
+        // Install marker + package in impl_wt ONLY (repo has no node_modules and stale lockfile).
+        std::fs::create_dir_all(impl_wt.join("node_modules/b")).unwrap();
+        std::fs::write(
+            impl_wt.join("node_modules/.package-lock.json"),
+            r#"{"name":"app","lockfileVersion":3,"packages":{"node_modules/b":{"version":"2.0.0"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            impl_wt.join("node_modules/b/package.json"),
+            r#"{"name":"b","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            impl_wt.join("node_modules/b/index.js"),
+            "export const b = 2;\n",
+        )
+        .unwrap();
+        std::fs::write(impl_wt.join(".env"), "PORT=0\n").unwrap();
+
+        let ws = tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+            .unwrap();
+
+        // 1. Success: shares deps from impl_wt despite lockfile mismatch with repo, copies .env,
+        //    and cleans up cleanly on drop.
+        let preview_path = {
+            let guard = VisualPreviewWorktree::create(&ws, &repo, Some(&impl_wt), &head)
+                .expect("preview worktree should succeed");
+            let p = guard.path().to_path_buf();
+            assert!(
+                p.join("node_modules/b/index.js").is_file(),
+                "must reuse impl worktree's deps when repo has none/different lockfile"
+            );
+            assert!(
+                p.join(".env").is_file(),
+                "must copy git-ignored .env into preview worktree"
+            );
+            assert_eq!(guard.copied_env_files, vec![".env".to_owned()]);
+            p
+        };
+        assert!(
+            !preview_path.exists(),
+            "preview worktree directory should be removed on drop"
+        );
+        // Implementation worktree still intact and untouched.
+        assert!(impl_wt.join(".env").is_file());
+        assert!(impl_wt.join("node_modules/b/index.js").is_file());
+
+        // 2. Failure: invalid commit returns explicit Err (never silently Ok).
+        let err = VisualPreviewWorktree::create(
+            &ws,
+            &repo,
+            Some(&impl_wt),
+            "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        )
+        .err()
+        .expect("invalid commit must fail explicitly");
+        assert!(err.contains("git worktree add"), "unexpected error: {err}");
+
+        // 3. Stale sweep removes old tamma-vv-* dirs and leaves fresh ones untouched.
+        let sweep_root = tmp.path().join("sweep");
+        let stale_dir = sweep_root.join("tamma-vv-stale-1");
+        let other_dir = sweep_root.join("unrelated-dir");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        sweep_stale_preview_worktrees(&git, &repo, &sweep_root, std::time::Duration::ZERO);
+        assert!(!stale_dir.exists(), "stale tamma-vv-* dir must be swept");
+        assert!(other_dir.exists(), "non-prefix dir must never be touched");
     }
 }
