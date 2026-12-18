@@ -2391,9 +2391,9 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           stageId,
           status: "done",
         });
-        // A settle proposal can precede the final acceptance gate. Read the history again
-        // when the review stage actually advances.
-        const reviewKind = stageId === "plan" ? "plan" : stageId === "diff_review" ? "diff" : null;
+        // Review stages commit settlements. Implementation also writes replies to the
+        // previous diff review before the next review starts.
+        const reviewKind = stageId === "plan" ? "plan" : stageId === "diff_review" || stageId === "implement" ? "diff" : null;
         if (reviewKind) {
           const row = state.threads[run.projectId]?.find((item) =>
             item.kind === "review" && item.workflowId === run.workflowId && item.reviewKind === reviewKind,

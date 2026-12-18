@@ -188,7 +188,10 @@
           {#if summary}<p class="mt-1 line-clamp-3 whitespace-pre-wrap text-xs text-muted">{summary}</p>{/if}
         {/if}
         {#if decision?.workflowId && (decision.documentType === "plan" || decision.documentType === "review")}
-          <ReviewThread workflowId={decision.workflowId} kind={decision.documentType === "plan" ? "plan" : "diff"} documentId={decision.documentId} />
+          {@const kind = decision.documentType === "plan" ? "plan" : "diff"}
+          <ReviewThread workflowId={decision.workflowId} {kind}
+            version={daemon.reviewVersion(decision.projectId, decision.workflowId, kind)}
+            documentId={decision.documentId} />
         {/if}
       </div>
       {#if decided}<span class="chip shrink-0 border-ok/40 bg-ok/10 text-ok" data-testid="orc-row-decided"><Icon name="lock" size={11} />{decided}</span>{/if}
