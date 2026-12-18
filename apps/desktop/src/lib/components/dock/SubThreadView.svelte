@@ -57,6 +57,12 @@
   // Coding and debug turns belong to the stage waiting on them, not a separate dock tab.
   const owner = $derived(delegated && (delegated.kind === "coding" || delegated.kind === "debug")
     ? `${sub.workflowId}:${delegated.kind}` : id);
+  const attemptStart = $derived.by(() => {
+    const kind = delegated?.kind;
+    if (!sub.workflowId || (kind !== "coding" && kind !== "debug")) return null;
+    const attempts = daemon.state.workflowRuns[sub.workflowId]?.delegatedAttempts;
+    return attempts?.[kind]?.startedAt ?? attempts?.coding?.startedAt ?? null;
+  });
   const step = $derived(delegated && codingStepLabel(delegated.kind, delegated.step));
   let tool = $state("");
   let liveText = $state("");
@@ -66,6 +72,7 @@
   $effect(() => {
     void id;
     void project;
+    void attemptStart;
     if (!silent) return;
     const started = Date.now();
     seconds = 0;
@@ -85,6 +92,7 @@
   let outputGone = $state(false);
   $effect(() => {
     const thread = owner;
+    const since = attemptStart;
     const projectId = project;
     const done = finished;
     const tools = new Map<string, string>();
@@ -104,7 +112,10 @@
       // panel) has no earlier text of its own, and the child's output is often only here.
       const turns = obj(await daemon.call({ op: "provider_turn_list" }))["turns"];
       if (stopped) return false;
-      const latest = Array.isArray(turns) ? turns.map(obj).filter((t) => t["sub_thread_id"] === thread && t["project_id"] === projectId).at(-1) : undefined;
+      const latest = Array.isArray(turns) ? turns.map(obj).filter((t) =>
+        t["sub_thread_id"] === thread && t["project_id"] === projectId &&
+        (since === null || (typeof t["started_at_ms"] === "number" && t["started_at_ms"] >= since)),
+      ).at(-1) : undefined;
       if (!latest || typeof latest["turn_id"] !== "string") {
         // Only mark output unavailable once the sub-agent has actually finished without output;
         // a sub-agent waiting on the user before starting its first turn has not lost any output.
