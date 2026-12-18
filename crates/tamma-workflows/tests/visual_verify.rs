@@ -5366,9 +5366,9 @@ fn fake_broker_backend_only_project_with_dev_script_skips_instead_of_blocking() 
 
 #[test]
 fn fake_broker_auto_detected_preview_fails_closed_when_fingerprint_cap_exceeded() {
-    // Regression for F2: when a monorepo exceeds the workspace-package safety cap (>512 packages),
-    // auto-detected preview scripts must fail closed: do NOT ask to start or spawn an
-    // incompletely bound command, skip cleanly with `preview_fingerprint_cap_exceeded`, and
+    // Regression for F2: when a preview script graph exceeds the script-expansion safety cap
+    // (>2048 steps), auto-detected preview scripts must fail closed: do NOT ask to start or spawn
+    // an incompletely bound command, skip cleanly with `preview_fingerprint_cap_exceeded`, and
     // explain why while asking for an explicit `preview_command`.
     let (h, repo) = Harness::new().with_git();
     let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
@@ -5379,24 +5379,25 @@ fn fake_broker_auto_detected_preview_fails_closed_when_fingerprint_cap_exceeded(
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
 
-    // Populate >512 workspace packages in the repo so `pnpm -r dev` hits `MAX_WORKSPACE_PACKAGES`.
+    // Populate >1024 scripts matched by `run-s s*` so expanding `dev` hits the 2048-step cap.
+    let mut scripts = serde_json::Map::new();
+    scripts.insert("dev".into(), json!("vite && run-s s*"));
+    for i in 0..1100 {
+        scripts.insert(format!("s{i:04}"), json!(format!("echo {i}")));
+    }
     std::fs::write(
         repo.join("package.json"),
-        r#"{"name":"huge-mono","workspaces":["packages/*"],"devDependencies":{"vite":"^5.0.0"},"scripts":{"dev":"pnpm -r dev"}}"#,
+        serde_json::to_string(&json!({
+            "name": "huge-script-graph",
+            "devDependencies": {"vite": "^5.0.0"},
+            "scripts": scripts,
+        }))
+        .unwrap(),
     )
     .unwrap();
-    std::fs::write(repo.join("index.html"), "<h1>Huge Monorepo</h1>").unwrap();
-    for i in 0..520 {
-        let pkg_dir = repo.join(format!("packages/p{i:03}"));
-        std::fs::create_dir_all(&pkg_dir).unwrap();
-        std::fs::write(
-            pkg_dir.join("package.json"),
-            format!(r#"{{"name":"p{i:03}","scripts":{{"dev":"vite"}}}}"#),
-        )
-        .unwrap();
-    }
+    std::fs::write(repo.join("index.html"), "<h1>Huge Script Graph</h1>").unwrap();
     git(&repo, &["add", "."]);
-    git(&repo, &["commit", "-m", "add huge workspace"]);
+    git(&repo, &["commit", "-m", "add huge script graph"]);
 
     h.implementer
         .on(ImplementPhase::Green, &[("src/touch.txt", "ok\n")]);
@@ -5407,7 +5408,7 @@ fn fake_broker_auto_detected_preview_fails_closed_when_fingerprint_cap_exceeded(
             json!({
                 "definition_id": "adl.issue-to-pr",
                 "issue_id": "CAP-EXCEEDED-1",
-                "project_id": "huge-mono",
+                "project_id": "huge-script-graph",
                 "repo_path": repo.to_string_lossy(),
                 "test_command": ["cargo", "test"],
                 "visual_verify": "auto",
@@ -5426,7 +5427,7 @@ fn fake_broker_auto_detected_preview_fails_closed_when_fingerprint_cap_exceeded(
     assert_eq!(vv["blocks_completion"], false, "{vv}");
     let summary = vv["summary"].as_str().unwrap_or("");
     assert!(
-        summary.contains("preview_command") && summary.contains("512-package"),
+        summary.contains("preview_command") && summary.contains("2048-step"),
         "expected skip summary to explain cap and ask for explicit preview_command, got: {summary}"
     );
 }
