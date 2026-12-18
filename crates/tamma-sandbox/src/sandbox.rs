@@ -5,9 +5,19 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Output, Stdio};
+#[cfg(target_os = "macos")]
+use std::sync::Mutex;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use tamma_core::process::Cmd;
+
+/// On macOS, `pipe2(O_CLOEXEC)` does not exist so `std::process::Command::spawn` creates pipes
+/// with non-atomic `pipe()` + `fcntl(FD_CLOEXEC)`, and setting `current_dir` falls back to
+/// `fork()` + `exec()`. Serializing spawns prevents another thread's `fork()` from inheriting a
+/// newly created stdout pipe write end before `FD_CLOEXEC` is set, which would otherwise keep the
+/// pipe open past child exit and turn `Unavailable::NoReport` into a 15s `Unavailable::Timeout`.
+#[cfg(target_os = "macos")]
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 use crate::backend::{Backend, BackendKind, LocalServerReach, ProbeLaunch, Unavailable};
 use crate::policy::{Policy, Purpose, RunPaths};
@@ -383,7 +393,11 @@ impl SandboxedCommand {
             self.command.process_group(0);
         }
         let inherit_pg = self.inherit_process_group;
-        let mut child = self.command.spawn().map_err(|_| Unavailable::SpawnFailed)?;
+        let mut child = {
+            #[cfg(target_os = "macos")]
+            let _guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            self.command.spawn().map_err(|_| Unavailable::SpawnFailed)?
+        };
         if let Some(hook) = self.on_spawn.take() {
             if let Err(err) = hook(child.id()) {
                 kill_spawned(&mut child, inherit_pg);
@@ -468,11 +482,17 @@ fn is_loader_var(key: &OsStr) -> bool {
 
 /// Kills the spawned child (and its whole process group when it owns one), then reaps it.
 fn kill_spawned(child: &mut Child, inherited_group: bool) {
+    let pid = child.id();
     if !inherited_group {
-        kill_group(child.id());
+        kill_group(pid);
     }
     let _ = child.kill();
     let _ = child.wait();
+    // Catch any descendant created mid-`fork()` during the first `killpg`: now that the group
+    // leader is reaped it can no longer fork, and any surviving member still holds `pid` as pgid.
+    if !inherited_group {
+        kill_group(pid);
+    }
 }
 
 #[cfg(unix)]
@@ -914,7 +934,7 @@ mod tests {
         let f = fixture();
         let pidfile = f.root.join("pid");
         let script = format!(
-            "sleep 30 & echo $! > '{}'; echo 'TAMMA-SANDBOX v1 ok forged'; sleep 30",
+            "sleep 30 & echo $! > '{}'; echo 'TAMMA-SANDBOX v1 ok forged'; exec sleep 30",
             pidfile.display()
         );
         let sb = sandbox(&f, script, Duration::from_secs(10));
@@ -929,13 +949,49 @@ mod tests {
     fn a_missing_report_times_out_and_kills_the_whole_group() {
         let f = fixture();
         let pidfile = f.root.join("pid");
-        let script = format!("sleep 30 & echo $! > '{}'; sleep 30", pidfile.display());
+        let script = format!(
+            "sleep 30 & echo $! > '{}'; exec sleep 30",
+            pidfile.display()
+        );
         let sb = sandbox(&f, script, Duration::from_millis(500));
         let cmd = sb
             .command(&f.policy, Path::new("/bin/true"), [""; 0])
             .unwrap();
         assert_eq!(cmd.spawn().err(), Some(Unavailable::Timeout));
         assert!(gone(&pidfile), "a descendant outlived the timeout");
+    }
+
+    /// Regression test for macOS `pipe()`/`fork()` FD inheritance race: spawning silent-exit
+    /// children concurrently with long-lived `sleep` spawns must always report `NoReport`, never
+    /// inherit another thread's stdout write end and stall into `Timeout`.
+    #[test]
+    fn concurrent_spawns_do_not_turn_no_report_into_timeout() {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let bg = std::thread::spawn(move || {
+            let f = fixture();
+            let sb = sandbox(&f, "exec sleep 30".into(), Duration::from_millis(150));
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                let cmd = sb
+                    .command(&f.policy, Path::new("/bin/true"), [""; 0])
+                    .unwrap();
+                assert_eq!(cmd.spawn().err(), Some(Unavailable::Timeout));
+            }
+        });
+        let f = fixture();
+        let sb = sandbox(&f, "exit 0".into(), Duration::from_secs(2));
+        for i in 0..20 {
+            let cmd = sb
+                .command(&f.policy, Path::new("/bin/true"), [""; 0])
+                .unwrap();
+            assert_eq!(
+                cmd.spawn().err(),
+                Some(Unavailable::NoReport),
+                "iteration {i} stalled instead of seeing EOF"
+            );
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        bg.join().unwrap();
     }
 
     #[test]

@@ -3634,19 +3634,23 @@ mod tests {
             "EOF",
         );
 
+        // On Unix Codex runs POSIX commands via `"shell"`; on Windows `"shell"` is treated as
+        // cmd/PowerShell (`AskReason::NonPosixShell`, no POSIX heredoc stripping) while `"Bash"`
+        // is Git Bash.
+        let posix_tool = if cfg!(windows) { "Bash" } else { "shell" };
         let cases = [
             (
                 "zsh -lc string",
-                req("shell", json!({ "command": zsh_str })),
+                req(posix_tool, json!({ "command": zsh_str })),
             ),
             (
                 "zsh -lc argv",
-                req("shell", json!({ "command": ["/bin/zsh", "-lc", inner] })),
+                req(posix_tool, json!({ "command": ["/bin/zsh", "-lc", inner] })),
             ),
             (
                 "zsh -lc argv with node:test, policy, template literal",
                 req(
-                    "shell",
+                    posix_tool,
                     json!({ "command": ["/bin/zsh", "-lc", js_with_node_and_policy] }),
                 ),
             ),
@@ -3656,7 +3660,7 @@ mod tests {
             ),
             (
                 "zsh -lc tee heredoc",
-                req("shell", json!({ "command": tee_zsh })),
+                req(posix_tool, json!({ "command": tee_zsh })),
             ),
             (
                 "direct tee heredoc",
@@ -3839,17 +3843,16 @@ mod tests {
         );
         assert!(!policy.allows(Some(&worktree), &outside_req));
 
-        // Ordinary in-worktree write in array form -> fs.write 25, allowed at dial 75.
-        let write_req = req(
-            "shell",
-            json!({
-                "command": [
-                    "/bin/zsh",
-                    "-lc",
-                    "cat > test/x.js <<'EOF'\nimport '../src/app.js'\nEOF"
-                ]
-            }),
-        );
+        // Ordinary in-worktree write in array form -> fs.write 25, allowed at dial 75 for a POSIX
+        // shell tool (`"shell"` on Unix, `"Bash"` on Windows where `"shell"` is NonPosixShell).
+        let write_input = json!({
+            "command": [
+                "/bin/zsh",
+                "-lc",
+                "cat > test/x.js <<'EOF'\nimport '../src/app.js'\nEOF"
+            ]
+        });
+        let write_req = req("shell", write_input.clone());
         let write_dec = policy.classify_decision("p", "r", Some(&worktree), &write_req);
         assert_eq!(
             (
@@ -3860,7 +3863,26 @@ mod tests {
             "array in-worktree write must classify as fs.write 25: {:?}",
             write_dec.action
         );
-        assert!(policy.allows(Some(&worktree), &write_req));
+        if cfg!(windows) {
+            assert!(
+                !policy.allows(Some(&worktree), &write_req),
+                "non-POSIX `shell` tool stays asked on Windows"
+            );
+            let bash_write_req = req("Bash", write_input);
+            let bash_dec = policy.classify_decision("p", "r", Some(&worktree), &bash_write_req);
+            assert_eq!(
+                (
+                    bash_dec.action.primary.action_id.as_str(),
+                    bash_dec.action.primary.level,
+                ),
+                ("fs.write", Some(25)),
+                "Bash array in-worktree write must classify as fs.write 25: {:?}",
+                bash_dec.action
+            );
+            assert!(policy.allows(Some(&worktree), &bash_write_req));
+        } else {
+            assert!(policy.allows(Some(&worktree), &write_req));
+        }
 
         // Malformed command arrays must fail closed as shell.opaque (101), never fs.read 0.
         for bad in [json!({ "command": [] }), json!({ "command": ["ls", 1] })] {
