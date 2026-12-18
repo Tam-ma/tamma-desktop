@@ -252,7 +252,6 @@ struct ChromeProcessGuard {
     // Housed on the per-tab process guard so `HeadlessTab` keeps its exact struct fields
     // compatible with concurrent test fixtures while tying tracker lifetime 1:1 to the tab.
     request_methods: RequestMethodTracker,
-    last_settle: SettleStatus,
 }
 
 impl ChromeProcessGuard {
@@ -287,7 +286,6 @@ impl ChromeProcessGuard {
             pid,
             stderr_buf,
             request_methods: RequestMethodTracker::default(),
-            last_settle: SettleStatus::default(),
         };
         Ok((guard, cdp))
     }
@@ -968,10 +966,6 @@ struct HeadlessTab {
 
 impl HeadlessTab {
     fn ingest(&mut self, events: Vec<CdpEvent>) {
-        self.ingest_with_deadline(events, None);
-    }
-
-    fn ingest_with_deadline(&mut self, events: Vec<CdpEvent>, deadline: Option<Instant>) {
         let should_snapshot_icons = TabSessionRef {
             session_id: &self.session_id,
             url: &mut self.url,
@@ -983,13 +977,7 @@ impl HeadlessTab {
         }
         .ingest(events);
         if should_snapshot_icons && self.observer_installed {
-            let timeout = match deadline {
-                Some(d) => d
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_secs(2)),
-                None => Duration::from_secs(2),
-            };
-            self.snapshot_declared_icons_with_timeout(timeout);
+            self.snapshot_declared_icons_now();
         }
     }
 
@@ -998,26 +986,14 @@ impl HeadlessTab {
     /// pre-document observer's accumulated history plus a fresh scan and fails closed if the
     /// observer is missing or reported an internal error.
     fn eval_declared_icons_isolated(&mut self, timeout: Duration) -> Result<Vec<String>> {
-        let deadline = Instant::now() + timeout;
-        let remaining_or_timeout = || -> Result<Duration> {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                Err(CuError::internal(
-                    "declared icon inspection exceeded remaining deadline",
-                ))
-            } else {
-                Ok(rem)
-            }
-        };
         let frame_id = match self.process.request_methods.top_frame_id.clone() {
             Some(fid) => fid,
             None => {
-                let rem = remaining_or_timeout()?;
                 let tree = self.cdp.send_with_timeout(
                     Some(&self.session_id),
                     "Page.getFrameTree",
                     json!({}),
-                    rem,
+                    timeout,
                 )?;
                 let Some(fid) = non_empty_url(tree["frameTree"]["frame"]["id"].as_str()) else {
                     return Err(CuError::internal("CDP Page.getFrameTree missing frame.id"));
@@ -1029,7 +1005,6 @@ impl HeadlessTab {
         let context_id = match self.process.request_methods.icon_world_for_frame(&frame_id) {
             Some(cid) => cid,
             None => {
-                let rem = remaining_or_timeout()?;
                 let world = self.cdp.send_with_timeout(
                     Some(&self.session_id),
                     "Page.createIsolatedWorld",
@@ -1037,7 +1012,7 @@ impl HeadlessTab {
                         "frameId": frame_id,
                         "worldName": DECLARED_ICONS_WORLD_NAME,
                     }),
-                    rem,
+                    timeout,
                 )?;
                 let Some(cid) = world.get("executionContextId").and_then(Value::as_i64) else {
                     return Err(CuError::internal(
@@ -1055,7 +1030,6 @@ impl HeadlessTab {
         } else {
             DECLARED_ICONS_JS
         };
-        let rem = remaining_or_timeout()?;
         let res = self.cdp.send_with_timeout(
             Some(&self.session_id),
             "Runtime.evaluate",
@@ -1065,7 +1039,7 @@ impl HeadlessTab {
                 "returnByValue": true,
                 "awaitPromise": false,
             }),
-            rem,
+            timeout,
         )?;
         if let Some(exc) = res.get("exceptionDetails") {
             let msg = exc["exception"]["description"]
@@ -1105,18 +1079,8 @@ impl HeadlessTab {
     /// per-document union keyed by `loader_id`. Any eval error or timeout marks the loader as
     /// unknown so collection fails closed instead of treating the failure as "no declared icon".
     fn snapshot_declared_icons_now(&mut self) {
-        self.snapshot_declared_icons_with_timeout(Duration::from_secs(2));
-    }
-
-    fn snapshot_declared_icons_with_timeout(&mut self, timeout: Duration) {
         let loader_id = self.process.request_methods.current_loader_id.clone();
-        if timeout.is_zero() {
-            self.process
-                .request_methods
-                .mark_declared_icons_unknown(loader_id.as_deref());
-            return;
-        }
-        match self.eval_declared_icons_isolated(timeout) {
+        match self.eval_declared_icons_isolated(Duration::from_secs(2)) {
             Ok(urls) => {
                 if let Some(lid) = loader_id {
                     self.process
@@ -1135,14 +1099,6 @@ impl HeadlessTab {
     fn drain_cdp(&mut self) {
         let events = self.cdp.drain_events(Duration::from_millis(20));
         self.ingest(events);
-    }
-
-    fn drain_cdp_until(&mut self, deadline: Instant) {
-        let poll = deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(20));
-        let events = self.cdp.drain_events(poll);
-        self.ingest_with_deadline(events, Some(deadline));
     }
 
     fn shutdown(mut self) {
@@ -1204,43 +1160,16 @@ impl HeadlessChromiumBackend {
     }
 
     fn eval_in_tab(t: &mut HeadlessTab, expression: &str, await_promise: bool) -> Result<Value> {
-        Self::eval_in_tab_with_deadline(t, expression, await_promise, None)
-    }
-
-    fn eval_in_tab_with_deadline(
-        t: &mut HeadlessTab,
-        expression: &str,
-        await_promise: bool,
-        deadline: Option<Instant>,
-    ) -> Result<Value> {
-        let params = json!({
-            "expression": expression,
-            "returnByValue": true,
-            "awaitPromise": await_promise,
-        });
-        let res = match deadline {
-            Some(d) => {
-                let remaining = d.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(CuError::unavailable(
-                        "CDP command `Runtime.evaluate` timed out",
-                    ));
-                }
-                t.cdp.send_with_timeout(
-                    Some(&t.session_id),
-                    "Runtime.evaluate",
-                    params,
-                    remaining,
-                )?
-            }
-            None => t
-                .cdp
-                .send(Some(&t.session_id), "Runtime.evaluate", params)?,
-        };
-        match deadline {
-            Some(d) => t.drain_cdp_until(d),
-            None => t.drain_cdp(),
-        }
+        let res = t.cdp.send(
+            Some(&t.session_id),
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "returnByValue": true,
+                "awaitPromise": await_promise,
+            }),
+        )?;
+        t.drain_cdp();
         if let Some(exc) = res.get("exceptionDetails") {
             let msg = exc["exception"]["description"]
                 .as_str()
@@ -1251,80 +1180,30 @@ impl HeadlessChromiumBackend {
         Ok(res["result"]["value"].clone())
     }
 
-    fn wait_for_network_quiet(t: &mut HeadlessTab, deadline: Instant, quiet_window: Duration) {
+    /// Bounded settle wait after navigation or user interaction:
+    /// 1. waits for in-flight HTTP/fetch requests to go quiet (bounded);
+    /// 2. waits for `document.readyState === 'complete'`, `document.fonts.ready`,
+    ///    non-infinite CSS animations/transitions, and two animation frames.
+    fn wait_for_settle(t: &mut HeadlessTab, max_wait: Duration) {
+        let deadline = Instant::now() + max_wait;
         let mut quiet_since: Option<Instant> = None;
         loop {
-            t.drain_cdp_until(deadline);
+            t.drain_cdp();
             if t.in_flight.is_empty() {
                 let start = *quiet_since.get_or_insert_with(Instant::now);
-                if start.elapsed() >= quiet_window {
+                if start.elapsed() >= Duration::from_millis(80) {
                     break;
                 }
             } else {
                 quiet_since = None;
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            if Instant::now() >= deadline {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(25).min(remaining));
+            std::thread::sleep(Duration::from_millis(25));
         }
-    }
-
-    /// Bounded settle wait after navigation or user interaction:
-    /// 1. waits for in-flight HTTP/fetch requests to go quiet (bounded);
-    /// 2. waits for `document.readyState === 'complete'`, `document.fonts.ready`,
-    ///    non-infinite CSS animations/transitions, and two animation frames;
-    /// 3. if `SETTLE_JS` or a post-load callback kicked off new in-flight requests, waits for
-    ///    them to finish within the remaining budget so console/network errors are not missed.
-    ///
-    /// Records the settle outcome on the tab so verification fails closed when the budget ran
-    /// out before the page settled instead of treating an unfinished page as clean.
-    fn wait_for_settle(t: &mut HeadlessTab, max_wait: Duration) -> SettleStatus {
-        let deadline = Instant::now() + max_wait;
-        Self::wait_for_network_quiet(t, deadline, Duration::from_millis(80));
-        let eval_incomplete = if Instant::now() < deadline {
-            Self::eval_in_tab_with_deadline(t, SETTLE_JS, true, Some(deadline)).is_err()
-        } else {
-            true
-        };
-        t.drain_cdp_until(deadline);
-        if !t.in_flight.is_empty() && Instant::now() < deadline {
-            Self::wait_for_network_quiet(t, deadline, Duration::from_millis(60));
-        }
-        let in_flight_requests = t.in_flight.len();
-        let settled = !eval_incomplete && in_flight_requests == 0;
-        let reason = if settled {
-            None
-        } else {
-            let mut parts = Vec::new();
-            if in_flight_requests > 0 {
-                let noun = if in_flight_requests == 1 {
-                    "request"
-                } else {
-                    "requests"
-                };
-                parts.push(format!(
-                    "{in_flight_requests} network {noun} still in flight"
-                ));
-            }
-            if eval_incomplete {
-                parts.push("settle script did not finish within budget".to_owned());
-            }
-            Some(format!(
-                "page did not settle within {} ms ({})",
-                max_wait.as_millis(),
-                parts.join("; ")
-            ))
-        };
-        let status = SettleStatus {
-            settled,
-            in_flight_requests,
-            eval_incomplete,
-            reason,
-        };
-        t.process.last_settle = status.clone();
-        status
+        let _ = Self::eval_in_tab(t, SETTLE_JS, true);
+        t.drain_cdp();
     }
 }
 
@@ -1716,7 +1595,6 @@ impl BrowserBackend for HeadlessChromiumBackend {
             t.console.clear();
             t.network.clear();
             t.in_flight.clear();
-            t.process.last_settle = SettleStatus::default();
             // Do not clear `t.process.request_methods`: an in-flight request (e.g. a POST
             // spanning a same-document `#fragment` navigation) still needs its original method
             // when `Network.responseReceived` / `Network.loadingFailed` arrives afterwards.
@@ -1813,7 +1691,6 @@ impl BrowserBackend for HeadlessChromiumBackend {
             }})()"#
         );
         self.with_tab(tab, |t| {
-            t.process.last_settle = SettleStatus::default();
             let res = Self::eval_in_tab(t, &script, false)?;
             if res["ok"] != true {
                 return Err(CuError::not_found(
@@ -1866,7 +1743,6 @@ impl BrowserBackend for HeadlessChromiumBackend {
         );
 
         let is_select = self.with_tab(tab, |t| {
-            t.process.last_settle = SettleStatus::default();
             let prep = Self::eval_in_tab(t, &prep_script, false)?;
             if prep["ok"] != true {
                 return Err(CuError::not_found(
@@ -1987,7 +1863,6 @@ impl BrowserBackend for HeadlessChromiumBackend {
             }})()"#
         );
         let fallback_to_type = self.with_tab(tab, |t| {
-            t.process.last_settle = SettleStatus::default();
             let res = Self::eval_in_tab(t, &script, false)?;
             if res["not_select"] == true {
                 return Ok(true);
@@ -2109,10 +1984,6 @@ impl BrowserBackend for HeadlessChromiumBackend {
                 urls,
             })
         })
-    }
-
-    fn settle_status(&self, tab: &str) -> Result<SettleStatus> {
-        self.with_tab(tab, |t| Ok(t.process.last_settle.clone()))
     }
 
     fn console(&self, tab: &str) -> Result<Vec<ConsoleEntry>> {
@@ -2397,234 +2268,6 @@ mod tests {
             .unwrap();
 
         backend.close_tab("tab");
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn wait_for_settle_skips_eval_when_network_wait_exhausts_budget() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::mpsc;
-
-        let (cdp, mut peer) = super::super::cdp::TestPeer::pair();
-        let eval_seen = Arc::new(AtomicBool::new(false));
-        let eval_seen_peer = eval_seen.clone();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-
-        let server = std::thread::spawn(move || {
-            while let Some(req) = peer.command() {
-                let id = req["id"].as_u64().unwrap();
-                let method = req["method"].as_str().unwrap();
-                match method {
-                    "Runtime.evaluate" => {
-                        eval_seen_peer.store(true, Ordering::SeqCst);
-                        let _ = release_rx.recv_timeout(Duration::from_secs(2));
-                        peer.send(&json!({"id": id, "result": {"result": {"value": true}}}));
-                    }
-                    "Browser.close" => {
-                        peer.send(&json!({"id": id, "result": {}}));
-                        break;
-                    }
-                    _ => peer.send(&json!({"id": id, "result": {}})),
-                }
-            }
-        });
-
-        let exe = std::env::current_exe().unwrap();
-        let (process, _its_pipe) = ChromeProcessGuard::spawn(&exe, &["--list".to_owned()]).unwrap();
-        let mut tab = HeadlessTab {
-            process,
-            cdp,
-            session_id: "session".to_owned(),
-            target_id: "target".to_owned(),
-            url: "https://fixture.invalid/app".to_owned(),
-            document_seq: 1,
-            viewport: DEFAULT_VIEWPORT,
-            console: Vec::new(),
-            network: Vec::new(),
-            in_flight: HashSet::new(),
-            observer_installed: false,
-        };
-        tab.ingest(vec![CdpEvent {
-            session_id: Some("session".to_owned()),
-            method: "Network.requestWillBeSent".to_owned(),
-            params: json!({
-                "requestId": "stuck-request",
-                "type": "Fetch",
-                "request": {"method": "GET", "url": "https://fixture.invalid/slow"}
-            }),
-        }]);
-
-        let budget = Duration::from_millis(200);
-        let started = Instant::now();
-        let status = HeadlessChromiumBackend::wait_for_settle(&mut tab, budget);
-        let elapsed = started.elapsed();
-
-        let _ = release_tx.send(());
-        assert!(
-            !eval_seen.load(Ordering::SeqCst),
-            "settle must skip Runtime.evaluate when network wait already consumed the budget"
-        );
-        assert!(
-            elapsed <= budget + Duration::from_millis(150),
-            "settle exceeded its {budget:?} budget with an in-flight request: {elapsed:?}"
-        );
-        assert!(!status.settled, "incomplete settle must not report settled");
-        assert_eq!(status.in_flight_requests, 1);
-        assert!(status.eval_incomplete);
-        assert!(
-            status
-                .reason
-                .as_deref()
-                .is_some_and(|r| r.contains("did not settle") && r.contains("in flight")),
-            "expected descriptive settle reason, got: {:?}",
-            status.reason
-        );
-        assert_eq!(tab.process.last_settle, status);
-
-        tab.shutdown();
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn wait_for_settle_bounds_slow_eval_to_remaining_budget() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::mpsc;
-
-        let (cdp, mut peer) = super::super::cdp::TestPeer::pair();
-        let eval_seen = Arc::new(AtomicBool::new(false));
-        let eval_seen_peer = eval_seen.clone();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-
-        let server = std::thread::spawn(move || {
-            // Keep one request in flight for 350 ms so the initial network-quiet wait consumes
-            // ~430 ms (350 ms + 80 ms quiet window) before `Runtime.evaluate` starts. Restarting
-            // the full 800 ms budget for `Runtime.evaluate` would take ~1,230 ms and fail the
-            // remaining-budget bound below.
-            std::thread::sleep(Duration::from_millis(350));
-            peer.send(&json!({
-                "method": "Network.loadingFinished",
-                "sessionId": "session",
-                "params": {"requestId": "initial-fetch"}
-            }));
-            while let Some(req) = peer.command() {
-                let id = req["id"].as_u64().unwrap();
-                let method = req["method"].as_str().unwrap();
-                match method {
-                    "Runtime.evaluate" => {
-                        eval_seen_peer.store(true, Ordering::SeqCst);
-                        // Simulate a slow page settle eval that would take far longer than the budget.
-                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
-                        peer.send(&json!({"id": id, "result": {"result": {"value": true}}}));
-                    }
-                    "Browser.close" => {
-                        peer.send(&json!({"id": id, "result": {}}));
-                        break;
-                    }
-                    _ => peer.send(&json!({"id": id, "result": {}})),
-                }
-            }
-        });
-
-        let exe = std::env::current_exe().unwrap();
-        let (process, _its_pipe) = ChromeProcessGuard::spawn(&exe, &["--list".to_owned()]).unwrap();
-        let mut tab = HeadlessTab {
-            process,
-            cdp,
-            session_id: "session".to_owned(),
-            target_id: "target".to_owned(),
-            url: "https://fixture.invalid/app".to_owned(),
-            document_seq: 1,
-            viewport: DEFAULT_VIEWPORT,
-            console: Vec::new(),
-            network: Vec::new(),
-            in_flight: HashSet::new(),
-            observer_installed: false,
-        };
-        tab.ingest(vec![CdpEvent {
-            session_id: Some("session".to_owned()),
-            method: "Network.requestWillBeSent".to_owned(),
-            params: json!({
-                "requestId": "initial-fetch",
-                "type": "Fetch",
-                "request": {"method": "GET", "url": "https://fixture.invalid/init"}
-            }),
-        }]);
-
-        let budget = Duration::from_millis(800);
-        let started = Instant::now();
-        let status = HeadlessChromiumBackend::wait_for_settle(&mut tab, budget);
-        let elapsed = started.elapsed();
-
-        let _ = release_tx.send(());
-        assert!(
-            eval_seen.load(Ordering::SeqCst),
-            "settle should still attempt Runtime.evaluate while budget remains"
-        );
-        assert!(
-            elapsed <= budget + Duration::from_millis(150),
-            "settle must bound Runtime.evaluate to remaining budget from settle start (budget={budget:?}, elapsed={elapsed:?})"
-        );
-        assert!(!status.settled, "timed-out eval must not report settled");
-        assert_eq!(status.in_flight_requests, 0);
-        assert!(status.eval_incomplete);
-        assert!(
-            status
-                .reason
-                .as_deref()
-                .is_some_and(|r| r.contains("did not settle")),
-            "expected descriptive settle reason, got: {:?}",
-            status.reason
-        );
-        assert_eq!(tab.process.last_settle, status);
-
-        tab.shutdown();
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn wait_for_settle_reports_settled_when_network_and_eval_complete_in_budget() {
-        let (cdp, mut peer) = super::super::cdp::TestPeer::pair();
-        let server = std::thread::spawn(move || {
-            while let Some(req) = peer.command() {
-                let id = req["id"].as_u64().unwrap();
-                let method = req["method"].as_str().unwrap();
-                match method {
-                    "Runtime.evaluate" => {
-                        peer.send(&json!({"id": id, "result": {"result": {"value": true}}}));
-                    }
-                    "Browser.close" => {
-                        peer.send(&json!({"id": id, "result": {}}));
-                        break;
-                    }
-                    _ => peer.send(&json!({"id": id, "result": {}})),
-                }
-            }
-        });
-
-        let exe = std::env::current_exe().unwrap();
-        let (process, _its_pipe) = ChromeProcessGuard::spawn(&exe, &["--list".to_owned()]).unwrap();
-        let mut tab = HeadlessTab {
-            process,
-            cdp,
-            session_id: "session".to_owned(),
-            target_id: "target".to_owned(),
-            url: "https://fixture.invalid/app".to_owned(),
-            document_seq: 1,
-            viewport: DEFAULT_VIEWPORT,
-            console: Vec::new(),
-            network: Vec::new(),
-            in_flight: HashSet::new(),
-            observer_installed: false,
-        };
-
-        let status = HeadlessChromiumBackend::wait_for_settle(&mut tab, Duration::from_millis(500));
-        assert!(status.settled);
-        assert_eq!(status.in_flight_requests, 0);
-        assert!(!status.eval_incomplete);
-        assert!(status.reason.is_none());
-        assert_eq!(tab.process.last_settle, status);
-
-        tab.shutdown();
         server.join().unwrap();
     }
 

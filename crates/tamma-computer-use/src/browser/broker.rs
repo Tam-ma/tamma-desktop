@@ -888,18 +888,6 @@ impl BrowserBroker {
         )
     }
 
-    /// Reports whether the session's most recent post-navigation or post-interaction settle wait
-    /// completed within budget.
-    pub fn settle_status(&self, thread_id: &str, session_id: &str) -> Result<SettleStatus> {
-        self.run(
-            thread_id,
-            session_id,
-            PreviewOp::Snapshot,
-            json!({}),
-            |b, s| b.settle_status(&s.tab),
-        )
-    }
-
     /// Reads all `<link rel="...icon...">` `href` values declared in the current document (plus
     /// any declarations observed when an icon response arrived or before `<link>` removal / `<base>`
     /// mutation), tied to the current document's loader identity.

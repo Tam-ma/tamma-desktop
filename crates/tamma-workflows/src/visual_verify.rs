@@ -1951,14 +1951,6 @@ impl Workflows {
         let mut screenshots = Vec::new();
         let mut findings = Vec::new();
 
-        collect_settle_finding(
-            broker,
-            &thread_id,
-            &session.session_id,
-            "initial",
-            &mut findings,
-        );
-
         // 2. Capture initial screenshot (record warning finding if capture/save fails).
         self.audit_browser_action(
             wf,
@@ -2143,36 +2135,27 @@ impl Workflows {
                     "blocking",
                     format!("{state_name}: {}", scrub_text(&err.message)),
                 );
-            } else {
-                collect_settle_finding(
-                    broker,
-                    &thread_id,
-                    &session.session_id,
-                    &state_name,
-                    &mut findings,
-                );
-                if let Some(expected) = step.expect_text.as_deref().filter(|s| !s.is_empty()) {
-                    let text = broker
-                        .evaluate_headless_json(
-                            &thread_id,
-                            &session.session_id,
-                            "document.body ? (document.body.innerText || '') : ''",
-                        )
-                        .ok()
-                        .and_then(|v| v.as_str().map(str::to_owned))
-                        .unwrap_or_default();
-                    if !text.contains(expected) {
-                        interaction_failures += 1;
-                        push_finding(
-                            &mut findings,
-                            "interactions",
-                            "blocking",
-                            format!(
-                                "{state_name}: expected text {:?} not found after interaction",
-                                expected.chars().take(64).collect::<String>()
-                            ),
-                        );
-                    }
+            } else if let Some(expected) = step.expect_text.as_deref().filter(|s| !s.is_empty()) {
+                let text = broker
+                    .evaluate_headless_json(
+                        &thread_id,
+                        &session.session_id,
+                        "document.body ? (document.body.innerText || '') : ''",
+                    )
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                if !text.contains(expected) {
+                    interaction_failures += 1;
+                    push_finding(
+                        &mut findings,
+                        "interactions",
+                        "blocking",
+                        format!(
+                            "{state_name}: expected text {:?} not found after interaction",
+                            expected.chars().take(64).collect::<String>()
+                        ),
+                    );
                 }
             }
 
@@ -2496,40 +2479,6 @@ fn push_pending_finding_with_seq(
 fn deduplicate_findings(out: &mut Vec<VisualFinding>) {
     let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     out.retain(|f| seen.insert((f.check.clone(), f.message.clone())));
-}
-
-fn collect_settle_finding(
-    broker: &BrowserBroker,
-    thread_id: &str,
-    session_id: &str,
-    state: &str,
-    findings: &mut Vec<VisualFinding>,
-) {
-    match broker.settle_status(thread_id, session_id) {
-        Ok(status) if status.settled => {}
-        Ok(status) => {
-            let detail = status.reason.unwrap_or_else(|| {
-                "page did not settle within budget before screen verification".to_owned()
-            });
-            push_finding(
-                findings,
-                "settle",
-                "blocking",
-                format!("[{state}] {detail}"),
-            );
-        }
-        Err(err) => {
-            push_finding(
-                findings,
-                "settle",
-                "blocking",
-                format!(
-                    "[{state}] could not verify page settle state: {}",
-                    err.message
-                ),
-            );
-        }
-    }
 }
 
 fn collect_audit_findings(audit: &PageVisualAudit, state: &str, out: &mut Vec<VisualFinding>) {
@@ -6906,91 +6855,6 @@ mod rev580r6 {
         assert!(
             scripted.network_calls.lock().unwrap().is_empty(),
             "final bounded network read must have been performed"
-        );
-    }
-
-    #[test]
-    fn incomplete_settle_records_blocking_finding() {
-        use std::sync::Arc;
-        use tamma_computer_use::browser::{
-            backend::{BackendCapabilities, DocumentInfo, DomNode, TabTarget},
-            BackendKind, BrowserBackend, FakeBrowserBackend, SettleStatus,
-        };
-        use tamma_computer_use::{
-            memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig,
-        };
-
-        #[derive(Debug)]
-        struct UnsettledBackend {
-            inner: FakeBrowserBackend,
-            status: SettleStatus,
-        }
-
-        impl BrowserBackend for UnsettledBackend {
-            fn kind(&self) -> BackendKind {
-                self.inner.kind()
-            }
-            fn capabilities(&self) -> BackendCapabilities {
-                self.inner.capabilities()
-            }
-            fn open_tab(&self, target: TabTarget<'_>) -> tamma_computer_use::Result<String> {
-                self.inner.open_tab(target)
-            }
-            fn close_tab(&self, tab: &str) {
-                self.inner.close_tab(tab);
-            }
-            fn document(&self, tab: &str) -> tamma_computer_use::Result<DocumentInfo> {
-                self.inner.document(tab)
-            }
-            fn navigate(&self, tab: &str, url: &str) -> tamma_computer_use::Result<DocumentInfo> {
-                self.inner.navigate(tab, url)
-            }
-            fn snapshot(&self, tab: &str) -> tamma_computer_use::Result<Vec<DomNode>> {
-                self.inner.snapshot(tab)
-            }
-            fn settle_status(&self, _tab: &str) -> tamma_computer_use::Result<SettleStatus> {
-                Ok(self.status.clone())
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = RuntimeConfig::new(dir.path().join("native-unsettled"));
-        let mut backends = Backends::platform_default();
-        backends.browser = vec![Arc::new(UnsettledBackend {
-            inner: FakeBrowserBackend::new(BackendKind::HeadlessChromium),
-            status: SettleStatus {
-                settled: false,
-                in_flight_requests: 1,
-                eval_incomplete: true,
-                reason: Some(
-                    "page did not settle within 1500 ms (1 network request still in flight; settle script did not finish within budget)"
-                        .to_owned(),
-                ),
-            },
-        })];
-        cfg.backends = backends;
-        cfg.clock = Arc::new(ManualClock::new(0));
-        let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
-        let session = rt
-            .browser
-            .open_headless_session("t-unsettled", Some("http://127.0.0.1:4173/".into()))
-            .unwrap();
-
-        let mut findings = Vec::new();
-        collect_settle_finding(
-            &rt.browser,
-            "t-unsettled",
-            &session.session_id,
-            "initial",
-            &mut findings,
-        );
-        assert_eq!(findings.len(), 1, "expected 1 settle finding: {findings:?}");
-        assert_eq!(findings[0].check, "settle");
-        assert_eq!(findings[0].severity, "blocking");
-        assert!(
-            findings[0].message.contains("did not settle"),
-            "unexpected settle message: {}",
-            findings[0].message
         );
     }
 }

@@ -168,31 +168,6 @@ pub struct DeclaredIconsSnapshot {
     pub urls: Vec<String>,
 }
 
-/// Outcome of the most recent bounded page-settle wait after navigation or interaction.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SettleStatus {
-    /// Whether the page finished settling within its budget.
-    pub settled: bool,
-    /// Number of tracked network requests still in flight when settle stopped.
-    pub in_flight_requests: usize,
-    /// True when the settle script evaluation was skipped (budget exhausted) or failed/timed out.
-    pub eval_incomplete: bool,
-    /// Human-readable reason when `settled` is `false`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-impl Default for SettleStatus {
-    fn default() -> Self {
-        Self {
-            settled: true,
-            in_flight_requests: 0,
-            eval_incomplete: false,
-            reason: None,
-        }
-    }
-}
-
 /// Isolated CDP world name used for declared `<link rel~="icon">` observation and readback.
 pub const DECLARED_ICONS_WORLD_NAME: &str = "tamma-icon-check";
 
@@ -1165,11 +1140,6 @@ pub trait BrowserBackend: Send + Sync + Debug {
             .map(str::to_owned)
             .collect();
         Ok(DeclaredIconsSnapshot { loader_id, urls })
-    }
-    /// Reports whether the tab's most recent post-navigation or post-interaction settle wait
-    /// completed within budget. Backends without bounded settle waits default to settled.
-    fn settle_status(&self, _tab: &str) -> Result<SettleStatus> {
-        Ok(SettleStatus::default())
     }
     fn console(&self, _tab: &str) -> Result<Vec<ConsoleEntry>> {
         unsupported(self.kind(), PreviewOp::Console)
