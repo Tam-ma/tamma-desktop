@@ -44,8 +44,32 @@ const CHECK_ID = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/;
 const STALLED = " (the same work is still open after the last repair round)";
 const NOT_DONE = /^Not done: ([a-z][a-z0-9_]*(?:, [a-z][a-z0-9_]*)*)(?=$|\.| \()/;
 
+function checkNames(ids: string): string {
+  return ids.split(", ").map(notDoneCheckLabel).join(" · ");
+}
+
+// These notices are stored as prose, including on replay. Only parse the generated
+// check lists, never arbitrary occurrences of a check name in a message or task.
+const FIXING = /^Checks failed before merge: ([a-z][a-z0-9_]*(?:, [a-z][a-z0-9_]*)*)\. Nothing was merged; Tamma is fixing them once by itself, then checks again\.$/;
+const ACCEPTED = /\(accepted as is despite ([a-z][a-z0-9_]*(?:, [a-z][a-z0-9_]*)*)(?:; unverified skipped checks: ([a-z][a-z0-9_]*(?:, [a-z][a-z0-9_]*)*))?\)(?=$| — Outside checks not run here:)/;
+
+export function plainRepairNotice(text: string): string {
+  const ids = FIXING.exec(text)?.[1];
+  return ids ? i18n.t("notDone.fixing", { checks: checkNames(ids) }) : text;
+}
+
+export function plainCompletionSummary(summary: string, checks: readonly { id: string; ok: boolean }[]): string {
+  // A sole missing request can also be named literally after "Not done: ".
+  const failed = checks.filter((check) => !check.ok).map((check) => check.id);
+  if (failed.length && summary === `Not done: ${failed.join(", ")}`) return plainNotDoneTitle(summary);
+  return summary.replace(ACCEPTED, (_, ids: string, skipped?: string) => {
+    const accepted = i18n.t("notDone.accepted", { checks: checkNames(ids) });
+    return skipped ? `(${accepted}. ${i18n.t("notDone.skipped", { checks: checkNames(skipped) })})` : `(${accepted})`;
+  });
+}
+
 function checksTitle(ids: string, stalled: boolean): string {
-  const checks = ids.split(", ").map(notDoneCheckLabel).join(" · ");
+  const checks = checkNames(ids);
   return i18n.t(stalled ? "notDone.titleStalled" : "notDone.title", { checks });
 }
 
