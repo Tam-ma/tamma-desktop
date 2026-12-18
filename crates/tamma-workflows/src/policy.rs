@@ -4,7 +4,9 @@
 //! The policy is one row (`policy.id = 1`) holding an [`AutonomyPolicy`] snapshot. Every change
 //! bumps `policyGeneration` (CAS with `expected_generation`), commits with its
 //! `POLICY.AUTONOMY.CHANGED` event, and is validated by the same sweep the contracts define.
-//! Shipped AlwaysHuman floors are re-imposed on every write, so no client can remove them.
+//! Shipped AlwaysHuman floors are re-imposed on every write, so no client can remove them
+//! (only actions that explicitly declare a `min_level` floor in the shipped matrix — currently
+//! `orc.resolve.ambiguity` — may be overridden locally, never below `min_level`).
 
 use std::collections::BTreeMap;
 
@@ -46,10 +48,20 @@ pub struct StoredActionOverride {
     pub set_by: Option<String>,
 }
 
+/// Whether `action` may carry a local override in this stopgap store: only unlocked actions
+/// that explicitly declare a `min_level` floor in the shipped matrix (currently only
+/// `orc.resolve.ambiguity`). All other actions use their built-in levels until synced
+/// per-account overrides (`tamma.action-overrides/1`) land.
+pub(crate) fn is_locally_overridable(action: &tamma_decide::matrix::MatrixAction) -> bool {
+    !action.locked && action.min_level.is_some()
+}
+
 /// [`LevelResolver`] backed by the persisted per-account action overrides in SQLite `meta`.
 ///
-/// Locked actions always stay at [`ALWAYS_HUMAN`], and any stored value below an action's
-/// `min_level` is clamped up to `min_override_level()` when loaded and again when resolved.
+/// Only unlocked actions that declare `min_level` in the shipped matrix (today only
+/// `orc.resolve.ambiguity`) may be overridden here; every other action stays at its shipped
+/// level. Any stored value below `min_level` is clamped up to `min_override_level()` when
+/// loaded and again when resolved.
 #[derive(Debug, Clone, Default)]
 pub struct DbOverridesResolver {
     overrides: BTreeMap<String, u8>,
@@ -58,8 +70,8 @@ pub struct DbOverridesResolver {
 impl LevelResolver for DbOverridesResolver {
     fn effective_level(&self, matrix: &ActionMatrix, action_id: &str) -> Option<(u8, LevelSource)> {
         let action = matrix.action_by_id(action_id)?;
-        if action.locked {
-            return Some((ALWAYS_HUMAN, LevelSource::Shipped));
+        if !is_locally_overridable(action) {
+            return Some((action.level, LevelSource::Shipped));
         }
         if let Some(&stored) = self.overrides.get(action_id) {
             let effective = stored.clamp(action.min_override_level(), ALWAYS_HUMAN);
@@ -77,10 +89,11 @@ fn load_raw_action_overrides(conn: &Connection) -> Result<BTreeMap<String, Store
         .unwrap_or_default())
 }
 
-/// Loads active, canonicalized, floor-clamped per-account action overrides.
+/// Loads active, canonicalized, floor-clamped local action overrides.
 ///
-/// Unknown action IDs are ignored (forward compatibility); locked actions are ignored; any
-/// stored level below the action's `min_level` (or `1`) is clamped up when read.
+/// Only unlocked actions declaring `min_level` in the shipped matrix (today only
+/// `orc.resolve.ambiguity`) are loaded; every other key (unknown, locked, or any action
+/// without `min_level`) is ignored. Any stored level below `min_level` is clamped up when read.
 pub fn load_action_overrides(conn: &Connection) -> Result<BTreeMap<String, StoredActionOverride>> {
     let raw = load_raw_action_overrides(conn)?;
     let matrix = shipped_matrix();
@@ -89,7 +102,7 @@ pub fn load_action_overrides(conn: &Connection) -> Result<BTreeMap<String, Store
         let Some(action) = matrix.resolve_action(&id) else {
             continue;
         };
-        if action.locked {
+        if !is_locally_overridable(action) {
             continue;
         }
         entry.level = entry.level.clamp(action.min_override_level(), ALWAYS_HUMAN);
@@ -194,10 +207,25 @@ pub(crate) fn load_built_in_policy(conn: &Connection) -> Result<AutonomyPolicy> 
 pub(crate) fn drop_custom_levels(conn: &Connection, now: &str) -> Result<bool> {
     let tx = conn.unchecked_transaction()?;
     let stored = load_stored_policy(&tx)?;
+    let matrix = shipped_matrix();
+    let raw_overrides = load_raw_action_overrides(&tx)?;
+    let mut kept_overrides = BTreeMap::new();
+    let mut dropped_overrides = 0usize;
+    for (id, mut entry) in raw_overrides {
+        if let Some(action) = matrix
+            .resolve_action(&id)
+            .filter(|a| is_locally_overridable(a))
+        {
+            entry.level = entry.level.clamp(action.min_override_level(), ALWAYS_HUMAN);
+            kept_overrides.insert(action.id.clone(), entry);
+        } else {
+            dropped_overrides += 1;
+        }
+    }
     let counts = [
         stored.document_overrides.len(),
         stored.group_assignments.len(),
-        stored.action_assignments.len(),
+        stored.action_assignments.len() + dropped_overrides,
         stored.custom_floors(),
     ];
     // Only a real removal migrates, audits and raises the notice.
@@ -206,6 +234,16 @@ pub(crate) fn drop_custom_levels(conn: &Connection, now: &str) -> Result<bool> {
         let mut next = stored.clone().without_custom_levels();
         next.policy_generation += 1;
         store_policy(&tx, &next, now)?;
+        if dropped_overrides > 0 {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![
+                    ACTION_OVERRIDES_META_KEY,
+                    serde_json::to_string(&kept_overrides)?
+                ],
+            )?;
+        }
         tx.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -959,11 +997,14 @@ impl Workflows {
         Ok(json!({ "overrides": overrides_json(&overrides) }))
     }
 
-    /// `governance.action_override.set`: set or clear a per-account level override for one v2
-    /// action. Desktop only (see the daemon's governance gate).
+    /// `governance.action_override.set`: set or clear a local level override for an action that
+    /// declares `min_level` in the shipped matrix (currently only `orc.resolve.ambiguity`).
+    /// Desktop only (see the daemon's governance gate).
     ///
     /// Enforces:
     /// - locked actions cannot be overridden (`POLICY.OVERRIDE.LOCKED`);
+    /// - actions without a matrix `min_level` cannot be overridden locally
+    ///   (`POLICY.OVERRIDE.NOT_ALLOWED`);
     /// - `level` must be in `[min_override_level(), 101]` (`POLICY.OVERRIDE.OUT_OF_RANGE` /
     ///   `POLICY.OVERRIDE.BELOW_MIN_LEVEL`);
     /// - lowering a shipped level-101 action to `<= 100` requires
@@ -997,6 +1038,17 @@ impl Workflows {
                 format!("`{}` is locked and always asks", action.id),
             )
             .with_data(json!({"code": "POLICY.OVERRIDE.LOCKED", "action_id": action.id})));
+        }
+        if !is_locally_overridable(action) {
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidParams,
+                "POLICY.OVERRIDE.NOT_ALLOWED",
+                format!(
+                    "`{}` uses its built-in level and cannot be overridden locally",
+                    action.id
+                ),
+            )
+            .with_data(json!({"code": "POLICY.OVERRIDE.NOT_ALLOWED", "action_id": action.id})));
         }
         let desired: Option<u8> = match p.level {
             None => None,
@@ -1055,9 +1107,12 @@ impl Workflows {
                 .get(&action.id)
                 .map(|e| e.level.clamp(action.min_override_level(), ALWAYS_HUMAN))
                 .unwrap_or(action.level);
-            // Remove any legacy alias keys that resolve to this canonical action.
+            // Keep only locally overridable canonical actions (dropping any disallowed keys).
             raw_map.retain(|k, _| {
-                k == &action.id || matrix.canonical_action_id(k) != Some(action.id.as_str())
+                k == &action.id
+                    || matrix
+                        .resolve_action(k)
+                        .is_some_and(|a| is_locally_overridable(a) && a.id != action.id)
             });
             let (effective, source) = match desired {
                 Some(lvl) => {

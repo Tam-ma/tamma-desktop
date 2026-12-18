@@ -384,21 +384,24 @@ export class DemoOps {
       case "governance_action_override_list":
         return { overrides: Object.fromEntries(this.actionOverrides) };
       case "governance_action_override_set": {
-        const minLevel = op.action_id === "orc.resolve.ambiguity" ? 100 : 1;
-        const shippedLevel = op.action_id === "orc.resolve.ambiguity" ? 101 : 75;
+        if (op.action_id !== "orc.resolve.ambiguity") {
+          throw new Error(`\`${op.action_id}\` uses its built-in level and cannot be overridden locally`);
+        }
+        const minLevel = 100;
+        const shippedLevel = 101;
         if (op.level === null || op.level === shippedLevel) {
           this.actionOverrides.delete(op.action_id);
         } else {
           if (op.level < minLevel || op.level > 101) {
             throw new Error(`\`${op.action_id}\` cannot be overridden below ${minLevel} (got ${op.level})`);
           }
-          if (shippedLevel === 101 && op.level <= 100 && op.acknowledged !== "always-ask-warning/1") {
+          if (op.level <= 100 && op.acknowledged !== "always-ask-warning/1") {
             throw new Error(`lowering \`${op.action_id}\` from always-ask requires acknowledging \`always-ask-warning/1\``);
           }
           this.actionOverrides.set(op.action_id, {
             level: op.level,
             shipped_level: shippedLevel,
-            min_level: op.action_id === "orc.resolve.ambiguity" ? 100 : null,
+            min_level: 100,
             ...(op.acknowledged ? { acknowledged: op.acknowledged } : {}),
           });
         }
@@ -407,7 +410,7 @@ export class DemoOps {
           action_id: op.action_id,
           level: entry?.level ?? shippedLevel,
           shipped_level: shippedLevel,
-          min_level: op.action_id === "orc.resolve.ambiguity" ? 100 : null,
+          min_level: 100,
           source: entry ? "override" : "shipped",
           overrides: Object.fromEntries(this.actionOverrides),
         };

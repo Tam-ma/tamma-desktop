@@ -635,14 +635,22 @@ pub fn resolve_threshold_with(
             LevelSource::Override => ThresholdSource::ActionOverride,
         },
     );
-    // Built-in levels only: saved per-action custom levels were removed.
-
-    let is_locked = matrix.action_by_id(canonical).is_some_and(|a| a.locked);
+    // Built-in levels only, except for actions that explicitly declare a `min_level` override
+    // floor in the shipped matrix (today only `orc.resolve.ambiguity`) or an explicit caller
+    // `LevelResolver` override on non-floored actions. Shipped 101 floors are skipped only for
+    // actions declaring `min_level`.
+    let matrix_action = matrix.action_by_id(canonical);
+    let is_locked = matrix_action.is_some_and(|a| a.locked);
+    let allows_shipped_floor_override =
+        !is_locked && matrix_action.is_some_and(|a| a.min_level.is_some());
     let floored = is_locked
-        || (eff_source == LevelSource::Shipped && desc.shipped_min_autonomy == ALWAYS_HUMAN)
+        || (desc.shipped_min_autonomy == ALWAYS_HUMAN
+            && !(eff_source == LevelSource::Override && allows_shipped_floor_override))
         || policy.always_escalate.iter().any(|f| {
             matches_action_key(&f.action_key, canonical)
-                && (eff_source == LevelSource::Shipped || f.source != "shipped")
+                && !(eff_source == LevelSource::Override
+                    && allows_shipped_floor_override
+                    && f.source == "shipped")
         });
     if floored && ALWAYS_HUMAN > min {
         (min, source) = (ALWAYS_HUMAN, ThresholdSource::AlwaysEscalateFloor);
