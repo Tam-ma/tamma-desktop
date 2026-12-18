@@ -653,7 +653,8 @@
         <p class="mt-2 text-2xs text-muted" data-testid="decided-by">{i18n.t("decision.decidedBy", { who: decision.decidedBy.who, surface: decision.decidedBy.surface, time: i18n.time(decision.decidedBy.at) })}</p>
       {/if}
     {:else}
-      <footer class="sticky bottom-0 z-10 -mx-4 mt-3 border-t border-line bg-surface px-4 py-2">
+      <!-- A clarification can fill the pane. Pinning its fields to the bottom covers the heading and badges. -->
+      <footer class="-mx-4 mt-3 border-t border-line bg-surface px-4 py-2 {isClarification ? '' : 'sticky bottom-0 z-10'}">
         {#if blockedByCliDaemon}
           <div
             class="mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-warn/40 bg-warn/10 px-2.5 py-2 text-xs text-fg"
