@@ -769,6 +769,7 @@ fn scrub_macos_tcc_tmpdir(
     home: Option<&std::path::Path>,
     keep_tmpdir: Option<&std::ffi::OsStr>,
 ) -> Option<&'static str> {
+    cmd.env_remove(tamma_core::paths::TMPDIR_REPLACED_SOURCE_ENV);
     if tamma_core::paths::keep_tmpdir_enabled(keep_tmpdir) {
         return None;
     }
@@ -783,6 +784,7 @@ fn scrub_macos_tcc_tmpdir(
         None => ("system_tmp", std::path::PathBuf::from("/tmp")),
     };
     cmd.env("TMPDIR", replacement);
+    cmd.env(tamma_core::paths::TMPDIR_REPLACED_SOURCE_ENV, source);
     Some(source)
 }
 
@@ -4126,6 +4128,18 @@ exit 0
             !tamma_core::paths::is_macos_tcc_protected_tmpdir(&tmpdir, Some(home)),
             "replacement must not be TCC-protected: {tmpdir:?}"
         );
+        let handoff = cmd
+            .get_envs()
+            .find_map(|(k, v)| {
+                (k == tamma_core::paths::TMPDIR_REPLACED_SOURCE_ENV)
+                    .then_some(v.and_then(|s| s.to_str()))
+            })
+            .flatten();
+        assert_eq!(
+            handoff,
+            Some("darwin_user_temp_dir"),
+            "Desktop must forward the replacement source so tammad logs it to tammad.jsonl"
+        );
 
         let mut opted_out = tamma_core::process::Cmd::new("true");
         assert_eq!(
@@ -4141,6 +4155,12 @@ exit 0
             opted_out.get_envs().all(|(k, _)| k != "TMPDIR"),
             "TAMMA_KEEP_TMPDIR=1 must preserve TMPDIR unchanged"
         );
+        assert!(
+            opted_out
+                .get_envs()
+                .any(|(k, v)| k == tamma_core::paths::TMPDIR_REPLACED_SOURCE_ENV && v.is_none()),
+            "handoff env must be cleared when TMPDIR is not replaced"
+        );
 
         let mut safe_cmd = tamma_core::process::Cmd::new("true");
         assert_eq!(
@@ -4155,6 +4175,12 @@ exit 0
         assert!(
             safe_cmd.get_envs().all(|(k, _)| k != "TMPDIR"),
             "non-TCC TMPDIR should be preserved unchanged"
+        );
+        assert!(
+            safe_cmd
+                .get_envs()
+                .any(|(k, v)| k == tamma_core::paths::TMPDIR_REPLACED_SOURCE_ENV && v.is_none()),
+            "handoff env must be cleared when TMPDIR is already local"
         );
     }
 }

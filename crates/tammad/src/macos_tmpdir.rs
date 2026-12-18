@@ -21,7 +21,10 @@ use std::ffi::{c_char, OsStr, OsString};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
-use tamma_core::paths::{is_macos_tcc_protected_tmpdir, keep_tmpdir_enabled, KEEP_TMPDIR_ENV};
+use tamma_core::paths::{
+    is_macos_tcc_protected_tmpdir, keep_tmpdir_enabled, parse_tmpdir_replacement_source,
+    KEEP_TMPDIR_ENV, TMPDIR_REPLACED_SOURCE_ENV,
+};
 
 /// Maximum buffer size accepted from `confstr(_CS_DARWIN_USER_TEMP_DIR)`.
 const MAX_CONFSTR_BYTES: usize = 4096;
@@ -79,25 +82,47 @@ pub fn replacement_tmpdir(
     Some(("system_tmp", PathBuf::from("/tmp")))
 }
 
+/// Who performed a macOS `TMPDIR` replacement and which local fallback was chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TmpdirReplacement {
+    pub replaced_by: &'static str,
+    pub source: &'static str,
+}
+
 /// Replaces this process's `TMPDIR` when it points into a macOS TCC-protected location, unless
-/// `TAMMA_KEEP_TMPDIR=1` is set. Must be called once from `main` / daemon entry while the process
-/// is still single-threaded. Returns the replacement source (`"darwin_user_temp_dir"` or
-/// `"system_tmp"`) if `TMPDIR` was changed.
-pub fn sanitize_process_tmpdir() -> Option<&'static str> {
+/// `TAMMA_KEEP_TMPDIR=1` is set. Also consumes any closed replacement-source notice passed from
+/// Tamma Desktop via [`TMPDIR_REPLACED_SOURCE_ENV`] so Finder/Dock launches still record the swap
+/// in `tammad.jsonl`. Must be called once from `main` / daemon entry while the process is still
+/// single-threaded.
+pub fn sanitize_process_tmpdir() -> Option<TmpdirReplacement> {
+    let desktop_notice =
+        parse_tmpdir_replacement_source(std::env::var_os(TMPDIR_REPLACED_SOURCE_ENV).as_deref());
+    std::env::remove_var(TMPDIR_REPLACED_SOURCE_ENV);
+
     let current = std::env::var_os("TMPDIR");
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let keep = std::env::var_os(KEEP_TMPDIR_ENV);
-    let (source, replacement) =
-        replacement_tmpdir(current.as_deref(), home.as_deref(), keep.as_deref())?;
-    std::env::set_var("TMPDIR", &replacement);
-    Some(source)
+    if let Some((source, replacement)) =
+        replacement_tmpdir(current.as_deref(), home.as_deref(), keep.as_deref())
+    {
+        std::env::set_var("TMPDIR", &replacement);
+        return Some(TmpdirReplacement {
+            replaced_by: "daemon",
+            source,
+        });
+    }
+    desktop_notice.map(|source| TmpdirReplacement {
+        replaced_by: "desktop",
+        source,
+    })
 }
 
 /// Logs the `TMPDIR` replacement after daemon logging is initialized (without logging any personal
 /// path).
-pub fn log_replacement(source: &'static str) {
+pub fn log_replacement(replacement: TmpdirReplacement) {
     tracing::info!(
-        source,
+        replaced_by = replacement.replaced_by,
+        source = replacement.source,
         opt_out = KEEP_TMPDIR_ENV,
         "replaced TCC-protected TMPDIR with local macOS user temp directory"
     );

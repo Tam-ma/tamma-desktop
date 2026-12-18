@@ -1,6 +1,7 @@
 //! Verifies that `tammad` replaces a macOS TCC-protected `TMPDIR` (such as `/Volumes/...`) at
 //! startup with Darwin's local boot-volume per-user temp directory, without touching the
-//! TCC-protected path, and respects `TAMMA_KEEP_TMPDIR=1`.
+//! TCC-protected path, logs Desktop-side replacements passed via `TAMMA_TMPDIR_REPLACED_BY_DESKTOP`,
+//! and respects `TAMMA_KEEP_TMPDIR=1`.
 
 #![cfg(target_os = "macos")]
 
@@ -10,15 +11,33 @@ use std::process::{Child, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use tamma_core::paths::KEEP_TMPDIR_ENV;
+use tamma_core::paths::{KEEP_TMPDIR_ENV, TMPDIR_REPLACED_SOURCE_ENV};
 use tamma_core::process::Cmd;
 
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const KILL_GRACE: Duration = Duration::from_secs(5);
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 struct ChildGuard(Child);
 
 impl ChildGuard {
+    fn kill_and_reap_bounded(&mut self, grace: Duration) {
+        if self.0.kill().is_err() {
+            // Already exited or could not be signalled: check once without blocking.
+            let _ = self.0.try_wait();
+            return;
+        }
+        let deadline = Instant::now() + grace;
+        loop {
+            match self.0.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) if Instant::now() >= deadline => return,
+                Ok(None) => std::thread::sleep(POLL_INTERVAL),
+            }
+        }
+    }
+
     fn wait_bounded(&mut self, timeout: Duration, label: &str) -> ExitStatus {
         let deadline = Instant::now() + timeout;
         loop {
@@ -26,11 +45,10 @@ impl ChildGuard {
                 return status;
             }
             if Instant::now() >= deadline {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
+                self.kill_and_reap_bounded(KILL_GRACE);
                 panic!("{label} did not exit within {timeout:?}");
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(POLL_INTERVAL);
         }
     }
 }
@@ -38,8 +56,7 @@ impl ChildGuard {
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            self.kill_and_reap_bounded(KILL_GRACE);
         }
     }
 }
@@ -74,7 +91,11 @@ fn stop_daemon_bounded(state_root: &Path, tmpdir: &str) {
     assert!(status.success(), "tammad stop failed with {status}");
 }
 
-fn run_daemon_once(tmpdir: &str, keep_tmpdir: Option<&str>) -> String {
+fn run_daemon_once(
+    tmpdir: &str,
+    keep_tmpdir: Option<&str>,
+    desktop_notice: Option<&str>,
+) -> String {
     let local_home = tempfile::Builder::new()
         .prefix("tammad-tmpdir-test-")
         .tempdir_in("/tmp")
@@ -98,6 +119,14 @@ fn run_daemon_once(tmpdir: &str, keep_tmpdir: Option<&str>) -> String {
             cmd.env_remove(KEEP_TMPDIR_ENV);
         }
     }
+    match desktop_notice {
+        Some(v) => {
+            cmd.env(TMPDIR_REPLACED_SOURCE_ENV, v);
+        }
+        None => {
+            cmd.env_remove(TMPDIR_REPLACED_SOURCE_ENV);
+        }
+    }
     let mut daemon = ChildGuard(cmd.spawn().expect("spawn tammad"));
     let stdout = daemon.0.stdout.take().expect("stdout pipe");
     let ready_line = read_line_bounded(stdout, READY_TIMEOUT);
@@ -116,10 +145,35 @@ fn run_daemon_once(tmpdir: &str, keep_tmpdir: Option<&str>) -> String {
 
 #[test]
 fn tammad_replaces_volumes_tmpdir_at_startup() {
-    let log_text = run_daemon_once("/Volumes/NonExistentTccVolume/tmp", None);
+    let log_text = run_daemon_once("/Volumes/NonExistentTccVolume/tmp", None, None);
     assert!(
         log_text.contains("replaced TCC-protected TMPDIR with local macOS user temp directory"),
         "expected TMPDIR replacement log entry in tammad.jsonl:\n{log_text}"
+    );
+    assert!(
+        log_text.contains("\"replaced_by\":\"daemon\""),
+        "expected replaced_by=daemon in tammad.jsonl:\n{log_text}"
+    );
+    assert!(
+        log_text.contains("\"source\":\"darwin_user_temp_dir\""),
+        "expected darwin_user_temp_dir source in tammad.jsonl:\n{log_text}"
+    );
+    assert!(
+        log_text.contains("\"opt_out\":\"TAMMA_KEEP_TMPDIR\""),
+        "expected opt_out field in tammad.jsonl:\n{log_text}"
+    );
+}
+
+#[test]
+fn tammad_logs_desktop_tmpdir_replacement_notice() {
+    let log_text = run_daemon_once("/tmp", None, Some("darwin_user_temp_dir"));
+    assert!(
+        log_text.contains("replaced TCC-protected TMPDIR with local macOS user temp directory"),
+        "expected Desktop TMPDIR replacement log entry in tammad.jsonl:\n{log_text}"
+    );
+    assert!(
+        log_text.contains("\"replaced_by\":\"desktop\""),
+        "expected replaced_by=desktop in tammad.jsonl:\n{log_text}"
     );
     assert!(
         log_text.contains("\"source\":\"darwin_user_temp_dir\""),
@@ -133,7 +187,7 @@ fn tammad_replaces_volumes_tmpdir_at_startup() {
 
 #[test]
 fn tammad_respects_keep_tmpdir_opt_out() {
-    let log_text = run_daemon_once("/Volumes/NonExistentTccVolume/tmp", Some("1"));
+    let log_text = run_daemon_once("/Volumes/NonExistentTccVolume/tmp", Some("1"), None);
     assert!(
         !log_text.contains("replaced TCC-protected TMPDIR"),
         "TAMMA_KEEP_TMPDIR=1 must not replace TMPDIR:\n{log_text}"

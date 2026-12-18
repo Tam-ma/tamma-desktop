@@ -270,6 +270,20 @@ fn secure_dir(_path: &Path) -> Result<(), CoreError> {
 /// (such as Removable Volumes) and want `tammad` to keep an external or custom `TMPDIR`.
 pub const KEEP_TMPDIR_ENV: &str = "TAMMA_KEEP_TMPDIR";
 
+/// Internal handoff variable set by Tamma Desktop when it sanitizes a macOS TCC-protected
+/// `TMPDIR` before spawning `tammad`, so `tammad` records the path-free notice in `tammad.jsonl`
+/// even for Finder/Dock launches where Desktop's stderr is discarded.
+pub const TMPDIR_REPLACED_SOURCE_ENV: &str = "TAMMA_TMPDIR_REPLACED_BY_DESKTOP";
+
+/// Validates the closed replacement-source token carried by [`TMPDIR_REPLACED_SOURCE_ENV`].
+pub fn parse_tmpdir_replacement_source(value: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    match value.and_then(|v| v.to_str()) {
+        Some("darwin_user_temp_dir") => Some("darwin_user_temp_dir"),
+        Some("system_tmp") => Some("system_tmp"),
+        _ => None,
+    }
+}
+
 /// Returns `true` when `KEEP_TMPDIR_ENV` is explicitly enabled (`1`, `true`, `yes`, or `on`,
 /// case-insensitive, whitespace trimmed).
 pub fn keep_tmpdir_enabled(value: Option<&std::ffi::OsStr>) -> bool {
@@ -549,5 +563,23 @@ mod tests {
             );
         }
         assert!(!keep_tmpdir_enabled(None));
+    }
+
+    #[test]
+    fn validates_closed_tmpdir_replacement_source() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            parse_tmpdir_replacement_source(Some(OsStr::new("darwin_user_temp_dir"))),
+            Some("darwin_user_temp_dir")
+        );
+        assert_eq!(
+            parse_tmpdir_replacement_source(Some(OsStr::new("system_tmp"))),
+            Some("system_tmp")
+        );
+        assert_eq!(
+            parse_tmpdir_replacement_source(Some(OsStr::new("/var/folders/leaked"))),
+            None
+        );
+        assert_eq!(parse_tmpdir_replacement_source(None), None);
     }
 }
