@@ -1554,4 +1554,93 @@ mod tests {
         let paths_a_again = config_paths(&env_a).unwrap();
         assert_eq!(paths_a_again.global, paths_a.global);
     }
+
+    /// Regression test (P2): a `PATH` containing a non-UTF-8 entry must NOT be dropped during
+    /// executable resolution; `config_paths(&env)` must still resolve the `git` wrapper from that
+    /// `PATH` and see its system config file. And if a resolution-critical variable required for
+    /// fallback lookup cannot be represented as UTF-8, resolution must fail closed (`None`).
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_probe_preserves_non_utf8_path_and_resolves_wrapper() {
+        use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        // Ensure tempdir is owner-only so `tool_path::usable_program` accepts the wrapper.
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let fixture_sys = tmp.path().join("fixture-gitconfig");
+        std::fs::write(&fixture_sys, "[diff]\n\texternal = echo wrapped\n").unwrap();
+        let fixture_global = tmp.path().join("fixture-global-gitconfig");
+        std::fs::write(&fixture_global, "").unwrap();
+
+        let wrapper = bin_dir.join("git");
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"var\" ] && [ \"$2\" = \"GIT_CONFIG_SYSTEM\" ]; then\n\
+               printf '%s\\n' '{}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"var\" ] && [ \"$2\" = \"GIT_CONFIG_GLOBAL\" ]; then\n\
+               printf '%s\\n' '{}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"config\" ]; then\n\
+               printf 'system\\0file:{}\\0diff.external\\necho wrapped\\0'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+            fixture_sys.display(),
+            fixture_global.display(),
+            fixture_sys.display(),
+        );
+        std::fs::write(&wrapper, script).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Build a `PATH` containing `<bin_dir>:/non-\xff-utf8:<existing PATH>`.
+        let mut path_bytes: Vec<u8> = Vec::new();
+        path_bytes.extend_from_slice(bin_dir.as_os_str().as_bytes());
+        path_bytes.extend_from_slice(b":/non-utf8-\xff-entry:");
+        if let Some(orig_path) = std::env::var_os("PATH") {
+            path_bytes.extend_from_slice(orig_path.as_bytes());
+        }
+        let non_utf8_path = std::ffi::OsString::from_vec(path_bytes);
+        assert!(
+            non_utf8_path.to_str().is_none(),
+            "test precondition: PATH must be non-UTF-8"
+        );
+
+        let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+            .filter(|(k, _)| k.as_os_str() != "PATH" && !k.to_string_lossy().starts_with("GIT_"))
+            .collect();
+        vars.push(("PATH".into(), non_utf8_path));
+        let env = Env::from_vars(vars);
+
+        let paths = config_paths(&env)
+            .expect("config_paths must resolve wrapper git even with non-UTF-8 PATH entry");
+        assert_eq!(
+            paths.system.as_deref(),
+            Some(fixture_sys.as_path()),
+            "must resolve wrapper's system config instead of falling back to /usr/bin/git"
+        );
+
+        // Fail-closed check: when `PATH` has no executable and a resolution-critical fallback
+        // variable (`HOME`) is non-UTF-8, resolution must return `None` rather than silently
+        // dropping `HOME` and resolving another binary.
+        let fail_env: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![
+            ("PATH".into(), std::ffi::OsString::new()),
+            (
+                "HOME".into(),
+                std::ffi::OsString::from_vec(b"/tmp/home-\xff-bad".to_vec()),
+            ),
+        ];
+        assert_eq!(
+            crate::detect::resolve_executable_in_os_env("git", &fail_env, false),
+            None,
+            "non-UTF-8 resolution-critical fallback variable must fail closed"
+        );
+    }
 }

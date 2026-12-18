@@ -4885,14 +4885,18 @@ impl ProbePool {
     /// Runs `work` on a helper thread while strictly bounding the caller's wait to `timeout`
     /// and capping the total number of live helpers to `self.max`.
     ///
+    /// Passes the worker's `Arc<ProbeSlot>` to `work` so any sub-task (such as a non-Unix stdout
+    /// reader thread) can retain the permit until all associated threads have actually exited.
     /// When the cap is saturated by stalled/orphaned helpers, fails closed (`None`) straight away
     /// without waiting or spawning anything. On timeout, marks the worker orphaned, notifies it
     /// via `cancel_rx`, and returns `None` immediately without blocking on stalled process
     /// creation or uninterruptible child reaping.
-    fn run_bounded<T: Send + 'static>(
+    fn run_bounded_with_slot<T: Send + 'static>(
         &'static self,
         timeout: std::time::Duration,
-        work: impl FnOnce(std::sync::mpsc::Receiver<()>) -> Option<T> + Send + 'static,
+        work: impl FnOnce(std::sync::mpsc::Receiver<()>, std::sync::Arc<ProbeSlot<'static>>) -> Option<T>
+            + Send
+            + 'static,
     ) -> Option<T> {
         let deadline = std::time::Instant::now() + timeout;
         let Some((slot, status)) = self.acquire(deadline) else {
@@ -4902,14 +4906,14 @@ impl ProbePool {
             );
             return None;
         };
+        let slot = std::sync::Arc::new(slot);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
         // If thread creation fails, `slot` is dropped here and releases the permit.
         let spawned = std::thread::Builder::new()
             .name("git-probe".into())
             .spawn(move || {
-                let _slot = slot;
-                let res = work(cancel_rx);
+                let res = work(cancel_rx, slot);
                 let _ = done_tx.send(res);
             });
         if spawned.is_err() {
@@ -4929,24 +4933,197 @@ impl ProbePool {
             }
         }
     }
+
+    fn run_bounded<T: Send + 'static>(
+        &'static self,
+        timeout: std::time::Duration,
+        work: impl FnOnce(std::sync::mpsc::Receiver<()>) -> Option<T> + Send + 'static,
+    ) -> Option<T> {
+        self.run_bounded_with_slot(timeout, move |cancel_rx, _slot| work(cancel_rx))
+    }
 }
 
 static GIT_PROBE_POOL: ProbePool = ProbePool::new(GIT_PROBE_MAX_WORKERS);
 
-fn run_bounded_work<T: Send + 'static>(
-    timeout: std::time::Duration,
-    work: impl FnOnce(std::sync::mpsc::Receiver<()>) -> Option<T> + Send + 'static,
-) -> Option<T> {
-    GIT_PROBE_POOL.run_bounded(timeout, work)
-}
-
 /// Runs `cmd` with a hard wall-clock bound on the caller's wait.
 ///
-/// Process creation, stdout capture, waiting, and timeout kill/reap all run on a helper thread
-/// so a stalled launch or a child stuck in uninterruptible I/O (for example, macOS TCC pausing
-/// `getcwd()` on a removable volume or a hung network mount) can never deadlock a chat/turn
-/// thread past `timeout` or leak an orphan once the child becomes killable.
-fn run_cmd_bounded(
+/// On Unix, the child is placed in its own process group (`process_group(0)`) and stdout is
+/// drained via non-blocking `poll(2)` directly on the single bounded `git-probe` worker thread.
+/// No detached stdout-reader thread is ever spawned, and on timeout/cancel our pipe end is closed
+/// and the entire process group is killed (`SIGKILL`) before reaping the child—so a wrapper whose
+/// descendant inherits stdout can neither leak threads nor leave descendants alive.
+#[cfg(unix)]
+fn run_cmd_bounded_in(
+    pool: &'static ProbePool,
+    mut cmd: tamma_core::process::Cmd,
+    codes: &[i32],
+    timeout: std::time::Duration,
+) -> Option<(i32, Vec<u8>)> {
+    use nix::errno::Errno;
+    use nix::fcntl::{fcntl, FcntlArg, OFlag};
+    use nix::poll::{poll, PollFd, PollFlags};
+    use nix::sys::signal::{killpg, Signal};
+    use nix::unistd::Pid;
+    use std::io::Read as _;
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+
+    enum ReadStep {
+        Pending,
+        Eof,
+        Abort,
+    }
+
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .process_group(0);
+
+    let kill_group_and_reap = |child: &mut std::process::Child| {
+        // Child is still unreaped, so its pid/pgid cannot have been recycled.
+        if let Ok(pgid) = i32::try_from(child.id()) {
+            let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+
+    let (code, out) = pool.run_bounded(timeout, move |cancel_rx| {
+        let cancelled = || !matches!(cancel_rx.try_recv(), Err(TryRecvError::Empty));
+        if cancelled() {
+            return None;
+        }
+        let mut child = cmd.spawn_retrying().ok()?;
+        if cancelled() {
+            kill_group_and_reap(&mut child);
+            return None;
+        }
+        let mut stdout = Some(child.stdout.take()?);
+        if let Some(ref s) = stdout {
+            let Ok(flags) = fcntl(s.as_raw_fd(), FcntlArg::F_GETFL) else {
+                drop(stdout);
+                kill_group_and_reap(&mut child);
+                return None;
+            };
+            let nonblock = OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK;
+            if fcntl(s.as_raw_fd(), FcntlArg::F_SETFL(nonblock)).is_err() {
+                drop(stdout);
+                kill_group_and_reap(&mut child);
+                return None;
+            }
+        }
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut status: Option<std::process::ExitStatus> = None;
+        let mut exited_at: Option<std::time::Instant> = None;
+        let mut poll_ms: u16 = 5;
+
+        loop {
+            if cancelled() {
+                drop(stdout);
+                if status.is_none() {
+                    kill_group_and_reap(&mut child);
+                }
+                return None;
+            }
+
+            if let Some(ref mut s) = stdout {
+                let mut fds = [PollFd::new(s.as_fd(), PollFlags::POLLIN)];
+                let wait_ms = if status.is_some() { 10 } else { poll_ms };
+                let step = match poll(&mut fds, wait_ms) {
+                    Ok(0) => {
+                        poll_ms = (poll_ms * 2).min(25);
+                        ReadStep::Pending
+                    }
+                    Ok(_) => {
+                        poll_ms = 5;
+                        loop {
+                            match s.read(&mut chunk) {
+                                Ok(0) => break ReadStep::Eof,
+                                Ok(n) => {
+                                    if buf.len().saturating_add(n) > GIT_PROBE_STDOUT_MAX {
+                                        break ReadStep::Abort;
+                                    }
+                                    buf.extend_from_slice(&chunk[..n]);
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    break ReadStep::Pending;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(_) => break ReadStep::Abort,
+                            }
+                        }
+                    }
+                    Err(Errno::EINTR) => ReadStep::Pending,
+                    Err(_) => ReadStep::Abort,
+                };
+                match step {
+                    ReadStep::Pending => {}
+                    ReadStep::Eof => stdout = None,
+                    ReadStep::Abort => {
+                        drop(stdout);
+                        if status.is_none() {
+                            kill_group_and_reap(&mut child);
+                        }
+                        return None;
+                    }
+                }
+            }
+
+            if status.is_none() {
+                match child.try_wait() {
+                    Ok(Some(st)) => {
+                        status = Some(st);
+                        exited_at = Some(std::time::Instant::now());
+                    }
+                    Ok(None) => {
+                        if stdout.is_none() {
+                            match cancel_rx
+                                .recv_timeout(std::time::Duration::from_millis(u64::from(poll_ms)))
+                            {
+                                Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                                    kill_group_and_reap(&mut child);
+                                    return None;
+                                }
+                                Err(RecvTimeoutError::Timeout) => {
+                                    poll_ms = (poll_ms * 2).min(25);
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        drop(stdout);
+                        kill_group_and_reap(&mut child);
+                        return None;
+                    }
+                }
+            }
+
+            if let Some(st) = status {
+                if stdout.is_none() {
+                    let code = st.code()?;
+                    return Some((code, buf));
+                }
+                // Child already exited, but a descendant is still holding stdout open. Close our
+                // read end and fail closed after a brief drain grace period.
+                if exited_at.is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(200)) {
+                    drop(stdout);
+                    return None;
+                }
+            }
+        }
+    })?;
+    codes.contains(&code).then_some((code, out))
+}
+
+/// Runs `cmd` with a hard wall-clock bound on the caller's wait (non-Unix).
+///
+/// The stdout reader thread retains a clone of the worker's `Arc<ProbeSlot>` so the pool permit
+/// is never released while the reader thread is still blocked on a descendant holding stdout open.
+#[cfg(not(unix))]
+fn run_cmd_bounded_in(
+    pool: &'static ProbePool,
     mut cmd: tamma_core::process::Cmd,
     codes: &[i32],
     timeout: std::time::Duration,
@@ -4956,7 +5133,7 @@ fn run_cmd_bounded(
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    let (code, out) = run_bounded_work(timeout, move |cancel_rx| {
+    let (code, out) = pool.run_bounded_with_slot(timeout, move |cancel_rx, slot| {
         let cancelled = || !matches!(cancel_rx.try_recv(), Err(TryRecvError::Empty));
         if cancelled() {
             return None;
@@ -4969,9 +5146,11 @@ fn run_cmd_bounded(
         }
         let mut stdout = child.stdout.take()?;
         let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let reader_slot = std::sync::Arc::clone(&slot);
         if std::thread::Builder::new()
             .name("git-probe-stdout".into())
             .spawn(move || {
+                let _slot = reader_slot;
                 let mut buf = Vec::new();
                 let res = (&mut stdout)
                     .take((GIT_PROBE_STDOUT_MAX as u64).saturating_add(1))
@@ -5014,6 +5193,14 @@ fn run_cmd_bounded(
         Some((code, out))
     })?;
     codes.contains(&code).then_some((code, out))
+}
+
+fn run_cmd_bounded(
+    cmd: tamma_core::process::Cmd,
+    codes: &[i32],
+    timeout: std::time::Duration,
+) -> Option<(i32, Vec<u8>)> {
+    run_cmd_bounded_in(&GIT_PROBE_POOL, cmd, codes, timeout)
 }
 
 /// Runs a strictly read-only preflight `git` probe in `cwd` with scrubbed `GIT_*` override env
@@ -5064,9 +5251,11 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
-/// Runs git in `cwd` with an explicit environment snapshot; its output when it exits with one
-/// of `codes`. Clearing and applying `env_os` ensures a background probe (such as `git_config::warm`)
-/// sees the exact environment captured when it was scheduled rather than a mutated live process env.
+/// Runs git in `cwd` with an explicit native `OsString` environment snapshot; its output when it
+/// exits with one of `codes`. Resolves `git` natively without converting `PATH` to UTF-8 and
+/// applies `env_os` via `env_clear().envs(...)` so a background probe (such as `git_config::warm`)
+/// sees the exact captured environment even when `PATH` contains non-UTF-8 entries or the live
+/// process env mutates later.
 fn git_output_with_env(
     cwd: &Path,
     args: &[&str],
@@ -5079,12 +5268,8 @@ fn git_output_with_env(
     {
         return res;
     }
-    let env_strings: Vec<(String, String)> = env_os
-        .iter()
-        .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v.to_str()?.to_owned())))
-        .collect();
     let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-    let mut cmd = crate::detect::build_command_no_window("git", &args, &env_strings).ok()?;
+    let mut cmd = crate::detect::build_command_no_window_os("git", &args, env_os).ok()?;
     cmd.env_clear();
     cmd.envs(env_os.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str())));
     #[cfg(windows)]
@@ -5101,9 +5286,9 @@ fn git_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)
     {
         return res;
     }
-    let env: Vec<(String, String)> = std::env::vars().collect();
+    let env_os: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
     let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-    let mut cmd = crate::detect::build_command_no_window("git", &args, &env).ok()?;
+    let mut cmd = crate::detect::build_command_no_window_os("git", &args, &env_os).ok()?;
     cmd.current_dir(cwd);
     run_cmd_bounded(cmd, codes, GIT_PROBE_TIMEOUT)
 }
@@ -12346,5 +12531,119 @@ mod ask_reasons {
                 "baseline git status should be auto-approved when probes succeed and no filter matches"
             );
         }
+    }
+
+    /// Regression test (P1): a wrapper that spawns a descendant inheriting stdout must NOT leak
+    /// detached stdout-reader threads or leave descendants alive on timeout, and a wrapper that
+    /// exits immediately while a descendant still holds stdout open must fail closed cleanly.
+    #[cfg(unix)]
+    #[test]
+    fn wrapper_whose_descendant_holds_stdout_open_leaks_no_threads_or_descendants() {
+        use nix::sys::signal::{kill, Signal};
+        use nix::unistd::Pid;
+
+        static WRAPPER_POOL: ProbePool = ProbePool::new(GIT_PROBE_MAX_WORKERS);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut descendant_pids: Vec<i32> = Vec::new();
+
+        // Shape A: 12 consecutive wrappers that spawn a `sleep 30` descendant inheriting stdout
+        // and block until timeout. `killpg(SIGKILL)` must terminate both wrapper and descendant
+        // and leave 0 active workers / 0 detached reader threads.
+        for i in 0..12 {
+            let pid_file = tmp.path().join(format!("desc-{i}.pid"));
+            let mut cmd = tamma_core::process::Cmd::new("/bin/sh");
+            cmd.args([
+                "-c",
+                &format!("sleep 30 & echo $! > '{}'; sleep 30", pid_file.display()),
+            ]);
+            let res = run_cmd_bounded_in(
+                &WRAPPER_POOL,
+                cmd,
+                &[0],
+                std::time::Duration::from_millis(80),
+            );
+            assert!(res.is_none(), "timed-out wrapper #{i} must fail closed");
+            assert!(
+                WRAPPER_POOL.active_count() <= GIT_PROBE_MAX_WORKERS,
+                "active workers must stay <= cap"
+            );
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    descendant_pids.push(pid);
+                }
+            }
+        }
+
+        // Wait briefly for the last cancelled worker(s) to finish killpg + reap.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while WRAPPER_POOL.active_count() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            WRAPPER_POOL.active_count(),
+            0,
+            "all worker permits must drain cleanly once wrappers are killed"
+        );
+        for pid in descendant_pids {
+            // Give the kernel a brief moment to finish tearing down SIGKILL'd descendants.
+            let wait_dead = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while kill(Pid::from_raw(pid), None).is_ok() && std::time::Instant::now() < wait_dead {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(
+                kill(Pid::from_raw(pid), None).is_err(),
+                "descendant pid {pid} holding stdout open must be killed with process group"
+            );
+        }
+
+        // Shape B: wrapper exits 0 immediately while its background descendant keeps stdout open.
+        // Because stdout is drained via poll(2) on the single worker thread, the worker closes its
+        // pipe end after the drain grace period, fails closed (`None`), and releases its slot.
+        let orphan_pid_file = tmp.path().join("orphan-exit0.pid");
+        let mut exit0_cmd = tamma_core::process::Cmd::new("/bin/sh");
+        exit0_cmd.args([
+            "-c",
+            &format!(
+                "sleep 5 & echo $! > '{}'; exit 0",
+                orphan_pid_file.display()
+            ),
+        ]);
+        let started = std::time::Instant::now();
+        let res = run_cmd_bounded_in(
+            &WRAPPER_POOL,
+            exit0_cmd,
+            &[0],
+            std::time::Duration::from_secs(3),
+        );
+        // Clean up the test's background `sleep 5` immediately regardless of assertion outcome.
+        if let Ok(text) = std::fs::read_to_string(&orphan_pid_file) {
+            if let Ok(pid) = text.trim().parse::<i32>() {
+                let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+            }
+        }
+        assert!(
+            res.is_none(),
+            "wrapper that exits while a descendant holds stdout open must fail closed"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "post-exit stdout drain must return after grace period, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(WRAPPER_POOL.active_count(), 0);
+
+        // Pool stays healthy for normal commands afterwards.
+        let mut ok_cmd = tamma_core::process::Cmd::new("/bin/echo");
+        ok_cmd.arg("ok");
+        let (code, out) = run_cmd_bounded_in(
+            &WRAPPER_POOL,
+            ok_cmd,
+            &[0],
+            std::time::Duration::from_secs(2),
+        )
+        .expect("pool must stay healthy after wrapper tests");
+        assert_eq!(code, 0);
+        assert_eq!(out, b"ok\n");
     }
 }
