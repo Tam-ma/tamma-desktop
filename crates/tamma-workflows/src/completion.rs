@@ -1957,7 +1957,9 @@ const CODE_COMPLETION_PROMPT: &str = concat!(
     "`cannot_check_here:true`, `dependency`, `limitation`, and `reason` only for items that ",
     "genuinely cannot be checked here; ",
     "one short phrase per item, grouping related sub-points rather than splitting every sentence ",
-    "into a separate item). Set `landing_goal` to `local_merge`, `pr_open`, or `pr_merge` according ",
+    "into a separate item). The outer `sources` array must have the exact same length and order as ",
+    "the input `sources` array (one non-empty inner array per input source; never merge multiple ",
+    "input sources into a single inner array). Set `landing_goal` to `local_merge`, `pr_open`, or `pr_merge` according ",
     "to the user’s requested outcome (default `pr_merge` if a pull request was merged, ",
     "otherwise `local_merge`). For each plan task in order return a boolean. Missing, partial, ",
     "uncertain or deferred work is false, including claims that rely on omitted parts of the diff. ",
@@ -1999,15 +2001,35 @@ const PREMERGE_ASK_PROMPT: &str = concat!(
     "`production_only`), and a short plain-English `reason` instead of failing it. Never use ",
     "`cannot_check_here` for anything that can be verified locally. ",
     "For each source, in order, return a nonempty, concise list of `{text,done}` items (one short ",
-    "phrase per item, grouping related sub-points). Missing, partial, uncertain or deferred work is false. ",
+    "phrase per item, grouping related sub-points). The outer `sources` array must have the exact ",
+    "same length and order as the input `sources` array (one non-empty inner array per input ",
+    "source; never merge multiple input sources into a single inner array). Missing, partial, uncertain or deferred work is false. ",
     "For each plan task in `plan_tasks`, in order, return a boolean: done in the change. ",
     "Set `landing_goal` to `local_merge`, `pr_open`, or `pr_merge` according to the user’s ",
     "requested outcome (default `local_merge`). ",
     "Return only JSON {\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"...\",\"done\":true}]],\"tasks\":[true]}. Evidence:\n"
 );
 
+#[cfg(test)]
 fn build_code_completion_prompt(data: &str) -> String {
     format!("{CODE_COMPLETION_PROMPT}{data}")
+}
+
+fn format_prompt_with_source_count(
+    template: &str,
+    source_count: usize,
+    correction: Option<&str>,
+    data: &str,
+) -> String {
+    let prefix = template.strip_suffix("Evidence:\n").unwrap_or(template);
+    let shape_note = format!(
+        "Input `sources` has {source_count} {} — output `sources` MUST be an array of exactly {source_count} non-empty inner arrays in 1-to-1 order. ",
+        if source_count == 1 { "entry" } else { "entries" },
+    );
+    match correction {
+        Some(note) => format!("{prefix}{shape_note}FORMAT CORRECTION: {note}\nEvidence:\n{data}"),
+        None => format!("{prefix}{shape_note}Evidence:\n{data}"),
+    }
 }
 
 /// Checks that cannot pass until the work is on the base branch.
@@ -3791,26 +3813,8 @@ impl AskInputs {
             data["implementer_replies"] = self.replies.clone();
         }
         let data = tamma_core::redact::redact(&data.to_string());
-        request.prompt = format!("{PREMERGE_ASK_PROMPT}{data}");
-        let Ok(reply) = chat.reply(&request) else {
-            return None;
-        };
-        let fail_closed = |cause: &str| {
-            fail_closed_on_malformed_json.then(|| AskRead {
-                check: Check::new(DoneGate::AskCompleted, Err(not_verified(cause, &asked))),
-                reuse: None,
-            })
-        };
-        if !reply.tool_calls.is_empty() {
-            return fail_closed("Tamma's completion check reply could not be read.");
-        }
-        let raw_json = match extract_completion_json(&reply.text) {
-            CompletionJson::Object(v) => v,
-            CompletionJson::NonJsonProse => return None,
-            CompletionJson::Malformed => {
-                return fail_closed("Tamma's completion check reply could not be read.");
-            }
-        };
+        request.prompt =
+            format_prompt_with_source_count(PREMERGE_ASK_PROMPT, asked.len(), None, &data);
         #[derive(Deserialize)]
         struct Assessment {
             sources: Vec<Vec<Item>>,
@@ -3819,27 +3823,144 @@ impl AskInputs {
             #[serde(default, deserialize_with = "deserialize_opt_bool_vec")]
             tasks: Option<Vec<bool>>,
         }
-        let assessment = match serde_json::from_value::<Assessment>(raw_json) {
-            Ok(a) => a,
-            Err(_) => {
-                return fail_closed("Tamma's completion check reply could not be read.");
-            }
-        };
+        enum ParseOutcome {
+            NonJsonProse,
+            RetryableFormat {
+                correction: String,
+                verdict: std::result::Result<(), String>,
+            },
+            Parsed {
+                assessment: Assessment,
+                groups: Vec<Vec<Item>>,
+                items: Vec<Item>,
+                verdict: std::result::Result<(), String>,
+            },
+        }
         let local_scope = LocalScope::collect(Some(git), Some(&self.repo), &diff);
         let diff_summary = summarize_diff_for_judge(&diff);
-        let (groups, mut items, verdict) =
-            ask_verdict_with_judge(assessment.sources, &asked, &local_scope, |idx, item| {
-                judge_outside_only_item(workflows, chat, &request, idx, item, &diff_summary)
-            });
-        if verdict.is_err() && items.is_empty() {
-            // The JSON reply didn't fit the requests (e.g. empty or wrong number of source lists):
-            // during the opportunistic review read return None so pre-merge retries; at the
-            // pre-merge gate itself fail closed so nothing merges unverified.
-            return fail_closed_on_malformed_json.then(|| AskRead {
-                check: Check::new(DoneGate::AskCompleted, verdict),
-                reuse: None,
-            });
-        }
+        let parse_reply = |reply: crate::ports::ChatReply, req: &ChatRequest| -> ParseOutcome {
+            if !reply.tool_calls.is_empty() {
+                let cause = "Tamma's completion check reply could not be read.";
+                return ParseOutcome::RetryableFormat {
+                    verdict: Err(not_verified(cause, &asked)),
+                    correction: format!(
+                        "Do not call tools. Return only a single JSON object whose `sources` array has exactly {} non-empty inner arrays.",
+                        asked.len()
+                    ),
+                };
+            }
+            let raw_json = match extract_completion_json(&reply.text) {
+                CompletionJson::Object(v) => v,
+                CompletionJson::NonJsonProse => return ParseOutcome::NonJsonProse,
+                CompletionJson::Malformed => {
+                    let cause = "Tamma's completion check reply could not be read.";
+                    return ParseOutcome::RetryableFormat {
+                        verdict: Err(not_verified(cause, &asked)),
+                        correction: format!(
+                            "Previous reply was not valid JSON. Return only one valid JSON object whose `sources` array has exactly {} non-empty inner arrays.",
+                            asked.len()
+                        ),
+                    };
+                }
+            };
+            let assessment = match serde_json::from_value::<Assessment>(raw_json) {
+                Ok(a) => a,
+                Err(_) => {
+                    let cause = "Tamma's completion check reply could not be read.";
+                    return ParseOutcome::RetryableFormat {
+                        verdict: Err(not_verified(cause, &asked)),
+                        correction: format!(
+                            "Previous JSON did not match the required schema. Return only JSON {{\"landing_goal\":\"local_merge\",\"sources\":[[{{\"text\":\"...\",\"done\":true}}]],\"tasks\":[true]}} with exactly {} non-empty inner arrays in `sources`.",
+                            asked.len()
+                        ),
+                    };
+                }
+            };
+            let got_len = assessment.sources.len();
+            let (groups, items, verdict) =
+                ask_verdict_with_judge(assessment.sources.clone(), &asked, &local_scope, |idx, item| {
+                    judge_outside_only_item(workflows, chat, req, idx, item, &diff_summary)
+                });
+            if verdict.is_err() && items.is_empty() {
+                let correction = if got_len != asked.len() {
+                    format!(
+                        "Previous reply returned {} inner {} in `sources`, but input `sources` has {} entries. Do not merge sources into one list; return exactly {} non-empty inner arrays in `sources` matching the {} input entries 1-to-1 in order.",
+                        got_len,
+                        if got_len == 1 { "list" } else { "lists" },
+                        asked.len(),
+                        asked.len(),
+                        asked.len(),
+                    )
+                } else {
+                    format!(
+                        "Previous reply left one or more inner arrays in `sources` empty or blank. Every one of the {} inner arrays must contain at least one `{{\"text\":\"...\",\"done\":true|false}}` object with non-empty text.",
+                        asked.len(),
+                    )
+                };
+                return ParseOutcome::RetryableFormat {
+                    correction,
+                    verdict,
+                };
+            }
+            ParseOutcome::Parsed {
+                assessment,
+                groups,
+                items,
+                verdict,
+            }
+        };
+        let Ok(reply) = chat.reply(&request) else {
+            return None;
+        };
+        let first = parse_reply(reply, &request);
+        let (assessment, groups, mut items, verdict) = match first {
+            ParseOutcome::NonJsonProse => return None,
+            ParseOutcome::Parsed {
+                assessment,
+                groups,
+                items,
+                verdict,
+            } => (assessment, groups, items, verdict),
+            ParseOutcome::RetryableFormat {
+                verdict: first_verdict,
+                correction,
+                ..
+            } => {
+                // During the opportunistic review read return None so pre-merge retries later;
+                // at the synchronous pre-merge gate perform one focused format-correction retry
+                // before failing closed so a single length/JSON slip does not trigger a full rework.
+                if !fail_closed_on_malformed_json {
+                    return None;
+                }
+                let mut retry_req = request.clone();
+                retry_req.prompt = format_prompt_with_source_count(
+                    PREMERGE_ASK_PROMPT,
+                    asked.len(),
+                    Some(&correction),
+                    &data,
+                );
+                match chat.reply(&retry_req).map(|r| parse_reply(r, &retry_req)) {
+                    Ok(ParseOutcome::Parsed {
+                        assessment,
+                        groups,
+                        items,
+                        verdict,
+                    }) => (assessment, groups, items, verdict),
+                    Ok(ParseOutcome::RetryableFormat { verdict, .. }) => {
+                        return Some(AskRead {
+                            check: Check::new(DoneGate::AskCompleted, verdict),
+                            reuse: None,
+                        });
+                    }
+                    Ok(ParseOutcome::NonJsonProse) | Err(_) => {
+                        return Some(AskRead {
+                            check: Check::new(DoneGate::AskCompleted, first_verdict),
+                            reuse: None,
+                        });
+                    }
+                }
+            }
+        };
         let verdict = match &self.ledger {
             Some(l) => left_out_verdict(l, &diff, &mut items, verdict),
             None => verdict,
@@ -5390,7 +5511,12 @@ impl Workflows {
                     }))
                 });
                 let data = tamma_core::redact::redact(&data.to_string());
-                let prompt = build_code_completion_prompt(&data);
+                let prompt = format_prompt_with_source_count(
+                    CODE_COMPLETION_PROMPT,
+                    asked.len(),
+                    None,
+                    &data,
+                );
                 let policy = self.person_checkout_policy(wf)?;
                 let completion_req = ChatRequest {
                     message_id: wf.workflow_id.clone(),
@@ -5414,7 +5540,56 @@ impl Workflows {
                 let read = match reused {
                     Some(read) => Ok(read),
                     None => {
-                        read_reply::<CompletionRead>(self.cfg.ports.chat.reply(&completion_req))
+                        let first = read_reply::<CompletionRead>(
+                            self.cfg.ports.chat.reply(&completion_req),
+                        );
+                        let retry_note = match &first {
+                            Ok(a) if a.sources.len() != asked.len() => Some(format!(
+                                "Previous reply returned {} inner {} in `sources`, but input `sources` has {} entries. Do not merge sources into one list; return exactly {} non-empty inner arrays in 1-to-1 order.",
+                                a.sources.len(),
+                                if a.sources.len() == 1 { "list" } else { "lists" },
+                                asked.len(),
+                                asked.len(),
+                            )),
+                            Ok(a)
+                                if a.sources.iter().any(|g| {
+                                    g.is_empty()
+                                        || g.iter().any(|item| item.text.trim().is_empty())
+                                }) =>
+                            {
+                                Some(format!(
+                                    "Previous reply left an inner array in `sources` empty or blank. Return exactly {} non-empty inner arrays with non-empty item text.",
+                                    asked.len(),
+                                ))
+                            }
+                            Err(cause)
+                                if cause == "Tamma's completion check reply could not be read." =>
+                            {
+                                Some(format!(
+                                    "Previous reply could not be parsed as valid JSON. Return only JSON whose `sources` array has exactly {} non-empty inner arrays.",
+                                    asked.len(),
+                                ))
+                            }
+                            _ => None,
+                        };
+                        match retry_note {
+                            Some(note) => {
+                                let mut retry_req = completion_req.clone();
+                                retry_req.prompt = format_prompt_with_source_count(
+                                    CODE_COMPLETION_PROMPT,
+                                    asked.len(),
+                                    Some(&note),
+                                    &data,
+                                );
+                                match read_reply::<CompletionRead>(
+                                    self.cfg.ports.chat.reply(&retry_req),
+                                ) {
+                                    Ok(second) => Ok(second),
+                                    Err(_) => first,
+                                }
+                            }
+                            None => first,
+                        }
                     }
                 };
                 match read {
@@ -7976,6 +8151,118 @@ mod tests {
             )
             .is_err(),
             "direct Item deserialization must reject duplicate `cannot_check_here`"
+        );
+    }
+
+    #[test]
+    fn premerge_ask_retries_once_when_sources_length_mismatches() {
+        use std::sync::Mutex;
+        #[derive(Debug)]
+        struct ScriptedAskChat {
+            replies: Mutex<std::collections::VecDeque<String>>,
+            prompts: Mutex<Vec<String>>,
+        }
+        impl ChatModel for ScriptedAskChat {
+            fn reply(&self, req: &ChatRequest) -> std::result::Result<ChatReply, PortError> {
+                self.prompts.lock().unwrap().push(req.prompt.clone());
+                let text = self
+                    .replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or_else(|| PortError::fatal("exhausted"))?;
+                Ok(ChatReply {
+                    text,
+                    tool_calls: Vec::new(),
+                    provider_instance_id: None,
+                    output_tokens: 0,
+                    models: Default::default(),
+                })
+            }
+        }
+
+        let r = reuse_repo();
+        let git = r.wf.cfg.ports.workspace.as_ref().unwrap().git();
+        let make_inputs = || AskInputs {
+            generation: 1,
+            repo: r.repo.clone(),
+            worktree_id: None,
+            parent: r.head.clone(),
+            head: r.other.clone(),
+            sources: vec![
+                "Asked item ASK-1: Add move endpoint".into(),
+                "Asked item ASK-2: Add move panel".into(),
+                "Asked item ASK-3: Update tests".into(),
+            ],
+            requirements: None,
+            ledger: None,
+            plan: json!([]),
+            replies: Value::Null,
+        };
+        let make_req = || ChatRequest {
+            message_id: "m-retry".into(),
+            project_id: "p1".into(),
+            cwd: None,
+            approval_policy: Default::default(),
+            text: "Check before merge".into(),
+            prompt: String::new(),
+            allowed_tools: None,
+            workflow_id: Some("wf-retry:premerge-ask".into()),
+            run_id: Some("wf-retry".into()),
+            model: None,
+            options: None,
+            strict_pin: false,
+        };
+
+        // First reply collapses 3 sources into 1 inner array; retry returns 3 inner arrays -> passes!
+        let chat = ScriptedAskChat {
+            replies: Mutex::new(std::collections::VecDeque::from([
+                r#"{"landing_goal":"local_merge","sources":[[{"text":"All 3 done","done":true}]],"tasks":[]}"#.into(),
+                r#"{"landing_goal":"local_merge","sources":[[{"text":"Move endpoint","done":true}],[{"text":"Move panel","done":true}],[{"text":"Tests updated","done":true}]],"tasks":[]}"#.into(),
+            ])),
+            prompts: Mutex::new(Vec::new()),
+        };
+        let read = make_inputs()
+            .asked_before_merge(&r.wf, git, &chat, make_req(), true)
+            .expect("pre-merge read");
+        assert!(read.check.ok, "expected retry to pass: {:?}", read.check);
+        let prompts = chat.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2, "must retry once on length mismatch");
+        assert!(prompts[0].contains("Input `sources` has 3 entries"));
+        assert!(prompts[1].contains("FORMAT CORRECTION:"));
+        assert!(prompts[1].contains("returned 1 inner list"));
+        drop(prompts);
+
+        // If the retry ALSO mismatches, still fail closed (never pass unverified).
+        let still_bad = ScriptedAskChat {
+            replies: Mutex::new(std::collections::VecDeque::from([
+                r#"{"landing_goal":"local_merge","sources":[[{"text":"Merged","done":true}]],"tasks":[]}"#.into(),
+                r#"{"landing_goal":"local_merge","sources":[[{"text":"Still merged","done":true}]],"tasks":[]}"#.into(),
+            ])),
+            prompts: Mutex::new(Vec::new()),
+        };
+        let failed = make_inputs()
+            .asked_before_merge(&r.wf, git, &still_bad, make_req(), true)
+            .expect("fail-closed read");
+        assert!(!failed.check.ok, "must fail closed when retry still mismatches");
+        assert_eq!(still_bad.prompts.lock().unwrap().len(), 2);
+
+        // A genuine missing item (done:false) must NOT trigger a format retry.
+        let genuine_missing = ScriptedAskChat {
+            replies: Mutex::new(std::collections::VecDeque::from([
+                r#"{"landing_goal":"local_merge","sources":[[{"text":"Move endpoint","done":true}],[{"text":"Move panel","done":false}],[{"text":"Tests","done":true}]],"tasks":[]}"#.into(),
+            ])),
+            prompts: Mutex::new(Vec::new()),
+        };
+        let missing = make_inputs()
+            .asked_before_merge(&r.wf, git, &genuine_missing, make_req(), true)
+            .expect("missing item read");
+        assert!(!missing.check.ok);
+        assert_eq!(missing.check.open, vec!["Move panel"]);
+        assert_eq!(
+            genuine_missing.prompts.lock().unwrap().len(),
+            1,
+            "genuine done:false finding must not be retried"
         );
     }
 }
