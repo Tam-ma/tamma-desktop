@@ -1810,32 +1810,14 @@ struct TempWorktree<'a> {
 }
 
 impl<'a> TempWorktree<'a> {
-    #[cfg(test)]
     fn create(
-        git: &'a tamma_git::Git,
-        repo: &'a Path,
-        commit: &str,
-    ) -> std::result::Result<Self, String> {
-        Self::create_in(&std::env::temp_dir(), git, repo, commit)
-    }
-
-    /// Creates a detached verification checkout under `base_dir` (e.g. `self.cfg.dir/verify`),
-    /// avoiding `TMPDIR` on external/TCC-gated volumes on macOS.
-    fn create_in(
-        base_dir: &Path,
         git: &'a tamma_git::Git,
         repo: &'a Path,
         commit: &str,
     ) -> std::result::Result<Self, String> {
         // Prune any stale `tamma-verify-*` worktree metadata left by a prior crash.
         let _ = git.cmd(repo).args(["worktree", "prune"]).run();
-        let verify_root = base_dir.join("verify");
-        let root = if std::fs::create_dir_all(&verify_root).is_ok() {
-            verify_root
-        } else {
-            std::env::temp_dir()
-        };
-        let path = root.join(format!("tamma-verify-{}", crate::service::new_id()));
+        let path = std::env::temp_dir().join(format!("tamma-verify-{}", crate::service::new_id()));
         git.cmd(repo)
             .args([
                 "worktree",
@@ -3444,7 +3426,7 @@ impl Workflows {
                 .map_err(|_| "The repository could not be read.".to_owned())?;
             let (mut tmp, plan) = {
                 let _guard = ws.locks().lock(&identity);
-                let tmp = TempWorktree::create_in(&self.cfg.dir, git, repo, head)?;
+                let tmp = TempWorktree::create(git, repo, head)?;
                 (tmp, self.gate_plan(wf, git, repo, parent, head, &ctx))
             };
             tmp.share_deps(ws);
@@ -4864,12 +4846,7 @@ impl Workflows {
                         .map(|v| v.text())
                         .map_err(|_| missing())?;
                     let tmp = if run_tests {
-                        Some(TempWorktree::create_in(
-                            &self.cfg.dir,
-                            git,
-                            repo,
-                            &landed_oid,
-                        )?)
+                        Some(TempWorktree::create(git, repo, &landed_oid)?)
                     } else {
                         None
                     };
@@ -4948,12 +4925,7 @@ impl Workflows {
                     &revision,
                 ])?;
                 let tmp = if run_tests {
-                    Some(TempWorktree::create_in(
-                        &self.cfg.dir,
-                        git,
-                        repo,
-                        &revision,
-                    )?)
+                    Some(TempWorktree::create(git, repo, &revision)?)
                 } else {
                     None
                 };
