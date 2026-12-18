@@ -966,6 +966,10 @@ struct HeadlessTab {
 
 impl HeadlessTab {
     fn ingest(&mut self, events: Vec<CdpEvent>) {
+        self.ingest_with_deadline(events, None);
+    }
+
+    fn ingest_with_deadline(&mut self, events: Vec<CdpEvent>, deadline: Option<Instant>) {
         let should_snapshot_icons = TabSessionRef {
             session_id: &self.session_id,
             url: &mut self.url,
@@ -977,7 +981,13 @@ impl HeadlessTab {
         }
         .ingest(events);
         if should_snapshot_icons && self.observer_installed {
-            self.snapshot_declared_icons_now();
+            let timeout = match deadline {
+                Some(d) => d
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(2)),
+                None => Duration::from_secs(2),
+            };
+            self.snapshot_declared_icons_with_timeout(timeout);
         }
     }
 
@@ -986,14 +996,26 @@ impl HeadlessTab {
     /// pre-document observer's accumulated history plus a fresh scan and fails closed if the
     /// observer is missing or reported an internal error.
     fn eval_declared_icons_isolated(&mut self, timeout: Duration) -> Result<Vec<String>> {
+        let deadline = Instant::now() + timeout;
+        let remaining_or_timeout = || -> Result<Duration> {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                Err(CuError::internal(
+                    "declared icon inspection exceeded remaining deadline",
+                ))
+            } else {
+                Ok(rem)
+            }
+        };
         let frame_id = match self.process.request_methods.top_frame_id.clone() {
             Some(fid) => fid,
             None => {
+                let rem = remaining_or_timeout()?;
                 let tree = self.cdp.send_with_timeout(
                     Some(&self.session_id),
                     "Page.getFrameTree",
                     json!({}),
-                    timeout,
+                    rem,
                 )?;
                 let Some(fid) = non_empty_url(tree["frameTree"]["frame"]["id"].as_str()) else {
                     return Err(CuError::internal("CDP Page.getFrameTree missing frame.id"));
@@ -1005,6 +1027,7 @@ impl HeadlessTab {
         let context_id = match self.process.request_methods.icon_world_for_frame(&frame_id) {
             Some(cid) => cid,
             None => {
+                let rem = remaining_or_timeout()?;
                 let world = self.cdp.send_with_timeout(
                     Some(&self.session_id),
                     "Page.createIsolatedWorld",
@@ -1012,7 +1035,7 @@ impl HeadlessTab {
                         "frameId": frame_id,
                         "worldName": DECLARED_ICONS_WORLD_NAME,
                     }),
-                    timeout,
+                    rem,
                 )?;
                 let Some(cid) = world.get("executionContextId").and_then(Value::as_i64) else {
                     return Err(CuError::internal(
@@ -1030,6 +1053,7 @@ impl HeadlessTab {
         } else {
             DECLARED_ICONS_JS
         };
+        let rem = remaining_or_timeout()?;
         let res = self.cdp.send_with_timeout(
             Some(&self.session_id),
             "Runtime.evaluate",
@@ -1039,7 +1063,7 @@ impl HeadlessTab {
                 "returnByValue": true,
                 "awaitPromise": false,
             }),
-            timeout,
+            rem,
         )?;
         if let Some(exc) = res.get("exceptionDetails") {
             let msg = exc["exception"]["description"]
@@ -1079,8 +1103,18 @@ impl HeadlessTab {
     /// per-document union keyed by `loader_id`. Any eval error or timeout marks the loader as
     /// unknown so collection fails closed instead of treating the failure as "no declared icon".
     fn snapshot_declared_icons_now(&mut self) {
+        self.snapshot_declared_icons_with_timeout(Duration::from_secs(2));
+    }
+
+    fn snapshot_declared_icons_with_timeout(&mut self, timeout: Duration) {
         let loader_id = self.process.request_methods.current_loader_id.clone();
-        match self.eval_declared_icons_isolated(Duration::from_secs(2)) {
+        if timeout.is_zero() {
+            self.process
+                .request_methods
+                .mark_declared_icons_unknown(loader_id.as_deref());
+            return;
+        }
+        match self.eval_declared_icons_isolated(timeout) {
             Ok(urls) => {
                 if let Some(lid) = loader_id {
                     self.process
@@ -1099,6 +1133,14 @@ impl HeadlessTab {
     fn drain_cdp(&mut self) {
         let events = self.cdp.drain_events(Duration::from_millis(20));
         self.ingest(events);
+    }
+
+    fn drain_cdp_until(&mut self, deadline: Instant) {
+        let poll = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(20));
+        let events = self.cdp.drain_events(poll);
+        self.ingest_with_deadline(events, Some(deadline));
     }
 
     fn shutdown(mut self) {
@@ -1160,6 +1202,15 @@ impl HeadlessChromiumBackend {
     }
 
     fn eval_in_tab(t: &mut HeadlessTab, expression: &str, await_promise: bool) -> Result<Value> {
+        Self::eval_in_tab_with_deadline(t, expression, await_promise, None)
+    }
+
+    fn eval_in_tab_with_deadline(
+        t: &mut HeadlessTab,
+        expression: &str,
+        await_promise: bool,
+        deadline: Option<Instant>,
+    ) -> Result<Value> {
         let res = t.cdp.send(
             Some(&t.session_id),
             "Runtime.evaluate",
@@ -1169,7 +1220,10 @@ impl HeadlessChromiumBackend {
                 "awaitPromise": await_promise,
             }),
         )?;
-        t.drain_cdp();
+        match deadline {
+            Some(d) => t.drain_cdp_until(d),
+            None => t.drain_cdp(),
+        }
         if let Some(exc) = res.get("exceptionDetails") {
             let msg = exc["exception"]["description"]
                 .as_str()
@@ -1183,7 +1237,7 @@ impl HeadlessChromiumBackend {
     fn wait_for_network_quiet(t: &mut HeadlessTab, deadline: Instant, quiet_window: Duration) {
         let mut quiet_since: Option<Instant> = None;
         loop {
-            t.drain_cdp();
+            t.drain_cdp_until(deadline);
             if t.in_flight.is_empty() {
                 let start = *quiet_since.get_or_insert_with(Instant::now);
                 if start.elapsed() >= quiet_window {
@@ -1192,10 +1246,11 @@ impl HeadlessChromiumBackend {
             } else {
                 quiet_since = None;
             }
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(25).min(remaining));
         }
     }
 
@@ -1208,8 +1263,8 @@ impl HeadlessChromiumBackend {
     fn wait_for_settle(t: &mut HeadlessTab, max_wait: Duration) {
         let deadline = Instant::now() + max_wait;
         Self::wait_for_network_quiet(t, deadline, Duration::from_millis(80));
-        let _ = Self::eval_in_tab(t, SETTLE_JS, true);
-        t.drain_cdp();
+        let _ = Self::eval_in_tab_with_deadline(t, SETTLE_JS, true, Some(deadline));
+        t.drain_cdp_until(deadline);
         if !t.in_flight.is_empty() && Instant::now() < deadline {
             Self::wait_for_network_quiet(t, deadline, Duration::from_millis(60));
         }

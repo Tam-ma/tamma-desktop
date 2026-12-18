@@ -103,7 +103,7 @@ impl Harness {
     /// Adds a real daemon-managed Git workspace and a source repository.
     pub fn with_git(mut self) -> (Harness, PathBuf) {
         let repo = self.base.join("repo");
-        copy_dir_recursive(template_git_repo(), &repo);
+        write_template_git_repo(&repo);
         let ws = tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(
             self.base.join("state").join("worktrees"),
         ))
@@ -245,40 +245,123 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-/// Builds a single 1-commit `main` repository once per test binary so `Harness::with_git` can copy
-/// its files in pure Rust instead of spawning 7 `git` processes per workflow setup.
-fn template_git_repo() -> &'static Path {
-    static TEMPLATE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    TEMPLATE
-        .get_or_init(|| {
-            let root = tempfile::TempDir::new().unwrap().keep();
-            let repo = root.join("repo");
-            std::fs::create_dir(&repo).unwrap();
-            git(&repo, &["init", "-q", "-b", "main"]);
-            // Files keep the bytes the test wrote, whatever the machine's core.autocrlf.
-            git(&repo, &["config", "core.autocrlf", "false"]);
-            git(&repo, &["config", "user.name", "Test"]);
-            git(&repo, &["config", "user.email", "test@example.invalid"]);
-            git(&repo, &["config", "commit.gpgsign", "false"]);
-            std::fs::write(repo.join("README.md"), "hello\n").unwrap();
-            git(&repo, &["add", "-A"]);
-            git(&repo, &["commit", "-q", "--no-verify", "-m", "init"]);
-            repo
-        })
-        .as_path()
+enum TemplateEntry {
+    Dir(PathBuf),
+    File {
+        rel: PathBuf,
+        bytes: Vec<u8>,
+        #[cfg(unix)]
+        executable: bool,
+    },
+    Symlink {
+        rel: PathBuf,
+        target: PathBuf,
+        #[cfg(windows)]
+        target_is_dir: bool,
+    },
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) {
-    std::fs::create_dir_all(dst).unwrap();
-    for entry in std::fs::read_dir(src).unwrap() {
+fn snapshot_dir_recursive(root: &Path, dir: &Path, out: &mut Vec<TemplateEntry>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
         let entry = entry.unwrap();
         let ty = entry.file_type().unwrap();
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        if ty.is_dir() {
-            copy_dir_recursive(&from, &to);
+        let path = entry.path();
+        let rel = path.strip_prefix(root).unwrap().to_path_buf();
+        if ty.is_symlink() {
+            let target = std::fs::read_link(&path).unwrap();
+            #[cfg(windows)]
+            let target_is_dir = std::fs::metadata(&path)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            out.push(TemplateEntry::Symlink {
+                rel,
+                target,
+                #[cfg(windows)]
+                target_is_dir,
+            });
+        } else if ty.is_dir() {
+            out.push(TemplateEntry::Dir(rel));
+            snapshot_dir_recursive(root, &path, out);
         } else {
-            std::fs::copy(&from, &to).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            #[cfg(unix)]
+            let executable = {
+                use std::os::unix::fs::PermissionsExt;
+                (entry.metadata().unwrap().permissions().mode() & 0o111) != 0
+            };
+            out.push(TemplateEntry::File {
+                rel,
+                bytes,
+                #[cfg(unix)]
+                executable,
+            });
+        }
+    }
+}
+
+/// Builds a single 1-commit `main` repository once per test binary, snapshots its contents
+/// (preserving symlinks without dereferencing) in memory, and drops the temporary directory
+/// immediately so zero template directories leak on disk.
+fn template_git_entries() -> &'static [TemplateEntry] {
+    static TEMPLATE: std::sync::OnceLock<Vec<TemplateEntry>> = std::sync::OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        let root = tempfile::TempDir::new().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        // Files keep the bytes the test wrote, whatever the machine's core.autocrlf.
+        git(&repo, &["config", "core.autocrlf", "false"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        git(&repo, &["config", "user.email", "test@example.invalid"]);
+        git(&repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "--no-verify", "-m", "init"]);
+        let mut entries = Vec::new();
+        snapshot_dir_recursive(&repo, &repo, &mut entries);
+        entries
+    })
+}
+
+fn write_template_git_repo(dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in template_git_entries() {
+        match entry {
+            TemplateEntry::Dir(rel) => {
+                std::fs::create_dir_all(dst.join(rel)).unwrap();
+            }
+            TemplateEntry::File {
+                rel,
+                bytes,
+                #[cfg(unix)]
+                executable,
+            } => {
+                let path = dst.join(rel);
+                std::fs::write(&path, bytes).unwrap();
+                #[cfg(unix)]
+                if *executable {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+                    perms.set_mode(perms.mode() | 0o111);
+                    std::fs::set_permissions(&path, perms).unwrap();
+                }
+            }
+            TemplateEntry::Symlink {
+                rel,
+                target,
+                #[cfg(windows)]
+                target_is_dir,
+            } => {
+                let path = dst.join(rel);
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(target, &path).unwrap();
+                #[cfg(windows)]
+                if *target_is_dir {
+                    std::os::windows::fs::symlink_dir(target, &path).unwrap();
+                } else {
+                    std::os::windows::fs::symlink_file(target, &path).unwrap();
+                }
+            }
         }
     }
 }

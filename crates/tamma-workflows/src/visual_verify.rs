@@ -2708,69 +2708,79 @@ fn collect_console_errors(
     const PAGE_LIMIT: usize = 100;
     const MAX_PAGES: usize = 20;
 
-    let mut new_entries: Vec<Value> = Vec::new();
-    for _ in 0..MAX_PAGES {
-        let Ok(page_val) = broker.console(
-            thread_id,
-            session_id,
-            tamma_computer_use::browser::broker::ConsoleFilter {
-                level: Some("error".to_owned()),
-                contains: None,
-                offset: Some(cursor.seen_console),
-                limit: Some(PAGE_LIMIT),
-            },
-        ) else {
-            break;
-        };
-        let Some(page) = page_val["entries"].as_array() else {
-            break;
-        };
-        let count = page.len();
-        cursor.seen_console = cursor.seen_console.saturating_add(count);
-        new_entries.extend(page.iter().cloned());
-        if count < PAGE_LIMIT {
-            break;
+    let read_console_pages = |cursor: &mut ConsoleErrorCursor, entries: &mut Vec<Value>| {
+        for _ in 0..MAX_PAGES {
+            let Ok(page_val) = broker.console(
+                thread_id,
+                session_id,
+                tamma_computer_use::browser::broker::ConsoleFilter {
+                    level: Some("error".to_owned()),
+                    contains: None,
+                    offset: Some(cursor.seen_console),
+                    limit: Some(PAGE_LIMIT),
+                },
+            ) else {
+                break;
+            };
+            let Some(page) = page_val["entries"].as_array() else {
+                break;
+            };
+            let count = page.len();
+            cursor.seen_console = cursor.seen_console.saturating_add(count);
+            entries.extend(page.iter().cloned());
+            if count < PAGE_LIMIT {
+                break;
+            }
         }
-    }
+    };
+
+    let read_network_pages = |cursor: &mut ConsoleErrorCursor,
+                              raw_network: &mut Vec<Value>,
+                              network_read_failed: &mut bool,
+                              reached_network_end: &mut bool| {
+        *reached_network_end = false;
+        for _ in 0..MAX_PAGES {
+            let Ok(page_val) = broker.network(
+                thread_id,
+                session_id,
+                tamma_computer_use::browser::broker::NetworkFilter {
+                    url_contains: None,
+                    min_status: Some(400),
+                    resource_type: None,
+                    offset: Some(cursor.seen_failed_network),
+                    limit: Some(PAGE_LIMIT),
+                },
+            ) else {
+                *network_read_failed = true;
+                break;
+            };
+            let Some(page) = page_val["entries"].as_array() else {
+                *network_read_failed = true;
+                break;
+            };
+            let count = page.len();
+            cursor.seen_failed_network = cursor.seen_failed_network.saturating_add(count);
+            raw_network.extend(page.iter().cloned());
+            if count < PAGE_LIMIT {
+                *reached_network_end = true;
+                break;
+            }
+        }
+    };
+
+    let mut new_entries: Vec<Value> = Vec::new();
+    read_console_pages(cursor, &mut new_entries);
 
     let was_network_unsynced = cursor.network_unsynced;
     let mut raw_network: Vec<Value> = Vec::new();
     let mut network_read_failed = false;
     let mut reached_network_end = false;
-    for _ in 0..MAX_PAGES {
-        let Ok(page_val) = broker.network(
-            thread_id,
-            session_id,
-            tamma_computer_use::browser::broker::NetworkFilter {
-                url_contains: None,
-                min_status: Some(400),
-                resource_type: None,
-                offset: Some(cursor.seen_failed_network),
-                limit: Some(PAGE_LIMIT),
-            },
-        ) else {
-            network_read_failed = true;
-            break;
-        };
-        let Some(page) = page_val["entries"].as_array() else {
-            network_read_failed = true;
-            break;
-        };
-        let count = page.len();
-        cursor.seen_failed_network = cursor.seen_failed_network.saturating_add(count);
-        raw_network.extend(page.iter().cloned());
-        if count < PAGE_LIMIT {
-            reached_network_end = true;
-            break;
-        }
-    }
-    if network_read_failed || !reached_network_end {
-        cursor.network_unsynced = true;
-        cursor.pending_404s.retain(|u| u.request_id.is_some());
-    } else if was_network_unsynced {
-        cursor.network_unsynced = false;
-        cursor.pending_404s.retain(|u| u.request_id.is_some());
-    }
+    read_network_pages(
+        cursor,
+        &mut raw_network,
+        &mut network_read_failed,
+        &mut reached_network_end,
+    );
 
     // If `broker.network()` observed failed HTTP responses (e.g. a 404) whose `request_id` was
     // not yet present in the earlier `broker.console()` read, drain console errors once more so a
@@ -2794,29 +2804,43 @@ fn collect_console_errors(
         }
     });
     if has_unmatched_failed_net {
-        for _ in 0..MAX_PAGES {
-            let Ok(page_val) = broker.console(
-                thread_id,
-                session_id,
-                tamma_computer_use::browser::broker::ConsoleFilter {
-                    level: Some("error".to_owned()),
-                    contains: None,
-                    offset: Some(cursor.seen_console),
-                    limit: Some(PAGE_LIMIT),
-                },
-            ) else {
-                break;
-            };
-            let Some(page) = page_val["entries"].as_array() else {
-                break;
-            };
-            let count = page.len();
-            cursor.seen_console = cursor.seen_console.saturating_add(count);
-            new_entries.extend(page.iter().cloned());
-            if count < PAGE_LIMIT {
-                break;
+        let before_second_console = new_entries.len();
+        read_console_pages(cursor, &mut new_entries);
+        // If that second console read picked up newly arrived entries (e.g. Chrome's automatic
+        // `/favicon.ico` 404 arriving during the second read) whose `request_id` is not yet in
+        // `raw_network` or `cursor.known_requests`, run one final bounded network read before
+        // deciding so a clean page is never falsely blocked by an unread network entry.
+        let needs_final_network = new_entries[before_second_console..].iter().any(|e| {
+            match e["request_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(rid) => {
+                    !cursor.known_requests.contains_key(rid)
+                        && !raw_network
+                            .iter()
+                            .any(|n| n["request_id"].as_str().map(str::trim) == Some(rid))
+                }
+                None => e["text"].as_str().is_some_and(is_network_console_message),
             }
+        });
+        if needs_final_network && !network_read_failed && reached_network_end {
+            read_network_pages(
+                cursor,
+                &mut raw_network,
+                &mut network_read_failed,
+                &mut reached_network_end,
+            );
         }
+    }
+
+    if network_read_failed || !reached_network_end {
+        cursor.network_unsynced = true;
+        cursor.pending_404s.retain(|u| u.request_id.is_some());
+    } else if was_network_unsynced {
+        cursor.network_unsynced = false;
+        cursor.pending_404s.retain(|u| u.request_id.is_some());
     }
 
     struct RawParsedNetwork {
@@ -6698,5 +6722,139 @@ mod rev580r6 {
                 "{findings:?}"
             );
         }
+    }
+
+    #[test]
+    fn second_console_read_reconciles_newly_arrived_favicon_with_final_network_read() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+        use tamma_computer_use::browser::backend::{
+            BackendCapabilities, BrowserBackend, ConsoleEntry, DeclaredIconsSnapshot, DocumentInfo,
+            NetworkEntry, TabTarget,
+        };
+        use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
+        use tamma_computer_use::{
+            memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig,
+        };
+
+        #[derive(Debug)]
+        struct ScriptedPollBackend {
+            inner: FakeBrowserBackend,
+            console_calls: Mutex<VecDeque<Vec<ConsoleEntry>>>,
+            network_calls: Mutex<VecDeque<Vec<NetworkEntry>>>,
+        }
+
+        impl BrowserBackend for ScriptedPollBackend {
+            fn kind(&self) -> BackendKind {
+                self.inner.kind()
+            }
+            fn capabilities(&self) -> BackendCapabilities {
+                self.inner.capabilities()
+            }
+            fn open_tab(&self, target: TabTarget<'_>) -> tamma_computer_use::Result<String> {
+                self.inner.open_tab(target)
+            }
+            fn close_tab(&self, tab: &str) {
+                self.inner.close_tab(tab)
+            }
+            fn document(&self, tab: &str) -> tamma_computer_use::Result<DocumentInfo> {
+                self.inner.document(tab)
+            }
+            fn navigate(&self, tab: &str, url: &str) -> tamma_computer_use::Result<DocumentInfo> {
+                self.inner.navigate(tab, url)
+            }
+            fn declared_icon_urls(
+                &self,
+                tab: &str,
+            ) -> tamma_computer_use::Result<DeclaredIconsSnapshot> {
+                self.inner.declared_icon_urls(tab)
+            }
+            fn console(&self, _tab: &str) -> tamma_computer_use::Result<Vec<ConsoleEntry>> {
+                let mut q = self.console_calls.lock().unwrap();
+                Ok(q.pop_front().unwrap_or_default())
+            }
+            fn network(&self, _tab: &str) -> tamma_computer_use::Result<Vec<NetworkEntry>> {
+                let mut q = self.network_calls.lock().unwrap();
+                Ok(q.pop_front().unwrap_or_default())
+            }
+        }
+
+        let fav_net = |id: &str| NetworkEntry {
+            method: "GET".into(),
+            url: "http://127.0.0.1:4173/favicon.ico".into(),
+            status: 404,
+            status_text: Some("Not Found".into()),
+            resource_type: "other".into(),
+            request_headers: Vec::new(),
+            request_id: Some(id.into()),
+            initiator_type: Some("other".into()),
+            loader_id: Some("loader-1".into()),
+        };
+        let fav_console = |id: &str| ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                .into(),
+            url: Some("http://127.0.0.1:4173/favicon.ico".into()),
+            request_id: Some(id.into()),
+        };
+
+        // Sequence reproduced by review:
+        // 1. First console read: empty.
+        // 2. First network read: sees an earlier unmatched failed request (`req-1`) -> triggers
+        //    the second console read.
+        // 3. Second console read: Chrome's automatic `/favicon.ico` 404 (`req-2`) has just arrived
+        //    on console while its network entry was not yet present in read #2.
+        // 4. Final bounded network read: returns `[req-1, req-2]`, proving `req-2` is an automatic
+        //    favicon probe on a clean page -> 0 blocking findings.
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        fake.set_loader_id(Some("loader-1".into()));
+        fake.set_declared_icon_urls(vec![]);
+        let scripted = Arc::new(ScriptedPollBackend {
+            inner: fake,
+            console_calls: Mutex::new(VecDeque::from([vec![], vec![fav_console("fav-2")]])),
+            network_calls: Mutex::new(VecDeque::from([
+                vec![fav_net("fav-1")],
+                vec![fav_net("fav-1"), fav_net("fav-2")],
+            ])),
+        });
+        let mut cfg = RuntimeConfig::new(tmp.path().join("native-second-read-fav"));
+        let mut backends = Backends::platform_default();
+        backends.browser = vec![scripted.clone()];
+        cfg.backends = backends;
+        cfg.clock = Arc::new(ManualClock::new(0));
+        let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+        let session = rt
+            .browser
+            .open_headless_session("t-second-read", Some("http://127.0.0.1:4173/".into()))
+            .unwrap();
+
+        let mut cursor = ConsoleErrorCursor::default();
+        let mut findings = Vec::new();
+        let added = collect_console_errors(
+            &rt.browser,
+            "t-second-read",
+            &session.session_id,
+            "initial",
+            &mut cursor,
+            &mut findings,
+        );
+        assert_eq!(
+            added, 0,
+            "automatic /favicon.ico 404 arriving during second console read must be reconciled via final network read: {findings:?}"
+        );
+        assert!(
+            findings.is_empty(),
+            "expected clean page with 0 findings: {findings:?}"
+        );
+        assert!(
+            cursor.pending_404s.is_empty(),
+            "reconciled automatic favicon probe must not remain pending (len={})",
+            cursor.pending_404s.len()
+        );
+        assert!(
+            scripted.network_calls.lock().unwrap().is_empty(),
+            "final bounded network read must have been performed"
+        );
     }
 }
