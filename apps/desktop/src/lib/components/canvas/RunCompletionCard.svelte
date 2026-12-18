@@ -34,6 +34,7 @@
     localizedNextStepLabel,
     notFinishedReason,
   } from "../../workflows/completion";
+  import { plainCompletionSummary } from "../../workflows/not-done";
   import { missingToolFromMessage } from "../../tools/install-links";
   import Icon from "../primitives/Icon.svelte";
   import MergeCommand from "./MergeCommand.svelte";
@@ -43,13 +44,17 @@
   import ToolInstallHelp from "../tools/ToolInstallHelp.svelte";
 
   let {
-    completion,
+    completion: source,
     onNextStep = undefined,
   }: {
     completion: RunCompletionItem;
     onNextStep?: (step: CompletionNextStep) => void | Promise<void>;
   } = $props();
 
+  const completion = $derived({
+    ...source,
+    summary: plainCompletionSummary(source.summary, source.checks),
+  });
   const allDone = $derived(isCompletionAllDone(completion));
   const doneWithOutsideChecks = $derived(isCompletionDoneWithOutsideChecks(completion));
   const ready = $derived(completionReadyToMerge(completion));
