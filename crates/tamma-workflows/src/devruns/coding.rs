@@ -2769,14 +2769,14 @@ impl State {
         else {
             return String::new();
         };
-        let mut b = format!("# Coding: {}\n\nUse the {role} `{action}` prompt. {}\n\nUse the project's own tools and commands (its test runner, logger, tracer, build and linter); this step says what must be true, not which tool to use.\n\n", self.stage, self.goal());
+        let mut b = format!("# Coding: {}\n\nUse the {role} `{action}` prompt. {}\n\nUse the project's own tools and commands (its test runner, logger, tracer, build and linter); this step says what must be true, not which tool to use. Batch independent file reads and edits into parallel tool calls in a single turn rather than emitting one small edit per turn.\n\n", self.stage, self.goal());
         let checks = required_checks_for_mode(
             &self.stage,
             self.single_session,
             self.direct_fix_reason.is_some(),
         );
         if !checks.is_empty() {
-            b.push_str("## Checklist\n\nReport each item in coding.checks as {\"id\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\"}. Evidence is the commands you ran and a short summary of their output; for n/a it is the reason. A receipt without evidence is sent back.\n\n");
+            b.push_str("## Checklist\n\nReport each item in coding.checks as {\"id\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\"}. Keep each `evidence` value to one concise sentence (~1 line naming the exact command, file, or test result; for n/a, the brief reason) rather than multi-sentence prose. A receipt without evidence is sent back.\n\n");
             if checks.iter().any(|id| na_needs_check(id)) {
                 b.push_str(NA_RULE);
                 b.push_str("\n\n");
@@ -5573,6 +5573,19 @@ mod tests {
                 && crate::role_prompts::IMPLEMENT_TDD_PROMPT
                     .contains("repeated multi-iteration test soak loops"),
             "IMPLEMENT_TDD_PROMPT should keep final document compact and avoid redundant soak loops"
+        );
+    }
+
+    #[test]
+    fn coding_brief_requests_concise_checklist_evidence_and_batched_edits() {
+        let brief = State::initial_session(&[], 0).brief();
+        assert!(
+            brief.contains("one concise sentence"),
+            "brief should ask for one-line checklist evidence: {brief}"
+        );
+        assert!(
+            brief.contains("Batch independent file reads and edits into parallel tool calls"),
+            "brief should encourage batching independent reads and edits: {brief}"
         );
     }
 }

@@ -1686,7 +1686,10 @@ fn preview_route_switch(
         }
     });
     let mut matching = candidates.iter().filter(|d| {
-        d.instance_id.eq_ignore_ascii_case(target) && requested_model.is_none_or(|m| m == d.model)
+        d.instance_id.eq_ignore_ascii_case(target)
+            && requested_model.is_none_or(|m| {
+                m == d.model || instance.effective_model(&d.model).is_some_and(|em| em == m)
+            })
     });
     if let Some(first) = matching.next() {
         let mut entries = std::iter::once(first).chain(matching);
@@ -8431,9 +8434,18 @@ impl ProviderHub {
                         .filter(|r| !r.one_turn)
                         .and_then(|r| r.current.as_ref())
                 })
-                .map(|selection| ModelPin {
-                    instance_id: selection.instance_id.clone(),
-                    model: selection.model.clone(),
+                .map(|selection| {
+                    let model = inner
+                        .state
+                        .registry
+                        .get(&selection.instance_id)
+                        .and_then(|inst| inst.effective_model(&selection.model))
+                        .unwrap_or(&selection.model)
+                        .to_owned();
+                    ModelPin {
+                        instance_id: selection.instance_id.clone(),
+                        model,
+                    }
                 })
         } else {
             None
@@ -9240,10 +9252,14 @@ impl ProviderHub {
                 }
                 let local_server = self.local_test_server_enabled();
                 let tools_enabled = spec.allowed_tools.as_deref() != Some(&[]);
+                let launched_model = inst
+                    .effective_model(&selection.model)
+                    .unwrap_or(&selection.model)
+                    .to_owned();
                 let request = TurnRequest {
                     workflow_id: spec.workflow_id.clone(),
                     attempt_id: fence.attempt_id.clone(),
-                    model: selection.model.clone(),
+                    model: launched_model,
                     input: turn_request_input(
                         cwd.as_deref(),
                         tools_enabled,
@@ -10347,10 +10363,13 @@ impl ProviderHub {
                 // The next model or account takes the work; this account is not offered the
                 // model again for a while (not this turn, not the next ones).
                 ErrorKind::ModelUnavailable => {
+                    let unavailable_key = inst
+                        .effective_model(&d.selection.model)
+                        .unwrap_or(&d.selection.model);
                     inner
                         .state
                         .usage_mut(&inst)
-                        .record_model_unavailable(&d.selection.model, now);
+                        .record_model_unavailable(unavailable_key, now);
                     budget_excluded.insert(entry_key(&inst, &d.selection.model));
                     true
                 }
