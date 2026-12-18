@@ -82,7 +82,9 @@ export function plainNotDoneTitle(title: string, checks?: readonly string[]): st
   const stalled = trimmed.endsWith(STALLED);
   const ids = stalled ? trimmed.slice(0, -STALLED.length) : trimmed;
   const match = NOT_DONE.exec(ids);
-  if (!match || match[0] !== ids || (checks && match[1] !== checks.join(", "))) return title;
+  // With the subject's failed_checks known, the heading must name exactly those checks (a
+  // missing request can look like a check id). Without them, label the generated heading.
+  if (!match || match[0] !== ids || (checks?.length && match[1] !== checks.join(", "))) return title;
   return checksTitle(match[1]!, stalled);
 }
 

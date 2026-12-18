@@ -921,11 +921,16 @@ function formatDocumentAcceptanceTitle(subject: string, version: number): string
  */
 export function plainDecisionTitle(
   title: string,
-  context?: { documentType?: string | null; documentBody?: Record<string, unknown> | null; notDoneChecks?: readonly string[] } | null,
+  context?: {
+    documentType?: string | null;
+    documentBody?: Record<string, unknown> | null;
+    notDone?: boolean;
+    notDoneChecks?: readonly string[];
+  } | null,
 ): string {
   const trimmed = title.trim();
   if (!trimmed) return title;
-  if (context?.notDoneChecks) return plainNotDoneTitle(trimmed, context.notDoneChecks);
+  if (context?.notDoneChecks || context?.notDone) return plainNotDoneTitle(trimmed, context.notDoneChecks);
   const escalation = escalationTitle(trimmed);
   if (escalation !== trimmed) return escalation;
 

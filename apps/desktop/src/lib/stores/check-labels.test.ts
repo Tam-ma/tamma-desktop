@@ -134,3 +134,10 @@ it("names an unknown failure in the heading and the matching generated reason", 
   expect(container).not.toHaveTextContent("future_check");
   expect(container).toHaveTextContent("Another check: No evidence.");
 });
+
+it("labels a not-done heading when its failed checks are unknown or empty, but keeps a request named like a check", async () => {
+  const { plainNotDoneTitle } = await import("../workflows/not-done");
+  expect(plainNotDoneTitle("Not done: ask_completed")).toContain("Your requests");
+  expect(plainNotDoneTitle("Not done: ask_completed", [])).toContain("Your requests");
+  expect(plainNotDoneTitle("Not done: publish_changelog", ["ask_completed"])).toBe("Not done: publish_changelog");
+});
