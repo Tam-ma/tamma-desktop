@@ -8018,7 +8018,17 @@ mod tests {
         std::fs::write(r.repo.join("app.js"), "console.log('broken ui');\n").unwrap();
         git.cmd(&r.repo).args(["add", "-A"]).run().unwrap();
         git.cmd(&r.repo)
-            .args(["commit", "-m", "ui change"])
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "ui change",
+            ])
             .run()
             .unwrap();
         let head = git.head(&r.repo).unwrap().unwrap();
