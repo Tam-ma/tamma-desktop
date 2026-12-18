@@ -1,7 +1,18 @@
-import { expect, it } from "vitest";
+import { cleanup, render } from "@testing-library/svelte";
+import { tick } from "svelte";
+import { afterEach, expect, it } from "vitest";
+import OrcRow from "../components/canvas/OrcRow.svelte";
+import { i18n } from "../i18n/i18n.svelte";
+
 import type { StoredEvent } from "../ipc/types";
 import { applyStoredEvents } from "./projection";
 import { initialDaemonState } from "./reducer";
+
+afterEach(() => {
+  cleanup();
+  i18n.setLocale("en");
+  i18n.setExperimental([]);
+});
 
 function event(seq: number, type: string, payload: Record<string, unknown>): StoredEvent {
   return {
@@ -19,11 +30,11 @@ it("names failed checks in automatic repair notices without rewriting a person's
     event(3, "ORC.MESSAGE.APPENDED", { kind: "chat", text }),
     event(4, "ORC.MESSAGE.APPENDED", { kind: "run.fixing", text: text.replace(", tests_on_head, future_check", "") }),
   ], false, []);
-  expect(state.threads["p"]).toMatchObject([
-    { text: expect.stringContaining("Your requests · Tests on the branch · Another check") },
-    { text }, { text },
-    { text: "These checks failed before merging: Your requests. Nothing was merged. Tamma is trying one fix and will check again." },
-  ]);
+  const rows = state.threads["p"]!.map((item) => render(OrcRow, { item }).container);
+  expect(rows[0]).toHaveTextContent("Your requests · Tests on the branch · Another check");
+  expect(rows[1]).toHaveTextContent(text);
+  expect(rows[2]).toHaveTextContent(text);
+  expect(rows[3]).toHaveTextContent("These checks failed before merging: Your requests. Nothing was merged. Tamma is trying one fix and will check again.");
 });
 
 it("names overridden and skipped checks while retaining the identifiers used to determine completion", () => {
@@ -34,10 +45,11 @@ it("names overridden and skipped checks while retaining the identifiers used to 
   })], false, []);
   const item = state.completions["w"]!;
   expect(item.overriddenChecks).toEqual(["ask_completed"]);
-  expect(item.summary).toContain("Your requests");
-  expect(item.summary).toContain("Exact text tested · Branch pushed");
-  expect(item.summary).toMatch(/ — Outside checks not run here: Slack$/);
-  expect(item.summary).not.toContain("_");
+  const summary = render(OrcRow, { item }).container.textContent!;
+  expect(summary).toContain("Your requests");
+  expect(summary).toContain("Exact text tested · Branch pushed");
+  expect(summary).toContain(" — Outside checks not run here: Slack");
+  expect(summary).not.toContain("_");
 });
 
 it("labels failed checks in not-done completion summaries and leaves named requested work intact", () => {
@@ -47,6 +59,37 @@ it("labels failed checks in not-done completion summaries and leaves named reque
     event(1, "WORKFLOW.COMPLETION.CHECKED", { ...payload, workflow_id: "a", summary: "Not done: ask_completed" }),
     event(2, "WORKFLOW.COMPLETION.CHECKED", { ...payload, workflow_id: "b", summary: "Not done: publish_changelog" }),
   ], false, []);
-  expect(state.completions["a"]!.summary).toBe("Not done: Your requests");
-  expect(state.completions["b"]!.summary).toBe("Not done: publish_changelog");
+  expect(render(OrcRow, { item: state.completions["a"]! }).container).toHaveTextContent("Not done: Your requests");
+  expect(render(OrcRow, { item: state.completions["b"]! }).container).toHaveTextContent("Not done: publish_changelog");
+});
+
+it("updates the mounted repair notice and completion when the locale changes without replay", async () => {
+  i18n.setExperimental(["arabic"]);
+  const state = initialDaemonState();
+  applyStoredEvents(state, [
+    event(1, "ORC.MESSAGE.APPENDED", {
+      kind: "run.fixing", text: "Checks failed before merge: ask_completed. Nothing was merged; Tamma is fixing them once by itself, then checks again.",
+    }),
+    event(2, "WORKFLOW.COMPLETION.CHECKED", {
+      workflow_id: "w", verdict: "not_finished", checks: [{ id: "ask_completed", ok: false }],
+      summary: "Not done: ask_completed",
+    }),
+    event(3, "WORKFLOW.COMPLETION.CHECKED", {
+      workflow_id: "accepted", verdict: "all_done", overridden_checks: ["ask_completed"],
+      summary: "Merged (accepted as is despite ask_completed; unverified skipped checks: exact_strings)",
+    }),
+  ], false, []);
+  const rows = state.threads["p"]!.map((item) => render(OrcRow, { item }).container);
+  expect(rows).toHaveLength(3);
+  for (const row of rows) expect(row).toHaveTextContent("Your requests");
+  i18n.setLocale("ar");
+  await tick();
+  expect(rows[2]).toHaveTextContent("اختبار النص الحرفي");
+  for (const row of rows) {
+    expect(row).toHaveTextContent("طلباتك");
+    expect(row).not.toHaveTextContent("Your requests");
+  }
+  i18n.setLocale("en");
+  await tick();
+  for (const row of rows) expect(row).toHaveTextContent("Your requests");
 });

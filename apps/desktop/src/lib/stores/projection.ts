@@ -12,7 +12,7 @@ import { guidanceFor } from "../brain/tamma-ai";
 import { en, type MessageKey } from "../i18n/catalog.en";
 import { i18n } from "../i18n/i18n.svelte";
 import { formatStatusLabel } from "../workflows/completion";
-import { plainCompletionSummary, plainNotDoneSummary, plainNotDoneTitle, plainRepairNotice } from "../workflows/not-done";
+import { plainNotDoneSummary, plainNotDoneTitle } from "../workflows/not-done";
 import { clarificationQuestions } from "../lawh/clarification";
 import { isOpaqueId } from "../lawh/document-view";
 import { escalationTitle, readEscalation } from "../lawh/escalation";
@@ -1460,7 +1460,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         ...(brainRunId ? { brainRunId } : {}),
         role: orc ? "orc" : "user",
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),
-        text: health ?? (orc && p["kind"] === "run.fixing" ? plainRepairNotice(text) : text),
+        ...(orc && p["kind"] === "run.fixing" && !health ? { repairNotice: true } : {}),
+        text: health ?? text,
         at: at(ev),
         streaming: false,
       });
@@ -2688,7 +2689,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         askedItems,
         missingItems,
         ...(cannotCheckHere.length ? { cannotCheckHere } : {}),
-        summary: plainCompletionSummary(summary, checks),
+        summary,
         nextStep,
         readyToMerge,
         ...(overriddenChecks.length ? { overriddenChecks } : {}),

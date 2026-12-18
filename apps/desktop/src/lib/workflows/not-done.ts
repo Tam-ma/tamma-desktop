@@ -90,12 +90,18 @@ export function plainNotDoneTitle(title: string): string {
  * and the "<id>: <reason>" line of each failing check.
  */
 export function plainNotDoneSummary(summary: string): string {
-  return summary
-    .split("\n")
+  // Only the generated failure list identifies reason lines. A person's own
+  // notes can also start with an identifier followed by a colon.
+  const lines = summary.split("\n");
+  const failed = new Set(NOT_DONE.exec(lines[0] ?? "")?.[1]?.split(", "));
+  // For a sole missing request the generated heading can name the requested
+  // work itself, while the reason still starts with ask_completed.
+  if (summary.startsWith("Not done: ") && !failed.size) failed.add("ask_completed");
+  return lines
     .map((line, i) => {
       if (i === 0) return line.replace(NOT_DONE, (_, ids: string) => checksTitle(ids, false));
       const prefix = /^([a-z][a-z0-9_]*): /.exec(line);
-      return prefix && Object.hasOwn(CHECK_LABELS, prefix[1]!)
+      return prefix && failed.has(prefix[1]!)
         ? `${notDoneCheckLabel(prefix[1]!)}: ${line.slice(prefix[0].length)}`
         : line;
     })

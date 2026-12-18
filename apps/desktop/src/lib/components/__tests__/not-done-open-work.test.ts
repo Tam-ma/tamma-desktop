@@ -192,6 +192,16 @@ describe("the not-done card names its open work", () => {
 });
 
 describe("not-done wording", () => {
+  it("labels unknown generated reasons and preserves unrelated prose", () => {
+    expect(plainNotDoneSummary(
+      "Not done: future_check, ask_completed. Fix the failing checks.\nfuture_check: No evidence.\nask_completed: Still open.\nnote: future_check is an example.",
+    )).toBe("Not done: Another check · Your requests. Fix the failing checks.\nAnother check: No evidence.\nYour requests: Still open.\nnote: future_check is an example.");
+    expect(plainNotDoneSummary("Not done: Add the export button.\nask_completed: Still open.")).toBe(
+      "Not done: Add the export button.\nYour requests: Still open.",
+    );
+    expect(plainNotDoneSummary("Example\nfuture_check: keep this")).toBe("Example\nfuture_check: keep this");
+  });
+
   it("maps every check id to a plain name, and an unknown one to Another check", () => {
     for (const id of ["end_state", "tasks", "review", "tests_on_base", "tests_on_head", "landed", "nothing_waiting",
       "ask_completed", "visual_verify", "tests_kept", "test_count", "acceptance", "exact_strings", "run_command", "decision_gate",

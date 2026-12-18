@@ -216,6 +216,8 @@ export interface MessageItem {
   /** The Tamma AI run whose question this note announces (`tamma_ai.waiting`): the thread
    *  shows that run's open questions under the note, answerable in place. */
   brainRunId?: string | null;
+  /** Generated run.fixing notice. Keep the source text for locale changes. */
+  repairNotice?: boolean;
   id: string;
   role: "user" | "orc" | "system";
   author: string;
