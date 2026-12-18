@@ -4,6 +4,12 @@
 //! * `tracker.issue.read` — title, body, labels, comments and linked pull requests.
 //! * `tracker.issue.update` — state, labels, a comment and a pull request link, through the
 //!   governed mutation protocol (idempotent by `command_id`).
+//! * `tracker.issue.create` — a new GitHub issue with a title, a body and labels, through the
+//!   same governed mutation protocol. Title and body are scrubbed of credentials, personal
+//!   details and local paths first.
+//! * `tracker.issue.find_marked` — the open GitHub issue with a label that this account filed
+//!   and whose body carries a hidden marker (`<!-- tamma:… -->`), read page by page. How a
+//!   filing is reused: someone else's issue with the same title or marker never matches.
 //! * `tracker.issue.search` — issues (or open security alerts) matching a small query, for
 //!   alert watchers and for finding work. Returns keys, titles, labels and update times (and
 //!   an alert's severity), never body text.
@@ -72,6 +78,27 @@ struct IssueUpdateParams {
     confirmed: bool,
 }
 
+/// Longest issue title and body Tamma may file.
+const MAX_TITLE: usize = 256;
+const MAX_BODY: usize = 64 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct IssueCreateParams {
+    #[serde(flatten)]
+    sel: Sel,
+    /// GitHub `owner/name`.
+    repo: String,
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    labels: Vec<String>,
+    #[serde(default)]
+    command_id: Option<String>,
+    #[serde(default)]
+    confirmed: bool,
+}
+
 #[derive(Debug, Deserialize)]
 struct IssueSearchParams {
     #[serde(flatten)]
@@ -89,6 +116,28 @@ struct IssueSearchParams {
     /// Linear: limit to this team id.
     #[serde(default)]
     team_id: Option<String>,
+}
+
+/// `tracker.issue.find_marked`: one repository, one label and the marker.
+#[derive(Debug, Deserialize)]
+struct IssueFindMarkedParams {
+    #[serde(flatten)]
+    sel: Sel,
+    repo: String,
+    label: String,
+    marker: String,
+}
+
+/// The most pages of 100 open issues `tracker.issue.find_marked` reads.
+const MAX_MARKED_PAGES: u32 = 50;
+
+/// A marker is one hidden HTML comment of Tamma's: `<!-- tamma:… -->` on one line.
+fn valid_marker(marker: &str) -> bool {
+    marker.len() <= 200
+        && marker.starts_with("<!-- tamma:")
+        && marker.ends_with(" -->")
+        && !marker["<!-- tamma:".len()..marker.len() - " -->".len()].contains("--")
+        && !marker.chars().any(char::is_control)
 }
 
 /// `tracker.github.repo_id`: a repository named `owner/name`, read with the project's
@@ -382,7 +431,7 @@ impl Connectors {
         }
         let account = self.resolve(&p.sel, "forge")?;
         require_github(&account)?;
-        account.require_writable("pull_requests")?;
+        account.require_writable("issues")?;
         let target = format!("issue:{}:{repo}#{number}", account.account_id);
         let acct = account.account_id.clone();
         self.mutate(
@@ -453,6 +502,79 @@ impl Connectors {
                     ev(
                         "TRACKER.MUTATION.SETTLED",
                         json!({"account_id": acct, "tracker": "github", "operation": "issue.update",
+                               "entity_id": entity, "scope": repo, "status": "settled"}),
+                    )
+                    .tag("accountId", &acct)
+                    .emit(tx)
+                });
+                Ok((response, commit))
+            },
+        )
+    }
+
+    /// `tracker.issue.create`: files a GitHub issue. Idempotent by `command_id`: a retry
+    /// replays the first answer instead of filing a second issue.
+    pub(super) fn issue_create(&self, raw: Value, principal: &str) -> Result<Value> {
+        let raw_params = raw.clone();
+        let p: IssueCreateParams = parse(raw)?;
+        validate_repo(&p.repo)?;
+        // What other people read: no credential, home folder, local path or personal detail,
+        // whatever the caller sent.
+        let title = tamma_core::redact::scrub_for_posting(p.title.trim());
+        let body = tamma_core::redact::scrub_for_posting(&p.body);
+        if title.is_empty()
+            || title.chars().count() > MAX_TITLE
+            || title.chars().any(char::is_control)
+        {
+            return Err(ConnectorError::invalid(format!(
+                "an issue title is 1 to {MAX_TITLE} characters on one line"
+            )));
+        }
+        if body.len() > MAX_BODY {
+            return Err(ConnectorError::invalid(format!(
+                "an issue body is limited to {MAX_BODY} bytes"
+            )));
+        }
+        let labels = clean_labels(&p.labels)?;
+        let account = self.resolve(&p.sel, "forge")?;
+        require_github(&account)?;
+        account.require_writable("issues")?;
+        let repo = p.repo.clone();
+        let target = format!("issue:{}:{repo}#new", account.account_id);
+        let acct = account.account_id.clone();
+        self.mutate(
+            Mutation {
+                scope: "tracker.issue.create",
+                principal,
+                command_id: p.command_id.clone(),
+                params: &raw_params,
+                action_key: "effect:git.issue.create",
+                confirmed: p.confirmed,
+                account: &account,
+                target,
+                metadata: None,
+            },
+            || {
+                let mut request = json!({"title": title, "body": body});
+                if !labels.is_empty() {
+                    request["labels"] = json!(labels);
+                }
+                let created = self.with_api(&account, None, |api| {
+                    api.json("POST", &format!("/repos/{repo}/issues"), Some(&request))
+                })?;
+                let number = created["number"].as_u64().unwrap_or(0);
+                if number == 0 {
+                    return Err(ConnectorError::invalid(
+                        "GitHub did not return the new issue",
+                    ));
+                }
+                let response = json!({"reference": format!("{repo}#{number}"), "number": number,
+                                      "url": s(&created, "html_url"), "created": true});
+                let entity = format!("{repo}#{number}");
+                let commit: Commit = Box::new(move |tx| {
+                    ev(
+                        "TRACKER.MUTATION.SETTLED",
+                        json!({"account_id": acct, "tracker": "github", "operation": "issue.create",
                                "entity_id": entity, "scope": repo, "status": "settled"}),
                     )
                     .tag("accountId", &acct)
@@ -553,6 +675,55 @@ impl Connectors {
         }
     }
 
+    pub(super) fn issue_find_marked(&self, raw: Value) -> Result<Value> {
+        let p: IssueFindMarkedParams = parse(raw)?;
+        validate_repo(&p.repo)?;
+        let labels = clean_labels(std::slice::from_ref(&p.label))?;
+        if labels.len() != 1 || !valid_marker(&p.marker) {
+            return Err(ConnectorError::invalid(
+                "one label and a `<!-- tamma:… -->` marker are required",
+            ));
+        }
+        let account = self.resolve(&p.sel, "forge")?;
+        require_github(&account)?;
+        // The account the token signs in as: only its own issues are reused.
+        let own = account.principal_login.trim().to_owned();
+        if own.is_empty() {
+            return Err(ConnectorError::invalid(
+                "this GitHub account has no sign-in name to match issues against",
+            ));
+        }
+        let repo = p.repo.clone();
+        let base = format!(
+            "/repos/{repo}/issues?state=open&creator={}&labels={}&sort=created&direction=asc&per_page=100",
+            encode_segment(&own),
+            encode_segment(&labels[0]),
+        );
+        for page in 1..=MAX_MARKED_PAGES {
+            let path = format!("{base}&page={page}");
+            let v = self.with_api(&account, None, |api| api.json("GET", &path, None))?;
+            let items = v.as_array().cloned().unwrap_or_default();
+            let found = items.iter().find(|i| {
+                !i["pull_request"].is_object()
+                    && i["state"].as_str() == Some("open")
+                    && i["user"]["login"]
+                        .as_str()
+                        .is_some_and(|l| l.eq_ignore_ascii_case(&own))
+                    && gh_labels(i).iter().any(|l| l == &labels[0])
+                    && i["body"].as_str().is_some_and(|b| b.contains(&p.marker))
+            });
+            if let Some(i) = found {
+                let number = i["number"].as_u64().unwrap_or(0);
+                return Ok(json!({"found": {"number": number,
+                    "reference": format!("{repo}#{number}"), "url": s(i, "html_url")}}));
+            }
+            if items.len() < 100 {
+                break;
+            }
+        }
+        Ok(json!({"found": null}))
+    }
+
     pub(super) fn issue_search(&self, raw: Value) -> Result<Value> {
         let p: IssueSearchParams = parse(raw)?;
         let labels = clean_labels(&p.labels)?;
@@ -589,7 +760,7 @@ impl Connectors {
                             .unwrap_or(0)
                             .saturating_sub(sub["completed"].as_u64().unwrap_or(0));
                         json!({"key": format!("#{}", i["number"].as_u64().unwrap_or(0)),
-                               "title": s(i, "title"),
+                               "title": s(i, "title"), "url": s(i, "html_url"),
                                "updated_at": s(i, "updated_at"), "labels": gh_labels(i),
                                "milestone": i["milestone"]["title"].as_str(),
                                "open_children": open_children})

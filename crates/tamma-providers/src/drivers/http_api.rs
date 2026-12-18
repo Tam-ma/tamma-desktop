@@ -1154,7 +1154,7 @@ struct Acc {
     cost: Option<i64>,
     done: bool,
     reported: crate::driver::UsageReported,
-    model: Option<String>,
+    models: crate::driver::TurnModelTracker,
     /// Tool calls the model asked for, by their place in the reply.
     calls: std::collections::BTreeMap<u64, ToolCall>,
 }
@@ -1224,16 +1224,41 @@ impl Acc {
     }
 
     /// OpenAI-style usage, normalized to disjoint buckets: cached prompt tokens are split out of
-    /// `input_tokens` and reasoning tokens out of `output_tokens` (each is billed once).
-    fn openai_usage(&mut self, input: u64, cached: u64, output: u64, reasoning: u64) {
-        // OpenAI-style APIs bill no separate cache writes.
-        self.reported = crate::driver::UsageReported {
-            input: true,
-            output: true,
-            cache_read: true,
-            cache_write: false,
-        };
-        self.usage = TokenUsage::from_inclusive(input, cached, output, reasoning, 0);
+    /// `input_tokens` and reasoning tokens out of `output_tokens` (each is billed once). Only
+    /// buckets present on the frame are updated so cost-only or partial frames never wipe
+    /// previously reported tokens.
+    fn openai_usage(
+        &mut self,
+        input: Option<u64>,
+        cached: Option<u64>,
+        output: Option<u64>,
+        reasoning: Option<u64>,
+    ) {
+        if input.is_some() || cached.is_some() {
+            let cached_val = cached.unwrap_or(self.usage.cached_input_tokens);
+            let inclusive_in = input.unwrap_or_else(|| {
+                self.usage
+                    .input_tokens
+                    .saturating_add(self.usage.cached_input_tokens)
+            });
+            let normalized = TokenUsage::from_inclusive(inclusive_in, cached_val, 0, 0, 0);
+            self.usage.input_tokens = normalized.input_tokens;
+            self.usage.cached_input_tokens = normalized.cached_input_tokens;
+            self.reported.input = true;
+            self.reported.cache_read = true;
+        }
+        if output.is_some() || reasoning.is_some() {
+            let reasoning_val = reasoning.unwrap_or(self.usage.reasoning_tokens);
+            let inclusive_out = output.unwrap_or_else(|| {
+                self.usage
+                    .output_tokens
+                    .saturating_add(self.usage.reasoning_tokens)
+            });
+            let normalized = TokenUsage::from_inclusive(0, 0, inclusive_out, reasoning_val, 0);
+            self.usage.output_tokens = normalized.output_tokens;
+            self.usage.reasoning_tokens = normalized.reasoning_tokens;
+            self.reported.output = true;
+        }
     }
 }
 
@@ -1297,11 +1322,34 @@ fn decode_anthropic(
 fn responses_usage(acc: &mut Acc, response: &Value) {
     if let Some(u) = response.get("usage").filter(|u| u.is_object()) {
         acc.openai_usage(
-            u64_at(u, "/input_tokens").unwrap_or(0),
-            u64_at(u, "/input_tokens_details/cached_tokens").unwrap_or(0),
-            u64_at(u, "/output_tokens").unwrap_or(0),
-            u64_at(u, "/output_tokens_details/reasoning_tokens").unwrap_or(0),
+            u64_at(u, "/input_tokens"),
+            u64_at(u, "/input_tokens_details/cached_tokens"),
+            u64_at(u, "/output_tokens"),
+            u64_at(u, "/output_tokens_details/reasoning_tokens"),
         );
+        if let Some(c) = usd_to_micros(u.get("cost")) {
+            acc.cost = Some(c);
+        }
+    }
+    if let Some(c) = usd_to_micros(response.get("cost")) {
+        acc.cost = Some(c);
+    }
+}
+
+fn chat_usage(acc: &mut Acc, v: &Value) {
+    if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+        acc.openai_usage(
+            u64_at(u, "/prompt_tokens"),
+            u64_at(u, "/prompt_tokens_details/cached_tokens"),
+            u64_at(u, "/completion_tokens"),
+            u64_at(u, "/completion_tokens_details/reasoning_tokens"),
+        );
+        if let Some(c) = usd_to_micros(u.get("cost")) {
+            acc.cost = Some(c);
+        }
+    }
+    if let Some(c) = usd_to_micros(v.get("cost")) {
+        acc.cost = Some(c);
     }
 }
 
@@ -1361,13 +1409,21 @@ fn decode_responses(
             acc.done = true;
         }
         "response.failed" => {
-            let err = v.pointer("/response/error").unwrap_or(&Value::Null);
+            let response = v.get("response").unwrap_or(&Value::Null);
+            acc.id(str_at(response, "/id"));
+            responses_usage(acc, response);
+            responses_usage(acc, v);
+            let err = response.get("error").unwrap_or(&Value::Null);
             return Err(classify_stream_error(
                 str_at(err, "/code").unwrap_or_default(),
                 str_at(err, "/message").unwrap_or("the response failed"),
             ));
         }
         "error" => {
+            if let Some(response) = v.get("response") {
+                responses_usage(acc, response);
+            }
+            responses_usage(acc, v);
             let err = v.get("error").filter(|e| e.is_object()).unwrap_or(v);
             return Err(classify_stream_error(
                 str_at(err, "/code")
@@ -1382,6 +1438,8 @@ fn decode_responses(
 }
 
 fn decode_chat(acc: &mut Acc, v: &Value, sink: &dyn TurnEventSink) -> Result<(), ProviderError> {
+    acc.id(str_at(v, "/id"));
+    chat_usage(acc, v);
     if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
         let code = err
             .get("code")
@@ -1398,7 +1456,6 @@ fn decode_chat(acc: &mut Acc, v: &Value, sink: &dyn TurnEventSink) -> Result<(),
                 .unwrap_or("the stream reported an error"),
         ));
     }
-    acc.id(str_at(v, "/id"));
     if let Some(choice) = v.pointer("/choices/0") {
         let delta = choice.get("delta").unwrap_or(&Value::Null);
         let reasoning = str_at(delta, "/reasoning").or_else(|| str_at(delta, "/reasoning_content"));
@@ -1428,17 +1485,6 @@ fn decode_chat(acc: &mut Acc, v: &Value, sink: &dyn TurnEventSink) -> Result<(),
         }
         if choice.get("finish_reason").is_some_and(|f| !f.is_null()) {
             acc.done = true;
-        }
-    }
-    if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
-        acc.openai_usage(
-            u64_at(u, "/prompt_tokens").unwrap_or(0),
-            u64_at(u, "/prompt_tokens_details/cached_tokens").unwrap_or(0),
-            u64_at(u, "/completion_tokens").unwrap_or(0),
-            u64_at(u, "/completion_tokens_details/reasoning_tokens").unwrap_or(0),
-        );
-        if let Some(c) = usd_to_micros(u.get("cost")) {
-            acc.cost = Some(c);
         }
     }
     Ok(())
@@ -1507,14 +1553,15 @@ fn feed(
     let Ok(v) = serde_json::from_str::<Value>(payload) else {
         return Ok(());
     };
-    if acc.model.is_none() {
-        // The model that answered: chat chunks and Ollama carry `model`, Anthropic carries it
-        // in `message_start`, the Responses API in `response`.
-        acc.model = ["/model", "/message/model", "/response/model"]
-            .iter()
-            .find_map(|p| str_at(&v, p))
-            .and_then(|m| crate::drivers::harness::safe_token("model", m).ok())
-            .map(str::to_owned);
+    // The model that answered: chat chunks and Ollama carry `model`, Anthropic carries it
+    // in `message_start`, the Responses API in `response`. Keep the first reported primary
+    // model and collect any distinct secondary models in `aux_models`.
+    if let Some(m) = ["/model", "/message/model", "/response/model"]
+        .iter()
+        .find_map(|p| str_at(&v, p))
+        .and_then(|m| crate::drivers::harness::safe_token("model", m).ok())
+    {
+        acc.models.observe(Some(m));
     }
     match dialect {
         Dialect::Anthropic => decode_anthropic(acc, &v, sink),
@@ -1619,52 +1666,94 @@ async fn stream_turn(
     let mut framer = Framer::for_dialect(plan.dialect);
     let mut acc = Acc::default();
     let mut stream = resp.bytes_stream();
+    let attach_stream_partial = |mut err: ProviderError, acc: &Acc| -> ProviderError {
+        if err.partial_outcome.is_some() || (acc.usage.total() == 0 && acc.cost.is_none()) {
+            return err;
+        }
+        let (reported_model, aux_models) = acc.models.clone().finish();
+        err = err.with_partial_outcome(TurnOutcome {
+            output: acc.text.clone(),
+            native_thread_id: None,
+            usage: acc.usage,
+            reported_cost_micros: acc.cost,
+            reported_cost_is_incremental: acc.cost.is_some(),
+            headers: headers.clone(),
+            usage_id: acc.usage_id.clone(),
+            model: reported_model,
+            launched_model: model.clone(),
+            aux_models,
+            model_usage: Vec::new(),
+            usage_reported: acc.reported.any().then_some(acc.reported),
+            usage_from_session_log: false,
+            single_request: true,
+            tool_activity: false,
+        });
+        err
+    };
     loop {
         let next = tokio::select! {
             n = tokio::time::timeout(limits.idle_timeout, stream.next()) => n,
-            () = wait_cancelled(control) => return Err(cancelled_error(true)),
+            () = wait_cancelled(control) => return Err(attach_stream_partial(cancelled_error(true), &acc)),
             () = tokio::time::sleep_until(deadline) => {
-                return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+                return Err(attach_stream_partial(
+                    ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),
+                    &acc,
+                ));
             }
         };
         let payloads = match next {
             Err(_) => {
-                return Err(ProviderError::new(
-                    ErrorKind::Unavailable,
-                    "the endpoint stopped streaming",
-                )
-                .uncertain());
+                return Err(attach_stream_partial(
+                    ProviderError::new(ErrorKind::Unavailable, "the endpoint stopped streaming")
+                        .uncertain(),
+                    &acc,
+                ));
             }
             Ok(None) => {
-                let rest = framer.finish()?;
+                let rest = framer
+                    .finish()
+                    .map_err(|e| attach_stream_partial(e, &acc))?;
                 for p in rest {
-                    feed(plan.dialect, &mut acc, &p, sink)?;
+                    feed(plan.dialect, &mut acc, &p, sink)
+                        .map_err(|e| attach_stream_partial(e, &acc))?;
                 }
                 break;
             }
-            Ok(Some(Err(e))) => return Err(transport_error(e).uncertain()),
-            Ok(Some(Ok(chunk))) => framer.push(&chunk)?,
+            Ok(Some(Err(e))) => {
+                return Err(attach_stream_partial(transport_error(e).uncertain(), &acc))
+            }
+            Ok(Some(Ok(chunk))) => framer
+                .push(&chunk)
+                .map_err(|e| attach_stream_partial(e, &acc))?,
         };
         for p in payloads {
-            feed(plan.dialect, &mut acc, &p, sink)?;
+            feed(plan.dialect, &mut acc, &p, sink).map_err(|e| attach_stream_partial(e, &acc))?;
         }
     }
     if !acc.done {
-        return Err(ProviderError::new(
-            ErrorKind::Unavailable,
-            "the stream ended before the response completed",
-        )
-        .uncertain());
+        return Err(attach_stream_partial(
+            ProviderError::new(
+                ErrorKind::Unavailable,
+                "the stream ended before the response completed",
+            )
+            .uncertain(),
+            &acc,
+        ));
     }
     let calls = acc.tool_calls();
+    let (reported_model, aux_models) = acc.models.finish();
     let outcome = TurnOutcome {
         output: acc.text,
         native_thread_id: None,
         usage: acc.usage,
         reported_cost_micros: acc.cost,
+        reported_cost_is_incremental: false,
         headers,
         usage_id: acc.usage_id,
-        model: acc.model,
+        model: reported_model,
+        launched_model: model,
+        aux_models,
+        model_usage: Vec::new(),
         usage_reported: Some(acc.reported),
         usage_from_session_log: false,
         // One HTTP completion; the tool loop counts its own.
@@ -1960,13 +2049,67 @@ impl HttpApiDriver {
         let mut convo = Conversation::new(first.dialect, &Self::prompt(req));
         let mut usage = TokenUsage::default();
         let mut cost: Option<i64> = None;
+        let mut cost_incomplete = false;
         let mut reported = crate::driver::UsageReported::default();
+        let mut models = crate::driver::TurnModelTracker::default();
+        let mut per_model_usage: Vec<crate::driver::ModelTokenUsage> = Vec::new();
+        let launched_model = requested_model(&first);
         let mut tool_activity = false;
         let mut plan = Some(first);
+        let build_partial = |usage: TokenUsage,
+                             cost: Option<i64>,
+                             cost_incomplete: bool,
+                             reported: crate::driver::UsageReported,
+                             models: &crate::driver::TurnModelTracker,
+                             per_model_usage: &[crate::driver::ModelTokenUsage],
+                             launched_model: &Option<String>,
+                             tool_activity: bool|
+         -> Option<TurnOutcome> {
+            if usage.total() == 0 && cost.is_none() && per_model_usage.is_empty() {
+                return None;
+            }
+            let (primary_model, aux_models) = models.clone().finish();
+            let mut mu = per_model_usage.to_vec();
+            mu.sort_by(|a, b| a.model.cmp(&b.model));
+            Some(TurnOutcome {
+                output: String::new(),
+                native_thread_id: None,
+                usage,
+                reported_cost_micros: if cost_incomplete { None } else { cost },
+                reported_cost_is_incremental: !cost_incomplete && cost.is_some(),
+                headers: Vec::new(),
+                usage_id: None,
+                model: primary_model,
+                launched_model: launched_model.clone(),
+                aux_models,
+                model_usage: mu,
+                usage_reported: reported.any().then_some(reported),
+                usage_from_session_log: false,
+                single_request: false,
+                tool_activity,
+            })
+        };
         for round in 0..budget {
             let mut this = match plan.take() {
                 Some(p) => p,
-                None => self.plan(ctx, req)?,
+                None => match self.plan(ctx, req) {
+                    Ok(p) => p,
+                    Err(mut e) => {
+                        if let Some(partial) = build_partial(
+                            usage,
+                            cost,
+                            cost_incomplete,
+                            reported,
+                            &models,
+                            &per_model_usage,
+                            &launched_model,
+                            tool_activity,
+                        ) {
+                            e = e.with_partial_outcome(partial);
+                        }
+                        return Err(e);
+                    }
+                },
             };
             let last = round + 1 >= budget;
             convo.apply(
@@ -1978,28 +2121,114 @@ impl HttpApiDriver {
             let control = exec.cancel.clone();
             let limits = self.limits;
             let api = self.api;
-            let (mut outcome, calls) = run_isolated(move || async move {
+            let (mut outcome, calls) = match run_isolated(move || async move {
                 stream_turn(api, this, sink.as_ref(), &control, limits).await
             })
-            .map_err(|e| scrub_error(e, scrub.as_deref()))?;
+            .map_err(|e| scrub_error(e, scrub.as_deref()))
+            {
+                Ok(v) => v,
+                Err(mut e) => {
+                    // Merge any in-flight stream spend from this failed round ONCE with the
+                    // completed rounds so nothing is dropped or double-counted.
+                    if let Some(in_flight) = e.partial_outcome.take() {
+                        add_usage(&mut usage, &in_flight.usage);
+                        if let Some(c) = in_flight.reported_cost_micros {
+                            cost = Some(cost.unwrap_or(0).saturating_add(c));
+                        } else if in_flight.usage.total() > 0 {
+                            cost_incomplete = true;
+                        }
+                        if let Some(r) = in_flight.usage_reported {
+                            reported = reported.union(r);
+                        }
+                        let round_model = in_flight.model.as_deref().or_else(|| {
+                            in_flight
+                                .reported_cost_micros
+                                .is_some()
+                                .then_some("unknown")
+                        });
+                        if let Some(m) = round_model {
+                            crate::driver::merge_model_usage_with_cost(
+                                &mut per_model_usage,
+                                m,
+                                in_flight.usage,
+                                in_flight.usage_reported,
+                                in_flight.reported_cost_micros,
+                            );
+                        }
+                        models.merge(in_flight.model.as_deref(), &in_flight.aux_models);
+                        if usage.total() > 0 {
+                            exec.sink.on_event(TurnEvent::UsageUpdated(usage));
+                        }
+                    }
+                    if let Some(partial) = build_partial(
+                        usage,
+                        cost,
+                        cost_incomplete,
+                        reported,
+                        &models,
+                        &per_model_usage,
+                        &launched_model,
+                        tool_activity,
+                    ) {
+                        e = e.with_partial_outcome(partial);
+                    }
+                    return Err(e);
+                }
+            };
             add_usage(&mut usage, &outcome.usage);
             if let Some(c) = outcome.reported_cost_micros {
-                cost = Some(cost.unwrap_or(0) + c);
+                cost = Some(cost.unwrap_or(0).saturating_add(c));
+            } else if outcome.usage.total() > 0 {
+                cost_incomplete = true;
             }
             if let Some(r) = outcome.usage_reported {
                 reported = reported.union(r);
             }
+            let round_model = outcome
+                .model
+                .as_deref()
+                .or_else(|| outcome.reported_cost_micros.is_some().then_some("unknown"));
+            if let Some(m) = round_model {
+                crate::driver::merge_model_usage_with_cost(
+                    &mut per_model_usage,
+                    m,
+                    outcome.usage,
+                    outcome.usage_reported,
+                    outcome.reported_cost_micros,
+                );
+            }
+            models.merge(outcome.model.as_deref(), &outcome.aux_models);
             exec.sink.on_event(TurnEvent::UsageUpdated(usage));
             let Some(tools) = host.as_mut().filter(|_| !calls.is_empty() && !last) else {
+                let (primary_model, aux_models) = models.finish();
+                per_model_usage.sort_by(|a, b| a.model.cmp(&b.model));
                 outcome.usage = usage;
-                outcome.reported_cost_micros = cost;
+                outcome.reported_cost_micros = if cost_incomplete { None } else { cost };
+                outcome.reported_cost_is_incremental = false;
                 outcome.usage_reported = Some(reported);
+                outcome.model = primary_model;
+                outcome.launched_model = launched_model.or(outcome.launched_model);
+                outcome.aux_models = aux_models;
+                outcome.model_usage = per_model_usage;
                 outcome.single_request = round == 0;
                 outcome.tool_activity = tool_activity;
                 return Ok(outcome);
             };
             if exec.cancel.is_cancelled() {
-                return Err(cancelled_error(tool_activity));
+                let mut e = cancelled_error(tool_activity);
+                if let Some(partial) = build_partial(
+                    usage,
+                    cost,
+                    cost_incomplete,
+                    reported,
+                    &models,
+                    &per_model_usage,
+                    &launched_model,
+                    tool_activity,
+                ) {
+                    e = e.with_partial_outcome(partial);
+                }
+                return Err(e);
             }
             let calls = calls
                 .into_iter()
@@ -2019,10 +2248,23 @@ impl HttpApiDriver {
             }
             convo.push_round(&outcome.output, &calls, &results);
         }
-        Err(ProviderError::new(
+        let mut e = ProviderError::new(
             ErrorKind::Unknown,
             "the turn ended its request budget without an answer",
-        ))
+        );
+        if let Some(partial) = build_partial(
+            usage,
+            cost,
+            cost_incomplete,
+            reported,
+            &models,
+            &per_model_usage,
+            &launched_model,
+            tool_activity,
+        ) {
+            e = e.with_partial_outcome(partial);
+        }
+        Err(e)
     }
 }
 

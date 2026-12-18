@@ -145,6 +145,7 @@ fn chat_request(text: &str, pin: Option<(&str, &str)>) -> ChatRequest {
 fn plan_step() -> AgentRequest {
     AgentRequest {
         stage_id: None,
+        live_turn_id: None,
         approval_policy: Default::default(),
         cwd: None,
         review_authors: Vec::new(),

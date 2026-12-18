@@ -188,11 +188,41 @@ fn failures_in_a_row(tx: &Connection, project: &str) -> Result<i64> {
 pub(crate) fn run_completed(
     tx: &Connection,
     wf: &crate::engine::WorkflowRow,
+    cannot_check_here: Option<&[Value]>,
     now: &str,
 ) -> Result<()> {
     if !orc_run(wf) {
         return Ok(());
     }
+    let text = match cannot_check_here.filter(|items| !items.is_empty()) {
+        Some(items) => {
+            let listed: Vec<String> = items
+                .iter()
+                .filter_map(|item| {
+                    let text = item["text"].as_str()?;
+                    let dep = item["dependency"].as_str().unwrap_or_default().trim();
+                    let reason = item["reason"].as_str().unwrap_or_default().trim();
+                    if !dep.is_empty() && !reason.is_empty() {
+                        Some(format!("{text} ({dep}: {reason})"))
+                    } else if !reason.is_empty() {
+                        Some(format!("{text} ({reason})"))
+                    } else {
+                        Some(text.to_owned())
+                    }
+                })
+                .collect();
+            if listed.is_empty() {
+                format!("Run {} finished.", wf.workflow_id)
+            } else {
+                format!(
+                    "Run {} finished with outside checks not run here: {}",
+                    wf.workflow_id,
+                    listed.join("; ")
+                )
+            }
+        }
+        None => format!("Run {} finished.", wf.workflow_id),
+    };
     let id = record_message(
         tx,
         &OrcMessage {
@@ -201,7 +231,7 @@ pub(crate) fn run_completed(
             project_id: &wf.project_id,
             kind: "run.completed",
             body: json!({
-                "text": format!("Run {} finished.", wf.workflow_id),
+                "text": text,
                 "workflow_id": wf.workflow_id,
             }),
             correlation_id: Some(&wf.workflow_id),
@@ -1629,7 +1659,11 @@ fn orc_start_args(args: &Value, project: &str, root: Option<&(String, String)>) 
     out["project_id"] = json!(project);
     if let Some((_, path)) = root {
         out["repo_path"] = json!(path);
-    } else if out["definition_id"] == "adl.issue-to-pr" {
+    } else if out["definition_id"]
+        .as_str()
+        .and_then(crate::engine::definition)
+        .is_some_and(|d| d.writes_repo())
+    {
         return Err(WorkflowError::coded(
             tamma_core::ErrorCode::InvalidParams,
             START_NO_FOLDER,
