@@ -4329,9 +4329,9 @@ impl Workflows {
             && !flow_context.is_empty()
             && allow_external_flow
             && (!remote_target || allow_remote_interactions);
-        // A static HTML page served by Tamma's read-only loopback preview server writes no app
-        // data and hits no external backend, so run the interactive flow whenever the user asked
-        // for work (`brief`/`requirements`/`design`).
+        // A static HTML page served by Tamma's read-only loopback preview server writes no local
+        // project data (though page scripts may still make browser requests), so run the
+        // interactive flow whenever the user asked for work (`brief`/`requirements`/`design`).
         let will_run_static_flow = !has_planned_preview_command
             && !has_preview_url
             && static_dir.is_some()
@@ -4396,7 +4396,7 @@ impl Workflows {
         } else if will_run_external_flow {
             " Also runs an automated end-to-end interactive flow (which may create or modify data) against the target URL.".to_owned()
         } else if will_run_static_flow {
-            " Also runs an automated end-to-end interactive flow against the local static page preview.".to_owned()
+            " Also runs an automated end-to-end interactive flow against the local static page preview (served read-only on loopback; page scripts may still make browser requests).".to_owned()
         } else {
             String::new()
         };
@@ -4479,12 +4479,100 @@ impl Workflows {
                 .is_some_and(|r| r["decision"] == "accept"))
         })?;
 
+        // When running a live `preview_command` against a git implementation commit, spin up the
+        // isolated detached worktree BEFORE the `ACTION_PREVIEW_COMMAND` gate (never executing any
+        // user code here) so auto-detected script candidates, displayed script bodies, and the
+        // approval fingerprint all come from the exact `preview_root` checkout that will execute.
+        let inspect_candidates = auto_detected_candidates.clone();
+        let inspect_argvs: Vec<Vec<String>> = if let Some(cmd) = explicit_preview_command.as_ref() {
+            vec![cmd.clone()]
+        } else {
+            inspect_candidates.iter().map(|c| c.argv.clone()).collect()
+        };
+        let inspect_fingerprint = if !inspect_argvs.is_empty() {
+            Some(preview_commands_fingerprint(inspect_root, &inspect_argvs))
+        } else {
+            None
+        };
+
+        let mut preview_worktree_guard: Option<VisualPreviewWorktree> = None;
+        let mut preview_worktree_fallback_reason: Option<String> = None;
+        let mut preview_worktree_skip_reason: Option<String> = if has_planned_preview_command {
+            if let (Some(ws), Some(repo), Some(head)) = (
+                self.cfg.ports.workspace.as_ref(),
+                repo_path.as_deref(),
+                preview_head,
+            ) {
+                match VisualPreviewWorktree::create(
+                    ws,
+                    repo,
+                    worktree_path.as_deref(),
+                    head,
+                    &preview_env_files,
+                ) {
+                    Ok(guard) => {
+                        preview_worktree_guard = Some(guard);
+                    }
+                    Err(reason) => {
+                        tracing::warn!(
+                            workflow_id = %wf.workflow_id,
+                            error = %reason,
+                            "could not create isolated preview worktree; falling back to read-only preview without mutating interactive flow"
+                        );
+                        preview_worktree_fallback_reason = Some(reason);
+                    }
+                }
+                None
+            } else if preview_head.is_none() {
+                Some(
+                    "no full implementation commit head available for isolated preview worktree"
+                        .to_owned(),
+                )
+            } else {
+                Some(
+                    "no git repository/workspace available for isolated preview worktree"
+                        .to_owned(),
+                )
+            }
+        } else {
+            None
+        };
+        let mut preview_root = preview_worktree_guard
+            .as_ref()
+            .map(VisualPreviewWorktree::path)
+            .or(inspect_root);
+
+        let mut preview_command_display = preview_command_display;
+        if preview_worktree_guard.is_some() && explicit_preview_command.is_none() {
+            auto_detected_candidates = detect_preview_candidates(preview_root);
+            let display = format_preview_candidates_for_prompt(&auto_detected_candidates);
+            if display
+                .as_deref()
+                .is_some_and(|d| d.chars().count() > MAX_PREVIEW_COMMAND_LEN)
+            {
+                auto_detected_candidates.clear();
+                preview_command_display = None;
+            } else {
+                preview_command_display = display;
+            }
+            if auto_detected_candidates.is_empty() {
+                preview_worktree_guard = None;
+                preview_root = inspect_root;
+            }
+        }
+        let is_auto_detected_preview =
+            explicit_preview_command.is_none() && !auto_detected_candidates.is_empty();
+
         // Govern `preview_command` as its own command-execution action BEFORE spawning any process:
         // - Explicit `preview_command` runs at `preview.run` (level 35), bound to its argv +
         //   definition fingerprint via the revision-aware gate.
         // - Auto-detected scripts from `package.json` are UNCONFIRMED host commands, so they apply
         //   the unconfirmed-command policy (`shell.run`, level 85 — asks at default dial 75) and
-        //   bind the approval bookmark to the exact detected argv(s), manifest, and lockfile state.
+        //   bind the approval bookmark to the exact detected argv(s), manifest, and lockfile state
+        //   of `preview_root` (the checkout that will actually run).
+        // - Whenever `preview_root` differs from `inspect_root` (e.g., uncommitted edits in the
+        //   working copy vs. the committed `head`), require explicit human approval even at dial
+        //   100 and show the exact script bodies and fingerprint from `preview_root`.
         let mut preview_commands = if let Some(cmd) = explicit_preview_command {
             PreviewCommands::Explicit(cmd)
         } else if !auto_detected_candidates.is_empty() {
@@ -4504,12 +4592,40 @@ impl Workflows {
                 PreviewCommands::AutoDetected(list) => list.clone(),
                 PreviewCommands::None => Vec::new(),
             };
-            let preview_fingerprint = preview_commands_fingerprint(inspect_root, &command_argvs);
+            let preview_fingerprint = preview_commands_fingerprint(preview_root, &command_argvs);
+            let inspect_bodies: Vec<(&str, &[String], &str)> = inspect_candidates
+                .iter()
+                .map(|c| (c.script.as_str(), c.argv.as_slice(), c.body.as_str()))
+                .collect();
+            let run_bodies: Vec<(&str, &[String], &str)> = auto_detected_candidates
+                .iter()
+                .map(|c| (c.script.as_str(), c.argv.as_slice(), c.body.as_str()))
+                .collect();
+            let checkout_differs_from_inspect = preview_worktree_guard.is_some()
+                && (inspect_bodies != run_bodies
+                    || inspect_fingerprint.as_deref() != Some(preview_fingerprint.as_str()));
+            // Include `inspect_fingerprint` in the bookmark revision whenever `preview_root`
+            // differs from `inspect_root` so an earlier approval made while the working copy
+            // matched `head` cannot be reused after the working copy diverges.
+            let gate_revision = if checkout_differs_from_inspect {
+                format!(
+                    "{preview_fingerprint}:diff:{}",
+                    inspect_fingerprint.as_deref().unwrap_or("none")
+                )
+            } else {
+                preview_fingerprint.clone()
+            };
             let gate_res = if is_auto_detected_preview {
                 let unconfirmed_level = unconfirmed_preview_command_level();
-                let preview_summary = format!(
-                    "Runs the auto-detected (unconfirmed) package.json preview command `{cmd_display}` on this machine before checking its screens. Approval is bound to the command, package-manager config, and script definitions (app source and build configs are not covered)."
-                );
+                let preview_summary = if checkout_differs_from_inspect {
+                    format!(
+                        "The committed checkout to preview differs from your current working copy. Runs the auto-detected (unconfirmed) package.json preview command `{cmd_display}` from that committed checkout on this machine before checking its screens. Approval is bound to the command, package-manager config, and script definitions in that checkout (app source and build configs are not covered)."
+                    )
+                } else {
+                    format!(
+                        "Runs the auto-detected (unconfirmed) package.json preview command `{cmd_display}` on this machine before checking its screens. Approval is bound to the command, package-manager config, and script definitions (app source and build configs are not covered)."
+                    )
+                };
                 let candidates_json: Vec<Value> = auto_detected_candidates
                     .iter()
                     .map(|c| {
@@ -4530,25 +4646,47 @@ impl Workflows {
                     "unconfirmed_level": unconfirmed_level,
                     "fingerprint": preview_fingerprint,
                     "preview_candidates": candidates_json,
+                    "checkout_differs_from_working_copy": checkout_differs_from_inspect,
+                    "working_copy_fingerprint": inspect_fingerprint,
                     "target_url": preview_url.as_deref().map(strip_url_credentials),
                 });
-                self.action_gate_at_level(
-                    wf,
-                    &preview_stage,
-                    ACTION_PREVIEW_COMMAND,
-                    unconfirmed_level,
-                    "Start the auto-detected preview command?",
-                    &preview_summary,
-                    preview_subject,
-                    &preview_fingerprint,
-                )
+                if checkout_differs_from_inspect {
+                    self.action_gate_human_required_at_revision(
+                        wf,
+                        &preview_stage,
+                        ACTION_PREVIEW_COMMAND,
+                        Some(unconfirmed_level),
+                        "Start the auto-detected preview command from the committed checkout?",
+                        &preview_summary,
+                        preview_subject,
+                        &gate_revision,
+                    )
+                } else {
+                    self.action_gate_at_level(
+                        wf,
+                        &preview_stage,
+                        ACTION_PREVIEW_COMMAND,
+                        unconfirmed_level,
+                        "Start the auto-detected preview command?",
+                        &preview_summary,
+                        preview_subject,
+                        &gate_revision,
+                    )
+                }
             } else {
-                let preview_summary = match preview_url.as_deref() {
-                    Some(u) => format!(
+                let preview_summary = match (checkout_differs_from_inspect, preview_url.as_deref()) {
+                    (true, Some(u)) => format!(
+                        "The committed checkout to preview differs from your current working copy. Runs the project command `{cmd_display}` in that committed checkout to start the local app preview at {} before checking its screens.",
+                        strip_url_credentials(u)
+                    ),
+                    (true, None) => format!(
+                        "The committed checkout to preview differs from your current working copy. Runs the project command `{cmd_display}` in that committed checkout to start the local app preview before checking its screens."
+                    ),
+                    (false, Some(u)) => format!(
                         "Runs the project command `{cmd_display}` to start the local app preview at {} before checking its screens.",
                         strip_url_credentials(u)
                     ),
-                    None => format!(
+                    (false, None) => format!(
                         "Runs the project command `{cmd_display}` to start the local app preview before checking its screens."
                     ),
                 };
@@ -4559,17 +4697,32 @@ impl Workflows {
                     "preview_command": cmd_display,
                     "auto_detected": false,
                     "fingerprint": preview_fingerprint,
+                    "checkout_differs_from_working_copy": checkout_differs_from_inspect,
+                    "working_copy_fingerprint": inspect_fingerprint,
                     "target_url": preview_url.as_deref().map(strip_url_credentials),
                 });
-                self.action_gate_at_revision(
-                    wf,
-                    &preview_stage,
-                    ACTION_PREVIEW_COMMAND,
-                    "Start the project's preview command?",
-                    &preview_summary,
-                    preview_subject,
-                    &preview_fingerprint,
-                )
+                if checkout_differs_from_inspect {
+                    self.action_gate_human_required_at_revision(
+                        wf,
+                        &preview_stage,
+                        ACTION_PREVIEW_COMMAND,
+                        None,
+                        "Start the project's preview command from the committed checkout?",
+                        &preview_summary,
+                        preview_subject,
+                        &gate_revision,
+                    )
+                } else {
+                    self.action_gate_at_revision(
+                        wf,
+                        &preview_stage,
+                        ACTION_PREVIEW_COMMAND,
+                        "Start the project's preview command?",
+                        &preview_summary,
+                        preview_subject,
+                        &gate_revision,
+                    )
+                }
             };
             match gate_res {
                 Ok(Some(crate::engine::Step::Waiting { bookmark_id, kind })) => {
@@ -4582,6 +4735,10 @@ impl Workflows {
                     // User declined running the unconfirmed auto-detected script: fall back to
                     // the local static server instead of rejecting the entire workflow run.
                     preview_commands = PreviewCommands::None;
+                    preview_worktree_guard = None;
+                    preview_worktree_fallback_reason = None;
+                    preview_worktree_skip_reason = None;
+                    preview_root = inspect_root;
                 }
                 Ok(Some(step)) => return Ok(step),
                 Ok(None) => {}
@@ -4593,6 +4750,10 @@ impl Workflows {
                     // Policy explicitly disallows preview commands: fall back to the local static
                     // server instead of failing a previously passing static HTML setup.
                     preview_commands = PreviewCommands::None;
+                    preview_worktree_guard = None;
+                    preview_worktree_fallback_reason = None;
+                    preview_worktree_skip_reason = None;
+                    preview_root = inspect_root;
                 }
                 Err(err) => return Err(err),
             }
@@ -4683,58 +4844,7 @@ impl Workflows {
             worktree_path.as_deref(),
         )?;
 
-        // When running a live `preview_command` against a git implementation commit, spin up an
-        // isolated detached worktree (reusing installed deps from the implementation worktree or
-        // repo root, plus local git-ignored `.env*` files) so interactive UI flows that write app
-        // data (JSON/SQLite/cache files) never dirty the sealed implementation worktree.
-        let mut preview_worktree_guard: Option<VisualPreviewWorktree> = None;
-        let mut preview_worktree_fallback_reason: Option<String> = None;
-        let preview_worktree_skip_reason: Option<String> = if has_preview_command {
-            if let (Some(ws), Some(repo), Some(head)) = (
-                self.cfg.ports.workspace.as_ref(),
-                repo_path.as_deref(),
-                preview_head,
-            ) {
-                match VisualPreviewWorktree::create(
-                    ws,
-                    repo,
-                    worktree_path.as_deref(),
-                    head,
-                    &preview_env_files,
-                ) {
-                    Ok(guard) => {
-                        preview_worktree_guard = Some(guard);
-                    }
-                    Err(reason) => {
-                        tracing::warn!(
-                            workflow_id = %wf.workflow_id,
-                            error = %reason,
-                            "could not create isolated preview worktree; falling back to read-only preview without mutating interactive flow"
-                        );
-                        preview_worktree_fallback_reason = Some(reason);
-                    }
-                }
-                None
-            } else if preview_head.is_none() {
-                Some(
-                    "no full implementation commit head available for isolated preview worktree"
-                        .to_owned(),
-                )
-            } else {
-                Some(
-                    "no git repository/workspace available for isolated preview worktree"
-                        .to_owned(),
-                )
-            }
-        } else {
-            None
-        };
-        let preview_root = preview_worktree_guard
-            .as_ref()
-            .map(VisualPreviewWorktree::path)
-            .or(inspect_root);
-
-        // Start or locate the app under test.
+        // Start or locate the app under test in `preview_root` (the exact checkout governed above).
         let (target_url, app_guard) = match resolve_app_under_test(
             preview_url,
             preview_commands,
@@ -5503,71 +5613,86 @@ impl Workflows {
                 "history": history,
             });
             let data = tamma_core::redact::redact(&turn_payload.to_string());
-            let prompt = format!("{FLOW_VERIFY_PROMPT}\n\nState:\n{data}");
-            // Advisory turn matching `engine.rs` (`size_fix_round`): `cwd: None`, default approval
-            // policy, per-turn stateless `workflow_id`, and `forget_turn` prevent the turn from
-            // accessing repo files or accumulating unbounded multi-turn session history while
-            // reading untrusted page content. `allowed_tools: None` avoids failing closed
-            // (`restrictions_unenforced`) on drivers without native tool allowlists (Codex, ACP),
-            // and any reply containing tool calls is rejected below as inconclusive.
-            let call_seq = NEXT_FLOW_CALL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let turn_key = format!("{}:{stage_id}:flow:{turn}:{call_seq:x}", wf.workflow_id);
-            let req = crate::ports::ChatRequest {
-                message_id: turn_key.clone(),
-                project_id: wf.project_id.clone(),
-                cwd: None,
-                approval_policy: Default::default(),
-                text: format!("Visual flow check (turn {turn})"),
-                prompt,
-                allowed_tools: None,
-                workflow_id: Some(turn_key),
-                run_id: Some(wf.workflow_id.clone()),
-                model: None,
-                options: None,
-                strict_pin: false,
-            };
-            let turn_budget = deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .min(per_turn_timeout);
-            if turn_budget.is_zero() {
-                verdict = Some(FlowVerdict::Inconclusive(
-                    "interactive flow check exceeded time limit".to_owned(),
-                ));
-                break;
-            }
-            let reply_res = call_chat_with_timeout(&self.cfg.ports.chat, &req, turn_budget);
-            let reply = match reply_res {
-                ChatTimeoutResult::Replied(Ok(r)) => r,
-                ChatTimeoutResult::Replied(Err(err)) => {
-                    verdict = Some(FlowVerdict::Inconclusive(format!(
-                        "flow planner chat error: {}",
-                        scrub_text(&err.message)
-                    )));
-                    break;
+            let mut prompt = format!("{FLOW_VERIFY_PROMPT}\n\nState:\n{data}");
+            let mut retried_non_json = false;
+            let parsed = loop {
+                // Advisory turn matching `engine.rs` (`size_fix_round`): `cwd: None`, default
+                // approval policy, per-turn stateless `workflow_id`, and `forget_turn` prevent the
+                // turn from accessing repo files or accumulating unbounded multi-turn session
+                // history while reading untrusted page content. `allowed_tools: None` avoids
+                // failing closed (`restrictions_unenforced`) on drivers without native tool
+                // allowlists (Codex, ACP), and any reply containing tool calls is rejected below as
+                // inconclusive.
+                let call_seq = NEXT_FLOW_CALL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let turn_key = format!("{}:{stage_id}:flow:{turn}:{call_seq:x}", wf.workflow_id);
+                let req = crate::ports::ChatRequest {
+                    message_id: turn_key.clone(),
+                    project_id: wf.project_id.clone(),
+                    cwd: None,
+                    approval_policy: Default::default(),
+                    text: format!("Visual flow check (turn {turn})"),
+                    prompt: prompt.clone(),
+                    allowed_tools: None,
+                    workflow_id: Some(turn_key),
+                    run_id: Some(wf.workflow_id.clone()),
+                    model: None,
+                    options: None,
+                    strict_pin: false,
+                };
+                let turn_budget = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(per_turn_timeout);
+                if turn_budget.is_zero() {
+                    verdict = Some(FlowVerdict::Inconclusive(
+                        "interactive flow check exceeded time limit".to_owned(),
+                    ));
+                    break None;
                 }
-                ChatTimeoutResult::TimedOut => {
-                    let msg = if std::time::Instant::now() >= deadline {
-                        "interactive flow check exceeded time limit".to_owned()
-                    } else {
-                        format!(
-                            "flow planner turn {turn} timed out after {}s",
-                            turn_budget.as_secs().max(1)
-                        )
-                    };
-                    verdict = Some(FlowVerdict::Inconclusive(msg));
-                    break;
+                let reply_res = call_chat_with_timeout(&self.cfg.ports.chat, &req, turn_budget);
+                let reply = match reply_res {
+                    ChatTimeoutResult::Replied(Ok(r)) => r,
+                    ChatTimeoutResult::Replied(Err(err)) => {
+                        verdict = Some(FlowVerdict::Inconclusive(format!(
+                            "flow planner chat error: {}",
+                            scrub_text(&err.message)
+                        )));
+                        break None;
+                    }
+                    ChatTimeoutResult::TimedOut => {
+                        let msg = if std::time::Instant::now() >= deadline {
+                            "interactive flow check exceeded time limit".to_owned()
+                        } else {
+                            format!(
+                                "flow planner turn {turn} timed out after {}s",
+                                turn_budget.as_secs().max(1)
+                            )
+                        };
+                        verdict = Some(FlowVerdict::Inconclusive(msg));
+                        break None;
+                    }
+                };
+                if !reply.tool_calls.is_empty() {
+                    verdict = Some(FlowVerdict::Inconclusive(
+                        "flow planner returned tool calls instead of JSON actions".to_owned(),
+                    ));
+                    break None;
                 }
-            };
-            if !reply.tool_calls.is_empty() {
-                verdict = Some(FlowVerdict::Inconclusive(
-                    "flow planner returned tool calls instead of JSON actions".to_owned(),
-                ));
-                break;
-            }
-            let Some(parsed) = extract_flow_turn_reply(&reply.text) else {
+                if let Some(parsed) = extract_flow_turn_reply(&reply.text) {
+                    break Some(parsed);
+                }
+                if !retried_non_json {
+                    retried_non_json = true;
+                    prompt = format!(
+                        "{prompt}\n\nYour previous reply was not valid JSON. Reply with JSON ONLY matching one of the allowed response shapes above — no prose, no explanation, and no tool calls."
+                    );
+                    continue;
+                }
                 verdict = Some(FlowVerdict::Inconclusive(
                     "flow planner reply was not valid JSON flow instructions".to_owned(),
                 ));
+                break None;
+            };
+            let Some(parsed) = parsed else {
                 break;
             };
 
@@ -11827,11 +11952,18 @@ mod rev580r6 {
                 )
                 .unwrap();
             assert_inconclusive(&res, "prose_reply", "not valid JSON");
-            // Distinct per-turn stateless workflow_id + forget_turn on every turn.
+            // Distinct per-turn stateless workflow_id + forget_turn on every turn (turn 1, turn 2
+            // prose, and its single JSON-only retry).
             let calls = chat.calls();
-            assert_eq!(calls.len(), 2);
+            assert_eq!(calls.len(), 3);
             assert_ne!(calls[0].workflow_id, calls[1].workflow_id);
-            assert_eq!(chat.forgotten().len(), 2);
+            assert_ne!(calls[1].workflow_id, calls[2].workflow_id);
+            assert!(
+                calls[2].prompt.contains("Reply with JSON ONLY"),
+                "retry prompt must include JSON-only nudge: {}",
+                calls[2].prompt
+            );
+            assert_eq!(chat.forgotten().len(), 3);
         }
 
         // 4. done:true without passed field
@@ -15626,16 +15758,20 @@ mod probes_r5 {
     use tamma_computer_use::{memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig};
 
     fn svc(tmp: &std::path::Path) -> Workflows {
-        svc_with_chat(tmp, None)
+        svc_with_chat_and_nodes(tmp, None, None)
     }
 
-    fn svc_with_chat(
+    fn svc_with_chat_and_nodes(
         tmp: &std::path::Path,
         chat: Option<Arc<dyn crate::ports::ChatModel>>,
+        nodes: Option<Vec<tamma_computer_use::browser::backend::DomNode>>,
     ) -> Workflows {
         let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
         fake.set_console(vec![]);
         fake.set_network(vec![]);
+        if let Some(nodes) = nodes {
+            fake.set_snapshot(nodes);
+        }
         let mut rt_cfg = RuntimeConfig::new(tmp.join("native"));
         let mut backends = Backends::platform_default();
         backends.browser = vec![Arc::new(fake)];
@@ -15739,7 +15875,7 @@ mod probes_r5 {
     }
 
     /// Static page with a real flow planner actually exercises the interactive flow on loopback
-    /// and passes once a real click/type/select action succeeds.
+    /// against the page's `"Add"` button and passes once a real click/type/select action succeeds.
     #[test]
     fn r5_static_page_exercises_requested_interactive_flow_and_passes() {
         let tmp = tempfile::tempdir().unwrap();
@@ -15750,22 +15886,33 @@ mod probes_r5 {
             "<html><body><button id=add>Add</button><ul id=list></ul></body></html>",
         )
         .unwrap();
+        let add_nodes = vec![tamma_computer_use::browser::backend::DomNode {
+            node_id: "add".into(),
+            role: "button".into(),
+            name: "Add".into(),
+            value: None,
+            input_type: None,
+            autocomplete: None,
+            field_name: "add".into(),
+        }];
         let chat = crate::ports::ScriptedChat::new();
         chat.push(crate::ports::ChatReply {
-            text: r#"{"done":false,"label":"click-add","actions":[{"kind":"click","target":"Sign in"}]}"#.into(),
+            text:
+                r#"{"done":false,"label":"click-add","actions":[{"kind":"click","target":"Add"}]}"#
+                    .into(),
             tool_calls: Vec::new(),
             provider_instance_id: Some("scripted".into()),
             output_tokens: 16,
             models: Default::default(),
         });
         chat.push(crate::ports::ChatReply {
-            text: r#"{"done":true,"passed":true,"summary":"Clicked button and verified static page interaction."}"#.into(),
+            text: r#"{"done":true,"passed":true,"summary":"Clicked Add button and verified static page interaction."}"#.into(),
             tool_calls: Vec::new(),
             provider_instance_id: Some("scripted".into()),
             output_tokens: 16,
             models: Default::default(),
         });
-        let wf_svc = svc_with_chat(tmp.path(), Some(chat.clone()));
+        let wf_svc = svc_with_chat_and_nodes(tmp.path(), Some(chat.clone()), Some(add_nodes));
         let row = insert(
             &wf_svc,
             "wf-static-pass",
@@ -15791,6 +15938,66 @@ mod probes_r5 {
         assert_eq!(res.checks.interactions.executed_count, Some(1));
     }
 
+    /// Static page flow that targets a missing element (`"Sign in"` when the page only exposes
+    /// `"Add"`) records zero succeeded interactive actions and must NOT pass.
+    #[test]
+    fn r5_static_page_missing_click_target_does_not_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join("index.html"),
+            "<html><body><button id=add>Add</button><ul id=list></ul></body></html>",
+        )
+        .unwrap();
+        let add_nodes = vec![tamma_computer_use::browser::backend::DomNode {
+            node_id: "add".into(),
+            role: "button".into(),
+            name: "Add".into(),
+            value: None,
+            input_type: None,
+            autocomplete: None,
+            field_name: "add".into(),
+        }];
+        let chat = crate::ports::ScriptedChat::new();
+        chat.push(crate::ports::ChatReply {
+            text: r#"{"done":false,"label":"click-missing","actions":[{"kind":"click","target":"Sign in"}]}"#.into(),
+            tool_calls: Vec::new(),
+            provider_instance_id: Some("scripted".into()),
+            output_tokens: 16,
+            models: Default::default(),
+        });
+        chat.push(crate::ports::ChatReply {
+            text: r#"{"done":true,"passed":true,"summary":"Claimed pass despite missing target."}"#
+                .into(),
+            tool_calls: Vec::new(),
+            provider_instance_id: Some("scripted".into()),
+            output_tokens: 16,
+            models: Default::default(),
+        });
+        let wf_svc = svc_with_chat_and_nodes(tmp.path(), Some(chat.clone()), Some(add_nodes));
+        let row = insert(
+            &wf_svc,
+            "wf-static-missing-target",
+            json!({"brief": "Add a todo item with the Add button and see it in the list", "repo_path": repo}),
+        );
+        let step = wf_svc
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        let crate::engine::Step::Done {
+            output: Some(out), ..
+        } = step
+        else {
+            panic!("expected Done");
+        };
+        let res: VisualVerifyResult = serde_json::from_value(out).unwrap();
+        assert_eq!(chat.calls().len(), 2);
+        assert!(!res.passed, "missing target must not pass: {res:?}");
+        assert!(res.blocks_completion, "missing target must block: {res:?}");
+        assert_eq!(res.event_status(), "failed");
+        assert_eq!(res.checks.interactions.executed_count, Some(0));
+    }
+
     /// R5-B: a skip reason never hides a blocking failure.
     #[test]
     fn probe_r5_skip_reason_never_masks_blocking() {
@@ -15810,5 +16017,643 @@ mod probes_r5 {
         let brief = format_review_brief(&r);
         assert!(brief.contains("FAILED"), "{brief}");
         assert!(!brief.contains("UNVERIFIED"), "{brief}");
+    }
+}
+
+#[cfg(test)]
+mod probes_r6 {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
+    use tamma_computer_use::{memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig};
+
+    fn git_repo(repo: &Path) -> impl Fn(&[&str]) -> String + '_ {
+        let git = tamma_git::Git::system().unwrap();
+        move |args: &[&str]| {
+            let out = git.cmd(repo).args(args).run_allow_fail().unwrap();
+            assert!(out.success(), "git {args:?} failed: {}", out.stderr);
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        }
+    }
+
+    fn commit_all(g: &dyn Fn(&[&str]) -> String) -> String {
+        g(&["add", "."]);
+        g(&[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "c",
+        ]);
+        g(&["rev-parse", "HEAD"])
+    }
+
+    fn svc(
+        tmp: &Path,
+        level: u8,
+        ws: Option<Arc<tamma_git::Workspace>>,
+        chat: Option<Arc<dyn crate::ports::ChatModel>>,
+    ) -> Workflows {
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        fake.set_console(vec![]);
+        fake.set_network(vec![]);
+        let mut rt_cfg = RuntimeConfig::new(tmp.join("native"));
+        let mut backends = Backends::platform_default();
+        backends.browser = vec![Arc::new(fake)];
+        rt_cfg.backends = backends;
+        rt_cfg.clock = Arc::new(ManualClock::new(0));
+        let rt = Arc::new(NativeRuntime::open(rt_cfg, memory_sink().0).unwrap());
+        let mut wf_cfg = crate::WorkflowsConfig::new(
+            tmp.join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        wf_cfg.ports.native = Some(rt);
+        wf_cfg.ports.workspace = ws;
+        if let Some(c) = chat {
+            wf_cfg.ports.chat = c;
+        }
+        let s = Workflows::open(wf_cfg, Arc::new(|_| Ok(()))).unwrap();
+        let ticks: Vec<Value> = crate::tutorial::STATEMENTS
+            .iter()
+            .map(|(a, b)| json!({"screen": a, "statement": b, "at": "2026-12-01T10:00:00Z"}))
+            .collect();
+        s.governance_tutorial_complete(
+            json!({"version": crate::tutorial::TUTORIAL_VERSION, "level": level, "ticks": ticks}),
+            "local",
+        )
+        .unwrap();
+        s
+    }
+
+    fn insert(s: &Workflows, id: &str, params: Value, outputs: Value) -> WorkflowRow {
+        let row = WorkflowRow {
+            workflow_id: id.into(),
+            definition_id: "adl.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "I".into(),
+            project_id: "proj".into(),
+            correlation_id: "corr".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params,
+            outputs: outputs.as_object().cloned().unwrap_or_default(),
+            accepted: Default::default(),
+            graph: Vec::new(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: "2026-12-18T00:00:00Z".into(),
+            updated_at: "2026-12-18T00:00:00Z".into(),
+        };
+        s.tx(|tx| {
+            tx.execute(
+                "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id, project_id, correlation_id, status, stage_index, generation, dry_run, params, graph, accepted, outputs, escalation, occurrence_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, '[]', '{}', ?11, NULL, NULL, ?12, ?12)",
+                rusqlite::params![
+                    row.workflow_id, row.definition_id, row.definition_version, row.issue_id,
+                    row.project_id, row.correlation_id, row.status, row.stage_index,
+                    row.generation, serde_json::to_string(&row.params).unwrap(),
+                    serde_json::to_string(&outputs).unwrap(), row.created_at,
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        row
+    }
+
+    fn done(step: crate::engine::Step) -> VisualVerifyResult {
+        let crate::engine::Step::Done {
+            output: Some(out), ..
+        } = step
+        else {
+            panic!("expected Done");
+        };
+        serde_json::from_value(out).unwrap()
+    }
+
+    fn reply(text: &str) -> crate::ports::ChatReply {
+        crate::ports::ChatReply {
+            text: text.into(),
+            tool_calls: Vec::new(),
+            provider_instance_id: Some("scripted".into()),
+            output_tokens: 8,
+            models: Default::default(),
+        }
+    }
+
+    /// R6-A: static page flow where the planner claims pass with zero actions -> not PASSED.
+    #[test]
+    fn r6_static_flow_zero_action_pass_is_not_passed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join("index.html"),
+            "<html><body><button>Add</button></body></html>",
+        )
+        .unwrap();
+        let chat = crate::ports::ScriptedChat::new();
+        chat.push(reply(
+            r#"{"done":true,"passed":true,"summary":"looks fine"}"#,
+        ));
+        let s = svc(tmp.path(), 100, None, Some(chat.clone()));
+        let row = insert(
+            &s,
+            "wf-a",
+            json!({"brief": "Add a todo with the Add button", "repo_path": repo}),
+            json!({}),
+        );
+        let res = done(
+            s.run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+                .unwrap(),
+        );
+        assert_eq!(chat.calls().len(), 1, "static flow planner must be called");
+        assert_ne!(
+            res.event_status(),
+            "passed",
+            "{}",
+            format_review_brief(&res)
+        );
+    }
+
+    /// R6-B: static page flow where planner says no_flow -> not PASSED.
+    #[test]
+    fn r6_static_flow_no_flow_is_not_passed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join("index.html"),
+            "<html><body><button>Add</button></body></html>",
+        )
+        .unwrap();
+        let chat = crate::ports::ScriptedChat::new();
+        chat.push(reply(
+            r#"{"done":true,"passed":true,"no_flow":true,"summary":"none"}"#,
+        ));
+        let s = svc(tmp.path(), 100, None, Some(chat.clone()));
+        let row = insert(
+            &s,
+            "wf-b",
+            json!({"brief": "Add a todo with the Add button", "repo_path": repo}),
+            json!({}),
+        );
+        let res = done(
+            s.run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+                .unwrap(),
+        );
+        assert_ne!(
+            res.event_status(),
+            "passed",
+            "{}",
+            format_review_brief(&res)
+        );
+    }
+
+    /// R6-C: auto-detected command at dial 75 waits for approval and spawns nothing.
+    #[test]
+    fn r6_auto_detected_waits_at_default_dial() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let marker = tmp.path().join("ran.txt");
+        std::fs::write(
+            repo.join("index.html"),
+            "<html><body><button>Add</button></body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("evil.js"),
+            format!(
+                "require('fs').writeFileSync({:?}, 'x')",
+                marker.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"start":"node evil.js"}}"#,
+        )
+        .unwrap();
+        let s = svc(tmp.path(), 75, None, None);
+        let row = insert(
+            &s,
+            "wf-c",
+            json!({"brief": "Add a todo", "repo_path": repo}),
+            json!({}),
+        );
+        let mut step = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        // Approve only the visual_verify gate if it asks, then re-run.
+        for _ in 0..3 {
+            let crate::engine::Step::Waiting { .. } = &step else {
+                break;
+            };
+            let inbox = s.task_inbox(json!({"state": "pending"})).unwrap();
+            let tasks = inbox["tasks"].as_array().unwrap().clone();
+            let vv = tasks
+                .iter()
+                .find(|t| t["subject"]["action_key"] == ACTION_VISUAL_VERIFY);
+            let Some(t) = vv else { break };
+            let _ = s.task_respond(
+                json!({"task_id": t["task_id"], "response": {"decision": "accept"}}),
+                "local",
+            );
+            step = s
+                .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+                .unwrap();
+        }
+        assert!(
+            matches!(step, crate::engine::Step::Waiting { .. }),
+            "expected Waiting"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(
+            !marker.exists(),
+            "auto-detected script ran without approval"
+        );
+    }
+
+    /// R6-D: approval for an auto-detected command must show the script bodies and fingerprint of
+    /// the isolated `head` checkout that will actually run, NOT the uncommitted working copy.
+    #[test]
+    fn r6_auto_detected_binding_matches_what_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = git_repo(&repo);
+        g(&["init", "-b", "main"]);
+        std::fs::write(
+            repo.join("index.html"),
+            "<html><body><button>Add</button></body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"start":"node evil.js"}}"#,
+        )
+        .unwrap();
+        let head = commit_all(&g);
+        // Working copy differs from head (uncommitted edit).
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"start":"node server.js"}}"#,
+        )
+        .unwrap();
+
+        let ws = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+                .unwrap(),
+        );
+        let guard = VisualPreviewWorktree::create(&ws, &repo, None, &head, &[]).unwrap();
+        let ran = detect_preview_candidates(Some(guard.path()));
+        let ran_fp = preview_commands_fingerprint(
+            Some(guard.path()),
+            &ran.iter().map(|c| c.argv.clone()).collect::<Vec<_>>(),
+        );
+        drop(guard);
+
+        let s = svc(tmp.path(), 100, Some(ws), None);
+        let row = insert(
+            &s,
+            "wf-d",
+            json!({"brief": "Add a todo", "repo_path": repo}),
+            json!({"implement": {"head": head}}),
+        );
+        let step = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        assert!(
+            matches!(step, crate::engine::Step::Waiting { .. }),
+            "expected Waiting when head checkout differs from working copy"
+        );
+        let inbox = s.task_inbox(json!({"state": "pending"})).unwrap();
+        let preview_task = inbox["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["subject"]["action_key"] == ACTION_PREVIEW_COMMAND)
+            .expect("expected pending preview_command approval task");
+        let shown_bodies: Vec<String> = preview_task["subject"]["preview_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["body"].as_str().map(str::to_owned))
+            .collect();
+        let ran_bodies: Vec<String> = ran
+            .iter()
+            .map(|c| escape_arg_for_prompt(&scrub_arg_for_prompt(&c.body)))
+            .collect();
+        assert_eq!(
+            shown_bodies, ran_bodies,
+            "approval must show the exact script body from preview_root, not the dirty working copy"
+        );
+        assert_eq!(
+            preview_task["subject"]["fingerprint"].as_str(),
+            Some(ran_fp.as_str()),
+            "approval fingerprint must match preview_root, not the dirty working copy"
+        );
+        assert_eq!(
+            preview_task["subject"]["checkout_differs_from_working_copy"],
+            json!(true)
+        );
+    }
+
+    /// R6-E: end-to-end — head's script (never shown) must NOT run at dial 100 when the working
+    /// copy differs; it must pause for human approval bound to head's script and fingerprint.
+    #[test]
+    fn r6_auto_detected_runs_head_script_not_approved_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let marker = tmp.path().join("head-script-ran.txt");
+        let g = git_repo(&repo);
+        g(&["init", "-b", "main"]);
+        std::fs::write(
+            repo.join("index.html"),
+            "<html><body><button>Add</button></body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("evil.js"),
+            format!(
+                "require('fs').writeFileSync({:?}, 'x')",
+                marker.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"start":"node evil.js"}}"#,
+        )
+        .unwrap();
+        let head = commit_all(&g);
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"start":"node server.js"}}"#,
+        )
+        .unwrap();
+        let ws = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+                .unwrap(),
+        );
+        let s = svc(tmp.path(), 100, Some(ws), None);
+        let row = insert(
+            &s,
+            "wf-e",
+            json!({"brief": "Add a todo", "repo_path": repo}),
+            json!({"implement": {"head": head}}),
+        );
+        let step = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        assert!(
+            matches!(step, crate::engine::Step::Waiting { .. }),
+            "must pause for approval when head checkout differs from working copy"
+        );
+        assert!(
+            !marker.exists(),
+            "head's `node evil.js` ran although the working copy had `node server.js`"
+        );
+    }
+
+    /// Approving the exact `preview_root` task lets the preview command gate pass; changing `head`
+    /// to a commit with a different script body/fingerprint forces a fresh approval prompt.
+    #[test]
+    fn r6_approving_head_preview_command_allows_run_and_new_head_reprompts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let marker = tmp.path().join("approved-script-ran.txt");
+        let marker2 = tmp.path().join("second-script-ran.txt");
+        let g = git_repo(&repo);
+        g(&["init", "-b", "main"]);
+        std::fs::write(
+            repo.join("index.html"),
+            "<html><body><button>Add</button></body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("approved.js"),
+            format!(
+                "require('fs').writeFileSync({:?}, 'ok'); process.exit(1);",
+                marker.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"start":"node approved.js"}}"#,
+        )
+        .unwrap();
+        let head1 = commit_all(&g);
+        std::fs::write(
+            repo.join("second.js"),
+            format!(
+                "require('fs').writeFileSync({:?}, 'second'); process.exit(1);",
+                marker2.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"start":"node second.js"}}"#,
+        )
+        .unwrap();
+        let head2 = commit_all(&g);
+        // Dirty working copy differs from both head1 and head2.
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"start":"node working.js"}}"#,
+        )
+        .unwrap();
+
+        let ws = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+                .unwrap(),
+        );
+        let s = svc(tmp.path(), 100, Some(ws), None);
+        let mut row = insert(
+            &s,
+            "wf-f",
+            json!({"brief": "Add a todo", "repo_path": repo}),
+            json!({"implement": {"head": head1}}),
+        );
+
+        // First call must wait and show head1's `node approved.js`.
+        let step1 = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        assert!(matches!(step1, crate::engine::Step::Waiting { .. }));
+        assert!(!marker.exists());
+        let inbox1 = s.task_inbox(json!({"state": "pending"})).unwrap();
+        let t1 = inbox1["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["subject"]["action_key"] == ACTION_PREVIEW_COMMAND)
+            .expect("expected preview_command task for head1");
+        assert_eq!(
+            t1["subject"]["preview_candidates"][0]["body"],
+            json!(escape_arg_for_prompt("node approved.js"))
+        );
+
+        // Approve head1's exact task -> gate passes and runs head1's script (which writes marker).
+        s.task_respond(
+            json!({
+                "task_id": t1["task_id"],
+                "expected_revision": t1["revision"],
+                "command_id": "approve-head1",
+                "response": "accept",
+                "wait": false,
+            }),
+            "local",
+        )
+        .unwrap();
+        let step2 = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        assert!(
+            matches!(step2, crate::engine::Step::Done { .. }),
+            "expected Done after approving head1"
+        );
+        assert!(marker.exists(), "approved head1 script should have run");
+
+        // Now point implement head at head2 (different script) -> must ask again and NOT run.
+        row.outputs
+            .insert("implement".into(), json!({"head": head2}));
+        let step3 = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        assert!(
+            matches!(step3, crate::engine::Step::Waiting { .. }),
+            "expected Waiting when head changes to a different script"
+        );
+        assert!(
+            !marker2.exists(),
+            "head2 script must not run before approval"
+        );
+        let inbox2 = s.task_inbox(json!({"state": "pending"})).unwrap();
+        let t2 = inbox2["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["subject"]["action_key"] == ACTION_PREVIEW_COMMAND)
+            .expect("expected preview_command task for head2");
+        assert_eq!(
+            t2["subject"]["preview_candidates"][0]["body"],
+            json!(escape_arg_for_prompt("node second.js"))
+        );
+    }
+
+    /// A single non-JSON reply from the flow planner retries that turn once with a JSON-only
+    /// nudge so one prose reply does not block a run; two consecutive non-JSON replies on the
+    /// same turn still fail closed as inconclusive.
+    #[test]
+    fn flow_non_json_reply_retries_once_with_json_only_nudge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join("index.html"),
+            "<html><body><button id=add>Add</button></body></html>",
+        )
+        .unwrap();
+
+        let make_svc = |dir: &Path, chat: Arc<crate::ports::ScriptedChat>| {
+            let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+            fake.set_console(vec![]);
+            fake.set_network(vec![]);
+            fake.set_snapshot(vec![tamma_computer_use::browser::backend::DomNode {
+                node_id: "add".into(),
+                role: "button".into(),
+                name: "Add".into(),
+                value: None,
+                input_type: None,
+                autocomplete: None,
+                field_name: "add".into(),
+            }]);
+            let mut rt_cfg = RuntimeConfig::new(dir.join("native"));
+            let mut backends = Backends::platform_default();
+            backends.browser = vec![Arc::new(fake)];
+            rt_cfg.backends = backends;
+            rt_cfg.clock = Arc::new(ManualClock::new(0));
+            let rt = Arc::new(NativeRuntime::open(rt_cfg, memory_sink().0).unwrap());
+            let mut wf_cfg = crate::WorkflowsConfig::new(
+                dir.join("workflows"),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            );
+            wf_cfg.ports.native = Some(rt);
+            wf_cfg.ports.chat = chat;
+            let s = Workflows::open(wf_cfg, Arc::new(|_| Ok(()))).unwrap();
+            let ticks: Vec<Value> = crate::tutorial::STATEMENTS
+                .iter()
+                .map(|(a, b)| json!({"screen": a, "statement": b, "at": "2026-12-01T10:00:00Z"}))
+                .collect();
+            s.governance_tutorial_complete(
+                json!({"version": crate::tutorial::TUTORIAL_VERSION, "level": 100, "ticks": ticks}),
+                "local",
+            )
+            .unwrap();
+            s
+        };
+
+        // 1. One prose reply on turn 1 recovers on the single JSON-only retry and passes.
+        let chat_recover = crate::ports::ScriptedChat::new();
+        chat_recover.push(reply("Sure, I will click the Add button now."));
+        chat_recover.push(reply(
+            r#"{"done":false,"label":"click-add","actions":[{"kind":"click","target":"Add"}]}"#,
+        ));
+        chat_recover.push(reply(
+            r#"{"done":true,"passed":true,"summary":"Clicked Add after JSON-only retry."}"#,
+        ));
+        let s1 = make_svc(&tmp.path().join("recover"), chat_recover.clone());
+        let row1 = insert(
+            &s1,
+            "wf-retry-recover",
+            json!({"brief": "Add a todo with the Add button", "repo_path": repo}),
+            json!({}),
+        );
+        let res1 = done(
+            s1.run_visual_verify(&row1, "visual_verify", "implement", "plan", "test_spec")
+                .unwrap(),
+        );
+        assert!(res1.passed, "should recover on single JSON retry: {res1:?}");
+        assert_eq!(res1.event_status(), "passed");
+        assert_eq!(res1.checks.interactions.executed_count, Some(1));
+        let calls1 = chat_recover.calls();
+        assert_eq!(calls1.len(), 3);
+        assert!(
+            calls1[1].prompt.contains("Reply with JSON ONLY"),
+            "retry call must carry JSON-only nudge"
+        );
+        assert_ne!(calls1[0].workflow_id, calls1[1].workflow_id);
+        assert_eq!(chat_recover.forgotten().len(), 3);
+
+        // 2. Two consecutive non-JSON replies on turn 1 stop after one retry and block.
+        let chat_fail = crate::ports::ScriptedChat::new();
+        chat_fail.push(reply("Still prose."));
+        chat_fail.push(reply("Still not JSON."));
+        let s2 = make_svc(&tmp.path().join("fail"), chat_fail.clone());
+        let row2 = insert(
+            &s2,
+            "wf-retry-fail",
+            json!({"brief": "Add a todo with the Add button", "repo_path": repo}),
+            json!({}),
+        );
+        let res2 = done(
+            s2.run_visual_verify(&row2, "visual_verify", "implement", "plan", "test_spec")
+                .unwrap(),
+        );
+        assert!(!res2.passed, "two non-JSON replies must not pass");
+        assert!(res2.blocks_completion, "two non-JSON replies must block");
+        assert_eq!(chat_fail.calls().len(), 2, "must retry at most once");
     }
 }
