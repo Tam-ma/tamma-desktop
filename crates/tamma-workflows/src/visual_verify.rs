@@ -1276,6 +1276,55 @@ fn find_static_index_dir(inspect_root: Option<&Path>) -> Option<PathBuf> {
     .find(|candidate| candidate.starts_with(&root) && candidate.join("index.html").is_file())
 }
 
+/// Auto-detects a local preview/start command from `<root>/package.json` when the workflow has no
+/// explicit `preview_command` or `preview_url`, so apps with a backend or dev server (such as an
+/// Express/Node server serving `public/` alongside `/api/*`) run their real server instead of
+/// falling back to a static-only file server.
+fn detect_preview_command(inspect_root: Option<&Path>) -> Option<Vec<String>> {
+    let root = std::fs::canonicalize(inspect_root?).ok()?;
+    let pkg_path = std::fs::canonicalize(root.join("package.json")).ok()?;
+    if !pkg_path.starts_with(&root) || !pkg_path.is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&pkg_path).ok()?;
+    let pkg: Value = serde_json::from_str(&raw).ok()?;
+    let scripts = pkg.get("scripts")?.as_object()?;
+
+    let has_runnable = |name: &str| {
+        scripts
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|body| !body.is_empty() && !body.starts_with("echo "))
+    };
+    let has_built_static = [root.join("dist"), root.join("build")]
+        .into_iter()
+        .filter_map(|c| std::fs::canonicalize(c).ok())
+        .any(|c| c.starts_with(&root) && c.join("index.html").is_file());
+
+    let preferred: &[&str] = if has_built_static {
+        &["preview", "dev", "start"]
+    } else {
+        &["dev", "start", "preview"]
+    };
+    let script = preferred.iter().copied().find(|name| has_runnable(name))?;
+
+    let manager = if root.join("pnpm-lock.yaml").is_file() {
+        "pnpm"
+    } else if root.join("yarn.lock").is_file() {
+        "yarn"
+    } else if root.join("bun.lock").is_file() || root.join("bun.lockb").is_file() {
+        "bun"
+    } else {
+        "npm"
+    };
+    Some(vec![
+        manager.to_owned(),
+        "run".to_owned(),
+        script.to_owned(),
+    ])
+}
+
 fn describe_interactions_for_gate(interactions: &[VisualInteraction]) -> String {
     if interactions.is_empty() {
         return String::new();
@@ -1583,6 +1632,16 @@ impl Workflows {
             );
             return self.finish_visual_verify(wf, stage_id, skipped);
         }
+
+        // Auto-detect a project preview/start script when a UI project has no explicit
+        // `preview_url` or `preview_command`, so API-backed web apps (e.g. `public/index.html`
+        // served by `npm run start`) run their real server instead of a static-only file server.
+        let preview_command = preview_command.or_else(|| {
+            preview_url
+                .is_none()
+                .then(|| detect_preview_command(inspect_root))
+                .flatten()
+        });
 
         // Skip cleanly if there is no app URL, preview command, or static page to open.
         let static_dir = find_static_index_dir(inspect_root);
@@ -3754,6 +3813,18 @@ pub fn start_preview_command_with_timeout(
             cmd.env(key, val);
         }
     }
+    let ephemeral_port = if expected_url.is_none() {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .ok()
+            .and_then(|l| l.local_addr().ok())
+            .map(|a| a.port())
+    } else {
+        None
+    };
+    if let Some(port) = ephemeral_port {
+        cmd.env("PORT", port.to_string());
+        cmd.env("HOST", "127.0.0.1");
+    }
     cmd.env(tamma_core::AGENT_SESSION_ENV, "1");
     // Seal an unattended data folder before anything runs; refuse when that fails.
     agent_pids
@@ -3778,6 +3849,7 @@ pub fn start_preview_command_with_timeout(
 
     let deadline = Instant::now() + timeout;
     let mut discovered_url: Option<String> = None;
+    let ephemeral_url = ephemeral_port.map(|port| format!("http://127.0.0.1:{port}/"));
     let url = loop {
         if let Ok(Some(status)) = guard.child.try_wait() {
             return Err(format!("preview_command exited early ({status})"));
@@ -3793,6 +3865,16 @@ pub fn start_preview_command_with_timeout(
         } else if let Some(u) = expected_url.as_ref() {
             if probe_loopback_ready(u) {
                 break u.clone();
+            }
+        } else if let Some(fallback) = ephemeral_url.as_ref() {
+            if probe_loopback_ready(fallback) {
+                // Give stdout/stderr a brief window in case the server logged a URL with a path.
+                if let Ok(found) = rx.recv_timeout(Duration::from_millis(120)) {
+                    if probe_loopback_ready(&found) {
+                        break found;
+                    }
+                }
+                break fallback.clone();
             }
         }
         if Instant::now() >= deadline {
@@ -6856,5 +6938,96 @@ mod rev580r6 {
             scripted.network_calls.lock().unwrap().is_empty(),
             "final bounded network read must have been performed"
         );
+    }
+
+    #[test]
+    fn detect_preview_command_picks_server_script_and_lockfile_manager() {
+        // Pure static project without package.json returns None (uses static server fallback).
+        let static_only = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(static_only.path().join("public")).unwrap();
+        std::fs::write(static_only.path().join("public/index.html"), "<h1>Hi</h1>").unwrap();
+        assert_eq!(detect_preview_command(Some(static_only.path())), None);
+
+        // API-backed web app with `public/index.html` and `scripts.start` detects `npm run start`.
+        let node_app = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(node_app.path().join("public")).unwrap();
+        std::fs::write(node_app.path().join("public/index.html"), "<h1>App</h1>").unwrap();
+        std::fs::write(
+            node_app.path().join("package.json"),
+            r#"{"scripts":{"start":"node src/server.js","test":"node --test","lint":"node scripts/lint.mjs"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_preview_command(Some(node_app.path())),
+            Some(vec!["npm".into(), "run".into(), "start".into()])
+        );
+
+        // `pnpm-lock.yaml` with `scripts.dev` picks `pnpm run dev` over `start`.
+        let pnpm_app = tempfile::tempdir().unwrap();
+        std::fs::write(pnpm_app.path().join("pnpm-lock.yaml"), "").unwrap();
+        std::fs::write(
+            pnpm_app.path().join("package.json"),
+            r#"{"scripts":{"dev":"vite","start":"node server.js"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_preview_command(Some(pnpm_app.path())),
+            Some(vec!["pnpm".into(), "run".into(), "dev".into()])
+        );
+
+        // Built `dist/index.html` with `scripts.preview` prefers `preview` over `dev`.
+        let built_app = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(built_app.path().join("dist")).unwrap();
+        std::fs::write(built_app.path().join("dist/index.html"), "<h1>Built</h1>").unwrap();
+        std::fs::write(built_app.path().join("yarn.lock"), "").unwrap();
+        std::fs::write(
+            built_app.path().join("package.json"),
+            r#"{"scripts":{"dev":"vite","preview":"vite preview"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_preview_command(Some(built_app.path())),
+            Some(vec!["yarn".into(), "run".into(), "preview".into()])
+        );
+
+        // Package without server scripts (or only echo placeholder) returns None.
+        let lib_pkg = tempfile::tempdir().unwrap();
+        std::fs::write(
+            lib_pkg.path().join("package.json"),
+            r#"{"scripts":{"test":"vitest","start":"echo noop"}}"#,
+        )
+        .unwrap();
+        assert_eq!(detect_preview_command(Some(lib_pkg.path())), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_preview_command_injects_ephemeral_port_and_probes_silent_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        // Start a tiny Python server that binds `$PORT` without printing a URL to stdout/stderr.
+        let script = r#"
+import os, http.server, socketserver
+port = int(os.environ["PORT"])
+class Quiet(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+    def log_message(self, *args):
+        pass
+with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
+    httpd.serve_forever()
+"#;
+        let argv = vec!["python3".into(), "-c".into(), script.into()];
+        let (url, guard) =
+            start_preview_command_with_timeout(tmp.path(), &argv, None, Duration::from_secs(5), &pids)
+                .expect("silent server bound to injected $PORT should be discovered");
+        assert!(
+            url.starts_with("http://127.0.0.1:") && url.ends_with('/'),
+            "unexpected discovered url: {url}"
+        );
+        assert!(probe_loopback_ready(&url));
+        drop(guard);
     }
 }
