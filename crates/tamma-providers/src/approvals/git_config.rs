@@ -112,40 +112,47 @@ fn look(cwd: &Path, preflight: bool) -> Option<Arc<Vec<Entry>>> {
 
 /// Asks git for the system and global file names once per environment on a background thread,
 /// off the synchronous turn-registration and approval paths (three probes could otherwise add
-/// up to 3 × `GIT_PROBE_TIMEOUT` on a slow/stalled host). If an approval runs before the
+/// up to 3 × `GIT_PROBE_TIMEOUT` on a slow/stalled host). Captures the full environment snapshot
+/// on the calling thread and passes it to the worker so later mutations (e.g. `HOME=A→B→A`) can
+/// never cache one environment's paths under another's hash. If an approval runs before the
 /// background warm finishes, [`entries`] lazily calls [`config_paths`].
 pub(crate) fn warm() {
     let env = Env::current();
     if !env.supported {
         return;
     }
-    static WARMED_ENV: std::sync::OnceLock<Mutex<Option<u64>>> = std::sync::OnceLock::new();
-    let slot = WARMED_ENV.get_or_init(Default::default);
+    static WARMED_ENVS: std::sync::OnceLock<Mutex<std::collections::HashSet<u64>>> =
+        std::sync::OnceLock::new();
+    let slot = WARMED_ENVS.get_or_init(Default::default);
+    let hash = env.hash;
     {
-        let mut last = slot
+        let mut seen = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *last == Some(env.hash) {
+        if seen.contains(&hash) {
             return;
         }
-        *last = Some(env.hash);
+        if seen.len() >= MAX_KNOWN_ENVS {
+            seen.clear();
+        }
+        seen.insert(hash);
     }
-    let hash = env.hash;
     if std::thread::Builder::new()
         .name("git-config-warm".into())
         .spawn(move || {
-            let _ = config_paths(hash);
+            let _ = config_paths(&env);
         })
         .is_err()
     {
-        let mut last = slot
+        let mut seen = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *last == Some(hash) {
-            *last = None;
-        }
+        seen.remove(&hash);
     }
 }
+
+/// Distinct environment snapshots kept at most in `KNOWN` / `WARMED_ENVS`.
+const MAX_KNOWN_ENVS: usize = 16;
 
 /// Folders kept at most; past it, all are read again.
 const MAX_KEPT: usize = 256;
@@ -205,12 +212,13 @@ pub(super) fn parse_listing(stdout: &[u8]) -> Option<Vec<Entry>> {
     Some(out)
 }
 
-/// Tamma's environment: a hash of all of it, and whether it leaves git's files where this
-/// reader looks for them (no `GIT_*` variable that moves, adds or scopes configuration, or
-/// moves the repository).
+/// Tamma's environment snapshot: the exact variables captured at lookup/warm time, a hash of
+/// all of them, and whether they leave git's files where this reader looks for them (no `GIT_*`
+/// variable that moves, adds or scopes configuration, or moves the repository).
 struct Env {
     hash: u64,
     supported: bool,
+    vars: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
 /// `GIT_*` variables that change nothing git reads as configuration, or where.
@@ -238,8 +246,11 @@ const UNRELATED_GIT_ENV: &[&str] = &[
 
 impl Env {
     fn current() -> Self {
+        Self::from_vars(std::env::vars_os().collect())
+    }
+
+    fn from_vars(mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)>) -> Self {
         use std::hash::{Hash, Hasher};
-        let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
         vars.sort();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         vars.hash(&mut hasher);
@@ -250,7 +261,15 @@ impl Env {
         Self {
             hash: hasher.finish(),
             supported,
+            vars,
         }
+    }
+
+    fn var_os(&self, name: &str) -> Option<&std::ffi::OsStr> {
+        self.vars
+            .iter()
+            .find(|(k, _)| k.as_os_str() == name)
+            .map(|(_, v)| v.as_os_str())
     }
 }
 
@@ -281,22 +300,20 @@ fn neutral_dir() -> PathBuf {
     }
 }
 
-fn config_paths(env: u64) -> Option<ConfigPaths> {
-    type Known = Mutex<Option<(u64, Option<ConfigPaths>)>>;
+fn config_paths(env: &Env) -> Option<ConfigPaths> {
+    type Known = Mutex<HashMap<u64, Option<ConfigPaths>>>;
     static KNOWN: std::sync::OnceLock<Known> = std::sync::OnceLock::new();
     let known = KNOWN.get_or_init(Default::default);
-    if let Some((hash, paths)) = known
+    if let Some(paths) = known
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
+        .get(&env.hash)
     {
-        if *hash == env {
-            return paths.clone();
-        }
+        return paths.clone();
     }
     let dir = neutral_dir();
     let var = |name: &str| -> Option<Vec<PathBuf>> {
-        let (_, out) = super::git_output(&dir, &["var", name], &[0])?;
+        let (_, out) = super::git_output_with_env(&dir, &["var", name], &[0], &env.vars)?;
         let text = String::from_utf8(out).ok()?;
         Some(
             text.lines()
@@ -317,7 +334,7 @@ fn config_paths(env: u64) -> Option<ConfigPaths> {
         let system = system.into_iter().next();
         // Every file outside a repository that git lists a setting from: its built-in one, or
         // one the system or global files include (read here from those).
-        let (_, listing) = super::git_output(
+        let (_, listing) = super::git_output_with_env(
             &dir,
             &[
                 "config",
@@ -327,6 +344,7 @@ fn config_paths(env: u64) -> Option<ConfigPaths> {
                 "--list",
             ],
             &[0],
+            &env.vars,
         )?;
         let mut builtin: Option<PathBuf> = None;
         let mut fields = listing.split(|b| *b == 0);
@@ -354,9 +372,13 @@ fn config_paths(env: u64) -> Option<ConfigPaths> {
             global,
         })
     })();
-    *known
+    let mut map = known
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((env, paths.clone()));
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map.len() >= MAX_KNOWN_ENVS {
+        map.clear();
+    }
+    map.insert(env.hash, paths.clone());
     paths
 }
 
@@ -528,15 +550,16 @@ pub(crate) fn reads() -> usize {
 #[cfg(test)]
 pub(crate) fn read_in_process() -> bool {
     // Off Unix a folder's owner is not checked here, so every read is left to git.
-    cfg!(unix) && Env::current().supported && config_paths(Env::current().hash).is_some()
+    let env = Env::current();
+    cfg!(unix) && env.supported && config_paths(&env).is_some()
 }
 
 /// Reads git's configuration for `cwd` in-process. `None` when the files can't be known.
 fn read(cwd: &Path, env: &Env) -> Option<Read> {
     #[cfg(test)]
     READS.with(|n| n.set(n.get() + 1));
-    let paths = config_paths(env.hash)?;
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let paths = config_paths(env)?;
+    let home = env.var_os("HOME").map(PathBuf::from);
     let mut r = Reader {
         home,
         sources: Vec::new(),
@@ -1471,5 +1494,64 @@ mod tests {
     fn neutral_dir_on_unix_is_root_not_tmpdir() {
         assert_eq!(neutral_dir(), PathBuf::from("/"));
         assert_ne!(neutral_dir(), std::env::temp_dir());
+    }
+
+    /// Regression test: `config_paths(&env)` must run `git` with the captured `Env` snapshot
+    /// (`HOME`, `XDG_CONFIG_HOME`, etc.) rather than the live process environment, so a background
+    /// warm captured under `HOME=A` can never cache `HOME=B`'s paths under `A`'s hash.
+    #[cfg(unix)]
+    #[test]
+    fn config_paths_uses_captured_env_snapshot_not_live_env() {
+        let tmp_a = tempfile::tempdir().unwrap();
+        let tmp_b = tempfile::tempdir().unwrap();
+        let home_a = tmp_a.path().join("home-a");
+        let xdg_a = tmp_a.path().join("xdg-a");
+        let home_b = tmp_b.path().join("home-b");
+        let xdg_b = tmp_b.path().join("xdg-b");
+        std::fs::create_dir_all(&home_a).unwrap();
+        std::fs::create_dir_all(&xdg_a).unwrap();
+        std::fs::create_dir_all(&home_b).unwrap();
+        std::fs::create_dir_all(&xdg_b).unwrap();
+
+        let make_env = |home: &Path, xdg: &Path| {
+            let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+                .filter(|(k, _)| {
+                    let s = k.to_string_lossy();
+                    s != "HOME" && s != "XDG_CONFIG_HOME" && !s.starts_with("GIT_")
+                })
+                .collect();
+            vars.push(("HOME".into(), home.as_os_str().to_os_string()));
+            vars.push(("XDG_CONFIG_HOME".into(), xdg.as_os_str().to_os_string()));
+            Env::from_vars(vars)
+        };
+
+        let env_a = make_env(&home_a, &xdg_a);
+        let env_b = make_env(&home_b, &xdg_b);
+        assert_ne!(env_a.hash, env_b.hash);
+
+        let paths_a = config_paths(&env_a).expect("config_paths should resolve for env A");
+        let paths_b = config_paths(&env_b).expect("config_paths should resolve for env B");
+
+        assert!(
+            paths_a.global.iter().any(|p| p.starts_with(&home_a) || p.starts_with(&xdg_a)),
+            "env A global paths must reflect captured HOME/XDG_CONFIG_HOME ({home_a:?}/{xdg_a:?}), got {:?}",
+            paths_a.global
+        );
+        assert!(
+            !paths_a
+                .global
+                .iter()
+                .any(|p| p.starts_with(&home_b) || p.starts_with(&xdg_b)),
+            "env A global paths must not contain env B paths: {:?}",
+            paths_a.global
+        );
+        assert!(
+            paths_b.global.iter().any(|p| p.starts_with(&home_b) || p.starts_with(&xdg_b)),
+            "env B global paths must reflect captured HOME/XDG_CONFIG_HOME ({home_b:?}/{xdg_b:?}), got {:?}",
+            paths_b.global
+        );
+        // Re-querying env A hits A's cached paths, not B's.
+        let paths_a_again = config_paths(&env_a).unwrap();
+        assert_eq!(paths_a_again.global, paths_a.global);
     }
 }

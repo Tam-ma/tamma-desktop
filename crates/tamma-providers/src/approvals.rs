@@ -4753,34 +4753,191 @@ const GIT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10
 /// Maximum stdout bytes captured from a read-only git probe (fail closed if exceeded).
 const GIT_PROBE_STDOUT_MAX: usize = 8 * 1024 * 1024;
 
-/// Runs `work` on a helper thread while strictly bounding the caller's wait to `timeout`.
+/// Maximum number of concurrent/orphaned git approval probe worker threads allowed at once.
 ///
-/// On timeout the caller notifies the helper via `cancel_rx` and returns `None` immediately,
-/// without blocking on stalled process creation or uninterruptible child reaping.
+/// If a filesystem or macOS TCC call stays persistently stalled, timed-out workers cannot be
+/// forcibly terminated until the kernel unblocks them. Capping outstanding workers prevents
+/// unbounded thread leaks across repeated approvals: once the cap is full, further probes fail
+/// closed immediately without spawning another thread or child process.
+const GIT_PROBE_MAX_WORKERS: usize = 4;
+
+const PROBE_WORKER_RUNNING: u8 = 0;
+const PROBE_WORKER_ORPHANED: u8 = 1;
+const PROBE_WORKER_FINISHED: u8 = 2;
+
+struct PoolState {
+    /// Total currently live helper threads (healthy + orphaned). Always `<= max`.
+    active: usize,
+    /// Subset of `active` whose callers already timed out while the worker remained live.
+    orphaned: usize,
+}
+
+struct ProbePool {
+    state: std::sync::Mutex<PoolState>,
+    cv: std::sync::Condvar,
+    max: usize,
+}
+
+struct ProbeSlot<'a> {
+    pool: &'a ProbePool,
+    /// State of this worker, mutated only while holding `pool.state`.
+    status: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl Drop for ProbeSlot<'_> {
+    fn drop(&mut self) {
+        let mut st = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = self
+            .status
+            .swap(PROBE_WORKER_FINISHED, std::sync::atomic::Ordering::Relaxed);
+        st.active = st.active.saturating_sub(1);
+        if prev == PROBE_WORKER_ORPHANED {
+            st.orphaned = st.orphaned.saturating_sub(1);
+        }
+        self.pool.cv.notify_all();
+    }
+}
+
+impl ProbePool {
+    const fn new(max: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(PoolState {
+                active: 0,
+                orphaned: 0,
+            }),
+            cv: std::sync::Condvar::new(),
+            max,
+        }
+    }
+
+    /// Acquires one of the `self.max` worker permits, respecting `deadline`.
+    ///
+    /// - If all `self.max` slots are occupied by timed-out/orphaned workers (`orphaned >= max`),
+    ///   fails closed immediately without waiting or spawning.
+    /// - If slots are temporarily busy with healthy concurrent probes (`orphaned < max`), waits
+    ///   for a slot up to `deadline`, aborting immediately if remaining healthy slots become
+    ///   orphaned while waiting.
+    fn acquire(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Option<(ProbeSlot<'_>, std::sync::Arc<std::sync::atomic::AtomicU8>)> {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if st.active < self.max {
+                st.active += 1;
+                let status =
+                    std::sync::Arc::new(std::sync::atomic::AtomicU8::new(PROBE_WORKER_RUNNING));
+                return Some((
+                    ProbeSlot {
+                        pool: self,
+                        status: std::sync::Arc::clone(&status),
+                    },
+                    status,
+                ));
+            }
+            if st.orphaned >= self.max {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (guard, wait_res) = self
+                .cv
+                .wait_timeout(st, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st = guard;
+            if wait_res.timed_out() && st.active >= self.max {
+                return None;
+            }
+        }
+    }
+
+    fn mark_orphaned(&self, status: &std::sync::atomic::AtomicU8) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if status.load(std::sync::atomic::Ordering::Relaxed) == PROBE_WORKER_RUNNING {
+            status.store(PROBE_WORKER_ORPHANED, std::sync::atomic::Ordering::Relaxed);
+            st.orphaned += 1;
+            // Wake any caller waiting on a healthy slot so it fails closed immediately if the
+            // pool is now saturated with orphaned workers.
+            self.cv.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn active_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+    }
+
+    /// Runs `work` on a helper thread while strictly bounding the caller's wait to `timeout`
+    /// and capping the total number of live helpers to `self.max`.
+    ///
+    /// When the cap is saturated by stalled/orphaned helpers, fails closed (`None`) straight away
+    /// without waiting or spawning anything. On timeout, marks the worker orphaned, notifies it
+    /// via `cancel_rx`, and returns `None` immediately without blocking on stalled process
+    /// creation or uninterruptible child reaping.
+    fn run_bounded<T: Send + 'static>(
+        &'static self,
+        timeout: std::time::Duration,
+        work: impl FnOnce(std::sync::mpsc::Receiver<()>) -> Option<T> + Send + 'static,
+    ) -> Option<T> {
+        let deadline = std::time::Instant::now() + timeout;
+        let Some((slot, status)) = self.acquire(deadline) else {
+            tracing::warn!(
+                max_workers = self.max,
+                "git approval probe worker cap saturated; failing closed without spawning"
+            );
+            return None;
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
+        // If thread creation fails, `slot` is dropped here and releases the permit.
+        let spawned = std::thread::Builder::new()
+            .name("git-probe".into())
+            .spawn(move || {
+                let _slot = slot;
+                let res = work(cancel_rx);
+                let _ = done_tx.send(res);
+            });
+        if spawned.is_err() {
+            return None;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match done_rx.recv_timeout(remaining) {
+            Ok(res) => res,
+            Err(_) => {
+                self.mark_orphaned(&status);
+                tracing::warn!(
+                    timeout_ms = timeout.as_millis() as u64,
+                    "git approval probe timed out; cancelling helper"
+                );
+                let _ = cancel_tx.send(());
+                None
+            }
+        }
+    }
+}
+
+static GIT_PROBE_POOL: ProbePool = ProbePool::new(GIT_PROBE_MAX_WORKERS);
+
 fn run_bounded_work<T: Send + 'static>(
     timeout: std::time::Duration,
     work: impl FnOnce(std::sync::mpsc::Receiver<()>) -> Option<T> + Send + 'static,
 ) -> Option<T> {
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
-    std::thread::Builder::new()
-        .name("git-probe".into())
-        .spawn(move || {
-            let res = work(cancel_rx);
-            let _ = done_tx.send(res);
-        })
-        .ok()?;
-    match done_rx.recv_timeout(timeout) {
-        Ok(res) => res,
-        Err(_) => {
-            tracing::warn!(
-                timeout_ms = timeout.as_millis() as u64,
-                "git approval probe timed out; cancelling helper"
-            );
-            let _ = cancel_tx.send(());
-            None
-        }
-    }
+    GIT_PROBE_POOL.run_bounded(timeout, work)
 }
 
 /// Runs `cmd` with a hard wall-clock bound on the caller's wait.
@@ -4905,6 +5062,35 @@ type GitOutputHook = Box<dyn Fn(&Path, &[&str], &[i32]) -> Option<Option<(i32, V
 thread_local! {
     static TEST_GIT_OUTPUT_OVERRIDE: std::cell::RefCell<Option<GitOutputHook>> =
         std::cell::RefCell::new(None);
+}
+
+/// Runs git in `cwd` with an explicit environment snapshot; its output when it exits with one
+/// of `codes`. Clearing and applying `env_os` ensures a background probe (such as `git_config::warm`)
+/// sees the exact environment captured when it was scheduled rather than a mutated live process env.
+fn git_output_with_env(
+    cwd: &Path,
+    args: &[&str],
+    codes: &[i32],
+    env_os: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Option<(i32, Vec<u8>)> {
+    #[cfg(test)]
+    if let Some(res) = TEST_GIT_OUTPUT_OVERRIDE
+        .with(|hook| hook.borrow().as_ref().and_then(|f| f(cwd, args, codes)))
+    {
+        return res;
+    }
+    let env_strings: Vec<(String, String)> = env_os
+        .iter()
+        .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v.to_str()?.to_owned())))
+        .collect();
+    let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    let mut cmd = crate::detect::build_command_no_window("git", &args, &env_strings).ok()?;
+    cmd.env_clear();
+    cmd.envs(env_os.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str())));
+    #[cfg(windows)]
+    cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
+    cmd.current_dir(cwd);
+    run_cmd_bounded(cmd, codes, GIT_PROBE_TIMEOUT)
 }
 
 /// Runs git in `cwd` with Tamma's environment; its output when it exits with one of `codes`.
@@ -11948,18 +12134,114 @@ mod ask_reasons {
 
     #[test]
     fn bounded_probe_returns_at_deadline_even_if_worker_is_uninterruptible() {
+        static TEST_POOL: ProbePool = ProbePool::new(GIT_PROBE_MAX_WORKERS);
         let started = std::time::Instant::now();
-        let res: Option<()> = run_bounded_work(std::time::Duration::from_millis(80), |_cancel| {
-            // Simulate a stalled spawn or child.wait() stuck in uninterruptible I/O (e.g. macOS
-            // TCC getcwd): ignores cancellation and sleeps well past the caller's deadline.
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            Some(())
-        });
+        let res: Option<()> =
+            TEST_POOL.run_bounded(std::time::Duration::from_millis(80), |_cancel| {
+                // Simulate a stalled spawn or child.wait() stuck in uninterruptible I/O (e.g. macOS
+                // TCC getcwd): ignores cancellation and sleeps well past the caller's deadline.
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                Some(())
+            });
         assert!(res.is_none(), "timed-out worker must fail closed with None");
         assert!(
             started.elapsed() < std::time::Duration::from_millis(800),
             "caller must not block on stalled spawn or child.wait(), took {:?}",
             started.elapsed()
+        );
+    }
+
+    /// Regression test: under a persistent stall (blocked spawn / uninterruptible wait), the
+    /// number of live probe helpers never exceeds `GIT_PROBE_MAX_WORKERS` and calls beyond the
+    /// cap fail closed straight away without spawning additional workers.
+    #[test]
+    fn persistent_stall_caps_outstanding_helpers_and_fails_closed_fast() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        static CAP_POOL: ProbePool = ProbePool::new(GIT_PROBE_MAX_WORKERS);
+
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let workers_started = Arc::new(AtomicUsize::new(0));
+        let max_observed = Arc::new(AtomicUsize::new(0));
+
+        // Fill all `GIT_PROBE_MAX_WORKERS` slots with persistently stalled workers that ignore
+        // cancellation until `release` is signalled.
+        for _ in 0..GIT_PROBE_MAX_WORKERS {
+            let rel = Arc::clone(&release);
+            let started_ctr = Arc::clone(&workers_started);
+            let max_ctr = Arc::clone(&max_observed);
+            let res: Option<()> =
+                CAP_POOL.run_bounded(std::time::Duration::from_millis(25), move |_cancel| {
+                    started_ctr.fetch_add(1, Ordering::AcqRel);
+                    let active = CAP_POOL.active_count();
+                    max_ctr.fetch_max(active, Ordering::AcqRel);
+                    let (lock, cv) = &*rel;
+                    let mut done = lock.lock().unwrap();
+                    while !*done {
+                        done = cv.wait(done).unwrap();
+                    }
+                    Some(())
+                });
+            assert!(res.is_none(), "stalled probe must time out with None");
+        }
+
+        assert_eq!(
+            CAP_POOL.active_count(),
+            GIT_PROBE_MAX_WORKERS,
+            "all cap slots should be occupied by stalled workers"
+        );
+
+        // Calls beyond the cap (e.g. 8 more approvals) must NOT spawn new workers and must return
+        // `None` straight away even when given a long 5s timeout.
+        let extra_started = std::time::Instant::now();
+        for _ in 0..8 {
+            let started_ctr = Arc::clone(&workers_started);
+            let res: Option<()> =
+                CAP_POOL.run_bounded(std::time::Duration::from_secs(5), move |_cancel| {
+                    started_ctr.fetch_add(1, Ordering::AcqRel);
+                    Some(())
+                });
+            assert!(
+                res.is_none(),
+                "probe beyond worker cap must fail closed immediately"
+            );
+            assert!(
+                CAP_POOL.active_count() <= GIT_PROBE_MAX_WORKERS,
+                "active helper count must never exceed GIT_PROBE_MAX_WORKERS"
+            );
+        }
+        assert!(
+            extra_started.elapsed() < std::time::Duration::from_millis(500),
+            "8 over-cap probes must fail closed immediately without waiting on 5s timeout, took {:?}",
+            extra_started.elapsed()
+        );
+        assert_eq!(
+            workers_started.load(Ordering::Acquire),
+            GIT_PROBE_MAX_WORKERS,
+            "over-cap probes must never spawn extra workers"
+        );
+        assert!(max_observed.load(Ordering::Acquire) <= GIT_PROBE_MAX_WORKERS);
+
+        // Unblock the stalled workers and verify slots drain cleanly back to 0 so probes work again.
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while CAP_POOL.active_count() > 0 && std::time::Instant::now() < drain_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            CAP_POOL.active_count(),
+            0,
+            "slots must drain once workers exit"
+        );
+        assert_eq!(
+            CAP_POOL.run_bounded(std::time::Duration::from_secs(1), |_| Some(42)),
+            Some(42),
+            "pool must recover once stalled workers finish"
         );
     }
 
