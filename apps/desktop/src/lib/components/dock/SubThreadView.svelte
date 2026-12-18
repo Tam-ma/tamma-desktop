@@ -106,6 +106,10 @@
   const review = $derived(daemon.state.threads[sub.projectId]?.find(item => item.kind === "review" && item.workflowId === sub.workflowId && item.reviewKind === reviewKind));
   const leadAllDone = $derived(isLeadAllDone(sub, daemon.projectSubThreads, daemon.state.completions));
   const whoTone = { agent: "text-fg", user: "text-steer", tool: "text-muted font-mono" } as const;
+  // Share the dock's one scroll area. A second flex-1 log took half the height
+  // even when there were no messages, clipping the review below its heading.
+  const reviewWorkflow = $derived(sub.workflowId);
+  const reviewVersion = $derived(review?.kind === "review" ? review.version : sub.status);
 </script>
 
 <div class="flex h-full min-h-0 flex-col" data-testid="subthread-view" data-subthread={sub.id}>
@@ -132,10 +136,14 @@
       <details><summary aria-label="Details" data-testid="subthread-failure-details">Details</summary><code>{sub.failure.code}</code><pre class="whitespace-pre-wrap">{JSON.stringify(sub.failure.details, null, 2)}</pre></details>
     </div>
   {/if}
-  {#if sub.workflowId && reviewKind}
-    <div class="min-h-0 flex-1 overflow-auto px-4"><ReviewThread workflowId={sub.workflowId} kind={reviewKind} version={review?.kind === "review" ? review.version : sub.status} expanded /></div>
-  {/if}
-  <VirtualStream items={sub.lines} label="@{sub.agent} sub-thread output" class="flex-1 px-4 py-1" estimateSize={22}>
+  {#snippet reviewHeader()}
+    {#if reviewWorkflow && reviewKind}
+      <div class="[&>details]:my-0 [&>details]:py-1 [&_section]:mt-1 [&_section]:pt-1">
+        <ReviewThread workflowId={reviewWorkflow} kind={reviewKind} version={reviewVersion} expanded />
+      </div>
+    {/if}
+  {/snippet}
+  <VirtualStream items={sub.lines} header={reviewKind ? reviewHeader : undefined} followTail={!reviewKind} label="@{sub.agent} sub-thread output" class="flex-1 px-4 py-1" estimateSize={22}>
     {#snippet row(line)}
       <p class="whitespace-pre-wrap py-0.5 text-xs leading-5 {whoTone[line.who]}">{line.who === "user" ? "you → " : ""}{reviewKind && line.who !== "user" ? reviewProse(line.text) : line.who === "agent" ? readableOutput(line.text) : line.text}</p>
     {/snippet}
