@@ -705,7 +705,12 @@ pub fn evaluate(
                         }
                     }
                     if let Some(u) = oracle.usage(&e.instance_id) {
-                        if let Some(b) = u.blocks(Some(&e.model)) {
+                        // Resolve an unpinned entry ("") to the account's default model before
+                        // checking per-model / model-group limits so an exhausted sibling group
+                        // does not block a known default model, while an opaque default (None)
+                        // still fails closed.
+                        let effective_model = inst.effective_model(&e.model);
+                        if let Some(b) = u.blocks(effective_model) {
                             // With no quiet usage read, the account is tried again once its reset
                             // time has passed: one turn per reset time, recorded when it is sent.
                             // With no reset time known it waits (never repeated blind turns). A
@@ -726,7 +731,7 @@ pub fn evaluate(
                                 });
                                 next = b.resets_at_ms.filter(|r| *r > now);
                             }
-                        } else if let Some(w) = u.group_out(Some(&e.model), now) {
+                        } else if let Some(w) = u.group_out(effective_model, now) {
                             // This model's group is used up; the account's other groups may
                             // still have room.
                             ex.push(Exclusion::QuotaExhausted {
@@ -735,7 +740,9 @@ pub fn evaluate(
                             });
                             next = w.resets_at_ms.filter(|r| *r > now);
                         }
-                        if let Some(until) = u.model_unavailable(&e.model, now) {
+                        if let Some(until) =
+                            u.model_unavailable(effective_model.unwrap_or(&e.model), now)
+                        {
                             ex.push(Exclusion::ModelUnavailable { until_ms: until });
                             next = Some(next.map_or(until, |n: i64| n.max(until)));
                         }
@@ -744,7 +751,7 @@ pub fn evaluate(
                             next = Some(next.map_or(until, |n: i64| n.max(until)));
                         }
                         if let Some(pct) =
-                            u.max_pct(oracle.limits(&e.instance_id), Some(&e.model), now)
+                            u.max_pct(oracle.limits(&e.instance_id), effective_model, now)
                         {
                             let threshold = if req.long_task {
                                 policy.preemptive_threshold_pct.min(crate::limits::NEAR_PCT)
@@ -753,8 +760,8 @@ pub fn evaluate(
                             };
                             if !ignore_threshold
                                 && pct >= threshold
-                                && u.blocks(Some(&e.model)).is_none()
-                                && u.group_out(Some(&e.model), now).is_none()
+                                && u.blocks(effective_model).is_none()
+                                && u.group_out(effective_model, now).is_none()
                             {
                                 ex.push(Exclusion::OverThreshold {
                                     used_pct: pct,
@@ -1275,5 +1282,183 @@ mod tests {
         r.get_mut("claude-personal").unwrap().enabled = false;
         let d = run(&r, 50_000);
         assert_eq!(d[1].exclusions, vec![Exclusion::Disabled]);
+    }
+
+    #[test]
+    fn blank_entry_resolves_account_default_model_before_group_quota() {
+        use crate::usage::{Provenance, UsageSnapshot, UsageWindow, WindowGroup, WindowKind};
+
+        let mut reg = Registry::default();
+        let spec = InstanceSpec {
+            instance_id: "agy".into(),
+            driver: "antigravity".into(),
+            billing: Some(Billing::Subscription),
+            models: vec![
+                "gemini-4-neon-medium".into(),
+                "claude-opus-5-5-medium".into(),
+            ],
+            ..InstanceSpec::default()
+        };
+        reg.create(spec, 1).unwrap();
+
+        let group_window =
+            |id: &str, group: &str, models: &[&str], pct: f64, resets: i64| UsageWindow {
+                id: id.into(),
+                kind: WindowKind::Weekly,
+                label: id.into(),
+                used_percent: pct,
+                resets_at_ms: Some(resets),
+                window_duration_mins: Some(7 * 24 * 60),
+                model_scope: None,
+                group: Some(WindowGroup {
+                    name: group.into(),
+                    models: models.iter().map(|m| (*m).to_owned()).collect(),
+                }),
+                provenance: Provenance::UpstreamProbe,
+            };
+
+        let make_usage = |gemini_pct: f64, third_party_pct: f64| {
+            let mut u = UsageState::new(1);
+            u.apply_probe(
+                UsageSnapshot {
+                    checked_at_ms: 1_000,
+                    full: true,
+                    windows: vec![
+                        group_window(
+                            "agy:gemini-weekly",
+                            "Gemini Models",
+                            &["gemini-4-neon-medium"],
+                            gemini_pct,
+                            50_000,
+                        ),
+                        group_window(
+                            "agy:3p-weekly",
+                            "Claude and GPT models",
+                            &["claude-opus-5-5-medium"],
+                            third_party_pct,
+                            60_000,
+                        ),
+                    ],
+                    reset_credits: vec![],
+                    zero_spend_cap: None,
+                    source: Provenance::UpstreamProbe,
+                    runtime: None,
+                    renewal: None,
+                },
+                1,
+            )
+            .unwrap();
+            u
+        };
+
+        let eval = |r: &Registry, model: &str, usage: UsageState| {
+            let c = chain("c", ChainScope::default(), vec![entry("agy", model)]);
+            let mut cfg = ChainConfig::default();
+            cfg.upsert(c.clone(), None, None, r).unwrap();
+            let o = O {
+                reg: r,
+                usage: BTreeMap::from([("agy".into(), usage)]),
+                budget_denied: Vec::new(),
+            };
+            evaluate(&cfg, &c, &RoutingRequest::default(), &o, None)
+                .pop()
+                .unwrap()
+        };
+
+        // 1. No default model on the account: blank entry still fails closed across all groups.
+        let d = eval(&reg, "", make_usage(40.0, 100.0));
+        assert!(!d.eligible, "opaque default must fail closed: {d:?}");
+        assert_eq!(
+            d.exclusions,
+            vec![Exclusion::QuotaExhausted {
+                window: Some("agy:3p-weekly".into()),
+                resets_at_ms: Some(60_000),
+            }]
+        );
+
+        // 2. Account default_model in the healthy Gemini group: blank entry stays eligible
+        //    even though the unrelated Claude/GPT group is exhausted.
+        reg.get_mut("agy").unwrap().default_model = Some("gemini-4-neon-medium".into());
+        let d = eval(&reg, "", make_usage(40.0, 100.0));
+        assert!(
+            d.eligible,
+            "default model in healthy group should stay eligible: {d:?}"
+        );
+
+        // 3. Unrelated group over preemptive threshold (98% < 100%) must not push the default
+        //    model's healthy group over threshold either.
+        let d = eval(&reg, "", make_usage(40.0, 98.0));
+        assert!(
+            d.eligible,
+            "unrelated group near threshold must not trigger OverThreshold: {d:?}"
+        );
+
+        // 4. Explicit entry model still overrides default_model and hits the exhausted group.
+        let d = eval(&reg, "claude-opus-5-5-medium", make_usage(40.0, 100.0));
+        assert!(!d.eligible, "{d:?}");
+        assert_eq!(
+            d.exclusions,
+            vec![Exclusion::QuotaExhausted {
+                window: Some("agy:3p-weekly".into()),
+                resets_at_ms: Some(60_000),
+            }]
+        );
+
+        // 5. Account default_model in the exhausted 3p group: blank entry is excluded.
+        reg.get_mut("agy").unwrap().default_model = Some("claude-opus-5-5-medium".into());
+        let d = eval(&reg, "", make_usage(40.0, 100.0));
+        assert!(!d.eligible, "{d:?}");
+        assert_eq!(
+            d.exclusions,
+            vec![Exclusion::QuotaExhausted {
+                window: Some("agy:3p-weekly".into()),
+                resets_at_ms: Some(60_000),
+            }]
+        );
+
+        // 6. Account config.model fallback also resolves when default_model is None.
+        let inst = reg.get_mut("agy").unwrap();
+        inst.default_model = None;
+        inst.config = serde_json::json!({ "model": "gemini-4-neon-medium" });
+        let d = eval(&reg, "", make_usage(40.0, 100.0));
+        assert!(
+            d.eligible,
+            "config.model in healthy group should stay eligible: {d:?}"
+        );
+
+        // 7. Model-specific hard block and model_unavailable on the resolved default model
+        //    are enforced for a blank entry (never fail open).
+        let mut blocked = make_usage(40.0, 40.0);
+        blocked.record_quota_error(
+            Some("agy:gemini-weekly".into()),
+            Some(WindowKind::Weekly),
+            Some("gemini-4-neon-medium".into()),
+            Some(50_000),
+            1_000,
+        );
+        let d = eval(&reg, "", blocked);
+        assert!(
+            !d.eligible,
+            "hard block on resolved default must exclude blank entry: {d:?}"
+        );
+        assert_eq!(
+            d.exclusions,
+            vec![Exclusion::QuotaExhausted {
+                window: Some("agy:gemini-weekly".into()),
+                resets_at_ms: Some(50_000),
+            }]
+        );
+
+        let mut unavail = make_usage(40.0, 40.0);
+        unavail.record_model_unavailable("gemini-4-neon-medium", 1_000);
+        let d = eval(&reg, "", unavail);
+        assert!(
+            !d.eligible,
+            "model_unavailable on resolved default must exclude blank entry: {d:?}"
+        );
+        assert!(matches!(
+            d.exclusions.as_slice(),
+            [Exclusion::ModelUnavailable { .. }]
+        ));
     }
 }
