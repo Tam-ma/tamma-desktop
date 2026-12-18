@@ -667,6 +667,11 @@ pub struct VisualVerifyResult {
     /// interactive UI flow to test (`{"done":true,"passed":true,"no_flow":true}`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub flow_no_flow: bool,
+    /// When a requested interactive UI flow could not run (for example, external `preview_url`
+    /// without `allow_interactive_flow`, or missing preview worktree inputs), names why so the
+    /// result is reported as unverified rather than passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_skipped_reason: Option<String>,
 }
 
 impl VisualVerifyResult {
@@ -695,7 +700,27 @@ impl VisualVerifyResult {
             design_checks: Vec::new(),
             flow_summary: None,
             flow_no_flow: false,
+            flow_skipped_reason: None,
         }
+    }
+
+    /// Reason a requested interactive UI flow was skipped (either explicitly recorded in
+    /// `flow_skipped_reason` or reflected in a `"Skipped interactive flow: …"` `flow_summary`).
+    pub fn effective_flow_skip_reason(&self) -> Option<&str> {
+        if let Some(reason) = self
+            .flow_skipped_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(reason);
+        }
+        self.flow_summary
+            .as_deref()
+            .map(str::trim)
+            .and_then(|s| s.strip_prefix("Skipped interactive flow:"))
+            .map(|s| s.trim().trim_end_matches('.'))
+            .filter(|s| !s.is_empty())
     }
 
     pub fn has_unaccepted_blocking(&self) -> bool {
@@ -709,7 +734,7 @@ impl VisualVerifyResult {
             "skipped"
         } else if self.blocks_completion {
             "failed"
-        } else if self.flow_no_flow {
+        } else if self.flow_no_flow || self.effective_flow_skip_reason().is_some() {
             "unverified"
         } else if self.passed || !self.blocks_completion {
             "passed"
@@ -868,14 +893,18 @@ fn format_check_results(result: &VisualVerifyResult) -> String {
             }
         );
     }
-    let verdict = if result.passed {
-        "PASSED"
-    } else if result.flow_no_flow && !result.blocks_completion {
-        "UNVERIFIED (interactive flow not exercised: no_flow)"
-    } else if !result.blocks_completion {
-        "ACCEPTED (findings accepted)"
-    } else {
+    let flow_skip_reason = result.effective_flow_skip_reason();
+    let verdict = if result.blocks_completion {
         "FAILED (blocking findings — blocks completion unless fixed or accepted by the user)"
+            .to_owned()
+    } else if let Some(reason) = flow_skip_reason {
+        format!("UNVERIFIED (interactive flow skipped: {reason})")
+    } else if result.flow_no_flow {
+        "UNVERIFIED (interactive flow not exercised: no_flow)".to_owned()
+    } else if result.passed {
+        "PASSED".to_owned()
+    } else {
+        "ACCEPTED (findings accepted)".to_owned()
     };
     let interactions_status = if !result.checks.interactions.passed {
         format!(
@@ -883,6 +912,11 @@ fn format_check_results(result: &VisualVerifyResult) -> String {
             result.checks.interactions.executed_count.unwrap_or(0),
             result.checks.interactions.issue_count
         )
+    } else if flow_skip_reason.is_some() {
+        match result.checks.interactions.executed_count.unwrap_or(0) {
+            0 => "unverified (skipped)".to_owned(),
+            n => format!("unverified (skipped; {n} configured executed)"),
+        }
     } else if result.flow_no_flow {
         match result.checks.interactions.executed_count.unwrap_or(0) {
             0 => "unverified (no_flow)".to_owned(),
@@ -1839,6 +1873,7 @@ impl Workflows {
         // Govern `preview_command` as its own command-execution action BEFORE spawning any process
         // (same autonomy level as other project command execution; asks at default dial levels).
         let has_preview_command = preview_command.is_some();
+        let has_preview_url = preview_url.is_some();
         if let Some(cmd_display) = preview_command_display.as_deref() {
             let preview_stage = format!("{stage_id}:preview-command");
             let preview_summary = match preview_url.as_deref() {
@@ -2091,12 +2126,34 @@ impl Workflows {
                     "Skipped interactive flow: isolated preview worktree failed ({reason})."
                 ));
             }
-        } else if !allow_interactive_flow
-            && !flow_context.is_empty()
-            && result.flow_summary.is_none()
-        {
-            if let Some(reason) = preview_worktree_skip_reason {
-                result.flow_summary = Some(format!("Skipped interactive flow: {reason}."));
+        } else if !result.skipped && !allow_interactive_flow && !flow_context.is_empty() {
+            let skip_reason = if let Some(reason) = preview_worktree_skip_reason {
+                Some(reason)
+            } else if !has_preview_command
+                && has_preview_url
+                && (!asked.trim().is_empty() || !design.is_empty())
+            {
+                if !allow_external_flow {
+                    Some("external preview_url without allow_interactive_flow".to_owned())
+                } else if !is_loopback_url(&target_url) && !allow_remote_interactions {
+                    Some("remote preview_url without allow_remote_interactions".to_owned())
+                } else {
+                    Some("interactive flow disabled for preview target".to_owned())
+                }
+            } else {
+                None
+            };
+            if let Some(reason) = skip_reason {
+                result.flow_skipped_reason = Some(reason.clone());
+                if result.flow_summary.is_none() {
+                    result.flow_summary = Some(format!("Skipped interactive flow: {reason}."));
+                }
+                if !result.blocks_completion {
+                    result.passed = false;
+                    result.summary = format!(
+                        "App screen checks completed; interactive UI flow was skipped ({reason})."
+                    );
+                }
             }
         }
         drop(app_guard);
@@ -2597,6 +2654,7 @@ impl Workflows {
             design_checks: Vec::new(),
             flow_summary,
             flow_no_flow,
+            flow_skipped_reason: None,
         })
     }
 
@@ -2679,6 +2737,7 @@ impl Workflows {
         let mut history: Vec<Value> = Vec::new();
         let mut total_actions_attempted = 0usize;
         let mut total_actions_succeeded = 0usize;
+        let mut total_interactive_actions_succeeded = 0usize;
         let mut last_summary: Option<String> = None;
         let mut verdict: Option<FlowVerdict> = None;
 
@@ -2710,15 +2769,17 @@ impl Workflows {
             // reading untrusted page content. `allowed_tools: None` avoids failing closed
             // (`restrictions_unenforced`) on drivers without native tool allowlists (Codex, ACP),
             // and any reply containing tool calls is rejected below as inconclusive.
+            let call_seq = NEXT_FLOW_CALL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let turn_key = format!("{}:{stage_id}:flow:{turn}:{call_seq:x}", wf.workflow_id);
             let req = crate::ports::ChatRequest {
-                message_id: format!("{}:{stage_id}:flow:{turn}", wf.workflow_id),
+                message_id: turn_key.clone(),
                 project_id: wf.project_id.clone(),
                 cwd: None,
                 approval_policy: Default::default(),
                 text: format!("Visual flow check (turn {turn})"),
                 prompt,
                 allowed_tools: None,
-                workflow_id: Some(format!("{}:{stage_id}:flow:{turn}", wf.workflow_id)),
+                workflow_id: Some(turn_key),
                 run_id: Some(wf.workflow_id.clone()),
                 model: None,
                 options: None,
@@ -2817,12 +2878,12 @@ impl Workflows {
                     }
                 } else {
                     match parsed.passed {
-                        Some(true) if total_actions_succeeded > 0 => {
+                        Some(true) if total_interactive_actions_succeeded > 0 => {
                             verdict = Some(FlowVerdict::Passed);
                         }
                         Some(true) => {
                             verdict = Some(FlowVerdict::Inconclusive(
-                                "flow planner reported passed without executing any successful browser actions"
+                                "flow planner reported passed without executing any successful interactive browser actions (click/type/select)"
                                     .to_owned(),
                             ));
                         }
@@ -2958,6 +3019,9 @@ impl Workflows {
                 match exec_res {
                     Ok(()) => {
                         total_actions_succeeded += 1;
+                        if matches!(kind.as_str(), "click" | "type" | "select") {
+                            total_interactive_actions_succeeded += 1;
+                        }
                         *state.interactions_executed += 1;
                         turn_outcomes.push(json!({
                             "kind": kind,
@@ -3093,6 +3157,8 @@ enum ChatTimeoutResult {
     TimedOut,
 }
 
+static NEXT_FLOW_CALL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 fn call_chat_with_timeout(
     chat: &Arc<dyn crate::ports::ChatModel>,
     req: &crate::ports::ChatRequest,
@@ -3101,10 +3167,18 @@ fn call_chat_with_timeout(
     let (tx, rx) = std::sync::mpsc::channel();
     let chat_clone = Arc::clone(chat);
     let req_clone = req.clone();
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_worker = Arc::clone(&cancel);
     let spawned = std::thread::Builder::new()
         .name("vv-flow-reply".to_owned())
         .spawn(move || {
-            let res = chat_clone.reply(&req_clone);
+            let res = if cancel_worker.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(crate::ports::PortError::retryable(
+                    "flow planner turn cancelled before start",
+                ))
+            } else {
+                chat_clone.reply_cancellable(&req_clone, &cancel_worker)
+            };
             // Always clean up per-turn route state only AFTER the turn actually ends, even when
             // the caller timed out and cancelled it.
             chat_clone.forget_turn(&req_clone);
@@ -3118,10 +3192,12 @@ fn call_chat_with_timeout(
     match rx.recv_timeout(timeout) {
         Ok(res) => ChatTimeoutResult::Replied(res),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
             chat.cancel_turn(req);
             ChatTimeoutResult::TimedOut
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
             chat.forget_turn(req);
             ChatTimeoutResult::Replied(Err(crate::ports::PortError::retryable(
                 "flow planner reply worker exited unexpectedly",
@@ -3736,6 +3812,9 @@ pub(crate) fn emit_visual_verify_event(
     if let Some(reason) = &result.skip_reason {
         payload["skip_reason"] = Value::String(reason.clone());
     }
+    if let Some(reason) = result.effective_flow_skip_reason() {
+        payload["flow_skipped_reason"] = Value::String(reason.to_owned());
+    }
     if let Some(by) = &result.accepted_by {
         payload["accepted_by"] = Value::String(by.clone());
     }
@@ -3785,6 +3864,7 @@ fn failed_setup_result(workflow_id: &str, reason: &str) -> VisualVerifyResult {
         design_checks: Vec::new(),
         flow_summary: None,
         flow_no_flow: false,
+        flow_skipped_reason: None,
     }
 }
 
@@ -10024,7 +10104,7 @@ mod rev580r6 {
         assert!(!p_zero.checks.interactions.passed);
         assert!(p_zero.findings.iter().any(|f| f.severity == "blocking"
             && f.message
-                .contains("without executing any successful browser actions")));
+                .contains("without executing any successful interactive browser actions")));
 
         // 2. Action on turn 1 followed by no_flow on turn 2 must be inconclusive, never "pass (1 executed)".
         let p_after = run_case(
@@ -10229,10 +10309,11 @@ mod rev580r6 {
             .wait_timeout_while(guard, std::time::Duration::from_secs(2), |done| !*done)
             .unwrap();
 
-        assert_eq!(
-            *chat.cancelled_keys.lock().unwrap(),
-            vec!["wf-c1:visual_verify:flow:1".to_owned()],
-            "timeout must cancel the exact flow turn key"
+        let keys = chat.cancelled_keys.lock().unwrap().clone();
+        assert_eq!(keys.len(), 1, "expected 1 cancelled key: {keys:?}");
+        assert!(
+            keys[0].starts_with("wf-c1:visual_verify:flow:1:"),
+            "timeout must cancel the unique per-call flow turn key: {keys:?}"
         );
         assert!(
             !chat.forgot_before_finish.load(Ordering::SeqCst),
@@ -10363,5 +10444,262 @@ mod rev580r6 {
             json!([]),
             "env files must not be scheduled for copy when no interactive flow is planned"
         );
+    }
+
+    #[test]
+    fn r4_external_preview_url_without_allow_interactive_flow_reports_unverified() {
+        use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
+        use tamma_computer_use::{
+            memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        fake.set_console(vec![]);
+        fake.set_network(vec![]);
+        let mut rt_cfg = RuntimeConfig::new(tmp.path().join("native"));
+        let mut backends = Backends::platform_default();
+        backends.browser = vec![Arc::new(fake)];
+        rt_cfg.backends = backends;
+        rt_cfg.clock = Arc::new(ManualClock::new(0));
+        let rt = Arc::new(NativeRuntime::open(rt_cfg, memory_sink().0).unwrap());
+
+        let mut wf_cfg = crate::WorkflowsConfig::new(
+            tmp.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        wf_cfg.ports.native = Some(rt);
+        let wf_svc = Workflows::open(wf_cfg, Arc::new(|_| Ok(()))).unwrap();
+        // Dial 100 lets the visual_verify gate auto-approve without waiting on a bookmark.
+        let ticks: Vec<Value> = crate::tutorial::STATEMENTS
+            .iter()
+            .map(|(s, st)| json!({"screen": s, "statement": st, "at": "2026-12-01T10:00:00Z"}))
+            .collect();
+        wf_svc
+            .governance_tutorial_complete(
+                json!({
+                    "version": crate::tutorial::TUTORIAL_VERSION,
+                    "level": 100,
+                    "ticks": ticks,
+                }),
+                "local",
+            )
+            .unwrap();
+
+        let row = WorkflowRow {
+            workflow_id: "wf-ext-skip".into(),
+            definition_id: "adl.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "ISSUE-EXT".into(),
+            project_id: "proj".into(),
+            correlation_id: "corr".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: json!({
+                "brief": "Move a booking to another room and time",
+                "preview_url": "http://127.0.0.1:49154/",
+            }),
+            outputs: Default::default(),
+            accepted: Default::default(),
+            graph: Vec::new(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: "2026-12-18T00:00:00Z".into(),
+            updated_at: "2026-12-18T00:00:00Z".into(),
+        };
+        wf_svc
+            .tx(|tx| {
+                tx.execute(
+                    "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id, project_id, correlation_id, status, stage_index, generation, dry_run, params, graph, accepted, outputs, escalation, occurrence_id, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, '[]', '{}', ?11, NULL, NULL, ?12, ?12)",
+                    rusqlite::params![
+                        row.workflow_id,
+                        row.definition_id,
+                        row.definition_version,
+                        row.issue_id,
+                        row.project_id,
+                        row.correlation_id,
+                        row.status,
+                        row.stage_index,
+                        row.generation,
+                        serde_json::to_string(&row.params).unwrap(),
+                        serde_json::to_string(&row.outputs).unwrap(),
+                        row.created_at,
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let step = wf_svc
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        let crate::engine::Step::Done {
+            output: Some(out), ..
+        } = step
+        else {
+            panic!("expected Done with visual_verify output");
+        };
+        let res: VisualVerifyResult = serde_json::from_value(out).unwrap();
+        assert!(
+            !res.passed,
+            "skipped requested flow must not be marked passed: {res:?}"
+        );
+        assert!(
+            !res.blocks_completion,
+            "skipped requested flow must remain non-blocking"
+        );
+        assert_eq!(res.event_status(), "unverified");
+        assert!(res
+            .flow_skipped_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("allow_interactive_flow")));
+        let brief = format_review_brief(&res);
+        assert!(
+            brief.contains("UNVERIFIED (interactive flow skipped:"),
+            "brief must explain skipped interactive flow: {brief}"
+        );
+        assert!(
+            !brief.contains(": PASSED"),
+            "brief must never read PASSED: {brief}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod probes_r4 {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
+    use tamma_computer_use::{memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig};
+
+    fn env(
+        replies: Vec<&str>,
+    ) -> (
+        tempfile::TempDir,
+        Workflows,
+        WorkflowRow,
+        std::path::PathBuf,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        fake.set_console(vec![]);
+        fake.set_network(vec![]);
+        let mut rt_cfg = RuntimeConfig::new(tmp.path().join("native"));
+        let mut backends = Backends::platform_default();
+        backends.browser = vec![Arc::new(fake)];
+        rt_cfg.backends = backends;
+        rt_cfg.clock = Arc::new(ManualClock::new(0));
+        let rt = Arc::new(NativeRuntime::open(rt_cfg, memory_sink().0).unwrap());
+        let chat = crate::ports::ScriptedChat::new();
+        for text in replies {
+            chat.push(crate::ports::ChatReply {
+                text: text.into(),
+                tool_calls: Vec::new(),
+                provider_instance_id: Some("scripted".into()),
+                output_tokens: 1,
+                models: Default::default(),
+            });
+        }
+        let mut wf_cfg = crate::WorkflowsConfig::new(
+            tmp.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        wf_cfg.ports.native = Some(rt);
+        wf_cfg.ports.chat = chat;
+        let wf_svc = Workflows::open(wf_cfg, Arc::new(|_| Ok(()))).unwrap();
+        let artifacts = tmp.path().join("artifacts");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        let row = WorkflowRow {
+            workflow_id: "wf-probe-r4".into(),
+            definition_id: "adl.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "ISSUE-P".into(),
+            project_id: "proj".into(),
+            correlation_id: "corr".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: json!({"brief": "Move a booking to another room and time"}),
+            outputs: Default::default(),
+            accepted: Default::default(),
+            graph: Vec::new(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: "2026-12-18T00:00:00Z".into(),
+            updated_at: "2026-12-18T00:00:00Z".into(),
+        };
+        (tmp, wf_svc, row, artifacts)
+    }
+
+    /// PROBE A: a single `reload` (re-open the start URL) counts as a successful flow action,
+    /// so `done/passed` on turn 2 passes a requested flow with no click/type/select at all.
+    #[test]
+    fn probe_r4_reload_only_is_not_an_exercised_flow() {
+        let (_tmp, wf_svc, row, artifacts) = env(vec![
+            r#"{"done":false,"label":"warm","actions":[{"kind":"reload"}]}"#,
+            r#"{"done":true,"passed":true,"summary":"Booking moved."}"#,
+        ]);
+        let bh = wf_svc.resolve_headless_broker().unwrap();
+        let res = wf_svc
+            .execute_headless_checks(
+                &row,
+                "visual_verify",
+                bh.broker(),
+                "http://127.0.0.1:49154/",
+                &[],
+                &HashSet::new(),
+                &HashSet::new(),
+                &artifacts,
+                true,
+                false,
+                None,
+                Some("AC-1: From the page, move a booking to another room and time."),
+            )
+            .unwrap();
+        assert!(
+            !res.passed,
+            "reload-only flow must not pass: {}",
+            format_review_brief(&res)
+        );
+    }
+
+    /// PROBE B: a flow was asked (non-empty flow context) but `run_visual_verify` did not run
+    /// it (external URL without `allow_interactive_flow`, or no preview worktree): it passes
+    /// `interactive_flow_context = None`, and at most sets `flow_summary` (2094-2101). The
+    /// result reads PASSED and does not block.
+    #[test]
+    fn probe_r4_skipped_requested_flow_reads_passed() {
+        let (_tmp, wf_svc, mut row, artifacts) = env(vec![]);
+        let bh = wf_svc.resolve_headless_broker().unwrap();
+        let mut res = wf_svc
+            .execute_headless_checks(
+                &row,
+                "visual_verify",
+                bh.broker(),
+                "http://127.0.0.1:49154/",
+                &[],
+                &HashSet::new(),
+                &HashSet::new(),
+                &artifacts,
+                true,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+        // What run_visual_verify adds when preview_worktree_skip_reason is Some.
+        res.flow_summary = Some("Skipped interactive flow: no workspace.".into());
+        let brief = format_review_brief(&res);
+        row.outputs
+            .insert("visual_verify".into(), serde_json::to_value(&res).unwrap());
+        assert!(
+            !brief.contains(": PASSED"),
+            "a requested flow that never ran must not read PASSED: {brief}"
+        );
+        assert!(res.event_status() != "passed", "event_status = passed");
     }
 }

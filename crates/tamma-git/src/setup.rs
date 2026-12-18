@@ -188,31 +188,34 @@ impl Workspace {
             Some(deadline),
         ) {
             MatchEvaluation::Matched(plan) => plan,
-            MatchEvaluation::NoMatch {
-                reason: NoMatchReason::InstallLockfileMismatch,
-                ..
-            } => {
-                // `evaluate_match_bounded` also returns `InstallLockfileMismatch` when a huge
-                // dependency tree (>200k entries) trips `MAX_DEP_VERIFY_ENTRIES` or exceeds
-                // `deadline`. When `source_root` has a complete install for the same ecosystem,
-                // record `limit_exceeded` so callers can skip gracefully instead of blocking.
+            MatchEvaluation::NoMatch { reason, .. } => {
+                // `evaluate_match_bounded` (including its lockless `NotNeeded` path) returns
+                // `NoMatch` when the deadline passes or when a huge dependency tree (>200k
+                // entries) trips `MAX_DEP_VERIFY_ENTRIES`. Whenever the deadline passed, always
+                // report `limit_exceeded` so callers never turn a timeout into a blocking error.
                 let timed_out = std::time::Instant::now() >= deadline;
-                let detected = deps::detect_ecosystem(checkout_path);
-                let limit_hit = detected.ecosystem.needs_worktree_deps()
-                    && deps::complete_install_entries(&canonical_source, detected.ecosystem)
-                        .is_some();
-                return PreviewDepShare {
-                    entries: Vec::new(),
-                    limit_exceeded: (limit_hit || timed_out).then(|| {
-                        if timed_out {
-                            "dependency verification exceeded time limit".to_owned()
-                        } else {
-                            "dependency tree exceeded verification/copy size limit".to_owned()
-                        }
-                    }),
-                };
-            }
-            MatchEvaluation::NoMatch { .. } => {
+                if timed_out {
+                    return PreviewDepShare {
+                        entries: Vec::new(),
+                        limit_exceeded: Some(
+                            "dependency verification exceeded time limit".to_owned(),
+                        ),
+                    };
+                }
+                if reason == NoMatchReason::InstallLockfileMismatch {
+                    let detected = deps::detect_ecosystem(checkout_path);
+                    let limit_hit = detected.ecosystem.needs_worktree_deps()
+                        && deps::complete_install_entries(&canonical_source, detected.ecosystem)
+                            .is_some();
+                    if limit_hit {
+                        return PreviewDepShare {
+                            entries: Vec::new(),
+                            limit_exceeded: Some(
+                                "dependency tree exceeded verification/copy size limit".to_owned(),
+                            ),
+                        };
+                    }
+                }
                 return PreviewDepShare::default();
             }
         };
@@ -1583,6 +1586,38 @@ mod tests {
         // Removing a real scratch dir works.
         ws.remove_scratch("wt-1");
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn preview_dep_share_reports_limit_exceeded_on_lockless_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src-proj");
+        let dst = tmp.path().join("preview-wt");
+        std::fs::create_dir_all(src.join("node_modules/a")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        // Lockless package.json (no lockfile) so `evaluate_match_bounded` takes the
+        // `evaluate_lockless_match_bounded` (`NoMatchReason::NotNeeded`) path.
+        std::fs::write(
+            src.join("package.json"),
+            r#"{"name":"app","dependencies":{"a":"1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dst.join("package.json"),
+            r#"{"name":"app","dependencies":{"a":"1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(src.join("node_modules/.package-lock.json"), "{}").unwrap();
+
+        let ws = Workspace::open(crate::WorkspaceConfig::new(tmp.path().join("ws"))).unwrap();
+        let share = ws.share_deps_into_preview_checkout(&src, &dst, true, Duration::ZERO);
+        assert!(
+            share
+                .limit_exceeded
+                .as_deref()
+                .is_some_and(|s| s.contains("time limit")),
+            "lockless timeout must set limit_exceeded: {share:?}"
+        );
     }
 }
 

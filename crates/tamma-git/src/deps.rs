@@ -1666,6 +1666,9 @@ fn evaluate_lockless_match_bounded(
         lockfile_rel: None,
         lockfile_sha256: None,
     };
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return not_needed;
+    }
     let Some(manifest) = wt.manifest_rel.as_deref() else {
         return not_needed;
     };
@@ -3906,6 +3909,7 @@ pub fn execute_share_bounded(
     sandbox_write_confined: bool,
     copy_deadline: Option<std::time::Duration>,
 ) -> std::io::Result<DepsRecord> {
+    let share_deadline = copy_deadline.map(|d| std::time::Instant::now() + d);
     let canonical_wt = tamma_core::paths::canonicalize(worktree_path)?;
     let canonical_project = tamma_core::paths::canonicalize(&plan.project_root)?;
     let mut created: Vec<String> = Vec::new();
@@ -3936,7 +3940,6 @@ pub fn execute_share_bounded(
             ));
         }
         // Reject any absolute or escaping symlink inside the source tree before cloning/copying.
-        let share_deadline = copy_deadline.map(|d| std::time::Instant::now() + d);
         check_no_escaping_symlinks_io(
             &canonical_project,
             &real_src,
@@ -3946,7 +3949,6 @@ pub fn execute_share_bounded(
         )?;
         to_provision.push((rel.clone(), real_src, dst));
     }
-    let share_deadline = copy_deadline.map(|d| std::time::Instant::now() + d);
 
     // 1. Try copy-on-write clone for every entry.
     let mut cloned_ok = !to_provision.is_empty();

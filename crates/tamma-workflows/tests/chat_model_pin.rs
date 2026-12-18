@@ -351,3 +351,25 @@ fn a_chat_with_no_account_left_stops_with_the_reason_and_offers_nothing() {
         .iter()
         .any(|e| e.event_type == "PROVIDER_FAILOVER.QUOTA.SWITCH_OFFERED"));
 }
+
+/// PROBE (review r4): a cancel that lands after the turn already ended (the timeout race:
+/// the worker's `forget_turn` ran just before the caller's `cancel_turn`) is never cleared,
+/// so a later turn on the same key (a re-run of visual_verify reuses
+/// `<wf>:<stage>:flow:<turn>`) is cancelled before it starts.
+#[test]
+fn probe_r4_stale_cancel_poisons_next_turn_on_same_key() {
+    let (_factory, chat) = chat();
+    let mut req = request(None);
+    req.workflow_id = Some("wf-1:visual_verify:flow:1".into());
+    // First run: turn ends, worker forgets, THEN the timed-out caller cancels.
+    let first = chat.reply(&req);
+    assert!(first.is_ok(), "{first:?}");
+    chat.forget_turn(&req);
+    chat.cancel_turn(&req);
+    // Second run of visual_verify, same key.
+    let second = chat.reply(&req);
+    assert!(
+        second.is_ok(),
+        "a stale cancel must not cancel a later turn on the same key: {second:?}"
+    );
+}

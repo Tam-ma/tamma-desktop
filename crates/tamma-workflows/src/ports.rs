@@ -2876,6 +2876,16 @@ pub trait ChatModel: Send + Sync + Debug {
         req.model.clone()
     }
 
+    /// Runs a reply turn that can also be aborted early via a per-call cancel flag (used by
+    /// bounded-timeout callers so a cancel before registration only affects that one call).
+    fn reply_cancellable(
+        &self,
+        req: &ChatRequest,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ChatReply, PortError> {
+        self.reply(req)
+    }
+
     /// The turn `req` belongs to is over: drop what was kept for keys used only by it.
     fn forget_turn(&self, _req: &ChatRequest) {}
 
@@ -2889,7 +2899,14 @@ pub trait ChatModel: Send + Sync + Debug {
 pub struct HubChat {
     turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
     hub: Arc<tamma_providers::ProviderHub>,
-    cancelled_turns: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Live turns currently inside `HubChat::reply`, keyed by `workflow_id`. Entries exist ONLY
+    /// while a turn is live (removed on exit via RAII guard), so a late `cancel_turn` after
+    /// `forget_turn` can never leave a stale tombstone that poisons a future turn on the same key.
+    live_turns: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<String, Vec<Arc<std::sync::atomic::AtomicBool>>>,
+        >,
+    >,
 }
 
 impl HubChat {
@@ -2900,7 +2917,7 @@ impl HubChat {
         HubChat {
             hub,
             turns,
-            cancelled_turns: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            live_turns: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 }
@@ -2929,12 +2946,7 @@ impl ChatModel for HubChat {
 
     fn forget_turn(&self, req: &ChatRequest) {
         let keys = [req.workflow_id.clone(), Some(busy_message_key(req))];
-        let mut cancelled = self
-            .cancelled_turns
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
         for key in keys.into_iter().flatten() {
-            cancelled.remove(&key);
             if single_turn_key(&req.project_id, &key) {
                 // Best effort: a route left behind costs a little state, never a wrong answer.
                 let _ = self.hub.forget_route(&key);
@@ -2949,16 +2961,61 @@ impl ChatModel for HubChat {
             .map(str::trim)
             .filter(|k| !k.is_empty())
         {
-            self.cancelled_turns
+            if let Some(flags) = self
+                .live_turns
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .insert(key.to_owned());
-            self.turns.cancel_sub_thread(key, key);
+                .get(key)
+            {
+                for flag in flags {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
             self.turns.cancel_workflow(key);
         }
     }
 
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        self.reply_with_cancel(req, None)
+    }
+
+    fn reply_cancellable(
+        &self,
+        req: &ChatRequest,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ChatReply, PortError> {
+        self.reply_with_cancel(req, Some(cancel))
+    }
+}
+
+struct LiveTurnGuard {
+    live_turns: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<String, Vec<Arc<std::sync::atomic::AtomicBool>>>,
+        >,
+    >,
+    key: String,
+    flag: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for LiveTurnGuard {
+    fn drop(&mut self) {
+        let mut map = self.live_turns.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(flags) = map.get_mut(&self.key) {
+            flags.retain(|f| !Arc::ptr_eq(f, &self.flag));
+            if flags.is_empty() {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl HubChat {
+    fn reply_with_cancel(
+        &self,
+        req: &ChatRequest,
+        external_cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<ChatReply, PortError> {
         let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
             "workflow_id": req.workflow_id.clone().unwrap_or_else(|| chat_route(&req.project_id)),
             "input": req.prompt,
@@ -2986,49 +3043,58 @@ impl ChatModel for HubChat {
         if req.allowed_tools.is_some() {
             spec.allowed_tools = req.allowed_tools.clone();
         }
-        // A person's message never waits for, or is refused by, a turn already live on the
-        // project's chat key (an earlier reply, a wake-up): it runs at once on a key of its own,
-        // so a provider or model switch takes effect on this message.
-        let sub_thread_key = req
+        // Register a live-only cancel flag scoped to this invocation (never persisted after exit)
+        // and keep `sub_thread_id = None` so judge/help/peer/completion turn metadata stays intact.
+        let live_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _live_guard = req
             .workflow_id
             .as_deref()
             .map(str::trim)
             .filter(|k| !k.is_empty())
-            .map(str::to_owned);
-        let is_cancelled = || {
-            sub_thread_key.as_deref().is_some_and(|k| {
-                self.cancelled_turns
+            .map(|k| {
+                self.live_turns
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .contains(k)
-            })
+                    .entry(k.to_owned())
+                    .or_default()
+                    .push(Arc::clone(&live_flag));
+                LiveTurnGuard {
+                    live_turns: Arc::clone(&self.live_turns),
+                    key: k.to_owned(),
+                    flag: Arc::clone(&live_flag),
+                }
+            });
+        let is_cancelled = || {
+            live_flag.load(std::sync::atomic::Ordering::SeqCst)
+                || external_cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst))
         };
-        let v = match self.turns.run_owned_unless(
-            &self.hub,
-            spec.clone(),
-            sub_thread_key.as_deref(),
-            None,
-            &is_cancelled,
-        ) {
-            Err(e)
-                if req.workflow_id.is_none()
-                    && e.data.as_ref().and_then(|d| d["reason"].as_str())
-                        == Some(tamma_providers::hub::ROUTE_BUSY) =>
+        // A person's message never waits for, or is refused by, a turn already live on the
+        // project's chat key (an earlier reply, a wake-up): it runs at once on a key of its own,
+        // so a provider or model switch takes effect on this message.
+        let v =
+            match self
+                .turns
+                .run_owned_unless(&self.hub, spec.clone(), None, None, &is_cancelled)
             {
-                spec.workflow_id = busy_message_key(req);
-                spec.model = self.pin_for(req, &spec.workflow_id);
-                self.turns.run_owned(&self.hub, spec, None, None)
+                Err(e)
+                    if req.workflow_id.is_none()
+                        && e.data.as_ref().and_then(|d| d["reason"].as_str())
+                            == Some(tamma_providers::hub::ROUTE_BUSY) =>
+                {
+                    spec.workflow_id = busy_message_key(req);
+                    spec.model = self.pin_for(req, &spec.workflow_id);
+                    self.turns.run_owned(&self.hub, spec, None, None)
+                }
+                other => other,
             }
-            other => other,
-        }
-        .map_err(|e| PortError {
-            reason: e
-                .data
-                .as_ref()
-                .and_then(|d| d["reason"].as_str())
-                .map(str::to_owned),
-            ..PortError::retryable(e.message)
-        })?;
+            .map_err(|e| PortError {
+                reason: e
+                    .data
+                    .as_ref()
+                    .and_then(|d| d["reason"].as_str())
+                    .map(str::to_owned),
+                ..PortError::retryable(e.message)
+            })?;
         if v["status"] != "completed" {
             return Err(incomplete_reply(&v));
         }
