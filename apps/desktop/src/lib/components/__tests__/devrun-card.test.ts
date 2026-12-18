@@ -51,6 +51,21 @@ afterEach(() => {
 });
 
 describe("DevRunCard", () => {
+  it("uses readable check names and statuses in the expandable checklist", () => {
+    const checks = [
+      { stage: "fix", id: "failure_path_tests", status: "done" },
+      { stage: "fix", id: "error_handling", status: "not_applicable" },
+      { stage: "fix", id: "future_check", status: "failed" },
+    ];
+    const run = normalizeRun(debugRun("dbg-checks", "w", { summary: { checks } }))!;
+    render(DevRunCard, { props: { run } });
+    const list = screen.getByTestId("devrun-checks");
+    expect(list).toHaveTextContent("Failure path tests");
+    expect(list).toHaveTextContent("Error handling · Not applicable");
+    expect(list).toHaveTextContent("Another check");
+    expect(list.textContent).not.toContain("_");
+  });
+
   it("never carries answers typed for one run into another with the same wait id", async () => {
     serve(() => ({ ...debugRun("dbg-a", "w-1"), hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
     const { rerender } = render(DevRunCard, { props: { run: normalizeRun(debugRun("dbg-a", "w-1"))! } });

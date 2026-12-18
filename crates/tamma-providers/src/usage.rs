@@ -113,7 +113,8 @@ impl UsageWindow {
 
     /// Whether the window constrains `model` (unscoped windows constrain every model).
     pub fn applies_to(&self, model: Option<&str>) -> bool {
-        if let (Some(group), Some(m)) = (&self.group, model.filter(|m| !m.is_empty())) {
+        let model = model.map(str::trim).filter(|m| !m.is_empty());
+        if let (Some(group), Some(m)) = (&self.group, model) {
             if !group.models.is_empty() && !group.models.iter().any(|g| g == m) {
                 return false;
             }
@@ -785,7 +786,8 @@ impl UsageState {
     /// Whether the window constrains `model`, with every model group in view: a model that
     /// belongs to no group counts against all of them (fail closed).
     pub fn window_applies(&self, w: &UsageWindow, model: Option<&str>) -> bool {
-        match model.filter(|m| !m.is_empty()) {
+        let model = model.map(str::trim).filter(|m| !m.is_empty());
+        match model {
             Some(m) if w.group.is_some() && !self.in_a_group(m) => {
                 w.model_scope.as_deref().is_none_or(|s| s == m)
             }
@@ -1200,6 +1202,7 @@ impl UsageState {
 
     /// Whether a hard block constrains `model`.
     pub fn blocks(&self, model: Option<&str>) -> Option<&HardBlock> {
+        let model = model.map(str::trim).filter(|m| !m.is_empty());
         self.hard_block
             .as_ref()
             .filter(|b| match (&b.model, model) {

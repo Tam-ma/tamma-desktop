@@ -962,36 +962,113 @@ fn pin_option_name(id: &str) -> &'static str {
     }
 }
 
-/// Default reasoning effort for non-coding structured-JSON/routing roles when the caller did not
-/// pin explicit `TurnOptions`: choose `"low"` whenever the selected model advertises `"low"` so
-/// orchestrator chat, requirements, planning briefs, and diff reviews stay responsive instead of
-/// spending heavy default reasoning budgets on small structured turns. Coding and testing roles
-/// (`developer`, `tester`, etc.) keep the model's full default reasoning effort.
+/// Resolves the `ModelOption` list used for automatic role-default `TurnOptions` when the
+/// selected chain entry left `model` blank (meaning "use the account's default model").
+///
+/// Explicit user pins are still validated against `model_options(..., &selection.model)`; this
+/// fallback only lets unpinned turns pick their role's default reasoning effort when an account
+/// like `claude-Hamza` runs on its CLI default model (`selection.model == ""`).
+fn default_turn_option_candidates(
+    inst: &ProviderInstance,
+    selected_model: &str,
+) -> Vec<crate::driver::ModelOption> {
+    if !selected_model.trim().is_empty() {
+        return model_options(&inst.driver, &inst.config, selected_model);
+    }
+    if let Some(m) = inst
+        .default_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        return model_options(&inst.driver, &inst.config, m);
+    }
+    if let Some(m) = inst
+        .config
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        return model_options(&inst.driver, &inst.config, m);
+    }
+    match inst.driver {
+        DriverKind::ClaudeAgent => {
+            if inst.models.is_empty()
+                || inst
+                    .models
+                    .iter()
+                    .any(|m| !model_options(&inst.driver, &inst.config, m).is_empty())
+            {
+                // `claude::model_options` also gates on `StreamJson` transport, so the
+                // `agent_sdk` bridge still returns `Vec::new()`.
+                model_options(&inst.driver, &inst.config, "opus")
+            } else {
+                Vec::new()
+            }
+        }
+        DriverKind::Codex => inst
+            .models
+            .iter()
+            .find_map(|m| {
+                let opts = model_options(&inst.driver, &inst.config, m);
+                (!opts.is_empty()).then_some(opts)
+            })
+            .unwrap_or_else(|| {
+                if inst.models.is_empty() {
+                    model_options(&inst.driver, &inst.config, "gpt-5")
+                } else {
+                    Vec::new()
+                }
+            }),
+        _ => Vec::new(),
+    }
+}
+
+/// Default reasoning effort when the caller did not pin explicit `TurnOptions`:
+/// - Non-coding structured-JSON/routing roles (`chat`, `orchestrator`, `orc`, `product_owner`,
+///   `architect`, `planner`, `reviewer`, `lead`, `researcher`, `analyst`, `triager`,
+///   `ux_designer`, `ux-designer`, `writer`, `tech-writer`): choose `"low"` whenever the selected
+///   model advertises `"low"` so chat, requirements, planning briefs, and diff reviews stay
+///   responsive instead of spending heavy reasoning budgets on small structured turns.
+/// - Coding and testing roles (`developer`, `implementer`, `debugger`, `repairer`, `devops`,
+///   `coder`, `tester`, `qa`, and `security` reviews): choose `"medium"` whenever the selected model advertises `"medium"`
+///   (matching the catalog default for Claude Opus 5.5 and Codex GPT-5/6 so CLI defaults do not
+///   silently escalate unpinned coding turns to `high`/`xhigh`).
+///
+/// Normalizes routing-role names (such as `implementer`, `debugger`, `ux-designer`, `tech-writer`,
+/// `security`, `triager`) via [`crate::roles::work_role_id`] so workflow stages that pass routing
+/// roles instead of display work-role ids still receive their default effort.
 fn default_role_turn_options(
     role: Option<&str>,
     supported: &[crate::driver::ModelOption],
 ) -> Option<TurnOptions> {
-    if !matches!(
-        role,
-        Some(
-            "orchestrator"
-                | "product_owner"
-                | "planner"
-                | "reviewer"
-                | "researcher"
-                | "analyst"
-                | "architect"
-                | "ux_designer"
-        )
-    ) {
-        return None;
+    let role = role.map(str::trim).filter(|r| !r.is_empty())?;
+    // Security review keeps at least medium reasoning: it maps to the `reviewer` work role,
+    // but shallow reasoning there costs the most.
+    if role.eq_ignore_ascii_case("security") {
+        let has_medium = supported
+            .iter()
+            .find(|opt| opt.id == "reasoning_effort")
+            .is_some_and(|opt| opt.choice_ids().contains(&"medium"));
+        return has_medium.then(|| TurnOptions {
+            reasoning_effort: Some("medium".into()),
+            fast_mode: None,
+        });
     }
-    let has_low = supported
+    let desired = match crate::roles::work_role_id(Some(role)) {
+        "chat" | "product_owner" | "architect" | "reviewer" | "lead" | "ux_designer" | "writer" => {
+            "low"
+        }
+        "developer" | "tester" => "medium",
+        _ => return None,
+    };
+    let has_desired = supported
         .iter()
         .find(|opt| opt.id == "reasoning_effort")
-        .is_some_and(|opt| opt.choice_ids().contains(&"low"));
-    has_low.then(|| TurnOptions {
-        reasoning_effort: Some("low".into()),
+        .is_some_and(|opt| opt.choice_ids().contains(&desired));
+    has_desired.then(|| TurnOptions {
+        reasoning_effort: Some(desired.into()),
         fast_mode: None,
     })
 }
@@ -1609,7 +1686,10 @@ fn preview_route_switch(
         }
     });
     let mut matching = candidates.iter().filter(|d| {
-        d.instance_id.eq_ignore_ascii_case(target) && requested_model.is_none_or(|m| m == d.model)
+        d.instance_id.eq_ignore_ascii_case(target)
+            && requested_model.is_none_or(|m| {
+                m == d.model || instance.effective_model(&d.model).is_some_and(|em| em == m)
+            })
     });
     if let Some(first) = matching.next() {
         let mut entries = std::iter::once(first).chain(matching);
@@ -8354,9 +8434,18 @@ impl ProviderHub {
                         .filter(|r| !r.one_turn)
                         .and_then(|r| r.current.as_ref())
                 })
-                .map(|selection| ModelPin {
-                    instance_id: selection.instance_id.clone(),
-                    model: selection.model.clone(),
+                .map(|selection| {
+                    let model = inner
+                        .state
+                        .registry
+                        .get(&selection.instance_id)
+                        .and_then(|inst| inst.effective_model(&selection.model))
+                        .unwrap_or(&selection.model)
+                        .to_owned();
+                    ModelPin {
+                        instance_id: selection.instance_id.clone(),
+                        model,
+                    }
                 })
         } else {
             None
@@ -8945,7 +9034,15 @@ impl ProviderHub {
                         check_turn_options(options, &supported).map_err(HubError::invalid)?;
                         Some(options.clone())
                     }
-                    None => default_role_turn_options(spec.role.as_deref(), &supported),
+                    None => {
+                        let default_supported =
+                            if supported.is_empty() && selection.model.trim().is_empty() {
+                                default_turn_option_candidates(&inst, &selection.model)
+                            } else {
+                                supported
+                            };
+                        default_role_turn_options(spec.role.as_deref(), &default_supported)
+                    }
                 };
                 let fence = inner.attempts.begin(
                     &spec.workflow_id,
@@ -9155,10 +9252,14 @@ impl ProviderHub {
                 }
                 let local_server = self.local_test_server_enabled();
                 let tools_enabled = spec.allowed_tools.as_deref() != Some(&[]);
+                let launched_model = inst
+                    .effective_model(&selection.model)
+                    .unwrap_or(&selection.model)
+                    .to_owned();
                 let request = TurnRequest {
                     workflow_id: spec.workflow_id.clone(),
                     attempt_id: fence.attempt_id.clone(),
-                    model: selection.model.clone(),
+                    model: launched_model,
                     input: turn_request_input(
                         cwd.as_deref(),
                         tools_enabled,
@@ -10262,10 +10363,13 @@ impl ProviderHub {
                 // The next model or account takes the work; this account is not offered the
                 // model again for a while (not this turn, not the next ones).
                 ErrorKind::ModelUnavailable => {
+                    let unavailable_key = inst
+                        .effective_model(&d.selection.model)
+                        .unwrap_or(&d.selection.model);
                     inner
                         .state
                         .usage_mut(&inst)
-                        .record_model_unavailable(&d.selection.model, now);
+                        .record_model_unavailable(unavailable_key, now);
                     budget_excluded.insert(entry_key(&inst, &d.selection.model));
                     true
                 }
@@ -13515,17 +13619,25 @@ mod r17_findings {
     }
 
     #[test]
-    fn default_role_turn_options_sets_low_for_non_coding_roles_only_when_supported() {
+    fn default_role_turn_options_sets_low_for_non_coding_and_medium_for_coding_when_supported() {
         let codex_opts = model_options(&DriverKind::Codex, &json!({}), "gpt-6.2-astra");
         for role in [
             "orchestrator",
+            "orc",
+            "chat",
             "product_owner",
             "planner",
             "reviewer",
+            "reviewer-1",
             "researcher",
             "analyst",
+            "triager",
+            "lead",
             "architect",
             "ux_designer",
+            "ux-designer",
+            "writer",
+            "tech-writer",
         ] {
             assert_eq!(
                 default_role_turn_options(Some(role), &codex_opts),
@@ -13536,17 +13648,100 @@ mod r17_findings {
                 "role={role}"
             );
         }
-        for role in [Some("developer"), Some("tester"), Some("coder"), None] {
+        for role in [
+            "developer",
+            "implementer",
+            "debugger",
+            "repairer",
+            "devops",
+            "tester",
+            "qa",
+            "qa-lead",
+            "coder",
+            "security",
+            "SECURITY",
+        ] {
             assert_eq!(
-                default_role_turn_options(role, &codex_opts),
-                None,
-                "role={role:?}"
+                default_role_turn_options(Some(role), &codex_opts),
+                Some(TurnOptions {
+                    reasoning_effort: Some("medium".into()),
+                    fast_mode: None,
+                }),
+                "role={role}"
             );
         }
+        assert_eq!(default_role_turn_options(None, &codex_opts), None);
+        assert_eq!(default_role_turn_options(Some(""), &codex_opts), None);
+        assert_eq!(
+            default_role_turn_options(Some("decisions"), &codex_opts),
+            None
+        );
         let unsupported = model_options(&DriverKind::Codex, &json!({}), "gpt-4o");
         assert_eq!(
             default_role_turn_options(Some("orchestrator"), &unsupported),
             None
         );
+        assert_eq!(
+            default_role_turn_options(Some("developer"), &unsupported),
+            None
+        );
+    }
+
+    #[test]
+    fn default_turn_option_candidates_resolves_empty_model_for_stream_json_and_respects_bridge() {
+        let claude_inst: ProviderInstance = serde_json::from_value(json!({
+            "instance_id": "claude-default",
+            "driver": "claudeAgent",
+            "display_name": "Claude Default",
+            "account_label": "default",
+            "plan": "max",
+            "billing": "subscription",
+            "enabled": true,
+            "models": ["claude-opus-5-5", "claude-sonnet-5-5"],
+            "default_model": null,
+            "config": {},
+            "config_generation": 1,
+            "credential_generation": 1,
+            "state": "active",
+            "created_at_ms": 0
+        }))
+        .unwrap();
+
+        // Empty selected model on Claude StreamJson resolves effort options so role defaults apply.
+        let opts = default_turn_option_candidates(&claude_inst, "");
+        assert_eq!(
+            default_role_turn_options(Some("architect"), &opts),
+            Some(TurnOptions {
+                reasoning_effort: Some("low".into()),
+                fast_mode: None,
+            })
+        );
+        assert_eq!(
+            default_role_turn_options(Some("implementer"), &opts),
+            Some(TurnOptions {
+                reasoning_effort: Some("medium".into()),
+                fast_mode: None,
+            })
+        );
+        assert_eq!(
+            default_role_turn_options(Some("developer"), &opts),
+            Some(TurnOptions {
+                reasoning_effort: Some("medium".into()),
+                fast_mode: None,
+            })
+        );
+
+        // Bridge transport (`agent_sdk`) still offers no effort options.
+        let mut bridge_inst = claude_inst.clone();
+        bridge_inst.config = json!({"transport": "agent_sdk"});
+        assert!(default_turn_option_candidates(&bridge_inst, "").is_empty());
+
+        // Unsupported explicit `default_model` stays empty (never guesses).
+        let mut legacy_inst = claude_inst.clone();
+        legacy_inst.default_model = Some("claude-3-opus".into());
+        assert!(default_turn_option_candidates(&legacy_inst, "").is_empty());
+
+        // Unsupported explicit `selected_model` stays empty.
+        assert!(default_turn_option_candidates(&claude_inst, "claude-3-opus").is_empty());
     }
 }

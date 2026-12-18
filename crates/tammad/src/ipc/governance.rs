@@ -1633,13 +1633,23 @@ mod tests {
         let pid_file = tmp.path().join("grandchild.pid");
         let reg = tamma_core::agent_pids::AgentPidRegistry::new();
         let empty = HashSet::new();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let script = format!(
-            "sleep 60 & echo $! > '{}'; echo 'http://127.0.0.1:{port}/'; wait",
-            pid_file.display()
+        let py_script = format!(
+            r#"
+import socket, subprocess, time
+gc = subprocess.Popen(["sleep", "60"])
+with open({pid_file:?}, "w") as f:
+    f.write(str(gc.pid))
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+s.listen(5)
+port = s.getsockname()[1]
+print(f"http://127.0.0.1:{{port}}/", flush=True)
+while True:
+    time.sleep(1)
+"#,
+            pid_file = pid_file.to_string_lossy()
         );
-        let argv = vec!["sh".to_owned(), "-c".to_owned(), script];
+        let argv = vec!["python3".to_owned(), "-c".to_owned(), py_script];
         let (_url, guard) = tamma_workflows::visual_verify::start_preview_command_with_timeout(
             tmp.path(),
             &argv,
@@ -1676,7 +1686,6 @@ mod tests {
         );
 
         drop(guard);
-        drop(listener);
         assert!(
             !reg.contains(preview_pid),
             "preview_command PID must be unregistered after guard drop"

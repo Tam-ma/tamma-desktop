@@ -109,7 +109,11 @@
   const displayTitle = $derived(plainDecisionTitle(decision.title, decision));
   const escalation = $derived(decision.escalation);
   const displaySummary = $derived(escalation ? escalationSummary(decision.summary, escalation) : plainDecisionSummary(decision.summary, decision));
-  const reason = $derived(escalation ? plainNotDoneTitle(escalationReason(escalation)) : "");
+  const reason = $derived.by(() => {
+    if (!escalation) return "";
+    const text = escalationReason(escalation);
+    return decision.notDoneChecks ? plainNotDoneTitle(text, decision.notDoneChecks) : text;
+  });
   const question = $derived(escalation?.question ? escalationText(escalation.question) : "");
   const replying = $derived(Boolean(escalation?.question) && pendingOption === "request_revision");
   let showHygiene = $state(false);

@@ -161,6 +161,24 @@ impl ProviderInstance {
         self.enabled && self.state == InstanceState::Active && self.driver.is_known()
     }
 
+    /// The model this account runs when a route asks for `requested`: the requested model when
+    /// non-blank, else the account's `default_model`, else `config.model`, else `None` when the
+    /// account leaves the model choice to its CLI.
+    pub fn effective_model<'a>(&'a self, requested: &'a str) -> Option<&'a str> {
+        let non_empty = |s: &'a str| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        };
+        non_empty(requested)
+            .or_else(|| self.default_model.as_deref().and_then(non_empty))
+            .or_else(|| {
+                self.config
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(non_empty)
+            })
+    }
+
     /// The keychain address of one of this account's secret variables.
     pub fn secret_key(&self, var: &str, generation: u64) -> crate::env_secrets::EnvSecretKey {
         crate::env_secrets::EnvSecretKey {
