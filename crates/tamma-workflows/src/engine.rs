@@ -10356,38 +10356,11 @@ impl Workflows {
         }
         // A check that only a person can clear (a changed command waiting for their OK, or a
         // gate skipped behind one) is no work for an agent: it goes straight to the person.
-        let needs_person = result.local["needs_confirmation"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty());
-        let fixable = |c: &&crate::completion::Check| -> bool {
-            if c.ok || c.reason.as_deref() == Some(crate::done_gates::SKIPPED) {
-                return false;
-            }
-            match c.id.as_str() {
-                "tests_on_head" => {
-                    !(needs_person
-                        && result.local["commands"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .all(|c| c["exit_code"] == 0))
-                }
-                "run_command" => result.local["run_commands"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|r| r["state"] != "passed" && r["state"] != "needs_confirmation"),
-                // Gridcalc run 10: when every open exact-string proof is `input_also_holds`,
-                // another auto-fix round cannot satisfy mutation testing; escalate once to the
-                // person instead of looping.
-                "exact_strings" => exact_strings_is_fixable(&result.local),
-                // An unreadable pre-merge ask reply names no open items for the implementer to
-                // fix; fail closed to the person instead of spending a blind repair round.
-                "ask_completed" => !c.open.is_empty(),
-                _ => true,
-            }
-        };
-        let to_fix: Vec<&crate::completion::Check> = result.checks.iter().filter(fixable).collect();
+        let to_fix: Vec<&crate::completion::Check> = result
+            .checks
+            .iter()
+            .filter(|c| premerge_check_is_fixable(c, &result.local))
+            .collect();
         if !to_fix.is_empty()
             && self.can_fix_before_merge(wf, to_fix.iter().map(|c| c.id.as_str()))?
         {
@@ -11741,6 +11714,37 @@ mod tests {
     }
 
     #[test]
+    fn premerge_check_is_fixable_skips_acceptance_and_exact_strings_when_tests_await_confirmation() {
+        let local_waiting = json!({
+            "needs_confirmation": [["npm", "run", "lint"]],
+            "commands": [],
+        });
+        let tests_check = crate::completion::Check::new(
+            crate::done_gates::DoneGate::TestsOnHead,
+            Err("A test or lint script was changed by this change; confirm it before its result counts.".into()),
+        );
+        let acceptance_check = crate::completion::Check::new(
+            crate::done_gates::DoneGate::Acceptance,
+            Err("No passing test or recorded manual check for AC-1.".into()),
+        )
+        .with_open(vec!["AC-1".into()]);
+        let exact_check = crate::completion::Check::new(
+            crate::done_gates::DoneGate::ExactStrings,
+            Err("The asked exact strings could not be checked: the change's tests did not run here.".into()),
+        );
+        assert!(!premerge_check_is_fixable(&tests_check, &local_waiting));
+        assert!(!premerge_check_is_fixable(&acceptance_check, &local_waiting));
+        assert!(!premerge_check_is_fixable(&exact_check, &local_waiting));
+
+        // When no confirmation is pending, failing acceptance IS fixable by the developer.
+        let local_no_confirm = json!({
+            "needs_confirmation": [],
+            "commands": [{"exit_code": 0}],
+        });
+        assert!(premerge_check_is_fixable(&acceptance_check, &local_no_confirm));
+    }
+
+    #[test]
     fn format_review_diff_input_inlines_fenced_diff_and_marks_truncation() {
         let small = " src/app.js | 2 +-\n@@ -1 +1 @@\n-old\n+new\n";
         let full = format_review_diff_input("base123", "head456", small, 1024);
@@ -11817,6 +11821,41 @@ fn format_review_diff_input(base: &str, head: &str, diff: &str, max_bytes: usize
 /// Whether a failed `exact_strings` pre-merge check should trigger an automatic fixing round.
 /// Returns `false` when every un-proven proof has verdict `input_also_holds` (so the run
 /// escalates once to the person instead of looping).
+fn premerge_check_is_fixable(c: &crate::completion::Check, local: &Value) -> bool {
+    if c.ok || c.reason.as_deref() == Some(crate::done_gates::SKIPPED) {
+        return false;
+    }
+    let needs_person = local["needs_confirmation"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty());
+    let tests_blocked_on_confirmation = needs_person
+        && local["commands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|cmd| cmd["exit_code"] == 0);
+    match c.id.as_str() {
+        "tests_on_head" => !tests_blocked_on_confirmation,
+        // Acceptance and exact-string proofs depend on running tests; when tests were held back
+        // solely waiting for command confirmation, escalate to the person instead of launching an
+        // automatic repair round.
+        "acceptance" => !tests_blocked_on_confirmation,
+        "run_command" => local["run_commands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|r| r["state"] != "passed" && r["state"] != "needs_confirmation"),
+        // Gridcalc run 10: when every open exact-string proof is `input_also_holds`,
+        // another auto-fix round cannot satisfy mutation testing; escalate once to the
+        // person instead of looping.
+        "exact_strings" => !tests_blocked_on_confirmation && exact_strings_is_fixable(local),
+        // An unreadable pre-merge ask reply names no open items for the implementer to
+        // fix; fail closed to the person instead of spending a blind repair round.
+        "ask_completed" => !c.open.is_empty(),
+        _ => true,
+    }
+}
+
 fn exact_strings_is_fixable(local: &Value) -> bool {
     let proofs = local["exact_proofs"]
         .as_array()

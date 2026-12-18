@@ -1750,6 +1750,8 @@ struct BaseEvidence {
 #[derive(Clone, Copy)]
 struct Verify<'a> {
     wf: &'a WorkflowRow,
+    git: &'a tamma_git::Git,
+    repo: &'a Path,
     dir: &'a Path,
     revision: &'a str,
     base_label: &'a str,
@@ -1771,12 +1773,103 @@ struct GateContext {
 }
 
 impl GateContext {
+    #[cfg(test)]
     fn confirmed(&self, revision: &str, argv: &[String]) -> bool {
         let digest = crate::done_gates::argv_digest(argv);
         self.confirmed
             .iter()
             .any(|(rev, d)| rev == revision && *d == digest)
     }
+
+    /// True when the person confirmed `argv` on `revision`, or on an earlier commit in this
+    /// workflow whose check definition and referenced script files are byte-for-byte unchanged
+    /// at `revision`. Fail-closed on any Git or pin-read error.
+    fn confirmed_at(
+        &self,
+        git: &tamma_git::Git,
+        repo: &Path,
+        dir: Option<&Path>,
+        revision: &str,
+        argv: &[String],
+    ) -> bool {
+        let digest = crate::done_gates::argv_digest(argv);
+        if self
+            .confirmed
+            .iter()
+            .any(|(rev, d)| rev == revision && *d == digest)
+        {
+            return true;
+        }
+        if !tamma_git::runner::is_full_oid(revision) {
+            return false;
+        }
+        self.confirmed.iter().any(|(confirmed_rev, d)| {
+            *d == digest
+                && tamma_git::runner::is_full_oid(confirmed_rev)
+                && command_unchanged_between(git, repo, dir, confirmed_rev, revision, argv)
+        })
+    }
+}
+
+/// Verifies that everything `argv` executes (its `package.json` script definitions, definition
+/// files, and tracked check/script files) is unchanged between `from_rev` and `to_rev` (and
+/// against `dir` when a checkout is supplied). Fails closed (`false`) if Git cannot compare the
+/// two revisions or the pin at `from_rev` cannot be read.
+fn command_unchanged_between(
+    git: &tamma_git::Git,
+    repo: &Path,
+    dir: Option<&Path>,
+    from_rev: &str,
+    to_rev: &str,
+    argv: &[String],
+) -> bool {
+    let Ok(out) = git
+        .cmd(repo)
+        .args([
+            "diff",
+            "--name-only",
+            "--no-ext-diff",
+            "--no-textconv",
+            from_rev,
+            to_rev,
+        ])
+        .run_allow_fail()
+    else {
+        return false;
+    };
+    if !out.success() {
+        return false;
+    }
+    let changed: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let show_pkg = |rev: &str| {
+        git.cmd(repo)
+            .args(["show", &format!("{rev}:package.json")])
+            .run_allow_fail()
+            .ok()
+            .filter(|o| o.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let from_scripts = crate::done_gates::package_scripts(show_pkg(from_rev).as_deref());
+    let to_scripts = crate::done_gates::package_scripts(show_pkg(to_rev).as_deref());
+    if crate::done_gates::command_changed(argv, &from_scripts, &to_scripts, &changed) {
+        return false;
+    }
+    if let Some(checkout) = dir {
+        let Some(confirmed_pin) = crate::check_pin::at_commit(git, repo, from_rev) else {
+            return false;
+        };
+        if let Some(verdict) = confirmed_pin.verify(checkout, argv) {
+            if !matches!(verdict, tamma_providers::project_checks::Verdict::Unchanged) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// The done gates' reading of the landed change.
@@ -3438,6 +3531,8 @@ impl Workflows {
             self.run_verified_commands(
                 &Verify {
                     wf,
+                    git,
+                    repo,
                     dir: &tmp.path,
                     revision: head,
                     base_label: "the change before merge",
@@ -4310,6 +4405,8 @@ impl Workflows {
     ) -> std::result::Result<(), String> {
         let Verify {
             wf,
+            git,
+            repo,
             dir,
             revision,
             base_label,
@@ -4321,7 +4418,7 @@ impl Workflows {
         let runs = &plan.runs;
         // A check counts only when what it runs is as it was at the base commit (by the pinned
         // checks, and by the scripts and files this change touched), or a person confirmed it
-        // for this commit.
+        // for this commit (or an earlier commit with identical check script contents).
         let changed: Vec<Vec<String>> = cmds
             .iter()
             .filter(|argv| {
@@ -4329,7 +4426,7 @@ impl Workflows {
                     matches!(v, tamma_providers::project_checks::Verdict::Changed { .. })
                 });
                 (pinned_changed || plan.changed_checks.contains(argv))
-                    && !ctx.confirmed(revision, argv)
+                    && !ctx.confirmed_at(git, repo, Some(dir), revision, argv)
             })
             .cloned()
             .collect();
@@ -4615,8 +4712,8 @@ impl Workflows {
                         &landed_scripts,
                         &changed,
                     );
-                let allowed =
-                    (confirmed.contains(&argv) && unchanged) || ctx.confirmed(landed, &argv);
+                let allowed = (confirmed.contains(&argv) && unchanged)
+                    || ctx.confirmed_at(git, repo, None, landed, &argv);
                 RunPlan {
                     missing: !landed_scripts.contains_key(&script),
                     script,
@@ -4866,6 +4963,8 @@ impl Workflows {
                 return self.run_verified_commands(
                     &Verify {
                         wf,
+                        git,
+                        repo,
                         dir: &tmp.path,
                         revision: &landed_oid,
                         base_label,
@@ -4946,6 +5045,8 @@ impl Workflows {
             self.run_verified_commands(
                 &Verify {
                     wf,
+                    git,
+                    repo,
                     dir: &tmp.path,
                     revision: &revision,
                     base_label: base,
@@ -7976,6 +8077,59 @@ mod tests {
             )
             .is_err(),
             "direct Item deserialization must reject duplicate `cannot_check_here`"
+        );
+    }
+
+    #[test]
+    fn confirmed_check_command_persists_across_commits_until_script_changes_again() {
+        let r = reuse_repo();
+        let git = r.wf.cfg.ports.workspace.as_ref().unwrap().git();
+        let commit_all = |msg: &str| -> String {
+            git.cmd(&r.repo).args(["add", "-A"]).run().unwrap();
+            git.cmd(&r.repo).args(["commit", "-m", msg]).run().unwrap();
+            git.head(&r.repo).unwrap().unwrap()
+        };
+
+        // Base commit has package.json + scripts/lint.mjs + src/app.js.
+        std::fs::create_dir_all(r.repo.join("scripts")).unwrap();
+        std::fs::create_dir_all(r.repo.join("src")).unwrap();
+        std::fs::write(
+            r.repo.join("package.json"),
+            r#"{"scripts":{"lint":"node scripts/lint.mjs","test":"node --test"}}"#,
+        )
+        .unwrap();
+        std::fs::write(r.repo.join("scripts/lint.mjs"), "console.log('v1');\n").unwrap();
+        std::fs::write(r.repo.join("src/app.js"), "export const x = 1;\n").unwrap();
+        let _base = commit_all("add lint script");
+
+        // Commit 1 edits scripts/lint.mjs; person confirms `npm run lint` at rev1.
+        std::fs::write(r.repo.join("scripts/lint.mjs"), "console.log('v2');\n").unwrap();
+        let rev1 = commit_all("edit lint script");
+
+        // Commit 2 edits only src/app.js (scripts/lint.mjs is untouched since rev1).
+        std::fs::write(r.repo.join("src/app.js"), "export const x = 2;\n").unwrap();
+        let rev2 = commit_all("repair app without touching lint");
+
+        let argv = vec!["npm".into(), "run".into(), "lint".into()];
+        let digest = crate::done_gates::argv_digest(&argv);
+        let ctx = GateContext {
+            texts: Vec::new(),
+            confirmed: vec![(rev1.clone(), digest)],
+            exact: Vec::new(),
+        };
+
+        assert!(ctx.confirmed(&rev1, &argv));
+        assert!(
+            ctx.confirmed_at(git, &r.repo, Some(&r.repo), &rev2, &argv),
+            "unchanged check script must stay confirmed on later commits in the same workflow"
+        );
+
+        // Commit 3 edits scripts/lint.mjs AGAIN -> must require fresh confirmation!
+        std::fs::write(r.repo.join("scripts/lint.mjs"), "console.log('v3');\n").unwrap();
+        let rev3 = commit_all("edit lint script again");
+        assert!(
+            !ctx.confirmed_at(git, &r.repo, Some(&r.repo), &rev3, &argv),
+            "check script modified after confirmation must require re-confirmation"
         );
     }
 }
