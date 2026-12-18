@@ -3081,12 +3081,42 @@ fn headless_sync_head_base_mutation_blocks_and_prior_base_does_not_false_positiv
 const SAME_TURN_ICON_SPIN_JS: &str =
     "(() => { const t0 = performance.now(); while (performance.now() - t0 < 80) {} })()";
 
+#[derive(Default)]
+struct SiteFixtureState {
+    /// Cumulative path history across all visits (returned for test assertions).
+    seen: Vec<String>,
+    /// Monotonic visit counter incremented before sending any HTML page in `pages`, so
+    /// `/__wait_path` only matches requests belonging to the current page visit (never a prior
+    /// workflow retry or a leftover socket drain from an earlier visit).
+    current_visit: u64,
+    /// Completed `(visit_id, path)` pairs tagged with `current_visit` at request-arrival time.
+    seen_in_visit: Vec<(u64, String)>,
+}
+
 fn run_headless_site_fixture(
     start_path: &'static str,
     pages: Vec<(&'static str, String)>,
     issue_id: &str,
     ok_paths: &'static [&'static str],
     interactions: Option<serde_json::Value>,
+) -> (serde_json::Value, Vec<String>) {
+    run_headless_site_fixture_with_retry_delay(
+        start_path,
+        pages,
+        issue_id,
+        ok_paths,
+        interactions,
+        None,
+    )
+}
+
+fn run_headless_site_fixture_with_retry_delay(
+    start_path: &'static str,
+    pages: Vec<(&'static str, String)>,
+    issue_id: &str,
+    ok_paths: &'static [&'static str],
+    interactions: Option<serde_json::Value>,
+    retry_path_delay: Option<(&'static str, Duration)>,
 ) -> (serde_json::Value, Vec<String>) {
     let tiny_png: &'static [u8] = &[
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
@@ -3100,7 +3130,7 @@ fn run_headless_site_fixture(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
     let seen_paths = Arc::new((
-        std::sync::Mutex::new(Vec::<String>::new()),
+        std::sync::Mutex::new(SiteFixtureState::default()),
         std::sync::Condvar::new(),
     ));
     let seen_paths_srv = seen_paths.clone();
@@ -3141,7 +3171,12 @@ fn run_headless_site_fixture(
                             let deadline = std::time::Instant::now() + Duration::from_secs(5);
                             let (lock, cvar) = &*seen_conn;
                             let mut guard = lock.lock().unwrap();
-                            while !guard.iter().any(|p| p == target)
+                            let wait_visit = guard.current_visit;
+                            while !guard
+                                .seen_in_visit
+                                .iter()
+                                .any(|(v, p)| *v == wait_visit && p == target)
+                                && guard.current_visit == wait_visit
                                 && !stop_conn.load(Ordering::SeqCst)
                             {
                                 let now = std::time::Instant::now();
@@ -3158,6 +3193,22 @@ fn run_headless_site_fixture(
                             let _ = stream.write_all(resp);
                             let _ = stream.flush();
                             return;
+                        }
+                        let is_html_page = pages_conn.iter().any(|(p, _)| *p == path);
+                        let (req_visit, should_delay) = {
+                            let (lock, cvar) = &*seen_conn;
+                            let mut guard = lock.lock().unwrap();
+                            if is_html_page {
+                                guard.current_visit += 1;
+                                cvar.notify_all();
+                            }
+                            let should_delay = retry_path_delay.and_then(|(dp, dur)| {
+                                (path == dp && guard.seen.iter().any(|p| p == dp)).then_some(dur)
+                            });
+                            (guard.current_visit, should_delay)
+                        };
+                        if let Some(delay) = should_delay {
+                            std::thread::sleep(delay);
                         }
                         let (status, ct, body): (&str, &str, &[u8]) =
                             if let Some((_, b)) = pages_conn.iter().find(|(p, _)| *p == path) {
@@ -3181,7 +3232,9 @@ fn run_headless_site_fixture(
                         let mut sink = [0u8; 64];
                         let _ = stream.read(&mut sink);
                         let (lock, cvar) = &*seen_conn;
-                        lock.lock().unwrap().push(path);
+                        let mut guard = lock.lock().unwrap();
+                        guard.seen.push(path.clone());
+                        guard.seen_in_visit.push((req_visit, path));
                         cvar.notify_all();
                     }));
                 }
@@ -3224,7 +3277,7 @@ fn run_headless_site_fixture(
     let _ = handle.join();
     let vv = s["outputs"]["visual_verify"].clone();
     assert_chrome_ran(&vv);
-    let paths = seen_paths.0.lock().unwrap().clone();
+    let paths = seen_paths.0.lock().unwrap().seen.clone();
     (vv, paths)
 }
 
@@ -4114,7 +4167,7 @@ fn headless_declared_icon_navigating_away_before_collection_blocks() {
     let clean_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Clean Page</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Clean Page</h1><p>Navigated destination without icon link.</p></body></html>".to_owned();
     let (vv, paths) = run_headless_site_fixture(
         "/",
-        vec![("/", first_html), ("/clean", clean_html)],
+        vec![("/", first_html.clone()), ("/clean", clean_html.clone())],
         "UI-NAV-AWAY-ICON-404",
         &[],
         None,
@@ -4128,6 +4181,28 @@ fn headless_declared_icon_navigating_away_before_collection_blocks() {
         "declared icon on a document that navigated away before collection must block: {vv}"
     );
     assert_eq!(vv["blocks_completion"], true, "{vv}");
+
+    // Regression: on workflow retries, `/__wait_path` must stay scoped to the current visit
+    // even when the retry's `/favicon.ico` response is delayed by 180 ms (so a prior visit's
+    // `/favicon.ico` cannot prematurely release navigation to `/clean`).
+    let (vv_delayed, paths_delayed) = run_headless_site_fixture_with_retry_delay(
+        "/",
+        vec![("/", first_html), ("/clean", clean_html)],
+        "UI-NAV-AWAY-ICON-404-DELAYED-RETRY",
+        &[],
+        None,
+        Some(("/favicon.ico", Duration::from_millis(180))),
+    );
+    assert!(
+        paths_delayed.iter().any(|p| p == "/favicon.ico")
+            && paths_delayed.iter().any(|p| p == "/clean"),
+        "Chrome should request /favicon.ico and navigate to /clean on delayed retry; seen={paths_delayed:?}, vv={vv_delayed}"
+    );
+    assert_eq!(
+        vv_delayed["passed"], false,
+        "delayed retry favicon must still wait for the current visit before navigating to /clean: {vv_delayed}"
+    );
+    assert_eq!(vv_delayed["blocks_completion"], true, "{vv_delayed}");
 }
 
 #[test]
