@@ -584,6 +584,8 @@ export interface LawhDecision {
   /** Workflow task subject kind (e.g. `"requirements"`, `"document"`, `"not_done"`). */
   subjectKind?: string;
   notDone?: boolean;
+  /** Present only for a not-done subject, even before its open work is loaded. */
+  notDoneChecks?: string[];
   /** True when the not-done card offers "Accept as is" to override failing checks. */
   notDoneAcceptAsIs?: boolean;
   /** A not-done run's failing checks and the work each found open, by name (task inbox only). */

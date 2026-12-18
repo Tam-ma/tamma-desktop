@@ -2,6 +2,7 @@ import { cleanup, render } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { afterEach, expect, it } from "vitest";
 import OrcRow from "../components/canvas/OrcRow.svelte";
+import DecisionCard from "../components/lawh/DecisionCard.svelte";
 import { i18n } from "../i18n/i18n.svelte";
 
 import type { StoredEvent } from "../ipc/types";
@@ -92,4 +93,44 @@ it("updates the mounted repair notice and completion when the locale changes wit
   i18n.setLocale("en");
   await tick();
   for (const row of rows) expect(row).toHaveTextContent("Your requests");
+});
+
+it("uses the failed check list when the missing request itself looks like an identifier", () => {
+  const state = initialDaemonState();
+  applyStoredEvents(state, [event(1, "LAWH.DECISION.PUBLISHED", {
+    decisionId: "task-d", source: "task", taskKind: "escalation", severity: "always_escalate",
+    title: "Not done: publish_changelog",
+    subject: { kind: "not_done", failed_checks: ["ask_completed"], open: { ask_completed: ["publish_changelog"] } },
+    summary: "Not done: publish_changelog. Fix the failing checks and check again, or stop the run.\nask_completed: Still missing.",
+  })], false, []);
+  const { container } = render(DecisionCard, { decision: state.decisions[0]!, compact: true });
+  expect(container).not.toHaveTextContent("ask_completed");
+  expect(container).toHaveTextContent("Your requests: Still missing.");
+  expect(container).toHaveTextContent("Not done: publish_changelog");
+  expect(container).not.toHaveTextContent("Another check");
+});
+
+it("preserves ordinary approval prose even if a repeated identifier looks like a check name", () => {
+  const state = initialDaemonState();
+  const summary = "Not done: publish_changelog.\npublish_changelog: a command you need to run.";
+  applyStoredEvents(state, [event(1, "LAWH.DECISION.PUBLISHED", {
+    decisionId: "task-d", source: "task", taskKind: "approval", severity: "always_escalate",
+    title: "Review release", subject: { kind: "review" }, summary,
+  })], false, []);
+  const { container } = render(DecisionCard, { decision: state.decisions[0]!, compact: true });
+  expect(container).toHaveTextContent("publish_changelog: a command you need to run.");
+  expect(state.decisions[0]?.summary).toBe(summary);
+  expect(container).not.toHaveTextContent("Another check");
+});
+
+it("names an unknown failure in the heading and the matching generated reason", () => {
+  const state = initialDaemonState();
+  applyStoredEvents(state, [event(1, "LAWH.DECISION.PUBLISHED", {
+    decisionId: "task-d", source: "task", taskKind: "escalation", severity: "always_escalate",
+    title: "Not done: future_check", subject: { kind: "not_done", failed_checks: ["future_check"] },
+    summary: "Not done: future_check. Fix the failing checks and check again, or stop the run.\nfuture_check: No evidence.",
+  })], false, []);
+  const { container } = render(DecisionCard, { decision: state.decisions[0]!, compact: true });
+  expect(container).not.toHaveTextContent("future_check");
+  expect(container).toHaveTextContent("Another check: No evidence.");
 });

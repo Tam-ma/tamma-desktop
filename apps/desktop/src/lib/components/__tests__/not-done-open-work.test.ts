@@ -83,7 +83,7 @@ function publish(): void {
   );
 }
 
-async function loadInbox(subject: Record<string, unknown>): Promise<void> {
+async function loadInbox(subject: Record<string, unknown>, title = TITLE, summary = SUMMARY): Promise<void> {
   vi.spyOn(daemon, "request").mockResolvedValue({
     tasks: [
       {
@@ -92,9 +92,9 @@ async function loadInbox(subject: Record<string, unknown>): Promise<void> {
         state: "pending",
         workflow_id: "wf-01a248ce-e60e-7012-a837-f8d1cf5d94f4",
         project_id: "roombook",
-        title: TITLE,
-        summary: SUMMARY,
-        reason: TITLE,
+        title,
+        summary,
+        reason: title,
         severity: "always_escalate",
         revision: 1,
         subject,
@@ -158,6 +158,16 @@ describe("the not-done card names its open work", () => {
     expect(screen.queryByTestId("decision-escalation-reason")).toBeNull();
   });
 
+  it("uses the inbox failure list for an identifier-shaped request, including the escalation reason", async () => {
+    const title = "Not done: publish_changelog";
+    await loadInbox({ kind: "not_done", failed_checks: ["ask_completed"] }, title,
+      title + ". Fix the failing checks.\nask_completed: Still missing.");
+    const { container } = render(DecisionCard, { decision: card() });
+    expect(container).toHaveTextContent(title);
+    expect(container).toHaveTextContent("Your requests: Still missing.");
+    expect(container.textContent).not.toMatch(/ask_completed|Another check/);
+  });
+
   it("shows no ids before the task inbox names the open work", () => {
     publish();
     const { container } = render(DecisionCard, { props: { decision: card() } });
@@ -195,11 +205,12 @@ describe("not-done wording", () => {
   it("labels unknown generated reasons and preserves unrelated prose", () => {
     expect(plainNotDoneSummary(
       "Not done: future_check, ask_completed. Fix the failing checks.\nfuture_check: No evidence.\nask_completed: Still open.\nnote: future_check is an example.",
+      ["future_check", "ask_completed"],
     )).toBe("Not done: Another check · Your requests. Fix the failing checks.\nAnother check: No evidence.\nYour requests: Still open.\nnote: future_check is an example.");
-    expect(plainNotDoneSummary("Not done: Add the export button.\nask_completed: Still open.")).toBe(
+    expect(plainNotDoneSummary("Not done: Add the export button.\nask_completed: Still open.", ["ask_completed"])).toBe(
       "Not done: Add the export button.\nYour requests: Still open.",
     );
-    expect(plainNotDoneSummary("Example\nfuture_check: keep this")).toBe("Example\nfuture_check: keep this");
+    expect(plainNotDoneSummary("Example\nfuture_check: keep this", [])).toBe("Example\nfuture_check: keep this");
   });
 
   it("maps every check id to a plain name, and an unknown one to Another check", () => {
@@ -218,13 +229,13 @@ describe("not-done wording", () => {
     );
     expect(plainNotDoneTitle("Not done: completion was not verified")).toBe("Not done: completion was not verified");
     expect(plainNotDoneTitle("Merge the reviewed change into main?")).toBe("Merge the reviewed change into main?");
-    const once = plainDecisionTitle("Not done: review");
+    const once = plainDecisionTitle("Not done: review", { notDoneChecks: ["review"] });
     expect(once).toBe("Not done: Review");
     expect(plainDecisionTitle(once)).toBe(once);
-    expect(plainNotDoneSummary("Not done: completion was not verified. Fix the failing checks.")).toBe(
+    expect(plainNotDoneSummary("Not done: completion was not verified. Fix the failing checks.", [])).toBe(
       "Not done: completion was not verified. Fix the failing checks.",
     );
-    expect(plainDecisionSummary("Not done: tasks. Check again re-runs the check.\nnote: kept")).toBe(
+    expect(plainDecisionSummary("Not done: tasks. Check again re-runs the check.\nnote: kept", { notDoneChecks: ["tasks"] })).toBe(
       "Not done: Plan tasks. Check again re-runs the check.\nnote: kept",
     );
   });

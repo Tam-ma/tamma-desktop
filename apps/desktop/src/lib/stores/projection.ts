@@ -12,7 +12,7 @@ import { guidanceFor } from "../brain/tamma-ai";
 import { en, type MessageKey } from "../i18n/catalog.en";
 import { i18n } from "../i18n/i18n.svelte";
 import { formatStatusLabel } from "../workflows/completion";
-import { plainNotDoneSummary, plainNotDoneTitle } from "../workflows/not-done";
+import { plainNotDoneSummary, plainNotDoneTitle, readFailedChecks } from "../workflows/not-done";
 import { clarificationQuestions } from "../lawh/clarification";
 import { isOpaqueId } from "../lawh/document-view";
 import { escalationTitle, readEscalation } from "../lawh/escalation";
@@ -848,9 +848,10 @@ function ensureWorkflowRun(
 
 export function plainDecisionSummary(
   summary: string,
-  context?: { documentBody?: Record<string, unknown> | null } | null,
+  context?: { documentBody?: Record<string, unknown> | null; notDoneChecks?: readonly string[] } | null,
 ): string {
-  const rewritten = plainNotDoneSummary(summary).replace(/^Review the review and decide/i, "Check the reviewer's verdict and decide");
+  const text = context?.notDoneChecks ? plainNotDoneSummary(summary, context.notDoneChecks) : summary;
+  const rewritten = text.replace(/^Review the review and decide/i, "Check the reviewer's verdict and decide");
   const verdict =
     typeof context?.documentBody?.["verdict"] === "string"
       ? context.documentBody["verdict"].trim().toLowerCase()
@@ -920,12 +921,11 @@ function formatDocumentAcceptanceTitle(subject: string, version: number): string
  */
 export function plainDecisionTitle(
   title: string,
-  context?: { documentType?: string | null; documentBody?: Record<string, unknown> | null } | null,
+  context?: { documentType?: string | null; documentBody?: Record<string, unknown> | null; notDoneChecks?: readonly string[] } | null,
 ): string {
   const trimmed = title.trim();
   if (!trimmed) return title;
-  const notDone = plainNotDoneTitle(trimmed);
-  if (notDone !== trimmed) return notDone;
+  if (context?.notDoneChecks) return plainNotDoneTitle(trimmed, context.notDoneChecks);
   const escalation = escalationTitle(trimmed);
   if (escalation !== trimmed) return escalation;
 
@@ -1848,7 +1848,9 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           : (existing?.documentBody ?? null);
       const workflowId = str(p, "workflowId") ?? tag(ev, "workflowId") ?? existing?.workflowId;
       const stepTitles = stringMap(p["stepTitles"]) ?? existing?.stepTitles;
-      const normalizedTitle = plainDecisionTitle(title, { documentType: docType, documentBody: docBody });
+      const checks = notDone && subject ? { notDoneChecks: readFailedChecks(subject) } : {};
+      const display = { documentType: docType, documentBody: docBody, ...checks };
+      const normalizedTitle = plainDecisionTitle(title, display);
       const command = existing?.command ?? (subject ? str(subject, "command") : null) ?? undefined;
       const rawTruncated = subject ? num(subject, "command_truncated") : null;
       const commandTruncated = existing?.command
@@ -1860,7 +1862,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         id,
         projectId,
         title: normalizedTitle,
-        summary: plainDecisionSummary(str(p, "summary") ?? "", { documentBody: docBody }),
+        summary: plainDecisionSummary(str(p, "summary") ?? "", display),
+        ...checks,
         ...(command ? { command } : {}),
         ...(commandTruncated ? { commandTruncated } : {}),
         url: str(p, "url") ?? "",

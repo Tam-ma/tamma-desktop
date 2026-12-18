@@ -77,35 +77,41 @@ function checksTitle(ids: string, stalled: boolean): string {
  * "Not done: tasks, ask_completed" → "Not done: Plan tasks · Your requests". A title that names
  * no checks ("Not done: completion was not verified") stays as it is.
  */
-export function plainNotDoneTitle(title: string): string {
+export function plainNotDoneTitle(title: string, checks?: readonly string[]): string {
   const trimmed = title.trim();
   const stalled = trimmed.endsWith(STALLED);
   const ids = stalled ? trimmed.slice(0, -STALLED.length) : trimmed;
   const match = NOT_DONE.exec(ids);
-  return match && match[0] === ids ? checksTitle(match[1]!, stalled) : title;
+  if (!match || match[0] !== ids || (checks && match[1] !== checks.join(", "))) return title;
+  return checksTitle(match[1]!, stalled);
 }
 
 /**
  * The not-done question's text with each check named plainly: its opening "Not done: <ids>"
  * and the "<id>: <reason>" line of each failing check.
  */
-export function plainNotDoneSummary(summary: string): string {
-  // Only the generated failure list identifies reason lines. A person's own
-  // notes can also start with an identifier followed by a colon.
+export function plainNotDoneSummary(summary: string, checks: readonly string[]): string {
+  // A missing request may itself be named like a check. Only the subject's
+  // failed_checks can distinguish that name from a generated list of IDs.
   const lines = summary.split("\n");
-  const failed = new Set(NOT_DONE.exec(lines[0] ?? "")?.[1]?.split(", "));
-  // For a sole missing request the generated heading can name the requested
-  // work itself, while the reason still starts with ask_completed.
-  if (summary.startsWith("Not done: ") && !failed.size) failed.add("ask_completed");
+  const failed = new Set(checks);
   return lines
     .map((line, i) => {
-      if (i === 0) return line.replace(NOT_DONE, (_, ids: string) => checksTitle(ids, false));
+      if (i === 0) return line.replace(NOT_DONE, (heading, ids: string) =>
+        ids === checks.join(", ") ? checksTitle(ids, false) : heading,
+      );
       const prefix = /^([a-z][a-z0-9_]*): /.exec(line);
       return prefix && failed.has(prefix[1]!)
         ? `${notDoneCheckLabel(prefix[1]!)}: ${line.slice(prefix[0].length)}`
         : line;
     })
     .join("\n");
+}
+
+export function readFailedChecks(subject: Record<string, unknown>): string[] {
+  return Array.isArray(subject["failed_checks"])
+    ? subject["failed_checks"].filter((id): id is string => typeof id === "string" && CHECK_ID.test(id))
+    : [];
 }
 
 /**
@@ -117,9 +123,7 @@ export function readNotDoneOpenWork(subject: Record<string, unknown>): NotDoneOp
   const open = subject["open"] && typeof subject["open"] === "object" && !Array.isArray(subject["open"])
     ? (subject["open"] as Record<string, unknown>)
     : {};
-  const failed = Array.isArray(subject["failed_checks"])
-    ? subject["failed_checks"].filter((id): id is string => typeof id === "string" && CHECK_ID.test(id))
-    : [];
+  const failed = readFailedChecks(subject);
   const checks = [...new Set([...failed, ...Object.keys(open).filter((id) => CHECK_ID.test(id))])];
   return checks.map((check) => ({
     check,

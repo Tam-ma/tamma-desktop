@@ -42,7 +42,7 @@ import { appendChatTurnEvents, settleCommittedTurn, type ChatStream } from "./ch
 import { approvalRecords } from "./approval-records.svelte";
 import { asStudioConfig, decisionOptions, plainDecisionSummary, plainDecisionTitle, pushThread, subThreadWaitsOnApproval } from "./projection";
 import { readEscalation } from "../lawh/escalation";
-import { readNotDoneOpenWork } from "../workflows/not-done";
+import { readFailedChecks, readNotDoneOpenWork } from "../workflows/not-done";
 import { i18n } from "../i18n/i18n.svelte";
 import { builtInLevels } from "../policy/custom-levels";
 import { normalizeValidation } from "../config/layers";
@@ -1398,7 +1398,15 @@ export class DaemonStore {
       state !== "pending" && response["system_note"] !== true ? (sOrNull(response["feedback"]) ?? sOrNull(response["reason"])) : null;
     const subject = obj(o["subject"]);
     const subjectKind = sOrNull(subject["kind"]) ?? existing?.subjectKind;
-    const notDone = subjectKind === "not_done" || existing?.notDone === true;
+    const notDone = subjectKind === "not_done" || (!subjectKind && existing?.notDone === true);
+    const checks = notDone
+      ? { notDoneChecks: Array.isArray(subject["failed_checks"]) ? readFailedChecks(subject) : existing?.notDoneChecks ?? [] }
+      : {};
+    const display = {
+      documentType: existing?.documentType ?? null,
+      documentBody: existing?.documentBody ?? null,
+      ...checks,
+    };
     const notDoneAcceptAsIs =
       (subjectKind === "not_done" && subject["accept_as_is"] === true) || existing?.notDoneAcceptAsIs === true;
     const docId = subject["kind"] === "document" ? sOrNull(subject["id"]) : sOrNull(subject["document_id"]);
@@ -1513,12 +1521,13 @@ export class DaemonStore {
     return {
       id,
       projectId: sOrNull(o["project_id"]) ?? existing?.projectId ?? "default",
-      title: plainDecisionTitle(rawTitle, existing),
+      title: plainDecisionTitle(rawTitle, display),
+      ...checks,
       // A command card's local text (its paths shown) is only in Desktop's own inbox read; the
       // task's `summary` is the copy that may leave this computer.
       summary: plainDecisionSummary(
         sOrNull(subject["local_summary"]) ?? sOrNull(o["summary"]) ?? existing?.summary ?? "",
-        existing,
+        display,
       ),
       ...(command ? { command } : {}),
       ...(commandTruncated ? { commandTruncated } : {}),
