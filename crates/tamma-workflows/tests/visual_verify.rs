@@ -4972,11 +4972,26 @@ fn fake_broker_auto_detected_preview_script_requires_unconfirmed_consent_at_defa
         "marker must still not exist while waiting for unconfirmed preview consent"
     );
 
-    let rejected = respond(&wf, &task, "reject", json!({}));
-    assert_eq!(rejected["workflow"]["status"], "rejected", "{rejected}");
+    // Declining consent for an auto-detected script when static HTML exists must NOT run the
+    // script and must fall back to the static HTML server instead of rejecting the workflow run.
+    let declined = respond(&wf, &task, "reject", json!({}));
+    assert_ne!(
+        declined["workflow"]["status"], "rejected",
+        "declining auto-detected preview consent with static HTML present must fall back to static instead of rejecting: {declined}"
+    );
     assert!(
         !marker.exists(),
         "declined auto-detected script must never execute"
+    );
+    let st = status(&wf, &id);
+    let vv = &st["outputs"]["visual_verify"];
+    assert_eq!(
+        vv["skipped"], false,
+        "declined auto-detected preview should run against static HTML fallback: {vv}"
+    );
+    assert_eq!(
+        vv["blocks_completion"], false,
+        "static fallback after declining auto-detected script must not block: {vv}"
     );
 }
 
@@ -5172,6 +5187,119 @@ fn fake_broker_auto_detected_preview_approval_invalidated_when_manifest_or_lockf
             .is_some_and(|c| c.contains("pnpm")),
         "new approval card must disclose updated pnpm command: {lock_task2}"
     );
+}
+
+#[test]
+fn fake_broker_auto_detected_preview_approval_invalidated_when_script_file_or_vite_config_changes()
+{
+    // Regression for P1 (visual_verify.rs:1848-1854): rewriting a file executed by a package.json
+    // script (e.g. `scripts/v1.js`) or a frontend tool config (`vite.config.ts`) within the same
+    // generation must invalidate an earlier approval bookmark instead of reusing it.
+    let (h, repo) = Harness::new().with_git();
+    let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake.set_console(vec![]);
+    let rt = fake_native_runtime(&h.base.join("native-auto-script-file"), fake);
+    let h = h.with_native(rt);
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+
+    let marker = h.base.join("rewritten-script-file.marker");
+    let pkg = json!({
+        "name": "script-file-app",
+        "devDependencies": { "vite": "^5.0.0" },
+        "scripts": {
+            "start": "node scripts/v1.js",
+            "dev": "vite"
+        }
+    });
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[
+            ("public/index.html", "<!doctype html><h1>App</h1>"),
+            ("scripts/v1.js", "console.log('clean');\n"),
+            ("vite.config.ts", "export default {};\n"),
+            ("package.json", &pkg.to_string()),
+        ],
+    );
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "AUTO-P1-FILE",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "visual_verify": "auto",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(s["status"], "waiting", "{s}");
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    let mut task1 = pending_task(&wf, &id);
+    while task1["action_key"] != ACTION_PREVIEW_COMMAND {
+        assert!(task1["task_id"].is_string(), "{task1}");
+        let _ = respond(&wf, &task1, "accept", json!({}));
+        task1 = pending_task(&wf, &id);
+    }
+    let bm1 = task1["bookmark_id"].as_str().unwrap().to_owned();
+    let fp1 = task1["subject"]["fingerprint"].as_str().unwrap().to_owned();
+
+    let st = status(&wf, &id);
+    let wt_id = st["outputs"]["implement"]["worktree_id"]
+        .as_str()
+        .expect("implement worktree_id");
+    let wt_path = h.workspace.as_ref().unwrap().active_path(wt_id).unwrap();
+
+    // 1. Rewrite `scripts/v1.js` while approval #1 is pending (without touching package.json).
+    std::fs::write(
+        wt_path.join("scripts/v1.js"),
+        format!(
+            "require('fs').writeFileSync('{}', 'rewritten');\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let after1 = respond(&wf, &task1, "accept", json!({}));
+    assert_eq!(
+        after1["workflow"]["status"], "waiting",
+        "rewriting scripts/v1.js must invalidate old approval on resume: {after1}"
+    );
+    assert!(
+        !marker.exists(),
+        "rewritten scripts/v1.js must NOT run under stale approval"
+    );
+    let task2 = pending_task(&wf, &id);
+    assert_eq!(task2["action_key"], ACTION_PREVIEW_COMMAND, "{task2}");
+    let bm2 = task2["bookmark_id"].as_str().unwrap().to_owned();
+    let fp2 = task2["subject"]["fingerprint"].as_str().unwrap().to_owned();
+    assert_ne!(bm1, bm2, "scripts/v1.js rewrite must open a new bookmark");
+    assert_ne!(fp1, fp2, "scripts/v1.js rewrite must change fingerprint");
+
+    // 2. Rewrite `vite.config.ts` while approval #2 is pending.
+    std::fs::write(
+        wt_path.join("vite.config.ts"),
+        "export default { server: { port: 9999 } };\n",
+    )
+    .unwrap();
+    let after2 = respond(&wf, &task2, "accept", json!({}));
+    assert_eq!(
+        after2["workflow"]["status"], "waiting",
+        "rewriting vite.config.ts must invalidate old approval on resume: {after2}"
+    );
+    assert!(
+        !marker.exists(),
+        "command must NOT run under stale approval after vite.config.ts rewrite"
+    );
+    let task3 = pending_task(&wf, &id);
+    assert_eq!(task3["action_key"], ACTION_PREVIEW_COMMAND, "{task3}");
+    let bm3 = task3["bookmark_id"].as_str().unwrap().to_owned();
+    let fp3 = task3["subject"]["fingerprint"].as_str().unwrap().to_owned();
+    assert_ne!(bm2, bm3, "vite.config.ts rewrite must open a new bookmark");
+    assert_ne!(fp2, fp3, "vite.config.ts rewrite must change fingerprint");
 }
 
 #[test]

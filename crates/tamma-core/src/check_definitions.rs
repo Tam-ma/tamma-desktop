@@ -44,6 +44,7 @@ pub fn definition_files(argv: &[String]) -> &'static [&'static str] {
     match name.as_str() {
         "npm" | "pnpm" | "yarn" | "bun" | "npx" => &[
             "package.json",
+            "pnpm-workspace.yaml",
             ".npmrc",
             ".yarnrc",
             ".yarnrc.yml",
@@ -129,6 +130,7 @@ mod tests {
     #[test]
     fn each_ecosystem_names_its_definition_files() {
         assert!(definition_files(&argv("npm.cmd test")).contains(&"package.json"));
+        assert!(definition_files(&argv("pnpm run dev")).contains(&"pnpm-workspace.yaml"));
         assert!(definition_files(&argv("make test")).contains(&"Makefile"));
         assert!(definition_files(&argv("cargo test")).contains(&"build.rs"));
         assert!(definition_files(&argv("tox")).contains(&"tox.ini"));
