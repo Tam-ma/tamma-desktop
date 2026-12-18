@@ -867,7 +867,7 @@ fn parent_lookup() -> Option<ParentLookup> {
     Some(Box::new(linux_ppid))
 }
 
-/// macOS: kernel-backed `proc_pidinfo(PROC_PIDTBSDINFO)` via [`super::macos_peer::ppid`],
+/// macOS: kernel-backed `proc_pidinfo(PROC_PIDT_SHORTBSDINFO)` via [`super::macos_peer::ppid`],
 /// avoiding setuid `/bin/ps` which fails with `EPERM` inside macOS Seatbelt (`sandbox-exec`).
 #[cfg(target_os = "macos")]
 fn parent_lookup() -> Option<ParentLookup> {
@@ -915,8 +915,8 @@ fn parent_lookup() -> Option<ParentLookup> {
 ///
 /// If the peer itself (`step == 0`) cannot be read (e.g. peer exited immediately after sending a
 /// request or `/proc` is restricted while an agent is active), this fails closed (`true`), matching
-/// the snapshot-based Windows/macOS check. Missing higher ancestors terminate the walk (`false`).
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+/// the snapshot-based Windows check. Missing higher ancestors terminate the walk (`false`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn walk_ppid_chain(
     pid: u32,
     tracked: &HashSet<u32>,
@@ -953,9 +953,56 @@ fn linux_ppid(pid: u32) -> Option<u32> {
     after_comm.split_whitespace().nth(1)?.parse().ok()
 }
 
+/// Outcome of walking a caller's parent chain on macOS (`libproc`).
+///
+/// Unlike Linux `/proc/<pid>/stat`, any unreadable intermediate ancestor (process exited
+/// mid-walk, cross-user restriction, or incomplete `proc_pidinfo` return) yields
+/// [`ChainAncestry::Indeterminate`] so callers fail closed instead of skipping tracked
+/// ancestors higher in the tree.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChainAncestry {
+    /// A tracked provider/agent ancestor was found.
+    Tracked,
+    /// Reached PID `<= 1` cleanly with every intermediate ancestor verified.
+    Clean,
+    /// Ancestry could not be established; callers must deny governance access.
+    Indeterminate,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn classify_ppid_chain(
+    pid: u32,
+    tracked: &HashSet<u32>,
+    mut ppid_of: impl FnMut(u32) -> Option<u32>,
+) -> ChainAncestry {
+    let mut cur = pid;
+    let mut visited = HashSet::new();
+    visited.insert(cur);
+    for _ in 0..64 {
+        let Some(ppid) = ppid_of(cur) else {
+            return ChainAncestry::Indeterminate;
+        };
+        if ppid <= 1 {
+            return ChainAncestry::Clean;
+        }
+        if ppid == cur || !visited.insert(ppid) {
+            return ChainAncestry::Indeterminate;
+        }
+        if tracked.contains(&ppid) {
+            return ChainAncestry::Tracked;
+        }
+        cur = ppid;
+    }
+    ChainAncestry::Indeterminate
+}
+
 #[cfg(target_os = "macos")]
 fn ancestry_intersects(pid: u32, tracked: &HashSet<u32>) -> bool {
-    walk_ppid_chain(pid, tracked, super::macos_peer::ppid)
+    matches!(
+        classify_ppid_chain(pid, tracked, super::macos_peer::ppid),
+        ChainAncestry::Tracked | ChainAncestry::Indeterminate
+    )
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
@@ -2709,10 +2756,84 @@ mod tests {
         assert!(parents.contains_key(&std::process::id()));
     }
 
+    #[test]
+    fn classify_ppid_chain_fails_closed_on_missing_intermediate_ancestors() {
+        let tracked = HashSet::from([500]);
+
+        // Unreadable peer itself -> Indeterminate (fail closed).
+        assert_eq!(
+            classify_ppid_chain(502, &tracked, |_| None),
+            ChainAncestry::Indeterminate
+        );
+
+        // Intermediate ancestor 501 exited or is unreadable, hiding tracked ancestor 500 ->
+        // must fail closed (`Indeterminate`), never `Clean`.
+        assert_eq!(
+            classify_ppid_chain(502, &tracked, |p| match p {
+                502 => Some(501),
+                501 => None,
+                500 => Some(1),
+                _ => None,
+            }),
+            ChainAncestry::Indeterminate
+        );
+
+        // Even when the tracked PID is unrelated, an unreadable intermediate ancestor is still
+        // `Indeterminate` because we cannot prove the caller is not descended from it.
+        let unrelated = HashSet::from([999]);
+        assert_eq!(
+            classify_ppid_chain(502, &unrelated, |p| match p {
+                502 => Some(501),
+                501 => None,
+                _ => None,
+            }),
+            ChainAncestry::Indeterminate
+        );
+
+        // Full walk hitting tracked ancestor -> Tracked.
+        assert_eq!(
+            classify_ppid_chain(502, &tracked, |p| match p {
+                502 => Some(501),
+                501 => Some(500),
+                500 => Some(1),
+                _ => None,
+            }),
+            ChainAncestry::Tracked
+        );
+
+        // Full walk reaching PID 1 with no tracked ancestor -> Clean.
+        assert_eq!(
+            classify_ppid_chain(502, &unrelated, |p| match p {
+                502 => Some(501),
+                501 => Some(500),
+                500 => Some(1),
+                _ => None,
+            }),
+            ChainAncestry::Clean
+        );
+
+        // Cycle or self-parent -> Indeterminate (fail closed).
+        assert_eq!(
+            classify_ppid_chain(502, &unrelated, |p| match p {
+                502 => Some(501),
+                501 => Some(502),
+                _ => None,
+            }),
+            ChainAncestry::Indeterminate
+        );
+
+        // Depth cap exceeded -> Indeterminate (fail closed).
+        assert_eq!(
+            classify_ppid_chain(200, &unrelated, |p| Some(p + 1)),
+            ChainAncestry::Indeterminate
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_ancestry_check_works_inside_seatbelt_sandbox() {
         const SENTINEL: &str = "TAMMA_TEST_IN_SEATBELT";
+        const PASSED_MARKER: &str = "TAMMA_SEATBELT_ANCESTRY_OK";
         if std::env::var_os(SENTINEL).is_none() {
             let exe = std::env::current_exe().unwrap();
             let profile = "(version 1)\n(allow default)\n(deny file-read* file-write* (subpath \"/nonexistent-tamma-seatbelt-test\"))\n";
@@ -2727,12 +2848,16 @@ mod tests {
                 .env(SENTINEL, "1")
                 .output()
                 .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(
                 out.status.success(),
-                "sandboxed child test failed ({}):\nstdout:\n{}\nstderr:\n{}",
-                out.status,
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
+                "sandboxed child test failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                out.status
+            );
+            assert!(
+                stdout.contains(PASSED_MARKER),
+                "sandboxed child exited 0 without printing {PASSED_MARKER} (stale --exact filter?):\nstdout:\n{stdout}\nstderr:\n{stderr}"
             );
             return;
         }
@@ -2747,6 +2872,11 @@ mod tests {
         let me = std::process::id();
         let parent =
             super::super::macos_peer::ppid(me).expect("libproc ppid must work in Seatbelt");
+        assert_eq!(
+            super::super::macos_peer::ppid(1),
+            Some(0),
+            "PROC_PIDT_SHORTBSDINFO must read cross-user launchd PID 1 inside Seatbelt"
+        );
         let empty = HashSet::new();
 
         // A live non-ancestor PID (e.g. a sibling/unrelated high PID) must not cause
@@ -2761,6 +2891,8 @@ mod tests {
         let _ancestor_guard = ancestor.register(parent);
         assert!(is_agent_descendant(me, &ancestor, &empty));
         assert_eq!(agent_root(me, &ancestor, &empty), Some(parent));
+
+        println!("{PASSED_MARKER}");
     }
 
     #[test]
