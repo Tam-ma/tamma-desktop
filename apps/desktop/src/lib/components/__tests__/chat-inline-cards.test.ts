@@ -14,6 +14,8 @@ import { requirements, normalizeRun as requirementsRun } from "../../requirement
 import { daemon } from "../../stores/daemon.svelte";
 import { initialDaemonState } from "../../stores/reducer";
 import { ui } from "../../stores/ui.svelte";
+import { usage } from "../../stores/usage.svelte";
+import { normalizeTotals } from "../../usage/turn-costs";
 import { normalizeTurnPage } from "../../usage/provider-setup";
 import OrcThread from "../canvas/OrcThread.svelte";
 import OngoingWorkflows from "../nav/OngoingWorkflows.svelte";
@@ -357,4 +359,19 @@ it("does not remove a review above the next message when the approvals poll publ
   await tick();
   expect(review).toBeInTheDocument();
   expect(status).not.toHaveBeenCalled();
+});
+
+it("keeps the completion cost line mounted when approvals publish another empty list", async () => {
+  daemon.state.threads["p"] = [{
+    kind: "completion", id: "done", workflowId: "w", projectId: "p", at: T0,
+    verdict: "all_done", checks: [], askedItems: [], summary: "Complete", nextStep: null,
+  }];
+  const totals = vi.spyOn(usage, "turnTotals").mockResolvedValue(normalizeTotals({ total: { turns: 1 } }));
+  render(OrcThread);
+  const cost = await screen.findByTestId("run-cost-summary");
+  totals.mockClear().mockReturnValue(new Promise(() => {}));
+  daemon.approvals = [];
+  await tick();
+  expect(cost).toBeInTheDocument();
+  expect(totals).not.toHaveBeenCalled();
 });
