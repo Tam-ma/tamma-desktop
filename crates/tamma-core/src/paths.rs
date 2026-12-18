@@ -265,6 +265,70 @@ fn secure_dir(_path: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Lexically normalizes an absolute Unix path into lowercase path segments (resolving `.` and
+/// `..`) without touching the filesystem. Returns `None` for non-absolute paths.
+fn lexical_unix_segments_lower(path: &Path) -> Option<Vec<String>> {
+    use std::path::Component;
+    let mut it = path.components();
+    if !matches!(it.next(), Some(Component::RootDir)) {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for c in it {
+        match c {
+            Component::CurDir | Component::RootDir => {}
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::Normal(s) => parts.push(s.to_string_lossy().to_ascii_lowercase()),
+            Component::Prefix(_) => return None,
+        }
+    }
+    Some(parts)
+}
+
+/// Returns `true` when `tmpdir` lexically falls inside a macOS TCC-protected location where an
+/// app-launched daemon without the corresponding TCC grant will hang indefinitely in `sandboxd`
+/// (`kTCCServiceSystemPolicyRemovableVolumes`, `NetworkVolumes`, `DesktopFolder`,
+/// `DocumentsFolder`, `DownloadsFolder`, or iCloud/CloudStorage).
+///
+/// This check is purely lexical and **never** calls `stat`/`open`/`canonicalize` on `tmpdir`,
+/// because touching a TCC-protected path on disk is itself what triggers the kernel block.
+pub fn is_macos_tcc_protected_tmpdir(tmpdir: &Path, home: Option<&Path>) -> bool {
+    let Some(parts) = lexical_unix_segments_lower(tmpdir) else {
+        return false;
+    };
+    let effective: &[String] = match parts.first().map(String::as_str) {
+        Some("private") if matches!(parts.get(1).map(String::as_str), Some("volumes" | "network")) => {
+            &parts[1..]
+        }
+        _ => &parts[..],
+    };
+    if matches!(effective.first().map(String::as_str), Some("volumes" | "network")) {
+        return true;
+    }
+    if let Some(home_parts) = home.and_then(lexical_unix_segments_lower) {
+        if !home_parts.is_empty() && effective.starts_with(&home_parts) {
+            let rel = &effective[home_parts.len()..];
+            if matches!(
+                rel.first().map(String::as_str),
+                Some("desktop" | "documents" | "downloads")
+            ) {
+                return true;
+            }
+            if rel.first().map(String::as_str) == Some("library")
+                && matches!(
+                    rel.get(1).map(String::as_str),
+                    Some("cloudstorage" | "mobile documents")
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,5 +442,47 @@ mod tests {
             !looked_once("listable", &base, || false),
             "looked again after"
         );
+    }
+
+    #[test]
+    fn classifies_macos_tcc_protected_tmpdir_paths_lexically() {
+        let home = Some(Path::new("/Users/alice"));
+        for protected in [
+            "/Volumes/Big/tmp-exact-numbers",
+            "/Volumes",
+            "/volumes/big/tmp",
+            "/private/Volumes/Big/tmp",
+            "/tmp/../Volumes/Big/tmp",
+            "/Network/Servers/host/tmp",
+            "/private/Network/tmp",
+            "/Users/alice/Desktop",
+            "/Users/alice/Desktop/tmp",
+            "/Users/alice/Documents/tmp",
+            "/Users/alice/Downloads/tmp",
+            "/Users/alice/Library/CloudStorage/iCloud/tmp",
+            "/Users/alice/Library/Mobile Documents/tmp",
+            "/USERS/ALICE/DOWNLOADS/SUB",
+        ] {
+            assert!(
+                is_macos_tcc_protected_tmpdir(Path::new(protected), home),
+                "expected {protected} to be classified as macOS TCC-protected"
+            );
+        }
+        for safe in [
+            "/var/folders/5q/z045k8wj55l095xwpnkzqzgh0000gn/T/",
+            "/private/var/folders/5q/abc/T",
+            "/tmp",
+            "/private/tmp/tamma",
+            "/Users/alice/.tamma/tmp",
+            "/Users/alice/tmp",
+            "/Users/alice/DesktopExtra/tmp",
+            "/Users/bob/Desktop/tmp",
+            "relative/Volumes/Big",
+        ] {
+            assert!(
+                !is_macos_tcc_protected_tmpdir(Path::new(safe), home),
+                "expected {safe} NOT to be classified as macOS TCC-protected"
+            );
+        }
     }
 }

@@ -193,6 +193,15 @@ fn main() -> ExitCode {
     let parent_pipe = desktop_pipe
         .filter(|_| serves && args.desktop_child)
         .map(|value| tammad::parent_pipe::adopt(&value));
+    // Before any thread starts (it sets this process's own TMPDIR): on macOS, an inherited
+    // TMPDIR on a TCC-protected location (removable volume under `/Volumes/...`, `/Network/...`,
+    // or Desktop/Documents/Downloads/CloudStorage) causes `sandboxd` to block indefinitely waiting
+    // for TCC authorization when launched from an app bundle without that grant. Replace it with
+    // Darwin's local boot-volume per-user temp directory.
+    #[cfg(target_os = "macos")]
+    let replaced_tmpdir_source = serves
+        .then(tammad::macos_tmpdir::sanitize_process_tmpdir)
+        .flatten();
     // Before any thread starts (it sets this process's own PATH): on a Mac started from the
     // Dock, find the person's tools as their terminal does.
     let tool_path = serves
@@ -215,6 +224,13 @@ fn main() -> ExitCode {
         _ => {
             if let Err(e) = logging::init(&root, args.log_stderr) {
                 eprintln_scrubbed!("warning: logging disabled: {e}");
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(source) = replaced_tmpdir_source {
+                tracing::info!(
+                    source,
+                    "replaced TCC-protected TMPDIR with local macOS user temp directory"
+                );
             }
             // Before any listener opens: the soft limit on open files raised (macOS starts a
             // process at 256), and what was got recorded with the listeners' share of it.

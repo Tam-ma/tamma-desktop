@@ -103,9 +103,10 @@ harness = false
 
 # Only the audited `cfg(windows)` named-pipe peer-PID shim (`ipc::win_peer`) calls Win32 FFI
 # (`GetNamedPipeClientProcessId`, `CreateToolhelp32Snapshot`), as does the storage walk's file
-# identity (`storage::walk::win`, `GetFileInformationByHandle`), and the `cfg(unix)` parent-death
-# pipe (`parent_pipe`) adopts its inherited descriptor. Both `src/lib.rs` and `src/main.rs`
-# enforce `#![deny(unsafe_code)]`, so every other module remains unsafe-free.
+# identity (`storage::walk::win`, `GetFileInformationByHandle`), the `cfg(target_os = "macos")`
+# temp-dir helper (`macos_tmpdir`, `confstr(_CS_DARWIN_USER_TEMP_DIR)`), and the `cfg(unix)`
+# parent-death pipe (`parent_pipe`) adopts its inherited descriptor. Both `src/lib.rs` and
+# `src/main.rs` enforce `#![deny(unsafe_code)]`, so every other module remains unsafe-free.
 [lints.rust]
 unsafe_code = "allow"
 missing_debug_implementations = "warn"

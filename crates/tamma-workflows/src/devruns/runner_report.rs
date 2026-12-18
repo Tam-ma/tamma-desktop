@@ -645,11 +645,24 @@ pub fn run_with_report(
     argv: &[String],
     timeout: Duration,
 ) -> CommandOutcome {
-    let Ok(dir) = tempfile::Builder::new().prefix("tamma-report-").tempdir() else {
+    // Check whether this command even uses a temp report folder before touching `TMPDIR`.
+    // Commands that fall back to heuristics (e.g. `npm run test` wrapping `node --test`) or read
+    // stdout/existing report directories (`cargo test`, `go test`, `mvn`, `gradle`) need no temp
+    // directory at all.
+    let Some(probe) = plan(root, argv, Path::new("")) else {
         return runner.run(root, argv, timeout);
     };
-    let Some(plan) = plan(root, argv, dir.path()) else {
-        return runner.run(root, argv, timeout);
+    let (_dir, plan) = match probe.source {
+        Source::File(_) | Source::TrxDir(_) => {
+            let Ok(dir) = tempfile::Builder::new().prefix("tamma-report-").tempdir() else {
+                return runner.run(root, argv, timeout);
+            };
+            let Some(plan) = plan(root, argv, dir.path()) else {
+                return runner.run(root, argv, timeout);
+            };
+            (Some(dir), plan)
+        }
+        Source::Output | Source::JunitDirs(_) => (None, probe),
     };
     // The report files a maven or gradle run finds already there are an earlier run's.
     let before = match &plan.source {
