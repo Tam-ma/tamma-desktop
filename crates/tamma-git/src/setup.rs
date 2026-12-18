@@ -70,6 +70,16 @@ pub enum SetupPlan {
     },
 }
 
+/// Outcome of sharing installed dependencies into an ephemeral preview checkout.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreviewDepShare {
+    /// Relative dependency paths provisioned inside the preview checkout (must be removed on drop).
+    pub entries: Vec<String>,
+    /// Populated when sharing was skipped/aborted because the dependency tree hit a size or time
+    /// limit (e.g. >200k entries or copy timeout), so visual verification skips rather than blocks.
+    pub limit_exceeded: Option<String>,
+}
+
 /// Maps the project root a worktree was created from to its setup plan.
 pub type SetupResolver = Arc<dyn Fn(&Path) -> SetupPlan + Send + Sync>;
 /// Called on every status change. Carries the status only.
@@ -148,6 +158,78 @@ impl Workspace {
         match deps::execute_share(&plan, checkout_path, hooks.share_backend.as_ref(), false) {
             Ok(record) => record.dep_entries,
             Err(_) => Vec::new(),
+        }
+    }
+
+    /// Shares dependencies into an ephemeral preview worktree with bounded time/size handling:
+    /// - tries CoW clone first;
+    /// - when CoW is unavailable and `prefer_link_without_cow` is `true` (e.g. sharing from the
+    ///   implementation worktree rather than the user's main repo), creates a symlink/junction so
+    ///   non-CoW filesystems (Windows NTFS, ext4) stay O(1) instead of copying `node_modules`;
+    /// - when `prefer_link_without_cow` is `false`, bounds any private copy to `copy_deadline`;
+    /// - reports `limit_exceeded` when a dependency-size or time limit prevented sharing, so
+    ///   callers never turn a dependency-size limit into a blocking setup failure.
+    pub fn share_deps_into_preview_checkout(
+        &self,
+        source_root: &Path,
+        checkout_path: &Path,
+        prefer_link_without_cow: bool,
+        copy_deadline: Duration,
+    ) -> PreviewDepShare {
+        let hooks = self.deps_hooks_snapshot();
+        let canonical_source = deps::canonical_project_path(source_root);
+        let plan = match deps::evaluate_match(
+            &self.git,
+            &canonical_source,
+            checkout_path,
+            None,
+            hooks.runtime_probe.as_ref(),
+        ) {
+            MatchEvaluation::Matched(plan) => plan,
+            MatchEvaluation::NoMatch {
+                reason: NoMatchReason::InstallLockfileMismatch,
+                ..
+            } => {
+                // `evaluate_match` also returns `InstallLockfileMismatch` when a huge dependency
+                // tree (>200k entries) trips `MAX_DEP_VERIFY_ENTRIES`. When `source_root` has a
+                // complete install for the same ecosystem and matching lockfile/manifest, record
+                // `limit_exceeded` so callers can skip gracefully instead of blocking.
+                let detected = deps::detect_ecosystem(checkout_path);
+                let limit_hit = detected.ecosystem.needs_worktree_deps()
+                    && deps::complete_install_entries(&canonical_source, detected.ecosystem)
+                        .is_some();
+                return PreviewDepShare {
+                    entries: Vec::new(),
+                    limit_exceeded: limit_hit.then(|| {
+                        "dependency tree exceeded verification/copy size limit".to_owned()
+                    }),
+                };
+            }
+            MatchEvaluation::NoMatch { .. } => {
+                return PreviewDepShare::default();
+            }
+        };
+        match deps::execute_share_bounded(
+            &plan,
+            checkout_path,
+            hooks.share_backend.as_ref(),
+            prefer_link_without_cow,
+            Some(copy_deadline),
+        ) {
+            Ok(record) => PreviewDepShare {
+                entries: record.dep_entries,
+                limit_exceeded: None,
+            },
+            Err(err) => {
+                let msg = err.to_string();
+                let is_limit = err.kind() == std::io::ErrorKind::TimedOut
+                    || msg.contains("exceeds safe copy entry limit")
+                    || msg.contains("exceeded time limit");
+                PreviewDepShare {
+                    entries: Vec::new(),
+                    limit_exceeded: is_limit.then_some(msg),
+                }
+            }
         }
     }
 

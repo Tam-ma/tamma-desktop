@@ -777,6 +777,19 @@ impl BrowserBroker {
             .unwrap_or(false)
     }
 
+    /// Resolves a snapshot reference (e.g. `r1e3`) to its underlying backend DOM node id (e.g. `n3`).
+    pub fn resolve_ref_node_id(
+        &self,
+        thread_id: &str,
+        session_id: &str,
+        reference: &str,
+    ) -> Option<String> {
+        let st = lock(&self.state);
+        owned(&st.sessions, thread_id, session_id)
+            .ok()
+            .and_then(|s| s.refs.get(reference).map(|(node_id, _)| node_id.clone()))
+    }
+
     pub fn select(
         &self,
         thread_id: &str,

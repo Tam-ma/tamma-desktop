@@ -3233,6 +3233,18 @@ pub trait ShareBackend: Send + Sync + std::fmt::Debug {
     fn private_copy(&self, src: &Path, dst: &Path) -> std::io::Result<()> {
         copy_tree_isolated(src, dst)
     }
+    /// Isolated private copy bounded by an optional wall-clock deadline.
+    fn private_copy_with_deadline(
+        &self,
+        src: &Path,
+        dst: &Path,
+        deadline: Option<std::time::Instant>,
+    ) -> std::io::Result<()> {
+        match deadline {
+            Some(d) => copy_tree_isolated_with_deadline(src, dst, Some(d)),
+            None => self.private_copy(src, dst),
+        }
+    }
 }
 
 /// Recursively copies `src` to `dst` into an isolated private tree (regular files are copied by
@@ -3240,6 +3252,16 @@ pub trait ShareBackend: Send + Sync + std::fmt::Debug {
 /// closed unless they are `.venv/bin/python*` pointing to a trusted system runtime outside the
 /// parent project directory).
 pub fn copy_tree_isolated(src: &Path, dst: &Path) -> std::io::Result<()> {
+    copy_tree_isolated_with_deadline(src, dst, None)
+}
+
+/// Like [`copy_tree_isolated`], returning `ErrorKind::TimedOut` if `deadline` is reached before
+/// the copy completes.
+pub fn copy_tree_isolated_with_deadline(
+    src: &Path,
+    dst: &Path,
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<()> {
     let src_root = tamma_core::paths::canonicalize(src)?;
     let forbidden_parent = src_root.parent().map(Path::to_path_buf);
     let allow_venv_python = src_root.file_name().is_some_and(|n| n == ".venv");
@@ -3251,6 +3273,7 @@ pub fn copy_tree_isolated(src: &Path, dst: &Path) -> std::io::Result<()> {
         dst,
         allow_venv_python,
         &mut visited,
+        deadline,
     )
 }
 
@@ -3261,12 +3284,21 @@ fn copy_tree_isolated_inner(
     dst: &Path,
     allow_venv_python: bool,
     visited: &mut usize,
+    deadline: Option<std::time::Instant>,
 ) -> std::io::Result<()> {
     *visited += 1;
     if *visited > MAX_DEP_VERIFY_ENTRIES {
         return Err(std::io::Error::other(
             "dependency tree exceeds safe copy entry limit",
         ));
+    }
+    if let Some(d) = deadline {
+        if (*visited == 1 || (*visited).is_multiple_of(64)) && std::time::Instant::now() >= d {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "dependency copy exceeded time limit",
+            ));
+        }
     }
     let meta = std::fs::symlink_metadata(src)?;
     if meta.file_type().is_symlink() {
@@ -3311,6 +3343,7 @@ fn copy_tree_isolated_inner(
                 &dst.join(entry.file_name()),
                 allow_venv_python,
                 visited,
+                deadline,
             )?;
         }
         return Ok(());
@@ -3455,6 +3488,11 @@ impl ShareBackend for SystemShareBackend {
         #[cfg(windows)]
         {
             if src.is_dir() {
+                // Prefer an unprivileged NTFS directory junction on Windows; fall back to
+                // `symlink_dir` when a junction cannot be created (e.g. non-local/UNC target).
+                if junction::create(src, dst).is_ok() {
+                    return Ok(());
+                }
                 std::os::windows::fs::symlink_dir(src, dst)
             } else {
                 std::os::windows::fs::symlink_file(src, dst)
@@ -3759,6 +3797,17 @@ pub fn execute_share(
     backend: &dyn ShareBackend,
     sandbox_write_confined: bool,
 ) -> std::io::Result<DepsRecord> {
+    execute_share_bounded(plan, worktree_path, backend, sandbox_write_confined, None)
+}
+
+/// Like [`execute_share`], bounding any non-CoW private copy fallback to `copy_deadline`.
+pub fn execute_share_bounded(
+    plan: &SharePlan,
+    worktree_path: &Path,
+    backend: &dyn ShareBackend,
+    sandbox_write_confined: bool,
+    copy_deadline: Option<std::time::Duration>,
+) -> std::io::Result<DepsRecord> {
     let canonical_wt = tamma_core::paths::canonicalize(worktree_path)?;
     let canonical_project = tamma_core::paths::canonicalize(&plan.project_root)?;
     let mut created: Vec<String> = Vec::new();
@@ -3877,21 +3926,24 @@ pub fn execute_share(
     //      child processes can NEVER write through symlinks into the original checkout.
     //    - Sandboxed (`sandbox_write_confined`): read-only links (`DepsMode::Linked`).
     if !sandbox_write_confined {
+        let deadline = copy_deadline.map(|d| std::time::Instant::now() + d);
         for (rel, src, dst) in &to_provision {
-            let copy_res = backend.private_copy(src, dst).and_then(|()| {
-                // Re-verify the copied tree holds no absolute or escaping symlinks pointing back
-                // into `canonical_project` (closes TOCTOU window during copy and catches unsafe
-                // symlinks produced by any custom backend).
-                if !tree_has_no_escaping_symlinks(&canonical_project, dst, rel)
-                    || !tree_has_no_escaping_symlinks(&canonical_wt, dst, rel)
-                {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "copied dependency tree contains absolute or escaping symlink",
-                    ));
-                }
-                Ok(())
-            });
+            let copy_res = backend
+                .private_copy_with_deadline(src, dst, deadline)
+                .and_then(|()| {
+                    // Re-verify the copied tree holds no absolute or escaping symlinks pointing back
+                    // into `canonical_project` (closes TOCTOU window during copy and catches unsafe
+                    // symlinks produced by any custom backend).
+                    if !tree_has_no_escaping_symlinks(&canonical_project, dst, rel)
+                        || !tree_has_no_escaping_symlinks(&canonical_wt, dst, rel)
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "copied dependency tree contains absolute or escaping symlink",
+                        ));
+                    }
+                    Ok(())
+                });
             if let Err(copy_err) = copy_res {
                 let mut cleanup_err = remove_worktree_dep_entry(&canonical_wt, rel).err();
                 for r in &created {
