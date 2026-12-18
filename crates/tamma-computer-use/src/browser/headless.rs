@@ -1180,18 +1180,13 @@ impl HeadlessChromiumBackend {
         Ok(res["result"]["value"].clone())
     }
 
-    /// Bounded settle wait after navigation or user interaction:
-    /// 1. waits for in-flight HTTP/fetch requests to go quiet (bounded);
-    /// 2. waits for `document.readyState === 'complete'`, `document.fonts.ready`,
-    ///    non-infinite CSS animations/transitions, and two animation frames.
-    fn wait_for_settle(t: &mut HeadlessTab, max_wait: Duration) {
-        let deadline = Instant::now() + max_wait;
+    fn wait_for_network_quiet(t: &mut HeadlessTab, deadline: Instant, quiet_window: Duration) {
         let mut quiet_since: Option<Instant> = None;
         loop {
             t.drain_cdp();
             if t.in_flight.is_empty() {
                 let start = *quiet_since.get_or_insert_with(Instant::now);
-                if start.elapsed() >= Duration::from_millis(80) {
+                if start.elapsed() >= quiet_window {
                     break;
                 }
             } else {
@@ -1202,8 +1197,22 @@ impl HeadlessChromiumBackend {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
+    }
+
+    /// Bounded settle wait after navigation or user interaction:
+    /// 1. waits for in-flight HTTP/fetch requests to go quiet (bounded);
+    /// 2. waits for `document.readyState === 'complete'`, `document.fonts.ready`,
+    ///    non-infinite CSS animations/transitions, and two animation frames;
+    /// 3. if `SETTLE_JS` or a post-load callback kicked off new in-flight requests, waits for
+    ///    them to finish within the remaining budget so console/network errors are not missed.
+    fn wait_for_settle(t: &mut HeadlessTab, max_wait: Duration) {
+        let deadline = Instant::now() + max_wait;
+        Self::wait_for_network_quiet(t, deadline, Duration::from_millis(80));
         let _ = Self::eval_in_tab(t, SETTLE_JS, true);
         t.drain_cdp();
+        if !t.in_flight.is_empty() && Instant::now() < deadline {
+            Self::wait_for_network_quiet(t, deadline, Duration::from_millis(60));
+        }
     }
 }
 

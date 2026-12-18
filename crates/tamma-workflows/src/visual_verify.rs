@@ -2772,6 +2772,53 @@ fn collect_console_errors(
         cursor.pending_404s.retain(|u| u.request_id.is_some());
     }
 
+    // If `broker.network()` observed failed HTTP responses (e.g. a 404) whose `request_id` was
+    // not yet present in the earlier `broker.console()` read, drain console errors once more so a
+    // `Log.entryAdded` arriving right after `Network.responseReceived` is captured in this pass.
+    let has_unmatched_failed_net = raw_network.iter().any(|n| {
+        let Some(status) = n["status"].as_u64() else {
+            return false;
+        };
+        if status < 400 {
+            return false;
+        }
+        match n["request_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(rid) => !new_entries
+                .iter()
+                .any(|e| e["request_id"].as_str().map(str::trim) == Some(rid)),
+            None => new_entries.is_empty(),
+        }
+    });
+    if has_unmatched_failed_net {
+        for _ in 0..MAX_PAGES {
+            let Ok(page_val) = broker.console(
+                thread_id,
+                session_id,
+                tamma_computer_use::browser::broker::ConsoleFilter {
+                    level: Some("error".to_owned()),
+                    contains: None,
+                    offset: Some(cursor.seen_console),
+                    limit: Some(PAGE_LIMIT),
+                },
+            ) else {
+                break;
+            };
+            let Some(page) = page_val["entries"].as_array() else {
+                break;
+            };
+            let count = page.len();
+            cursor.seen_console = cursor.seen_console.saturating_add(count);
+            new_entries.extend(page.iter().cloned());
+            if count < PAGE_LIMIT {
+                break;
+            }
+        }
+    }
+
     struct RawParsedNetwork {
         method: String,
         raw_url: String,

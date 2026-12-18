@@ -103,16 +103,7 @@ impl Harness {
     /// Adds a real daemon-managed Git workspace and a source repository.
     pub fn with_git(mut self) -> (Harness, PathBuf) {
         let repo = self.base.join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        git(&repo, &["init", "-q", "-b", "main"]);
-        // Files keep the bytes the test wrote, whatever the machine's core.autocrlf.
-        git(&repo, &["config", "core.autocrlf", "false"]);
-        git(&repo, &["config", "user.name", "Test"]);
-        git(&repo, &["config", "user.email", "test@example.invalid"]);
-        git(&repo, &["config", "commit.gpgsign", "false"]);
-        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "-q", "--no-verify", "-m", "init"]);
+        copy_dir_recursive(template_git_repo(), &repo);
         let ws = tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(
             self.base.join("state").join("worktrees"),
         ))
@@ -252,6 +243,44 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Builds a single 1-commit `main` repository once per test binary so `Harness::with_git` can copy
+/// its files in pure Rust instead of spawning 7 `git` processes per workflow setup.
+fn template_git_repo() -> &'static Path {
+    static TEMPLATE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| {
+            let root = tempfile::TempDir::new().unwrap().keep();
+            let repo = root.join("repo");
+            std::fs::create_dir(&repo).unwrap();
+            git(&repo, &["init", "-q", "-b", "main"]);
+            // Files keep the bytes the test wrote, whatever the machine's core.autocrlf.
+            git(&repo, &["config", "core.autocrlf", "false"]);
+            git(&repo, &["config", "user.name", "Test"]);
+            git(&repo, &["config", "user.email", "test@example.invalid"]);
+            git(&repo, &["config", "commit.gpgsign", "false"]);
+            std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+            git(&repo, &["add", "-A"]);
+            git(&repo, &["commit", "-q", "--no-verify", "-m", "init"]);
+            repo
+        })
+        .as_path()
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let ty = entry.file_type().unwrap();
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&from, &to);
+        } else {
+            std::fs::copy(&from, &to).unwrap();
+        }
+    }
 }
 
 /// The first pending task of a workflow.
