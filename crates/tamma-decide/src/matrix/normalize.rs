@@ -6209,6 +6209,112 @@ pub struct DataHeredocs {
     pub text: String,
     /// The bodies taken out, in order.
     pub bodies: Vec<String>,
+    /// Plain parameter expansions (`$NAME`, `${NAME}`) from unquoted data heredoc bodies
+    /// (`<<EOF`, `<<-EOF`), which the shell evaluates when writing the file. Empty when every
+    /// stripped data heredoc had a quoted delimiter (`<<'EOF'`, `<<"EOF"`, `<<\EOF`).
+    pub unquoted_expansions: Vec<String>,
+}
+
+/// Collects plain `$NAME` and `${NAME}` parameter expansions from an unquoted data heredoc body
+/// so credential checks still see every variable the shell evaluates.
+fn extract_parameter_expansions(body: &str, out: &mut Vec<String>) {
+    let b = body.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        // `\$` is a literal dollar in an unquoted heredoc body.
+        if b[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b[i] != b'$' {
+            i += 1;
+            continue;
+        }
+        match b.get(i + 1) {
+            // `$$` is the shell's process id: one special parameter, not the start of `$NAME`.
+            Some(b'$') => {
+                i += 2;
+                continue;
+            }
+            Some(b'{') => {
+                let start = i + 2;
+                let mut end = start;
+                while end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_') {
+                    end += 1;
+                }
+                if end > start && b.get(end) == Some(&b'}') {
+                    out.push(body[i..=end].to_owned());
+                    i = end + 1;
+                    continue;
+                }
+            }
+            Some(&c) if c.is_ascii_alphabetic() || c == b'_' => {
+                let mut end = i + 2;
+                while end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_') {
+                    end += 1;
+                }
+                out.push(body[i..end].to_owned());
+                i = end;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// If `toks` is a single bare POSIX shell `-c` invocation (`bash -c '…'`, `/bin/zsh -lc "…"`,
+/// optionally followed by positional operands `name arg…`) with no redirections or operators,
+/// returns `(prefix_words, decoded_script, trailing_positional_words)`.
+fn bare_shell_c_script(toks: &[Tok]) -> Option<(Vec<&str>, String, Vec<&str>)> {
+    let mut slice = toks;
+    while matches!(slice.first(), Some(Tok::Newline)) {
+        slice = &slice[1..];
+    }
+    while matches!(slice.last(), Some(Tok::Newline)) {
+        slice = &slice[..slice.len() - 1];
+    }
+    if slice.len() < 3 {
+        return None;
+    }
+    let words: Vec<&str> = slice
+        .iter()
+        .map(|t| match t {
+            Tok::Word(w) => Some(w.as_str()),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    if words[0].contains("$'") {
+        return None;
+    }
+    let program = literal(words[0])?;
+    let base = program.rsplit('/').next().unwrap_or(&program);
+    if !matches!(base, "bash" | "sh" | "zsh" | "dash") {
+        return None;
+    }
+    let args = &words[1..];
+    let mut i = 0;
+    while i < args.len() {
+        let a = literal(args[i])?;
+        if !a.starts_with('-') || a == "-" || a == "--" {
+            return None;
+        }
+        let flags = &a[1..];
+        if !flags.bytes().all(|b| b"celxuv".contains(&b)) {
+            return None;
+        }
+        if flags.contains('c') {
+            let rest = args.get(i + 1..)?;
+            let script_idx = c_script_operand(rest.iter().map(|arg| literal(arg)))?;
+            let script = literal(rest[script_idx])?;
+            let script_word_idx = 1 + i + 1 + script_idx;
+            let prefix = words[..script_word_idx].to_vec();
+            let suffix = words[script_word_idx + 1..].to_vec();
+            return Some((prefix, script, suffix));
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The script with each heredoc that is only data ([`data_heredoc`]) taken out: its `<<WORD`
@@ -6216,20 +6322,75 @@ pub struct DataHeredocs {
 /// #315's backslash check) read this text, so a body that is written to a file is never read
 /// as commands, while a heredoc a program runs stays where they see it. `None` when this pass
 /// does not read the script: the caller then reads the text as written, failing closed.
+///
+/// When the whole command is a single bare POSIX shell `-c` wrapper (`/bin/zsh -lc "…"`) whose
+/// inner script contains data heredocs, those data heredocs are stripped from the inner script as
+/// well: unwrapped when no code heredocs or trailing positional operands remain, or re-wrapped
+/// with the original shell prefix and positional operands when a non-data heredoc (such as
+/// `python3 - <<'PY'`) or positional operands (`sh -c "…" name arg`) remain.
 pub(crate) fn without_data_heredocs(command: &str) -> Option<DataHeredocs> {
+    without_data_heredocs_depth(command, 0).map(|(data, _)| data)
+}
+
+fn without_data_heredocs_depth(command: &str, depth: usize) -> Option<(DataHeredocs, bool)> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
     let command = &*join_continuations(command);
     let toks = lex_checked(command).ok()?;
     well_formed(&toks)?;
-    flatten_toks(&toks, None, None)?;
+    if depth == 0 {
+        flatten_toks(&toks, None, None)?;
+    }
+    if let Some((prefix, script, suffix)) = bare_shell_c_script(&toks) {
+        let (inner, has_remaining_heredoc) = without_data_heredocs_depth(&script, depth + 1)?;
+        if inner.bodies.is_empty() {
+            return Some((
+                DataHeredocs {
+                    text: command.to_owned(),
+                    bodies: Vec::new(),
+                    unquoted_expansions: Vec::new(),
+                },
+                has_remaining_heredoc,
+            ));
+        }
+        if has_remaining_heredoc || !suffix.is_empty() {
+            let mut parts: Vec<String> = prefix.iter().map(|w| (*w).to_owned()).collect();
+            parts.push(quote(&inner.text));
+            parts.extend(suffix.iter().map(|w| (*w).to_owned()));
+            return Some((
+                DataHeredocs {
+                    text: parts.join(" "),
+                    bodies: inner.bodies,
+                    unquoted_expansions: inner.unquoted_expansions,
+                },
+                has_remaining_heredoc,
+            ));
+        }
+        return Some((inner, false));
+    }
     let mut cuts: Vec<(usize, usize, bool)> = Vec::new();
     let mut bodies = Vec::new();
+    let mut unquoted_expansions = Vec::new();
+    let mut has_remaining_heredoc = false;
     let top = top_level(&toks);
     for (h, t) in toks.iter().enumerate() {
-        if let Tok::Heredoc { op, span, body, .. } = t {
+        if let Tok::Heredoc {
+            quoted,
+            op,
+            span,
+            body,
+        } = t
+        {
             if top[h] && data_heredoc(&toks, h) {
                 cuts.push((op.0, op.1, true));
                 cuts.push((span.0, span.1, false));
                 bodies.push(body.clone());
+                if !*quoted {
+                    extract_parameter_expansions(body, &mut unquoted_expansions);
+                }
+            } else {
+                has_remaining_heredoc = true;
             }
         }
     }
@@ -6247,7 +6408,14 @@ pub(crate) fn without_data_heredocs(command: &str) -> Option<DataHeredocs> {
         at = to;
     }
     out.push_str(command.get(at..)?);
-    Some(DataHeredocs { text: out, bodies })
+    Some((
+        DataHeredocs {
+            text: out,
+            bodies,
+            unquoted_expansions,
+        },
+        has_remaining_heredoc,
+    ))
 }
 
 /// One simple command of a plain list ([`plain_list`]).
@@ -6586,6 +6754,84 @@ mod tests {
                 .unwrap(),
             ("cat > \"$T/p.mjs\"  \nnode p".to_owned(), 1)
         );
+        // Bare POSIX shell `-c` / `-lc` wrapper (Codex): data heredocs inside are stripped too.
+        let wrapped = concat!(
+            "/bin/zsh -lc \"mkdir -p test-support\n",
+            "cat > test-support/http.js <<'EOF'\n",
+            "import { createApp } from '../src/app.js';\n",
+            "EOF\n",
+            "cat > test/london.test.js <<'EOF'\n",
+            "import { serve } from '../test-support/http.js';\n",
+            "EOF\"",
+        );
+        let d = without_data_heredocs(wrapped).unwrap();
+        assert_eq!(
+            d.text,
+            "mkdir -p test-support\ncat > test-support/http.js  \ncat > test/london.test.js  \n"
+        );
+        assert_eq!(
+            d.bodies,
+            vec![
+                "import { createApp } from '../src/app.js';\n".to_owned(),
+                "import { serve } from '../test-support/http.js';\n".to_owned(),
+            ]
+        );
+        // Mixed data heredoc + code heredoc inside `-lc`: strip data heredoc, keep shell wrapper
+        // around the remaining code heredoc so interpreter heredocs keep their treatment.
+        let mixed = concat!(
+            "/bin/zsh -lc \"cat > test-support/http.js <<'EOF'\n",
+            "import { createApp } from '../src/app.js';\n",
+            "EOF\n",
+            "python3 - <<'PY'\n",
+            "open('../secret')\n",
+            "PY\"",
+        );
+        let d = without_data_heredocs(mixed).unwrap();
+        assert_eq!(d.bodies.len(), 1);
+        assert!(d.text.starts_with("/bin/zsh -lc "), "{}", d.text);
+        assert!(!d.text.contains("../src/app.js"), "{}", d.text);
+        assert!(d.text.contains("open('../secret')"), "{}", d.text);
+        // Code heredoc alone inside `-lc` stays untouched.
+        let py_only = "/bin/zsh -lc \"python3 - <<'PY'\nopen('../secret')\nPY\"";
+        assert_eq!(data(py_only).unwrap(), (py_only.to_owned(), 0));
+        // Trailing positional operands (`sh -c "…" name arg`, `bash -c '…' _ ../secret`): clean
+        // only the script operand and preserve the wrapper and positional operands.
+        let pos = "sh -c \"cat > test/x.js <<'EOF'\nimport '../src/app.js'\nEOF\" name arg";
+        let d = without_data_heredocs(pos).unwrap();
+        assert_eq!(d.bodies.len(), 1);
+        assert!(d.unquoted_expansions.is_empty());
+        assert_eq!(d.text, "sh -c 'cat > test/x.js  \n' name arg");
+
+        let trailing =
+            "bash -c 'cat > a.js <<EOF\n../x\n$SECRET_TOKEN\nEOF\ncat \"$1\"' _ ../secret";
+        let d = without_data_heredocs(trailing).unwrap();
+        assert_eq!(d.bodies.len(), 1);
+        assert_eq!(d.unquoted_expansions, vec!["$SECRET_TOKEN".to_owned()]);
+        assert!(d.text.starts_with("bash -c "), "{}", d.text);
+        assert!(d.text.ends_with(" _ ../secret"), "{}", d.text);
+        assert!(!d.text.contains("../x"), "{}", d.text);
+
+        // Quoted vs unquoted heredoc parameter expansions: only unquoted delimiters expand.
+        let unquoted =
+            without_data_heredocs("bash -c 'cat > x <<EOF\n$EXAMPLE_TOKEN ${OTHER_VAR}\nEOF'")
+                .unwrap();
+        assert_eq!(
+            unquoted.unquoted_expansions,
+            vec!["$EXAMPLE_TOKEN".to_owned(), "${OTHER_VAR}".to_owned()]
+        );
+        for quoted_cmd in [
+            "bash -c \"cat > x <<'EOF'\n\\$EXAMPLE_TOKEN\nEOF\"",
+            "bash -c 'cat > x <<\"EOF\"\n$EXAMPLE_TOKEN\nEOF'",
+            "bash -c 'cat > x <<\\EOF\n$EXAMPLE_TOKEN\nEOF'",
+        ] {
+            let d = without_data_heredocs(quoted_cmd).unwrap();
+            assert_eq!(d.bodies.len(), 1, "{quoted_cmd}");
+            assert!(
+                d.unquoted_expansions.is_empty(),
+                "quoted delimiter must have no expansions: {quoted_cmd} -> {:?}",
+                d.unquoted_expansions
+            );
+        }
     }
 
     /// A heredoc a program reads, or one the shell expands, stays where the readers see it.
