@@ -87,6 +87,7 @@
   let pinSeq = 0;
   let initialPinned = false;
   let prevItemCount = 0;
+  let prevMargin = 0;
   let prevBottomPadding = untrack(() => effectiveBottomPadding);
   let prevTotalSize = 0;
   let userScrollHold = false;
@@ -236,6 +237,14 @@
         viewportHeight = measuredViewport;
       }
     }
+    // The header lives outside the virtual rows, so their resize compensation
+    // cannot anchor a reader who scrolled past it while its content was loading.
+    // Leave the top of the log and anyone reading the header itself alone.
+    const delta = margin - prevMargin;
+    if (_el && count && delta && _el.scrollTop > 0 && _el.scrollTop >= prevMargin) {
+      _el.scrollTop += delta;
+    }
+    prevMargin = margin;
     const padEnd = effectiveBottomPadding;
     // `setOptions` re-notifies the store; reading it untracked avoids a loop.
     const v = untrack(() => $virtualizer);
@@ -530,6 +539,7 @@
     role="log"
     aria-label={label}
     aria-live="off"
+    style:overflow-anchor={header ? "none" : undefined}
     data-virtual-scroller
     data-bottom-padding={effectiveBottomPadding}
     data-testid={testId}
