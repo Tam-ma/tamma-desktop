@@ -1027,12 +1027,12 @@ fn default_turn_option_candidates(
 
 /// Default reasoning effort when the caller did not pin explicit `TurnOptions`:
 /// - Non-coding structured-JSON/routing roles (`chat`, `orchestrator`, `orc`, `product_owner`,
-///   `architect`, `planner`, `reviewer`, `security`, `lead`, `researcher`, `analyst`, `triager`,
+///   `architect`, `planner`, `reviewer`, `lead`, `researcher`, `analyst`, `triager`,
 ///   `ux_designer`, `ux-designer`, `writer`, `tech-writer`): choose `"low"` whenever the selected
 ///   model advertises `"low"` so chat, requirements, planning briefs, and diff reviews stay
 ///   responsive instead of spending heavy reasoning budgets on small structured turns.
 /// - Coding and testing roles (`developer`, `implementer`, `debugger`, `repairer`, `devops`,
-///   `coder`, `tester`, `qa`): choose `"medium"` whenever the selected model advertises `"medium"`
+///   `coder`, `tester`, `qa`, and `security` reviews): choose `"medium"` whenever the selected model advertises `"medium"`
 ///   (matching the catalog default for Claude Opus 5.5 and Codex GPT-5/6 so CLI defaults do not
 ///   silently escalate unpinned coding turns to `high`/`xhigh`).
 ///
@@ -1044,6 +1044,18 @@ fn default_role_turn_options(
     supported: &[crate::driver::ModelOption],
 ) -> Option<TurnOptions> {
     let role = role.map(str::trim).filter(|r| !r.is_empty())?;
+    // Security review keeps at least medium reasoning: it maps to the `reviewer` work role,
+    // but shallow reasoning there costs the most.
+    if role.eq_ignore_ascii_case("security") {
+        let has_medium = supported
+            .iter()
+            .find(|opt| opt.id == "reasoning_effort")
+            .is_some_and(|opt| opt.choice_ids().contains(&"medium"));
+        return has_medium.then(|| TurnOptions {
+            reasoning_effort: Some("medium".into()),
+            fast_mode: None,
+        });
+    }
     let desired = match crate::roles::work_role_id(Some(role)) {
         "chat" | "product_owner" | "architect" | "reviewer" | "lead" | "ux_designer" | "writer" => {
             "low"
@@ -13598,7 +13610,6 @@ mod r17_findings {
             "planner",
             "reviewer",
             "reviewer-1",
-            "security",
             "researcher",
             "analyst",
             "triager",
@@ -13628,6 +13639,8 @@ mod r17_findings {
             "qa",
             "qa-lead",
             "coder",
+            "security",
+            "SECURITY",
         ] {
             assert_eq!(
                 default_role_turn_options(Some(role), &codex_opts),
