@@ -740,9 +740,12 @@ pub fn evaluate(
                             });
                             next = w.resets_at_ms.filter(|r| *r > now);
                         }
-                        if let Some(until) =
-                            u.model_unavailable(effective_model.unwrap_or(&e.model), now)
-                        {
+                        let unavail_until = effective_model
+                            .and_then(|m| u.model_unavailable(m, now))
+                            .into_iter()
+                            .chain(u.model_unavailable(&e.model, now))
+                            .max();
+                        if let Some(until) = unavail_until {
                             ex.push(Exclusion::ModelUnavailable { until_ms: until });
                             next = Some(next.map_or(until, |n: i64| n.max(until)));
                         }
@@ -1460,5 +1463,131 @@ mod tests {
             d.exclusions.as_slice(),
             [Exclusion::ModelUnavailable { .. }]
         ));
+    }
+
+    // ---- review probes (PR #888) ----
+    fn probe_setup(default: Option<&str>) -> Registry {
+        let mut reg = Registry::default();
+        reg.create(
+            InstanceSpec {
+                instance_id: "agy".into(),
+                driver: "antigravity".into(),
+                billing: Some(Billing::Subscription),
+                models: vec!["gem".into(), "opus".into(), "orphan".into()],
+                ..InstanceSpec::default()
+            },
+            1,
+        )
+        .unwrap();
+        reg.get_mut("agy").unwrap().default_model = default.map(str::to_owned);
+        reg
+    }
+
+    fn probe_usage(gem: f64, tp: f64) -> UsageState {
+        use crate::usage::{Provenance, UsageSnapshot, UsageWindow, WindowGroup, WindowKind};
+        let w = |id: &str, g: &str, m: &str, pct: f64| UsageWindow {
+            id: id.into(),
+            kind: WindowKind::Weekly,
+            label: id.into(),
+            used_percent: pct,
+            resets_at_ms: Some(60_000),
+            window_duration_mins: Some(60),
+            model_scope: None,
+            group: Some(WindowGroup {
+                name: g.into(),
+                models: vec![m.into()],
+            }),
+            provenance: Provenance::UpstreamProbe,
+        };
+        let mut u = UsageState::new(1);
+        u.apply_probe(
+            UsageSnapshot {
+                checked_at_ms: 1_000,
+                full: true,
+                windows: vec![w("g", "Gemini", "gem", gem), w("t", "3p", "opus", tp)],
+                reset_credits: vec![],
+                zero_spend_cap: None,
+                source: Provenance::UpstreamProbe,
+                runtime: None,
+                renewal: None,
+            },
+            1,
+        )
+        .unwrap();
+        u
+    }
+
+    fn probe_eval(r: &Registry, model: &str, u: UsageState) -> CandidateDecision {
+        let c = chain("c", ChainScope::default(), vec![entry("agy", model)]);
+        let mut cfg = ChainConfig::default();
+        cfg.upsert(c.clone(), None, None, r).unwrap();
+        let o = O {
+            reg: r,
+            usage: BTreeMap::from([("agy".into(), u)]),
+            budget_denied: vec![],
+        };
+        evaluate(&cfg, &c, &RoutingRequest::default(), &o, None)
+            .pop()
+            .unwrap()
+    }
+
+    /// hub.rs records ModelUnavailable under `d.selection.model`, which is "" for a blank entry.
+    #[test]
+    fn probe_unavailable_recorded_under_blank_key_is_still_honoured() {
+        let r = probe_setup(Some("gem"));
+        let mut u = probe_usage(10.0, 10.0);
+        u.record_model_unavailable("", 1_000); // what hub.rs:10335 does for a blank selection
+        let d = probe_eval(&r, "", u);
+        assert!(
+            !d.eligible,
+            "blank entry re-offered right after ModelUnavailable: {d:?}"
+        );
+    }
+
+    /// The decision model stays "" after resolution (hub resolves `TurnRequest.model` at launch).
+    #[test]
+    fn probe_selection_model_stays_blank() {
+        let r = probe_setup(Some("gem"));
+        let d = probe_eval(&r, "", probe_usage(10.0, 100.0));
+        assert!(d.eligible);
+        assert_eq!(d.model, "");
+    }
+
+    #[test]
+    fn probe_default_in_no_group_fails_closed() {
+        let r = probe_setup(Some("orphan"));
+        let d = probe_eval(&r, "", probe_usage(10.0, 100.0));
+        assert!(!d.eligible, "{d:?}");
+    }
+
+    #[test]
+    fn probe_whitespace_default_fails_closed() {
+        let r = probe_setup(Some("   "));
+        let d = probe_eval(&r, "", probe_usage(10.0, 100.0));
+        assert!(!d.eligible, "{d:?}");
+    }
+
+    #[test]
+    fn probe_no_default_fails_closed_and_threshold() {
+        let r = probe_setup(None);
+        assert!(!probe_eval(&r, "", probe_usage(10.0, 100.0)).eligible);
+        // 3p at 98% with no default: OverThreshold should still fire (fail closed).
+        let d = probe_eval(&r, "", probe_usage(10.0, 98.0));
+        assert!(!d.eligible, "{d:?}");
+    }
+
+    #[test]
+    fn probe_model_scoped_block_on_default_and_on_blank() {
+        let r = probe_setup(Some("gem"));
+        let mut u = probe_usage(10.0, 10.0);
+        u.record_quota_error(None, None, Some("gem".into()), Some(50_000), 1_000);
+        assert!(!probe_eval(&r, "", u).eligible);
+        let r = probe_setup(None);
+        let mut u = probe_usage(10.0, 10.0);
+        u.record_quota_error(None, None, Some("gem".into()), Some(50_000), 1_000);
+        assert!(
+            !probe_eval(&r, "", u).eligible,
+            "model-scoped block, unknown default: fail closed"
+        );
     }
 }
