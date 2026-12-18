@@ -2104,6 +2104,13 @@ fn collect_negative_source_values(val: &Value, out: &mut NegativeReplyFindings) 
                     }
                 }
             }
+            // A malformed reply can key its source groups by index (`{"0": [...], "1": [...]}`)
+            // instead of listing them; a negative inside must still be found.
+            for (key, child) in map {
+                if key != "done" && key != "text" {
+                    collect_negative_source_values(child, out);
+                }
+            }
         }
         _ => {}
     }
@@ -8645,6 +8652,16 @@ mod tests {
             1,
             "genuine done:false finding must not be retried"
         );
+    }
+
+    #[test]
+    fn inspect_reply_negatives_finds_negatives_in_object_keyed_sources() {
+        let reply = r#"{"sources":{"0":[{"text":"Header shown","done":true}],"1":[{"text":"Move panel missing","done":false}]}}"#;
+        let found = inspect_reply_negatives(reply);
+        assert!(found.has_negative_item);
+        assert_eq!(found.missing_items, vec!["Move panel missing".to_owned()]);
+        let clean = r#"{"sources":{"0":[{"text":"Header shown","done":true}]}}"#;
+        assert!(!inspect_reply_negatives(clean).has_negative_item);
     }
 
     #[test]
