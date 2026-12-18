@@ -122,7 +122,7 @@
       if (stopped) return false;
       const latest = Array.isArray(turns) ? turns.map(obj).filter((t) =>
         t["sub_thread_id"] === thread && t["project_id"] === projectId &&
-        (since === null || typeof t["started_at_ms"] !== "number" || t["started_at_ms"] >= since),
+        (since === null || (typeof t["started_at_ms"] === "number" && t["started_at_ms"] >= since)),
       ).at(-1) : undefined;
       if (!latest || typeof latest["turn_id"] !== "string") {
         // Only mark output unavailable once the sub-agent has actually finished without output;
