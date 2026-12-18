@@ -33,6 +33,10 @@ fn spec<T: serde::de::DeserializeOwned>(v: Value) -> T {
 }
 
 fn rig() -> Rig {
+    rig_with_sink(tamma_providers::events::null_sink())
+}
+
+fn rig_with_sink(sink: tamma_providers::events::EventSink) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let factory = ScriptedFactory::new();
     let mut config = HubConfig::new(dir.path().join("providers"));
@@ -42,7 +46,7 @@ fn rig() -> Rig {
     let hub = Arc::new(
         ProviderHub::open(
             config,
-            Arc::new(|_| {}),
+            sink,
             tamma_core::agent_pids::AgentPidRegistry::new(),
         )
         .unwrap(),
@@ -90,6 +94,7 @@ fn rig() -> Rig {
 fn dev_turn() -> DevTurn {
     DevTurn {
         work_stage: None,
+        live_turn_id: None,
         op_id: "op-1".into(),
         workflow_id: "wf-1".into(),
         project_id: "proj".into(),
@@ -99,6 +104,7 @@ fn dev_turn() -> DevTurn {
         role: "developer".into(),
         action: "red".into(),
         routing_role: "implementer".into(),
+        brain_role: None,
         prompt: "Write the failing tests.".into(),
         approval_policy: Default::default(),
     }
@@ -107,6 +113,7 @@ fn dev_turn() -> DevTurn {
 fn request() -> AgentRequest {
     AgentRequest {
         stage_id: None,
+        live_turn_id: None,
         approval_policy: Default::default(),
         cwd: None,
         review_authors: Vec::new(),
@@ -189,6 +196,42 @@ fn choose_stage(r: &Rig, stage: &str, role: &str) {
 }
 
 #[test]
+fn an_investigation_charges_the_work_and_releases_only_its_own_route() {
+    let (send, usage) = std::sync::mpsc::channel();
+    let r = rig_with_sink(Arc::new(move |event| {
+        if event.event_type == tamma_providers::events::TURN_USAGE_RECORDED {
+            send.send(event.payload).unwrap();
+        }
+    }));
+    let mut req = request();
+    req.stage_id = Some("brief".into());
+    r.agent.begin_drive(&req.workflow_id);
+    r.agent.run(&req).unwrap();
+    r.agent.end_drive("wf-1");
+
+    req.workflow_id = "investigation-wf-1".into();
+    req.sub_thread_id = "wf-1:investigation".into();
+    req.stage_id = Some("investigation".into());
+    req.document_type = K::Findings;
+    req.action = "research-context".into();
+    r.agent.begin_drive(&req.workflow_id);
+    r.agent.run(&req).unwrap();
+    let cost = usage
+        .try_iter()
+        .find(|e| e["agent_id"] == req.workflow_id)
+        .unwrap();
+    assert_eq!(cost["run_id"], "wf-1");
+    let route = || r.hub.route_role(&req.workflow_id, "proj", "investigation");
+    assert_eq!(route().as_deref(), Some("planner"));
+    r.agent.end_drive(&req.workflow_id);
+    assert_eq!(route(), None);
+    assert_eq!(
+        r.hub.route_role("wf-1", "proj", "brief").as_deref(),
+        Some("planner")
+    );
+}
+
+#[test]
 fn a_diff_review_round_uses_the_switch_for_its_graph_stage() {
     let r = rig();
     choose_stage(&r, "diff_review", "reviewer");
@@ -243,12 +286,14 @@ fn a_requirements_turn_after_shutdown_uses_the_parked_step_code() {
     let error = requirements
         .turn(&RequirementsTurn {
             op_id: "assess-1".into(),
+            live_turn_id: None,
             workflow_id: "wf-1".into(),
             project_id: "proj".into(),
             cwd: None,
             approval_policy: Default::default(),
             stage: "assess".into(),
             action: "assess".into(),
+            brain_role: None,
             prompt: "Assess the requirements.".into(),
         })
         .unwrap_err();

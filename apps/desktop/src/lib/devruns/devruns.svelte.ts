@@ -46,8 +46,8 @@ const STAGES: Record<DevKind, ReadonlySet<string>> = {
   coding: new Set([...CODING_STAGES, ...CODING_SESSION_STAGES]),
 };
 
-/** The answers a person may give at a run's wait (`retry`: try the step again after the agent's shell was fixed). */
-export const PERSON_CHOICES = ["answer", "proceed", "more_info", "no_repro", "escalate", "retry", "abort"] as const;
+/** The answers a person may give at a run's wait (`retry`: try the step again after the agent's shell was fixed, or go on with a direction; the last four settle a stuck self-review as done with a known issue or tech debt; `approve` and `skip` answer the request to file the deferred findings as an issue). */
+export const PERSON_CHOICES = ["answer", "proceed", "more_info", "no_repro", "escalate", "retry", "abort", "known_issue", "known_issue_fix_next", "tech_debt", "tech_debt_fix_next", "approve", "skip"] as const;
 export type DevChoice = (typeof PERSON_CHOICES)[number];
 const CHOICES = new Set<string>(PERSON_CHOICES);
 
@@ -158,6 +158,8 @@ export interface DevRun {
   lastError: string | null;
   /** The closed code of the last error, e.g. `DEVRUN.AGENT.RECONCILE_REQUIRED`. */
   lastErrorCode: string | null;
+  /** Why filing the deferred review findings failed: `no_permission`, `no_token` or `failed`. */
+  fileIssueFailure: FileIssueFailure | null;
   answeredBy: string | null;
   title: string | null;
   debug: DebugSummary | null;
@@ -165,6 +167,9 @@ export interface DevRun {
   startedAtMs: number;
   updatedAtMs: number;
 }
+
+export type FileIssueFailure = "no_permission" | "no_token" | "failed";
+const FILE_ISSUE_FAILURES: readonly string[] = ["no_permission", "no_token", "failed"];
 
 export interface Hypothesis {
   id: string;
@@ -340,6 +345,7 @@ export function normalizeRun(v: unknown): DevRun | null {
     outcomeCode: outcome && ID_RE.test(outcome) ? outcome : null,
     lastError: sOrNull(o["last_error"]),
     lastErrorCode: errorCode && ID_RE.test(errorCode) ? errorCode : null,
+    fileIssueFailure: FILE_ISSUE_FAILURES.includes(s(o["file_issue_failure"])) ? (s(o["file_issue_failure"]) as FileIssueFailure) : null,
     answeredBy: sOrNull(o["answered_by"]),
     title: title ? title.slice(0, 200) : null,
     debug: kind === "debug" ? normalizeDebugSummary(o["summary"]) : null,

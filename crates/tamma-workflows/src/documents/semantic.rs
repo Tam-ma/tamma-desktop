@@ -357,6 +357,71 @@ pub fn check_semantics(key: DocumentTypeKey, d: &Value) -> Vec<Violation> {
                 );
             }
         }
+        K::Epic => {
+            let inside: HashSet<&str> = strs(a(d, "inScope")).into_iter().collect();
+            for (i, item) in strs(a(d, "outOfScope")).into_iter().enumerate() {
+                if inside.contains(item) {
+                    c.v(
+                        "EPIC.SCOPE_OVERLAP",
+                        format!("'{item}' is both in and out of scope"),
+                        root().key("outOfScope").idx(i),
+                    );
+                }
+            }
+            // The slug names the epic's file (and in later flows its folder).
+            let slug = s(d, "slug");
+            if crate::repo_files::reserved_name(slug) {
+                c.v(
+                    "EPIC.SLUG_RESERVED",
+                    format!("'{slug}' is a Windows device name and cannot name a file"),
+                    root().key("slug"),
+                );
+            }
+        }
+        K::Stories => {
+            let stories = a(d, "stories");
+            let ids = c.unique(
+                stories.iter().map(|x| s(x, "id")),
+                "STORIES.DUPLICATE_STORY_ID",
+                |i| p("stories", i, "id"),
+            );
+            c.unique(
+                stories.iter().map(|x| s(x, "slug")),
+                "STORIES.DUPLICATE_SLUG",
+                |i| p("stories", i, "slug"),
+            );
+            for (i, story) in stories.iter().enumerate() {
+                c.unique(
+                    a(story, "acceptanceCriteria").iter().map(|x| s(x, "id")),
+                    "STORIES.DUPLICATE_CRITERION_ID",
+                    |j| p("stories", i, "acceptanceCriteria").idx(j).key("id"),
+                );
+                let deps = strs(a(story, "dependsOn"));
+                c.refs(&deps, &ids, "STORIES.UNRESOLVED_DEPENDENCY", |j| {
+                    p("stories", i, "dependsOn").idx(j)
+                });
+                let id = s(story, "id");
+                if deps.contains(&id) {
+                    c.v(
+                        "STORIES.SELF_DEPENDENCY",
+                        format!("story '{id}' depends on itself"),
+                        p("stories", i, "dependsOn"),
+                    );
+                }
+            }
+            let nodes: Vec<(&str, Vec<&str>)> = stories
+                .iter()
+                .map(|x| (s(x, "id"), strs(a(x, "dependsOn"))))
+                .collect();
+            for id in find_cycle_nodes(&nodes) {
+                let index = stories.iter().position(|x| s(x, "id") == id).unwrap_or(0);
+                c.v(
+                    "STORIES.DEPENDENCY_CYCLE",
+                    format!("dependency cycle through story '{id}'"),
+                    p("stories", index, "dependsOn"),
+                );
+            }
+        }
         K::Review => {
             let issues = a(d, "issues");
             c.unique(

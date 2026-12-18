@@ -55,5 +55,5 @@ it("retains the latest usage on a full history even when a turn only reported it
   append("PROVIDER_RUN.FINISH.SUCCEEDED", event);
   expect(state.usage).toHaveLength(MAX_USAGE_RECORDS);
   expect(state.usage[0]?.id).toBe("old-1");
-  expect(state.usage.at(-1)).toMatchObject({ model: "small", input: 0, output: 0, reportedUsd: 0.25 });
+  expect(state.usage.at(-1)).toMatchObject({ model: "unknown", input: 0, output: 0, reportedUsd: 0.25 });
 });

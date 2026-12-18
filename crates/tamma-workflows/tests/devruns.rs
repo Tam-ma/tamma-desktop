@@ -415,6 +415,101 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
 /// allowed can (until the sandbox mounts the run folder read-only). Tamma diffs the worktree
 /// around each read-only step, records what changed as an event, and tells verify and
 /// self-review so they report it. Steps that may edit record nothing.
+/// A verify that could not open a browser or reach a tracer here, and could not run the tests
+/// itself, still passes: Tamma's own test run passed, so no "cannot pass" note is posted for
+/// the tests, `run` and `traces` are skipped with their reasons, self-review is told, and the
+/// run is not reported as fully checked. The reasons stay on this computer.
+#[test]
+fn a_run_whose_optional_checks_could_not_run_here_completes_but_is_not_reported_fully_checked() {
+    const NO_BROWSER: &str = "no browser on this computer to open the page";
+    const NO_TRACER: &str = "no trace collector runs on this computer";
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    agent_green_refactor(&f.agent);
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "checks": [
+            {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+            {"id": "tests", "status": "unavailable", "evidence": "cargo is not on this computer's path"},
+            {"id": "lint", "status": "n/a", "evidence": "the project declares no linter"},
+            {"id": "run", "status": "unavailable", "evidence": NO_BROWSER},
+            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+            {"id": "traces", "status": "unavailable", "evidence": NO_TRACER},
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
+        ]}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::SELF_REVIEW,
+        json!({"status": "succeeded", "review_approved": true, "document": "Diff summary: greet added.", "checks": ok_checks_coding(coding::SELF_REVIEW)}),
+    );
+    f.runner.push(0, PASS4); // before red
+    f.runner.push(101, RED2); // after red
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_past_implement(&wf, &work);
+    assert_eq!(
+        run["summary"]["skipped_checks"],
+        json!([{"stage": "verify", "id": "run"}, {"stage": "verify", "id": "traces"}])
+    );
+    let notes = thread_notes(&f.h);
+    assert!(
+        !notes.iter().any(|n| n.contains("cannot pass without it")),
+        "{notes:?}"
+    );
+    assert!(
+        !notes
+            .iter()
+            .any(|n| n.contains("checked and self-reviewed")),
+        "{notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("could not run on this computer")
+                && n.contains("verify `run`, verify `traces`")),
+        "{notes:?}"
+    );
+    let review = f
+        .agent
+        .calls()
+        .into_iter()
+        .find(|c| c.stage == "self_review")
+        .unwrap();
+    assert!(
+        review
+            .prompt
+            .contains(&format!("verify `run`: {NO_BROWSER}"))
+            && review
+                .prompt
+                .contains(&format!("verify `traces`: {NO_TRACER}")),
+        "{}",
+        review.prompt
+    );
+    assert_no_leaks(&f.h, &[NO_BROWSER, NO_TRACER, "cargo is not on this"]);
+}
+
+fn agent_green_refactor(agent: &ScriptedDevAgent) {
+    agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+}
+
 #[test]
 fn a_read_only_step_that_changes_the_worktree_is_recorded_and_verify_and_self_review_are_told() {
     let f = fx();
@@ -1386,6 +1481,7 @@ fn a_stale_receipt_is_marked_and_the_step_is_not_run_again() {
     let b = LocalBackend {
         kind: Kind::Coding,
         wait_secs: 60,
+        review_round_cap: tamma_workflows::devruns::coding::DEFAULT_REVIEW_ROUND_CAP,
     };
     let ctx = tamma_workflows::requirements::RunContext {
         device_id: "d-1".into(),
@@ -1417,6 +1513,8 @@ struct FakeBrain {
     sent: Arc<Mutex<Vec<String>>>,
     /// What the next `next_step` answers instead of the local policy.
     inject: Mutex<Option<Inject>>,
+    /// What the server answers the person's next answer with (`Decide` only), in order.
+    respond_with: Mutex<Vec<tamma_workflows::devruns::DevDecision>>,
     /// The tokens every cancel was sent with.
     cancels: Mutex<Vec<String>>,
     /// The next cancel fails (the server is unreachable).
@@ -1483,9 +1581,17 @@ enum Inject {
     /// The call fails (the server is unreachable): the runtime sends it again later.
     Fail,
     /// The server decides this (its codes and ids unchecked).
-    Decide(tamma_workflows::devruns::DevDecision),
+    Decide(Box<tamma_workflows::devruns::DevDecision>),
     /// The server's own policy answers.
     Policy,
+    /// This answer, then the next one on the call after.
+    Then(Box<Inject>, Box<Inject>),
+}
+
+impl Inject {
+    fn decide(d: tamma_workflows::devruns::DevDecision) -> Self {
+        Self::Decide(Box::new(d))
+    }
 }
 
 impl FakeBrain {
@@ -1496,9 +1602,11 @@ impl FakeBrain {
                 local: tamma_workflows::devruns::LocalBackend {
                     kind,
                     wait_secs: 86_400,
+                    review_round_cap: tamma_workflows::devruns::coding::DEFAULT_REVIEW_ROUND_CAP,
                 },
                 sent: sent.clone(),
                 inject: Mutex::new(None),
+                respond_with: Mutex::new(Vec::new()),
                 cancels: Mutex::new(Vec::new()),
                 cancel_fails: Mutex::new(false),
                 cancel_answer: Mutex::new(None),
@@ -1518,12 +1626,16 @@ impl FakeBrain {
                 stage_id,
                 step_seq,
                 brief,
+                brain_role,
+                file_issue,
                 ..
             } => DevDecision::Execute {
                 stage_id,
                 step_seq,
                 brief: format!("{brief}\n{BRIEF_MARKER}"),
                 round: 0,
+                brain_role,
+                file_issue,
             },
             d => d,
         };
@@ -1573,7 +1685,15 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
             .unwrap()
             .push(serde_json::to_string(receipt).unwrap());
         Gate::pass(&self.next_hold);
-        match self.inject.lock().unwrap().take() {
+        let taken = self.inject.lock().unwrap().take();
+        let taken = match taken {
+            Some(Inject::Then(now, next)) => {
+                *self.inject.lock().unwrap() = Some(*next);
+                Some(*now)
+            }
+            t => t,
+        };
+        match taken {
             Some(Inject::Fail) => {
                 return Err(tamma_workflows::WorkflowError::conflict(
                     "Tamma AI unreachable",
@@ -1582,12 +1702,12 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
             Some(Inject::Decide(decision)) => {
                 return Ok(tamma_workflows::devruns::DevAdvance {
                     token: token.to_owned(),
-                    decision,
+                    decision: *decision,
                     remote_run_id: None,
                     stale: false,
                 })
             }
-            Some(Inject::Policy) | None => {}
+            Some(Inject::Policy) | Some(Inject::Then(..)) | None => {}
         }
         self.local
             .next_step(token, step_seq, stage_id, receipt, now_ms)
@@ -1605,6 +1725,18 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
             .lock()
             .unwrap()
             .push(json!({"choice": choice, "answer": answer}).to_string());
+        let scripted = {
+            let mut q = self.respond_with.lock().unwrap();
+            (!q.is_empty()).then(|| q.remove(0))
+        };
+        if let Some(decision) = scripted {
+            return Ok(tamma_workflows::devruns::DevAdvance {
+                token: token.to_owned(),
+                decision,
+                remote_run_id: None,
+                stale: false,
+            });
+        }
         self.local
             .respond(token, wait_id, choice, answer, now_ms)
             .map(Self::mark)
@@ -2258,6 +2390,7 @@ fn an_issue_cycles_coding_child_runs_here_from_the_step_it_was_spawned_at() {
                 stage_id,
                 step_seq,
                 brief,
+                brain_role: None,
             },
             &|| false,
         )
@@ -2313,6 +2446,7 @@ fn spawn_child(
             stage_id,
             step_seq,
             brief,
+            brain_role: None,
         },
         &|| false,
     )
@@ -2400,6 +2534,8 @@ fn a_cancel_answer_that_is_not_an_end_keeps_the_token_for_the_next_resume() {
         step_seq: 2,
         brief: String::new(),
         round: 0,
+        brain_role: None,
+        file_issue: None,
     });
     wf.devrun_stop_child("wf-none", "run-1-coding-2").unwrap();
     assert_eq!(brains[1].cancels.lock().unwrap().len(), 1);
@@ -2462,7 +2598,7 @@ fn codes_and_ids_from_tamma_ai_reach_events_only_when_they_are_closed_values() {
         &wf,
         &brains[1],
         "run-1-coding-2",
-        Inject::Decide(DevDecision::Halt {
+        Inject::decide(DevDecision::Halt {
             code: leak.into(),
             message: "m".into(),
         }),
@@ -2476,7 +2612,7 @@ fn codes_and_ids_from_tamma_ai_reach_events_only_when_they_are_closed_values() {
         &wf,
         &brains[1],
         "run-1-coding-3",
-        Inject::Decide(DevDecision::Escalate {
+        Inject::decide(DevDecision::Escalate {
             stage_id: leak.into(),
             reason_code: format!("Bad {leak}"),
             message: "m".into(),
@@ -2492,11 +2628,13 @@ fn codes_and_ids_from_tamma_ai_reach_events_only_when_they_are_closed_values() {
         &wf,
         &brains[1],
         "run-1-coding-4",
-        Inject::Decide(DevDecision::Execute {
+        Inject::decide(DevDecision::Execute {
             stage_id: format!("../{leak}"),
             step_seq: 9,
             brief: String::new(),
             round: 0,
+            brain_role: None,
+            file_issue: None,
         }),
     )
     .unwrap_err();
@@ -2521,6 +2659,7 @@ fn a_child_spawned_at_an_unknown_stage_or_after_its_cycle_stopped_never_starts()
         stage_id: stage.into(),
         step_seq: 1,
         brief: BRIEF_MARKER.into(),
+        brain_role: None,
     };
     let err = wf
         .devrun_run_child(child("/home/dev/shop/secret.rs"), &|| false)
@@ -5847,14 +5986,14 @@ fn coding_turns_record_the_role_that_does_each_step() {
             .unwrap_or_else(|| panic!("{step} in {recorded:?}"))
     };
     for (stage, role) in [
-        (coding::DESIGN, "developer"),
-        (coding::RED, "tester"),
+        (coding::DESIGN, "architect"),
+        (coding::RED, "developer"),
         (coding::GREEN, "developer"),
-        (coding::VERIFY, "tester"),
+        (coding::VERIFY, "architect"),
     ] {
         assert_eq!(role_of(stage), role, "{stage}");
     }
-    // Never the routing roles the accounts were chosen by.
+    // Never the raw routing roles (`implementer` / `planner`).
     assert!(
         recorded
             .iter()
@@ -8383,4 +8522,769 @@ fn diff_review_direct_fix_followed_by_premerge_run_fixing_stays_full_test_first(
     let view2 = get(&wf, run2_id);
     assert!(view2["summary"].get("skipped_stages").is_none(), "{view2}");
     assert!(view2["summary"].get("sendback_reason").is_none(), "{view2}");
+}
+
+// ---------------------------------------------------------------------------------------
+// A self-review that stops making progress (cmp7, Tamma PR #743): the Orchestrator decides
+// first, within its authority; the person when it cannot; every decision is recorded.
+
+const VERIFY_OK: &str = r#"[
+    {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+    {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
+    {"id": "lint", "status": "n/a", "evidence": "the project declares no linter"},
+    {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
+    {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+    {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+    {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
+]"#;
+
+/// One fix round: green writes `body` (a new change each round), then refactor and verify.
+fn fix_round(agent: &ScriptedDevAgent, body: &str) {
+    agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("src/greet.rs", body)],
+    );
+    agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    let checks: Value = serde_json::from_str(VERIFY_OK).unwrap();
+    agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "checks": checks}),
+    );
+}
+
+fn review_says(agent: &ScriptedDevAgent, approved: bool, issues: Value) {
+    agent.on(
+        Kind::Coding,
+        coding::SELF_REVIEW,
+        json!({"status": "succeeded", "review_approved": approved,
+            "document": "sum-fp: SUM drifts on floats (src/greet.rs:1).",
+            "review_issues": issues, "checks": ok_checks_coding(coding::SELF_REVIEW)}),
+    );
+}
+
+/// The finding the review keeps rejecting, rated `impact` x `probability` as `severity`.
+fn finding(impact: &str, probability: &str, severity: &str) -> Value {
+    json!([{"id": "sum-fp", "severity": "major", "category": "acceptance",
+        "assessment": {"impact": impact, "probability": probability, "severity": severity,
+            "impact_reason": "totals are wrong", "probability_reason": "only with fractional cents",
+            "severity_reason": "real but narrow"}}])
+}
+
+/// A coding run whose self-review rejects the same finding after a fix and after a different
+/// approach: stuck, it asks for a decision.
+fn self_review_that_sticks(f: &Fx, work: &str, wf: &Workflows, issues: Value) -> String {
+    script_coding_design_red(&f.agent);
+    for body in ["a", "b", "c"] {
+        fix_round(
+            &f.agent,
+            &format!("pub fn greet() -> &'static str {{ \"{body}\" }}\n"),
+        );
+        review_says(&f.agent, false, issues.clone());
+    }
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let mut spec = start_spec(f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
+    spec.work_workflow_id = work.to_owned();
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    id
+}
+
+fn resolved(f: &Fx, id: &str) -> Vec<Value> {
+    f.h.events_of("REVIEW.LOOP.RESOLVED")
+        .into_iter()
+        .filter(|e| e["runId"] == id)
+        .collect()
+}
+
+fn option_ids(r: &Value) -> Vec<String> {
+    r["wait"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_stuck_review_goes_to_the_orchestrator_and_its_direction_reaches_the_fix_and_the_review() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let id = self_review_that_sticks(
+        &f,
+        &work,
+        &wf,
+        finding("degraded", "specific_inputs", "major"),
+    );
+
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], coding::REVIEW_STUCK, "{r}");
+    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    assert_eq!(r["waiting_for_you"], false, "{r}");
+    // Each judged round is an event, with its checks.
+    let judged: Vec<Value> =
+        f.h.events_of("REVIEW.LOOP.ROUND_JUDGED")
+            .into_iter()
+            .filter(|e| e["runId"] == id.as_str())
+            .collect();
+    let verdicts: Vec<&str> = judged
+        .iter()
+        .map(|e| e["verdict"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        verdicts,
+        ["progress", "try_different", "stuck"],
+        "{judged:?}"
+    );
+    assert_eq!(judged[1]["reason"], "finding_repeated");
+    assert_eq!(judged[1]["testsCountCheck"], "checked");
+    assert_eq!(judged[1]["changeCheck"], "checked");
+
+    let wakes = ask_wakes(&f);
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    let (message_id, body) = &wakes[0];
+    let ask = &body["ask"];
+    assert_eq!(ask["reason_code"], coding::REVIEW_STUCK);
+    // Degraded and likely: tech debt, fixed next, is recommended first.
+    assert_eq!(
+        ask["options"][0],
+        coding::CHOICE_TECH_DEBT_FIX_NEXT,
+        "{ask}"
+    );
+    let question = ask["question"].as_str().unwrap();
+    assert!(
+        question.contains("sum-fp") && question.contains("totals are wrong"),
+        "{question}"
+    );
+
+    // The Orchestrator gives a direction; the run goes on and this time the review approves.
+    fix_round(&f.agent, "pub fn greet() -> &'static str { \"d\" }\n");
+    review_says(&f.agent, true, json!([]));
+    let direction = "Sum in integer cents, then format once.";
+    orc_says(
+        &f,
+        "Giving the coding run a direction.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "retry", "note": direction}),
+        )],
+    );
+    orc_says(&f, "Told it how to sum.", vec![]);
+    let out = wf.orc_wake("proj", message_id).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let calls = f.agent.calls();
+    let green = calls.iter().rfind(|c| c.stage == coding::GREEN).unwrap();
+    assert!(green.prompt.contains(direction), "{}", green.prompt);
+    let review = calls
+        .iter()
+        .rfind(|c| c.stage == coding::SELF_REVIEW)
+        .unwrap();
+    assert!(review.prompt.contains(direction), "{}", review.prompt);
+    let d = resolved(&f, &id);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(d[0]["decidedBy"], "orchestrator");
+    assert_eq!(d[0]["decision"], "direction");
+    assert_eq!(d[0]["on"], coding::REVIEW_STUCK);
+    assert_eq!(d[0]["direction"], direction);
+    assert_eq!(d[0]["findings"][0]["id"], "sum-fp", "{}", d[0]);
+}
+
+#[test]
+fn the_orchestrator_can_defer_a_stuck_review_as_tech_debt_with_its_reason() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let id = self_review_that_sticks(&f, &work, &wf, finding("broken_feature", "rare", "major"));
+    let (message_id, _) = ask_wakes(&f).remove(0);
+    let why = "Only fractional cents drift; round at the edge.";
+    orc_says(
+        &f,
+        "Deferring it.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "tech_debt", "note": why}),
+        )],
+    );
+    orc_says(&f, "Deferred as tech debt.", vec![]);
+    let out = wf.orc_wake("proj", &message_id).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let c = &r["result"]["coding"];
+    assert_eq!(c["deferred_as"], "tech_debt", "{r}");
+    assert_eq!(c["fix_when"], "backlog");
+    assert_eq!(c["deferred_by"], "orchestrator");
+    assert_eq!(c["priority"], "p1");
+    assert_eq!(c["review_decision"]["reason"], why);
+    assert_eq!(c["review_decision"]["assessment"][0]["probability"], "rare");
+    assert_eq!(c["outcome"], "done_tech_debt", "{r}");
+    let d = resolved(&f, &id);
+    assert_eq!(
+        (
+            d[0]["decidedBy"].as_str(),
+            d[0]["decision"].as_str(),
+            d[0]["priority"].as_str()
+        ),
+        (Some("orchestrator"), Some("tech_debt"), Some("p1"))
+    );
+}
+
+#[test]
+fn a_critical_stuck_review_is_accepted_only_by_the_person() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let id = self_review_that_sticks(&f, &work, &wf, finding("data_loss", "common", "critical"));
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], coding::REVIEW_STUCK, "{r}");
+    // The Orchestrator may still give a direction, so it is asked first.
+    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    assert_eq!(option_ids(&r)[0], "retry", "{r}");
+    let (message_id, _) = ask_wakes(&f).remove(0);
+
+    // It tries to accept the work as done: refused. Its turn ends without settling, so the
+    // person gets the card.
+    orc_says(
+        &f,
+        "Accepting it.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "tech_debt", "note": "ship it"}),
+        )],
+    );
+    orc_says(&f, "Could not.", vec![]);
+    let out = wf.orc_wake("proj", &message_id).unwrap();
+    assert_ne!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert!(
+        out["tool_results"][0]
+            .to_string()
+            .contains("only a person can accept"),
+        "{out}"
+    );
+    assert!(resolved(&f, &id).is_empty());
+    let r = get(&wf, &id);
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+
+    // The person accepts it as a known issue: recorded as theirs.
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "known_issue",
+            "note": "Internal tool; the data is rebuilt nightly."}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["result"]["coding"]["deferred_by"], "person");
+    assert_eq!(r["result"]["coding"]["priority"], "p0");
+    let d = resolved(&f, &id);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(d[0]["decidedBy"], "person");
+    assert_eq!(d[0]["decision"], "known_issue");
+}
+
+#[test]
+fn the_person_answers_a_stuck_review_of_their_own_run() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    // A run the person started: no Orchestrator behind it, so the card is theirs.
+    let id = self_review_that_sticks(&f, "wf-none", &wf, finding("cosmetic", "rare", "minor"));
+    let r = get(&wf, &id);
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert!(ask_wakes(&f).is_empty());
+    assert_eq!(
+        option_ids(&r),
+        [
+            coding::CHOICE_KNOWN_ISSUE_FIX_NEXT,
+            coding::CHOICE_KNOWN_ISSUE,
+            "retry",
+            coding::CHOICE_TECH_DEBT_FIX_NEXT,
+            coding::CHOICE_TECH_DEBT,
+            "abort"
+        ],
+        "{r}"
+    );
+    // A re-design is the Orchestrator's choice, not on the person's card.
+    assert!(wf
+        .devruns_respond(
+            json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "replan", "note": "x"}),
+            "local:test",
+        )
+        .is_err());
+    // A direction from the person resumes the loop.
+    fix_round(&f.agent, "pub fn greet() -> &'static str { \"d\" }\n");
+    review_says(&f.agent, true, json!([]));
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "retry",
+            "note": "Write to a temp file, then rename."}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let d = resolved(&f, &id);
+    assert_eq!(
+        (d[0]["decidedBy"].as_str(), d[0]["decision"].as_str()),
+        (Some("person"), Some("direction"))
+    );
+}
+
+#[test]
+fn the_person_can_cancel_a_stuck_review() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let id = self_review_that_sticks(&f, "wf-none", &wf, finding("cosmetic", "rare", "minor"));
+    let r = get(&wf, &id);
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "abort"}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &id);
+    assert_ne!(r["status"], "completed", "{r}");
+    assert_ne!(r["status"], "active", "{r}");
+    let d = resolved(&f, &id);
+    assert_eq!(
+        (d[0]["decidedBy"].as_str(), d[0]["decision"].as_str()),
+        (Some("person"), Some("cancel"))
+    );
+}
+
+/// The `file_issue` step Tamma AI sends after a stuck review was deferred (Tam-ma/tamma #745).
+fn file_issue_step(step_seq: u32) -> tamma_workflows::devruns::DevDecision {
+    file_issue_step_with(
+        step_seq,
+        "Tech debt: self-review findings sum_order",
+        "## Findings\n- `sum_order` (minor, plan)\n",
+    )
+}
+
+/// [`file_issue_step`] with its own title and body.
+fn file_issue_step_with(
+    step_seq: u32,
+    title: &str,
+    body: &str,
+) -> tamma_workflows::devruns::DevDecision {
+    tamma_workflows::devruns::DevDecision::Execute {
+        stage_id: "file_issue".into(),
+        step_seq,
+        brief: "# File the deferred review findings".into(),
+        round: 0,
+        brain_role: None,
+        file_issue: Some(tamma_workflows::deferred_issue::DeferredIssue {
+            kind: "tech-debt".into(),
+            title: title.into(),
+            body: body.into(),
+            labels: vec!["tech-debt".into(), "tamma:p2".into()],
+            when: "fix_next".into(),
+            finding_ids: vec!["sum_order".into()],
+        }),
+    }
+}
+
+fn halt() -> tamma_workflows::devruns::DevDecision {
+    tamma_workflows::devruns::DevDecision::Halt {
+        code: "halted".into(),
+        message: "m".into(),
+    }
+}
+
+/// The receipts sent to Tamma AI for `file_issue` steps.
+fn file_issue_receipts(sent: &Arc<Mutex<Vec<String>>>) -> Vec<Value> {
+    sent.lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| {
+            v.get("filed_issue").is_some()
+                || v.get("notes").is_some()
+                || v["action_outcome"] == "needs_approval"
+        })
+        .collect()
+}
+
+#[test]
+fn a_file_issue_step_files_once_and_reports_the_issue_without_touching_the_worktree() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let issues = tamma_workflows::issues::RecordingIssues::new();
+    issues.set_serves(tamma_workflows::issues::Tracker::Linear, false);
+    wf.set_issue_tracker(issues.clone());
+    let head = |r: &Path| {
+        std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(r)
+            .output()
+            .unwrap()
+            .stdout
+    };
+    let before = head(&f.repo);
+    let (status, _) = spawn_child(
+        &f,
+        &wf,
+        &brains[1],
+        "run-1-coding-fi",
+        Inject::Then(
+            Box::new(Inject::decide(file_issue_step(2))),
+            Box::new(Inject::decide(halt())),
+        ),
+    )
+    .unwrap();
+    assert_eq!(status, "halted");
+    let r = file_issue_receipts(&sent);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0]["status"], "succeeded");
+    assert_eq!(r[0]["action_outcome"], "done");
+    assert_eq!(r[0]["filed_issue"]["reused"], false);
+    assert_eq!(r[0]["filed_issue"]["doc_location"], "none");
+    let n = r[0]["filed_issue"]["number"].as_u64().unwrap();
+    let filed = issues.issue(&format!("acme/app#{n}")).unwrap();
+    assert!(
+        filed
+            .body
+            .starts_with("## Findings\n- `sum_order` (minor, plan)\n\n<!-- tamma:deferred:"),
+        "{}",
+        filed.body
+    );
+    assert_eq!(issues.creates().len(), 1);
+    // The reviewed change is what is delivered: filing wrote nothing into the worktree.
+    assert_eq!(head(&f.repo), before);
+    // `file_issue` executes locally in Tamma with no model turn, so it must not claim a role.
+    let fi_step =
+        f.h.events_of("DEVRUN.RUN.STEPPED")
+            .into_iter()
+            .find(|e| e["stage"] == "file_issue")
+            .expect("DEVRUN.RUN.STEPPED for file_issue");
+    assert_eq!(fi_step["executor"], "tamma", "{fi_step}");
+    assert!(fi_step.get("role").is_none(), "{fi_step}");
+    assert!(fi_step.get("brainRole").is_none(), "{fi_step}");
+}
+
+/// The server's approval wait for a filing (Tam-ma/tamma #745's `ApprovalWait`).
+fn file_issue_approval(step_seq: u32) -> tamma_workflows::devruns::DevDecision {
+    let choices = tamma_workflows::devruns::file_issue::approval_choices();
+    tamma_workflows::devruns::DevDecision::Await(tamma_workflows::requirements::ReqWait {
+        wait_id: format!("wait-file_issue-{step_seq}"),
+        stage_id: "file_issue".into(),
+        kind: "action_approval".into(),
+        reason_code: Some("action_approval_required".into()),
+        question: "File the issue \"Tech debt: self-review findings sum_order\"?".into(),
+        options: choices.to_vec(),
+        questions: Vec::new(),
+        expires_at_ms: None,
+    })
+}
+
+/// A root run on Tamma AI: the server asks the person to approve a filing at the run's card.
+/// Only their `approve` there files the step the server sends again; the Orchestrator cannot
+/// approve it.
+#[test]
+fn only_the_persons_approval_on_this_computer_files_a_resent_step() {
+    let f = fx();
+    let brains = FakeBrain::pair().0;
+    let (wf, id) = waiting_debug_on_brain(&f, &brains);
+    // `file_issue` is level 65: at 50 the person is asked.
+    wf.governance_dial_set(json!({"value": 50}), "local:test")
+        .unwrap();
+    let issues = tamma_workflows::issues::RecordingIssues::new();
+    issues.set_serves(tamma_workflows::issues::Tracker::Linear, false);
+    wf.set_issue_tracker(issues.clone());
+    let brain = &brains[0];
+    // The intake answer brings the file_issue step; this computer asks; the server waits.
+    brain.respond_with.lock().unwrap().push(file_issue_step(2));
+    *brain.inject.lock().unwrap() = Some(Inject::decide(file_issue_approval(2)));
+    let r = get(&wf, &id);
+    let answers = vec![json!({"question_id": r["wait"]["questions"][0]["id"], "answer": "CSV"})];
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["kind"], "action_approval", "{r}");
+    // The question names the call this computer holds, not the server's text.
+    let q = r["wait"]["question"].as_str().unwrap();
+    assert!(
+        q.contains("Tech debt: self-review findings sum_order") && q.contains("It says:"),
+        "{q}"
+    );
+    assert!(issues.creates().is_empty());
+
+    // The Orchestrator cannot approve a filing, and its try changes nothing.
+    let e = wf
+        .devruns_answer_as_orchestrator_for_tests(
+            json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "approve"}),
+        )
+        .unwrap_err();
+    assert!(
+        e.message.contains("Only the person can approve filing"),
+        "{}",
+        e.message
+    );
+    assert_eq!(get(&wf, &id)["wait"]["wait_id"], r["wait"]["wait_id"]);
+
+    // The person approves at the card: the step sent again files the issue once.
+    brain.respond_with.lock().unwrap().push(file_issue_step(3));
+    *brain.inject.lock().unwrap() = Some(Inject::decide(halt()));
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "approve"}),
+        "local:test",
+    )
+    .unwrap();
+    assert_eq!(issues.creates().len(), 1);
+}
+
+/// A credential and a home folder in the call never reach the card or the tracker: the card
+/// shows the scrubbed text, and that text is what is posted.
+#[test]
+fn a_file_issue_steps_text_is_scrubbed_before_the_card_and_the_post() {
+    let f = fx();
+    let brains = FakeBrain::pair().0;
+    let (wf, id) = waiting_debug_on_brain(&f, &brains);
+    wf.governance_dial_set(json!({"value": 50}), "local:test")
+        .unwrap();
+    let issues = tamma_workflows::issues::RecordingIssues::new();
+    issues.set_serves(tamma_workflows::issues::Tracker::Linear, false);
+    wf.set_issue_tracker(issues.clone());
+    // Built at run time, so no secret scanner mistakes the test for a leak.
+    let token = format!("ghp_{}", "x1".repeat(18));
+    let title = format!("Tech debt: retry with {token}");
+    let body = format!("Seen in /Users/{}/app/.env\n", "pat-example");
+    let brain = &brains[0];
+    brain
+        .respond_with
+        .lock()
+        .unwrap()
+        .push(file_issue_step_with(2, &title, &body));
+    *brain.inject.lock().unwrap() = Some(Inject::decide(file_issue_approval(2)));
+    let r = get(&wf, &id);
+    let answers = vec![json!({"question_id": r["wait"]["questions"][0]["id"], "answer": "CSV"})];
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &id);
+    let q = r["wait"]["question"].as_str().unwrap().to_owned();
+    assert!(q.contains("Tech debt: retry with "), "{q}");
+    assert!(!q.contains(&token) && !q.contains("pat-example"), "{q}");
+
+    brain
+        .respond_with
+        .lock()
+        .unwrap()
+        .push(file_issue_step_with(3, &title, &body));
+    *brain.inject.lock().unwrap() = Some(Inject::decide(halt()));
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "approve"}),
+        "local:test",
+    )
+    .unwrap();
+    let creates = issues.creates();
+    assert_eq!(creates.len(), 1);
+    let filed = issues.issue(&creates[0].reference).unwrap();
+    for text in [&filed.title, &filed.body] {
+        assert!(!text.contains(&token), "{text}");
+        assert!(!text.contains("pat-example"), "{text}");
+    }
+    // What the person approved is what was posted.
+    assert!(q.contains(&filed.title), "{q}");
+    let preview = filed.body.split("\n\n<!--").next().unwrap().trim();
+    assert!(q.contains(preview), "{q} / {preview}");
+}
+
+/// A filing that fails says why on the run (no tracker account here), in closed words, and
+/// the receipt's notes name the reason too, never the tracker's message.
+#[test]
+fn a_failed_filing_tells_the_person_why_without_the_trackers_message() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let issues = tamma_workflows::issues::RecordingIssues::new();
+    issues.set_serves(tamma_workflows::issues::Tracker::Linear, false);
+    issues.fail_finds_as(
+        "CONNECTOR.ACCOUNT.NOT_FOUND",
+        "no token tok-secret-1 for acme",
+    );
+    wf.set_issue_tracker(issues.clone());
+    spawn_child(
+        &f,
+        &wf,
+        &brains[1],
+        "run-1-coding-ff",
+        Inject::Then(
+            Box::new(Inject::decide(file_issue_step(2))),
+            Box::new(Inject::decide(halt())),
+        ),
+    )
+    .unwrap();
+    let r = file_issue_receipts(&sent);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0]["status"], "failed");
+    assert_eq!(r[0]["notes"], "file_issue.no_token");
+    let id = child_run(&wf, "run-1-coding-ff")["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let run = get(&wf, &id);
+    assert_eq!(run["file_issue_failure"], "no_token", "{run}");
+    assert!(!run.to_string().contains("tok-secret-1"));
+    assert!(!sent
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s.contains("tok-secret-1")));
+}
+
+/// A step sent again with nobody's approval on this computer is denied, not filed.
+#[test]
+fn a_resent_file_issue_step_without_a_local_approval_is_denied() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    wf.governance_dial_set(json!({"value": 50}), "local:test")
+        .unwrap();
+    let issues = tamma_workflows::issues::RecordingIssues::new();
+    issues.set_serves(tamma_workflows::issues::Tracker::Linear, false);
+    wf.set_issue_tracker(issues.clone());
+    spawn_child(
+        &f,
+        &wf,
+        &brains[1],
+        "run-1-coding-fa",
+        Inject::Then(
+            Box::new(Inject::decide(file_issue_step(2))),
+            Box::new(Inject::Then(
+                Box::new(Inject::decide(file_issue_step(3))),
+                Box::new(Inject::decide(halt())),
+            )),
+        ),
+    )
+    .unwrap();
+    let r = file_issue_receipts(&sent);
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(r[0]["action_outcome"], "needs_approval");
+    assert_eq!(r[1]["action_outcome"], "denied");
+    assert!(issues.creates().is_empty());
+}
+
+/// An action the policy denies is never asked about or filed, whatever the dial.
+#[test]
+fn a_denied_file_issue_action_is_never_filed() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let issues = tamma_workflows::issues::RecordingIssues::new();
+    issues.set_serves(tamma_workflows::issues::Tracker::Linear, false);
+    wf.set_issue_tracker(issues.clone());
+    wf.block_action_for_tests("file_issue");
+    spawn_child(
+        &f,
+        &wf,
+        &brains[1],
+        "run-1-coding-fd",
+        Inject::Then(
+            Box::new(Inject::decide(file_issue_step(2))),
+            Box::new(Inject::decide(halt())),
+        ),
+    )
+    .unwrap();
+    let r = file_issue_receipts(&sent);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0]["action_outcome"], "denied");
+    assert_eq!(r[0]["notes"], "governance.denied");
+    assert!(issues.creates().is_empty());
+}
+
+#[test]
+fn a_project_whose_tracker_cannot_file_reports_unsupported() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let issues = tamma_workflows::issues::RecordingIssues::new();
+    issues.set_serves(tamma_workflows::issues::Tracker::Linear, false);
+    issues.set_serves(tamma_workflows::issues::Tracker::Github, false);
+    wf.set_issue_tracker(issues.clone());
+    spawn_child(
+        &f,
+        &wf,
+        &brains[1],
+        "run-1-coding-fu",
+        Inject::Then(
+            Box::new(Inject::decide(file_issue_step(2))),
+            Box::new(Inject::decide(halt())),
+        ),
+    )
+    .unwrap();
+    let r = file_issue_receipts(&sent);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0]["status"], "blocked");
+    assert_eq!(r[0]["notes"], "unsupported");
+    assert!(issues.creates().is_empty());
+}
+
+/// Scope check: `orc.resolve.ambiguity` (shipped 101, always ask) applies ONLY to requirements
+/// ask-stage questions — a coding run's wait at dial 75 (with no override) is still held for the
+/// Orchestrator and answerable by `workflow.answer`.
+#[test]
+fn coding_run_wait_answer_is_unaffected_by_orc_resolve_ambiguity() {
+    let f = fx();
+    let wf = f.open();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    // Confirm orc.resolve.ambiguity is at its shipped always-ask level (101).
+    let check = wf
+        .governance_policy_check(json!({"action_key": "orc.resolve.ambiguity"}))
+        .unwrap();
+    assert_eq!(check["decision"], "human", "{check}");
+
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let id = red_that_repeats(&f, &work, &wf);
+
+    let r = get(&wf, &id);
+    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    assert_eq!(r["waiting_for_you"], false, "{r}");
+
+    let (message_id, _) = ask_wakes(&f).remove(0);
+    orc_says(
+        &f,
+        "Answering the coding run.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "more_info", "note": "Keep existing_total failing."}),
+        )],
+    );
+    orc_says(&f, "I told the coding run what to change.", vec![]);
+    let out = wf.orc_wake("proj", &message_id).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_eq!(
+        out["tool_results"][0]["result"]["answered_by"],
+        "orchestrator"
+    );
 }

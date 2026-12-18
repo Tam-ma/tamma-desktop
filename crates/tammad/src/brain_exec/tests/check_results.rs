@@ -321,6 +321,7 @@ async fn stopping_the_parent_cancels_its_active_coding_child() {
     wf.set_dev_brain(Arc::new(LocalBackend {
         kind: Kind::Coding,
         wait_secs: 60,
+        review_round_cap: tamma_workflows::devruns::coding::DEFAULT_REVIEW_ROUND_CAP,
     }));
     agent.hold(coding::DESIGN);
     let stop = cancel.clone();

@@ -1,0 +1,18 @@
+{
+  "description": "The same item cannot be both in and out of scope.",
+  "layer": "semantic",
+  "expect": {
+    "code": "EPIC.SCOPE_OVERLAP",
+    "pointer": "/outOfScope/0"
+  },
+  "input": {
+    "slug": "invoice-export",
+    "title": "Invoice export",
+    "goal": "Admins can export invoices for their accountant.",
+    "context": "Accountants ask for invoices every month; today admins copy them by hand.",
+    "inScope": ["Export the invoices of a date range as CSV"],
+    "outOfScope": ["Export the invoices of a date range as CSV"],
+    "successMeasures": ["An admin exports a month of invoices in one step"],
+    "touchesUi": true
+  }
+}
