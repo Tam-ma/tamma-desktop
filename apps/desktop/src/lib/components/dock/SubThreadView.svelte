@@ -110,9 +110,6 @@
   // even when there were no messages, clipping the review below its heading.
   const reviewWorkflow = $derived(sub.workflowId);
   const reviewVersion = $derived(review?.kind === "review" ? review.version : sub.status);
-  const rows = $derived(reviewWorkflow && reviewKind
-    ? [{ id: `review:${sub.id}`, review: true as const }, ...sub.lines]
-    : sub.lines);
 </script>
 
 <div class="flex h-full min-h-0 flex-col" data-testid="subthread-view" data-subthread={sub.id}>
@@ -139,17 +136,16 @@
       <details><summary aria-label="Details" data-testid="subthread-failure-details">Details</summary><code>{sub.failure.code}</code><pre class="whitespace-pre-wrap">{JSON.stringify(sub.failure.details, null, 2)}</pre></details>
     </div>
   {/if}
-  <VirtualStream items={rows} followTail={!reviewKind} label="@{sub.agent} sub-thread output" class="flex-1 px-4 py-1" estimateSize={22}>
+  {#snippet reviewHeader()}
+    {#if reviewWorkflow && reviewKind}
+      <div class="[&>details]:my-0 [&>details]:py-1 [&_section]:mt-1 [&_section]:pt-1">
+        <ReviewThread workflowId={reviewWorkflow} kind={reviewKind} version={reviewVersion} expanded />
+      </div>
+    {/if}
+  {/snippet}
+  <VirtualStream items={sub.lines} header={reviewKind ? reviewHeader : undefined} followTail={!reviewKind} label="@{sub.agent} sub-thread output" class="flex-1 px-4 py-1" estimateSize={22}>
     {#snippet row(line)}
-      {#if "review" in line}
-        {#if reviewWorkflow && reviewKind}
-          <div class="[&>details]:my-0 [&>details]:py-1 [&_section]:mt-1 [&_section]:pt-1">
-            <ReviewThread workflowId={reviewWorkflow} kind={reviewKind} version={reviewVersion} expanded />
-          </div>
-        {/if}
-      {:else}
-        <p class="whitespace-pre-wrap py-0.5 text-xs leading-5 {whoTone[line.who]}">{line.who === "user" ? "you → " : ""}{reviewKind && line.who !== "user" ? reviewProse(line.text) : line.who === "agent" ? readableOutput(line.text) : line.text}</p>
-      {/if}
+      <p class="whitespace-pre-wrap py-0.5 text-xs leading-5 {whoTone[line.who]}">{line.who === "user" ? "you → " : ""}{reviewKind && line.who !== "user" ? reviewProse(line.text) : line.who === "agent" ? readableOutput(line.text) : line.text}</p>
     {/snippet}
   </VirtualStream>
   {#if liveText && !reviewKind}<pre class="min-h-0 max-h-48 overflow-auto whitespace-pre-wrap px-4 text-xs">{readableOutput(liveText, true)}</pre>{/if}

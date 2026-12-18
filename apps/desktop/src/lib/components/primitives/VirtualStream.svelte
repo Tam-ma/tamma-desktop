@@ -13,6 +13,8 @@
   interface Props {
     items: T[];
     row: Snippet<[T]>;
+    /** Scrolls with the list but stays mounted when the virtual window moves. */
+    header?: Snippet | undefined;
     label: string;
     estimateSize?: number;
     overscan?: number;
@@ -40,6 +42,7 @@
   let {
     items,
     row,
+    header = undefined,
     label,
     estimateSize = 56,
     overscan = 8,
@@ -55,6 +58,8 @@
 
   let scrollEl = $state<HTMLDivElement | null>(null);
   let viewportHeight = $state(0);
+  let headerHeight = $state(0);
+  const margin = $derived(header ? headerHeight : 0);
   let atBottom = $state(untrack(() => followTail));
   const BOTTOM_SLOP_PX = 48;
   const MAX_UNMEASURED_BOTTOM_PADDING = 160;
@@ -237,6 +242,7 @@
     v.setOptions({
       count,
       overscan: os,
+      scrollMargin: margin,
       paddingEnd: padEnd,
       scrollPaddingEnd: padEnd,
       getScrollElement,
@@ -361,7 +367,7 @@
 
   const virtualRows = $derived($virtualizer.getVirtualItems());
   const totalSize = $derived($virtualizer.getTotalSize());
-  const offset = $derived(virtualRows[0]?.start ?? 0);
+  const offset = $derived((virtualRows[0]?.start ?? margin) - margin);
   const visible = $derived(
     virtualRows.flatMap((r) => {
       const item = items[r.index];
@@ -529,6 +535,9 @@
     data-testid={testId}
     tabindex="-1"
   >
+    {#if header}
+      <div class="flow-root" bind:offsetHeight={headerHeight}>{@render header()}</div>
+    {/if}
     <div class="relative w-full" style:height="{totalSize}px">
       <div class="absolute top-0 left-0 w-full" style:transform="translateY({offset}px)">
         {#each visible as { index, item } (item.id)}
