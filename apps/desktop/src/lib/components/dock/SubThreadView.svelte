@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import { devruns } from "../../devruns/devruns.svelte";
   import { codingStepLabel } from "../../stores/projection";
   import { plainText } from "../../text-entry";
   import { obj } from "../../ipc/daemon-ops";
@@ -61,7 +62,14 @@
     const kind = delegated?.kind;
     if (!sub.workflowId || (kind !== "coding" && kind !== "debug")) return null;
     const attempts = daemon.state.workflowRuns[sub.workflowId]?.delegatedAttempts;
-    return attempts?.[kind]?.startedAt ?? attempts?.coding?.startedAt ?? null;
+    const attempt = attempts?.[kind] ?? attempts?.coding;
+    if (attempt?.startedAt !== undefined) return attempt.startedAt;
+    if (!attempt?.runId) return null;
+    // The start event may predate the replay window. Only use a real start
+    // from the matching run, otherwise follow the newest owned turn.
+    const run = devruns.runs.find((r) => r.runId === attempt.runId && r.projectId === project &&
+      r.workWorkflowId === sub.workflowId);
+    return run && run.startedAtMs > 0 ? run.startedAtMs : null;
   });
   const step = $derived(delegated && codingStepLabel(delegated.kind, delegated.step));
   let tool = $state("");
@@ -114,7 +122,7 @@
       if (stopped) return false;
       const latest = Array.isArray(turns) ? turns.map(obj).filter((t) =>
         t["sub_thread_id"] === thread && t["project_id"] === projectId &&
-        (since === null || (typeof t["started_at_ms"] === "number" && t["started_at_ms"] >= since)),
+        (since === null || typeof t["started_at_ms"] !== "number" || t["started_at_ms"] >= since),
       ).at(-1) : undefined;
       if (!latest || typeof latest["turn_id"] !== "string") {
         // Only mark output unavailable once the sub-agent has actually finished without output;

@@ -1,4 +1,5 @@
-import { projectStoredEvent } from "../../stores/projection";
+import { applyStoredEvents, projectStoredEvent } from "../../stores/projection";
+import { devruns, normalizeRun } from "../../devruns/devruns.svelte";
 import { cleanup, render, screen } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { SubThread } from "../../ipc/types";
@@ -22,6 +23,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  devruns.reset();
   delete daemon.state.workflowRuns["w"];
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -120,4 +122,54 @@ it("ignores finished output from an earlier attempt and preserves the cursor acr
   await vi.advanceTimersByTimeAsync(500);
   expect(call).toHaveBeenLastCalledWith(expect.objectContaining({ turn_id: "new", after_seq: 3 }));
   expect(screen.getByText("Repair underway")).toBeVisible();
+});
+
+function replayWait() {
+  applyStoredEvents(daemon.state, [{
+    type: "WORKFLOW.RUN.WAITING", event_id: "5400", seq: "5400",
+    recorded_at: new Date(3000).toISOString(), schema_version: 1, correlation_id: "", tags: [],
+    payload: {
+      workflow_id: "w", project_id: "repo", stage_id: "implement", gate: "devrun",
+      bookmark_id: "current", waiting_on: "coding", coding: { kind: "coding", step: "green" },
+    },
+  }], true, []);
+  const stage = daemon.state.subThreads.find((s) => s.id === sub.id)!;
+  expect(stage.status).toBe("running");
+  return stage;
+}
+
+it.each([false, true])("shows the current turn that predates a replayed wait (run metadata: %s)", async (hasRun) => {
+  const stage = replayWait();
+  if (hasRun) devruns.runs = [normalizeRun({
+    run_id: "current", project_id: "repo", work_workflow_id: "w", kind: "coding", started_at_ms: 2500,
+  })!];
+  const call = vi.spyOn(daemon, "call").mockImplementation(async (op) => {
+    if (op.op === "provider_turn_list") return { turns: [
+      { project_id: "repo", sub_thread_id: "w:coding", turn_id: "previous", status: "completed", started_at_ms: 1000 },
+      { project_id: "repo", sub_thread_id: "w:coding", turn_id: "new", status: "running", started_at_ms: 2900 },
+    ] };
+    if (op.op !== "provider_turn_events") return {};
+    return { status: "running", next_after_seq: 1, events: op.after_seq ? [] : [
+      { event: { type: "text_delta", text: "Current coding work" } },
+    ] };
+  });
+  render(SubThreadView, { sub: stage });
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(call).toHaveBeenCalledWith(expect.objectContaining({ op: "provider_turn_events", turn_id: "new", after_seq: 0 }));
+  expect(screen.getByText("Current coding work")).toBeVisible();
+  expect(screen.queryByText(/Waiting for output/)).toBeNull();
+});
+
+it("rejects the previous repair on partial replay when the matching run supplies its actual start", async () => {
+  const stage = replayWait();
+  devruns.runs = [normalizeRun({
+    run_id: "current", project_id: "repo", work_workflow_id: "w", kind: "coding", started_at_ms: 2500,
+  })!];
+  const call = vi.spyOn(daemon, "call").mockResolvedValue({ turns: [
+    { project_id: "repo", sub_thread_id: "w:coding", turn_id: "previous", status: "completed", started_at_ms: 1000 },
+  ] });
+  render(SubThreadView, { sub: stage });
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(call).not.toHaveBeenCalledWith(expect.objectContaining({ op: "provider_turn_events" }));
+  expect(screen.getByText(/Waiting for output/)).toHaveTextContent("0:05");
 });
