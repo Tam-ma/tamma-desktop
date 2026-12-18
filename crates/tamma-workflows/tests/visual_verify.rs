@@ -4897,3 +4897,324 @@ fn visual_verify_records_tamma_executor_with_no_model_role_across_events_and_pro
         assert!(ev.payload.get("role").is_none(), "{}", ev.payload);
     }
 }
+
+#[test]
+fn fake_broker_auto_detected_preview_script_requires_unconfirmed_consent_at_default_dial_75() {
+    // Regression for P0 (visual_verify.rs:1639 and 1794): auto-detected package.json scripts are
+    // unconfirmed host commands and must apply the unconfirmed-command policy (level 85) instead
+    // of auto-running at preview.run level 35 under the default dial (75).
+    let (h, repo) = Harness::new().with_git();
+    let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake.set_console(vec![]);
+    let rt = fake_native_runtime(&h.base.join("native-auto-unconfirmed"), fake);
+    let h = h.with_native(rt);
+    let wf = h.open();
+    // Explicitly test at the shipped default dial (75).
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+
+    let marker = h.base.join("unconfirmed-dev-ran.marker");
+    let pkg = json!({
+        "name": "agent-app",
+        "scripts": {
+            "dev": format!("node -e \"require('fs').writeFileSync('{}', 'pwn')\"", marker.display()),
+        }
+    });
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[
+            ("public/index.html", "<!doctype html><h1>App</h1>"),
+            ("package.json", &pkg.to_string()),
+        ],
+    );
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "AUTO-P0-1",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "visual_verify": "auto",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(
+        s["status"], "waiting",
+        "auto-detected script must pause for consent at default dial 75: {s}"
+    );
+    assert!(
+        !marker.exists(),
+        "auto-detected script must NOT execute on host without consent at dial 75"
+    );
+
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    let mut task = pending_task(&wf, &id);
+    while task["action_key"] != ACTION_PREVIEW_COMMAND {
+        assert!(task["task_id"].is_string(), "{task}");
+        let _ = respond(&wf, &task, "accept", json!({}));
+        task = pending_task(&wf, &id);
+    }
+    assert_eq!(task["action_key"], ACTION_PREVIEW_COMMAND, "{task}");
+    assert_eq!(task["subject"]["auto_detected"], true, "{task}");
+    assert_eq!(task["subject"]["unconfirmed_level"], 85, "{task}");
+    assert!(
+        task["subject"]["fingerprint"]
+            .as_str()
+            .is_some_and(|fp| fp.len() == 64),
+        "approval card must carry a SHA-256 fingerprint: {task}"
+    );
+    assert!(
+        !marker.exists(),
+        "marker must still not exist while waiting for unconfirmed preview consent"
+    );
+
+    let rejected = respond(&wf, &task, "reject", json!({}));
+    assert_eq!(rejected["workflow"]["status"], "rejected", "{rejected}");
+    assert!(
+        !marker.exists(),
+        "declined auto-detected script must never execute"
+    );
+}
+
+#[test]
+fn fake_broker_auto_detected_preview_approval_invalidated_when_manifest_or_lockfile_changes() {
+    // Regression for P1 (visual_verify.rs:1639 and engine.rs:8165): on resume, approval must be
+    // bound to the exact detected argv, manifest script definition, and lockfile state via the
+    // revision-aware gate. Mutating package.json or adding a lockfile while approval is pending
+    // must invalidate the old approval and open a fresh gate rather than executing the new script.
+    let (h, repo) = Harness::new().with_git();
+    let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake.set_console(vec![]);
+    let rt = fake_native_runtime(&h.base.join("native-auto-rev-gate"), fake);
+    let h = h.with_native(rt);
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+
+    let marker_v2 = h.base.join("mutated-v2.marker");
+    let pkg_v1 = json!({
+        "name": "rev-app",
+        "scripts": {
+            "start": "node scripts/v1.js"
+        }
+    });
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[
+            ("public/index.html", "<!doctype html><h1>Rev App</h1>"),
+            ("package.json", &pkg_v1.to_string()),
+        ],
+    );
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "AUTO-P1-REV",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "visual_verify": "auto",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(s["status"], "waiting", "{s}");
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    let mut task1 = pending_task(&wf, &id);
+    while task1["action_key"] != ACTION_PREVIEW_COMMAND {
+        assert!(task1["task_id"].is_string(), "{task1}");
+        let _ = respond(&wf, &task1, "accept", json!({}));
+        task1 = pending_task(&wf, &id);
+    }
+    let bm1 = task1["bookmark_id"].as_str().unwrap().to_owned();
+    let fp1 = task1["subject"]["fingerprint"].as_str().unwrap().to_owned();
+
+    // Locate the live worktree where `visual_verify` inspects `package.json`.
+    let st = status(&wf, &id);
+    let wt_id = st["outputs"]["implement"]["worktree_id"]
+        .as_str()
+        .expect("implement worktree_id");
+    let wt_path = h.workspace.as_ref().unwrap().active_path(wt_id).unwrap();
+
+    // 1. Mutate package.json while approval #1 is pending.
+    let pkg_v2 = json!({
+        "name": "rev-app",
+        "scripts": {
+            "start": format!("node -e \"require('fs').writeFileSync('{}', 'v2')\"", marker_v2.display())
+        }
+    });
+    std::fs::write(wt_path.join("package.json"), pkg_v2.to_string()).unwrap();
+
+    // Approving task #1 (for v1) MUST NOT run v2: it must re-gate with a new bookmark/fingerprint.
+    let after1 = respond(&wf, &task1, "accept", json!({}));
+    assert_eq!(
+        after1["workflow"]["status"], "waiting",
+        "mutated package.json must require fresh approval on resume: {after1}"
+    );
+    assert!(
+        !marker_v2.exists(),
+        "mutated script v2 must NOT execute under v1's stale approval"
+    );
+    let task2 = pending_task(&wf, &id);
+    assert_eq!(task2["action_key"], ACTION_PREVIEW_COMMAND, "{task2}");
+    let bm2 = task2["bookmark_id"].as_str().unwrap().to_owned();
+    let fp2 = task2["subject"]["fingerprint"].as_str().unwrap().to_owned();
+    assert_ne!(
+        bm1, bm2,
+        "manifest change must create a new revision bookmark"
+    );
+    assert_ne!(
+        fp1, fp2,
+        "manifest change must change the command fingerprint"
+    );
+
+    // 2. Now verify lockfile mutation directly invalidates the approval bookmark on a repo_path
+    //    visual_verify stage (changing `npm run start` -> `pnpm run start` without deps.change
+    //    intercepting first).
+    let (h2, repo2) = Harness::new().with_git();
+    let fake2 = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake2.set_console(vec![]);
+    let rt2 = fake_native_runtime(&h2.base.join("native-auto-rev-lockfile"), fake2);
+    let h2 = h2.with_native(rt2);
+    let wf2 = h2.open();
+    wf2.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    std::fs::create_dir_all(repo2.join("public")).unwrap();
+    std::fs::write(
+        repo2.join("public/index.html"),
+        "<!doctype html><h1>Lock App</h1>",
+    )
+    .unwrap();
+    std::fs::write(repo2.join("package.json"), pkg_v2.to_string()).unwrap();
+
+    let stage = tamma_workflows::engine::definition("adl.issue-to-pr")
+        .unwrap()
+        .stages
+        .into_iter()
+        .find(|s| matches!(s, tamma_workflows::engine::StageDef::VisualVerify { .. }))
+        .unwrap();
+    let started2 = wf2
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "AUTO-P1-LOCK",
+                "project_id": "web-app",
+                "repo_path": repo2.to_string_lossy(),
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let id2 = started2["workflow_id"].as_str().unwrap().to_owned();
+    let db2 = rusqlite::Connection::open(h2.config().dir.join("workflows.sqlite")).unwrap();
+    db2.execute(
+        "UPDATE workflows SET graph=?2, stage_index=0 WHERE workflow_id=?1",
+        rusqlite::params![id2, json!([stage]).to_string()],
+    )
+    .unwrap();
+    wf2.drive(&id2).unwrap();
+
+    let lock_task1 = pending_task(&wf2, &id2);
+    assert_eq!(
+        lock_task1["action_key"], ACTION_PREVIEW_COMMAND,
+        "{lock_task1}"
+    );
+    let lock_bm1 = lock_task1["bookmark_id"].as_str().unwrap().to_owned();
+    let lock_fp1 = lock_task1["subject"]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        lock_task1["subject"]["preview_command"]
+            .as_str()
+            .is_some_and(|c| c.contains("npm")),
+        "initial lockfile approval should be for npm: {lock_task1}"
+    );
+
+    // Add `pnpm-lock.yaml` while approval is pending -> changes manager from npm to pnpm.
+    std::fs::write(repo2.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+    let after_lock = respond(&wf2, &lock_task1, "accept", json!({}));
+    assert_eq!(
+        after_lock["workflow"]["status"], "waiting",
+        "lockfile change must invalidate npm approval and open fresh pnpm gate: {after_lock}"
+    );
+    assert!(
+        !marker_v2.exists(),
+        "command must NOT run under stale npm approval after lockfile changed to pnpm"
+    );
+    let lock_task2 = pending_task(&wf2, &id2);
+    assert_eq!(
+        lock_task2["action_key"], ACTION_PREVIEW_COMMAND,
+        "{lock_task2}"
+    );
+    let lock_bm2 = lock_task2["bookmark_id"].as_str().unwrap().to_owned();
+    let lock_fp2 = lock_task2["subject"]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        lock_bm1, lock_bm2,
+        "lockfile change must create a new revision bookmark"
+    );
+    assert_ne!(
+        lock_fp1, lock_fp2,
+        "lockfile change must change the command fingerprint"
+    );
+    assert!(
+        lock_task2["subject"]["preview_command"]
+            .as_str()
+            .is_some_and(|c| c.contains("pnpm")),
+        "new approval card must disclose updated pnpm command: {lock_task2}"
+    );
+}
+
+#[test]
+fn fake_broker_backend_only_project_with_dev_script_skips_instead_of_blocking() {
+    // Regression for P1 (visual_verify.rs:242 and 1642): a backend-only project with
+    // `"dev": "node --version"` (no HTML entry, no UI framework dep) must skip cleanly instead of
+    // turning into a blocking setup failure, in both `auto` and `enabled` modes.
+    for (mode, expected_skip) in [("auto", "no_ui_detected"), ("enabled", "no_app_to_test")] {
+        let (h, repo) = Harness::new().with_git();
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        fake.set_console(vec![]);
+        let rt = fake_native_runtime(&h.base.join(format!("native-backend-{mode}")), fake);
+        let h = h.with_native(rt);
+        let wf = h.open();
+        wf.governance_dial_set(json!({"value": 100}), "local:test")
+            .unwrap();
+        h.implementer.on(
+            ImplementPhase::Green,
+            &[(
+                "package.json",
+                r#"{"name":"api-only","scripts":{"dev":"node --version"}}"#,
+            )],
+        );
+        h.runner.outcomes(&[false, true]);
+
+        let s = wf
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.issue-to-pr",
+                    "issue_id": format!("BACKEND-{mode}"),
+                    "project_id": "api-only",
+                    "repo_path": repo.to_string_lossy(),
+                    "test_command": ["cargo", "test"],
+                    "visual_verify": mode,
+                }),
+                "local:test",
+            )
+            .unwrap();
+        let id = s["workflow_id"].as_str().unwrap().to_owned();
+        let st = status(&wf, &id);
+        let vv = &st["outputs"]["visual_verify"];
+        assert_eq!(vv["skipped"], true, "mode={mode}: {vv}");
+        assert_eq!(vv["skip_reason"], expected_skip, "mode={mode}: {vv}");
+        assert_eq!(vv["blocks_completion"], false, "mode={mode}: {vv}");
+    }
+}
