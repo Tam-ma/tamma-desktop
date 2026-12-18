@@ -60,6 +60,9 @@ pub const OVERRIDE_EVENT: &str = crate::done_gates::OVERRIDE_EVENT;
 /// Reuse of a person's exact-string decision after the automatic fix round.
 pub const OVERRIDE_CARRIED_EVENT: &str = "WORKFLOW.COMPLETION.OVERRIDE_CARRIED";
 
+/// Emitted when a completion or pre-merge ask check performs a format-correction retry.
+pub const FORMAT_RETRY_EVENT: &str = "WORKFLOW.COMPLETION.FORMAT_RETRIED";
+
 /// Stable error code returned when a non-person tries to confirm or override a not-done run.
 pub const OVERRIDE_PERSON_ONLY: &str = crate::done_gates::OVERRIDE_PERSON_ONLY;
 
@@ -2015,6 +2018,208 @@ fn build_code_completion_prompt(data: &str) -> String {
     format!("{CODE_COMPLETION_PROMPT}{data}")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormatErrorCategory {
+    UnexpectedToolCalls,
+    MalformedJson,
+    SchemaMismatch,
+    SourceCountMismatch,
+    EmptySourceGroup,
+}
+
+impl FormatErrorCategory {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::UnexpectedToolCalls => "unexpected_tool_calls",
+            Self::MalformedJson => "malformed_json",
+            Self::SchemaMismatch => "schema_mismatch",
+            Self::SourceCountMismatch => "source_count_mismatch",
+            Self::EmptySourceGroup => "empty_source_group",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct NegativeReplyFindings {
+    /// Non-empty item texts explicitly marked not-done or malformed in `sources`.
+    missing_items: Vec<String>,
+    /// True if any source item was marked not-done (even with blank text or in truncated JSON).
+    has_negative_item: bool,
+    /// True if `tasks` contained any `false` entry.
+    has_negative_task: bool,
+}
+
+impl NegativeReplyFindings {
+    fn any(&self) -> bool {
+        self.has_negative_item || self.has_negative_task || !self.missing_items.is_empty()
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.has_negative_item |= other.has_negative_item;
+        self.has_negative_task |= other.has_negative_task;
+        for text in other.missing_items {
+            if !self.missing_items.contains(&text) {
+                self.missing_items.push(text);
+            }
+        }
+    }
+
+    fn to_items(&self) -> Vec<Item> {
+        self.missing_items
+            .iter()
+            .map(|text| Item {
+                text: text.clone(),
+                done: false,
+                cannot_check_here: false,
+                dependency: None,
+                limitation: None,
+                reason: None,
+                malformed: false,
+            })
+            .collect()
+    }
+}
+
+fn collect_negative_source_values(val: &Value, out: &mut NegativeReplyFindings) {
+    match val {
+        Value::Array(arr) => {
+            for entry in arr {
+                collect_negative_source_values(entry, out);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(done_val) = map.get("done") {
+                if done_val != &Value::Bool(true) {
+                    out.has_negative_item = true;
+                    if let Some(text) = map
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let clean = tamma_core::redact::sanitize(text, 2048);
+                        if !out.missing_items.contains(&clean) {
+                            out.missing_items.push(clean);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Scans a raw completion reply for any identifiable negative finding (`done: false` items or
+/// `tasks` containing `false`), even when the reply also has a structural defect such as stray
+/// tool calls, a missing `landing_goal`, an empty source group, or truncated JSON.
+fn inspect_reply_negatives(reply_text: &str) -> NegativeReplyFindings {
+    let mut out = NegativeReplyFindings::default();
+    match extract_completion_json(reply_text) {
+        CompletionJson::Object(val) => {
+            if let Some(sources) = val.get("sources") {
+                collect_negative_source_values(sources, &mut out);
+            }
+            if let Some(tasks) = val.get("tasks").and_then(Value::as_array) {
+                if tasks.iter().any(|t| *t != Value::Bool(true)) {
+                    out.has_negative_task = true;
+                }
+            }
+        }
+        CompletionJson::Malformed => {
+            static DONE_FALSE_RE: std::sync::LazyLock<regex::Regex> =
+                std::sync::LazyLock::new(|| {
+                    regex::Regex::new(r#""done"\s*:\s*false\b"#).expect("regex compiles")
+                });
+            static TASK_FALSE_RE: std::sync::LazyLock<regex::Regex> =
+                std::sync::LazyLock::new(|| {
+                    regex::Regex::new(r#""tasks"\s*:\s*\[[^\]]*\bfalse\b"#).expect("regex compiles")
+                });
+            if DONE_FALSE_RE.is_match(reply_text) {
+                out.has_negative_item = true;
+            }
+            if TASK_FALSE_RE.is_match(reply_text) {
+                out.has_negative_task = true;
+            }
+        }
+        CompletionJson::NonJsonProse => {}
+    }
+    out
+}
+
+fn inspect_parsed_negatives(
+    sources: &[Vec<Item>],
+    tasks: Option<&[bool]>,
+) -> NegativeReplyFindings {
+    let mut out = NegativeReplyFindings::default();
+    for group in sources {
+        for item in group {
+            if !item.done || item.malformed {
+                out.has_negative_item = true;
+                let trimmed = item.text.trim();
+                if !trimmed.is_empty() {
+                    let clean = tamma_core::redact::sanitize(trimmed, 2048);
+                    if !out.missing_items.contains(&clean) {
+                        out.missing_items.push(clean);
+                    }
+                }
+            }
+        }
+    }
+    if tasks.is_some_and(|ts| ts.iter().any(|done| !*done)) {
+        out.has_negative_task = true;
+    }
+    out
+}
+
+fn format_negative_preserved_verdict(
+    negatives: &NegativeReplyFindings,
+    fallback_cause: &str,
+) -> String {
+    if !negatives.missing_items.is_empty() {
+        format!(
+            "Still requested: {} ({fallback_cause})",
+            negatives.missing_items.join(", ")
+        )
+    } else if negatives.has_negative_task {
+        format!("Plan tasks not finished ({fallback_cause})")
+    } else {
+        fallback_cause.to_owned()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_format_retry_event(
+    workflows: &Workflows,
+    workflow_id: &str,
+    project_id: &str,
+    generation: i64,
+    stage: &'static str,
+    attempt: u32,
+    category: FormatErrorCategory,
+    expected_sources: usize,
+    got_sources: Option<usize>,
+) {
+    let mut payload = json!({
+        "workflow_id": workflow_id,
+        "status": "running",
+        "project_id": project_id,
+        "generation": generation,
+        "stage": stage,
+        "attempt": attempt,
+        "category": category.as_str(),
+        "expected_sources": expected_sources,
+    });
+    if let Some(got) = got_sources {
+        payload["got_sources"] = json!(got);
+    }
+    let _ = workflows.tx(|tx| {
+        ev(FORMAT_RETRY_EVENT, payload)
+            .tag("workflowId", workflow_id)
+            .tag("projectId", project_id)
+            .emit(tx)
+    });
+}
+
 fn format_prompt_with_source_count(
     template: &str,
     source_count: usize,
@@ -3825,7 +4030,16 @@ impl AskInputs {
         }
         enum ParseOutcome {
             NonJsonProse,
+            /// A structural defect occurred alongside at least one identifiable negative finding
+            /// (`done: false` or `tasks` containing `false`): never retry, fail closed preserving
+            /// the negative finding(s).
+            NegativePreserved {
+                verdict: std::result::Result<(), String>,
+                open: Vec<String>,
+            },
             RetryableFormat {
+                category: FormatErrorCategory,
+                got_sources: Option<usize>,
                 correction: String,
                 verdict: std::result::Result<(), String>,
             },
@@ -3839,43 +4053,80 @@ impl AskInputs {
         let local_scope = LocalScope::collect(Some(git), Some(&self.repo), &diff);
         let diff_summary = summarize_diff_for_judge(&diff);
         let parse_reply = |reply: crate::ports::ChatReply, req: &ChatRequest| -> ParseOutcome {
+            let raw_negatives = inspect_reply_negatives(&reply.text);
+            let structural_or_negative = |category: FormatErrorCategory,
+                                          got_sources: Option<usize>,
+                                          verdict: std::result::Result<(), String>,
+                                          correction: String,
+                                          negatives: NegativeReplyFindings|
+             -> ParseOutcome {
+                if negatives.any() {
+                    let cause = verdict.err().unwrap_or_else(|| {
+                        "Tamma's completion check reply could not be read.".to_owned()
+                    });
+                    return ParseOutcome::NegativePreserved {
+                        verdict: Err(format_negative_preserved_verdict(&negatives, &cause)),
+                        open: negatives.missing_items,
+                    };
+                }
+                ParseOutcome::RetryableFormat {
+                    category,
+                    got_sources,
+                    correction,
+                    verdict,
+                }
+            };
             if !reply.tool_calls.is_empty() {
                 let cause = "Tamma's completion check reply could not be read.";
-                return ParseOutcome::RetryableFormat {
-                    verdict: Err(not_verified(cause, &asked)),
-                    correction: format!(
+                return structural_or_negative(
+                    FormatErrorCategory::UnexpectedToolCalls,
+                    None,
+                    Err(not_verified(cause, &asked)),
+                    format!(
                         "Do not call tools. Return only a single JSON object whose `sources` array has exactly {} non-empty inner arrays.",
                         asked.len()
                     ),
-                };
+                    raw_negatives,
+                );
             }
             let raw_json = match extract_completion_json(&reply.text) {
                 CompletionJson::Object(v) => v,
                 CompletionJson::NonJsonProse => return ParseOutcome::NonJsonProse,
                 CompletionJson::Malformed => {
                     let cause = "Tamma's completion check reply could not be read.";
-                    return ParseOutcome::RetryableFormat {
-                        verdict: Err(not_verified(cause, &asked)),
-                        correction: format!(
+                    return structural_or_negative(
+                        FormatErrorCategory::MalformedJson,
+                        None,
+                        Err(not_verified(cause, &asked)),
+                        format!(
                             "Previous reply was not valid JSON. Return only one valid JSON object whose `sources` array has exactly {} non-empty inner arrays.",
                             asked.len()
                         ),
-                    };
+                        raw_negatives,
+                    );
                 }
             };
             let assessment = match serde_json::from_value::<Assessment>(raw_json) {
                 Ok(a) => a,
                 Err(_) => {
                     let cause = "Tamma's completion check reply could not be read.";
-                    return ParseOutcome::RetryableFormat {
-                        verdict: Err(not_verified(cause, &asked)),
-                        correction: format!(
+                    return structural_or_negative(
+                        FormatErrorCategory::SchemaMismatch,
+                        None,
+                        Err(not_verified(cause, &asked)),
+                        format!(
                             "Previous JSON did not match the required schema. Return only JSON {{\"landing_goal\":\"local_merge\",\"sources\":[[{{\"text\":\"...\",\"done\":true}}]],\"tasks\":[true]}} with exactly {} non-empty inner arrays in `sources`.",
                             asked.len()
                         ),
-                    };
+                        raw_negatives,
+                    );
                 }
             };
+            let mut combined_negatives = raw_negatives;
+            combined_negatives.merge(inspect_parsed_negatives(
+                &assessment.sources,
+                assessment.tasks.as_deref(),
+            ));
             let got_len = assessment.sources.len();
             let (groups, items, verdict) = ask_verdict_with_judge(
                 assessment.sources.clone(),
@@ -3884,25 +4135,34 @@ impl AskInputs {
                 |idx, item| judge_outside_only_item(workflows, chat, req, idx, item, &diff_summary),
             );
             if verdict.is_err() && items.is_empty() {
-                let correction = if got_len != asked.len() {
-                    format!(
-                        "Previous reply returned {} inner {} in `sources`, but input `sources` has {} entries. Do not merge sources into one list; return exactly {} non-empty inner arrays in `sources` matching the {} input entries 1-to-1 in order.",
-                        got_len,
-                        if got_len == 1 { "list" } else { "lists" },
-                        asked.len(),
-                        asked.len(),
-                        asked.len(),
+                let (category, correction) = if got_len != asked.len() {
+                    (
+                        FormatErrorCategory::SourceCountMismatch,
+                        format!(
+                            "Previous reply returned {} inner {} in `sources`, but input `sources` has {} entries. Do not merge sources into one list; return exactly {} non-empty inner arrays in `sources` matching the {} input entries 1-to-1 in order.",
+                            got_len,
+                            if got_len == 1 { "list" } else { "lists" },
+                            asked.len(),
+                            asked.len(),
+                            asked.len(),
+                        ),
                     )
                 } else {
-                    format!(
-                        "Previous reply left one or more inner arrays in `sources` empty or blank. Every one of the {} inner arrays must contain at least one `{{\"text\":\"...\",\"done\":true|false}}` object with non-empty text.",
-                        asked.len(),
+                    (
+                        FormatErrorCategory::EmptySourceGroup,
+                        format!(
+                            "Previous reply left one or more inner arrays in `sources` empty or blank. Every one of the {} inner arrays must contain at least one `{{\"text\":\"...\",\"done\":true|false}}` object with non-empty text.",
+                            asked.len(),
+                        ),
                     )
                 };
-                return ParseOutcome::RetryableFormat {
-                    correction,
+                return structural_or_negative(
+                    category,
+                    Some(got_len),
                     verdict,
-                };
+                    correction,
+                    combined_negatives,
+                );
             }
             ParseOutcome::Parsed {
                 assessment,
@@ -3917,6 +4177,12 @@ impl AskInputs {
         let first = parse_reply(reply, &request);
         let (assessment, groups, mut items, verdict) = match first {
             ParseOutcome::NonJsonProse => return None,
+            ParseOutcome::NegativePreserved { verdict, open } => {
+                return fail_closed_on_malformed_json.then(|| AskRead {
+                    check: Check::new(DoneGate::AskCompleted, verdict).with_open(open),
+                    reuse: None,
+                });
+            }
             ParseOutcome::Parsed {
                 assessment,
                 groups,
@@ -3924,9 +4190,10 @@ impl AskInputs {
                 verdict,
             } => (assessment, groups, items, verdict),
             ParseOutcome::RetryableFormat {
+                category,
+                got_sources,
                 verdict: first_verdict,
                 correction,
-                ..
             } => {
                 // During the opportunistic review read return None so pre-merge retries later;
                 // at the synchronous pre-merge gate perform one focused format-correction retry
@@ -3934,6 +4201,21 @@ impl AskInputs {
                 if !fail_closed_on_malformed_json {
                     return None;
                 }
+                let wf_id = request
+                    .run_id
+                    .as_deref()
+                    .unwrap_or(request.message_id.as_str());
+                record_format_retry_event(
+                    workflows,
+                    wf_id,
+                    &request.project_id,
+                    self.generation,
+                    "before_merge",
+                    2,
+                    category,
+                    asked.len(),
+                    got_sources,
+                );
                 let mut retry_req = request.clone();
                 retry_req.prompt = format_prompt_with_source_count(
                     PREMERGE_ASK_PROMPT,
@@ -3948,6 +4230,12 @@ impl AskInputs {
                         items,
                         verdict,
                     }) => (assessment, groups, items, verdict),
+                    Ok(ParseOutcome::NegativePreserved { verdict, open }) => {
+                        return Some(AskRead {
+                            check: Check::new(DoneGate::AskCompleted, verdict).with_open(open),
+                            reuse: None,
+                        });
+                    }
                     Ok(ParseOutcome::RetryableFormat { verdict, .. }) => {
                         return Some(AskRead {
                             check: Check::new(DoneGate::AskCompleted, verdict),
@@ -5539,43 +5827,108 @@ impl Workflows {
                     strict_pin: false,
                 };
                 let was_reused = reused.is_some();
+                let mut preserved_negatives = NegativeReplyFindings::default();
                 let read = match reused {
                     Some(read) => Ok(read),
                     None => {
-                        let first = read_reply::<CompletionRead>(
-                            self.cfg.ports.chat.reply(&completion_req),
-                        );
-                        let retry_note = match &first {
-                            Ok(a) if a.sources.len() != asked.len() => Some(format!(
-                                "Previous reply returned {} inner {} in `sources`, but input `sources` has {} entries. Do not merge sources into one list; return exactly {} non-empty inner arrays in 1-to-1 order.",
-                                a.sources.len(),
-                                if a.sources.len() == 1 { "list" } else { "lists" },
-                                asked.len(),
-                                asked.len(),
-                            )),
-                            Ok(a)
-                                if a.sources.iter().any(|g| {
-                                    g.is_empty()
-                                        || g.iter().any(|item| item.text.trim().is_empty())
-                                }) =>
-                            {
-                                Some(format!(
-                                    "Previous reply left an inner array in `sources` empty or blank. Return exactly {} non-empty inner arrays with non-empty item text.",
-                                    asked.len(),
-                                ))
+                        let raw_first = self.cfg.ports.chat.reply(&completion_req);
+                        let (first, first_err_category, mut first_negatives) = match raw_first {
+                            Err(e) => (
+                                read_reply::<CompletionRead>(Err(e)),
+                                None,
+                                NegativeReplyFindings::default(),
+                            ),
+                            Ok(reply) => {
+                                let raw_neg = inspect_reply_negatives(&reply.text);
+                                let err_cat = if !reply.tool_calls.is_empty() {
+                                    Some(FormatErrorCategory::UnexpectedToolCalls)
+                                } else {
+                                    match extract_completion_json(&reply.text) {
+                                        CompletionJson::Object(_) => {
+                                            Some(FormatErrorCategory::SchemaMismatch)
+                                        }
+                                        CompletionJson::Malformed
+                                        | CompletionJson::NonJsonProse => {
+                                            Some(FormatErrorCategory::MalformedJson)
+                                        }
+                                    }
+                                };
+                                let parsed = read_reply::<CompletionRead>(Ok(reply));
+                                (parsed, err_cat, raw_neg)
                             }
-                            Err(cause)
-                                if cause == "Tamma's completion check reply could not be read." =>
-                            {
-                                Some(format!(
-                                    "Previous reply could not be parsed as valid JSON. Return only JSON whose `sources` array has exactly {} non-empty inner arrays.",
-                                    asked.len(),
-                                ))
-                            }
-                            _ => None,
                         };
-                        match retry_note {
-                            Some(note) => {
+                        if let Ok(a) = &first {
+                            first_negatives
+                                .merge(inspect_parsed_negatives(&a.sources, a.tasks.as_deref()));
+                        }
+                        let retry_plan: Option<(FormatErrorCategory, Option<usize>, String)> =
+                            match &first {
+                                Ok(a) if a.sources.len() != asked.len() => Some((
+                                    FormatErrorCategory::SourceCountMismatch,
+                                    Some(a.sources.len()),
+                                    format!(
+                                        "Previous reply returned {} inner {} in `sources`, but input `sources` has {} entries. Do not merge sources into one list; return exactly {} non-empty inner arrays in 1-to-1 order.",
+                                        a.sources.len(),
+                                        if a.sources.len() == 1 { "list" } else { "lists" },
+                                        asked.len(),
+                                        asked.len(),
+                                    ),
+                                )),
+                                Ok(a)
+                                    if a.sources.iter().any(|g| {
+                                        g.is_empty()
+                                            || g.iter().any(|item| item.text.trim().is_empty())
+                                    }) =>
+                                {
+                                    Some((
+                                        FormatErrorCategory::EmptySourceGroup,
+                                        Some(a.sources.len()),
+                                        format!(
+                                            "Previous reply left an inner array in `sources` empty or blank. Return exactly {} non-empty inner arrays with non-empty item text.",
+                                            asked.len(),
+                                        ),
+                                    ))
+                                }
+                                Err(cause)
+                                    if cause
+                                        == "Tamma's completion check reply could not be read." =>
+                                {
+                                    let cat = first_err_category
+                                        .unwrap_or(FormatErrorCategory::MalformedJson);
+                                    let note = match cat {
+                                        FormatErrorCategory::UnexpectedToolCalls => format!(
+                                            "Do not call tools. Return only a single JSON object whose `sources` array has exactly {} non-empty inner arrays.",
+                                            asked.len(),
+                                        ),
+                                        FormatErrorCategory::SchemaMismatch => format!(
+                                            "Previous JSON did not match the required schema (including `landing_goal` and `sources`). Return only JSON whose `sources` array has exactly {} non-empty inner arrays.",
+                                            asked.len(),
+                                        ),
+                                        _ => format!(
+                                            "Previous reply could not be parsed as valid JSON. Return only JSON whose `sources` array has exactly {} non-empty inner arrays.",
+                                            asked.len(),
+                                        ),
+                                    };
+                                    Some((cat, None, note))
+                                }
+                                _ => None,
+                            };
+                        // Never retry when the first reply contained any identifiable negative
+                        // finding (`done: false` item or `false` plan task): fail closed and
+                        // preserve those findings so a retry cannot erase them.
+                        match retry_plan {
+                            Some((category, got_sources, note)) if !first_negatives.any() => {
+                                record_format_retry_event(
+                                    self,
+                                    &wf.workflow_id,
+                                    project_id_of(wf),
+                                    wf.generation,
+                                    "after_merge",
+                                    2,
+                                    category,
+                                    asked.len(),
+                                    got_sources,
+                                );
                                 let mut retry_req = completion_req.clone();
                                 retry_req.prompt = format_prompt_with_source_count(
                                     CODE_COMPLETION_PROMPT,
@@ -5590,7 +5943,10 @@ impl Workflows {
                                     Err(_) => first,
                                 }
                             }
-                            None => first,
+                            _ => {
+                                preserved_negatives = first_negatives;
+                                first
+                            }
                         }
                     }
                 };
@@ -5599,7 +5955,15 @@ impl Workflows {
                         if !plan_tasks.is_empty() {
                             tasks = Err(not_verified(&cause, &plan_tasks));
                         }
-                        ask = Err(not_verified(&cause, &asked));
+                        if !preserved_negatives.missing_items.is_empty() {
+                            items = preserved_negatives.to_items();
+                            ask = Err(format_negative_preserved_verdict(
+                                &preserved_negatives,
+                                &not_verified(&cause, &asked),
+                            ));
+                        } else {
+                            ask = Err(not_verified(&cause, &asked));
+                        }
                     }
                     Ok(a) => {
                         landed = match a.landing_goal.as_str() {
@@ -5677,8 +6041,20 @@ impl Workflows {
                                     )
                                 }
                             });
-                        items = judged_items;
-                        ask = judged_ask;
+                        if judged_items.is_empty() && !preserved_negatives.missing_items.is_empty()
+                        {
+                            items = preserved_negatives.to_items();
+                            let cause = judged_ask
+                                .err()
+                                .unwrap_or_else(|| not_verified("Reply shape mismatch.", &asked));
+                            ask = Err(format_negative_preserved_verdict(
+                                &preserved_negatives,
+                                &cause,
+                            ));
+                        } else {
+                            items = judged_items;
+                            ask = judged_ask;
+                        }
                     }
                 }
                 // Delivered work that says an asked item is not supported or out of scope
@@ -8269,5 +8645,552 @@ mod tests {
             1,
             "genuine done:false finding must not be retried"
         );
+    }
+
+    #[test]
+    fn premerge_ask_mixed_errors_preserve_negatives_and_retry_records_event() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        #[derive(Debug)]
+        struct QueuedChat {
+            replies: Mutex<VecDeque<ChatReply>>,
+            prompts: Mutex<Vec<String>>,
+        }
+        impl ChatModel for QueuedChat {
+            fn reply(&self, req: &ChatRequest) -> std::result::Result<ChatReply, PortError> {
+                self.prompts.lock().unwrap().push(req.prompt.clone());
+                self.replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or_else(|| PortError::fatal("exhausted"))
+            }
+        }
+        let mk_reply = |text: &str, tool_calls: Vec<crate::ports::ToolCall>| ChatReply {
+            text: text.into(),
+            tool_calls,
+            provider_instance_id: None,
+            output_tokens: 0,
+            models: Default::default(),
+        };
+
+        let r = reuse_repo();
+        let git = r.wf.cfg.ports.workspace.as_ref().unwrap().git();
+        let make_inputs = || AskInputs {
+            generation: 1,
+            repo: r.repo.clone(),
+            worktree_id: None,
+            parent: r.head.clone(),
+            head: r.other.clone(),
+            sources: vec![
+                "Asked item ASK-1: Add move endpoint".into(),
+                "Asked item ASK-2: Add move panel".into(),
+            ],
+            requirements: None,
+            ledger: None,
+            plan: json!([{"id": "T1", "title": "API"}, {"id": "T2", "title": "UI"}]),
+            replies: Value::Null,
+        };
+        let make_req = |wf_id: &str| ChatRequest {
+            message_id: wf_id.into(),
+            project_id: "p1".into(),
+            cwd: None,
+            approval_policy: Default::default(),
+            text: "Check before merge".into(),
+            prompt: String::new(),
+            allowed_tools: None,
+            workflow_id: Some(format!("{wf_id}:premerge-ask")),
+            run_id: Some(wf_id.into()),
+            model: None,
+            options: None,
+            strict_pin: false,
+        };
+        let all_true_retry = mk_reply(
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Add move endpoint","done":true}],[{"text":"Add move panel","done":true}]],"tasks":[true,true]}"#,
+            Vec::new(),
+        );
+
+        // Case 1: Pre-merge negative item + empty group must NOT retry into all-true.
+        let c1 = QueuedChat {
+            replies: Mutex::new(VecDeque::from([
+                mk_reply(
+                    r#"{"landing_goal":"local_merge","sources":[[{"text":"Move endpoint missing","done":false}],[]],"tasks":[true,true]}"#,
+                    Vec::new(),
+                ),
+                all_true_retry.clone(),
+            ])),
+            prompts: Mutex::new(Vec::new()),
+        };
+        let r1 = make_inputs()
+            .asked_before_merge(&r.wf, git, &c1, make_req("wf-pm-neg-empty"), true)
+            .expect("fail-closed read");
+        assert!(!r1.check.ok);
+        assert_eq!(r1.check.open, vec!["Move endpoint missing"]);
+        assert!(r1.reuse.is_none());
+        assert_eq!(
+            c1.prompts.lock().unwrap().len(),
+            1,
+            "must not retry when done:false present"
+        );
+
+        // Case 2: Pre-merge negative item alongside a stray tool call must NOT retry.
+        let c2 = QueuedChat {
+            replies: Mutex::new(VecDeque::from([
+                mk_reply(
+                    r#"{"landing_goal":"local_merge","sources":[[{"text":"Missing validation","done":false}],[{"text":"UI ok","done":true}]],"tasks":[true,true]}"#,
+                    vec![crate::ports::ToolCall {
+                        tool: "read_file".into(),
+                        args: json!({"path": "lib.rs"}),
+                    }],
+                ),
+                all_true_retry.clone(),
+            ])),
+            prompts: Mutex::new(Vec::new()),
+        };
+        let r2 = make_inputs()
+            .asked_before_merge(&r.wf, git, &c2, make_req("wf-pm-neg-tool"), true)
+            .expect("fail-closed read");
+        assert!(!r2.check.ok);
+        assert_eq!(r2.check.open, vec!["Missing validation"]);
+        assert!(r2.reuse.is_none());
+        assert_eq!(
+            c2.prompts.lock().unwrap().len(),
+            1,
+            "must not retry when stray tool call carries done:false"
+        );
+
+        // Case 3: Pre-merge tasks:[false,true] + empty source group must NOT retry.
+        let c3 = QueuedChat {
+            replies: Mutex::new(VecDeque::from([
+                mk_reply(
+                    r#"{"landing_goal":"local_merge","sources":[[{"text":"Add move endpoint","done":true}],[]],"tasks":[false,true]}"#,
+                    Vec::new(),
+                ),
+                all_true_retry.clone(),
+            ])),
+            prompts: Mutex::new(Vec::new()),
+        };
+        let r3 = make_inputs()
+            .asked_before_merge(&r.wf, git, &c3, make_req("wf-pm-neg-task"), true)
+            .expect("fail-closed read");
+        assert!(!r3.check.ok);
+        assert!(r3.reuse.is_none());
+        assert_eq!(
+            c3.prompts.lock().unwrap().len(),
+            1,
+            "must not retry when tasks contains false"
+        );
+
+        // Case 4 (P2): Pure structural mismatch (all done:true) retries once and emits
+        // WORKFLOW.COMPLETION.FORMAT_RETRIED with attempt + category and NO raw model output.
+        let captured_events: Arc<Mutex<Vec<crate::events::WorkflowEvent>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let sink_events = captured_events.clone();
+        let sink: crate::events::EventSink = Arc::new(move |e| {
+            sink_events.lock().unwrap().push(e.clone());
+            Ok(())
+        });
+        let ev_temp = tempfile::tempdir().unwrap();
+        let mut ev_cfg = crate::WorkflowsConfig::new(
+            ev_temp.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        ev_cfg.ports.workspace = r.wf.cfg.ports.workspace.clone();
+        let wf_with_sink = Workflows::open(ev_cfg, sink).unwrap();
+
+        let sentinel = "RAW_MODEL_SENTINEL_DO_NOT_LOG";
+        let c4 = QueuedChat {
+            replies: Mutex::new(VecDeque::from([
+                mk_reply(
+                    &json!({
+                        "landing_goal": "local_merge",
+                        "sources": [[{"text": sentinel, "done": true}]],
+                        "tasks": [true, true],
+                    })
+                    .to_string(),
+                    Vec::new(),
+                ),
+                all_true_retry,
+            ])),
+            prompts: Mutex::new(Vec::new()),
+        };
+        let r4 = make_inputs()
+            .asked_before_merge(&wf_with_sink, git, &c4, make_req("wf-pm-retry-ev"), true)
+            .expect("retry read");
+        assert!(r4.check.ok);
+        assert_eq!(c4.prompts.lock().unwrap().len(), 2);
+
+        let retry_events: Vec<Value> = captured_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_type == FORMAT_RETRY_EVENT)
+            .map(|e| e.payload.clone())
+            .collect();
+        assert_eq!(
+            retry_events.len(),
+            1,
+            "expected 1 retry event, got {retry_events:?}"
+        );
+        assert!(
+            !retry_events[0].to_string().contains(sentinel),
+            "retry event must not include raw model output"
+        );
+        assert_eq!(retry_events[0]["workflow_id"], "wf-pm-retry-ev");
+        assert_eq!(retry_events[0]["status"], "running");
+        assert_eq!(retry_events[0]["stage"], "before_merge");
+        assert_eq!(retry_events[0]["attempt"], 2);
+        assert_eq!(retry_events[0]["category"], "source_count_mismatch");
+        assert_eq!(retry_events[0]["expected_sources"], 2);
+        assert_eq!(retry_events[0]["got_sources"], 1);
+    }
+
+    #[test]
+    fn postmerge_completion_mixed_errors_preserve_negatives_and_retry_records_event() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        #[derive(Debug)]
+        struct QueuedChat {
+            replies: Mutex<VecDeque<ChatReply>>,
+            calls: Mutex<usize>,
+        }
+        impl ChatModel for QueuedChat {
+            fn reply(&self, _req: &ChatRequest) -> std::result::Result<ChatReply, PortError> {
+                *self.calls.lock().unwrap() += 1;
+                self.replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or_else(|| PortError::fatal("exhausted"))
+            }
+        }
+        let mk_reply = |text: &str, tool_calls: Vec<crate::ports::ToolCall>| ChatReply {
+            text: text.into(),
+            tool_calls,
+            provider_instance_id: None,
+            output_tokens: 0,
+            models: Default::default(),
+        };
+
+        let run_case = |wf_id: &str, replies: Vec<ChatReply>| {
+            let temp = tempfile::tempdir().unwrap();
+            let repo = temp.path().join("repo");
+            std::fs::create_dir(&repo).unwrap();
+            let workspace = Arc::new(
+                tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(
+                    temp.path().join("worktrees"),
+                ))
+                .unwrap(),
+            );
+            let git_run = |args: &[&str]| {
+                workspace
+                    .git()
+                    .cmd(&repo)
+                    .args(args.iter().copied())
+                    .run()
+                    .unwrap()
+                    .text()
+            };
+            let commit = |msg: &str| {
+                git_run(&[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "-m",
+                    msg,
+                ]);
+                git_run(&["rev-parse", "HEAD"])
+            };
+            git_run(&["init", "-q", "-b", "main"]);
+            std::fs::write(repo.join("lib.rs"), "pub fn a() {}\n").unwrap();
+            git_run(&["add", "lib.rs"]);
+            let base = commit("base");
+            std::fs::write(repo.join("lib.rs"), "pub fn a() {}\npub fn b() {}\n").unwrap();
+            git_run(&["add", "lib.rs"]);
+            let head = commit("change");
+
+            let chat = Arc::new(QueuedChat {
+                replies: Mutex::new(VecDeque::from(replies)),
+                calls: Mutex::new(0),
+            });
+            let mut config = crate::WorkflowsConfig::new(
+                temp.path().join("workflows"),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            );
+            config.ports.workspace = Some(workspace);
+            config.ports.chat = chat.clone();
+            let captured_events: Arc<Mutex<Vec<crate::events::WorkflowEvent>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let sink_events = captured_events.clone();
+            let sink: crate::events::EventSink = Arc::new(move |e| {
+                sink_events.lock().unwrap().push(e.clone());
+                Ok(())
+            });
+            let wf_svc = Workflows::open(config, sink).unwrap();
+
+            // Record a plan with 2 tasks and a second user source in completion_inputs so
+            // `sources.len() == 2` and `plan_tasks.len() == 2`.
+            let now = "2026-12-18T00:00:00.000Z";
+            wf_svc
+                .tx(|tx| {
+                    tx.execute(
+                        "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id, project_id, correlation_id, status, stage_index, generation, dry_run, params, graph, accepted, outputs, created_at, updated_at)
+                         VALUES (?1, 'adl.issue-to-pr', 1, 'ISSUE-1', 'proj', 'corr', 'running', 2, 1, 0, '{}', '[]', '[]', '{}', ?2, ?2)",
+                        params![wf_id, now],
+                    )?;
+                    record_input(tx, wf_id, "ask-2", "Also update docs", now)?;
+                    let plan_doc = json!({
+                        "envelopeVersion": 1,
+                        "documentId": format!("doc-{wf_id}"),
+                        "documentType": "plan",
+                        "lineageId": "lin-1",
+                        "revision": 1,
+                        "schemaVersion": 1,
+                        "workflowId": wf_id,
+                        "issueId": "ISSUE-1",
+                        "producer": {"role": "architect", "action": "plan"},
+                        "inputIds": [],
+                        "contentDigest": "sha256:plan",
+                        "createdAt": now,
+                        "body": {
+                            "tasks": [
+                                {"id": "T1", "title": "Implement API"},
+                                {"id": "T2", "title": "Update docs"}
+                            ]
+                        }
+                    });
+                    tx.execute(
+                        "INSERT INTO documents (document_id, lineage_id, revision, document_type, workflow_id, issue_id, correlation_id, state, content_digest, envelope, ord, created_at, updated_at)
+                         VALUES (?1, 'lin-1', 1, 'plan', ?2, 'ISSUE-1', 'corr', 'accepted', 'sha256:plan', ?3, 1, ?4, ?4)",
+                        params![format!("doc-{wf_id}"), wf_id, plan_doc.to_string(), now],
+                    )?;
+                    let review_doc = json!({
+                        "envelopeVersion": 1,
+                        "documentId": format!("rev-{wf_id}"),
+                        "documentType": "review",
+                        "lineageId": "lin-rev-1",
+                        "revision": 1,
+                        "schemaVersion": 1,
+                        "workflowId": wf_id,
+                        "issueId": "ISSUE-1",
+                        "producer": {"role": "reviewer", "action": "review"},
+                        "inputIds": [],
+                        "contentDigest": "sha256:rev",
+                        "createdAt": now,
+                        "body": {
+                            "subject": {"kind": "diff", "id": "diff-1"},
+                            "verdict": "approve",
+                            "summary": "Looks good",
+                            "issues": []
+                        }
+                    });
+                    tx.execute(
+                        "INSERT INTO documents (document_id, lineage_id, revision, document_type, workflow_id, issue_id, correlation_id, state, content_digest, envelope, ord, created_at, updated_at)
+                         VALUES (?1, 'lin-rev-1', 1, 'review', ?2, 'ISSUE-1', 'corr', 'accepted', 'sha256:rev', ?3, 2, ?4, ?4)",
+                        params![format!("rev-{wf_id}"), wf_id, review_doc.to_string(), now],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+
+            let mut outputs = serde_json::Map::new();
+            outputs.insert(
+                "implement".into(),
+                json!({
+                    "head": head,
+                    "base_oid": base,
+                    "base_branch": "refs/heads/main",
+                }),
+            );
+            outputs.insert(
+                "merge".into(),
+                json!({
+                    "mode": "local",
+                    "merged": true,
+                    "head": head,
+                    "base": "main",
+                }),
+            );
+            let mut accepted = std::collections::BTreeMap::new();
+            accepted.insert("plan".into(), format!("doc-{wf_id}"));
+            let row = WorkflowRow {
+                workflow_id: wf_id.into(),
+                definition_id: "adl.issue-to-pr".into(),
+                definition_version: 1,
+                issue_id: "ISSUE-1".into(),
+                project_id: "proj".into(),
+                correlation_id: "corr".into(),
+                status: "running".into(),
+                stage_index: 2,
+                generation: 1,
+                dry_run: false,
+                params: json!({
+                    "repo_path": repo.to_string_lossy(),
+                    "brief": "Implement API",
+                    "test_command": ["true"],
+                }),
+                outputs,
+                accepted,
+                graph: vec![
+                    crate::engine::StageDef::Implement {
+                        stage_id: "implement".into(),
+                        plan_stage: "plan".into(),
+                        test_spec_stage: "test_spec".into(),
+                    },
+                    crate::engine::StageDef::Effect {
+                        stage_id: "merge".into(),
+                        action_key: "effect:forge.pr.merge".into(),
+                    },
+                ],
+                escalation: None,
+                occurrence_id: None,
+                created_at: now.into(),
+                updated_at: now.into(),
+            };
+
+            let assessment = wf_svc.completion(&row).unwrap();
+            let calls = *chat.calls.lock().unwrap();
+            let retry_events: Vec<Value> = captured_events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.event_type == FORMAT_RETRY_EVENT)
+                .map(|e| e.payload.clone())
+                .collect();
+            (assessment, calls, retry_events)
+        };
+
+        let all_true_retry = mk_reply(
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Implement API","done":true}],[{"text":"Update docs","done":true}]],"tasks":[true,true]}"#,
+            Vec::new(),
+        );
+        let check_by_id = |a: &CompletionAssessment, id: &str| -> Check {
+            a.checks.iter().find(|c| c.id == id).unwrap().clone()
+        };
+
+        // 1. Post-merge negative item + extra empty group -> no retry, ask_completed fails preserving item.
+        let (a1, calls1, ev1) = run_case(
+            "wf-post-neg-empty",
+            vec![
+                mk_reply(
+                    r#"{"landing_goal":"local_merge","sources":[[{"text":"Missing API check","done":false}],[]],"tasks":[true,true]}"#,
+                    Vec::new(),
+                ),
+                all_true_retry.clone(),
+            ],
+        );
+        assert_eq!(
+            calls1, 1,
+            "must not retry when done:false present with empty group"
+        );
+        assert!(ev1.is_empty());
+        let ask1 = check_by_id(&a1, "ask_completed");
+        assert!(!ask1.ok);
+        assert_eq!(ask1.open, vec!["Missing API check"]);
+
+        // 2. Post-merge negative item with missing landing_goal -> no retry, ask_completed fails preserving item.
+        let (a2, calls2, ev2) = run_case(
+            "wf-post-neg-no-goal",
+            vec![
+                mk_reply(
+                    r#"{"sources":[[{"text":"Missing header fix","done":false}],[{"text":"Docs ok","done":true}]],"tasks":[true,true]}"#,
+                    Vec::new(),
+                ),
+                all_true_retry.clone(),
+            ],
+        );
+        assert_eq!(
+            calls2, 1,
+            "must not retry when done:false present with missing landing_goal"
+        );
+        assert!(ev2.is_empty());
+        let ask2 = check_by_id(&a2, "ask_completed");
+        assert!(!ask2.ok);
+        assert_eq!(ask2.open, vec!["Missing header fix"]);
+
+        // 3. Post-merge negative item alongside stray tool call -> no retry, ask_completed fails preserving item.
+        let (a3, calls3, ev3) = run_case(
+            "wf-post-neg-tool",
+            vec![
+                mk_reply(
+                    r#"{"landing_goal":"local_merge","sources":[[{"text":"Missing edge case","done":false}],[{"text":"Docs ok","done":true}]],"tasks":[true,true]}"#,
+                    vec![crate::ports::ToolCall {
+                        tool: "git_diff".into(),
+                        args: json!({}),
+                    }],
+                ),
+                all_true_retry.clone(),
+            ],
+        );
+        assert_eq!(
+            calls3, 1,
+            "must not retry when done:false present with stray tool call"
+        );
+        assert!(ev3.is_empty());
+        let ask3 = check_by_id(&a3, "ask_completed");
+        assert!(!ask3.ok);
+        assert_eq!(ask3.open, vec!["Missing edge case"]);
+
+        // 4. Post-merge tasks:[false,true] with empty source group -> no retry, tasks AND ask_completed fail.
+        let (a4, calls4, ev4) = run_case(
+            "wf-post-neg-task",
+            vec![
+                mk_reply(
+                    r#"{"landing_goal":"local_merge","sources":[[{"text":"API ok","done":true}],[]],"tasks":[false,true]}"#,
+                    Vec::new(),
+                ),
+                all_true_retry.clone(),
+            ],
+        );
+        assert_eq!(calls4, 1, "must not retry when tasks contains false");
+        assert!(ev4.is_empty());
+        let tasks4 = check_by_id(&a4, "tasks");
+        let ask4 = check_by_id(&a4, "ask_completed");
+        assert!(!tasks4.ok, "negative plan task must fail `tasks` check");
+        assert!(tasks4.open.iter().any(|t| t.contains("Implement API")));
+        assert!(!ask4.ok);
+
+        // 5. Pure structural slip (all done:true, collapsed to 1 group) -> retries once, passes,
+        //    and records WORKFLOW.COMPLETION.FORMAT_RETRIED with attempt + category and no raw text.
+        let sentinel = "POSTMERGE_RAW_SENTINEL_SECRET";
+        let (a5, calls5, ev5) = run_case(
+            "wf-post-retry-ok",
+            vec![
+                mk_reply(
+                    &json!({
+                        "landing_goal": "local_merge",
+                        "sources": [[{"text": sentinel, "done": true}]],
+                        "tasks": [true, true],
+                    })
+                    .to_string(),
+                    Vec::new(),
+                ),
+                all_true_retry,
+            ],
+        );
+        assert_eq!(
+            calls5, 2,
+            "pure structural mismatch with all done:true must retry once"
+        );
+        assert!(check_by_id(&a5, "ask_completed").ok);
+        assert!(check_by_id(&a5, "tasks").ok);
+        assert_eq!(ev5.len(), 1);
+        assert!(
+            !ev5[0].to_string().contains(sentinel),
+            "retry event must omit raw model output"
+        );
+        assert_eq!(ev5[0]["workflow_id"], "wf-post-retry-ok");
+        assert_eq!(ev5[0]["stage"], "after_merge");
+        assert_eq!(ev5[0]["attempt"], 2);
+        assert_eq!(ev5[0]["category"], "source_count_mismatch");
+        assert_eq!(ev5[0]["expected_sources"], 2);
+        assert_eq!(ev5[0]["got_sources"], 1);
     }
 }
