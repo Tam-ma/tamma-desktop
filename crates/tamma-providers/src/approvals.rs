@@ -4747,13 +4747,74 @@ fn build_git_preflight_command(
     Some(cmd)
 }
 
+/// Time budget for one read-only git probe on the approval / warm-up path.
+const GIT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Maximum stdout bytes captured from a read-only git probe (fail closed if exceeded).
+const GIT_PROBE_STDOUT_MAX: usize = 8 * 1024 * 1024;
+
+/// Runs `cmd` with a hard wall-clock bound, killing and reaping the child on timeout so a
+/// stalled probe (for example, macOS TCC pausing `getcwd()` on a removable volume or a hung
+/// network mount) can never deadlock a chat/turn thread or leak an orphan process.
+fn run_cmd_bounded(
+    cmd: &mut tamma_core::process::Cmd,
+    codes: &[i32],
+    timeout: std::time::Duration,
+) -> Option<(i32, Vec<u8>)> {
+    use std::io::Read as _;
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn_retrying().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = (&mut stdout)
+            .take((GIT_PROBE_STDOUT_MAX as u64).saturating_add(1))
+            .read_to_end(&mut buf);
+        let _ = tx.send(res.map(|_| buf));
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let mut poll = std::time::Duration::from_millis(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    tracing::warn!(
+                        timeout_ms = timeout.as_millis() as u64,
+                        "git approval probe timed out; killing child"
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(poll.min(deadline - now));
+                poll = (poll * 2).min(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let out = match rx.recv_timeout(remaining.max(std::time::Duration::from_millis(200))) {
+        Ok(Ok(bytes)) if bytes.len() <= GIT_PROBE_STDOUT_MAX => bytes,
+        _ => return None,
+    };
+    let code = status.code()?;
+    codes.contains(&code).then_some((code, out))
+}
+
 /// Runs a strictly read-only preflight `git` probe in `cwd` with scrubbed `GIT_*` override env
 /// vars, `GIT_OPTIONAL_LOCKS=0`, and `GIT_TERMINAL_PROMPT=0`.
 fn git_preflight_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)> {
     let mut cmd = build_git_preflight_command(cwd, args, std::env::vars())?;
-    let out = cmd.output_retrying().ok()?;
-    let code = out.status.code()?;
-    codes.contains(&code).then_some((code, out.stdout))
+    run_cmd_bounded(&mut cmd, codes, GIT_PROBE_TIMEOUT)
 }
 
 /// Returns `-c filter.<name>.(clean|process|smudge)=` and `-c filter.<name>.required=false`
@@ -4793,12 +4854,8 @@ fn git_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)
     let env: Vec<(String, String)> = std::env::vars().collect();
     let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
     let mut cmd = crate::detect::build_command_no_window("git", &args, &env).ok()?;
-    cmd.current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let out = cmd.output_retrying().ok()?;
-    let code = out.status.code()?;
-    codes.contains(&code).then_some((code, out.stdout))
+    cmd.current_dir(cwd);
+    run_cmd_bounded(&mut cmd, codes, GIT_PROBE_TIMEOUT)
 }
 
 /// Whether every setting git in `cwd` sees (system, global, local, worktree, the files they
@@ -11775,5 +11832,20 @@ mod ask_reasons {
                 "{command}: {traits:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_git_probe_times_out_and_kills_stalled_child() {
+        let started = std::time::Instant::now();
+        let mut cmd = tamma_core::process::Cmd::new("/bin/sleep");
+        cmd.arg("30");
+        let res = run_cmd_bounded(&mut cmd, &[0], std::time::Duration::from_millis(120));
+        assert!(res.is_none(), "stalled probe must fail closed with None");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "bounded probe must return promptly after timeout, took {:?}",
+            started.elapsed()
+        );
     }
 }

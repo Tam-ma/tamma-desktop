@@ -237,6 +237,22 @@ struct ConfigPaths {
     global: Vec<PathBuf>,
 }
 
+/// A neutral non-repository directory for reading system/global git config paths.
+///
+/// On Unix, `/` avoids `std::env::temp_dir()` (`TMPDIR`) pointing at a macOS removable or
+/// TCC-protected volume (where `git`'s startup `getcwd()` pauses indefinitely in the kernel
+/// waiting for TCC permission) or inside a repository.
+fn neutral_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from("/")
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir()
+    }
+}
+
 fn config_paths(env: u64) -> Option<ConfigPaths> {
     type Known = Mutex<Option<(u64, Option<ConfigPaths>)>>;
     static KNOWN: std::sync::OnceLock<Known> = std::sync::OnceLock::new();
@@ -250,8 +266,8 @@ fn config_paths(env: u64) -> Option<ConfigPaths> {
             return paths.clone();
         }
     }
+    let dir = neutral_dir();
     let var = |name: &str| -> Option<Vec<PathBuf>> {
-        let dir = std::env::temp_dir();
         let (_, out) = super::git_output(&dir, &["var", name], &[0])?;
         let text = String::from_utf8(out).ok()?;
         Some(
@@ -274,7 +290,7 @@ fn config_paths(env: u64) -> Option<ConfigPaths> {
         // Every file outside a repository that git lists a setting from: its built-in one, or
         // one the system or global files include (read here from those).
         let (_, listing) = super::git_output(
-            &std::env::temp_dir(),
+            &dir,
             &[
                 "config",
                 "--show-origin",
@@ -1420,5 +1436,12 @@ mod tests {
             super::super::git_programs(&inner).diff,
             "the outer repository"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn neutral_dir_on_unix_is_root_not_tmpdir() {
+        assert_eq!(neutral_dir(), PathBuf::from("/"));
+        assert_ne!(neutral_dir(), std::env::temp_dir());
     }
 }
