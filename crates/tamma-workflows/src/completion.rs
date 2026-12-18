@@ -1937,6 +1937,12 @@ const CODE_COMPLETION_PROMPT: &str = concat!(
     "Do not fail an earlier answer as a conflicting duplicate of an approved choice. ",
     "Mark an item false only when a real requested capability, behavior, bug fix or ",
     "explicit requirement is missing, broken or unverified locally in the landed result. ",
+    "For any asked browser/UI flow, inspect the actual frontend event handlers, select/input ",
+    "option values, dependent-control state resets (such as changing a room, date, or category ",
+    "after choosing a value), request payloads, and post-action UI reloads in the diff (and ",
+    "`screen_check` when present); do not assume a static string/regex test over HTML/JS or an ",
+    "unexercised form works, and mark the item `done:false` if a primary UI flow would drop or ",
+    "reset user input, post unchanged/wrong values, or fail to update the rendered UI. ",
     "If an asked item cannot be verified on this machine because it requires an outside client, ",
     "physical device, external account/service, or production environment (for example, checking ",
     "how a real third-party calendar or mail app behaves on refresh), and the code and local tests ",
@@ -1980,6 +1986,12 @@ const PREMERGE_ASK_PROMPT: &str = concat!(
     "Mark an item false only when a real requested capability, behavior, bug fix or explicit ",
     "requirement is missing or broken in the change, including existing behavior the request ",
     "says must keep working that the change breaks. ",
+    "For any asked browser/UI flow, trace the actual frontend event handlers, select/input ",
+    "option values, dependent-control state resets (such as changing a room, date, or category ",
+    "after choosing a value), request payloads, and post-action UI reloads in `change_diff`; ",
+    "do not treat static string/regex tests over HTML/JS source as proof that the UI flow works, ",
+    "and mark the item `done:false` if a primary UI flow would drop or reset user input, post ",
+    "unchanged/wrong values, or fail to update the rendered UI. ",
     "Read the person's rules the way they mean them, not to the letter: judge each item by ",
     "the evident intent of the request. Never mark an item false on a literal edge-case reading ",
     "that contradicts that intent. For example, a rule about a header row \"whose non-blank ",
@@ -3464,6 +3476,13 @@ impl Workflows {
         });
         let mut checks = vec![Check::new(DoneGate::TestsOnHead, tests)];
         checks.extend(outcome.completion_checks());
+        if let Some(blocker) = crate::visual_verify::completion_blocker(wf) {
+            let reason = blocker["reason"]
+                .as_str()
+                .unwrap_or("App screen checks found blocking problems.")
+                .to_owned();
+            checks.push(Check::new(DoneGate::VisualVerify, Err(reason)));
+        }
         let mut local = outcome.evidence;
         local["revision"] = json!(head);
         local["stage"] = json!("before_merge");
@@ -7976,6 +7995,94 @@ mod tests {
             )
             .is_err(),
             "direct Item deserialization must reject duplicate `cannot_check_here`"
+        );
+    }
+
+    #[test]
+    fn completion_prompts_and_premerge_check_enforce_ui_flow_verification() {
+        assert!(
+            CODE_COMPLETION_PROMPT.contains("dependent-control state resets")
+                && CODE_COMPLETION_PROMPT.contains("static string/regex test"),
+            "CODE_COMPLETION_PROMPT must require inspecting UI flow logic"
+        );
+        assert!(
+            PREMERGE_ASK_PROMPT.contains("dependent-control state resets")
+                && PREMERGE_ASK_PROMPT.contains("static string/regex tests"),
+            "PREMERGE_ASK_PROMPT must require tracing UI flow logic before merge"
+        );
+
+        // Pre-merge check must surface an unaccepted blocking visual_verify finding BEFORE merge.
+        let r = reuse_repo();
+        let git = r.wf.cfg.ports.workspace.as_ref().unwrap().git();
+        let base = git.head(&r.repo).unwrap().unwrap();
+        std::fs::write(r.repo.join("app.js"), "console.log('broken ui');\n").unwrap();
+        git.cmd(&r.repo).args(["add", "-A"]).run().unwrap();
+        git.cmd(&r.repo)
+            .args(["commit", "-m", "ui change"])
+            .run()
+            .unwrap();
+        let head = git.head(&r.repo).unwrap().unwrap();
+
+        let mut outputs = serde_json::Map::new();
+        outputs.insert(
+            "visual_verify".into(),
+            json!({
+                "passed": false,
+                "skipped": false,
+                "blocks_completion": true,
+                "executor": "tamma",
+                "findings": [
+                    {
+                        "id": "vf-1",
+                        "check": "interactions",
+                        "severity": "blocking",
+                        "message": "[flow] Move to time resets when room changes; booking stayed at old time.",
+                        "accepted": false
+                    }
+                ]
+            }),
+        );
+        let wf = WorkflowRow {
+            workflow_id: "wf-premerge-vv".into(),
+            definition_id: "adl.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "ISSUE-1".into(),
+            project_id: "proj".into(),
+            correlation_id: "corr".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: json!({
+                "repo_path": r.repo.to_string_lossy(),
+                "test_command": ["true"],
+                "confirmed_commands": [["true"]],
+            }),
+            outputs,
+            accepted: Default::default(),
+            graph: Vec::new(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: "2026-12-18T00:00:00Z".into(),
+            updated_at: "2026-12-18T00:00:00Z".into(),
+        };
+        let impl_out = json!({"head": head, "base_oid": base});
+        let pre =
+            r.wf.premerge_check_for(&wf, &impl_out)
+                .unwrap()
+                .expect("premerge check");
+        let vv_check = pre
+            .checks
+            .iter()
+            .find(|c| c.id == "visual_verify")
+            .expect("premerge check must include visual_verify blocker");
+        assert!(!vv_check.ok);
+        assert!(
+            vv_check
+                .reason
+                .as_deref()
+                .is_some_and(|m| m.contains("Move to time resets")),
+            "{vv_check:?}"
         );
     }
 }
