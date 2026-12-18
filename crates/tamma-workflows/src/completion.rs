@@ -4891,19 +4891,37 @@ struct ExpandedBuildFile {
     unresolved: bool,
 }
 
-/// True when a Makefile intermediate target looks like a compiled object or library archive
-/// (e.g. `build/app.o`, `build/libapp.a`, `libfoo.so`, `libfoo.dylib`, `app.obj`).
-fn is_lib_or_obj_target(target_name: &str) -> bool {
+/// True when a Makefile intermediate target's basename indicates check, test, or lint code
+/// (e.g. `build/libcheck.a`, `build/check_rules.o`, `build/liblint.a`).
+fn target_is_check_test_or_lint(target_name: &str) -> bool {
     let base = target_name
         .rsplit('/')
         .next()
         .unwrap_or(target_name)
         .to_ascii_lowercase();
-    base.ends_with(".o")
-        || base.ends_with(".obj")
-        || base.ends_with(".lo")
-        || base.ends_with(".bc")
-        || base.ends_with(".a")
+    base.contains("check") || base.contains("test") || base.contains("lint")
+}
+
+/// True when a Makefile intermediate target looks like a compiled object file
+/// (e.g. `build/app.o`, `app.obj`, `app.lo`, `app.bc`).
+fn is_obj_target(target_name: &str) -> bool {
+    let base = target_name
+        .rsplit('/')
+        .next()
+        .unwrap_or(target_name)
+        .to_ascii_lowercase();
+    base.ends_with(".o") || base.ends_with(".obj") || base.ends_with(".lo") || base.ends_with(".bc")
+}
+
+/// True when a Makefile intermediate target looks like a library archive or shared library
+/// (e.g. `build/libapp.a`, `libfoo.so`, `libfoo.dylib`, `app.dll`, `app.lib`).
+fn is_lib_target(target_name: &str) -> bool {
+    let base = target_name
+        .rsplit('/')
+        .next()
+        .unwrap_or(target_name)
+        .to_ascii_lowercase();
+    base.ends_with(".a")
         || base.ends_with(".la")
         || base.ends_with(".so")
         || base.ends_with(".dylib")
@@ -5249,10 +5267,12 @@ fn expand_makefile_or_justfile_targets(
                 let is_conditional = before_eq.ends_with('?');
                 let is_append = before_eq.ends_with('+');
                 let mut lhs_raw = before_eq.trim_end_matches([':', '?', '+']).trim();
+                let mut is_override = false;
                 loop {
                     if let Some(rest) = lhs_raw.strip_prefix("export ") {
                         lhs_raw = rest.trim_start();
                     } else if let Some(rest) = lhs_raw.strip_prefix("override ") {
+                        is_override = true;
                         lhs_raw = rest.trim_start();
                     } else if let Some(rest) = lhs_raw.strip_prefix("private ") {
                         lhs_raw = rest.trim_start();
@@ -5263,12 +5283,21 @@ fn expand_makefile_or_justfile_targets(
                 let lhs = lhs_raw.trim();
                 let rhs = prereqs_no_comment[eq_pos + 1..].trim();
                 if !lhs.is_empty() && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                    let val =
-                        if !is_append && !is_conditional && !rhs.is_empty() && !rhs.contains('$') {
-                            Some(rhs.to_owned())
-                        } else {
-                            None
-                        };
+                    if is_override && cli_overrides.contains_key(lhs) {
+                        // Target-specific `override` beats CLI assignment: mark unknown so we do
+                        // not substitute a stale CLI value.
+                        cli_overrides.insert(lhs.to_owned(), None);
+                    }
+                    let val = if !is_override
+                        && !is_append
+                        && !is_conditional
+                        && !rhs.is_empty()
+                        && !rhs.contains('$')
+                    {
+                        Some(rhs.to_owned())
+                    } else {
+                        None
+                    };
                     for name in &target_names {
                         target_vars
                             .entry(name.clone())
@@ -5348,14 +5377,15 @@ fn expand_makefile_or_justfile_targets(
         let Some(norm) = normalize_repo_rel(&recipe_cwd, t) else {
             continue;
         };
-        // Track `(file_path -> only_via_lib_or_obj)`: a file reached via ANY route without a
-        // lib/obj intermediate target (such as a direct prerequisite at depth 0) gets `false`.
+        // Track `(file_path -> only_via_lib_or_obj)`: a file reached via ANY route without an
+        // app lib/obj intermediate target (direct prereq at depth 0, or via a check/test/lint
+        // library/object such as `build/libcheck.a <- build/rules.o <- src/rules.c`) gets `false`.
         let mut file_prereqs = std::collections::BTreeMap::<String, bool>::new();
-        let mut seen_t = std::collections::HashSet::<(&str, bool)>::new();
-        let mut q = std::collections::VecDeque::<(&str, usize, bool)>::new();
-        q.push_back((t.as_str(), 0usize, false));
-        while let Some((cur_t, depth, via_lib_or_obj)) = q.pop_front() {
-            if depth >= 8 || !seen_t.insert((cur_t, via_lib_or_obj)) {
+        let mut seen_t = std::collections::HashSet::<(&str, bool, bool)>::new();
+        let mut q = std::collections::VecDeque::<(&str, usize, bool, bool)>::new();
+        q.push_back((t.as_str(), 0usize, false, false));
+        while let Some((cur_t, depth, via_lib_or_obj, under_check_target)) = q.pop_front() {
+            if depth >= 8 || !seen_t.insert((cur_t, via_lib_or_obj, under_check_target)) {
                 continue;
             }
             let Some((prereqs, _)) = targets.get(cur_t) else {
@@ -5371,9 +5401,20 @@ fn expand_makefile_or_justfile_targets(
                     }
                 }
                 if targets.contains_key(p) {
-                    let next_via = via_lib_or_obj || is_lib_or_obj_target(p);
-                    if !seen_t.contains(&(p.as_str(), next_via)) {
-                        q.push_back((p.as_str(), depth + 1, next_via));
+                    let (next_via, next_under_check) = if target_is_check_test_or_lint(p) {
+                        // A check/test/lint lib/obj (e.g. `build/libcheck.a`) does not mark
+                        // downstream objects as app code.
+                        (via_lib_or_obj, true)
+                    } else if under_check_target && is_obj_target(p) {
+                        // Object files compiled into a check/test/lint library stay pinned.
+                        (via_lib_or_obj, true)
+                    } else if is_lib_target(p) || is_obj_target(p) {
+                        (true, false)
+                    } else {
+                        (via_lib_or_obj, under_check_target)
+                    };
+                    if !seen_t.contains(&(p.as_str(), next_via, next_under_check)) {
+                        q.push_back((p.as_str(), depth + 1, next_via, next_under_check));
                     }
                 }
             }
@@ -18035,6 +18076,35 @@ mod rr889_probes {
             ),
             "CLI override `DIR=web` must beat target-specific `check: DIR = packages/other`"
         );
+
+        // 6. Target-specific `override` beats CLI assignment (`DIR = other` /
+        //    `check: override DIR = web` / `make check DIR=other`): marks DIR unknown so editing
+        //    `web/check.js` asks again.
+        let target_override = [
+            (
+                "Makefile",
+                "DIR = other\ncheck: override DIR = web\ncheck:\n\tcd $(DIR) && node check.js\n",
+            ),
+            ("other/check.js", "process.exit(0);\n"),
+            ("web/check.js", "process.exit(0);\n"),
+            ("src/app.js", "export const x = 1;\n"),
+        ];
+        assert!(
+            !carried(
+                &target_override,
+                &["make", "check", "DIR=other"],
+                &[("web/check.js", "process.exit(1);\n")]
+            ),
+            "target-specific `override DIR = web` with CLI `DIR=other` must mark DIR unknown and re-ask on web/check.js"
+        );
+        assert!(
+            carried(
+                &target_override,
+                &["make", "check", "DIR=other"],
+                &[("src/app.js", "export const x = 2;\n")]
+            ),
+            "target-specific `override DIR = web` must still carry ordinary src/ edit"
+        );
     }
 
     // Follow-up 2: Built checker binary linking app code through library/object targets must NOT
@@ -18112,6 +18182,40 @@ mod rr889_probes {
                 &[("src/entry.c", "int main(void){return 1;}\n")]
             ),
             "direct src/entry.c prerequisite of bin/checker must stay pinned"
+        );
+
+        // Checker library named with `check`/`test`/`lint` (`build/libcheck.a` <- `build/rules.o`
+        // <- `src/rules.c`) must NOT treat its object prerequisites as app code: editing
+        // `src/rules.c` must ask again, while `build/libapp.a` <- `build/app.o` <- `src/app.c`
+        // still carries forward.
+        let check_lib = [
+            (
+                "Makefile",
+                "test: bin/checker\n\t./bin/checker\n\
+                 bin/checker: build/libcheck.a build/libapp.a\n\tcc -o $@ $^\n\
+                 build/libcheck.a: build/rules.o\n\tar rcs $@ $^\n\
+                 build/rules.o: src/rules.c\n\tcc -c -o $@ $<\n\
+                 build/libapp.a: build/app.o\n\tar rcs $@ $^\n\
+                 build/app.o: src/app.c\n\tcc -c -o $@ $<\n",
+            ),
+            ("src/rules.c", "int check_rule(void){return 0;}\n"),
+            ("src/app.c", "int app(void){return 1;}\n"),
+        ];
+        assert!(
+            !carried(
+                &check_lib,
+                &["make", "test"],
+                &[("src/rules.c", "int check_rule(void){return 1;}\n")]
+            ),
+            "src/rules.c reached via build/libcheck.a <- build/rules.o must stay pinned"
+        );
+        assert!(
+            carried(
+                &check_lib,
+                &["make", "test"],
+                &[("src/app.c", "int app(void){return 2;}\n")]
+            ),
+            "src/app.c reached via build/libapp.a <- build/app.o must still carry forward"
         );
     }
 }
