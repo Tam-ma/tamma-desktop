@@ -5363,3 +5363,70 @@ fn fake_broker_backend_only_project_with_dev_script_skips_instead_of_blocking() 
         assert_eq!(vv["blocks_completion"], false, "mode={mode}: {vv}");
     }
 }
+
+#[test]
+fn fake_broker_auto_detected_preview_fails_closed_when_fingerprint_cap_exceeded() {
+    // Regression for F2: when a monorepo exceeds the workspace-package safety cap (>512 packages),
+    // auto-detected preview scripts must fail closed: do NOT ask to start or spawn an
+    // incompletely bound command, skip cleanly with `preview_fingerprint_cap_exceeded`, and
+    // explain why while asking for an explicit `preview_command`.
+    let (h, repo) = Harness::new().with_git();
+    let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake.set_console(vec![]);
+    let rt = fake_native_runtime(&h.base.join("native-cap-exceeded"), fake);
+    let h = h.with_native(rt);
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+
+    // Populate >512 workspace packages in the repo so `pnpm -r dev` hits `MAX_WORKSPACE_PACKAGES`.
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"name":"huge-mono","workspaces":["packages/*"],"devDependencies":{"vite":"^5.0.0"},"scripts":{"dev":"pnpm -r dev"}}"#,
+    )
+    .unwrap();
+    std::fs::write(repo.join("index.html"), "<h1>Huge Monorepo</h1>").unwrap();
+    for i in 0..520 {
+        let pkg_dir = repo.join(format!("packages/p{i:03}"));
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            format!(r#"{{"name":"p{i:03}","scripts":{{"dev":"vite"}}}}"#),
+        )
+        .unwrap();
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "add huge workspace"]);
+
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/touch.txt", "ok\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "CAP-EXCEEDED-1",
+                "project_id": "huge-mono",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "visual_verify": "auto",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    let st = status(&wf, &id);
+    let vv = &st["outputs"]["visual_verify"];
+    assert_eq!(vv["skipped"], true, "expected skipped result: {vv}");
+    assert_eq!(
+        vv["skip_reason"], "preview_fingerprint_cap_exceeded",
+        "expected fail-closed cap skip_reason: {vv}"
+    );
+    assert_eq!(vv["blocks_completion"], false, "{vv}");
+    let summary = vv["summary"].as_str().unwrap_or("");
+    assert!(
+        summary.contains("preview_command") && summary.contains("512-package"),
+        "expected skip summary to explain cap and ask for explicit preview_command, got: {summary}"
+    );
+}

