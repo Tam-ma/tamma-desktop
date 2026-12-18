@@ -110,12 +110,40 @@ fn look(cwd: &Path, preflight: bool) -> Option<Arc<Vec<Entry>>> {
     Some(entries)
 }
 
-/// Asks git for the system and global file names once for this process's environment, off
-/// the approval path (a turn starting calls it).
+/// Asks git for the system and global file names once per environment on a background thread,
+/// off the synchronous turn-registration and approval paths (three probes could otherwise add
+/// up to 3 × `GIT_PROBE_TIMEOUT` on a slow/stalled host). If an approval runs before the
+/// background warm finishes, [`entries`] lazily calls [`config_paths`].
 pub(crate) fn warm() {
     let env = Env::current();
-    if env.supported {
-        let _ = config_paths(env.hash);
+    if !env.supported {
+        return;
+    }
+    static WARMED_ENV: std::sync::OnceLock<Mutex<Option<u64>>> = std::sync::OnceLock::new();
+    let slot = WARMED_ENV.get_or_init(Default::default);
+    {
+        let mut last = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *last == Some(env.hash) {
+            return;
+        }
+        *last = Some(env.hash);
+    }
+    let hash = env.hash;
+    if std::thread::Builder::new()
+        .name("git-config-warm".into())
+        .spawn(move || {
+            let _ = config_paths(hash);
+        })
+        .is_err()
+    {
+        let mut last = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *last == Some(hash) {
+            *last = None;
+        }
     }
 }
 

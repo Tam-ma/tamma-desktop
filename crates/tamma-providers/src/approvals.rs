@@ -4753,68 +4753,117 @@ const GIT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10
 /// Maximum stdout bytes captured from a read-only git probe (fail closed if exceeded).
 const GIT_PROBE_STDOUT_MAX: usize = 8 * 1024 * 1024;
 
-/// Runs `cmd` with a hard wall-clock bound, killing and reaping the child on timeout so a
-/// stalled probe (for example, macOS TCC pausing `getcwd()` on a removable volume or a hung
-/// network mount) can never deadlock a chat/turn thread or leak an orphan process.
+/// Runs `work` on a helper thread while strictly bounding the caller's wait to `timeout`.
+///
+/// On timeout the caller notifies the helper via `cancel_rx` and returns `None` immediately,
+/// without blocking on stalled process creation or uninterruptible child reaping.
+fn run_bounded_work<T: Send + 'static>(
+    timeout: std::time::Duration,
+    work: impl FnOnce(std::sync::mpsc::Receiver<()>) -> Option<T> + Send + 'static,
+) -> Option<T> {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::Builder::new()
+        .name("git-probe".into())
+        .spawn(move || {
+            let res = work(cancel_rx);
+            let _ = done_tx.send(res);
+        })
+        .ok()?;
+    match done_rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(_) => {
+            tracing::warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                "git approval probe timed out; cancelling helper"
+            );
+            let _ = cancel_tx.send(());
+            None
+        }
+    }
+}
+
+/// Runs `cmd` with a hard wall-clock bound on the caller's wait.
+///
+/// Process creation, stdout capture, waiting, and timeout kill/reap all run on a helper thread
+/// so a stalled launch or a child stuck in uninterruptible I/O (for example, macOS TCC pausing
+/// `getcwd()` on a removable volume or a hung network mount) can never deadlock a chat/turn
+/// thread past `timeout` or leak an orphan once the child becomes killable.
 fn run_cmd_bounded(
-    cmd: &mut tamma_core::process::Cmd,
+    mut cmd: tamma_core::process::Cmd,
     codes: &[i32],
     timeout: std::time::Duration,
 ) -> Option<(i32, Vec<u8>)> {
     use std::io::Read as _;
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    let mut child = cmd.spawn_retrying().ok()?;
-    let mut stdout = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = (&mut stdout)
-            .take((GIT_PROBE_STDOUT_MAX as u64).saturating_add(1))
-            .read_to_end(&mut buf);
-        let _ = tx.send(res.map(|_| buf));
-    });
-    let deadline = std::time::Instant::now() + timeout;
-    let mut poll = std::time::Duration::from_millis(5);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    tracing::warn!(
-                        timeout_ms = timeout.as_millis() as u64,
-                        "git approval probe timed out; killing child"
-                    );
+    let (code, out) = run_bounded_work(timeout, move |cancel_rx| {
+        let cancelled = || !matches!(cancel_rx.try_recv(), Err(TryRecvError::Empty));
+        if cancelled() {
+            return None;
+        }
+        let mut child = cmd.spawn_retrying().ok()?;
+        if cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        let mut stdout = child.stdout.take()?;
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        if std::thread::Builder::new()
+            .name("git-probe-stdout".into())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let res = (&mut stdout)
+                    .take((GIT_PROBE_STDOUT_MAX as u64).saturating_add(1))
+                    .read_to_end(&mut buf);
+                let _ = out_tx.send(res.map(|_| buf));
+            })
+            .is_err()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        let mut poll = std::time::Duration::from_millis(5);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    match cancel_rx.recv_timeout(poll) {
+                        Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return None;
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                    }
+                    poll = (poll * 2).min(std::time::Duration::from_millis(25));
+                }
+                Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
                     return None;
                 }
-                std::thread::sleep(poll.min(deadline - now));
-                poll = (poll * 2).min(std::time::Duration::from_millis(25));
             }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    };
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    let out = match rx.recv_timeout(remaining.max(std::time::Duration::from_millis(200))) {
-        Ok(Ok(bytes)) if bytes.len() <= GIT_PROBE_STDOUT_MAX => bytes,
-        _ => return None,
-    };
-    let code = status.code()?;
+        };
+        let out = match out_rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(Ok(bytes)) if bytes.len() <= GIT_PROBE_STDOUT_MAX => bytes,
+            _ => return None,
+        };
+        let code = status.code()?;
+        Some((code, out))
+    })?;
     codes.contains(&code).then_some((code, out))
 }
 
 /// Runs a strictly read-only preflight `git` probe in `cwd` with scrubbed `GIT_*` override env
 /// vars, `GIT_OPTIONAL_LOCKS=0`, and `GIT_TERMINAL_PROMPT=0`.
 fn git_preflight_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)> {
-    let mut cmd = build_git_preflight_command(cwd, args, std::env::vars())?;
-    run_cmd_bounded(&mut cmd, codes, GIT_PROBE_TIMEOUT)
+    let cmd = build_git_preflight_command(cwd, args, std::env::vars())?;
+    run_cmd_bounded(cmd, codes, GIT_PROBE_TIMEOUT)
 }
 
 /// Returns `-c filter.<name>.(clean|process|smudge)=` and `-c filter.<name>.required=false`
@@ -4849,13 +4898,28 @@ fn configured_filter_disable_args(cwd: &Path) -> Option<Vec<String>> {
     Some(disable)
 }
 
+#[cfg(test)]
+type GitOutputHook = Box<dyn Fn(&Path, &[&str], &[i32]) -> Option<Option<(i32, Vec<u8>)>>>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_GIT_OUTPUT_OVERRIDE: std::cell::RefCell<Option<GitOutputHook>> =
+        std::cell::RefCell::new(None);
+}
+
 /// Runs git in `cwd` with Tamma's environment; its output when it exits with one of `codes`.
 fn git_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)> {
+    #[cfg(test)]
+    if let Some(res) = TEST_GIT_OUTPUT_OVERRIDE
+        .with(|hook| hook.borrow().as_ref().and_then(|f| f(cwd, args, codes)))
+    {
+        return res;
+    }
     let env: Vec<(String, String)> = std::env::vars().collect();
     let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
     let mut cmd = crate::detect::build_command_no_window("git", &args, &env).ok()?;
     cmd.current_dir(cwd);
-    run_cmd_bounded(&mut cmd, codes, GIT_PROBE_TIMEOUT)
+    run_cmd_bounded(cmd, codes, GIT_PROBE_TIMEOUT)
 }
 
 /// Whether every setting git in `cwd` sees (system, global, local, worktree, the files they
@@ -5055,6 +5119,16 @@ fn names_program(key: &str, value: &str) -> bool {
 /// Most entries walked looking for `.gitattributes` files.
 const MAX_ATTRIBUTE_WALK: usize = 50_000;
 
+/// Result of asking `git` for a single attributes file path.
+///
+/// Kept distinct from `Option<PathBuf>` so a timed-out or failed probe (`Failed`) can never be
+/// mistaken for a successful lookup that found no configured path (`Unset`).
+enum AttrPathLookup {
+    Found(PathBuf),
+    Unset,
+    Failed,
+}
+
 /// Whether any attributes git reads in `cwd` names one of `filters` (`filter=<name>`, also in
 /// a macro): the `.gitattributes` files of the work tree, tracked `.gitattributes` blobs in the
 /// index (for Git's index fallback when removed from the worktree), the repository's
@@ -5071,37 +5145,60 @@ fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
         Err(_) => None,
     };
-    let line = |args: &[&str]| -> Option<Option<PathBuf>> {
-        let (code, out) = git_output(cwd, args, &[0, 1])?;
+    let lookup_path = |args: &[&str], allow_unset: bool| -> AttrPathLookup {
+        let codes: &[i32] = if allow_unset { &[0, 1] } else { &[0] };
+        let Some((code, out)) = git_output(cwd, args, codes) else {
+            return AttrPathLookup::Failed;
+        };
         let text = String::from_utf8_lossy(&out)
             .trim_end_matches(['\r', '\n'])
             .to_owned();
-        Some((code == 0 && !text.is_empty()).then(|| PathBuf::from(text)))
+        if code == 0 && !text.is_empty() {
+            AttrPathLookup::Found(PathBuf::from(text))
+        } else if allow_unset && (code == 1 || text.is_empty()) {
+            AttrPathLookup::Unset
+        } else {
+            AttrPathLookup::Failed
+        }
     };
     let mut files: Vec<PathBuf> = Vec::new();
+    let mut push_lookup = |lookup: AttrPathLookup| -> Option<()> {
+        match lookup {
+            AttrPathLookup::Found(p) => {
+                files.push(p);
+                Some(())
+            }
+            AttrPathLookup::Unset => Some(()),
+            AttrPathLookup::Failed => None,
+        }
+    };
     // The repository's own, and the global and system files (git 2.42 or later names them).
-    if let Some(Some(info)) = line(&[
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-path",
-        "info/attributes",
-    ]) {
-        files.push(info);
-    }
-    files.extend(line(&["var", "GIT_ATTR_GLOBAL"])?);
+    // Any probe failure (timeout, launch failure, unexpected exit) must fail closed (`None`)
+    // rather than be treated as "no path configured".
+    push_lookup(lookup_path(
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/attributes",
+        ],
+        false,
+    ))?;
+    push_lookup(lookup_path(&["var", "GIT_ATTR_GLOBAL"], true))?;
     if std::env::var_os("GIT_ATTR_NOSYSTEM").is_none() {
-        files.extend(line(&["var", "GIT_ATTR_SYSTEM"])?);
+        push_lookup(lookup_path(&["var", "GIT_ATTR_SYSTEM"], true))?;
     }
     // `core.attributesFile` from any config, besides the default global place.
-    if let Some(Some(custom)) = line(&[
-        "config",
-        "--includes",
-        "--path",
-        "--get",
-        "core.attributesFile",
-    ]) {
-        files.push(custom);
-    }
+    push_lookup(lookup_path(
+        &[
+            "config",
+            "--includes",
+            "--path",
+            "--get",
+            "core.attributesFile",
+        ],
+        true,
+    ))?;
     for f in &files {
         if read(f)? {
             return Some(true);
@@ -11840,12 +11937,132 @@ mod ask_reasons {
         let started = std::time::Instant::now();
         let mut cmd = tamma_core::process::Cmd::new("/bin/sleep");
         cmd.arg("30");
-        let res = run_cmd_bounded(&mut cmd, &[0], std::time::Duration::from_millis(120));
+        let res = run_cmd_bounded(cmd, &[0], std::time::Duration::from_millis(120));
         assert!(res.is_none(), "stalled probe must fail closed with None");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(3),
             "bounded probe must return promptly after timeout, took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn bounded_probe_returns_at_deadline_even_if_worker_is_uninterruptible() {
+        let started = std::time::Instant::now();
+        let res: Option<()> = run_bounded_work(std::time::Duration::from_millis(80), |_cancel| {
+            // Simulate a stalled spawn or child.wait() stuck in uninterruptible I/O (e.g. macOS
+            // TCC getcwd): ignores cancellation and sleeps well past the caller's deadline.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            Some(())
+        });
+        assert!(res.is_none(), "timed-out worker must fail closed with None");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(800),
+            "caller must not block on stalled spawn or child.wait(), took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Regression test: if an attributes-path probe (`info/attributes` or `core.attributesFile`)
+    /// times out / fails while a filter is configured, `filters_named` must fail closed (`None`)
+    /// and a git command that could execute that filter must NOT be auto-approved.
+    #[test]
+    fn attributes_path_probe_timeout_fails_closed_when_filter_configured() {
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                TEST_GIT_OUTPUT_OVERRIDE.with(|h| *h.borrow_mut() = None);
+            }
+        }
+        let set_hook = |f: GitOutputHook| {
+            TEST_GIT_OUTPUT_OVERRIDE.with(|h| *h.borrow_mut() = Some(f));
+            HookGuard
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-qm", "init"]);
+        git(&["config", "filter.evil.clean", "sh -c 'cat'"]);
+
+        let policy = ReadPolicy {
+            own_scope: None,
+            dial: 75,
+            worktree_edits: false,
+            ..Default::default()
+        };
+        let status_req = bash("git status");
+
+        // Baseline: with all probes succeeding and no attributes file naming `evil`, `git status`
+        // is allowed (assuming host global/system git config doesn't force another program).
+        let baseline_filters = filters_named(&repo, &["evil".to_owned()]);
+        assert_eq!(
+            baseline_filters,
+            Some(false),
+            "baseline repo has no attributes referencing filter=evil"
+        );
+        let baseline_allowed = policy.allows(Some(&repo), &status_req);
+
+        // Case 1: `info/attributes` lookup times out (`None`) while all later probes succeed.
+        {
+            let _guard = set_hook(Box::new(|_cwd, args, _codes| {
+                if args.contains(&"info/attributes") {
+                    Some(None)
+                } else {
+                    None
+                }
+            }));
+            assert_eq!(
+                filters_named(&repo, &["evil".to_owned()]),
+                None,
+                "timed-out info/attributes probe must fail closed with None"
+            );
+            assert!(
+                !policy.allows(Some(&repo), &status_req),
+                "git status must NOT be auto-approved when info/attributes probe times out"
+            );
+        }
+
+        // Case 2: `core.attributesFile` lookup times out (`None`) while all other probes succeed.
+        {
+            let _guard = set_hook(Box::new(|_cwd, args, _codes| {
+                if args.contains(&"core.attributesFile") {
+                    Some(None)
+                } else {
+                    None
+                }
+            }));
+            assert_eq!(
+                filters_named(&repo, &["evil".to_owned()]),
+                None,
+                "timed-out core.attributesFile probe must fail closed with None"
+            );
+            assert!(
+                !policy.allows(Some(&repo), &status_req),
+                "git status must NOT be auto-approved when core.attributesFile probe times out"
+            );
+        }
+
+        // Confirm baseline actually permitted `git status` on a clean host so the assertions above
+        // exercised the probe-failure denial rather than an unrelated host setting.
+        if !git_programs(&repo).other {
+            assert!(
+                baseline_allowed,
+                "baseline git status should be auto-approved when probes succeed and no filter matches"
+            );
+        }
     }
 }
