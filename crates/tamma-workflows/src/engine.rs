@@ -576,7 +576,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             K::Review,
             "reviewer",
             "review-diff",
-            "Review the exact implementation diff against the plan and test spec. The diff, plan, test spec, and visual check summary are already supplied — only read repository files when surrounding context not in the diff is genuinely needed, and focus findings on real bugs, regressions, or missing requirements. When verdict is request_changes, every entry in issues must include severity (blocking | major | minor | nit).",
+            "Review the exact implementation diff against the plan and test spec. The diff, plan, test spec, and visual check summary are already supplied — only read repository files when surrounding context not in the diff is genuinely needed, and focus findings on real bugs, regressions, or missing requirements. For any UI or frontend file changed (HTML, JS, TS, Svelte, JSX/TSX, CSS), inspect every changed UI file and trace each asked user flow end to end: event listeners, select/input option values, dependent-control resets (e.g. changing room/date/category after picking a value), request payload, server handling, and post-action UI reload; do NOT treat static string/regex tests over HTML/JS source as proof that interactive flows or design checks work, and treat any broken primary user flow as a blocking finding. When verdict is request_changes, every entry in issues must include severity (blocking | major | minor | nit).",
             &["plan", "test_spec"],
             0,
         ),
@@ -11754,6 +11754,51 @@ mod tests {
         assert!(trunc.contains("truncated at 64 bytes"));
         assert!(trunc.contains("<tamma-diff untrusted=\"true\">"));
 
+        // Priority ordering: UI and production source files must be inlined ahead of large test
+        // files when truncating, and omitted files must be named explicitly.
+        let multi = format!(
+            " SPEC.md | 10 ++\n public/app.js | 5 ++\n test/huge.test.js | 500 ++\n\n\
+             diff --git a/SPEC.md b/SPEC.md\n--- a/SPEC.md\n+++ b/SPEC.md\n@@ -1 +1 @@\n+doc\n\
+             diff --git a/test/huge.test.js b/test/huge.test.js\n--- a/test/huge.test.js\n+++ b/test/huge.test.js\n@@ -1 +1 @@\n+{}\n\
+             diff --git a/public/app.js b/public/app.js\n--- a/public/app.js\n+++ b/public/app.js\n@@ -1 +1 @@\n+function fillMoveTimes() {{}}\n",
+            "x".repeat(400),
+        );
+        let prioritized = format_review_diff_input("base123", "head456", &multi, 320);
+        assert!(
+            prioritized.contains("function fillMoveTimes()"),
+            "UI file public/app.js must be prioritized ahead of large test files: {prioritized}"
+        );
+        assert!(
+            prioritized.contains("Changed UI files requiring end-to-end flow trace: public/app.js"),
+            "changed UI files must be called out explicitly: {prioritized}"
+        );
+        assert!(
+            prioritized.contains("Omitted files") && prioritized.contains("test/huge.test.js"),
+            "omitted test file must be listed in truncation header: {prioritized}"
+        );
+
+        // diff_review brief must require end-to-end UI flow tracing and reject static-regex proof.
+        let def = definition("adl.issue-to-pr").expect("adl definition");
+        let dr = def
+            .stages
+            .iter()
+            .find(|s| s.id() == "diff_review")
+            .expect("diff_review stage");
+        if let StageDef::Lifecycle { spec, .. } = dr {
+            assert!(
+                spec.brief.contains("trace each asked user flow end to end"),
+                "{}",
+                spec.brief
+            );
+            assert!(
+                spec.brief.contains("static string/regex tests"),
+                "{}",
+                spec.brief
+            );
+        } else {
+            panic!("expected lifecycle stage for diff_review");
+        }
+
         // Non-git / missing cwd falls back cleanly to the command hint.
         let git = tamma_git::Git::system().expect("git");
         let missing = std::path::Path::new("/nonexistent-tamma-review-diff-path");
@@ -11775,7 +11820,7 @@ fn build_review_diff_input(
     base: &str,
     head: &str,
 ) -> String {
-    const DIFF_INLINE_MAX: usize = 48 * 1024;
+    const DIFF_INLINE_MAX: usize = 96 * 1024;
     if let Ok(out) = git
         .cmd(cwd)
         .args([
@@ -11801,15 +11846,169 @@ fn build_review_diff_input(
     format!("Review the exact commit {head} against base {base}. Inspect git diff {base} {head}.")
 }
 
+fn is_ui_review_path(path: &str) -> bool {
+    let lower = path.trim_start_matches("./").to_ascii_lowercase();
+    if is_test_or_doc_review_path(&lower) {
+        return false;
+    }
+    let ext_ui = [
+        ".html", ".htm", ".svelte", ".jsx", ".tsx", ".vue", ".css", ".scss",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext));
+    let dir_ui = [
+        "public/",
+        "web/",
+        "ui/",
+        "client/",
+        "frontend/",
+        "views/",
+        "pages/",
+        "components/",
+    ]
+    .iter()
+    .any(|dir| lower.starts_with(dir) || lower.contains(&format!("/{dir}")));
+    ext_ui || dir_ui
+}
+
+fn is_test_or_doc_review_path(lower: &str) -> bool {
+    let base = lower.rsplit('/').next().unwrap_or(lower);
+    lower.starts_with("test/")
+        || lower.starts_with("tests/")
+        || lower.starts_with("docs/")
+        || lower.contains("/test/")
+        || lower.contains("/tests/")
+        || lower.contains("/__tests__/")
+        || base.contains(".test.")
+        || base.contains(".spec.")
+        || base.contains("_test.")
+        || base.ends_with(".md")
+}
+
+fn extract_diff_section_path(section: &str) -> Option<String> {
+    let first_line = section.lines().next()?;
+    let rest = first_line.strip_prefix("diff --git ")?;
+    let b_part = rest.rsplit(" b/").next()?;
+    Some(b_part.trim().trim_matches('"').to_owned())
+}
+
+/// Reorders unified diff sections so the `--stat` preamble comes first, followed by UI/frontend
+/// files, other production code, and finally test/doc files, keeping the head within `max_bytes`
+/// (instead of letting `inputs::bounded` drop the head of the diff). Returns
+/// `(bounded_reordered_diff, truncated, ui_files, omitted_files)`.
+fn prioritize_review_diff(
+    diff: &str,
+    max_bytes: usize,
+) -> (String, bool, Vec<String>, Vec<String>) {
+    let truncate_head = |s: &str, limit: usize| -> String {
+        if s.len() <= limit {
+            return s.to_owned();
+        }
+        let mut end = limit;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s[..end].to_owned()
+    };
+
+    let marker = "\ndiff --git ";
+    let first_section = if diff.starts_with("diff --git ") {
+        Some(0)
+    } else {
+        diff.find(marker).map(|i| i + 1)
+    };
+    let Some(start) = first_section else {
+        let truncated = diff.len() > max_bytes;
+        return (
+            truncate_head(diff, max_bytes),
+            truncated,
+            Vec::new(),
+            Vec::new(),
+        );
+    };
+    let preamble = &diff[..start];
+    let body = &diff[start..];
+    let mut sections: Vec<(u8, String, &str)> = Vec::new();
+    let mut offset = 0usize;
+    while offset < body.len() {
+        let next = body[offset + 1..]
+            .find(marker)
+            .map(|i| offset + 1 + i + 1)
+            .unwrap_or(body.len());
+        let chunk = &body[offset..next];
+        let path = extract_diff_section_path(chunk).unwrap_or_default();
+        let lower = path.to_ascii_lowercase();
+        let tier = if is_ui_review_path(&path) {
+            0
+        } else if !is_test_or_doc_review_path(&lower) {
+            1
+        } else {
+            2
+        };
+        sections.push((tier, path, chunk));
+        offset = next;
+    }
+    sections.sort_by_key(|(tier, _, _)| *tier);
+
+    let ui_files: Vec<String> = sections
+        .iter()
+        .filter(|(tier, p, _)| *tier == 0 && !p.is_empty())
+        .map(|(_, p, _)| p.clone())
+        .collect();
+
+    let total_len = preamble.len() + sections.iter().map(|(_, _, c)| c.len()).sum::<usize>();
+    let truncated = total_len > max_bytes;
+
+    let mut out = String::with_capacity(total_len.min(max_bytes));
+    let mut omitted = Vec::new();
+    if preamble.len() <= max_bytes {
+        out.push_str(preamble);
+    } else {
+        out.push_str(&truncate_head(preamble, max_bytes));
+    }
+    for (_, path, chunk) in &sections {
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining == 0 {
+            if !path.is_empty() {
+                omitted.push(path.clone());
+            }
+            continue;
+        }
+        if chunk.len() <= remaining {
+            out.push_str(chunk);
+        } else {
+            out.push_str(&truncate_head(chunk, remaining));
+            if !path.is_empty() {
+                omitted.push(path.clone());
+            }
+        }
+    }
+    (out, truncated, ui_files, omitted)
+}
+
 fn format_review_diff_input(base: &str, head: &str, diff: &str, max_bytes: usize) -> String {
-    let fenced_diff = crate::inputs::fenced("tamma-diff", diff, max_bytes);
-    if diff.len() > max_bytes {
+    let (ordered, truncated, ui_files, omitted) = prioritize_review_diff(diff, max_bytes);
+    let ui_note = if ui_files.is_empty() {
+        String::new()
+    } else {
         format!(
-            "Review the exact commit {head} against base {base}. `git diff --stat --patch {base} {head}` truncated at {max_bytes} bytes (inspect any omitted files with `git diff {base} {head} -- <path>`):\n{fenced_diff}"
+            " Changed UI files requiring end-to-end flow trace: {}.",
+            ui_files.join(", ")
+        )
+    };
+    let fenced_diff = crate::inputs::fenced("tamma-diff", &ordered, max_bytes);
+    if truncated {
+        let omitted_note = if omitted.is_empty() {
+            String::new()
+        } else {
+            format!(" Omitted files: {}.", omitted.join(", "))
+        };
+        format!(
+            "Review the exact commit {head} against base {base}.{ui_note} `git diff --stat --patch {base} {head}` truncated at {max_bytes} bytes (UI and production source files prioritized; inspect any omitted files with `git diff {base} {head} -- <path>`).{omitted_note}\n{fenced_diff}"
         )
     } else {
         format!(
-            "Review the exact commit {head} against base {base}. Complete `git diff --stat --patch {base} {head}` (review directly from this diff without running shell commands or reading repo files unless checking unchanged context):\n{fenced_diff}"
+            "Review the exact commit {head} against base {base}.{ui_note} Complete `git diff --stat --patch {base} {head}` (review directly from this diff without running shell commands or reading repo files unless checking unchanged context):\n{fenced_diff}"
         )
     }
 }
