@@ -32,6 +32,8 @@ export interface DecisionPointPolicyWire {
 export type DaemonOp =
   | { op: "governance_dial_get" }
   | { op: "governance_dial_set"; value: number; surface?: string }
+  | { op: "governance_action_override_list" }
+  | { op: "governance_action_override_set"; action_id: string; level: number | null; acknowledged?: string }
   // Settings → Automation → Environments: labels for the environment access floor.
   | { op: "governance_environments_list" }
   | {

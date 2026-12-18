@@ -92,6 +92,7 @@ export class DemoOps {
   private readonly mcp = new DemoMcp();
   private decisionKeyLast4: string | null = null;
   private localServerOn = true;
+  private actionOverrides = new Map<string, { level: number; shipped_level: number; min_level: number | null; acknowledged?: string }>();
   private rankings: { role: string; entries: import("../../lib/ipc/daemon-ops").SettingsEntry[] }[] = [];
   private providerTurns = new Map<string, {
     turn_id: string;
@@ -374,7 +375,43 @@ export class DemoOps {
         const chain = this.rankings.find((x) => x.role === op.role);
         return { revision: this.rankings.length ? 1 : 0, automatic: !chain, chain };
       }
-      case "governance_dial_get": return { value: this.state().autonomy, dial_summary: this.state().actionCatalog };
+      case "governance_dial_get":
+        return {
+          value: this.state().autonomy,
+          dial_summary: this.state().actionCatalog,
+          action_overrides: Object.fromEntries(this.actionOverrides),
+        };
+      case "governance_action_override_list":
+        return { overrides: Object.fromEntries(this.actionOverrides) };
+      case "governance_action_override_set": {
+        const minLevel = op.action_id === "orc.resolve.ambiguity" ? 100 : 1;
+        const shippedLevel = op.action_id === "orc.resolve.ambiguity" ? 101 : 75;
+        if (op.level === null || op.level === shippedLevel) {
+          this.actionOverrides.delete(op.action_id);
+        } else {
+          if (op.level < minLevel || op.level > 101) {
+            throw new Error(`\`${op.action_id}\` cannot be overridden below ${minLevel} (got ${op.level})`);
+          }
+          if (shippedLevel === 101 && op.level <= 100 && op.acknowledged !== "always-ask-warning/1") {
+            throw new Error(`lowering \`${op.action_id}\` from always-ask requires acknowledging \`always-ask-warning/1\``);
+          }
+          this.actionOverrides.set(op.action_id, {
+            level: op.level,
+            shipped_level: shippedLevel,
+            min_level: op.action_id === "orc.resolve.ambiguity" ? 100 : null,
+            ...(op.acknowledged ? { acknowledged: op.acknowledged } : {}),
+          });
+        }
+        const entry = this.actionOverrides.get(op.action_id);
+        return {
+          action_id: op.action_id,
+          level: entry?.level ?? shippedLevel,
+          shipped_level: shippedLevel,
+          min_level: op.action_id === "orc.resolve.ambiguity" ? 100 : null,
+          source: entry ? "override" : "shipped",
+          overrides: Object.fromEntries(this.actionOverrides),
+        };
+      }
       // Demo mode has finished the automation tutorial, so the screens open for review.
       case "governance_tutorial_status":
         return { version: 1, required_version: 1, completed: true, needs_update: false, completed_version: 1, completed_at: "2026-11-28T09:00:00.000Z", level: this.state().autonomy, automation_paused: false, saved_to: "this_computer" };

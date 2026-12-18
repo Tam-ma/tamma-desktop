@@ -4663,6 +4663,18 @@ fn ask_wakes(h: &Harness) -> Vec<(String, Value)> {
     .unwrap()
 }
 
+fn allow_resolve_ambiguity(wf: &Workflows) {
+    wf.governance_action_override_set(
+        json!({
+            "action_id": "orc.resolve.ambiguity",
+            "level": 100,
+            "acknowledged": "always-ask-warning/1",
+        }),
+        "local:test",
+    )
+    .unwrap();
+}
+
 #[test]
 fn the_orchestrator_answers_the_requirements_questions_and_approves_them() {
     let h = Harness::new();
@@ -4674,6 +4686,7 @@ fn the_orchestrator_answers_the_requirements_questions_and_approves_them() {
         sink.lock().unwrap().push(message);
     }));
     set_dial(&wf, 100);
+    allow_resolve_ambiguity(&wf);
     model.push("assess", vague());
     model.push(
         "ask",
@@ -4932,6 +4945,7 @@ fn a_question_the_orchestrator_asks_in_chat_stays_held_until_it_passes_the_answe
     let model = Model::new();
     let wf = open(&h, &model, None, 3);
     set_dial(&wf, 100);
+    allow_resolve_ambiguity(&wf);
     model.push("assess", vague());
     model.push(
         "ask",
@@ -5159,6 +5173,7 @@ fn chat_ask_and_direct_requirements_wait_flip_stage_subthread_to_waiting_on_pers
     let model = Model::new();
     let wf = open(&h, &model, None, 3);
     set_dial(&wf, 100);
+    allow_resolve_ambiguity(&wf);
     model.push("assess", vague());
     model.push(
         "ask",
@@ -5239,4 +5254,274 @@ fn chat_ask_and_direct_requirements_wait_flip_stage_subthread_to_waiting_on_pers
         .find(|e| e["subThreadId"] == sub_id2 && e["status"] == "running")
         .expect("answering direct requirements wait must flip stage subthread back to running");
     assert_eq!(resumed_ev2["waitingOn"], "requirements", "{resumed_ev2}");
+}
+
+#[test]
+fn orc_resolve_ambiguity_asks_person_by_default_at_dial_75_and_dial_100() {
+    for dial in [75_u8, 100_u8] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        let woken: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = woken.clone();
+        wf.set_waker(Arc::new(move |_project: String, message: String| {
+            sink.lock().unwrap().push(message);
+        }));
+        set_dial(&wf, dial);
+        model.push("assess", vague());
+        model.push(
+            "ask",
+            json!({"phase": "questions", "questions": [
+                {"text": "Who can export invoices?", "options": ["Admins", "Everyone"]},
+                {"text": "Which format?", "options": ["CSV", "PDF"]},
+            ]}),
+        );
+        let (work, run) = start(&wf, "Let people export invoices");
+
+        // Shipped level is 101 (always ask): goes straight to the person, never held for
+        // the Orchestrator, even at dial 100.
+        let r = get(&wf, &run);
+        assert_eq!(r["stage"], "ask", "dial={dial}: {r}");
+        assert_eq!(r["waiting_for_you"], true, "dial={dial}: {r}");
+        assert!(r["held_for"].is_null(), "dial={dial}: {r}");
+        assert!(ask_wakes(&h).is_empty(), "dial={dial}: must not wake orc");
+        assert!(
+            h.events_of("ORC.MESSAGE.APPENDED").iter().any(|e| e["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("questions before planning")),
+            "dial={dial}: person must receive thread note"
+        );
+        let waiting = events(&h, "REQUIREMENTS.RUN.WAITING");
+        let ask_ev = waiting
+            .iter()
+            .find(|e| e.payload["kind"] == "question")
+            .expect("REQUIREMENTS.RUN.WAITING recorded for ask stage");
+        assert_eq!(ask_ev.payload["actionKey"], "orc.resolve.ambiguity");
+        assert_eq!(ask_ev.payload["decision"], "human");
+        assert!(ask_ev.payload.get("heldFor").is_none());
+
+        // The Orchestrator attempting workflow.answer (choice=answer or choice=proceed) is refused.
+        let qid = r["wait"]["questions"][0]["id"].as_str().unwrap().to_owned();
+        for (choice, extra) in [
+            (
+                "answer",
+                json!({"answers": [{"question_id": qid, "answer": "Admins"}]}),
+            ),
+            ("proceed", json!({})),
+        ] {
+            let mut args = json!({"workflow_id": work, "choice": choice});
+            if let Some(obj) = extra.as_object() {
+                for (k, v) in obj {
+                    args[k] = v.clone();
+                }
+            }
+            // Send a separate work request that is held, then route it as a new request so the
+            // Orchestrator runs a turn while the ask-stage wait is open.
+            let held = person_says(&wf, "Work on issue #99");
+            let msg_id = held["message_id"].as_str().unwrap().to_owned();
+            tamma_says(
+                &h,
+                "Trying to answer.",
+                vec![ToolCall {
+                    tool: "workflow.answer".into(),
+                    args,
+                }],
+            );
+            tamma_says(&h, "Only you can answer these.", vec![]);
+            let out = wf
+                .requirements_route(
+                    json!({"run_id": run, "message_id": msg_id, "route": "new_request"}),
+                    "local:test",
+                )
+                .unwrap();
+            let res = &out["turn"]["tool_results"][0];
+            assert_eq!(
+                res["tool"], "workflow.answer",
+                "dial={dial} choice={choice}: {out}"
+            );
+            assert_ne!(
+                res["status"], "completed",
+                "dial={dial} choice={choice}: {out}"
+            );
+        }
+        assert!(
+            h.events_of("REQUIREMENTS.RUN.ANSWERED")
+                .iter()
+                .all(|e| e["answeredBy"] != "orchestrator"),
+            "dial={dial}: orchestrator must not answer ask-stage questions"
+        );
+    }
+}
+
+#[test]
+fn orc_resolve_ambiguity_override_floor_and_stale_hold_enforcement() {
+    // 1. Override floor validation: 99 and 50 refused; 100 without ack refused; 100 with ack accepted.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    for bad in [50, 99] {
+        let err = wf
+            .governance_action_override_set(
+                json!({
+                    "action_id": "orc.resolve.ambiguity",
+                    "level": bad,
+                    "acknowledged": "always-ask-warning/1",
+                }),
+                "local:test",
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some("POLICY.OVERRIDE.BELOW_MIN_LEVEL"),
+            "level={bad}: {err:?}"
+        );
+    }
+    let no_ack = wf
+        .governance_action_override_set(
+            json!({"action_id": "orc.resolve.ambiguity", "level": 100}),
+            "local:test",
+        )
+        .unwrap_err();
+    assert_eq!(
+        no_ack.data.as_ref().and_then(|d| d["code"].as_str()),
+        Some("POLICY.OVERRIDE.ACK_REQUIRED"),
+        "{no_ack:?}"
+    );
+
+    // 2. Stored raw override of 50 in SQLite is clamped up to 100 when read/decided:
+    //    asks at dial 75, automated at dial 100.
+    {
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        db.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![
+                tamma_workflows::policy::ACTION_OVERRIDES_META_KEY,
+                json!({"orc.resolve.ambiguity": {"level": 50, "acknowledged": "always-ask-warning/1"}}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    let listed = wf.governance_action_override_list().unwrap();
+    assert_eq!(
+        listed["overrides"]["orc.resolve.ambiguity"]["level"], 100,
+        "{listed}"
+    );
+    set_dial(&wf, 75);
+    let check_75 = wf
+        .governance_policy_check(json!({"action_key": "orc.resolve.ambiguity"}))
+        .unwrap();
+    assert_eq!(check_75["min_autonomy"], 100, "{check_75}");
+    assert_eq!(check_75["decision"], "human", "{check_75}");
+    assert_eq!(check_75["automated"], false, "{check_75}");
+
+    set_dial(&wf, 100);
+    let check_100 = wf
+        .governance_policy_check(json!({"action_key": "orc.resolve.ambiguity"}))
+        .unwrap();
+    assert_eq!(check_100["min_autonomy"], 100, "{check_100}");
+    assert_eq!(check_100["decision"], "automated", "{check_100}");
+    assert_eq!(check_100["automated"], true, "{check_100}");
+
+    // 3. Override to 100 + dial 75 → asks the person, not held, orchestrator refused.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    wf.set_waker(Arc::new(|_, _| {}));
+    allow_resolve_ambiguity(&wf);
+    set_dial(&wf, 75);
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "Which format?", "options": ["CSV", "PDF"]}]}),
+    );
+    let (_work, run) = start(&wf, "Let people export invoices");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert!(r["held_for"].is_null(), "{r}");
+    assert!(ask_wakes(&h).is_empty());
+
+    // 4. Override to 100 + dial 100 → held for orchestrator, REQUIREMENTS.RUN.WAITING records
+    //    actionKey=orc.resolve.ambiguity & decision=automated; if dial later drops to 75,
+    //    a stale hold cannot be answered by the orchestrator, but workflow.ask_person still relays.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    wf.set_waker(Arc::new(|_, _| {}));
+    allow_resolve_ambiguity(&wf);
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "Which format?", "options": ["CSV", "PDF"]}]}),
+    );
+    let (work, run) = start(&wf, "Let people export invoices");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["waiting_for_you"], false, "{r}");
+    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    let waiting = events(&h, "REQUIREMENTS.RUN.WAITING");
+    let ask_ev = waiting
+        .iter()
+        .find(|e| e.payload["kind"] == "question")
+        .expect("ask waiting event");
+    assert_eq!(ask_ev.payload["actionKey"], "orc.resolve.ambiguity");
+    assert_eq!(ask_ev.payload["decision"], "automated");
+    assert_eq!(ask_ev.payload["heldFor"], "orchestrator");
+
+    let qid = r["wait"]["questions"][0]["id"].as_str().unwrap().to_owned();
+    // Lower dial to 75 after the hold was created (stale hold): orchestrator answer refused.
+    set_dial(&wf, 75);
+    tamma_says(
+        &h,
+        "Answering stale hold.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "answer", "answers": [{"question_id": qid, "answer": "CSV"}]}),
+        }],
+    );
+    tamma_says(&h, "Relaying to you.", vec![]);
+    let out = person_says(&wf, "Go ahead");
+    assert_ne!(out["tool_results"][0]["status"], "completed", "{out}");
+
+    // Orchestrator may still relay the held question to the person via workflow.ask_person.
+    tamma_says(
+        &h,
+        "Passing to you.",
+        vec![ToolCall {
+            tool: "workflow.ask_person".into(),
+            args: json!({"workflow_id": work}),
+        }],
+    );
+    tamma_says(&h, "It is waiting for you now.", vec![]);
+    let out = person_says(&wf, "Let me answer");
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    let r = get(&wf, &run);
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert!(r["held_for"].is_null(), "{r}");
+
+    // 5. Approve stage is unchanged: still governed by doc.accept.acceptance_criteria (55).
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 75);
+    // Clear request with no questions and no assumptions → approve stage auto-accepts at dial 75
+    // even though orc.resolve.ambiguity is at 101.
+    let (_work, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    let r = get(&wf, &run);
+    assert_eq!(r["status"], "completed", "{r}");
+    let approve_ev = events(&h, "REQUIREMENTS.RUN.WAITING")
+        .into_iter()
+        .find(|e| e.payload["kind"] == "plan_decision")
+        .expect("approve waiting event");
+    assert_eq!(
+        approve_ev.payload["actionKey"],
+        "doc.accept.acceptance_criteria"
+    );
+    assert_eq!(approve_ev.payload["decision"], "automated");
 }

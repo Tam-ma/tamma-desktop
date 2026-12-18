@@ -191,6 +191,8 @@ pub struct ActionLevelEntry {
     pub id: String,
     pub level: u8,
     pub shipped_level: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_level: Option<u8>,
     pub source: LevelSource,
     pub group: String,
     pub about: String,
@@ -207,18 +209,24 @@ fn plain_english_about(about: &str) -> String {
 
 /// Full list of v2 actions with their effective levels (via the `effective_level` hook).
 pub fn action_levels_list() -> Vec<ActionLevelEntry> {
+    action_levels_list_with(&ShippedLevels)
+}
+
+/// Full list of v2 actions with their effective levels resolved through `resolver`.
+pub fn action_levels_list_with(resolver: &dyn LevelResolver) -> Vec<ActionLevelEntry> {
     let matrix = shipped_matrix();
     matrix
         .actions
         .iter()
         .map(|a| {
             let (lvl, src) = matrix
-                .effective_level(&a.id)
+                .effective_level_with(&a.id, resolver)
                 .unwrap_or((a.level, LevelSource::Shipped));
             ActionLevelEntry {
                 id: a.id.clone(),
                 level: lvl,
                 shipped_level: a.level,
+                min_level: a.min_level,
                 source: src,
                 group: a.traits.group.clone(),
                 about: plain_english_about(&a.about),
@@ -632,10 +640,10 @@ pub fn resolve_threshold_with(
     let is_locked = matrix.action_by_id(canonical).is_some_and(|a| a.locked);
     let floored = is_locked
         || (eff_source == LevelSource::Shipped && desc.shipped_min_autonomy == ALWAYS_HUMAN)
-        || policy
-            .always_escalate
-            .iter()
-            .any(|f| matches_action_key(&f.action_key, canonical));
+        || policy.always_escalate.iter().any(|f| {
+            matches_action_key(&f.action_key, canonical)
+                && (eff_source == LevelSource::Shipped || f.source != "shipped")
+        });
     if floored && ALWAYS_HUMAN > min {
         (min, source) = (ALWAYS_HUMAN, ThresholdSource::AlwaysEscalateFloor);
     }
@@ -841,7 +849,7 @@ mod tests {
     #[test]
     fn shipped_catalog_is_exhaustive_and_clean() {
         let cat = shipped_catalog();
-        assert_eq!(cat.catalog_version, 2);
+        assert_eq!(cat.catalog_version, 3);
         // One descriptor per matrix action; the matrix's own test pins how many there are.
         assert_eq!(cat.descriptors.len(), shipped_matrix().actions.len());
         assert_eq!(validate_catalog(cat), Vec::<Violation>::new());
