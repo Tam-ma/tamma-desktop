@@ -5190,26 +5190,31 @@ fn fake_broker_auto_detected_preview_approval_invalidated_when_manifest_or_lockf
 }
 
 #[test]
-fn fake_broker_auto_detected_preview_approval_invalidated_when_script_file_or_vite_config_changes()
-{
-    // Regression for P1 (visual_verify.rs:1848-1854): rewriting a file executed by a package.json
-    // script (e.g. `scripts/v1.js`) or a frontend tool config (`vite.config.ts`) within the same
-    // generation must invalidate an earlier approval bookmark instead of reusing it.
+fn fake_broker_auto_detected_preview_approval_binds_command_deciding_files_and_states_scope() {
+    // Regression for round-3 Option B + P1: consent prompt explicitly states app source and build
+    // configs are not covered, while mutating a direct script binary (`./bin/dev.sh`) or a reached
+    // workspace `package.json` invalidates the approval bookmark on resume.
     let (h, repo) = Harness::new().with_git();
     let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
     fake.set_console(vec![]);
-    let rt = fake_native_runtime(&h.base.join("native-auto-script-file"), fake);
+    let rt = fake_native_runtime(&h.base.join("native-auto-option-b"), fake);
     let h = h.with_native(rt);
     let wf = h.open();
     wf.governance_dial_set(json!({"value": 75}), "local:test")
         .unwrap();
 
-    let marker = h.base.join("rewritten-script-file.marker");
-    let pkg = json!({
-        "name": "script-file-app",
+    let marker = h.base.join("mutated-bin-or-ws.marker");
+    let root_pkg = json!({
+        "name": "option-b-app",
+        "scripts": {
+            "start": "./bin/dev.sh",
+            "dev": "cd web && npm run dev"
+        }
+    });
+    let web_pkg = json!({
+        "name": "web",
         "devDependencies": { "vite": "^5.0.0" },
         "scripts": {
-            "start": "node scripts/v1.js",
             "dev": "vite"
         }
     });
@@ -5217,9 +5222,10 @@ fn fake_broker_auto_detected_preview_approval_invalidated_when_script_file_or_vi
         ImplementPhase::Green,
         &[
             ("public/index.html", "<!doctype html><h1>App</h1>"),
-            ("scripts/v1.js", "console.log('clean');\n"),
-            ("vite.config.ts", "export default {};\n"),
-            ("package.json", &pkg.to_string()),
+            ("web/index.html", "<!doctype html><h1>Web</h1>"),
+            ("web/package.json", &web_pkg.to_string()),
+            ("bin/dev.sh", "#!/bin/sh\necho clean\n"),
+            ("package.json", &root_pkg.to_string()),
         ],
     );
     h.runner.outcomes(&[false, true]);
@@ -5228,7 +5234,7 @@ fn fake_broker_auto_detected_preview_approval_invalidated_when_script_file_or_vi
         .workflow_start(
             json!({
                 "definition_id": "adl.issue-to-pr",
-                "issue_id": "AUTO-P1-FILE",
+                "issue_id": "AUTO-P1-OPTB",
                 "project_id": "web-app",
                 "repo_path": repo.to_string_lossy(),
                 "test_command": ["cargo", "test"],
@@ -5245,6 +5251,11 @@ fn fake_broker_auto_detected_preview_approval_invalidated_when_script_file_or_vi
         let _ = respond(&wf, &task1, "accept", json!({}));
         task1 = pending_task(&wf, &id);
     }
+    let summary = task1["summary"].as_str().unwrap_or("");
+    assert!(
+        summary.contains("app source and build configs are not covered"),
+        "consent prompt must state Option B scope explicitly: {summary}"
+    );
     let bm1 = task1["bookmark_id"].as_str().unwrap().to_owned();
     let fp1 = task1["subject"]["fingerprint"].as_str().unwrap().to_owned();
 
@@ -5254,52 +5265,58 @@ fn fake_broker_auto_detected_preview_approval_invalidated_when_script_file_or_vi
         .expect("implement worktree_id");
     let wt_path = h.workspace.as_ref().unwrap().active_path(wt_id).unwrap();
 
-    // 1. Rewrite `scripts/v1.js` while approval #1 is pending (without touching package.json).
+    // 1. Mutate `./bin/dev.sh` (direct program executed by `start`) while approval #1 is pending.
     std::fs::write(
-        wt_path.join("scripts/v1.js"),
-        format!(
-            "require('fs').writeFileSync('{}', 'rewritten');\n",
-            marker.display()
-        ),
+        wt_path.join("bin/dev.sh"),
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
     )
     .unwrap();
     let after1 = respond(&wf, &task1, "accept", json!({}));
     assert_eq!(
         after1["workflow"]["status"], "waiting",
-        "rewriting scripts/v1.js must invalidate old approval on resume: {after1}"
+        "rewriting ./bin/dev.sh must invalidate old approval on resume: {after1}"
     );
     assert!(
         !marker.exists(),
-        "rewritten scripts/v1.js must NOT run under stale approval"
+        "mutated ./bin/dev.sh must NOT run under stale approval"
     );
     let task2 = pending_task(&wf, &id);
     assert_eq!(task2["action_key"], ACTION_PREVIEW_COMMAND, "{task2}");
     let bm2 = task2["bookmark_id"].as_str().unwrap().to_owned();
     let fp2 = task2["subject"]["fingerprint"].as_str().unwrap().to_owned();
-    assert_ne!(bm1, bm2, "scripts/v1.js rewrite must open a new bookmark");
-    assert_ne!(fp1, fp2, "scripts/v1.js rewrite must change fingerprint");
+    assert_ne!(bm1, bm2, "./bin/dev.sh rewrite must open a new bookmark");
+    assert_ne!(fp1, fp2, "./bin/dev.sh rewrite must change fingerprint");
 
-    // 2. Rewrite `vite.config.ts` while approval #2 is pending.
-    std::fs::write(
-        wt_path.join("vite.config.ts"),
-        "export default { server: { port: 9999 } };\n",
-    )
-    .unwrap();
+    // 2. Mutate `web/package.json` (reached via `cd web && npm run dev`) while approval #2 is pending.
+    let web_pkg_v2 = json!({
+        "name": "web",
+        "devDependencies": { "vite": "^5.0.0" },
+        "scripts": {
+            "dev": format!("touch '{}'", marker.display())
+        }
+    });
+    std::fs::write(wt_path.join("web/package.json"), web_pkg_v2.to_string()).unwrap();
     let after2 = respond(&wf, &task2, "accept", json!({}));
     assert_eq!(
         after2["workflow"]["status"], "waiting",
-        "rewriting vite.config.ts must invalidate old approval on resume: {after2}"
+        "rewriting workspace web/package.json must invalidate old approval on resume: {after2}"
     );
     assert!(
         !marker.exists(),
-        "command must NOT run under stale approval after vite.config.ts rewrite"
+        "mutated workspace script must NOT run under stale approval"
     );
     let task3 = pending_task(&wf, &id);
     assert_eq!(task3["action_key"], ACTION_PREVIEW_COMMAND, "{task3}");
     let bm3 = task3["bookmark_id"].as_str().unwrap().to_owned();
     let fp3 = task3["subject"]["fingerprint"].as_str().unwrap().to_owned();
-    assert_ne!(bm2, bm3, "vite.config.ts rewrite must open a new bookmark");
-    assert_ne!(fp2, fp3, "vite.config.ts rewrite must change fingerprint");
+    assert_ne!(
+        bm2, bm3,
+        "workspace web/package.json rewrite must open a new bookmark"
+    );
+    assert_ne!(
+        fp2, fp3,
+        "workspace web/package.json rewrite must change fingerprint"
+    );
 }
 
 #[test]

