@@ -1638,6 +1638,8 @@ export const ar: Record<MessageKey, string> = {
   "dock.error.contextTooSmall": "توقفت: الطلب أطول من أن يقرأه أي نموذج متاح",
   "dock.error.weakerModelOnly": "توقفت: لم يبقَ إلا نموذج أضعف بكثير",
   "dock.waitingBeforeStart": "بانتظار ردّك قبل البدء.",
+  "dock.waitingOutput": "بانتظار المخرجات",
+  "dock.usingTool": "يستخدم {tool}",
   "dock.outputGone": "لم تُسجَّل مخرجات متدفّقة لهذه الخطوة.",
 
   "message.status.queued": "في الانتظار",

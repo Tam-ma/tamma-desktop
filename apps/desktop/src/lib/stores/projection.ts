@@ -702,13 +702,23 @@ export function codingStatusLines(status: { waiting_on?: unknown; coding?: unkno
  * The work run a coding (or debug) run works for follows it: its step while it works, waiting on
  * you while it asks you something, and nothing of it once the coding run ends.
  */
-function followCodingRun(state: DaemonState, type: string, p: Payload): void {
+function followCodingRun(state: DaemonState, ev: StoredEvent, p: Payload): void {
+  const type = ev.type;
   const workId = str(p, "workId");
   const run = workId ? state.workflowRuns[workId] : undefined;
-  if (!run || run.status !== "waiting") return;
+  if (!run) return;
+  // The child can start its first turn before the parent publishes WORKFLOW.RUN.WAITING.
+  // Neither step changes nor a debug hand-off move the coding attempt's start.
+  const kind = str(p, "kind") ?? "coding";
+  if ((type === "DEVRUN.RUN.STARTED" || type === "DEVRUN.RUN.RETRIED") && (kind === "coding" || kind === "debug")) {
+    const attempts = run.delegatedAttempts ??= {};
+    attempts[kind] = { runId: str(p, "runId"), startedAt: at(ev) };
+    if (kind === "coding") delete attempts.debug;
+  }
+  if (run.status !== "waiting") return;
   // Only a run that waits on its coding run follows it.
   if (!run.codingWait && !run.codingAsks && !run.codingStalled) return;
-  const current = { kind: str(p, "kind") ?? "coding", step: str(p, "stage") };
+  const current = { kind, step: str(p, "stage") };
   const root = !str(p, "parentRunId");
   switch (type) {
     case "DEVRUN.RUN.WAITING":
@@ -1431,7 +1441,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // Debug and coding runs: events carry ids, stages and counts only; the run is read from tammad.
       const projectId = str(p, "projectId") ?? tag(ev, "projectId");
       if (projectId) effects.push({ type: "devruns.refresh", projectId });
-      followCodingRun(state, ev.type, p);
+      followCodingRun(state, ev, p);
       return;
     }
     case "ORC.MESSAGE.SUBMITTED":
@@ -2309,6 +2319,16 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // Asking you or stalled, it is still followed: its next step says it works again.
       const coding = p["coding"] && typeof p["coding"] === "object" ? (p["coding"] as Payload) : null;
       const codingRun = { kind: (coding && str(coding, "kind")) ?? "coding", step: coding ? str(coding, "step") : null };
+      // A capped replay can start at the wait. Its bookmark identifies the root
+      // run, but the provider may have started work before this event was written.
+      if (p["gate"] === "devrun" || p["waiting_on"] === "coding") {
+        const attempts = run.delegatedAttempts ??= {};
+        const runId = str(p, "bookmark_id");
+        if (runId && attempts.coding?.runId !== runId) {
+          if (attempts.coding) delete attempts.debug;
+          attempts.coding = { runId };
+        }
+      }
       clearCodingRun(run);
       if (!isEscalated && p["held_for"] === "orchestrator") {
         // A question held for the Orchestrator is not yours yet: the run works on.

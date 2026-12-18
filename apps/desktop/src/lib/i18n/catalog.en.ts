@@ -1637,6 +1637,8 @@ export const en = {
   "dock.error.contextTooSmall": "Stopped: the prompt is too long for every available model",
   "dock.error.weakerModelOnly": "Stopped: only a much weaker model is left",
   "dock.waitingBeforeStart": "Waiting for your reply before starting.",
+  "dock.waitingOutput": "Waiting for output",
+  "dock.usingTool": "Using {tool}",
   "dock.outputGone": "No streamed output was recorded for this step.",
 
   "message.status.queued": "Queued",
