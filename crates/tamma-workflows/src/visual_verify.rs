@@ -707,6 +707,10 @@ impl VisualVerifyResult {
     pub fn event_status(&self) -> &'static str {
         if self.skipped {
             "skipped"
+        } else if self.blocks_completion {
+            "failed"
+        } else if self.flow_no_flow {
+            "unverified"
         } else if self.passed || !self.blocks_completion {
             "passed"
         } else {
@@ -866,6 +870,8 @@ fn format_check_results(result: &VisualVerifyResult) -> String {
     }
     let verdict = if result.passed {
         "PASSED"
+    } else if result.flow_no_flow && !result.blocks_completion {
+        "UNVERIFIED (interactive flow not exercised: no_flow)"
     } else if !result.blocks_completion {
         "ACCEPTED (findings accepted)"
     } else {
@@ -877,12 +883,13 @@ fn format_check_results(result: &VisualVerifyResult) -> String {
             result.checks.interactions.executed_count.unwrap_or(0),
             result.checks.interactions.issue_count
         )
-    } else if result.checks.interactions.executed_count.unwrap_or(0) == 0 {
-        if result.flow_no_flow {
-            "no_flow".to_owned()
-        } else {
-            "not_exercised (0 executed)".to_owned()
+    } else if result.flow_no_flow {
+        match result.checks.interactions.executed_count.unwrap_or(0) {
+            0 => "unverified (no_flow)".to_owned(),
+            n => format!("unverified (no_flow; {n} configured executed)"),
         }
+    } else if result.checks.interactions.executed_count.unwrap_or(0) == 0 {
+        "not_exercised (0 executed)".to_owned()
     } else {
         format!(
             "pass ({} executed)",
@@ -901,6 +908,12 @@ fn format_check_results(result: &VisualVerifyResult) -> String {
         if result.checks.contrast.passed { "pass" } else { "fail" },
         result.screenshots.len(),
     )];
+    if result.flow_no_flow {
+        lines.push(
+            "Interactive flow status: unverified (no_flow) — confirm against the asked requirements whether an interactive UI flow should have been verified."
+                .to_owned(),
+        );
+    }
     if let Some(summary) = result
         .flow_summary
         .as_deref()
@@ -1692,7 +1705,8 @@ impl Workflows {
         // Discover any local git-ignored `.env*` files that would be copied into the temporary
         // preview worktree BEFORE the governance gate so the person sees them named and must
         // consent when an automated flow might hit external services those env files point at.
-        let preview_env_files = if can_create_preview_worktree {
+        // Only copy env files when an isolated interactive flow is actually planned.
+        let preview_env_files = if will_run_isolated_flow {
             let mut env_sources: Vec<&Path> = Vec::new();
             if let Some(wt) = worktree_path.as_deref() {
                 env_sources.push(wt);
@@ -2543,13 +2557,17 @@ impl Workflows {
         let has_blocking = findings
             .iter()
             .any(|f| f.severity == "blocking" && !f.accepted);
-        let passed = checks.all_passed() && !has_blocking;
+        // `no_flow` means the interactive flow was not verified (unverified, not pass, not
+        // blocking): never report `passed: true` for a `no_flow` ending.
+        let passed = checks.all_passed() && !has_blocking && !flow_no_flow;
         let blocking_count = findings
             .iter()
             .filter(|f| f.severity == "blocking" && !f.accepted)
             .count();
         let summary = if passed {
             "App screens passed visual checks.".to_owned()
+        } else if flow_no_flow && !has_blocking {
+            "App screen checks completed; interactive UI flow was unverified (no_flow).".to_owned()
         } else if blocking_count == 1 {
             "App screen checks found 1 problem.".to_owned()
         } else {
@@ -2716,7 +2734,6 @@ impl Workflows {
                 break;
             }
             let reply_res = call_chat_with_timeout(&self.cfg.ports.chat, &req, turn_budget);
-            self.cfg.ports.chat.forget_turn(&req);
             let reply = match reply_res {
                 ChatTimeoutResult::Replied(Ok(r)) => r,
                 ChatTimeoutResult::Replied(Err(err)) => {
@@ -2762,45 +2779,60 @@ impl Workflows {
             }
 
             if parsed.done {
-                match parsed.passed {
-                    Some(true) if parsed.no_flow => {
-                        verdict = Some(FlowVerdict::NoFlow);
-                    }
-                    Some(true) => {
-                        verdict = Some(FlowVerdict::Passed);
-                    }
-                    Some(false) => {
-                        if parsed.findings.is_empty() {
-                            *state.interaction_failures += 1;
-                            let msg = last_summary.clone().unwrap_or_else(|| {
-                                "primary UI flow verification reported failure".to_owned()
-                            });
-                            push_finding(
-                                state.findings,
-                                "interactions",
-                                "blocking",
-                                format!("[flow] {msg}"),
-                            );
-                        } else {
-                            for f in parsed.findings.iter().take(8) {
-                                let clean = scrub_text(f.trim());
-                                if !clean.is_empty() {
-                                    *state.interaction_failures += 1;
-                                    push_finding(
-                                        state.findings,
-                                        "interactions",
-                                        "blocking",
-                                        format!("[flow] {clean}"),
-                                    );
-                                }
+                if parsed.passed == Some(false) {
+                    if parsed.findings.is_empty() {
+                        *state.interaction_failures += 1;
+                        let msg = last_summary.clone().unwrap_or_else(|| {
+                            "primary UI flow verification reported failure".to_owned()
+                        });
+                        push_finding(
+                            state.findings,
+                            "interactions",
+                            "blocking",
+                            format!("[flow] {msg}"),
+                        );
+                    } else {
+                        for f in parsed.findings.iter().take(8) {
+                            let clean = scrub_text(f.trim());
+                            if !clean.is_empty() {
+                                *state.interaction_failures += 1;
+                                push_finding(
+                                    state.findings,
+                                    "interactions",
+                                    "blocking",
+                                    format!("[flow] {clean}"),
+                                );
                             }
                         }
-                        verdict = Some(FlowVerdict::Failed);
                     }
-                    None => {
+                    verdict = Some(FlowVerdict::Failed);
+                } else if parsed.no_flow {
+                    if turn == 1 && total_actions_attempted == 0 && total_actions_succeeded == 0 {
+                        verdict = Some(FlowVerdict::NoFlow);
+                    } else {
                         verdict = Some(FlowVerdict::Inconclusive(
-                            "flow planner returned done:true without a passed verdict".to_owned(),
+                            "flow planner returned no_flow after browser actions were already attempted"
+                                .to_owned(),
                         ));
+                    }
+                } else {
+                    match parsed.passed {
+                        Some(true) if total_actions_succeeded > 0 => {
+                            verdict = Some(FlowVerdict::Passed);
+                        }
+                        Some(true) => {
+                            verdict = Some(FlowVerdict::Inconclusive(
+                                "flow planner reported passed without executing any successful browser actions"
+                                    .to_owned(),
+                            ));
+                        }
+                        Some(false) => unreachable!(),
+                        None => {
+                            verdict = Some(FlowVerdict::Inconclusive(
+                                "flow planner returned done:true without a passed verdict"
+                                    .to_owned(),
+                            ));
+                        }
                     }
                 }
                 break;
@@ -3073,17 +3105,28 @@ fn call_chat_with_timeout(
         .name("vv-flow-reply".to_owned())
         .spawn(move || {
             let res = chat_clone.reply(&req_clone);
+            // Always clean up per-turn route state only AFTER the turn actually ends, even when
+            // the caller timed out and cancelled it.
+            chat_clone.forget_turn(&req_clone);
             let _ = tx.send(res);
         });
     if spawned.is_err() {
-        return ChatTimeoutResult::Replied(chat.reply(req));
+        let res = chat.reply(req);
+        chat.forget_turn(req);
+        return ChatTimeoutResult::Replied(res);
     }
     match rx.recv_timeout(timeout) {
         Ok(res) => ChatTimeoutResult::Replied(res),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => ChatTimeoutResult::TimedOut,
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => ChatTimeoutResult::Replied(Err(
-            crate::ports::PortError::retryable("flow planner reply worker exited unexpectedly"),
-        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            chat.cancel_turn(req);
+            ChatTimeoutResult::TimedOut
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            chat.forget_turn(req);
+            ChatTimeoutResult::Replied(Err(crate::ports::PortError::retryable(
+                "flow planner reply worker exited unexpectedly",
+            )))
+        }
     }
 }
 
@@ -3429,8 +3472,8 @@ const FLOW_VERIFY_PROMPT: &str = concat!(
     "Batch consecutive deterministic actions (such as filling controls and submitting, or reloading right after verifying the immediate state) into one turn (up to 6 actions) to stay within the turn budget (`remaining_seconds` shows the remaining time budget).\n",
     "Return JSON in one of three shapes:\n",
     "- To execute up to 6 browser actions: {\"done\":false,\"label\":\"short-name\",\"actions\":[{\"kind\":\"click\"|\"type\"|\"select\"|\"reload\",\"ref\":\"<ref from page.controls>\",\"value\":\"...\"}]}\n",
-    "- When finished exercising the flow (or when a bug is reproduced): {\"done\":true,\"passed\":true|false,\"summary\":\"what was tested and observed\",\"findings\":[\"concrete bug description if passed is false\"]}\n",
-    "- When the asked work has NO interactive UI flow to test (for example, static copy, styling-only, or backend-only changes with no user interaction requested): {\"done\":true,\"passed\":true,\"no_flow\":true,\"summary\":\"why no interactive flow applies\"}. Never use `no_flow: true` when the request asks for an interactive user flow.\n",
+    "- When finished exercising the flow (or when a bug is reproduced): {\"done\":true,\"passed\":true|false,\"summary\":\"what was tested and observed\",\"findings\":[\"concrete bug description if passed is false\"]}. Never return `passed: true` without having successfully executed the flow actions.\n",
+    "- ONLY on turn 1 before executing any actions, when the asked work has NO interactive UI flow to test (for example, static copy, styling-only, or backend-only changes with no user interaction requested): {\"done\":true,\"no_flow\":true,\"summary\":\"why no interactive flow applies\"}. Never use `no_flow: true` when the request asks for an interactive user flow or after running actions; `no_flow` is recorded as unverified, not passed.\n",
     "Set `passed: false` with specific, factual `findings` whenever any asked primary UI flow fails, drops/resets a user's selection, posts unchanged/wrong values, returns an unexpected error, or leaves the UI unchanged after reporting success."
 );
 
@@ -3672,6 +3715,7 @@ pub(crate) fn emit_visual_verify_event(
         "summary": result.summary,
         "passed": result.passed,
         "skipped": result.skipped,
+        "flow_no_flow": result.flow_no_flow,
         "blocks_completion": result.blocks_completion,
         "findings_accepted": result.findings_accepted,
         "acceptances": result.acceptances,
@@ -9275,18 +9319,22 @@ mod rev580r6 {
                 Some("AC-1: Update copyright year in footer."),
             )
             .unwrap();
-        assert!(res.passed, "no_flow should not fail visual_verify");
+        assert!(
+            !res.passed,
+            "no_flow must be reported as unverified, not passed"
+        );
         assert!(!res.blocks_completion, "no_flow must not block completion");
         assert!(res.flow_no_flow, "flow_no_flow flag must be set");
+        assert_eq!(res.event_status(), "unverified");
         assert_eq!(res.checks.interactions.executed_count, Some(0));
         let brief = format_review_brief(&res);
         assert!(
-            brief.contains("interactions=no_flow"),
-            "brief must report interactions=no_flow: {brief}"
+            brief.contains("UNVERIFIED") && brief.contains("interactions=unverified (no_flow)"),
+            "brief must report unverified (no_flow): {brief}"
         );
         assert!(
-            !brief.contains("interactions=pass"),
-            "no_flow must not be reported as interactions=pass: {brief}"
+            !brief.contains("PASSED") && !brief.contains("interactions=pass"),
+            "no_flow must never be reported as PASSED or interactions=pass: {brief}"
         );
     }
 
@@ -9885,6 +9933,435 @@ mod rev580r6 {
             json!("move-room"),
             "second node (node_id=n2) must match details.n2 via ref: {:?}",
             controls[1]
+        );
+    }
+
+    #[test]
+    fn a1_no_pass_without_actions_and_no_flow_restrictions() {
+        use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
+        use tamma_computer_use::{
+            memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig,
+        };
+
+        let run_case = |replies: Vec<&str>, configured: Vec<VisualInteraction>| {
+            let tmp = tempfile::tempdir().unwrap();
+            let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+            fake.set_console(vec![]);
+            fake.set_network(vec![]);
+            let mut rt_cfg = RuntimeConfig::new(tmp.path().join("native"));
+            let mut backends = Backends::platform_default();
+            backends.browser = vec![Arc::new(fake)];
+            rt_cfg.backends = backends;
+            rt_cfg.clock = Arc::new(ManualClock::new(0));
+            let rt = Arc::new(NativeRuntime::open(rt_cfg, memory_sink().0).unwrap());
+
+            let chat = crate::ports::ScriptedChat::new();
+            for r in replies {
+                chat.push(crate::ports::ChatReply {
+                    text: r.into(),
+                    tool_calls: Vec::new(),
+                    provider_instance_id: Some("scripted".into()),
+                    output_tokens: 16,
+                    models: Default::default(),
+                });
+            }
+            let mut wf_cfg = crate::WorkflowsConfig::new(
+                tmp.path().join("workflows"),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            );
+            wf_cfg.ports.native = Some(rt);
+            wf_cfg.ports.chat = chat;
+            let wf_svc = Workflows::open(wf_cfg, Arc::new(|_| Ok(()))).unwrap();
+            let artifacts = tmp.path().join("artifacts");
+            std::fs::create_dir_all(&artifacts).unwrap();
+            let row = WorkflowRow {
+                workflow_id: "wf-a1".into(),
+                definition_id: "adl.issue-to-pr".into(),
+                definition_version: 1,
+                issue_id: "ISSUE-A1".into(),
+                project_id: "proj".into(),
+                correlation_id: "corr".into(),
+                status: "running".into(),
+                stage_index: 0,
+                generation: 1,
+                dry_run: false,
+                params: json!({"brief": "Move a booking"}),
+                outputs: Default::default(),
+                accepted: Default::default(),
+                graph: Vec::new(),
+                escalation: None,
+                occurrence_id: None,
+                created_at: "2026-12-18T00:00:00Z".into(),
+                updated_at: "2026-12-18T00:00:00Z".into(),
+            };
+            let bh = wf_svc.resolve_headless_broker().unwrap();
+            wf_svc
+                .execute_headless_checks(
+                    &row,
+                    "visual_verify",
+                    bh.broker(),
+                    "http://127.0.0.1:49154/",
+                    &configured,
+                    &HashSet::new(),
+                    &HashSet::new(),
+                    &artifacts,
+                    true,
+                    false,
+                    None,
+                    Some("AC-1: Move a booking to another room and time slot."),
+                )
+                .unwrap()
+        };
+
+        // 1. passed:true with 0 executed actions must be inconclusive (blocking), never pass.
+        let p_zero = run_case(
+            vec![r#"{"done":true,"passed":true,"summary":"looks fine"}"#],
+            vec![],
+        );
+        assert!(!p_zero.passed, "0-action passed:true must fail: {p_zero:?}");
+        assert!(p_zero.blocks_completion);
+        assert!(!p_zero.flow_no_flow);
+        assert!(!p_zero.checks.interactions.passed);
+        assert!(p_zero.findings.iter().any(|f| f.severity == "blocking"
+            && f.message
+                .contains("without executing any successful browser actions")));
+
+        // 2. Action on turn 1 followed by no_flow on turn 2 must be inconclusive, never "pass (1 executed)".
+        let p_after = run_case(
+            vec![
+                r#"{"done":false,"label":"try","actions":[{"kind":"click","target":"Sign in"}]}"#,
+                r#"{"done":true,"passed":true,"no_flow":true,"summary":"actually no flow"}"#,
+            ],
+            vec![],
+        );
+        assert!(
+            !p_after.passed,
+            "no_flow after action must fail: {p_after:?}"
+        );
+        assert!(p_after.blocks_completion);
+        assert!(!p_after.flow_no_flow);
+        let brief_after = format_review_brief(&p_after);
+        assert!(
+            !brief_after.contains("interactions=pass") && !brief_after.contains("PASSED"),
+            "brief must not claim pass: {brief_after}"
+        );
+
+        // 3. Turn-1 no_flow alongside a configured interaction still reports unverified (never pass).
+        let p_conf = run_case(
+            vec![r#"{"done":true,"no_flow":true,"summary":"static page only"}"#],
+            vec![VisualInteraction {
+                kind: InteractionKind::Click,
+                target: "Sign in".into(),
+                value: None,
+                expect_text: None,
+                label: Some("click-sign-in".into()),
+            }],
+        );
+        assert!(!p_conf.passed, "no_flow must not set passed=true");
+        assert!(!p_conf.blocks_completion, "turn-1 no_flow is non-blocking");
+        assert!(p_conf.flow_no_flow);
+        let brief_conf = format_review_brief(&p_conf);
+        assert!(
+            brief_conf.contains("UNVERIFIED")
+                && brief_conf.contains("interactions=unverified (no_flow; 1 configured executed)"),
+            "brief must report unverified even with configured interaction: {brief_conf}"
+        );
+        assert!(
+            !brief_conf.contains("PASSED") && !brief_conf.contains("interactions=pass"),
+            "no_flow must never display PASSED or interactions=pass: {brief_conf}"
+        );
+    }
+
+    #[test]
+    fn c1_timeout_cancels_turn_and_forgets_only_after_reply_ends() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+        use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
+        use tamma_computer_use::{
+            memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig,
+        };
+
+        #[derive(Debug)]
+        struct CancelAwareChat {
+            cancelled_keys: Mutex<Vec<String>>,
+            cancelled: AtomicBool,
+            reply_finished: AtomicBool,
+            forgot_before_finish: AtomicBool,
+            forgot_after_finish: AtomicBool,
+            done_cv: (Mutex<bool>, std::sync::Condvar),
+        }
+
+        impl crate::ports::ChatModel for CancelAwareChat {
+            fn reply(
+                &self,
+                _req: &crate::ports::ChatRequest,
+            ) -> std::result::Result<crate::ports::ChatReply, crate::ports::PortError> {
+                let start = std::time::Instant::now();
+                while !self.cancelled.load(Ordering::SeqCst)
+                    && start.elapsed() < std::time::Duration::from_secs(2)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                self.reply_finished.store(true, Ordering::SeqCst);
+                Err(crate::ports::PortError::retryable("cancelled"))
+            }
+
+            fn cancel_turn(&self, req: &crate::ports::ChatRequest) {
+                if let Some(k) = req.workflow_id.clone() {
+                    self.cancelled_keys.lock().unwrap().push(k);
+                }
+                self.cancelled.store(true, Ordering::SeqCst);
+            }
+
+            fn forget_turn(&self, _req: &crate::ports::ChatRequest) {
+                if self.reply_finished.load(Ordering::SeqCst) {
+                    self.forgot_after_finish.store(true, Ordering::SeqCst);
+                } else {
+                    self.forgot_before_finish.store(true, Ordering::SeqCst);
+                }
+                let (lock, cv) = &self.done_cv;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+        }
+
+        let chat = Arc::new(CancelAwareChat {
+            cancelled_keys: Mutex::new(Vec::new()),
+            cancelled: AtomicBool::new(false),
+            reply_finished: AtomicBool::new(false),
+            forgot_before_finish: AtomicBool::new(false),
+            forgot_after_finish: AtomicBool::new(false),
+            done_cv: (Mutex::new(false), std::sync::Condvar::new()),
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        fake.set_console(vec![]);
+        fake.set_network(vec![]);
+        let mut rt_cfg = RuntimeConfig::new(tmp.path().join("native"));
+        let mut backends = Backends::platform_default();
+        backends.browser = vec![Arc::new(fake)];
+        rt_cfg.backends = backends;
+        rt_cfg.clock = Arc::new(ManualClock::new(0));
+        let rt = Arc::new(NativeRuntime::open(rt_cfg, memory_sink().0).unwrap());
+
+        let mut wf_cfg = crate::WorkflowsConfig::new(
+            tmp.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        wf_cfg.ports.native = Some(rt);
+        wf_cfg.ports.chat = chat.clone();
+        let wf_svc = Workflows::open(wf_cfg, Arc::new(|_| Ok(()))).unwrap();
+        let artifacts = tmp.path().join("artifacts");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        let row = WorkflowRow {
+            workflow_id: "wf-c1".into(),
+            definition_id: "adl.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "ISSUE-C1".into(),
+            project_id: "proj".into(),
+            correlation_id: "corr".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: json!({"brief": "Move booking"}),
+            outputs: Default::default(),
+            accepted: Default::default(),
+            graph: Vec::new(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: "2026-12-18T00:00:00Z".into(),
+            updated_at: "2026-12-18T00:00:00Z".into(),
+        };
+
+        let bh = wf_svc.resolve_headless_broker().unwrap();
+        let session = bh
+            .broker()
+            .open_headless_session("t-c1", Some("http://127.0.0.1:49154/".into()))
+            .unwrap();
+        let mut governed = Vec::new();
+        let mut screenshots = Vec::new();
+        let mut findings = Vec::new();
+        let mut cursor = ConsoleErrorCursor::default();
+        let (mut l, mut bi, mut bl, mut ci, mut cm, mut fails, mut exec, mut shot_idx) =
+            (0, 0, 0, 0, 0u32, 0, 0, 0);
+        let mut state = InteractiveFlowState {
+            governed_actions: &mut governed,
+            screenshots: &mut screenshots,
+            findings: &mut findings,
+            console_cursor: &mut cursor,
+            layout_issues: &mut l,
+            broken_images: &mut bi,
+            broken_links: &mut bl,
+            contrast_issues: &mut ci,
+            contrast_measured: &mut cm,
+            interaction_failures: &mut fails,
+            interactions_executed: &mut exec,
+            shot_index: &mut shot_idx,
+        };
+
+        let outcome = wf_svc
+            .run_interactive_flow_check_with_budget(
+                &row,
+                "visual_verify",
+                bh.broker(),
+                "t-c1",
+                &session.session_id,
+                "http://127.0.0.1:49154/",
+                &artifacts,
+                true,
+                "AC-1: Move booking.",
+                &mut state,
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                std::time::Duration::from_millis(30),
+            )
+            .unwrap();
+        assert_eq!(fails, 1);
+        assert!(outcome
+            .summary
+            .as_deref()
+            .is_some_and(|s| s.contains("timed out")));
+
+        let (lock, cv) = &chat.done_cv;
+        let guard = lock.lock().unwrap();
+        let _ = cv
+            .wait_timeout_while(guard, std::time::Duration::from_secs(2), |done| !*done)
+            .unwrap();
+
+        assert_eq!(
+            *chat.cancelled_keys.lock().unwrap(),
+            vec!["wf-c1:visual_verify:flow:1".to_owned()],
+            "timeout must cancel the exact flow turn key"
+        );
+        assert!(
+            !chat.forgot_before_finish.load(Ordering::SeqCst),
+            "forget_turn must never run before reply finishes"
+        );
+        assert!(
+            chat.forgot_after_finish.load(Ordering::SeqCst),
+            "forget_turn must run after the cancelled reply finishes"
+        );
+    }
+
+    #[test]
+    fn minor_env_files_not_copied_when_no_flow_is_planned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = tamma_git::Git::system().unwrap();
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = git.cmd(dir).args(args).run_allow_fail().unwrap();
+            assert!(out.success(), "git {args:?} failed: {}", out.stderr);
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run_git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join(".gitignore"), ".env.local\n").unwrap();
+        std::fs::write(repo.join("index.html"), "<h1>Hi</h1>").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+        let head = run_git(&repo, &["rev-parse", "HEAD"]);
+        std::fs::write(repo.join(".env.local"), "SECRET=1\n").unwrap();
+
+        let ws = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+                .unwrap(),
+        );
+        let mut wf_cfg = crate::WorkflowsConfig::new(
+            tmp.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        wf_cfg.ports.workspace = Some(ws);
+        let wf_svc = Workflows::open(wf_cfg, Arc::new(|_| Ok(()))).unwrap();
+        // No brief, no plan, no design => flow_context is empty => no interactive flow planned.
+        let mut outputs = serde_json::Map::new();
+        outputs.insert(
+            "implement".to_owned(),
+            json!({
+                "head": head,
+                "worktree_path": repo.to_string_lossy(),
+            }),
+        );
+        let row = WorkflowRow {
+            workflow_id: "wf-no-env-copy".into(),
+            definition_id: "adl.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "ISSUE-NE".into(),
+            project_id: "proj".into(),
+            correlation_id: "corr".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: json!({
+                "repo_path": repo.to_string_lossy(),
+                "preview_command": ["npm", "run", "dev"],
+                "preview_url": "http://127.0.0.1:49154/",
+            }),
+            outputs,
+            accepted: Default::default(),
+            graph: Vec::new(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: "2026-12-18T00:00:00Z".into(),
+            updated_at: "2026-12-18T00:00:00Z".into(),
+        };
+        wf_svc
+            .tx(|tx| {
+                tx.execute(
+                    "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id, project_id, correlation_id, status, stage_index, generation, dry_run, params, graph, accepted, outputs, escalation, occurrence_id, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, '[]', '{}', ?11, NULL, NULL, ?12, ?12)",
+                    rusqlite::params![
+                        row.workflow_id,
+                        row.definition_id,
+                        row.definition_version,
+                        row.issue_id,
+                        row.project_id,
+                        row.correlation_id,
+                        row.status,
+                        row.stage_index,
+                        row.generation,
+                        serde_json::to_string(&row.params).unwrap(),
+                        serde_json::to_string(&row.outputs).unwrap(),
+                        row.created_at,
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let step = wf_svc
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        assert!(
+            matches!(step, crate::engine::Step::Waiting { .. }),
+            "expected governance gate bookmark"
+        );
+        let inbox = wf_svc.task_inbox(json!({"state": "pending"})).unwrap();
+        let task = inbox["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["workflow_id"] == row.workflow_id)
+            .expect("pending gate task should exist");
+        assert_eq!(task["subject"]["interactive_flow"], json!(false));
+        assert_eq!(
+            task["subject"]["copied_env_files"],
+            json!([]),
+            "env files must not be scheduled for copy when no interactive flow is planned"
         );
     }
 }

@@ -178,30 +178,37 @@ impl Workspace {
     ) -> PreviewDepShare {
         let hooks = self.deps_hooks_snapshot();
         let canonical_source = deps::canonical_project_path(source_root);
-        let plan = match deps::evaluate_match(
+        let deadline = std::time::Instant::now() + copy_deadline;
+        let plan = match deps::evaluate_match_bounded(
             &self.git,
             &canonical_source,
             checkout_path,
             None,
             hooks.runtime_probe.as_ref(),
+            Some(deadline),
         ) {
             MatchEvaluation::Matched(plan) => plan,
             MatchEvaluation::NoMatch {
                 reason: NoMatchReason::InstallLockfileMismatch,
                 ..
             } => {
-                // `evaluate_match` also returns `InstallLockfileMismatch` when a huge dependency
-                // tree (>200k entries) trips `MAX_DEP_VERIFY_ENTRIES`. When `source_root` has a
-                // complete install for the same ecosystem and matching lockfile/manifest, record
-                // `limit_exceeded` so callers can skip gracefully instead of blocking.
+                // `evaluate_match_bounded` also returns `InstallLockfileMismatch` when a huge
+                // dependency tree (>200k entries) trips `MAX_DEP_VERIFY_ENTRIES` or exceeds
+                // `deadline`. When `source_root` has a complete install for the same ecosystem,
+                // record `limit_exceeded` so callers can skip gracefully instead of blocking.
+                let timed_out = std::time::Instant::now() >= deadline;
                 let detected = deps::detect_ecosystem(checkout_path);
                 let limit_hit = detected.ecosystem.needs_worktree_deps()
                     && deps::complete_install_entries(&canonical_source, detected.ecosystem)
                         .is_some();
                 return PreviewDepShare {
                     entries: Vec::new(),
-                    limit_exceeded: limit_hit.then(|| {
-                        "dependency tree exceeded verification/copy size limit".to_owned()
+                    limit_exceeded: (limit_hit || timed_out).then(|| {
+                        if timed_out {
+                            "dependency verification exceeded time limit".to_owned()
+                        } else {
+                            "dependency tree exceeded verification/copy size limit".to_owned()
+                        }
                     }),
                 };
             }
@@ -209,12 +216,13 @@ impl Workspace {
                 return PreviewDepShare::default();
             }
         };
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         match deps::execute_share_bounded(
             &plan,
             checkout_path,
             hooks.share_backend.as_ref(),
             prefer_link_without_cow,
-            Some(copy_deadline),
+            Some(remaining),
         ) {
             Ok(record) => PreviewDepShare {
                 entries: record.dep_entries,

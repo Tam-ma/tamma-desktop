@@ -2878,6 +2878,9 @@ pub trait ChatModel: Send + Sync + Debug {
 
     /// The turn `req` belongs to is over: drop what was kept for keys used only by it.
     fn forget_turn(&self, _req: &ChatRequest) {}
+
+    /// Requests cancellation of an in-flight turn for `req` (for example after a per-turn timeout).
+    fn cancel_turn(&self, _req: &ChatRequest) {}
 }
 
 /// Provider-backed chat: one `tamma-providers` turn with role `orchestrator`. A reply line that
@@ -2886,6 +2889,7 @@ pub trait ChatModel: Send + Sync + Debug {
 pub struct HubChat {
     turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
     hub: Arc<tamma_providers::ProviderHub>,
+    cancelled_turns: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl HubChat {
@@ -2893,7 +2897,11 @@ impl HubChat {
         hub: Arc<tamma_providers::ProviderHub>,
         turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
     ) -> Self {
-        HubChat { hub, turns }
+        HubChat {
+            hub,
+            turns,
+            cancelled_turns: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        }
     }
 }
 
@@ -2921,11 +2929,32 @@ impl ChatModel for HubChat {
 
     fn forget_turn(&self, req: &ChatRequest) {
         let keys = [req.workflow_id.clone(), Some(busy_message_key(req))];
+        let mut cancelled = self
+            .cancelled_turns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         for key in keys.into_iter().flatten() {
+            cancelled.remove(&key);
             if single_turn_key(&req.project_id, &key) {
                 // Best effort: a route left behind costs a little state, never a wrong answer.
                 let _ = self.hub.forget_route(&key);
             }
+        }
+    }
+
+    fn cancel_turn(&self, req: &ChatRequest) {
+        if let Some(key) = req
+            .workflow_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            self.cancelled_turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key.to_owned());
+            self.turns.cancel_sub_thread(key, key);
+            self.turns.cancel_workflow(key);
         }
     }
 
@@ -2960,7 +2989,27 @@ impl ChatModel for HubChat {
         // A person's message never waits for, or is refused by, a turn already live on the
         // project's chat key (an earlier reply, a wake-up): it runs at once on a key of its own,
         // so a provider or model switch takes effect on this message.
-        let v = match self.turns.run_owned(&self.hub, spec.clone(), None, None) {
+        let sub_thread_key = req
+            .workflow_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned);
+        let is_cancelled = || {
+            sub_thread_key.as_deref().is_some_and(|k| {
+                self.cancelled_turns
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .contains(k)
+            })
+        };
+        let v = match self.turns.run_owned_unless(
+            &self.hub,
+            spec.clone(),
+            sub_thread_key.as_deref(),
+            None,
+            &is_cancelled,
+        ) {
             Err(e)
                 if req.workflow_id.is_none()
                     && e.data.as_ref().and_then(|d| d["reason"].as_str())

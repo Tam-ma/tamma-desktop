@@ -1263,6 +1263,26 @@ pub fn evaluate_match(
     base_oid: Option<&str>,
     runtime_probe: &dyn RuntimeProbe,
 ) -> MatchEvaluation {
+    evaluate_match_bounded(
+        git,
+        project_root,
+        worktree_path,
+        base_oid,
+        runtime_probe,
+        None,
+    )
+}
+
+/// Like [`evaluate_match`], but bounds filesystem walks (symlink and lockfile verification) by
+/// `deadline` so slow/huge dependency trees never hang ephemeral preview setup.
+pub fn evaluate_match_bounded(
+    git: &Git,
+    project_root: &Path,
+    worktree_path: &Path,
+    base_oid: Option<&str>,
+    runtime_probe: &dyn RuntimeProbe,
+    deadline: Option<std::time::Instant>,
+) -> MatchEvaluation {
     let wt = detect_ecosystem(worktree_path);
     if !wt.ecosystem.needs_worktree_deps() {
         return MatchEvaluation::NoMatch {
@@ -1273,13 +1293,14 @@ pub fn evaluate_match(
         };
     }
     let Some(wt_lock_rel) = wt.lockfile_rel.clone() else {
-        return evaluate_lockless_match(
+        return evaluate_lockless_match_bounded(
             git,
             project_root,
             worktree_path,
             base_oid,
             runtime_probe,
             &wt,
+            deadline,
         );
     };
     let wt_lock_sha = sha256_file(worktree_path, &wt_lock_rel);
@@ -1290,6 +1311,10 @@ pub fn evaluate_match(
         lockfile_rel: Some(wt_lock_rel.clone()),
         lockfile_sha256: wt_lock_sha.clone(),
     };
+
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return no_match(NoMatchReason::InstallLockfileMismatch);
+    }
 
     // Condition 4: no diff to manifest or lockfile in the worktree.
     if worktree_has_manifest_or_lockfile_diff(
@@ -1330,7 +1355,13 @@ pub fn evaluate_match(
     let Some(dep_entries) = complete_install_entries(project_root, wt.ecosystem) else {
         return no_match(NoMatchReason::IncompleteInstallMarker);
     };
-    if !verify_install_matches_lockfile(project_root, wt.ecosystem, &wt_lock_rel, &dep_entries) {
+    if !verify_install_matches_lockfile_bounded(
+        project_root,
+        wt.ecosystem,
+        &wt_lock_rel,
+        &dep_entries,
+        deadline,
+    ) {
         return no_match(NoMatchReason::InstallLockfileMismatch);
     }
 
@@ -1620,13 +1651,14 @@ fn verify_lockless_install(
 /// checkout has any lockfile entry (including symlinks), the install passes marker/declared-dep
 /// validation and holds no escaping symlink, and the runtime matches. Anything else is
 /// [`NoMatchReason::NotNeeded`], which records the lockless outcome as before.
-fn evaluate_lockless_match(
+fn evaluate_lockless_match_bounded(
     git: &Git,
     project_root: &Path,
     worktree_path: &Path,
     base_oid: Option<&str>,
     runtime_probe: &dyn RuntimeProbe,
     wt: &DetectedProject,
+    deadline: Option<std::time::Instant>,
 ) -> MatchEvaluation {
     let not_needed = MatchEvaluation::NoMatch {
         ecosystem: wt.ecosystem,
@@ -1680,7 +1712,10 @@ fn evaluate_lockless_match(
         let Ok(Some(entry_path)) = resolve_contained_path_no_follow(&canonical_project, rel) else {
             return not_needed;
         };
-        if !tree_has_no_escaping_symlinks(&canonical_project, &entry_path, rel) {
+        if !matches!(
+            tree_has_no_escaping_symlinks_bounded(&canonical_project, &entry_path, rel, deadline),
+            SymlinkWalkResult::Clean
+        ) {
             return not_needed;
         }
     }
@@ -1712,6 +1747,22 @@ pub fn verify_install_matches_lockfile(
     lockfile_rel: &str,
     dep_entries: &[String],
 ) -> bool {
+    verify_install_matches_lockfile_bounded(
+        project_root,
+        ecosystem,
+        lockfile_rel,
+        dep_entries,
+        None,
+    )
+}
+
+fn verify_install_matches_lockfile_bounded(
+    project_root: &Path,
+    ecosystem: Ecosystem,
+    lockfile_rel: &str,
+    dep_entries: &[String],
+    deadline: Option<std::time::Instant>,
+) -> bool {
     let Ok(canonical_project) = tamma_core::paths::canonicalize(project_root) else {
         return false;
     };
@@ -1720,9 +1771,15 @@ pub fn verify_install_matches_lockfile(
         let Ok(Some(entry_path)) = resolve_contained_path_no_follow(&canonical_project, rel) else {
             return false;
         };
-        if !tree_has_no_escaping_symlinks(&canonical_project, &entry_path, rel) {
+        if !matches!(
+            tree_has_no_escaping_symlinks_bounded(&canonical_project, &entry_path, rel, deadline),
+            SymlinkWalkResult::Clean
+        ) {
             return false;
         }
+    }
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return false;
     }
 
     match ecosystem {
@@ -3048,41 +3105,62 @@ fn verify_bundler_install_matches_lockfile(project_root: &Path, lockfile_rel: &s
     !lockfile_newer_than_marker(project_root, lockfile_rel, "vendor/bundle")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SymlinkWalkResult {
+    Clean,
+    Invalid,
+    TimedOut,
+}
+
 /// Checks that no symlink inside `entry_path` escapes `entry_root` (except `.venv/bin/python*`
-/// symlinks pointing to a trusted non-project system executable).
-fn tree_has_no_escaping_symlinks(
+/// symlinks pointing to a trusted non-project system executable), bounded by `deadline` when set.
+fn tree_has_no_escaping_symlinks_bounded(
     canonical_project: &Path,
     entry_path: &Path,
     entry_rel: &str,
-) -> bool {
+    deadline: Option<std::time::Instant>,
+) -> SymlinkWalkResult {
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return SymlinkWalkResult::TimedOut;
+    }
     let Ok(meta) = std::fs::symlink_metadata(entry_path) else {
-        return false;
+        return SymlinkWalkResult::Invalid;
     };
     if meta.file_type().is_symlink() {
-        return false;
+        return SymlinkWalkResult::Invalid;
     }
     if !meta.is_dir() {
-        return true;
+        return SymlinkWalkResult::Clean;
     }
     let Ok(entry_root) = tamma_core::paths::canonicalize(entry_path) else {
-        return false;
+        return SymlinkWalkResult::Invalid;
     };
     let allow_venv_python_links = entry_rel == ".venv";
     let mut stack = vec![entry_root.clone()];
     let mut visited = 0usize;
     while let Some(dir) = stack.pop() {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return SymlinkWalkResult::TimedOut;
+        }
         let Ok(read_dir) = std::fs::read_dir(&dir) else {
-            return false;
+            return SymlinkWalkResult::Invalid;
         };
         for item in read_dir {
             visited += 1;
             if visited > MAX_DEP_VERIFY_ENTRIES {
-                return false;
+                return SymlinkWalkResult::Invalid;
             }
-            let Ok(item) = item else { return false };
+            if visited.is_multiple_of(256)
+                && deadline.is_some_and(|d| std::time::Instant::now() >= d)
+            {
+                return SymlinkWalkResult::TimedOut;
+            }
+            let Ok(item) = item else {
+                return SymlinkWalkResult::Invalid;
+            };
             let path = item.path();
             let Ok(m) = std::fs::symlink_metadata(&path) else {
-                return false;
+                return SymlinkWalkResult::Invalid;
             };
             if m.file_type().is_symlink() {
                 if !is_allowed_dep_symlink(
@@ -3091,14 +3169,34 @@ fn tree_has_no_escaping_symlinks(
                     &path,
                     allow_venv_python_links,
                 ) {
-                    return false;
+                    return SymlinkWalkResult::Invalid;
                 }
             } else if m.is_dir() {
                 stack.push(path);
             }
         }
     }
-    true
+    SymlinkWalkResult::Clean
+}
+
+fn check_no_escaping_symlinks_io(
+    canonical_root: &Path,
+    entry_path: &Path,
+    entry_rel: &str,
+    deadline: Option<std::time::Instant>,
+    invalid_msg: &str,
+) -> std::io::Result<()> {
+    match tree_has_no_escaping_symlinks_bounded(canonical_root, entry_path, entry_rel, deadline) {
+        SymlinkWalkResult::Clean => Ok(()),
+        SymlinkWalkResult::TimedOut => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "dependency verification walk exceeded time limit",
+        )),
+        SymlinkWalkResult::Invalid => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            invalid_msg,
+        )),
+    }
 }
 
 fn is_allowed_venv_python_symlink(
@@ -3838,14 +3936,17 @@ pub fn execute_share_bounded(
             ));
         }
         // Reject any absolute or escaping symlink inside the source tree before cloning/copying.
-        if !tree_has_no_escaping_symlinks(&canonical_project, &real_src, rel) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "dependency source contains absolute or escaping symlink",
-            ));
-        }
+        let share_deadline = copy_deadline.map(|d| std::time::Instant::now() + d);
+        check_no_escaping_symlinks_io(
+            &canonical_project,
+            &real_src,
+            rel,
+            share_deadline,
+            "dependency source contains absolute or escaping symlink",
+        )?;
         to_provision.push((rel.clone(), real_src, dst));
     }
+    let share_deadline = copy_deadline.map(|d| std::time::Instant::now() + d);
 
     // 1. Try copy-on-write clone for every entry.
     let mut cloned_ok = !to_provision.is_empty();
@@ -3860,17 +3961,28 @@ pub fn execute_share_bounded(
             Ok(()) => {
                 // Re-verify the cloned tree holds no absolute or escaping symlinks pointing back
                 // into `canonical_project` (closes TOCTOU window during clone).
-                if !tree_has_no_escaping_symlinks(&canonical_project, dst, rel)
-                    || !tree_has_no_escaping_symlinks(&canonical_wt, dst, rel)
-                {
+                let post_check = check_no_escaping_symlinks_io(
+                    &canonical_project,
+                    dst,
+                    rel,
+                    share_deadline,
+                    "cloned dependency tree contains absolute or escaping symlink",
+                )
+                .and_then(|()| {
+                    check_no_escaping_symlinks_io(
+                        &canonical_wt,
+                        dst,
+                        rel,
+                        share_deadline,
+                        "cloned dependency tree contains absolute or escaping symlink",
+                    )
+                });
+                if let Err(err) = post_check {
                     remove_worktree_dep_entry(&canonical_wt, rel)?;
                     for r in created.drain(..) {
                         remove_worktree_dep_entry(&canonical_wt, &r)?;
                     }
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "cloned dependency tree contains absolute or escaping symlink",
-                    ));
+                    return Err(err);
                 }
                 created.push(rel.clone());
             }
@@ -3926,7 +4038,7 @@ pub fn execute_share_bounded(
     //      child processes can NEVER write through symlinks into the original checkout.
     //    - Sandboxed (`sandbox_write_confined`): read-only links (`DepsMode::Linked`).
     if !sandbox_write_confined {
-        let deadline = copy_deadline.map(|d| std::time::Instant::now() + d);
+        let deadline = share_deadline;
         for (rel, src, dst) in &to_provision {
             let copy_res = backend
                 .private_copy_with_deadline(src, dst, deadline)
@@ -3934,15 +4046,20 @@ pub fn execute_share_bounded(
                     // Re-verify the copied tree holds no absolute or escaping symlinks pointing back
                     // into `canonical_project` (closes TOCTOU window during copy and catches unsafe
                     // symlinks produced by any custom backend).
-                    if !tree_has_no_escaping_symlinks(&canonical_project, dst, rel)
-                        || !tree_has_no_escaping_symlinks(&canonical_wt, dst, rel)
-                    {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            "copied dependency tree contains absolute or escaping symlink",
-                        ));
-                    }
-                    Ok(())
+                    check_no_escaping_symlinks_io(
+                        &canonical_project,
+                        dst,
+                        rel,
+                        deadline,
+                        "copied dependency tree contains absolute or escaping symlink",
+                    )?;
+                    check_no_escaping_symlinks_io(
+                        &canonical_wt,
+                        dst,
+                        rel,
+                        deadline,
+                        "copied dependency tree contains absolute or escaping symlink",
+                    )
                 });
             if let Err(copy_err) = copy_res {
                 let mut cleanup_err = remove_worktree_dep_entry(&canonical_wt, rel).err();
@@ -5617,6 +5734,60 @@ mod tests {
             "yarn.lock",
             &[],
         ));
+    }
+
+    #[test]
+    fn evaluate_match_bounded_and_symlink_walk_respect_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(proj.join("node_modules/a")).unwrap();
+        std::fs::write(
+            proj.join("node_modules/a/index.js"),
+            "module.exports = 1;\n",
+        )
+        .unwrap();
+        let canonical = tamma_core::paths::canonicalize(&proj).unwrap();
+        let nm = canonical.join("node_modules");
+
+        // Healthy tree with no deadline succeeds.
+        assert_eq!(
+            tree_has_no_escaping_symlinks_bounded(&canonical, &nm, "node_modules", None),
+            SymlinkWalkResult::Clean
+        );
+        // Already-expired deadline returns TimedOut immediately.
+        let expired = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(1))
+            .unwrap_or_else(std::time::Instant::now);
+        assert_eq!(
+            tree_has_no_escaping_symlinks_bounded(&canonical, &nm, "node_modules", Some(expired)),
+            SymlinkWalkResult::TimedOut
+        );
+
+        // `evaluate_match_bounded` also respects an expired deadline without walking the tree.
+        let git = Git::system().unwrap();
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = git.cmd(dir).args(args).run_allow_fail().unwrap();
+            assert!(out.success(), "git {args:?} failed: {}", out.stderr);
+        };
+        run_git(&proj, &["init", "-b", "main"]);
+        std::fs::write(proj.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(
+            proj.join("package-lock.json"),
+            r#"{"name":"app","lockfileVersion":3,"packages":{"":{"name":"app"}}}"#,
+        )
+        .unwrap();
+        let res =
+            evaluate_match_bounded(&git, &proj, &proj, None, &SystemRuntimeProbe, Some(expired));
+        assert!(
+            matches!(
+                res,
+                MatchEvaluation::NoMatch {
+                    reason: NoMatchReason::InstallLockfileMismatch,
+                    ..
+                }
+            ),
+            "expired deadline must bail out early: {res:?}"
+        );
     }
 }
 
