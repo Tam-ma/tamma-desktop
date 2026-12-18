@@ -40,6 +40,26 @@ pub enum ProviderNotice {
         to: NamedAccount,
         reason: String,
     },
+    /// A higher-ranked chosen account/model was skipped for a role because its driver cannot
+    /// enforce the turn's required tool allowlist or turn limit; Tamma used another ranked
+    /// account instead.
+    RestrictionsSkipped {
+        from: NamedAccount,
+        from_model: String,
+        to: NamedAccount,
+        to_model: String,
+        role: String,
+    },
+}
+
+fn account_with_model(account: &NamedAccount, model: &str) -> String {
+    let name = account.display_name();
+    let model = model.trim();
+    if model.is_empty() {
+        name
+    } else {
+        format!("{name} ({model})")
+    }
 }
 
 impl ProviderNotice {
@@ -50,7 +70,8 @@ impl ProviderNotice {
             ProviderNotice::Back { account, .. } | ProviderNotice::ToolsVisible { account } => {
                 account
             }
-            ProviderNotice::Switched { from, .. } => from,
+            ProviderNotice::Switched { from, .. }
+            | ProviderNotice::RestrictionsSkipped { from, .. } => from,
         }
     }
 
@@ -63,6 +84,17 @@ impl ProviderNotice {
             ProviderNotice::Switched { to, reason, .. } => {
                 format!("switched:{reason}:{}", to.account_id.to_ascii_lowercase())
             }
+            ProviderNotice::RestrictionsSkipped {
+                from_model,
+                to,
+                to_model,
+                ..
+            } => format!(
+                "restrictions_skipped:{}:{}:{}",
+                from_model.trim().to_ascii_lowercase(),
+                to.account_id.to_ascii_lowercase(),
+                to_model.trim().to_ascii_lowercase()
+            ),
         }
     }
 
@@ -123,6 +155,26 @@ impl ProviderNotice {
                     format!("{from} ran into errors, so I moved work to {to}.")
                 }
             }
+            ProviderNotice::RestrictionsSkipped {
+                from,
+                from_model,
+                to,
+                to_model,
+                role,
+            } => {
+                let from_label = account_with_model(from, from_model);
+                let to_label = account_with_model(to, to_model);
+                let role = role.trim();
+                if role.is_empty() {
+                    format!(
+                        "{from_label} was skipped because it can't enforce tool allowlists or turn limits; I'm using {to_label} instead."
+                    )
+                } else {
+                    format!(
+                        "{from_label} was skipped for {role} steps because it can't enforce tool allowlists or turn limits; I'm using {to_label} instead."
+                    )
+                }
+            }
         }
     }
 
@@ -145,6 +197,21 @@ impl ProviderNotice {
             ProviderNotice::Switched { from, to, reason } => {
                 json!({"event": "switched", "account": from, "to": to, "reason": reason})
             }
+            ProviderNotice::RestrictionsSkipped {
+                from,
+                from_model,
+                to,
+                to_model,
+                role,
+            } => json!({
+                "event": "restrictions_skipped",
+                "account": from,
+                "fromModel": from_model,
+                "to": to,
+                "toModel": to_model,
+                "role": role,
+                "reason": "restrictions_unenforced",
+            }),
         }
     }
 }

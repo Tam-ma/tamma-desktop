@@ -72,6 +72,9 @@ pub struct Limits {
     pub max_queued_occurrences: u32,
     /// Grace window: a cron occurrence older than this when evaluated is "missed".
     pub misfire_grace_ms: i64,
+    /// How long the check before merge waits for the asked-items read that review
+    /// started on the same change, before it stops that read and starts its own.
+    pub early_read_wait: Duration,
 }
 
 impl Default for Limits {
@@ -83,6 +86,7 @@ impl Default for Limits {
             test_timeout: Duration::from_secs(600),
             max_queued_occurrences: 1,
             misfire_grace_ms: 60_000,
+            early_read_wait: Duration::from_secs(120),
         }
     }
 }
@@ -279,6 +283,13 @@ pub trait CloudPlanner: Send + Sync {
 /// What a cancelled debug or coding run wakes: (the work run, the coding run of a hand-off).
 pub(crate) type WakeTargets = (Option<String>, Option<String>);
 
+/// The database and its ordered outbox share a lifetime, including for background writes.
+pub(crate) struct WorkflowStore {
+    conn: Mutex<Connection>,
+    sink: EventSink,
+    flush_lock: Mutex<()>,
+}
+
 /// A checkout removal that must wait for the last reader to exit.
 pub(crate) type CheckoutCleanup = Box<dyn FnOnce(&Workflows) + Send>;
 
@@ -296,9 +307,7 @@ impl std::ops::Deref for Workflows {
 
 #[doc(hidden)]
 pub struct WorkflowState {
-    conn: Mutex<Connection>,
-    sink: EventSink,
-    flush_lock: Mutex<()>,
+    store: Arc<WorkflowStore>,
     pub(crate) cfg: WorkflowsConfig,
     /// Workflows being driven → "another drive was requested meanwhile".
     pub(crate) driving: Mutex<HashMap<String, bool>>,
@@ -310,9 +319,15 @@ pub struct WorkflowState {
     /// The step briefs of debug and coding runs on Tamma AI, by run id: RAM only (a server
     /// directive's brief is never stored); after a restart the local policy's brief stands in.
     pub(crate) dev_briefs: Mutex<HashMap<String, String>>,
+    /// The Brain step's original raw role per debug/coding run id (RAM only, like the brief).
+    pub(crate) dev_brain_roles: Mutex<HashMap<String, String>>,
+    /// The Brain step's original raw role per requirements run id (RAM only).
+    pub(crate) req_brain_roles: Mutex<HashMap<String, String>>,
+    /// A `file_issue` step's call per run (memory only, like the brief).
+    pub(crate) dev_file_issues: Mutex<HashMap<String, crate::deferred_issue::DeferredIssue>>,
     /// What Tamma AI steps measured, for the runs' evidence folders: RAM only.
     pub(crate) live_evidence: crate::evidence::LiveEvidence,
-    /// One optional read per run, from diff review until the before-merge check.
+    /// One optional read per run, shared by diff review and the premerge decision.
     pub(crate) review_asks: Mutex<HashMap<String, Arc<crate::completion::ReviewAsk>>>,
     /// Failed or merged checkout removals, keyed by the reader's driver id under `driving`.
     pub(crate) checkout_cleanups: Mutex<HashMap<String, Vec<CheckoutCleanup>>>,
@@ -323,6 +338,10 @@ pub struct WorkflowState {
     /// Test harnesses only (`test-fixtures`): a caller's test command counts as the person's
     /// own on an engine with no test command card. Never set in the daemon or Desktop.
     caller_test_command_confirmed: std::sync::atomic::AtomicBool,
+    /// Test harnesses only: actions the policy denies outright, so a test can reach a branch
+    /// the shipped levels never take. Not in a shipped build.
+    #[cfg(feature = "test-fixtures")]
+    blocked_actions_for_tests: Mutex<std::collections::HashSet<String>>,
     pub(crate) project_folder: Mutex<Option<ProjectFolder>>,
     /// The folder of a project that is still registered (no fallback to past runs).
     pub(crate) registered_project: Mutex<Option<ProjectFolder>>,
@@ -406,19 +425,26 @@ impl Workflows {
         crate::orc::begin_boot(&conn)?;
         crate::policy::drop_custom_levels(&conn, &now)?;
         let svc = Workflows(Arc::new(WorkflowState {
-            conn: Mutex::new(conn),
-            sink,
-            flush_lock: Mutex::new(()),
+            store: Arc::new(WorkflowStore {
+                conn: Mutex::new(conn),
+                sink,
+                flush_lock: Mutex::new(()),
+            }),
             cfg,
             driving: Mutex::new(HashMap::new()),
             drive_done: Condvar::new(),
             devrun_wake_on_exit: Mutex::new(HashMap::new()),
             dev_briefs: Mutex::new(HashMap::new()),
+            dev_brain_roles: Mutex::new(HashMap::new()),
+            req_brain_roles: Mutex::new(HashMap::new()),
+            dev_file_issues: Mutex::new(HashMap::new()),
             live_evidence: Mutex::new(Vec::new()),
             review_asks: Mutex::new(HashMap::new()),
             checkout_cleanups: Mutex::new(HashMap::new()),
             live_children: Mutex::new(HashMap::new()),
             caller_test_command_confirmed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "test-fixtures")]
+            blocked_actions_for_tests: Mutex::new(std::collections::HashSet::new()),
             project_config: Mutex::new(None),
             test_command_store: Mutex::new(None),
             role_prompts: Mutex::new(None),
@@ -646,6 +672,35 @@ impl Workflows {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Test harnesses only: the policy denies `action_key` from now on (see
+    /// [`Self::action_decision`]).
+    #[cfg(feature = "test-fixtures")]
+    pub fn block_action_for_tests(&self, action_key: &str) {
+        lock(&self.blocked_actions_for_tests).insert(action_key.to_owned());
+    }
+
+    /// Test harnesses only: answer a run's wait as the Orchestrator does through
+    /// `workflow.answer`, with its authority checks.
+    #[cfg(feature = "test-fixtures")]
+    pub fn devruns_answer_as_orchestrator_for_tests(
+        &self,
+        raw: serde_json::Value,
+    ) -> crate::error::Result<serde_json::Value> {
+        self.devruns_answer(raw, "orchestrator:test", crate::orc::asks::BY)
+    }
+
+    /// The policy's decision for `action_key` (a test harness may have blocked it).
+    pub(crate) fn action_decision(
+        &self,
+        action_key: &str,
+    ) -> crate::error::Result<crate::governance::Decision> {
+        #[cfg(feature = "test-fixtures")]
+        if lock(&self.blocked_actions_for_tests).contains(action_key) {
+            return Ok(crate::governance::Decision::Denied);
+        }
+        self.read(|c| Ok(crate::policy::decide(c, action_key)?.decision))
+    }
+
     /// Whether a test command passed to `workflow.start` is confirmed by being passed: only on
     /// a test harness that said so, and never where a test command card can ask the person.
     pub(crate) fn caller_test_command_confirmed(&self) -> bool {
@@ -686,15 +741,7 @@ impl Workflows {
 
     /// Runs `f` in one `BEGIN IMMEDIATE` transaction, then drains the outbox.
     pub(crate) fn tx<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        let out = {
-            let mut conn = lock(&self.conn);
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let out = f(&tx)?;
-            tx.commit()?;
-            out
-        };
-        self.flush();
-        Ok(out)
+        self.store.tx(f)
     }
 
     /// Number of active executions for the desktop quit decision.
@@ -824,18 +871,46 @@ impl Workflows {
         &self,
         f: impl FnOnce(&std::collections::HashSet<String>) -> T,
     ) -> T {
-        let conn = lock(&self.conn);
+        let conn = lock(&self.store.conn);
         f(&crate::evidence::finished_ids(&conn))
     }
 
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let conn = lock(&self.conn);
-        f(&conn)
+        self.store.read(f)
+    }
+
+    /// A background investigation can publish its result while the runtime is alive, without
+    /// holding the database open across a provider call or reopening it after shutdown.
+    pub(crate) fn weak_store(&self) -> std::sync::Weak<WorkflowStore> {
+        Arc::downgrade(&self.store)
     }
 
     /// Delivers committed outbox events to the sink in commit order. Returns how many were
     /// delivered; stops at the first sink failure (retried on the next flush).
     pub fn flush(&self) -> usize {
+        self.store.flush()
+    }
+}
+
+impl WorkflowStore {
+    pub(crate) fn tx<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let out = {
+            let mut conn = lock(&self.conn);
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let out = f(&tx)?;
+            tx.commit()?;
+            out
+        };
+        self.flush();
+        Ok(out)
+    }
+
+    fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let conn = lock(&self.conn);
+        f(&conn)
+    }
+
+    fn flush(&self) -> usize {
         let _guard = lock(&self.flush_lock);
         let mut delivered = 0;
         loop {
@@ -862,7 +937,9 @@ impl Workflows {
             }
         }
     }
+}
 
+impl Workflows {
     /// Undelivered outbox depth (diagnostics).
     pub fn outbox_pending(&self) -> Result<usize> {
         self.read(|c| {
@@ -1164,7 +1241,7 @@ mod tests {
         insert_workflow(&wf, "wf-live", "waiting");
         let seen = wf.with_finished_runs(|runs| {
             // No run can start, resume or finish while the caller looks.
-            assert!(wf.conn.try_lock().is_err());
+            assert!(wf.store.conn.try_lock().is_err());
             runs.clone()
         });
         let want: std::collections::HashSet<String> =
@@ -1172,7 +1249,7 @@ mod tests {
         assert_eq!(seen, want);
         assert_eq!(wf.finished_run_ids(), want);
         // Released afterwards.
-        assert!(wf.conn.try_lock().is_ok());
+        assert!(wf.store.conn.try_lock().is_ok());
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1451,7 +1528,7 @@ mod tests {
             // Hold `conn` while another thread enters `running_workflow_count()`, then claim
             // `driving` before releasing `conn` (while `last_error` is still set in SQLite).
             // Because `driving` is sampled inside `self.read()`, the live retry is seen as 1.
-            let conn_guard = lock(&wf.conn);
+            let conn_guard = lock(&wf.store.conn);
             let (started_tx, started_rx) = std::sync::mpsc::channel();
             let wf_reader = Arc::clone(&wf);
             let reader = std::thread::spawn(move || {

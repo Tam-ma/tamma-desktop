@@ -213,6 +213,11 @@ export interface MessageItem {
   kind: "message";
   failure?: string | null;
   quota?: ChatQuotaOffer | null;
+  /** The Tamma AI run whose question this note announces (`tamma_ai.waiting`): the thread
+   *  shows that run's open questions under the note, answerable in place. */
+  brainRunId?: string | null;
+  /** Generated run.fixing notice. Keep the source text for locale changes. */
+  repairNotice?: boolean;
   id: string;
   role: "user" | "orc" | "system";
   author: string;
@@ -286,7 +291,7 @@ export interface ReviewItem {
   kind: "review"; id: string; workflowId: string; reviewKind: ReviewKind; version: string; at: number;
 }
 
-export type CompletionVerdict = "all_done" | "not_finished" | "ready_to_merge";
+export type CompletionVerdict = "all_done" | "done_with_outside_checks" | "not_finished" | "ready_to_merge";
 
 export type CompletionNextAction =
   | "rerun_tests"
@@ -306,6 +311,17 @@ export interface CompletionCheck {
 export interface CompletionAskedItem {
   text: string;
   done: boolean;
+  cannotCheckHere?: boolean;
+  dependency?: string;
+  limitation?: string;
+  reason?: string;
+}
+
+export interface CompletionCannotCheckHereItem {
+  text: string;
+  dependency?: string;
+  limitation?: string;
+  reason: string;
 }
 
 export interface CompletionNextStep {
@@ -331,6 +347,7 @@ export interface RunCompletionItem {
   checks: CompletionCheck[];
   askedItems: CompletionAskedItem[];
   missingItems?: string[];
+  cannotCheckHere?: CompletionCannotCheckHereItem[];
   summary: string;
   nextStep: CompletionNextStep | null;
   readyToMerge?: ReadyToMerge | null;
@@ -484,6 +501,8 @@ export interface WorkflowRunState {
    * card follows it).
    */
   codingWait?: { kind: string; step: string | null };
+  /** Provider turns share a sub-thread across repairs. Bound each delegation to its own start. */
+  delegatedAttempts?: Partial<Record<"coding" | "debug", { runId: string | null; startedAt?: number }>>;
   /** Its coding (or debug) run asks you something: the run waits on you until you answer. */
   codingAsks?: { kind: string; step: string | null };
   /** Its coding (or debug) run stopped on a failed call and nothing runs it: resume the run. */
@@ -525,6 +544,10 @@ export interface LawhDecision {
   projectId: string;
   title: string;
   summary: string;
+  /** The redacted command a command-approval gate wants to run (local paths shown on this computer). */
+  command?: string;
+  /** Number of trailing characters omitted when `command` was cut to fit the display limit. */
+  commandTruncated?: number;
   url: string;
   status: "pending" | "decided";
   at: number;
@@ -563,6 +586,8 @@ export interface LawhDecision {
   /** Workflow task subject kind (e.g. `"requirements"`, `"document"`, `"not_done"`). */
   subjectKind?: string;
   notDone?: boolean;
+  /** Present only for a not-done subject, even before its open work is loaded. */
+  notDoneChecks?: string[];
   /** True when the not-done card offers "Accept as is" to override failing checks. */
   notDoneAcceptAsIs?: boolean;
   /** A not-done run's failing checks and the work each found open, by name (task inbox only). */
@@ -679,7 +704,7 @@ export interface ModelTier {
   models: string[];
 }
 
-export type FailoverReason = "preemptive" | "exhausted" | "recovered" | "manual" | "error";
+export type FailoverReason = "preemptive" | "exhausted" | "recovered" | "manual" | "error" | "restrictions_unenforced";
 
 export interface FailoverEntry {
   id: string;

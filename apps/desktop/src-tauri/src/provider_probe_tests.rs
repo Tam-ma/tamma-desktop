@@ -229,7 +229,10 @@ fn probe_failures_survive_the_detection_wire_format() {
     program(&bin, "echo release; exit 19");
     let failed = detect();
     assert_eq!(failed["auth_state"], "unknown");
-    assert_eq!(failed["auth_detail"], "`--version` exited with Some(19).");
+    assert_eq!(
+        failed["auth_detail"],
+        "`--version` failed (exit code 19): release"
+    );
     assert!(failed.get("version").is_none());
     tamma_core::spawn_retry::write_executable(
         &bin,

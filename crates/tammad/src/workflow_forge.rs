@@ -12,6 +12,16 @@ pub(crate) struct WorkflowForge {
     pub connectors: Arc<OnceLock<Weak<Connectors>>>,
 }
 
+/// Whether the project at `repo` has a git remote. A repository git cannot read (git missing,
+/// a moved folder, an ownership refusal) is an error, never "no remote": a run must not take
+/// the local fallback because of it.
+pub(crate) fn has_git_remote(
+    git: &tamma_git::Git,
+    repo: &std::path::Path,
+) -> Result<bool, GitError> {
+    Ok(!git.cmd(repo).arg("remote").run()?.text().is_empty())
+}
+
 fn git_error(e: GitError) -> PortError {
     match &e {
         // The staged-secret guard: its code, step and counts (never a name).
@@ -104,15 +114,7 @@ impl Forge for WorkflowForge {
                 .repo_path
                 .as_ref()
                 .ok_or_else(|| PortError::fatal("missing project folder"))?;
-            if self
-                .workspace
-                .git()
-                .cmd(repo)
-                .arg("remote")
-                .run()
-                .map_err(git_error)?
-                .text()
-                .is_empty()
+            if !has_git_remote(self.workspace.git(), repo).map_err(git_error)?
                 || req
                     .previous
                     .as_ref()
@@ -458,6 +460,24 @@ mod tests {
     use tamma_connectors::vault::MemoryVault;
     use tamma_connectors::{ConnectorsConfig, Decision, Governance};
     use tamma_git::{CheckoutMode, CreateRequest, WorkspaceConfig};
+
+    /// `has_git_remote` tells a remote from none, and a folder git cannot read is an error
+    /// (never "no remote").
+    #[test]
+    fn has_git_remote_reports_a_remote_none_or_an_error() {
+        let git = tamma_git::Git::system().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        git.cmd(repo.path()).args(["init", "-q"]).run().unwrap();
+        assert!(!has_git_remote(&git, repo.path()).unwrap());
+        git.cmd(repo.path())
+            .args(["remote", "add", "origin", "/nowhere/origin.git"])
+            .run()
+            .unwrap();
+        assert!(has_git_remote(&git, repo.path()).unwrap());
+        let not_a_repo = tempfile::tempdir().unwrap();
+        assert!(has_git_remote(&git, not_a_repo.path()).is_err());
+        assert!(has_git_remote(&git, &not_a_repo.path().join("missing")).is_err());
+    }
 
     #[derive(Debug)]
     struct AllowAll;

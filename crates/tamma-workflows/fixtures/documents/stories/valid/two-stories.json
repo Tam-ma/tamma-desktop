@@ -1,0 +1,39 @@
+{
+  "description": "Two stories, the second after the first, each with acceptance criteria.",
+  "input": {
+    "stories": [
+      {
+        "id": "S1",
+        "slug": "export-csv",
+        "title": "Export invoices as CSV",
+        "asA": "admin",
+        "iWant": "to export the invoices of a date range as CSV",
+        "soThat": "my accountant gets them without copying by hand",
+        "acceptanceCriteria": [
+          {
+            "id": "AC-1",
+            "statement": "An admin can export the invoices of a date range as CSV.",
+            "observableOutcome": "A CSV file with one row per invoice in the range downloads."
+          }
+        ],
+        "dependsOn": []
+      },
+      {
+        "id": "S2",
+        "slug": "admins-only",
+        "title": "Only admins export",
+        "asA": "workspace owner",
+        "iWant": "only admins to see the export",
+        "soThat": "invoice data stays with the people allowed to see it",
+        "acceptanceCriteria": [
+          {
+            "id": "AC-1",
+            "statement": "A member who is not an admin cannot export.",
+            "observableOutcome": "The export button is hidden and the endpoint answers 403."
+          }
+        ],
+        "dependsOn": ["S1"]
+      }
+    ]
+  }
+}

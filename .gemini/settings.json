@@ -1,0 +1,54 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "name": "agent-trail",
+            "type": "command",
+            "command": "trail hook --agent gemini 2>/dev/null || echo '{}'",
+            "timeout": 15000
+          }
+        ]
+      }
+    ],
+    "BeforeTool": [
+      {
+        "hooks": [
+          {
+            "name": "agent-trail",
+            "type": "command",
+            "command": "trail hook --agent gemini 2>/dev/null || echo '{}'",
+            "timeout": 10000
+          }
+        ],
+        "matcher": "write_file|replace|run_shell_command"
+      }
+    ],
+    "AfterTool": [
+      {
+        "hooks": [
+          {
+            "name": "agent-trail",
+            "type": "command",
+            "command": "trail hook --agent gemini 2>/dev/null || echo '{}'",
+            "timeout": 10000
+          }
+        ],
+        "matcher": "run_shell_command"
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "name": "agent-trail",
+            "type": "command",
+            "command": "trail hook --agent gemini 2>/dev/null || echo '{}'",
+            "timeout": 5000
+          }
+        ]
+      }
+    ]
+  }
+}
