@@ -3797,28 +3797,37 @@ mod tests {
             ..ReadPolicy::default()
         };
 
-        // Settings / governance command in array form -> governance.change 101, never auto-allowed.
-        let gov_req = req(
-            "shell",
-            json!({
-                "command": [
-                    "/bin/zsh",
-                    "-lc",
-                    "cat > test/x.js <<'EOF'\nimport '../src/app.js'\nEOF\ntamma dial 75"
-                ]
-            }),
-        );
-        let gov_dec = policy.classify_decision("p", "r", Some(&worktree), &gov_req);
-        assert_eq!(
+        // Settings / governance command in array and wrapped string forms -> governance.change
+        // 101, never auto-allowed (on both Unix and Windows, including `"shell"`).
+        let gov_inner = "cat > test/x.js <<'EOF'\nimport '../src/app.js'\nEOF\ntamma dial 75";
+        for (label, gov_req) in [
             (
-                gov_dec.action.primary.action_id.as_str(),
-                gov_dec.action.primary.level,
+                "array",
+                req(
+                    "shell",
+                    json!({ "command": ["/bin/zsh", "-lc", gov_inner] }),
+                ),
             ),
-            ("governance.change", Some(101)),
-            "array governance command must classify as governance.change 101: {:?}",
-            gov_dec.action
-        );
-        assert!(!policy.allows(Some(&worktree), &gov_req));
+            (
+                "wrapped string",
+                req(
+                    "shell",
+                    json!({ "command": format!("/bin/zsh -lc \"{gov_inner}\"") }),
+                ),
+            ),
+        ] {
+            let gov_dec = policy.classify_decision("p", "r", Some(&worktree), &gov_req);
+            assert_eq!(
+                (
+                    gov_dec.action.primary.action_id.as_str(),
+                    gov_dec.action.primary.level,
+                ),
+                ("governance.change", Some(101)),
+                "{label} governance command must classify as governance.change 101: {:?}",
+                gov_dec.action
+            );
+            assert!(!policy.allows(Some(&worktree), &gov_req));
+        }
 
         // Outside write in array form -> fs.write.outside 101, never auto-allowed.
         let outside_req = req(

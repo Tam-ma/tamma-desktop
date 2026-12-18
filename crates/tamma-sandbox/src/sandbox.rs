@@ -11,11 +11,12 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use tamma_core::process::Cmd;
 
-/// On macOS, `pipe2(O_CLOEXEC)` does not exist so `std::process::Command::spawn` creates pipes
-/// with non-atomic `pipe()` + `fcntl(FD_CLOEXEC)`, and setting `current_dir` falls back to
-/// `fork()` + `exec()`. Serializing spawns prevents another thread's `fork()` from inheriting a
-/// newly created stdout pipe write end before `FD_CLOEXEC` is set, which would otherwise keep the
-/// pipe open past child exit and turn `Unavailable::NoReport` into a 15s `Unavailable::Timeout`.
+/// On macOS, `pipe2(O_CLOEXEC)` is unavailable so Rust `std` sets close-on-exec via a separate
+/// `ioctl(FIOCLEX)` after `pipe()`. Serializing `tamma-sandbox`'s own `Command::spawn` calls
+/// prevents another sandbox thread from spawning a child during that window and inheriting the
+/// stdout pipe write end (which would keep the pipe open past child exit and turn
+/// `Unavailable::NoReport` into `Unavailable::Timeout`). This lock covers only sandbox spawns and
+/// is never held across `Cmd` audit recording.
 #[cfg(target_os = "macos")]
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
@@ -393,11 +394,14 @@ impl SandboxedCommand {
             self.command.process_group(0);
         }
         let inherit_pg = self.inherit_process_group;
-        let mut child = {
-            #[cfg(target_os = "macos")]
-            let _guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            self.command.spawn().map_err(|_| Unavailable::SpawnFailed)?
-        };
+        let mut child = self
+            .command
+            .spawn_std(|cmd| {
+                #[cfg(target_os = "macos")]
+                let _guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                cmd.spawn()
+            })
+            .map_err(|_| Unavailable::SpawnFailed)?;
         if let Some(hook) = self.on_spawn.take() {
             if let Err(err) = hook(child.id()) {
                 kill_spawned(&mut child, inherit_pg);
@@ -482,17 +486,11 @@ fn is_loader_var(key: &OsStr) -> bool {
 
 /// Kills the spawned child (and its whole process group when it owns one), then reaps it.
 fn kill_spawned(child: &mut Child, inherited_group: bool) {
-    let pid = child.id();
     if !inherited_group {
-        kill_group(pid);
+        kill_group(child.id());
     }
     let _ = child.kill();
     let _ = child.wait();
-    // Catch any descendant created mid-`fork()` during the first `killpg`: now that the group
-    // leader is reaped it can no longer fork, and any surviving member still holds `pid` as pgid.
-    if !inherited_group {
-        kill_group(pid);
-    }
 }
 
 #[cfg(unix)]
@@ -961,37 +959,107 @@ mod tests {
         assert!(gone(&pidfile), "a descendant outlived the timeout");
     }
 
-    /// Regression test for macOS `pipe()`/`fork()` FD inheritance race: spawning silent-exit
-    /// children concurrently with long-lived `sleep` spawns must always report `NoReport`, never
-    /// inherit another thread's stdout write end and stall into `Timeout`.
+    /// Reports `ok <nonce>` on stdout and then sleeps until killed, keeping any inherited pipe
+    /// write FDs open past another thread's `report_timeout`.
+    #[derive(Debug)]
+    struct ReportAndSleep;
+
+    impl Backend for ReportAndSleep {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Seatbelt
+        }
+        fn check_available(&self) -> Result<(), Unavailable> {
+            Ok(())
+        }
+        fn wrap(&self, _: &Policy, launch: ProbeLaunch) -> Result<Command, Unavailable> {
+            let nonce = launch
+                .args()
+                .windows(2)
+                .find(|w| w[0] == "--nonce")
+                .expect("--nonce in probe args")[1]
+                .to_string_lossy()
+                .into_owned();
+            let mut c = Command::new("/bin/sh");
+            c.arg("-c").arg(format!(
+                "printf 'TAMMA-SANDBOX v1 ok {nonce}\\n'; exec sleep 30"
+            ));
+            Ok(c)
+        }
+    }
+
+    struct KillOnDrop(VerifiedChild);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            self.0.kill();
+        }
+    }
+
+    /// Regression test for macOS `pipe()` + `ioctl(FIOCLEX)` FD-inheritance race: synchronized
+    /// concurrent sandbox spawns with long-lived `sleep` children held alive past the foreground
+    /// deadline must always see `NoReport` (EOF), never `Timeout`.
     #[test]
     fn concurrent_spawns_do_not_turn_no_report_into_timeout() {
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let bg = std::thread::spawn(move || {
-            let f = fixture();
-            let sb = sandbox(&f, "exec sleep 30".into(), Duration::from_millis(150));
-            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
-                let cmd = sb
-                    .command(&f.policy, Path::new("/bin/true"), [""; 0])
-                    .unwrap();
-                assert_eq!(cmd.spawn().err(), Some(Unavailable::Timeout));
-            }
-        });
+        use std::sync::Barrier;
+
+        const BG_WORKERS: usize = 3;
+        const ITERS: usize = 150;
+        let start = Arc::new(Barrier::new(BG_WORKERS + 1));
+        let end = Arc::new(Barrier::new(BG_WORKERS + 1));
+
+        let mut handles = Vec::with_capacity(BG_WORKERS);
+        for _ in 0..BG_WORKERS {
+            let start = Arc::clone(&start);
+            let end = Arc::clone(&end);
+            handles.push(std::thread::spawn(move || {
+                let f = fixture();
+                let state = f.policy.state_root().to_path_buf();
+                let dir = state.join(SANDBOX_DIR);
+                private_dir(&dir).unwrap();
+                let canary = dir.join("canary");
+                ensure_canary(&canary).unwrap();
+                let sb = Sandbox {
+                    backend: Arc::new(ReportAndSleep),
+                    probe: PathBuf::from("/bin/sh"),
+                    state_root: state,
+                    dir,
+                    canary,
+                    report_timeout: Duration::from_secs(5),
+                };
+                for _ in 0..ITERS {
+                    let cmd = sb
+                        .command(&f.policy, Path::new("/bin/true"), [""; 0])
+                        .unwrap();
+                    start.wait();
+                    let _child = cmd.spawn().ok().map(KillOnDrop);
+                    // Hold the sleeping child alive until after the foreground spawn finishes (or
+                    // hits its timeout) so any leaked stdout write FD deterministically stalls EOF.
+                    end.wait();
+                }
+            }));
+        }
+
         let f = fixture();
-        let sb = sandbox(&f, "exit 0".into(), Duration::from_secs(2));
-        for i in 0..20 {
+        let sb = sandbox(&f, "exit 0".into(), Duration::from_millis(300));
+        let mut first_failure = None;
+        for i in 0..ITERS {
             let cmd = sb
                 .command(&f.policy, Path::new("/bin/true"), [""; 0])
                 .unwrap();
-            assert_eq!(
-                cmd.spawn().err(),
-                Some(Unavailable::NoReport),
-                "iteration {i} stalled instead of seeing EOF"
-            );
+            start.wait();
+            let err = cmd.spawn().err();
+            end.wait();
+            if err != Some(Unavailable::NoReport) && first_failure.is_none() {
+                first_failure = Some((i, err));
+            }
         }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        bg.join().unwrap();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            first_failure, None,
+            "concurrent spawn leaked stdout write FD and stalled instead of seeing EOF"
+        );
     }
 
     #[test]
