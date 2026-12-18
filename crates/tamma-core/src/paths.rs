@@ -265,8 +265,28 @@ fn secure_dir(_path: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Environment variable that opts out of macOS TCC-protected `TMPDIR` sanitization when set to a
+/// truthy value (`1`, `true`, `yes`, `on`). Use this when you have granted Tamma macOS TCC access
+/// (such as Removable Volumes) and want `tammad` to keep an external or custom `TMPDIR`.
+pub const KEEP_TMPDIR_ENV: &str = "TAMMA_KEEP_TMPDIR";
+
+/// Returns `true` when `KEEP_TMPDIR_ENV` is explicitly enabled (`1`, `true`, `yes`, or `on`,
+/// case-insensitive, whitespace trimmed).
+pub fn keep_tmpdir_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_some_and(|v| {
+            v == "1"
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes")
+                || v.eq_ignore_ascii_case("on")
+        })
+}
+
 /// Lexically normalizes an absolute Unix path into lowercase path segments (resolving `.` and
-/// `..`) without touching the filesystem. Returns `None` for non-absolute paths.
+/// `..` and stripping macOS's `/System/Volumes/Data` APFS firm-link prefix) without touching the
+/// filesystem. Returns `None` for non-absolute paths.
 fn lexical_unix_segments_lower(path: &Path) -> Option<Vec<String>> {
     use std::path::Component;
     let mut it = path.components();
@@ -284,6 +304,9 @@ fn lexical_unix_segments_lower(path: &Path) -> Option<Vec<String>> {
             Component::Prefix(_) => return None,
         }
     }
+    if parts.len() >= 3 && parts[0] == "system" && parts[1] == "volumes" && parts[2] == "data" {
+        parts.drain(..3);
+    }
     Some(parts)
 }
 
@@ -292,6 +315,9 @@ fn lexical_unix_segments_lower(path: &Path) -> Option<Vec<String>> {
 /// (`kTCCServiceSystemPolicyRemovableVolumes`, `NetworkVolumes`, `DesktopFolder`,
 /// `DocumentsFolder`, `DownloadsFolder`, or iCloud/CloudStorage).
 ///
+/// Both `tmpdir` and `home` strip macOS's `/System/Volumes/Data` APFS data-volume alias prefix
+/// lexically (for example `/System/Volumes/Data/Volumes/Big` normalizes to `/Volumes/Big`).
+///
 /// This check is purely lexical and **never** calls `stat`/`open`/`canonicalize` on `tmpdir`,
 /// because touching a TCC-protected path on disk is itself what triggers the kernel block.
 pub fn is_macos_tcc_protected_tmpdir(tmpdir: &Path, home: Option<&Path>) -> bool {
@@ -299,12 +325,20 @@ pub fn is_macos_tcc_protected_tmpdir(tmpdir: &Path, home: Option<&Path>) -> bool
         return false;
     };
     let effective: &[String] = match parts.first().map(String::as_str) {
-        Some("private") if matches!(parts.get(1).map(String::as_str), Some("volumes" | "network")) => {
+        Some("private")
+            if matches!(
+                parts.get(1).map(String::as_str),
+                Some("volumes" | "network")
+            ) =>
+        {
             &parts[1..]
         }
         _ => &parts[..],
     };
-    if matches!(effective.first().map(String::as_str), Some("volumes" | "network")) {
+    if matches!(
+        effective.first().map(String::as_str),
+        Some("volumes" | "network")
+    ) {
         return true;
     }
     if let Some(home_parts) = home.and_then(lexical_unix_segments_lower) {
@@ -446,37 +480,50 @@ mod tests {
 
     #[test]
     fn classifies_macos_tcc_protected_tmpdir_paths_lexically() {
-        let home = Some(Path::new("/Users/alice"));
+        let home = Some(Path::new("/home/alice"));
         for protected in [
             "/Volumes/Big/tmp-exact-numbers",
             "/Volumes",
             "/volumes/big/tmp",
             "/private/Volumes/Big/tmp",
+            "/System/Volumes/Data/Volumes/Big",
+            "/System/Volumes/Data/Volumes/Big/tmp",
+            "/system/volumes/data/private/Volumes/Big/tmp",
+            "/System/Volumes/Data/Network/Servers/host/tmp",
             "/tmp/../Volumes/Big/tmp",
             "/Network/Servers/host/tmp",
             "/private/Network/tmp",
-            "/Users/alice/Desktop",
-            "/Users/alice/Desktop/tmp",
-            "/Users/alice/Documents/tmp",
-            "/Users/alice/Downloads/tmp",
-            "/Users/alice/Library/CloudStorage/iCloud/tmp",
-            "/Users/alice/Library/Mobile Documents/tmp",
-            "/USERS/ALICE/DOWNLOADS/SUB",
+            "/home/alice/Desktop",
+            "/home/alice/Desktop/tmp",
+            "/home/alice/Documents/tmp",
+            "/home/alice/Downloads/tmp",
+            "/home/alice/Library/CloudStorage/iCloud/tmp",
+            "/home/alice/Library/Mobile Documents/tmp",
+            "/HOME/ALICE/DOWNLOADS/SUB",
+            "/System/Volumes/Data/home/alice/Desktop/tmp",
+            "/System/Volumes/Data/home/alice/Library/CloudStorage/Drive/tmp",
         ] {
             assert!(
                 is_macos_tcc_protected_tmpdir(Path::new(protected), home),
                 "expected {protected} to be classified as macOS TCC-protected"
             );
         }
+        // Symmetric home alias: HOME itself carrying `/System/Volumes/Data`.
+        assert!(is_macos_tcc_protected_tmpdir(
+            Path::new("/home/alice/Desktop/tmp"),
+            Some(Path::new("/System/Volumes/Data/home/alice"))
+        ));
         for safe in [
             "/var/folders/5q/z045k8wj55l095xwpnkzqzgh0000gn/T/",
             "/private/var/folders/5q/abc/T",
+            "/System/Volumes/Data/var/folders/5q/abc/T",
+            "/System/Volumes/Data",
             "/tmp",
             "/private/tmp/tamma",
-            "/Users/alice/.tamma/tmp",
-            "/Users/alice/tmp",
-            "/Users/alice/DesktopExtra/tmp",
-            "/Users/bob/Desktop/tmp",
+            "/home/alice/.tamma/tmp",
+            "/home/alice/tmp",
+            "/home/alice/DesktopExtra/tmp",
+            "/home/bob/Desktop/tmp",
             "relative/Volumes/Big",
         ] {
             assert!(
@@ -484,5 +531,23 @@ mod tests {
                 "expected {safe} NOT to be classified as macOS TCC-protected"
             );
         }
+    }
+
+    #[test]
+    fn parses_keep_tmpdir_opt_out_env() {
+        use std::ffi::OsStr;
+        for on in ["1", "true", "TRUE", "yes", "On", " 1 "] {
+            assert!(
+                keep_tmpdir_enabled(Some(OsStr::new(on))),
+                "expected {on:?} to enable TAMMA_KEEP_TMPDIR"
+            );
+        }
+        for off in ["", "0", "false", "no", "off", "random"] {
+            assert!(
+                !keep_tmpdir_enabled(Some(OsStr::new(off))),
+                "expected {off:?} not to enable TAMMA_KEEP_TMPDIR"
+            );
+        }
+        assert!(!keep_tmpdir_enabled(None));
     }
 }

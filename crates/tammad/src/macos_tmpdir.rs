@@ -21,7 +21,7 @@ use std::ffi::{c_char, OsStr, OsString};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
-use tamma_core::paths::is_macos_tcc_protected_tmpdir;
+use tamma_core::paths::{is_macos_tcc_protected_tmpdir, keep_tmpdir_enabled, KEEP_TMPDIR_ENV};
 
 /// Maximum buffer size accepted from `confstr(_CS_DARWIN_USER_TEMP_DIR)`.
 const MAX_CONFSTR_BYTES: usize = 4096;
@@ -59,11 +59,16 @@ pub fn darwin_user_temp_dir() -> Option<PathBuf> {
 }
 
 /// Returns a safe local macOS temp directory (`(source, path)`) when `current` is set to a
-/// macOS TCC-protected location, or `None` when `current` should be left untouched.
+/// macOS TCC-protected location and `keep_tmpdir` (`TAMMA_KEEP_TMPDIR`) is not enabled, or `None`
+/// when `current` should be left untouched.
 pub fn replacement_tmpdir(
     current: Option<&OsStr>,
     home: Option<&Path>,
+    keep_tmpdir: Option<&OsStr>,
 ) -> Option<(&'static str, PathBuf)> {
+    if keep_tmpdir_enabled(keep_tmpdir) {
+        return None;
+    }
     let raw = current.filter(|v| !v.is_empty())?;
     if !is_macos_tcc_protected_tmpdir(Path::new(raw), home) {
         return None;
@@ -74,16 +79,28 @@ pub fn replacement_tmpdir(
     Some(("system_tmp", PathBuf::from("/tmp")))
 }
 
-/// Replaces this process's `TMPDIR` when it points into a macOS TCC-protected location.
-/// Must be called once from `main` while the process is still single-threaded.
-/// Returns the replacement source (`"darwin_user_temp_dir"` or `"system_tmp"`) if `TMPDIR` was
-/// changed.
+/// Replaces this process's `TMPDIR` when it points into a macOS TCC-protected location, unless
+/// `TAMMA_KEEP_TMPDIR=1` is set. Must be called once from `main` / daemon entry while the process
+/// is still single-threaded. Returns the replacement source (`"darwin_user_temp_dir"` or
+/// `"system_tmp"`) if `TMPDIR` was changed.
 pub fn sanitize_process_tmpdir() -> Option<&'static str> {
     let current = std::env::var_os("TMPDIR");
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let (source, replacement) = replacement_tmpdir(current.as_deref(), home.as_deref())?;
+    let keep = std::env::var_os(KEEP_TMPDIR_ENV);
+    let (source, replacement) =
+        replacement_tmpdir(current.as_deref(), home.as_deref(), keep.as_deref())?;
     std::env::set_var("TMPDIR", &replacement);
     Some(source)
+}
+
+/// Logs the `TMPDIR` replacement after daemon logging is initialized (without logging any personal
+/// path).
+pub fn log_replacement(source: &'static str) {
+    tracing::info!(
+        source,
+        opt_out = KEEP_TMPDIR_ENV,
+        "replaced TCC-protected TMPDIR with local macOS user temp directory"
+    );
 }
 
 #[cfg(test)]
@@ -105,15 +122,34 @@ mod tests {
     fn replaces_removable_volume_tmpdir_without_touching_it() {
         let (source, replacement) = replacement_tmpdir(
             Some(OsStr::new("/Volumes/Big/tmp-exact-numbers")),
-            Some(Path::new("/Users/example")),
+            Some(Path::new("/home/example")),
+            None,
         )
         .expect("removable volume TMPDIR must be replaced");
         assert_eq!(source, "darwin_user_temp_dir");
         assert!(replacement.is_absolute());
         assert!(!is_macos_tcc_protected_tmpdir(
             &replacement,
-            Some(Path::new("/Users/example"))
+            Some(Path::new("/home/example"))
         ));
+    }
+
+    #[test]
+    fn respects_keep_tmpdir_opt_out() {
+        assert_eq!(
+            replacement_tmpdir(
+                Some(OsStr::new("/Volumes/Big/tmp-exact-numbers")),
+                Some(Path::new("/home/example")),
+                Some(OsStr::new("1")),
+            ),
+            None
+        );
+        assert!(replacement_tmpdir(
+            Some(OsStr::new("/Volumes/Big/tmp-exact-numbers")),
+            Some(Path::new("/home/example")),
+            Some(OsStr::new("0")),
+        )
+        .is_some());
     }
 
     #[test]
@@ -121,19 +157,21 @@ mod tests {
         assert_eq!(
             replacement_tmpdir(
                 Some(OsStr::new("/var/folders/5q/abc/T/")),
-                Some(Path::new("/Users/example")),
+                Some(Path::new("/home/example")),
+                None,
             ),
             None
         );
         assert_eq!(
             replacement_tmpdir(
                 Some(OsStr::new("/tmp/tamma-test")),
-                Some(Path::new("/Users/example")),
+                Some(Path::new("/home/example")),
+                None,
             ),
             None
         );
         assert_eq!(
-            replacement_tmpdir(None, Some(Path::new("/Users/example"))),
+            replacement_tmpdir(None, Some(Path::new("/home/example")), None),
             None
         );
     }

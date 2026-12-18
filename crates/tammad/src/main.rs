@@ -227,10 +227,7 @@ fn main() -> ExitCode {
             }
             #[cfg(target_os = "macos")]
             if let Some(source) = replaced_tmpdir_source {
-                tracing::info!(
-                    source,
-                    "replaced TCC-protected TMPDIR with local macOS user temp directory"
-                );
+                tammad::macos_tmpdir::log_replacement(source);
             }
             // Before any listener opens: the soft limit on open files raised (macOS starts a
             // process at 256), and what was got recorded with the listeners' share of it.
