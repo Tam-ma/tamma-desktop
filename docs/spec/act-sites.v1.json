@@ -8596,6 +8596,14 @@
     },
     {
       "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/visual_verify.rs",
+      "function": "start_preview_command_with_probe",
+      "kind": "network",
+      "site": "std::net::TcpListener::bind(\"127.0.0.1:0\")"
+    },
+    {
+      "count": 1,
       "events": [
         "(event via helper)"
       ],
