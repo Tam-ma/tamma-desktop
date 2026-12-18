@@ -11787,6 +11787,23 @@ mod tests {
         assert!(out.len() <= 3000);
     }
 
+    /// A generated file that fits must not take space from a UI or source file that doesn't.
+    #[test]
+    fn prioritize_review_diff_gives_leftover_space_to_source_before_generated_files() {
+        let diff = [
+            diff_section("package-lock.json", &"l".repeat(1500)),
+            diff_section("public/app.js", &"u".repeat(4000)),
+            diff_section("src/server.js", "app.post('/move')"),
+        ]
+        .concat();
+        let (out, _, _, omitted, partial) = prioritize_review_diff(&diff, 3000);
+        assert!(out.contains("app.post('/move')"));
+        assert_eq!(partial, vec!["public/app.js".to_owned()]);
+        assert_eq!(omitted, vec!["package-lock.json".to_owned()]);
+        assert!(out.find("+uuu").unwrap() < out.find("rest of public/app.js").unwrap());
+        assert!(out.len() <= 3000);
+    }
+
     #[test]
     fn review_diff_paths_parse_quoted_and_odd_names_and_classify_by_role() {
         let quoted = "diff --git \"a/test/caf\\303\\251.js\" \"b/test/caf\\303\\251.js\"\nindex 1..2\n--- \"a/test/caf\\303\\251.js\"\n+++ \"b/test/caf\\303\\251.js\"\n@@ -1 +1 @@\n+x\n";
@@ -11814,6 +11831,14 @@ mod tests {
         assert_eq!(
             extract_diff_section_path(renamed).as_deref(),
             Some("src/b.rs")
+        );
+        // Non-ASCII unquoted header with no +++/--- lines must not panic on a char boundary.
+        let mode_only = "diff --git a\u{e9} a\u{e9}\nold mode 100644\nnew mode 100755\n";
+        let _ = extract_diff_section_path(mode_only);
+        let mode_only = "diff --git a/\u{e9}.sh b/\u{e9}.sh\nold mode 100644\nnew mode 100755\n";
+        assert_eq!(
+            extract_diff_section_path(mode_only).as_deref(),
+            Some("\u{e9}.sh")
         );
 
         assert!(!is_ui_review_path("src/client/http.rs"));
@@ -11917,7 +11942,12 @@ fn build_review_diff_input(
     if let Ok(out) = git
         .cmd(cwd)
         .args([
+            // Pin the path format the section parser expects, whatever the user's git config says.
+            "-c",
+            "core.quotePath=true",
             "diff",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--stat",
             "--patch",
             "--unified=3",
@@ -12106,8 +12136,11 @@ fn extract_diff_section_path(section: &str) -> Option<String> {
     }
     // `a/P b/P` with the same P on both sides: len = 2 * len(P) + 5.
     let n = rest.len().checked_sub(5)? / 2;
-    if rest.len() == 2 * n + 5 && rest.is_char_boundary(2 + n) && rest[2..2 + n] == rest[n + 5..] {
-        return Some(rest[n + 5..].to_owned());
+    let bytes = rest.as_bytes();
+    if rest.len() == 2 * n + 5 && bytes.get(2..2 + n) == bytes.get(n + 5..) {
+        if let Some(p) = rest.get(n + 5..) {
+            return Some(p.to_owned());
+        }
     }
     rest.rsplit(" b/").next().map(|p| p.trim().to_owned())
 }
@@ -12187,7 +12220,7 @@ fn prioritize_review_diff(
     let mut out = String::with_capacity(total_len.min(max_bytes));
     out.push_str(&truncate_head(preamble, max_bytes));
     let mut skipped: Vec<&(u8, String, &str)> = Vec::new();
-    for section in &sections {
+    for section in sections.iter().filter(|(tier, _, _)| *tier < 3) {
         if section.2.len() <= max_bytes.saturating_sub(out.len()) {
             out.push_str(section.2);
         } else {
@@ -12197,15 +12230,23 @@ fn prioritize_review_diff(
     let mut omitted = Vec::new();
     let mut partial = Vec::new();
     const MIN_PARTIAL: usize = 1024;
-    for (tier, path, chunk) in skipped {
+    for (_, path, chunk) in skipped {
         let note = format!("\n[… rest of {path} not shown …]\n");
         let remaining = max_bytes.saturating_sub(out.len());
-        if *tier < 3 && remaining >= MIN_PARTIAL + note.len() {
+        if remaining >= MIN_PARTIAL + note.len() {
             out.push_str(&truncate_head(chunk, remaining - note.len()));
             out.push_str(&note);
             if !path.is_empty() {
                 partial.push(path.clone());
             }
+        } else if !path.is_empty() {
+            omitted.push(path.clone());
+        }
+    }
+    // Generated files only get space every other file left over, and are never cut.
+    for (_, path, chunk) in sections.iter().filter(|(tier, _, _)| *tier == 3) {
+        if chunk.len() <= max_bytes.saturating_sub(out.len()) {
+            out.push_str(chunk);
         } else if !path.is_empty() {
             omitted.push(path.clone());
         }
