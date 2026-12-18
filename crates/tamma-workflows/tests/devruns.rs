@@ -9247,3 +9247,44 @@ fn a_project_whose_tracker_cannot_file_reports_unsupported() {
     assert_eq!(r[0]["notes"], "unsupported");
     assert!(issues.creates().is_empty());
 }
+
+/// Scope check: `orc.resolve.ambiguity` (shipped 101, always ask) applies ONLY to requirements
+/// ask-stage questions — a coding run's wait at dial 75 (with no override) is still held for the
+/// Orchestrator and answerable by `workflow.answer`.
+#[test]
+fn coding_run_wait_answer_is_unaffected_by_orc_resolve_ambiguity() {
+    let f = fx();
+    let wf = f.open();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    // Confirm orc.resolve.ambiguity is at its shipped always-ask level (101).
+    let check = wf
+        .governance_policy_check(json!({"action_key": "orc.resolve.ambiguity"}))
+        .unwrap();
+    assert_eq!(check["decision"], "human", "{check}");
+
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let id = red_that_repeats(&f, &work, &wf);
+
+    let r = get(&wf, &id);
+    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    assert_eq!(r["waiting_for_you"], false, "{r}");
+
+    let (message_id, _) = ask_wakes(&f).remove(0);
+    orc_says(
+        &f,
+        "Answering the coding run.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "more_info", "note": "Keep existing_total failing."}),
+        )],
+    );
+    orc_says(&f, "I told the coding run what to change.", vec![]);
+    let out = wf.orc_wake("proj", &message_id).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_eq!(
+        out["tool_results"][0]["result"]["answered_by"],
+        "orchestrator"
+    );
+}

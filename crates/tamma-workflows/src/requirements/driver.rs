@@ -1520,11 +1520,34 @@ impl Workflows {
                         0
                     };
                     let late = unwritten && late_used < u64::from(MAX_LATE_CHANGES);
-                    let automated = !unwritten
+                    let ask_decision = if row.engine == "local"
+                        && row.stage == ASK
+                        && questions > 0
+                        && row
+                            .wait
+                            .as_ref()
+                            .is_some_and(|w| w.options.iter().any(|o| o.id == policy::CHOICE_ANSWER))
+                    {
+                        Some(crate::policy::decide(
+                            tx,
+                            crate::policy::RESOLVE_AMBIGUITY_ACTION_KEY,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let approve_decision = if !unwritten
                         && row.engine == "local"
                         && row.stage == APPROVE
                         && !on_assumptions
-                        && crate::policy::decide(tx, &DocumentTypeKey::AcceptanceCriteria.action_key())?.automated;
+                    {
+                        Some(crate::policy::decide(
+                            tx,
+                            &DocumentTypeKey::AcceptanceCriteria.action_key(),
+                        )?)
+                    } else {
+                        None
+                    };
+                    let automated = approve_decision.as_ref().is_some_and(|d| d.automated);
                     if fresh {
                         let note: String = if late {
                             "Your message arrived after Tamma wrote the requirements; Tamma writes them again with it.".into()
@@ -1545,8 +1568,22 @@ impl Workflows {
                         };
                         // The Orchestrator's run asks the Orchestrator first: no card and no
                         // note reach the person unless it gives them the question.
-                        let held = !automated && !late && self.hold_requirements_wait(tx, &row, &note, &now)?;
+                        // Requirements ask-stage questions are gated by `orc.resolve.ambiguity`
+                        // (always asks unless overridden to 100 and dial is 100); when not
+                        // automated, go straight to the person without holding for the Orchestrator.
+                        let allow_hold = ask_decision.as_ref().is_none_or(|d| {
+                            !d.always_escalate
+                                && d.decision == crate::governance::Decision::Automated
+                        });
+                        let held = !automated
+                            && !late
+                            && allow_hold
+                            && self.hold_requirements_wait(tx, &row, &note, &now)?;
                         let mut payload = json!({"waitId": wait_id, "kind": kind, "questions": questions, "automated": automated || late});
+                        if let Some(d) = ask_decision.as_ref().or(approve_decision.as_ref()) {
+                            payload["actionKey"] = json!(d.action_key);
+                            payload["decision"] = json!(d.decision);
+                        }
                         if held {
                             payload["heldFor"] = json!(crate::orc::asks::BY);
                         }
@@ -2051,6 +2088,12 @@ impl Workflows {
                     tx,
                     &DocumentTypeKey::AcceptanceCriteria.action_key(),
                 )?;
+            }
+            if automated_only
+                && row.stage == ASK
+                && (choice == policy::CHOICE_ANSWER || choice == policy::CHOICE_PROCEED)
+            {
+                crate::orc::asks::person_only(tx, crate::policy::RESOLVE_AMBIGUITY_ACTION_KEY)?;
             }
             if choice == policy::CHOICE_ANSWER && answers.is_empty() && note.is_none() {
                 return Err(WorkflowError::invalid("Answer at least one question."));
