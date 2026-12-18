@@ -11714,7 +11714,8 @@ mod tests {
     }
 
     #[test]
-    fn premerge_check_is_fixable_skips_acceptance_and_exact_strings_when_tests_await_confirmation() {
+    fn premerge_check_is_fixable_skips_acceptance_and_exact_strings_when_tests_await_confirmation()
+    {
         let local_waiting = json!({
             "needs_confirmation": [["npm", "run", "lint"]],
             "commands": [],
@@ -11733,7 +11734,10 @@ mod tests {
             Err("The asked exact strings could not be checked: the change's tests did not run here.".into()),
         );
         assert!(!premerge_check_is_fixable(&tests_check, &local_waiting));
-        assert!(!premerge_check_is_fixable(&acceptance_check, &local_waiting));
+        assert!(!premerge_check_is_fixable(
+            &acceptance_check,
+            &local_waiting
+        ));
         assert!(!premerge_check_is_fixable(&exact_check, &local_waiting));
 
         // When no confirmation is pending, failing acceptance IS fixable by the developer.
@@ -11741,7 +11745,10 @@ mod tests {
             "needs_confirmation": [],
             "commands": [{"exit_code": 0}],
         });
-        assert!(premerge_check_is_fixable(&acceptance_check, &local_no_confirm));
+        assert!(premerge_check_is_fixable(
+            &acceptance_check,
+            &local_no_confirm
+        ));
     }
 
     #[test]
