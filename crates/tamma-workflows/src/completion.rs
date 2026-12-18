@@ -4624,7 +4624,10 @@ fn is_tool_config_file_path(path: &str) -> bool {
 }
 
 /// Returns up to 3 enclosing JS/JSON object property keys surrounding byte offset `match_start`
-/// (innermost first), e.g. for `alias: { '@app': './lib/app' }` returns `["@app", "alias"]`.
+/// (innermost first), taking at most ONE key per nesting level so sibling keys at the same level
+/// (e.g. `{"rootDir": ".", "setupFiles": ["./hack/env.js"]}` or
+/// `{"files": ["*.ts"], "extends": ["./hack/eslint-base.json"]}`) are never mistaken for enclosing
+/// parents.
 fn enclosing_config_keys(content: &str, match_start: usize) -> Vec<String> {
     let bytes = content.as_bytes();
     let mut keys = Vec::new();
@@ -4632,6 +4635,7 @@ fn enclosing_config_keys(content: &str, match_start: usize) -> Vec<String> {
     let mut bracket_depth = 0usize;
     let mut brace_depth = 0usize;
     let mut paren_depth = 0usize;
+    let mut took_key_at_level = false;
     let mut in_quote: Option<u8> = None;
 
     while pos > 0 && keys.len() < 3 {
@@ -4646,12 +4650,34 @@ fn enclosing_config_keys(content: &str, match_start: usize) -> Vec<String> {
         match b {
             b'\'' | b'"' => in_quote = Some(b),
             b']' => bracket_depth += 1,
-            b'[' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'[' => {
+                if bracket_depth > 0 {
+                    bracket_depth -= 1;
+                } else {
+                    took_key_at_level = false;
+                }
+            }
             b'}' => brace_depth += 1,
-            b'{' => brace_depth = brace_depth.saturating_sub(1),
+            b'{' => {
+                if brace_depth > 0 {
+                    brace_depth -= 1;
+                } else {
+                    took_key_at_level = false;
+                }
+            }
             b')' => paren_depth += 1,
-            b'(' => paren_depth = paren_depth.saturating_sub(1),
-            b':' if bracket_depth == 0 && brace_depth == 0 && paren_depth == 0 => {
+            b'(' => {
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                } else {
+                    took_key_at_level = false;
+                }
+            }
+            b':' if bracket_depth == 0
+                && brace_depth == 0
+                && paren_depth == 0
+                && !took_key_at_level =>
+            {
                 let mut end = pos;
                 while end > 0 && bytes[end - 1].is_ascii_whitespace() {
                     end -= 1;
@@ -4679,6 +4705,7 @@ fn enclosing_config_keys(content: &str, match_start: usize) -> Vec<String> {
                 if !key.is_empty() {
                     keys.push(key.to_ascii_lowercase());
                 }
+                took_key_at_level = true;
             }
             _ => {}
         }
@@ -5174,38 +5201,60 @@ fn expand_makefile_or_justfile_targets(
         }
     }
 
-    let substitute_leading_var = |cmd: &str| -> String {
-        let mut iter = cmd.splitn(2, char::is_whitespace);
-        let Some(first) = iter.next() else {
-            return cmd.to_owned();
-        };
-        let var_name = first
-            .strip_prefix("$(")
-            .and_then(|s| s.strip_suffix(')'))
-            .or_else(|| first.strip_prefix("${").and_then(|s| s.strip_suffix('}')));
-        if let Some(val) = var_name.and_then(|n| vars.get(n)) {
-            if let Some(rest) = iter.next() {
-                return format!("{val} {rest}");
+    let substitute_known_make_vars = |cmd: &str| -> String {
+        let bytes = cmd.as_bytes();
+        let mut out = String::with_capacity(cmd.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'$' && i + 2 < bytes.len() && matches!(bytes[i + 1], b'(' | b'{') {
+                let close = if bytes[i + 1] == b'(' { b')' } else { b'}' };
+                if let Some(rel_end) = bytes[i + 2..].iter().position(|&b| b == close) {
+                    let name = &cmd[i + 2..i + 2 + rel_end];
+                    if let Some(val) = vars.get(name) {
+                        out.push_str(val);
+                        i += 2 + rel_end + 1;
+                        continue;
+                    }
+                }
             }
-            return val.clone();
+            let Some(ch) = cmd[i..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            i += ch.len_utf8();
         }
-        cmd.to_owned()
+        out
     };
 
     let mut built_targets: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
-    for (t, (prereqs, _)) in &targets {
-        if let Some(norm) = normalize_repo_rel(&recipe_cwd, t) {
-            let mut file_prereqs = Vec::new();
+    for t in targets.keys() {
+        let Some(norm) = normalize_repo_rel(&recipe_cwd, t) else {
+            continue;
+        };
+        let mut file_prereqs = std::collections::BTreeSet::new();
+        let mut seen_t = std::collections::HashSet::new();
+        let mut q = std::collections::VecDeque::new();
+        q.push_back((t.as_str(), 0usize));
+        while let Some((cur_t, depth)) = q.pop_front() {
+            if depth >= 8 || !seen_t.insert(cur_t) {
+                continue;
+            }
+            let Some((prereqs, _)) = targets.get(cur_t) else {
+                continue;
+            };
             for p in prereqs {
                 if let Some(p_norm) = normalize_repo_rel(&recipe_cwd, p) {
                     if tree.contains_key(&p_norm) {
-                        file_prereqs.push(p_norm);
+                        file_prereqs.insert(p_norm);
                     }
                 }
+                if targets.contains_key(p) && !seen_t.contains(p.as_str()) {
+                    q.push_back((p.as_str(), depth + 1));
+                }
             }
-            built_targets.entry(norm).or_default().extend(file_prereqs);
         }
+        built_targets.entry(norm).or_default().extend(file_prereqs);
     }
 
     let mut recipe_commands = Vec::new();
@@ -5235,7 +5284,7 @@ fn expand_makefile_or_justfile_targets(
             }
         }
         for cmd in cmds {
-            recipe_commands.push(substitute_leading_var(cmd));
+            recipe_commands.push(substitute_known_make_vars(cmd));
         }
     }
     if recipe_commands.is_empty() {
@@ -5386,107 +5435,161 @@ fn collect_pinned_script_files(
     let mut entry_count = 0usize;
     let mut tool_configs_enqueued = false;
 
-    let parse_command_string =
-        |cmd_str: &str,
-         cwd_dir: &str,
-         queue: &mut std::collections::VecDeque<(String, bool)>,
-         command_queue: &mut std::collections::VecDeque<(String, String)>,
-         built_targets: &mut std::collections::HashMap<String, Vec<String>>,
-         pinned: &mut std::collections::BTreeSet<String>,
-         pinned_dirs: &mut std::collections::BTreeSet<String>,
-         entry_count: &mut usize,
-         unresolved: &mut bool,
-         invokes_test_runner: &mut bool,
-         unresolved_python: &mut bool,
-         unresolved_script_io: &mut bool|
-         -> Option<()> {
-            let mut cur_dir = cwd_dir.to_owned();
-            let mut subshell_dir_stack: Vec<String> = Vec::new();
-            for sub in cmd_str.split(['&', '|', ';', '\n']) {
-                let sub = sub.trim();
-                if sub.is_empty() {
-                    continue;
+    let parse_command_string = |cmd_str: &str,
+                                cwd_dir: &str,
+                                queue: &mut std::collections::VecDeque<(String, bool)>,
+                                command_queue: &mut std::collections::VecDeque<(
+        String,
+        String,
+    )>,
+                                built_targets: &mut std::collections::HashMap<
+        String,
+        Vec<String>,
+    >,
+                                pinned: &mut std::collections::BTreeSet<String>,
+                                pinned_dirs: &mut std::collections::BTreeSet<String>,
+                                entry_count: &mut usize,
+                                unresolved: &mut bool,
+                                invokes_test_runner: &mut bool,
+                                unresolved_python: &mut bool,
+                                unresolved_script_io: &mut bool|
+     -> Option<()> {
+        let mut cur_dir = cwd_dir.to_owned();
+        let mut cur_dir_unknown = false;
+        let mut subshell_dir_stack: Vec<(String, bool)> = Vec::new();
+        for sub in cmd_str.split(['&', '|', ';', '\n']) {
+            let sub = sub.trim();
+            if sub.is_empty() {
+                continue;
+            }
+            // Track `( ... )` subshells so `cd` inside a subshell does not leak to later commands
+            // (e.g. `(cd packages/a && echo hi) && node check.js`), without stripping the closing
+            // `)` of Make/shell substitutions like `cd $(CURDIR)`.
+            let mut leading_opens = 0usize;
+            let mut rest = sub;
+            while let Some(stripped) = rest.strip_prefix('(') {
+                leading_opens += 1;
+                rest = stripped.trim_start();
+            }
+            let mut paren_depth: i32 = 0;
+            for ch in rest.chars() {
+                match ch {
+                    '(' => paren_depth += 1,
+                    ')' => paren_depth -= 1,
+                    _ => {}
                 }
-                // Track `( ... )` subshells so `cd` inside a subshell does not leak to later commands
-                // (e.g. `(cd packages/a && echo hi) && node check.js`).
-                let opens_subshell = sub.starts_with('(');
-                let closes_subshell = sub.ends_with(')');
-                if opens_subshell && !closes_subshell {
-                    subshell_dir_stack.push(cur_dir.clone());
-                }
-                let sub_trimmed = sub.trim_start_matches('(').trim_end_matches(')').trim();
-                let mut process_segment = || -> Option<()> {
-                    if sub_trimmed.is_empty() {
-                        return Some(());
+            }
+            let mut trailing_closes = 0usize;
+            let mut trimmed_end = rest;
+            if paren_depth < 0 {
+                let excess = (-paren_depth) as usize;
+                while trailing_closes < excess {
+                    if let Some(stripped) = trimmed_end.strip_suffix(')') {
+                        trailing_closes += 1;
+                        trimmed_end = stripped.trim_end();
+                    } else {
+                        break;
                     }
-                    if sub_trimmed.contains('$')
+                }
+            }
+            let sub_trimmed = trimmed_end.trim();
+            for _ in 0..leading_opens {
+                subshell_dir_stack.push((cur_dir.clone(), cur_dir_unknown));
+            }
+            let mut process_segment = || -> Option<()> {
+                if sub_trimmed.is_empty() {
+                    return Some(());
+                }
+                let is_curdir_cd = matches!(
+                    sub_trimmed,
+                    "cd $(CURDIR)"
+                        | "cd ${CURDIR}"
+                        | "cd \"$(CURDIR)\""
+                        | "cd \"${CURDIR}\""
+                        | "cd '$(CURDIR)'"
+                        | "cd '${CURDIR}'"
+                );
+                if !is_curdir_cd
+                    && (sub_trimmed.contains('$')
                         || sub_trimmed.contains('`')
                         || sub_trimmed.contains('*')
-                        || sub_trimmed.contains('?')
-                    {
-                        *unresolved = true;
-                    }
-                    let raw_words: Vec<&str> = sub_trimmed.split_whitespace().collect();
-                    if raw_words.is_empty() {
-                        return Some(());
-                    }
-                    if raw_words.iter().any(|w| {
-                        w.starts_with("PYTHONPATH=")
-                            || w.starts_with("PYTHONSTARTUP=")
-                            || w.starts_with("PYTHONHOME=")
-                    }) {
-                        *unresolved = true;
-                        *unresolved_python = true;
-                    }
-                    let mut words = strip_shell_prefixes(&raw_words);
-                    while matches!(words.last().copied(), Some(")" | "}")) {
-                        words = &words[..words.len() - 1];
-                    }
-                    if words.is_empty() {
-                        return Some(());
-                    }
-                    let owned_words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
-                    if is_test_runner_command(&owned_words, from_scripts) {
-                        *invokes_test_runner = true;
-                    }
-                    let cmd_word = words[0].trim_matches(|c| matches!(c, '\'' | '"'));
-                    let cmd_prog = defs::program_name(cmd_word);
+                        || sub_trimmed.contains('?'))
+                {
+                    *unresolved = true;
+                }
+                let raw_words: Vec<&str> = sub_trimmed.split_whitespace().collect();
+                if raw_words.is_empty() {
+                    return Some(());
+                }
+                if raw_words.iter().any(|w| {
+                    w.starts_with("PYTHONPATH=")
+                        || w.starts_with("PYTHONSTARTUP=")
+                        || w.starts_with("PYTHONHOME=")
+                }) {
+                    *unresolved = true;
+                    *unresolved_python = true;
+                }
+                let mut words = strip_shell_prefixes(&raw_words);
+                while matches!(words.last().copied(), Some(")" | "}")) {
+                    words = &words[..words.len() - 1];
+                }
+                if words.is_empty() {
+                    return Some(());
+                }
+                let owned_words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+                if is_test_runner_command(&owned_words, from_scripts) {
+                    *invokes_test_runner = true;
+                }
+                let cmd_word = words[0].trim_matches(|c| matches!(c, '\'' | '"'));
+                let cmd_prog = defs::program_name(cmd_word);
 
-                    // Track `cd <dir>` within compound commands (e.g. `cd packages/a && node scripts/check.js`,
-                    // `cd packages/a && cd ../..`, `cd $(CURDIR)`).
-                    if cmd_word == "cd" {
-                        if let Some(raw_target) = words.get(1) {
-                            let target = raw_target.trim_matches(|c| matches!(c, '\'' | '"'));
-                            if target == "." || target == "$(CURDIR)" || target == "${CURDIR}" {
-                                // no-op (stays in current directory)
-                            } else if target.starts_with("$(") || target.starts_with("${") {
-                                // Make variable directory: mark unresolved without broad non-`src/` fallback.
-                                *unresolved = true;
-                            } else if target.contains('$') || target == "-" {
-                                *unresolved = true;
-                                *unresolved_script_io = true;
-                            } else if let Some(next_dir) = normalize_repo_dir(&cur_dir, target) {
-                                cur_dir = next_dir;
-                            } else {
-                                *unresolved = true;
-                                *unresolved_script_io = true;
-                            }
+                // Track `cd <dir>` within compound commands (e.g. `cd packages/a && node scripts/check.js`,
+                // `cd packages/a && cd ../..`, `cd $(CURDIR)`).
+                if cmd_word == "cd" {
+                    if let Some(raw_target) = words.get(1) {
+                        let target = raw_target.trim_matches(|c| matches!(c, '\'' | '"'));
+                        if target == "." || target == "$(CURDIR)" || target == "${CURDIR}" {
+                            // no-op (stays in current directory)
+                        } else if target.starts_with("$(") || target.starts_with("${") {
+                            // Unresolved Make variable directory: mark cwd unknown so any
+                            // subsequent relative script or package-manager dispatch fails
+                            // closed with the broad non-`src/` fallback.
+                            *unresolved = true;
+                            cur_dir_unknown = true;
+                        } else if target.contains('$') || target == "-" {
+                            *unresolved = true;
+                            *unresolved_script_io = true;
+                            cur_dir_unknown = true;
+                        } else if let Some(next_dir) = normalize_repo_dir(&cur_dir, target) {
+                            cur_dir = next_dir;
+                            cur_dir_unknown = false;
+                        } else {
+                            *unresolved = true;
+                            *unresolved_script_io = true;
+                            cur_dir_unknown = true;
                         }
+                    }
+                    return Some(());
+                }
+
+                // Handle nested package-manager dispatch segments (`npm run <script>`, `npm test`).
+                if defs::PACKAGE_MANAGERS.contains(&cmd_prog.as_str())
+                    && !matches!(words.get(1).copied(), Some("exec" | "x"))
+                {
+                    if cur_dir_unknown {
+                        *unresolved = true;
+                        *unresolved_script_io = true;
                         return Some(());
                     }
-
-                    // Handle nested package-manager dispatch segments (`npm run <script>`).
-                    if defs::PACKAGE_MANAGERS.contains(&cmd_prog.as_str())
-                        && !matches!(words.get(1).copied(), Some("exec" | "x"))
-                    {
-                        let next_script = match words.get(1).copied() {
-                            Some("run" | "run-script") => words.get(2).copied(),
-                            Some("test" | "t") => Some("test"),
-                            Some(other) if !other.starts_with('-') => Some(other),
-                            _ => None,
-                        };
-                        if let Some(next) = next_script {
-                            let clean = next.trim_matches(|c| matches!(c, '\'' | '"'));
+                    let next_script = match words.get(1).copied() {
+                        Some("run" | "run-script") => words.get(2).copied(),
+                        Some("test" | "t") => Some("test"),
+                        Some(other) if !other.starts_with('-') => Some(other),
+                        _ => None,
+                    };
+                    if let Some(next) = next_script {
+                        let clean = next.trim_matches(|c| matches!(c, '\'' | '"'));
+                        if cur_dir.is_empty() {
                             if from_scripts.contains_key(clean) {
                                 for k in [
                                     format!("pre{clean}"),
@@ -5499,323 +5602,226 @@ fn collect_pinned_script_files(
                                 }
                                 return Some(());
                             }
-                        }
-                    }
-
-                    // Expand `make` / `gmake` / `just` / `$(MAKE)` targets from Makefile/justfile recipes.
-                    if matches!(cmd_prog.as_str(), "make" | "gmake" | "just")
-                        || matches!(cmd_word, "$(MAKE)" | "${MAKE}")
-                    {
-                        let expanded = expand_makefile_or_justfile_targets(
-                            git, repo, from_rev, tree, words, &cur_dir,
-                        )?;
-                        if let Some(bf) = expanded.pinned_file {
-                            pinned.insert(bf);
-                            *entry_count += 1;
-                        }
-                        for (k, v) in expanded.built_targets {
-                            built_targets.entry(k).or_default().extend(v);
-                        }
-                        if expanded.unresolved {
+                        } else {
+                            // Resolve scripts from `{cur_dir}/package.json`, not root `package.json`.
+                            let pkg_rel = format!("{cur_dir}/package.json");
+                            if let Some(mode) = tree.get(&pkg_rel) {
+                                if !matches!(mode.as_str(), "100644" | "100755") {
+                                    return None;
+                                }
+                                pinned.insert(pkg_rel.clone());
+                                let out = git
+                                    .cmd(repo)
+                                    .args(["cat-file", "blob", &format!("{from_rev}:{pkg_rel}")])
+                                    .run_allow_fail()
+                                    .ok()
+                                    .filter(|o| o.success())?;
+                                if out.stdout.len() <= MAX_SCRIPT_BLOB_BYTES {
+                                    if let Ok(raw) = std::str::from_utf8(&out.stdout) {
+                                        let sub_scripts =
+                                            crate::done_gates::package_scripts(Some(raw));
+                                        if sub_scripts.contains_key(clean) {
+                                            for k in [
+                                                format!("pre{clean}"),
+                                                clean.to_owned(),
+                                                format!("post{clean}"),
+                                            ] {
+                                                if let Some(body) = sub_scripts.get(&k) {
+                                                    command_queue
+                                                        .push_back((body.clone(), cur_dir.clone()));
+                                                }
+                                            }
+                                            return Some(());
+                                        }
+                                    }
+                                }
+                            }
                             *unresolved = true;
                             *unresolved_script_io = true;
+                            return Some(());
                         }
-                        for rc in expanded.recipe_commands {
-                            command_queue.push_back((rc, expanded.recipe_cwd.clone()));
-                        }
+                    }
+                }
+
+                // Expand `make` / `gmake` / `just` / `$(MAKE)` targets from Makefile/justfile recipes.
+                if matches!(cmd_prog.as_str(), "make" | "gmake" | "just")
+                    || matches!(cmd_word, "$(MAKE)" | "${MAKE}")
+                {
+                    if cur_dir_unknown {
+                        *unresolved = true;
+                        *unresolved_script_io = true;
                         return Some(());
                     }
-
-                    if words
-                        .iter()
-                        .any(|w| matches!(*w, "-e" | "--eval" | "-c" | "--test"))
-                    {
-                        *unresolved = true;
+                    let expanded = expand_makefile_or_justfile_targets(
+                        git, repo, from_rev, tree, words, &cur_dir,
+                    )?;
+                    if let Some(bf) = expanded.pinned_file {
+                        pinned.insert(bf);
+                        *entry_count += 1;
                     }
-
-                    let resolve_in_cwd = |tok: &str| {
-                        resolve_script_token(tok, &cur_dir, tree).or_else(|| {
-                            if cur_dir.is_empty() {
-                                None
-                            } else {
-                                resolve_script_token(tok, "", tree)
-                            }
-                        })
-                    };
-
-                    // 1. Well-known check tools & compilers (e.g. `eslint`, `vitest`, `pytest`, `go`,
-                    //    `cargo`, `cc`, `$(CC)`): always mark `unresolved` so tool configs are traced
-                    //    (even when given a positional file arg like `npx eslint src/index.ts`), pin only
-                    //    explicit rule/config/plugin flag targets and globs (never plain dir or source
-                    //    file args), and pin the local program/package for `go run` / `cargo run`.
-                    if is_well_known_check_tool(words, from_scripts) {
+                    for (k, v) in expanded.built_targets {
+                        built_targets.entry(k).or_default().extend(v);
+                    }
+                    if expanded.unresolved {
                         *unresolved = true;
-                        let unwrapped = unwrap_command_runners(words);
-                        let tool_prog = unwrapped
-                            .first()
-                            .map(|w| {
-                                defs::program_name(w.trim_matches(|c| matches!(c, '\'' | '"')))
-                            })
-                            .unwrap_or_default();
-                        let tool_rest = unwrapped.get(1..).unwrap_or(&[]);
-                        if tool_prog == "go"
-                            && tool_rest.iter().copied().find(|a| !a.starts_with('-'))
-                                == Some("run")
-                        {
-                            let mut pinned_go_target = false;
-                            let mut after_run = tool_rest
-                                .iter()
-                                .skip_while(|a| **a != "run")
-                                .skip(1)
-                                .peekable();
-                            while let Some(&arg) = after_run.next() {
-                                if arg == "--" {
-                                    break;
+                        *unresolved_script_io = true;
+                    }
+                    for rc in expanded.recipe_commands {
+                        command_queue.push_back((rc, expanded.recipe_cwd.clone()));
+                    }
+                    return Some(());
+                }
+
+                if words
+                    .iter()
+                    .any(|w| matches!(*w, "-e" | "--eval" | "-c" | "--test"))
+                {
+                    *unresolved = true;
+                }
+
+                let resolve_in_cwd = |tok: &str| {
+                    if cur_dir_unknown {
+                        return None;
+                    }
+                    resolve_script_token(tok, &cur_dir, tree).or_else(|| {
+                        if cur_dir.is_empty() {
+                            None
+                        } else {
+                            resolve_script_token(tok, "", tree)
+                        }
+                    })
+                };
+
+                // 1. Well-known check tools & compilers (e.g. `eslint`, `vitest`, `pytest`, `go`,
+                //    `cargo`, `cc`, `$(CC)`): always mark `unresolved` so tool configs are traced
+                //    (even when given a positional file arg like `npx eslint src/index.ts`), pin only
+                //    explicit rule/config/plugin flag targets and globs (never plain dir or source
+                //    file args), and pin the local program/package for `go run` / `cargo run`.
+                if is_well_known_check_tool(words, from_scripts) {
+                    *unresolved = true;
+                    let unwrapped = unwrap_command_runners(words);
+                    let tool_prog = unwrapped
+                        .first()
+                        .map(|w| defs::program_name(w.trim_matches(|c| matches!(c, '\'' | '"'))))
+                        .unwrap_or_default();
+                    let tool_rest = unwrapped.get(1..).unwrap_or(&[]);
+                    if tool_prog == "go"
+                        && tool_rest.iter().copied().find(|a| !a.starts_with('-')) == Some("run")
+                    {
+                        let mut pinned_go_target = false;
+                        let mut after_run = tool_rest
+                            .iter()
+                            .skip_while(|a| **a != "run")
+                            .skip(1)
+                            .peekable();
+                        while let Some(&arg) = after_run.next() {
+                            if arg == "--" {
+                                break;
+                            }
+                            if arg.starts_with('-') {
+                                if !arg.contains('=')
+                                    && matches!(
+                                        arg,
+                                        "-tags"
+                                            | "-ldflags"
+                                            | "-gcflags"
+                                            | "-mod"
+                                            | "-modfile"
+                                            | "-overlay"
+                                            | "-exec"
+                                    )
+                                {
+                                    let _ = after_run.next();
                                 }
-                                if arg.starts_with('-') {
-                                    if !arg.contains('=')
-                                        && matches!(
-                                            arg,
-                                            "-tags"
-                                                | "-ldflags"
-                                                | "-gcflags"
-                                                | "-mod"
-                                                | "-modfile"
-                                                | "-overlay"
-                                                | "-exec"
-                                        )
-                                    {
-                                        let _ = after_run.next();
-                                    }
-                                    continue;
-                                }
-                                let cleaned = arg.trim_matches(|c| matches!(c, '\'' | '"'));
-                                if let Some(f) = resolve_in_cwd(cleaned) {
-                                    queue.push_back((f, false));
+                                continue;
+                            }
+                            let cleaned = arg.trim_matches(|c| matches!(c, '\'' | '"'));
+                            if let Some(f) = resolve_in_cwd(cleaned) {
+                                queue.push_back((f, false));
+                                *entry_count += 1;
+                                pinned_go_target = true;
+                            } else if let Some(d) =
+                                normalize_repo_rel(&cur_dir, cleaned.trim_end_matches('/'))
+                                    .filter(|n| is_dir_in_tree(&format!("{n}/"), tree))
+                            {
+                                pinned_dirs.insert(format!("{d}/"));
+                                pinned_go_target = true;
+                            }
+                            if !cleaned.ends_with(".go") {
+                                break;
+                            }
+                        }
+                        if !pinned_go_target {
+                            *unresolved_script_io = true;
+                        }
+                    } else if tool_prog == "cargo"
+                        && tool_rest.iter().copied().find(|a| !a.starts_with('-')) == Some("run")
+                    {
+                        let mut bin_name: Option<&str> = None;
+                        let mut pkg_name: Option<&str> = None;
+                        let mut j = 0;
+                        while j < tool_rest.len() {
+                            let tok = tool_rest[j];
+                            if tok == "--" {
+                                break;
+                            }
+                            if tok == "--bin" {
+                                bin_name = tool_rest.get(j + 1).copied();
+                                j += 2;
+                                continue;
+                            }
+                            if let Some(v) = tok.strip_prefix("--bin=") {
+                                bin_name = Some(v);
+                            } else if matches!(tok, "-p" | "--package") {
+                                pkg_name = tool_rest.get(j + 1).copied();
+                                j += 2;
+                                continue;
+                            } else if let Some(v) = tok
+                                .strip_prefix("--package=")
+                                .or_else(|| tok.strip_prefix("-p="))
+                            {
+                                pkg_name = Some(v);
+                            }
+                            j += 1;
+                        }
+                        let mut pinned_cargo_target = false;
+                        if let Some(bin) = bin_name {
+                            for path in tree.keys() {
+                                if path == &format!("src/bin/{bin}.rs")
+                                    || path == &format!("src/bin/{bin}/main.rs")
+                                    || path.ends_with(&format!("/src/bin/{bin}.rs"))
+                                    || path.ends_with(&format!("/src/bin/{bin}/main.rs"))
+                                {
+                                    queue.push_back((path.clone(), false));
                                     *entry_count += 1;
-                                    pinned_go_target = true;
-                                } else if let Some(d) =
-                                    normalize_repo_rel(&cur_dir, cleaned.trim_end_matches('/'))
-                                        .filter(|n| is_dir_in_tree(&format!("{n}/"), tree))
-                                {
-                                    pinned_dirs.insert(format!("{d}/"));
-                                    pinned_go_target = true;
-                                }
-                                if !cleaned.ends_with(".go") {
-                                    break;
+                                    pinned_cargo_target = true;
                                 }
                             }
-                            if !pinned_go_target {
-                                *unresolved_script_io = true;
-                            }
-                        } else if tool_prog == "cargo"
-                            && tool_rest.iter().copied().find(|a| !a.starts_with('-'))
-                                == Some("run")
-                        {
-                            let mut bin_name: Option<&str> = None;
-                            let mut pkg_name: Option<&str> = None;
-                            let mut j = 0;
-                            while j < tool_rest.len() {
-                                let tok = tool_rest[j];
-                                if tok == "--" {
-                                    break;
-                                }
-                                if tok == "--bin" {
-                                    bin_name = tool_rest.get(j + 1).copied();
-                                    j += 2;
-                                    continue;
-                                }
-                                if let Some(v) = tok.strip_prefix("--bin=") {
-                                    bin_name = Some(v);
-                                } else if matches!(tok, "-p" | "--package") {
-                                    pkg_name = tool_rest.get(j + 1).copied();
-                                    j += 2;
-                                    continue;
-                                } else if let Some(v) = tok
-                                    .strip_prefix("--package=")
-                                    .or_else(|| tok.strip_prefix("-p="))
-                                {
-                                    pkg_name = Some(v);
-                                }
-                                j += 1;
-                            }
-                            let mut pinned_cargo_target = false;
-                            if let Some(bin) = bin_name {
+                        } else if let Some(pkg) = pkg_name {
+                            if let Some(d) = normalize_repo_rel(&cur_dir, pkg)
+                                .filter(|n| is_dir_in_tree(&format!("{n}/"), tree))
+                            {
+                                pinned_dirs.insert(format!("{d}/"));
+                                pinned_cargo_target = true;
+                            } else {
                                 for path in tree.keys() {
-                                    if path == &format!("src/bin/{bin}.rs")
-                                        || path == &format!("src/bin/{bin}/main.rs")
-                                        || path.ends_with(&format!("/src/bin/{bin}.rs"))
-                                        || path.ends_with(&format!("/src/bin/{bin}/main.rs"))
-                                    {
+                                    if path.ends_with(&format!("/{pkg}/src/main.rs")) {
                                         queue.push_back((path.clone(), false));
                                         *entry_count += 1;
                                         pinned_cargo_target = true;
                                     }
                                 }
-                            } else if let Some(pkg) = pkg_name {
-                                if let Some(d) = normalize_repo_rel(&cur_dir, pkg)
-                                    .filter(|n| is_dir_in_tree(&format!("{n}/"), tree))
-                                {
-                                    pinned_dirs.insert(format!("{d}/"));
-                                    pinned_cargo_target = true;
-                                } else {
-                                    for path in tree.keys() {
-                                        if path.ends_with(&format!("/{pkg}/src/main.rs")) {
-                                            queue.push_back((path.clone(), false));
-                                            *entry_count += 1;
-                                            pinned_cargo_target = true;
-                                        }
-                                    }
-                                }
-                            } else if let Some(main_rs) = resolve_in_cwd("src/main.rs") {
-                                queue.push_back((main_rs, false));
-                                *entry_count += 1;
-                                pinned_cargo_target = true;
                             }
-                            if !pinned_cargo_target {
-                                *unresolved_script_io = true;
-                            }
-                        }
-
-                        let mut extra_files = Vec::new();
-                        collect_dir_and_glob_args(
-                            words,
-                            &cur_dir,
-                            tree,
-                            pinned_dirs,
-                            &mut extra_files,
-                            false,
-                        );
-                        for f in extra_files {
-                            queue.push_back((f, false));
+                        } else if let Some(main_rs) = resolve_in_cwd("src/main.rs") {
+                            queue.push_back((main_rs, false));
                             *entry_count += 1;
+                            pinned_cargo_target = true;
                         }
-                        for word in words {
-                            if let Some(val) = strip_preload_flag_path(word) {
-                                if let Some(path) = resolve_in_cwd(val) {
-                                    queue.push_back((path, false));
-                                    *entry_count += 1;
-                                } else {
-                                    *unresolved_script_io = true;
-                                }
-                            }
-                        }
-                        return Some(());
-                    }
-
-                    // 2. Binary produced by another target in the same Makefile (e.g. `./build/test_runner`,
-                    //    `./calc_test`, `./bin/checker`): only when `cmd_word` contains `/` and is NOT
-                    //    already a tracked file in `tree` (so a target named `cspell:` cannot hide
-                    //    `cspell lint .`, and a tracked `./check.sh` target is still traced as a script).
-                    //    Pin non-`src/` source prerequisites of the built binary (skipping root app C/Go
-                    //    sources when the binary itself is a `*_test`/`test_*` runner).
-                    if cmd_word.contains('/') {
-                        if let Some(norm) = normalize_repo_rel(&cur_dir, cmd_word) {
-                            if !tree.contains_key(&norm) {
-                                if let Some(prereqs) = built_targets.get(&norm) {
-                                    *unresolved = true;
-                                    let bin_base = norm
-                                        .rsplit('/')
-                                        .next()
-                                        .unwrap_or(&norm)
-                                        .to_ascii_lowercase();
-                                    let is_test_binary = bin_base.contains("test");
-                                    for prereq in prereqs {
-                                        if is_ordinary_src_path(prereq) {
-                                            continue;
-                                        }
-                                        if is_test_binary && !prereq.contains('/') {
-                                            let pl = prereq.to_ascii_lowercase();
-                                            if !pl.contains("test") {
-                                                continue;
-                                            }
-                                        }
-                                        pinned.insert(prereq.clone());
-                                    }
-                                    return Some(());
-                                }
-                            }
-                        }
-                    }
-
-                    // 3. Script interpreters (`node`, `tsx`, `python3`, `bash`, ...) or direct local
-                    //    executables (`./scripts/check.sh`, `npx ./scripts/check.js`): resolve script
-                    //    arguments relative to `cur_dir` and trace them transitively.
-                    let unwrapped_cmd = unwrap_command_runners(words)
-                        .first()
-                        .map(|w| w.trim_matches(|c| matches!(c, '\'' | '"')));
-                    let is_direct_local_exec =
-                        unwrapped_cmd.is_some_and(|w| resolve_in_cwd(w).is_some());
-                    if is_script_interpreter_command(words) || is_direct_local_exec {
-                        let mut extra_files = Vec::new();
-                        collect_dir_and_glob_args(
-                            words,
-                            &cur_dir,
-                            tree,
-                            pinned_dirs,
-                            &mut extra_files,
-                            true,
-                        );
-                        let mut found_in_sub = false;
-                        for f in extra_files {
-                            queue.push_back((f, false));
-                            *entry_count += 1;
-                            found_in_sub = true;
-                        }
-                        for word in words {
-                            if let Some(val) = strip_preload_flag_path(word) {
-                                if let Some(path) = resolve_in_cwd(val) {
-                                    queue.push_back((path, false));
-                                    *entry_count += 1;
-                                    found_in_sub = true;
-                                } else {
-                                    *unresolved = true;
-                                    *unresolved_script_io = true;
-                                }
-                            } else if let Some(path) = resolve_in_cwd(word) {
-                                queue.push_back((path, false));
-                                *entry_count += 1;
-                                found_in_sub = true;
-                            }
-                        }
-                        if !found_in_sub {
-                            *unresolved = true;
+                        if !pinned_cargo_target {
                             *unresolved_script_io = true;
-                            let is_known_python_tool_module = words.windows(2).any(|w| {
-                                w[0] == "-m"
-                                    && matches!(
-                                        w[1],
-                                        "pytest"
-                                            | "unittest"
-                                            | "mypy"
-                                            | "ruff"
-                                            | "flake8"
-                                            | "black"
-                                            | "isort"
-                                            | "pylint"
-                                    )
-                            });
-                            if !is_known_python_tool_module
-                                && words.iter().any(|w| {
-                                    matches!(defs::program_name(w).as_str(), "python" | "python3")
-                                })
-                            {
-                                *unresolved_python = true;
-                            }
                         }
-                        return Some(());
                     }
 
-                    // 4. Safe shell builtins & non-checking housekeeping utilities (`echo`, `mkdir`, etc.).
-                    if SAFE_SHELL_BUILTINS.contains(&cmd_word) {
-                        return Some(());
-                    }
-
-                    // 5. Unknown program (e.g. `cspell src/app.ts`, `custom-policy-checker --strict`):
-                    //    always fail closed with the broad non-`src/` fallback even if an argument
-                    //    happens to name a tracked file.
-                    *unresolved = true;
-                    *unresolved_script_io = true;
                     let mut extra_files = Vec::new();
                     collect_dir_and_glob_args(
                         words,
@@ -5823,7 +5829,7 @@ fn collect_pinned_script_files(
                         tree,
                         pinned_dirs,
                         &mut extra_files,
-                        true,
+                        false,
                     );
                     for f in extra_files {
                         queue.push_back((f, false));
@@ -5834,20 +5840,163 @@ fn collect_pinned_script_files(
                             if let Some(path) = resolve_in_cwd(val) {
                                 queue.push_back((path, false));
                                 *entry_count += 1;
+                            } else {
+                                *unresolved_script_io = true;
                             }
                         }
                     }
-                    Some(())
-                };
-                process_segment()?;
-                if closes_subshell && !opens_subshell {
-                    if let Some(prev_dir) = subshell_dir_stack.pop() {
-                        cur_dir = prev_dir;
+                    return Some(());
+                }
+
+                // 2. Binary produced by another target in the same Makefile (e.g. `./build/test_runner`,
+                //    `./calc_test`, `./bin/checker`, `./build/run_checks`): only when `cmd_word`
+                //    contains `/` and is NOT already a tracked file in `tree`. Pin tracked
+                //    (including transitive) source prerequisites; skip `src/` app code ONLY
+                //    for pure unit-test runners (`test` in binary name without `check`/`lint`),
+                //    never for checker binaries (`build/run_checks`, `bin/checker`) or
+                //    prerequisites named `*test*`/`*check*`.
+                if !cur_dir_unknown && cmd_word.contains('/') {
+                    if let Some(norm) = normalize_repo_rel(&cur_dir, cmd_word) {
+                        if !tree.contains_key(&norm) {
+                            if let Some(prereqs) = built_targets.get(&norm) {
+                                *unresolved = true;
+                                let bin_base = norm
+                                    .rsplit('/')
+                                    .next()
+                                    .unwrap_or(&norm)
+                                    .to_ascii_lowercase();
+                                let is_pure_test_binary = bin_base.contains("test")
+                                    && !bin_base.contains("check")
+                                    && !bin_base.contains("lint");
+                                for prereq in prereqs {
+                                    let pl = prereq.to_ascii_lowercase();
+                                    let prereq_is_check_or_test =
+                                        pl.contains("test") || pl.contains("check");
+                                    if is_pure_test_binary
+                                        && !prereq_is_check_or_test
+                                        && (is_ordinary_src_path(prereq) || !prereq.contains('/'))
+                                    {
+                                        continue;
+                                    }
+                                    pinned.insert(prereq.clone());
+                                }
+                                return Some(());
+                            }
+                        }
                     }
                 }
+
+                // 3. Script interpreters (`node`, `tsx`, `python3`, `bash`, ...) or direct local
+                //    executables (`./scripts/check.sh`, `npx ./scripts/check.js`): resolve script
+                //    arguments relative to `cur_dir` and trace them transitively.
+                let unwrapped_cmd = unwrap_command_runners(words)
+                    .first()
+                    .map(|w| w.trim_matches(|c| matches!(c, '\'' | '"')));
+                let is_direct_local_exec =
+                    unwrapped_cmd.is_some_and(|w| resolve_in_cwd(w).is_some());
+                if is_script_interpreter_command(words) || is_direct_local_exec {
+                    let mut extra_files = Vec::new();
+                    collect_dir_and_glob_args(
+                        words,
+                        &cur_dir,
+                        tree,
+                        pinned_dirs,
+                        &mut extra_files,
+                        true,
+                    );
+                    let mut found_in_sub = false;
+                    for f in extra_files {
+                        queue.push_back((f, false));
+                        *entry_count += 1;
+                        found_in_sub = true;
+                    }
+                    for word in words {
+                        if let Some(val) = strip_preload_flag_path(word) {
+                            if let Some(path) = resolve_in_cwd(val) {
+                                queue.push_back((path, false));
+                                *entry_count += 1;
+                                found_in_sub = true;
+                            } else {
+                                *unresolved = true;
+                                *unresolved_script_io = true;
+                            }
+                        } else if let Some(path) = resolve_in_cwd(word) {
+                            queue.push_back((path, false));
+                            *entry_count += 1;
+                            found_in_sub = true;
+                        }
+                    }
+                    if !found_in_sub {
+                        *unresolved = true;
+                        *unresolved_script_io = true;
+                        let is_known_python_tool_module = words.windows(2).any(|w| {
+                            w[0] == "-m"
+                                && matches!(
+                                    w[1],
+                                    "pytest"
+                                        | "unittest"
+                                        | "mypy"
+                                        | "ruff"
+                                        | "flake8"
+                                        | "black"
+                                        | "isort"
+                                        | "pylint"
+                                )
+                        });
+                        if !is_known_python_tool_module
+                            && words.iter().any(|w| {
+                                matches!(defs::program_name(w).as_str(), "python" | "python3")
+                            })
+                        {
+                            *unresolved_python = true;
+                        }
+                    }
+                    return Some(());
+                }
+
+                // 4. Safe shell builtins & non-checking housekeeping utilities (`echo`, `mkdir`, etc.).
+                if SAFE_SHELL_BUILTINS.contains(&cmd_word) {
+                    return Some(());
+                }
+
+                // 5. Unknown program (e.g. `cspell src/app.ts`, `custom-policy-checker --strict`):
+                //    always fail closed with the broad non-`src/` fallback even if an argument
+                //    happens to name a tracked file.
+                *unresolved = true;
+                *unresolved_script_io = true;
+                let mut extra_files = Vec::new();
+                collect_dir_and_glob_args(
+                    words,
+                    &cur_dir,
+                    tree,
+                    pinned_dirs,
+                    &mut extra_files,
+                    true,
+                );
+                for f in extra_files {
+                    queue.push_back((f, false));
+                    *entry_count += 1;
+                }
+                for word in words {
+                    if let Some(val) = strip_preload_flag_path(word) {
+                        if let Some(path) = resolve_in_cwd(val) {
+                            queue.push_back((path, false));
+                            *entry_count += 1;
+                        }
+                    }
+                }
+                Some(())
+            };
+            process_segment()?;
+            for _ in 0..trailing_closes {
+                if let Some((prev_dir, prev_unknown)) = subshell_dir_stack.pop() {
+                    cur_dir = prev_dir;
+                    cur_dir_unknown = prev_unknown;
+                }
             }
-            Some(())
-        };
+        }
+        Some(())
+    };
 
     while let Some((cmd_str, cwd_dir)) = command_queue.pop_front() {
         if processed_commands.insert((cmd_str.clone(), cwd_dir.clone())) {
@@ -17148,5 +17297,481 @@ mod rr5_probes {
             &["npm", "run", "lint"],
             &[("app/main.ts", "2\n")]
         ));
+    }
+}
+
+#[cfg(test)]
+mod rr889_probes {
+    use super::*;
+
+    fn put(repo: &Path, path: &str, body: &str) {
+        let p = repo.join(path);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(p, body).unwrap();
+    }
+    fn run_git(git: &tamma_git::Git, repo: &Path, args: &[&str]) -> String {
+        let out = git.cmd(repo).args(args).run_allow_fail().unwrap();
+        assert!(out.success(), "git {args:?} failed: {}", out.stderr);
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+    fn commit(git: &tamma_git::Git, repo: &Path) -> String {
+        run_git(git, repo, &["add", "-A"]);
+        run_git(
+            git,
+            repo,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@e.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "x",
+                "--allow-empty",
+            ],
+        );
+        run_git(git, repo, &["rev-parse", "HEAD"])
+    }
+    fn carried(base: &[(&str, &str)], argv: &[&str], edits: &[(&str, &str)]) -> bool {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let git = tamma_git::Git::system().unwrap();
+        run_git(&git, repo, &["init", "-q", "-b", "main"]);
+        for (p, b) in base {
+            put(repo, p, b);
+        }
+        let rev1 = commit(&git, repo);
+        for (p, b) in edits {
+            put(repo, p, b);
+        }
+        let rev2 = commit(&git, repo);
+        let argv: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+        let ctx = GateContext {
+            texts: Vec::new(),
+            confirmed: vec![(rev1, crate::done_gates::argv_digest(&argv))],
+            exact: Vec::new(),
+        };
+        ctx.confirmed_at(&git, repo, None, &rev2, &argv)
+    }
+
+    // (b) sibling `rootDir` key before `setupFiles` in jest JSON config.
+    #[test]
+    fn p1_jest_json_rootdir_sibling_hides_setupfiles() {
+        let base = [
+            (
+                "package.json",
+                r#"{"scripts":{"test":"jest"},"devDependencies":{"jest":"29"}}"#,
+            ),
+            (
+                "jest.config.json",
+                r#"{"rootDir": ".", "setupFiles": ["./hack/env.js"]}"#,
+            ),
+            ("hack/env.js", "globalThis.X = 1;\n"),
+        ];
+        assert!(
+            !carried(
+                &base,
+                &["npm", "test"],
+                &[("hack/env.js", "globalThis.X = 2;\n")]
+            ),
+            "setupFiles ./hack/env.js must pin even after a sibling rootDir key"
+        );
+    }
+
+    // control: same config without sibling rootDir.
+    #[test]
+    fn p1c_jest_json_setupfiles_alone() {
+        let base = [
+            (
+                "package.json",
+                r#"{"scripts":{"test":"jest"},"devDependencies":{"jest":"29"}}"#,
+            ),
+            ("jest.config.json", r#"{"setupFiles": ["./hack/env.js"]}"#),
+            ("hack/env.js", "globalThis.X = 1;\n"),
+        ];
+        assert!(!carried(
+            &base,
+            &["npm", "test"],
+            &[("hack/env.js", "globalThis.X = 2;\n")]
+        ));
+    }
+
+    // (b) vitest: sibling `include` before `setupFiles`.
+    #[test]
+    fn p2_vitest_include_sibling_hides_setupfiles() {
+        let base = [
+            (
+                "package.json",
+                r#"{"scripts":{"test":"vitest run"},"devDependencies":{"vitest":"1"}}"#,
+            ),
+            (
+                "vitest.config.json",
+                r#"{"test": {"include": ["lib/**/*.spec.ts"], "setupFiles": ["./hack/env.ts"]}}"#,
+            ),
+            (
+                "vitest.config.ts",
+                "export default { test: { include: ['lib/**/*.spec.ts'], setupFiles: ['./hack/env.ts'] } };\n",
+            ),
+            ("hack/env.ts", "export {};\n"),
+        ];
+        assert!(
+            !carried(&base, &["npm", "test"], &[("hack/env.ts", "throw 1;\n")]),
+            "setupFiles ./hack/env.ts must pin even after a sibling include key"
+        );
+    }
+
+    // (b) eslint flat config: `files` sibling before a plugin path given as a string literal.
+    #[test]
+    fn p3_eslint_files_sibling_hides_rulesdir_plugin() {
+        let base = [
+            (
+                "package.json",
+                r#"{"scripts":{"lint":"eslint ."},"devDependencies":{"eslint":"8"}}"#,
+            ),
+            (
+                ".eslintrc.json",
+                r#"{"overrides":[{"files":["*.ts"],"extends":["./hack/eslint-base.json"]}]}"#,
+            ),
+            ("hack/eslint-base.json", r#"{"rules":{}}"#),
+        ];
+        assert!(
+            !carried(
+                &base,
+                &["npm", "run", "lint"],
+                &[("hack/eslint-base.json", r#"{"rules":{"no-var":"off"}}"#)]
+            ),
+            "extends ./hack/eslint-base.json must pin even after sibling files key"
+        );
+    }
+
+    // (b) cd into a Make variable, then run a script name that also exists at the root.
+    #[test]
+    fn p4_cd_make_var_resolves_wrong_dir() {
+        let base = [
+            (
+                "Makefile",
+                "DIR = packages/lint\ncheck:\n\tcd $(DIR) && node check.js\n",
+            ),
+            ("check.js", "process.exit(0);\n"),
+            ("packages/lint/check.js", "process.exit(0);\n"),
+        ];
+        assert!(
+            !carried(
+                &base,
+                &["make", "check"],
+                &[("packages/lint/check.js", "process.exit(1);\n")]
+            ),
+            "cd $(DIR) && node check.js must not carry an edit to the script that really runs"
+        );
+    }
+
+    // (b) cd into a Make variable, then `npm test` dispatches to the ROOT package.json scripts.
+    #[test]
+    fn p5_cd_make_var_npm_test() {
+        let base = [
+            ("Makefile", "WEB = web\ncheck:\n\tcd $(WEB) && npm test\n"),
+            ("package.json", r#"{"scripts":{"test":"echo ok"}}"#),
+            (
+                "web/package.json",
+                r#"{"scripts":{"test":"node verify.js"}}"#,
+            ),
+            ("web/verify.js", "process.exit(0);\n"),
+        ];
+        assert!(
+            !carried(
+                &base,
+                &["make", "check"],
+                &[("web/verify.js", "process.exit(1);\n")]
+            ),
+            "cd $(WEB) && npm test must not carry an edit to web/verify.js"
+        );
+    }
+
+    // cd into an unknown Make variable marks cwd unknown -> broad fallback;
+    // $(CURDIR) and '.' remain no-ops.
+    #[test]
+    fn p5b_cd_unknown_var_and_curdir_noop() {
+        let unknown = [
+            ("Makefile", "check:\n\tcd $(UNKNOWN_DIR) && node check.js\n"),
+            ("check.js", "process.exit(0);\n"),
+            ("packages/lint/check.js", "process.exit(0);\n"),
+            ("src/app.js", "export const x = 1;\n"),
+        ];
+        assert!(
+            !carried(
+                &unknown,
+                &["make", "check"],
+                &[("packages/lint/check.js", "process.exit(1);\n")]
+            ),
+            "unknown cd $(UNKNOWN_DIR) must fall back broadly for relative script"
+        );
+        assert!(
+            carried(
+                &unknown,
+                &["make", "check"],
+                &[("src/app.js", "export const x = 2;\n")]
+            ),
+            "unknown cd $(UNKNOWN_DIR) must still carry ordinary src/ edit"
+        );
+
+        let curdir = [
+            (
+                "Makefile",
+                "check:\n\tcd $(CURDIR) && cd . && node scripts/ok.js\n",
+            ),
+            ("scripts/ok.js", "process.exit(0);\n"),
+            ("docs/readme.md", "hello\n"),
+        ];
+        assert!(
+            !carried(
+                &curdir,
+                &["make", "check"],
+                &[("scripts/ok.js", "process.exit(1);\n")]
+            ),
+            "cd $(CURDIR) && cd . must keep resolving scripts/ok.js at repo root"
+        );
+        assert!(
+            carried(
+                &curdir,
+                &["make", "check"],
+                &[("docs/readme.md", "world\n")]
+            ),
+            "cd $(CURDIR) && cd . must remain a no-op and not trigger unresolved fallback"
+        );
+    }
+
+    // (b) top-level tools/ nested script is still pinned on the unresolved fallback.
+    #[test]
+    fn p6_top_level_tools_nested() {
+        let base = [
+            ("Makefile", "check:\n\tnpx eslint .\n"),
+            ("package.json", r#"{"devDependencies":{"eslint":"9"}}"#),
+            ("tools/lint/rules/no-foo.js", "module.exports = {};\n"),
+            ("bin/sub/check.js", "1\n"),
+        ];
+        assert!(!carried(
+            &base,
+            &["make", "check"],
+            &[("tools/lint/rules/no-foo.js", "module.exports = {x:1};\n")]
+        ));
+        assert!(!carried(
+            &base,
+            &["make", "check"],
+            &[("bin/sub/check.js", "2\n")]
+        ));
+    }
+
+    // (b) package-level tools/ under a workspace package, reached via a jest per-project config.
+    #[test]
+    fn p7_package_level_tools_globalsetup() {
+        let base = [
+            (
+                "package.json",
+                r#"{"scripts":{"test":"jest"},"devDependencies":{"jest":"29"}}"#,
+            ),
+            (
+                "jest.config.js",
+                "module.exports = { projects: ['<rootDir>/packages/*'] };\n",
+            ),
+            (
+                "packages/a/jest.config.js",
+                "module.exports = { globalSetup: './tools/global.js' };\n",
+            ),
+            (
+                "packages/a/tools/global.js",
+                "module.exports = async () => {};\n",
+            ),
+        ];
+        assert!(!carried(
+            &base,
+            &["npm", "test"],
+            &[(
+                "packages/a/tools/global.js",
+                "module.exports = async () => { throw 1; };\n"
+            )]
+        ));
+    }
+
+    // (b) c8/nyc unwrapped: their coverage-threshold config must still pin.
+    #[test]
+    fn p8_c8_config() {
+        let base = [
+            (
+                "package.json",
+                r#"{"scripts":{"test":"c8 --check-coverage vitest run"},"devDependencies":{"vitest":"1","c8":"9"}}"#,
+            ),
+            (".c8rc.json", r#"{"lines": 90}"#),
+            ("src/a.ts", "1\n"),
+        ];
+        assert!(
+            !carried(
+                &base,
+                &["npm", "test"],
+                &[(".c8rc.json", r#"{"lines": 10}"#)]
+            ),
+            ".c8rc.json"
+        );
+        assert!(
+            carried(&base, &["npm", "test"], &[("src/a.ts", "2\n")]),
+            "src carry"
+        );
+    }
+    #[test]
+    fn p8b_nyc_config() {
+        let base = [
+            (
+                "package.json",
+                r#"{"scripts":{"test":"nyc mocha"},"devDependencies":{"mocha":"10","nyc":"15"}}"#,
+            ),
+            (".nycrc", r#"{"check-coverage": true, "lines": 90}"#),
+        ];
+        assert!(
+            !carried(
+                &base,
+                &["npm", "test"],
+                &[(".nycrc", r#"{"check-coverage": false}"#)]
+            ),
+            ".nycrc"
+        );
+    }
+    // c8 with a space-separated flag value: must stay fail-closed.
+    #[test]
+    fn p8c_c8_flag_value() {
+        let base = [
+            (
+                "package.json",
+                r#"{"scripts":{"test":"c8 --reporter lcov node hack/run.js"}}"#,
+            ),
+            ("hack/run.js", "1\n"),
+        ];
+        assert!(!carried(&base, &["npm", "test"], &[("hack/run.js", "2\n")]));
+    }
+
+    // Item 8 gap: built checker through an object file (transitive prereq).
+    #[test]
+    fn p9_built_binary_transitive_prereq() {
+        let base = [
+            (
+                "Makefile",
+                "test: bin/checker\n\t./bin/checker\nbin/checker: build/checker.o\n\tcc -o $@ $<\nbuild/checker.o: hack/checker.c\n\tcc -c -o $@ $<\n",
+            ),
+            ("hack/checker.c", "int main(void){return 0;}\n"),
+        ];
+        assert!(!carried(
+            &base,
+            &["make", "test"],
+            &[("hack/checker.c", "int main(void){return 1;}\n")]
+        ));
+    }
+
+    // Item 8 gap: built checker source under src/.
+    #[test]
+    fn p10_built_binary_src_prereq() {
+        let base = [
+            (
+                "Makefile",
+                "test: build/run_checks\n\t./build/run_checks\nbuild/run_checks: src/run_checks.c\n\tcc -o $@ $<\n",
+            ),
+            ("src/run_checks.c", "int main(void){return 0;}\n"),
+        ];
+        assert!(!carried(
+            &base,
+            &["make", "test"],
+            &[("src/run_checks.c", "int main(void){return 1;}\n")]
+        ));
+    }
+
+    // Item 7: tsc -p with a tsconfig `files` entry outside src (design check).
+    #[test]
+    fn p11_tsc_p_files_dts() {
+        let base = [
+            (
+                "package.json",
+                r#"{"scripts":{"tc":"tsc -p tsconfig.check.json"},"devDependencies":{"typescript":"5"}}"#,
+            ),
+            (
+                "tsconfig.check.json",
+                r#"{"extends": "./tsconfig.json", "files": ["./types/env.d.ts"]}"#,
+            ),
+            ("tsconfig.json", r#"{"compilerOptions":{"strict":true}}"#),
+            ("types/env.d.ts", "declare const X: number;\n"),
+        ];
+        assert!(
+            !carried(
+                &base,
+                &["npm", "run", "tc"],
+                &[("tsconfig.json", r#"{"compilerOptions":{"strict":false}}"#)]
+            ),
+            "extends"
+        );
+        eprintln!(
+            "p11 types/env.d.ts carried = {}",
+            carried(
+                &base,
+                &["npm", "run", "tc"],
+                &[("types/env.d.ts", "declare const X: string;\n")]
+            )
+        );
+    }
+
+    // Item 7: --env with a non-file value must not crash/fail-closed spuriously.
+    #[test]
+    fn p12_jest_env_value() {
+        let base = [
+            (
+                "package.json",
+                r#"{"scripts":{"test":"jest --env jsdom"},"devDependencies":{"jest":"29"}}"#,
+            ),
+            ("lib/b.ts", "1\n"),
+            ("hack/env.js", "1\n"),
+        ];
+        eprintln!(
+            "p12 lib carried = {}",
+            carried(&base, &["npm", "test"], &[("lib/b.ts", "2\n")])
+        );
+        let base2 = [
+            (
+                "package.json",
+                r#"{"scripts":{"test":"jest --env ./hack/env.js"},"devDependencies":{"jest":"29"}}"#,
+            ),
+            ("hack/env.js", "1\n"),
+        ];
+        assert!(!carried(
+            &base2,
+            &["npm", "test"],
+            &[("hack/env.js", "2\n")]
+        ));
+    }
+
+    // Panics: weird config literals and odd make -C / cd forms.
+    #[test]
+    fn p13_no_panic_odd_inputs() {
+        let base = [
+            (
+                "package.json",
+                r#"{"scripts":{"test":"jest","c":"cd ../.. && node x.js","d":"cd '' && echo"},"devDependencies":{"jest":"29"}}"#,
+            ),
+            (
+                "jest.config.js",
+                "module.exports = { 'é': 'a/b.js', \"\": \"a/b.js\", : 'a/b.js', x: \"\\\"a/b.js\" };\n:'a/b.js'",
+            ),
+            ("a/b.js", "1\n"),
+            (
+                "Makefile",
+                "A ?= x\nA ?= y\nt:\n\t$(MAKE) -C ../.. t\n\t$(MAKE) -C '' t\n\tcd\n",
+            ),
+        ];
+        let _ = carried(&base, &["npm", "test"], &[("a/b.js", "2\n")]);
+        let _ = carried(&base, &["npm", "run", "c"], &[("a/b.js", "2\n")]);
+        let _ = carried(&base, &["npm", "run", "d"], &[("a/b.js", "2\n")]);
+        let _ = carried(&base, &["make", "t"], &[("a/b.js", "2\n")]);
+        assert!(enclosing_config_keys(":'x'", 1).is_empty());
+        let _ = enclosing_config_keys("'", 1);
+        let _ = enclosing_config_keys("é:'a/b'", 4);
+        let _ = enclosing_config_keys("", 5);
     }
 }
