@@ -1026,23 +1026,41 @@ fn default_turn_option_candidates(
 }
 
 /// Default reasoning effort when the caller did not pin explicit `TurnOptions`:
-/// - Non-coding structured-JSON/routing roles (`orchestrator`, `chat`, `product_owner`, `planner`,
-///   `reviewer`, `researcher`, `analyst`, `architect`, `ux_designer`): choose `"low"` whenever the
-///   selected model advertises `"low"` so chat, requirements, planning briefs, and diff reviews
-///   stay responsive instead of spending heavy reasoning budgets on small structured turns.
-/// - Coding and testing roles (`developer`, `tester`, `coder`): choose `"medium"` whenever the
-///   selected model advertises `"medium"` (matching the catalog default for Claude Opus 5.5 and
-///   Codex GPT-5/6 so CLI defaults do not silently escalate unpinned coding turns to `high`/`xhigh`).
+/// - Non-coding structured-JSON/routing roles (`chat`, `orchestrator`, `orc`, `product_owner`,
+///   `architect`, `planner`, `reviewer`, `lead`, `researcher`, `analyst`, `triager`,
+///   `ux_designer`, `ux-designer`, `writer`, `tech-writer`): choose `"low"` whenever the selected
+///   model advertises `"low"` so chat, requirements, planning briefs, and diff reviews stay
+///   responsive instead of spending heavy reasoning budgets on small structured turns.
+/// - Coding and testing roles (`developer`, `implementer`, `debugger`, `repairer`, `devops`,
+///   `coder`, `tester`, `qa`, and `security` reviews): choose `"medium"` whenever the selected model advertises `"medium"`
+///   (matching the catalog default for Claude Opus 5.5 and Codex GPT-5/6 so CLI defaults do not
+///   silently escalate unpinned coding turns to `high`/`xhigh`).
+///
+/// Normalizes routing-role names (such as `implementer`, `debugger`, `ux-designer`, `tech-writer`,
+/// `security`, `triager`) via [`crate::roles::work_role_id`] so workflow stages that pass routing
+/// roles instead of display work-role ids still receive their default effort.
 fn default_role_turn_options(
     role: Option<&str>,
     supported: &[crate::driver::ModelOption],
 ) -> Option<TurnOptions> {
-    let desired = match role {
-        Some(
-            "orchestrator" | "chat" | "product_owner" | "planner" | "reviewer" | "researcher"
-            | "analyst" | "architect" | "ux_designer",
-        ) => "low",
-        Some("developer" | "tester" | "coder") => "medium",
+    let role = role.map(str::trim).filter(|r| !r.is_empty())?;
+    // Security review keeps at least medium reasoning: it maps to the `reviewer` work role,
+    // but shallow reasoning there costs the most.
+    if role.eq_ignore_ascii_case("security") {
+        let has_medium = supported
+            .iter()
+            .find(|opt| opt.id == "reasoning_effort")
+            .is_some_and(|opt| opt.choice_ids().contains(&"medium"));
+        return has_medium.then(|| TurnOptions {
+            reasoning_effort: Some("medium".into()),
+            fast_mode: None,
+        });
+    }
+    let desired = match crate::roles::work_role_id(Some(role)) {
+        "chat" | "product_owner" | "architect" | "reviewer" | "lead" | "ux_designer" | "writer" => {
+            "low"
+        }
+        "developer" | "tester" => "medium",
         _ => return None,
     };
     let has_desired = supported
@@ -13586,14 +13604,21 @@ mod r17_findings {
         let codex_opts = model_options(&DriverKind::Codex, &json!({}), "gpt-6.2-astra");
         for role in [
             "orchestrator",
+            "orc",
             "chat",
             "product_owner",
             "planner",
             "reviewer",
+            "reviewer-1",
             "researcher",
             "analyst",
+            "triager",
+            "lead",
             "architect",
             "ux_designer",
+            "ux-designer",
+            "writer",
+            "tech-writer",
         ] {
             assert_eq!(
                 default_role_turn_options(Some(role), &codex_opts),
@@ -13604,7 +13629,19 @@ mod r17_findings {
                 "role={role}"
             );
         }
-        for role in ["developer", "tester", "coder"] {
+        for role in [
+            "developer",
+            "implementer",
+            "debugger",
+            "repairer",
+            "devops",
+            "tester",
+            "qa",
+            "qa-lead",
+            "coder",
+            "security",
+            "SECURITY",
+        ] {
             assert_eq!(
                 default_role_turn_options(Some(role), &codex_opts),
                 Some(TurnOptions {
@@ -13615,6 +13652,11 @@ mod r17_findings {
             );
         }
         assert_eq!(default_role_turn_options(None, &codex_opts), None);
+        assert_eq!(default_role_turn_options(Some(""), &codex_opts), None);
+        assert_eq!(
+            default_role_turn_options(Some("decisions"), &codex_opts),
+            None
+        );
         let unsupported = model_options(&DriverKind::Codex, &json!({}), "gpt-4o");
         assert_eq!(
             default_role_turn_options(Some("orchestrator"), &unsupported),
@@ -13652,6 +13694,13 @@ mod r17_findings {
             default_role_turn_options(Some("architect"), &opts),
             Some(TurnOptions {
                 reasoning_effort: Some("low".into()),
+                fast_mode: None,
+            })
+        );
+        assert_eq!(
+            default_role_turn_options(Some("implementer"), &opts),
+            Some(TurnOptions {
+                reasoning_effort: Some("medium".into()),
                 fast_mode: None,
             })
         );
