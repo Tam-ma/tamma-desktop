@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used)]
 mod common;
 use rusqlite::{params, Connection};
-use serde_json::json;
+use serde_json::{json, Value};
 use tamma_workflows::engine::{definition, StageDef};
 
 #[test]
@@ -233,6 +233,88 @@ fn cloud_review_receipts_control_the_review_check_when_no_local_review_was_writt
             assert_eq!(review["reason"], expected);
         }
     }
+}
+
+/// A completion check that stops at the review skips the acceptance gates. It measured
+/// nothing, so it reports its counts as not checked and keeps the evidence an earlier check
+/// recorded (benchmark cmp6, setup 2: the evidence was overwritten after a clean merge).
+#[test]
+fn a_skipped_acceptance_check_keeps_the_earlier_evidence_and_reports_counts_as_not_checked() {
+    let h = common::Harness::new();
+    let wf = h.open();
+    wf.set_kicker(std::sync::Arc::new(|_| {}));
+    let db = Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let run = wf
+        .workflow_start(
+            json!({"definition_id":"adl.plan","wait":false}),
+            "local:test",
+        )
+        .unwrap();
+    let id = run["workflow_id"].as_str().unwrap();
+    let earlier = json!({"revision":"abc123","criteria":[{"id":"AC-1","evidence":"test"}],"criteria_missing":[]});
+    let outputs = json!({
+        "cloud_plan":{"tasks":[{"id":"invoice-export"}]},
+        "cloud_review":{"verdict":"request_changes","open_comments":1,
+            "issues":[{"text":"Handle an empty invoice.","severity":"major"}]},
+        "done_evidence": earlier,
+    });
+    db.execute("UPDATE workflows SET definition_id='tamma-ai.issue-to-pr',graph=?3,stage_index=1,outputs=?2 WHERE workflow_id=?1",
+        params![id,outputs.to_string(),json!([StageDef::Cloud{playbook:"delivery".into()}]).to_string()]).unwrap();
+    wf.drive(id).unwrap();
+    let state = common::status(&h.open(), id);
+    // Before the fix the skipped check replaced this with its own empty evidence.
+    assert_eq!(
+        state["outputs"]["done_evidence"], earlier,
+        "{}",
+        state["outputs"]["done_evidence"]
+    );
+    let check = &state["completion_check"];
+    let acceptance = check["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "acceptance")
+        .unwrap();
+    assert_eq!(
+        acceptance["reason"], "Skipped until earlier checks pass.",
+        "{check}"
+    );
+    let counts = &check["verification"]["counts"];
+    assert_eq!(counts["checked"], false, "{check}");
+    assert_eq!(counts["criteria_without_evidence"], Value::Null, "{check}");
+    assert_eq!(counts["added_tests"], Value::Null, "{check}");
+}
+
+/// With no earlier evidence, a skipped check still writes its own (not-checked) evidence.
+#[test]
+fn a_first_skipped_acceptance_check_still_records_its_evidence() {
+    let h = common::Harness::new();
+    let wf = h.open();
+    wf.set_kicker(std::sync::Arc::new(|_| {}));
+    let db = Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let run = wf
+        .workflow_start(
+            json!({"definition_id":"adl.plan","wait":false}),
+            "local:test",
+        )
+        .unwrap();
+    let id = run["workflow_id"].as_str().unwrap();
+    let outputs = json!({
+        "cloud_plan":{"tasks":[{"id":"invoice-export"}]},
+        "cloud_review":{"verdict":"request_changes","open_comments":1,
+            "issues":[{"text":"Handle an empty invoice.","severity":"major"}]},
+    });
+    db.execute("UPDATE workflows SET definition_id='tamma-ai.issue-to-pr',graph=?3,stage_index=1,outputs=?2 WHERE workflow_id=?1",
+        params![id,outputs.to_string(),json!([StageDef::Cloud{playbook:"delivery".into()}]).to_string()]).unwrap();
+    wf.drive(id).unwrap();
+    let state = common::status(&h.open(), id);
+    assert_eq!(
+        state["completion_check"]["verification"]["counts"]["checked"], false,
+        "{state}"
+    );
+    let evidence = &state["outputs"]["done_evidence"];
+    assert!(evidence.is_object(), "{state}");
+    assert_eq!(evidence["criteria_missing"], json!([]), "{evidence}");
 }
 
 #[test]

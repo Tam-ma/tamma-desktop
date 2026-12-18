@@ -1511,7 +1511,8 @@ impl Workflows {
     }
 
     /// `task.inbox` for Tamma Desktop on this computer: [`Self::task_inbox`], plus the names of
-    /// changed hook files on a pending hooks question. Never for a paired device, an agent or
+    /// changed hook files on a pending hooks question and a card's local text
+    /// ([`crate::tasks::LOCAL_SUMMARY`]). Never for a paired device, an agent or
     /// the orchestrator: they get [`Self::task_inbox`].
     pub fn task_inbox_local(&self, raw: Value) -> Result<Value> {
         let mut inbox = self.task_inbox_with_local_hook_details(raw, true)?;

@@ -99,11 +99,11 @@ fn turn_records_once(store: &Store) -> Result<Option<Arc<Vec<TurnUsageRecord>>>,
             tags: Vec::new(),
         };
         let page = store.read_page(&q).map_err(|e| internal(e.to_string()))?;
-        records.extend(
-            page.events
-                .iter()
-                .filter_map(|e| serde_json::from_value::<TurnUsageRecord>(e.payload.clone()).ok()),
-        );
+        records.extend(page.events.iter().filter_map(|e| {
+            let mut r = serde_json::from_value::<TurnUsageRecord>(e.payload.clone()).ok()?;
+            r.normalize_role();
+            Some(r)
+        }));
         if !page.has_more || page.next_after_seq <= after {
             after = page.next_after_seq.max(after);
             break;
@@ -179,6 +179,9 @@ mod tests {
                 billing: "subscription".into(),
                 model: "claude-sonnet-4-5".into(),
                 model_source: ModelSource::Reported,
+                pricing_model: None,
+                model_usage: Vec::new(),
+                multi_model_single_total: false,
                 tokens: TurnTokens {
                     input: TokenCount(input),
                     output: TokenCount::reported(10),
@@ -278,7 +281,8 @@ mod tests {
         assert_eq!(v["total"]["tokens"]["input"], 6_000);
         let roles = v["groups"]["role"].as_array().unwrap();
         assert_eq!(roles.len(), 2);
-        assert!(roles.iter().any(|r| r["key"] == "orchestrator"));
+        assert!(roles.iter().any(|r| r["key"] == "chat"));
+        assert!(roles.iter().any(|r| r["key"] == "developer"));
 
         let all = call(&store, None, "provider.usage.totals", Some(json!({}))).unwrap();
         assert_eq!(all["total"]["turns"], 3);
@@ -320,5 +324,62 @@ mod tests {
         .unwrap();
         assert_eq!(again["total"]["turns"], 3);
         assert_eq!(turn_records(&store).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn legacy_usage_records_merge_with_new_owner_roles_in_totals_and_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_at(
+            &dir.path().join("t.db"),
+            &dir.path().join("blobs"),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let ty = EventType::parse(tamma_providers::events::TURN_USAGE_RECORDED).unwrap();
+        let mut legacy = record("old-design", "developer", Some("r1"), Some(1_000));
+        legacy["work_role"] = json!("architect");
+        legacy["routing_role"] = json!("planner");
+        let fresh = record("new-design", "architect", Some("r1"), Some(2_000));
+        store
+            .append(AppendRequest::events(vec![
+                NewEvent::new(ty.clone(), legacy),
+                NewEvent::new(ty, fresh),
+            ]))
+            .unwrap();
+
+        let totals = call(
+            &store,
+            None,
+            "provider.usage.totals",
+            Some(json!({"run_id": "r1", "group_by": ["role"]})),
+        )
+        .unwrap();
+        let roles = totals["groups"]["role"].as_array().unwrap();
+        assert_eq!(roles.len(), 1, "{roles:?}");
+        assert_eq!(roles[0]["key"], "architect");
+        assert_eq!(roles[0]["turns"], 2);
+        assert_eq!(roles[0]["tokens"]["input"], 3_000);
+
+        let arch_turns = call(
+            &store,
+            None,
+            "provider.usage.turns",
+            Some(json!({"role": "architect"})),
+        )
+        .unwrap();
+        assert_eq!(arch_turns["total_matching"], 2, "{arch_turns}");
+        assert!(arch_turns["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["role"] == "architect"));
+        let dev_turns = call(
+            &store,
+            None,
+            "provider.usage.turns",
+            Some(json!({"role": "developer"})),
+        )
+        .unwrap();
+        assert_eq!(dev_turns["total_matching"], 0, "{dev_turns}");
     }
 }

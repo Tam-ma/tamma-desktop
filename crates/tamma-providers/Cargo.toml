@@ -47,7 +47,8 @@ tracing-subscriber.workspace = true
 # Only the audited `cfg(target_os = "macos")` libproc probe (`run_ports::macos_libproc`)
 # calls Darwin FFI (`proc_listallpids`, `proc_pidinfo`, `proc_pidfdinfo`, `proc_pidpath`), and
 # the `cfg(windows)` token check (`win_elevation`) calls `OpenProcessToken` and
-# `GetTokenInformation`.
+# `GetTokenInformation`; in tests only, `approval_gate_tests` reads its thread's CPU time with
+# `GetThreadTimes`.
 # `src/lib.rs` enforces `#![deny(unsafe_code)]`, so every other module remains unsafe-free.
 [lints.rust]
 unsafe_code = "allow"
@@ -60,6 +61,10 @@ unwrap_used = "warn"
 
 [target."cfg(unix)".dependencies]
 nix = { workspace = true, features = ["fs", "poll", "process", "signal", "user"] }
+
+[target."cfg(unix)".dev-dependencies]
+# The approval-cost test reads this thread's CPU clock (`approval_gate_tests`).
+nix = { workspace = true, features = ["time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

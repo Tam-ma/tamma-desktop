@@ -99,3 +99,58 @@ fn changing_the_signin_identity_cancels_each_registered_run() -> BrainResult<()>
     assert!(tokens.iter().all(CancellationToken::is_cancelled));
     Ok(())
 }
+
+#[test]
+fn run_pending_attaches_root_run_id_for_child_waits_and_omits_it_for_root_waits() -> BrainResult<()>
+{
+    let dir = tempfile::tempdir()?;
+    let svc = BrainService::open(
+        BrainConfig::new(dir.path().into()),
+        Arc::new(RefusingExecutor),
+    )?;
+    svc.store.insert_run(&crate::store::NewRun {
+        run_id: "root-run",
+        parent_run_id: None,
+        depth: 0,
+        workflow_id: "desktop-issue-cycle",
+        pack_version: "1",
+        workflow_version: "1",
+        stage_id: "coding",
+        step_seq: 2,
+        run_token: "tok-root",
+    })?;
+    svc.store.insert_run(&crate::store::NewRun {
+        run_id: "child-run",
+        parent_run_id: Some("root-run"),
+        depth: 1,
+        workflow_id: "desktop-coding",
+        pack_version: "1",
+        workflow_version: "1",
+        stage_id: "green",
+        step_seq: 4,
+        run_token: "tok-child",
+    })?;
+    let wait = |run_id: &str, wait_id: &str| crate::driver::PendingHuman {
+        run_id: run_id.into(),
+        root_run_id: None,
+        wait_id: wait_id.into(),
+        step_seq: 1,
+        stage_id: "green".into(),
+        kind: crate::protocol::HumanWaitKind::Escalation,
+        reason_code: Some("needs_debug".into()),
+        question: "Continue?".into(),
+        options: vec![],
+        action_key: None,
+        expires_at_ms: 0,
+    };
+    let _rx_root = svc.waits.register(wait("root-run", "w-root"));
+    let _rx_child = svc.waits.register(wait("child-run", "w-child"));
+
+    let all = svc.run_pending(RunPendingParams { run_id: None })?;
+    let pending = all["pending"].as_array().expect("pending array");
+    let root_entry = pending.iter().find(|w| w["run_id"] == "root-run").unwrap();
+    let child_entry = pending.iter().find(|w| w["run_id"] == "child-run").unwrap();
+    assert!(root_entry.get("root_run_id").is_none(), "{root_entry}");
+    assert_eq!(child_entry["root_run_id"], "root-run", "{child_entry}");
+    Ok(())
+}

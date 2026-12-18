@@ -1497,8 +1497,30 @@ fn repair_ended(
         json!({
             "outcome": outcome,
             "step_id": crate::ports::lifecycle_step(op_id, &ctx.workflow_id),
+            // The repair turn that ended: a syntax fix or the step again.
+            "kind": repair_kind(
+                run.context.previous.as_ref(),
+                run.context.previous_cut,
+                &run.context.violations,
+                run.repair_attempt,
+            ),
         }),
     )
+}
+
+/// `"syntax"` for a repair turn that only fixes a reply's JSON syntax, `"full"` for one that
+/// runs the step again ([`crate::ports::syntax_repair_applies`]).
+fn repair_kind(
+    previous: Option<&Value>,
+    previous_cut: bool,
+    violations: &[Violation],
+    attempt: u32,
+) -> &'static str {
+    if crate::ports::syntax_repair_applies(previous, previous_cut, violations, attempt) {
+        "syntax"
+    } else {
+        "full"
+    }
 }
 
 /// Aggregated panel verdict.
@@ -1723,12 +1745,21 @@ impl Workflows {
             self.append_user_requirements(&mut req)?;
         }
         let now = self.now();
+        let canonical_role = tamma_providers::roles::recorded_role(Some(&req.role));
+        let slot = (req.role != canonical_role).then(|| req.role.clone());
         let review_status = |tx: &Connection, status: &str, title: &str, failure: Option<Value>| {
             if kind == "review" {
-                ev("SUBTHREAD.STATUS.CHANGED", json!({
+                let mut payload = json!({
                     "subThreadId": req.sub_thread_id, "projectId": req.project_id, "workflowId": req.workflow_id,
-                    "agent": req.role, "status": status, "title": title, "failure": failure,
-                })).tag("workflowId", &req.workflow_id).tag("projectId", &req.project_id).emit(tx)?;
+                    "agent": canonical_role, "status": status, "title": title, "failure": failure,
+                });
+                if let Some(slot) = &slot {
+                    payload["slot"] = json!(slot);
+                }
+                ev("SUBTHREAD.STATUS.CHANGED", payload)
+                    .tag("workflowId", &req.workflow_id)
+                    .tag("projectId", &req.project_id)
+                    .emit(tx)?;
             }
             Ok(())
         };
@@ -1764,6 +1795,10 @@ impl Workflows {
                     )?;
                 }
             }
+            let live_turn_id = req
+                .live_turn_id
+                .get_or_insert_with(|| uuid::Uuid::now_v7().to_string())
+                .clone();
             if let Some((set, _)) = inputs {
                 crate::inputs::record(
                     tx,
@@ -1772,6 +1807,7 @@ impl Workflows {
                         project_id: &req.project_id,
                         run_id: None,
                         turn_id: op_id,
+                        live_turn_id: Some(&live_turn_id),
                     },
                     set,
                 )?;
@@ -1985,6 +2021,7 @@ impl Workflows {
                     .environment_facts_note(ctx.cwd.as_deref()),
             ),
             exclude_accounts: Vec::new(),
+            live_turn_id: None,
         };
         let mut reset_failed_for_round = false;
         if !run.context.failed_output_accounts.is_empty() {
@@ -2036,6 +2073,13 @@ impl Workflows {
             .filter(|b| b.is_object())
             .cloned()
             .map(|b| crate::documents::semantic::settle_rankings(spec.document_type, b));
+        let (body, subject_id_named) = match body {
+            Some(b) => {
+                let (b, named) = settle_subject_id(spec.subject.as_ref(), b);
+                (Some(b), named)
+            }
+            None => (None, None),
+        };
         let failed_now = if body.is_none() {
             failed_output_account_ids(&output, run.repair_attempt < self.cfg.limits.max_repairs)
         } else {
@@ -2127,6 +2171,23 @@ impl Workflows {
                         )]);
                     }
                 }
+            }
+            // The stored review carries the id it was given; the id the reviewer wrote is kept
+            // here, so the record shows the correction.
+            if let (Some(named), Some(subject)) = (&subject_id_named, &spec.subject) {
+                lifecycle_event(
+                    tx,
+                    "WORKFLOW.LIFECYCLE.SUBJECT_ID_CORRECTED",
+                    ctx,
+                    &run,
+                    "running",
+                    json!({
+                        "document_type": spec.document_type.wire(),
+                        "subject": subject.key(),
+                        "named_id": named,
+                        "op_id": op_id,
+                    }),
+                )?;
             }
             // The draft is a well-formed document of its type (it failed only the checks
             // below, on what it says): the person may approve it as it is once repairs run out.
@@ -2321,6 +2382,24 @@ impl Workflows {
                 }
                 op_annotate(tx, &op_id, &report.violations, None)?;
                 let codes: Vec<&str> = report.violations.iter().map(|v| v.code.as_str()).collect();
+                // The turn asked for: a syntax fix of this reply, or the step again (a failover
+                // to another account shows it no reply, so it is always the step again).
+                let shown = match &body {
+                    Some(_) => None,
+                    None => output["not_json_reply"]
+                        .as_str()
+                        .map(|reply| Value::String(reply.to_owned())),
+                };
+                let kind = if can_failover {
+                    "full"
+                } else {
+                    repair_kind(
+                        shown.as_ref(),
+                        output["not_json_reply_cut"] == true,
+                        &report.violations,
+                        run.repair_attempt + 1,
+                    )
+                };
                 lifecycle_event(
                     tx,
                     "WORKFLOW.LIFECYCLE.REPAIR_REQUESTED",
@@ -2330,6 +2409,7 @@ impl Workflows {
                     json!({
                         "document_type": spec.document_type.wire(),
                         "violation_codes": codes,
+                        "kind": kind,
                     }),
                 )?;
                 run.repair_attempt += 1;
@@ -2618,6 +2698,7 @@ impl Workflows {
                         .environment_facts_note(ctx.cwd.as_deref()),
                 ),
                 exclude_accounts: Vec::new(),
+                live_turn_id: None,
             };
             let role = req.role.clone();
             // The previous issues the author answered: one may come back only with a
@@ -2794,8 +2875,9 @@ impl Workflows {
                     }
                 }
             }
-            reviewer_routes.push(json!({
-                "role": role,
+            let canonical_role = tamma_providers::roles::recorded_role(Some(&role));
+            let mut route = json!({
+                "role": canonical_role,
                 "account_id": out["provider_instance_id"],
                 "provider": out["provider"],
                 "model_requested": out["model_requested"],
@@ -2805,7 +2887,11 @@ impl Workflows {
                 "reviewer_independence_basis": out["reviewer_independence_basis"],
                 "reviewer_independence_failed": out["reviewer_independence_failed"],
                 "reviewer_model_listed": out["reviewer_model_listed"],
-            }));
+            });
+            if role != canonical_role {
+                route["slot"] = json!(role);
+            }
+            reviewer_routes.push(route);
             match body {
                 Some(mut b) => {
                     // Still no reason: the repeat is a follow-up only, and its earlier
@@ -3279,6 +3365,13 @@ impl Workflows {
         &self,
         input: &settle::RunInput<'_>,
     ) -> Result<settle::RunOutcome> {
+        // The risk guard holds in every settle, at any dial and whatever the votes: only a
+        // person accepts work with a critical finding open (the cell's `IsCriticalByReviewer`).
+        let outcome = self.execute_settle_unguarded(input)?;
+        Ok(settle::risk_guard(outcome, input.review))
+    }
+
+    fn execute_settle_unguarded(&self, input: &settle::RunInput<'_>) -> Result<settle::RunOutcome> {
         match input.mode {
             Some(Settle::Orchestrator) => {
                 let answer = self.settle_orchestrator_turn(input, None)?;
@@ -4693,6 +4786,8 @@ fn plain_document_subject(key: DocumentTypeKey) -> &'static str {
         DocumentTypeKey::Diagnosis => "diagnosis",
         DocumentTypeKey::Prose => "document",
         DocumentTypeKey::WorkBrief => "work brief",
+        DocumentTypeKey::Epic => "epic",
+        DocumentTypeKey::Stories => "stories",
     }
 }
 
@@ -4895,9 +4990,80 @@ fn acceptance_summary(key: DocumentTypeKey, body: &Value) -> String {
     }
 }
 
+/// A diff review that names its subject with the exact head revision but a miscopied worktree
+/// id reviewed that diff: the id is a long generated `wt-…` string the reviewer copies by
+/// hand (one character off in a benchmark run), while the revision is the full commit id,
+/// compared exactly. The id is set to the one the review was given, instead of rerunning the
+/// whole review over a typo, and the id the reviewer wrote is returned for the record.
+///
+/// Only diffs: a document's revision is a small number ("1") that the request and the source
+/// documents shown to the reviewer share, so a document review naming another id may have
+/// judged another document; it keeps `REVIEW.SUBJECT_MISMATCH`.
+fn settle_subject_id(subject: Option<&Subject>, mut body: Value) -> (Value, Option<String>) {
+    let Some(subject) = subject.filter(|s| s.kind == "diff") else {
+        return (body, None);
+    };
+    let named = &body["subject"];
+    if !(named.is_object()
+        && named["kind"] == subject.kind.as_str()
+        && named["revision"] == subject.revision.as_str()
+        && named["id"] != subject.id.as_str())
+    {
+        return (body, None);
+    }
+    let named_id = match &named["id"] {
+        Value::String(id) => id.clone(),
+        other => other.to_string(),
+    };
+    body["subject"]["id"] = Value::String(subject.id.clone());
+    (body, Some(named_id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A diff review that names its subject with the exact revision but a miscopied id has the
+    /// id corrected, and the id it wrote is returned for the record. Any other difference, and
+    /// any document review, is left for `REVIEW.SUBJECT_MISMATCH`.
+    #[test]
+    fn a_diff_review_subject_with_only_a_miscopied_id_is_corrected() {
+        let subject = |kind: &str, revision: &str| Subject {
+            kind: kind.into(),
+            id: "wt-01a27166-9194".into(),
+            revision: revision.into(),
+        };
+        let diff = subject("diff", "a1a0d446fe7642c9de9b615ff4f4faa797d16819");
+        let review = |kind: &str, id: &str, revision: &str| json!({"verdict": "approve", "subject": {"kind": kind, "id": id, "revision": revision}});
+        let (fixed, named) = settle_subject_id(
+            Some(&diff),
+            review("diff", "wt-01a27164-9194", &diff.revision),
+        );
+        assert_eq!(fixed["subject"], diff.to_value());
+        assert_eq!(fixed["verdict"], "approve");
+        assert_eq!(named.as_deref(), Some("wt-01a27164-9194"));
+        // The id already right: nothing to correct, nothing recorded.
+        let exact = review("diff", &diff.id, &diff.revision);
+        assert_eq!(settle_subject_id(Some(&diff), exact.clone()), (exact, None));
+        for other in [
+            review("diff", "wt-01a27164-9194", "b2b2b2b2"),
+            review("plan", "wt-01a27164-9194", &diff.revision),
+            json!({"verdict": "approve"}),
+            json!({"verdict": "approve", "subject": "diff:wt-01a27164-9194@a1a0d446"}),
+        ] {
+            assert_eq!(settle_subject_id(Some(&diff), other.clone()), (other, None));
+        }
+        // A document review naming another document at the same small revision is not
+        // re-bound: it may have judged that document.
+        let doc = subject("document", "1");
+        let other_doc = review("document", "requirements-doc", "1");
+        assert_eq!(
+            settle_subject_id(Some(&doc), other_doc.clone()),
+            (other_doc, None)
+        );
+        let any = review("diff", "x", &diff.revision);
+        assert_eq!(settle_subject_id(None, any.clone()), (any, None));
+    }
 
     /// A reply that is not JSON is kept for its repair whole up to 64 KiB, and past that cut at
     /// a character boundary and flagged as cut.

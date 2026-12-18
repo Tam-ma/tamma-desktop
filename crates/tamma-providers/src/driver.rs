@@ -124,6 +124,12 @@ pub struct ProviderError {
     /// A stable reason code the app translates, when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<ReasonCode>,
+    /// Partial turn usage/model/cost accumulated before a later step/round failed
+    /// (for example round 1 of an HTTP tool loop succeeded and charged tokens, then
+    /// round 2 returned HTTP 500). Carried into in-process failure settlement only;
+    /// never serialized into `TurnFailed` or failure event payloads.
+    #[serde(skip)]
+    pub partial_outcome: Option<Box<TurnOutcome>>,
 }
 
 impl ProviderError {
@@ -154,7 +160,15 @@ impl ProviderError {
             reset_source: None,
             outcome_uncertain: false,
             code: None,
+            partial_outcome: None,
         }
+    }
+
+    /// Attaches partial usage/model/cost observed before this error occurred so failure
+    /// settlement records what was actually spent.
+    pub fn with_partial_outcome(mut self, outcome: TurnOutcome) -> Self {
+        self.partial_outcome = Some(Box::new(outcome));
+        self
     }
 
     /// Adds a stable reason code the app translates.
@@ -790,8 +804,281 @@ impl TokenUsage {
     }
 }
 
+/// Per-model token breakdown reported by a provider for one turn (e.g. Claude `modelUsage`,
+/// multi-model session logs, or multi-round HTTP tool loops).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelTokenUsage {
+    pub model: String,
+    #[serde(default)]
+    pub usage: TokenUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<UsageReported>,
+    /// Per-model cost reported directly by the harness (micro-USD), when provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_cost_micros: Option<i64>,
+}
+
+/// Accumulates a per-model token breakdown into `into`, merging entries for the same model.
+pub fn merge_model_usage(
+    into: &mut Vec<ModelTokenUsage>,
+    model: &str,
+    usage: TokenUsage,
+    reported: Option<UsageReported>,
+) {
+    merge_model_usage_with_cost(into, model, usage, reported, None);
+}
+
+/// Like [`merge_model_usage`], also accumulating harness-reported per-model cost (micro-USD).
+pub fn merge_model_usage_with_cost(
+    into: &mut Vec<ModelTokenUsage>,
+    model: &str,
+    usage: TokenUsage,
+    reported: Option<UsageReported>,
+    reported_cost_micros: Option<i64>,
+) {
+    let model = model.trim();
+    if model.is_empty() {
+        return;
+    }
+    if let Some(existing) = into.iter_mut().find(|e| {
+        e.model == model
+            && (e.reported_cost_micros.is_some() == reported_cost_micros.is_some()
+                || (e.reported_cost_micros.is_none() && e.usage.total() == 0)
+                || (reported_cost_micros.is_none() && usage.total() == 0))
+    }) {
+        existing.usage.input_tokens = existing
+            .usage
+            .input_tokens
+            .saturating_add(usage.input_tokens);
+        existing.usage.output_tokens = existing
+            .usage
+            .output_tokens
+            .saturating_add(usage.output_tokens);
+        existing.usage.cached_input_tokens = existing
+            .usage
+            .cached_input_tokens
+            .saturating_add(usage.cached_input_tokens);
+        existing.usage.reasoning_tokens = existing
+            .usage
+            .reasoning_tokens
+            .saturating_add(usage.reasoning_tokens);
+        existing.usage.cache_write_input_tokens = existing
+            .usage
+            .cache_write_input_tokens
+            .saturating_add(usage.cache_write_input_tokens);
+        existing.reported = match (existing.reported, reported) {
+            (Some(a), Some(b)) => Some(a.union(b)),
+            (a, b) => a.or(b),
+        };
+        existing.reported_cost_micros = match (existing.reported_cost_micros, reported_cost_micros)
+        {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            (a, b) => a.or(b),
+        };
+    } else {
+        into.push(ModelTokenUsage {
+            model: model.to_owned(),
+            usage,
+            reported,
+            reported_cost_micros,
+        });
+    }
+}
+
+/// Reconciles overlapping per-model reports for the *same* turn boundary (e.g. Claude `result`
+/// `modelUsage` overlapping with streamed `assistant` message usage):
+/// - Distinct streamed groups for the same model (e.g. one message carrying `costUSD` and another
+///   without `costUSD`) are never collapsed via `.max()`, and a partial `costUSD` is never
+///   promoted to cover tokens from messages that omitted `costUSD`.
+/// - When `base` (`result.modelUsage`) reports tokens exceeding the streamed sum for a model,
+///   any uncovered remainder stays its own unpriced entry for that model.
+pub fn reconcile_model_usage(base: &mut Vec<ModelTokenUsage>, overlay: &[ModelTokenUsage]) {
+    if overlay.is_empty() {
+        return;
+    }
+    let mut overlay_by_model: std::collections::BTreeMap<String, Vec<ModelTokenUsage>> =
+        std::collections::BTreeMap::new();
+    for ov in overlay {
+        let model = ov.model.trim();
+        if model.is_empty() {
+            continue;
+        }
+        overlay_by_model
+            .entry(model.to_owned())
+            .or_default()
+            .push(ov.clone());
+    }
+
+    let mut out: Vec<ModelTokenUsage> = Vec::new();
+    for mut b in std::mem::take(base) {
+        let model = b.model.trim().to_owned();
+        if model.is_empty() {
+            continue;
+        }
+        let Some(ovs) = overlay_by_model.remove(&model) else {
+            out.push(b);
+            continue;
+        };
+        let mut ov_sum = TokenUsage::default();
+        let mut ov_rep: Option<UsageReported> = None;
+        let mut charged_sum = TokenUsage::default();
+        let mut charged_rep: Option<UsageReported> = None;
+        let mut uncharged_rep: Option<UsageReported> = None;
+        let mut any_ov_cost = false;
+        let mut ov_cost_sum: i64 = 0;
+        for ov in &ovs {
+            ov_sum.input_tokens = ov_sum.input_tokens.saturating_add(ov.usage.input_tokens);
+            ov_sum.output_tokens = ov_sum.output_tokens.saturating_add(ov.usage.output_tokens);
+            ov_sum.cached_input_tokens = ov_sum
+                .cached_input_tokens
+                .saturating_add(ov.usage.cached_input_tokens);
+            ov_sum.reasoning_tokens = ov_sum
+                .reasoning_tokens
+                .saturating_add(ov.usage.reasoning_tokens);
+            ov_sum.cache_write_input_tokens = ov_sum
+                .cache_write_input_tokens
+                .saturating_add(ov.usage.cache_write_input_tokens);
+            ov_rep = match (ov_rep, ov.reported) {
+                (Some(a), Some(r)) => Some(a.union(r)),
+                (a, r) => a.or(r),
+            };
+            if let Some(c) = ov.reported_cost_micros {
+                any_ov_cost = true;
+                ov_cost_sum = ov_cost_sum.saturating_add(c);
+                charged_sum.input_tokens = charged_sum
+                    .input_tokens
+                    .saturating_add(ov.usage.input_tokens);
+                charged_sum.output_tokens = charged_sum
+                    .output_tokens
+                    .saturating_add(ov.usage.output_tokens);
+                charged_sum.cached_input_tokens = charged_sum
+                    .cached_input_tokens
+                    .saturating_add(ov.usage.cached_input_tokens);
+                charged_sum.reasoning_tokens = charged_sum
+                    .reasoning_tokens
+                    .saturating_add(ov.usage.reasoning_tokens);
+                charged_sum.cache_write_input_tokens = charged_sum
+                    .cache_write_input_tokens
+                    .saturating_add(ov.usage.cache_write_input_tokens);
+                charged_rep = match (charged_rep, ov.reported) {
+                    (Some(a), Some(r)) => Some(a.union(r)),
+                    (a, r) => a.or(r),
+                };
+            } else if ov.usage.total() > 0 {
+                uncharged_rep = match (uncharged_rep, ov.reported) {
+                    (Some(a), Some(r)) => Some(a.union(r)),
+                    (a, r) => a.or(r),
+                };
+            }
+        }
+        if b.reported_cost_micros.is_some() {
+            // Only tokens explicitly covered by `b` or charged overlay messages belong to `b`'s
+            // reported charge. Excess tokens from uncharged messages for the same model must stay
+            // in a separate unpriced entry so they are priced from their own tokens (or marked
+            // unknown) instead of being silently absorbed into `b`'s cost.
+            if b.usage.total() == 0 && !any_ov_cost && ovs.len() == 1 {
+                b.usage = ov_sum;
+                b.reported = match (b.reported, ov_rep) {
+                    (Some(a), Some(r)) => Some(a.union(r)),
+                    (a, r) => a.or(r),
+                };
+                out.push(b);
+            } else {
+                b.usage.input_tokens = b.usage.input_tokens.max(charged_sum.input_tokens);
+                b.usage.output_tokens = b.usage.output_tokens.max(charged_sum.output_tokens);
+                b.usage.cached_input_tokens = b
+                    .usage
+                    .cached_input_tokens
+                    .max(charged_sum.cached_input_tokens);
+                b.usage.reasoning_tokens =
+                    b.usage.reasoning_tokens.max(charged_sum.reasoning_tokens);
+                b.usage.cache_write_input_tokens = b
+                    .usage
+                    .cache_write_input_tokens
+                    .max(charged_sum.cache_write_input_tokens);
+                if any_ov_cost {
+                    b.reported_cost_micros = b.reported_cost_micros.map(|c| c.max(ov_cost_sum));
+                }
+                let uncovered = TokenUsage {
+                    input_tokens: ov_sum.input_tokens.saturating_sub(b.usage.input_tokens),
+                    output_tokens: ov_sum.output_tokens.saturating_sub(b.usage.output_tokens),
+                    cached_input_tokens: ov_sum
+                        .cached_input_tokens
+                        .saturating_sub(b.usage.cached_input_tokens),
+                    reasoning_tokens: ov_sum
+                        .reasoning_tokens
+                        .saturating_sub(b.usage.reasoning_tokens),
+                    cache_write_input_tokens: ov_sum
+                        .cache_write_input_tokens
+                        .saturating_sub(b.usage.cache_write_input_tokens),
+                };
+                let b_extra_rep = if uncovered.total() == 0 {
+                    ov_rep
+                } else {
+                    charged_rep
+                };
+                b.reported = match (b.reported, b_extra_rep) {
+                    (Some(a), Some(r)) => Some(a.union(r)),
+                    (a, r) => a.or(r),
+                };
+                out.push(b);
+                if uncovered.total() > 0 {
+                    merge_model_usage_with_cost(
+                        &mut out,
+                        &model,
+                        uncovered,
+                        uncharged_rep.or(ov_rep),
+                        None,
+                    );
+                }
+            }
+        } else if !any_ov_cost {
+            b.usage.input_tokens = b.usage.input_tokens.max(ov_sum.input_tokens);
+            b.usage.output_tokens = b.usage.output_tokens.max(ov_sum.output_tokens);
+            b.usage.cached_input_tokens =
+                b.usage.cached_input_tokens.max(ov_sum.cached_input_tokens);
+            b.usage.reasoning_tokens = b.usage.reasoning_tokens.max(ov_sum.reasoning_tokens);
+            b.usage.cache_write_input_tokens = b
+                .usage
+                .cache_write_input_tokens
+                .max(ov_sum.cache_write_input_tokens);
+            b.reported = match (b.reported, ov_rep) {
+                (Some(a), Some(r)) => Some(a.union(r)),
+                (a, r) => a.or(r),
+            };
+            out.push(b);
+        } else {
+            let rem = TokenUsage {
+                input_tokens: b.usage.input_tokens.saturating_sub(ov_sum.input_tokens),
+                output_tokens: b.usage.output_tokens.saturating_sub(ov_sum.output_tokens),
+                cached_input_tokens: b
+                    .usage
+                    .cached_input_tokens
+                    .saturating_sub(ov_sum.cached_input_tokens),
+                reasoning_tokens: b
+                    .usage
+                    .reasoning_tokens
+                    .saturating_sub(ov_sum.reasoning_tokens),
+                cache_write_input_tokens: b
+                    .usage
+                    .cache_write_input_tokens
+                    .saturating_sub(ov_sum.cache_write_input_tokens),
+            };
+            out.extend(ovs);
+            if rem.total() > 0 {
+                merge_model_usage_with_cost(&mut out, &model, rem, b.reported, None);
+            }
+        }
+    }
+    for (_model, ovs) in overlay_by_model {
+        out.extend(ovs);
+    }
+    out.sort_by(|a, b| a.model.cmp(&b.model));
+    *base = out;
+}
+
 /// A completed turn.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TurnOutcome {
     pub output: String,
     #[serde(default)]
@@ -801,16 +1088,35 @@ pub struct TurnOutcome {
     /// Provider-reported charge in micro-USD (authoritative over local estimates).
     #[serde(default)]
     pub reported_cost_micros: Option<i64>,
+    /// True when `reported_cost_micros` is already an incremental turn cost (e.g. summed from
+    /// per-message assistant `costUSD`) rather than a cumulative session total (`total_cost_usd`).
+    /// Prevents Claude session-watermark subtraction on resumed incremental turns.
+    #[serde(default)]
+    pub reported_cost_is_incremental: bool,
     /// Response headers for Tier-2 passive telemetry.
     #[serde(default)]
     pub headers: Vec<(String, String)>,
     /// Stable provider usage id for idempotent ledger entries.
     #[serde(default)]
     pub usage_id: Option<String>,
-    /// The model the tool says it ran (may differ from the one requested, e.g. an account
-    /// default or a CLI alias).
+    /// The primary model the tool says it ran (provider-reported only; `None` when not
+    /// reported or when evidence across multiple models is ambiguous). Never replaced by a
+    /// higher-token helper model and never filled from `launched_model`.
     #[serde(default)]
     pub model: Option<String>,
+    /// The model Tamma launched the turn with (from the request / CLI flag / `set_model`),
+    /// kept separate from the provider-reported `model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launched_model: Option<String>,
+    /// Helper or subagent models billed alongside the primary `model` in the same turn
+    /// (e.g. Claude Code `modelUsage` entries other than the primary model).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aux_models: Vec<String>,
+    /// Per-model token breakdown when the provider reports per-model usage (e.g. Claude
+    /// `modelUsage`), so mixed-model turns price each model once and sum rather than pricing all
+    /// tokens under one model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_usage: Vec<ModelTokenUsage>,
     /// Which usage fields the tool reported. `None`: inferred (zeros are unknown).
     #[serde(default)]
     pub usage_reported: Option<UsageReported>,
@@ -824,6 +1130,65 @@ pub struct TurnOutcome {
     /// manage their own internal execution context such as non-streaming ACP).
     #[serde(default)]
     pub tool_activity: bool,
+}
+
+/// Tracks the authoritative provider-reported primary model across a turn and collects any
+/// distinct helper/secondary models in `aux`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnModelTracker {
+    pub primary: Option<String>,
+    pub aux: Vec<String>,
+}
+
+impl TurnModelTracker {
+    /// Observes a model reported by the provider during the turn. The first non-empty reported
+    /// model establishes `primary`; subsequent distinct models are recorded in `aux` rather than
+    /// overwriting `primary`.
+    pub fn observe(&mut self, model: Option<&str>) {
+        let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        match &self.primary {
+            None => {
+                self.aux.retain(|a| a != m);
+                self.primary = Some(m.to_owned());
+            }
+            Some(p) if p == m => {}
+            Some(_) => {
+                if !self.aux.iter().any(|a| a == m) {
+                    self.aux.push(m.to_owned());
+                }
+            }
+        }
+    }
+
+    /// Records a helper/secondary model without ever promoting it to `primary`.
+    pub fn observe_aux(&mut self, model: Option<&str>) {
+        let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if self.primary.as_deref() == Some(m) {
+            return;
+        }
+        if !self.aux.iter().any(|a| a == m) {
+            self.aux.push(m.to_owned());
+        }
+    }
+
+    /// Merges another turn's reported `(primary, aux)` into this tracker, preserving this
+    /// tracker's existing primary when already set.
+    pub fn merge(&mut self, primary: Option<&str>, aux: &[String]) {
+        self.observe(primary);
+        for m in aux {
+            self.observe_aux(Some(m.as_str()));
+        }
+    }
+
+    pub fn finish(mut self) -> (Option<String>, Vec<String>) {
+        self.aux.sort();
+        self.aux.dedup();
+        (self.primary, self.aux)
+    }
 }
 
 /// Confirmed reset-credit redemption outcomes.
@@ -2301,9 +2666,13 @@ mod streaming_tests {
                 native_thread_id: Some("n-1".into()),
                 usage: TokenUsage::default(),
                 reported_cost_micros: None,
+                reported_cost_is_incremental: false,
                 headers: Vec::new(),
                 usage_id: None,
                 model: None,
+                launched_model: None,
+                aux_models: Vec::new(),
+                model_usage: Vec::new(),
                 usage_reported: None,
                 usage_from_session_log: false,
                 single_request: false,

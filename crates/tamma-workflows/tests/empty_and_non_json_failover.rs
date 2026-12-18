@@ -512,6 +512,7 @@ fn hub_agent_does_not_misclassify_mixed_provider_and_empty_reply_failures_as_not
 
     let req = AgentRequest {
         stage_id: Some("diff_review".into()),
+        live_turn_id: None,
         approval_policy: Default::default(),
         cwd: None,
         review_authors: vec!["claude-author".into()],

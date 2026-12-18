@@ -15,8 +15,10 @@
   let result = $state<TotalsResult | null>(null);
   let failed = $state(false);
 
+  // An approvals poll can replace the virtual row without changing the completed run.
+  const completedRunId = $derived(runId);
   $effect(() => {
-    const id = runId;
+    const id = completedRunId;
     let live = true;
     result = null;
     failed = false;

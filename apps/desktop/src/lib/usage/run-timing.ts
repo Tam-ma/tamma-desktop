@@ -54,6 +54,7 @@ export interface TimingTurn {
   subThread: string | null;
   agent: string | null;
   role: string | null;
+  brainRole: string | null;
   workRole: string | null;
   routingRole: string | null;
   inputsRole: string | null;
@@ -215,6 +216,7 @@ export function parseRunTiming(raw: unknown): RunTiming {
         subThread: sOrNull(t["sub_thread"]),
         agent: sOrNull(t["agent"]),
         role: sOrNull(t["role"]),
+        brainRole: sOrNull(t["brain_role"]),
         workRole: sOrNull(t["work_role"]),
         routingRole: sOrNull(t["routing_role"]),
         inputsRole: sOrNull(t["inputs_role"]),

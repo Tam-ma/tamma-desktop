@@ -13,6 +13,8 @@
   interface Props {
     items: T[];
     row: Snippet<[T]>;
+    /** Scrolls with the list but stays mounted when the virtual window moves. */
+    header?: Snippet | undefined;
     label: string;
     estimateSize?: number;
     overscan?: number;
@@ -30,14 +32,17 @@
     /**
      * The rows waiting on the person, with when each started to wait. A row that newly appears
      * here (or waits again, later) is brought into view: the last row by following the tail
-     * again, an earlier row by scrolling to its start. A row that stops waiting moves nothing.
+     * again, an earlier row by scrolling to its start. When `onlyWhenAtBottom` is set, only
+     * auto-scroll while the reader is already at or near the bottom, leaving history readers in
+     * place with the "jump to latest" affordance. A row that stops waiting moves nothing.
      */
-    waiting?: readonly { id: string; since: number }[];
+    waiting?: readonly { id: string; since: number; onlyWhenAtBottom?: boolean }[];
   }
 
   let {
     items,
     row,
+    header = undefined,
     label,
     estimateSize = 56,
     overscan = 8,
@@ -53,6 +58,8 @@
 
   let scrollEl = $state<HTMLDivElement | null>(null);
   let viewportHeight = $state(0);
+  let headerHeight = $state(0);
+  const margin = $derived(header ? headerHeight : 0);
   let atBottom = $state(untrack(() => followTail));
   const BOTTOM_SLOP_PX = 48;
   const MAX_UNMEASURED_BOTTOM_PADDING = 160;
@@ -80,6 +87,8 @@
   let pinSeq = 0;
   let initialPinned = false;
   let prevItemCount = 0;
+  let prevMargin = 0;
+  let anchorScrollTop = 0;
   let prevBottomPadding = untrack(() => effectiveBottomPadding);
   let prevTotalSize = 0;
   let userScrollHold = false;
@@ -229,12 +238,25 @@
         viewportHeight = measuredViewport;
       }
     }
+    // The header lives outside the virtual rows, so their resize compensation
+    // cannot anchor a reader who scrolled past it while its content was loading.
+    // Leave the top of the log and anyone reading the header itself alone.
+    const delta = margin - prevMargin;
+    // Anchor from the reader's last own position: when the header shrinks the browser has
+    // already clamped scrollTop, so adjusting the clamped value would throw a reader near the
+    // end above it.
+    if (_el && count && delta && anchorScrollTop > 0 && anchorScrollTop >= prevMargin) {
+      _el.scrollTop = anchorScrollTop + delta;
+    }
+    if (_el) anchorScrollTop = _el.scrollTop;
+    prevMargin = margin;
     const padEnd = effectiveBottomPadding;
     // `setOptions` re-notifies the store; reading it untracked avoids a loop.
     const v = untrack(() => $virtualizer);
     v.setOptions({
       count,
       overscan: os,
+      scrollMargin: margin,
       paddingEnd: padEnd,
       scrollPaddingEnd: padEnd,
       getScrollElement,
@@ -338,7 +360,7 @@
   let revealed = new Map<string, number>(untrack(() => waiting.map((w) => [w.id, w.since] as const)));
   $effect(() => {
     const now = waiting;
-    let news: { id: string; since: number } | null = null;
+    let news: { id: string; since: number; onlyWhenAtBottom?: boolean } | null = null;
     for (const w of now) {
       const before = revealed.get(w.id);
       if (before !== undefined && w.since <= before) continue;
@@ -348,7 +370,9 @@
     revealed = new Map(now.map((w) => [w.id, w.since] as const));
     if (!news) return;
     const id = news.id;
+    const onlyWhenAtBottom = news.onlyWhenAtBottom === true;
     untrack(() => {
+      if (onlyWhenAtBottom && !atBottom) return;
       const index = items.findIndex((i) => i.id === id);
       if (index >= 0 && index < items.length - 1) scrollToRow(index);
       else jumpToLatest();
@@ -357,7 +381,7 @@
 
   const virtualRows = $derived($virtualizer.getVirtualItems());
   const totalSize = $derived($virtualizer.getTotalSize());
-  const offset = $derived(virtualRows[0]?.start ?? 0);
+  const offset = $derived((virtualRows[0]?.start ?? margin) - margin);
   const visible = $derived(
     virtualRows.flatMap((r) => {
       const item = items[r.index];
@@ -438,6 +462,7 @@
   }
 
   function onScroll(): void {
+    if (scrollEl) anchorScrollTop = scrollEl.scrollTop;
     const el = scrollEl;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -520,11 +545,15 @@
     role="log"
     aria-label={label}
     aria-live="off"
+    style:overflow-anchor={header ? "none" : undefined}
     data-virtual-scroller
     data-bottom-padding={effectiveBottomPadding}
     data-testid={testId}
     tabindex="-1"
   >
+    {#if header}
+      <div class="flow-root" bind:offsetHeight={headerHeight}>{@render header()}</div>
+    {/if}
     <div class="relative w-full" style:height="{totalSize}px">
       <div class="absolute top-0 left-0 w-full" style:transform="translateY({offset}px)">
         {#each visible as { index, item } (item.id)}
