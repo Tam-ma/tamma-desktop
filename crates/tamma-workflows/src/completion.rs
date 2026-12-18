@@ -4883,10 +4883,35 @@ struct ExpandedBuildFile {
     pinned_file: Option<String>,
     recipe_cwd: String,
     recipe_commands: Vec<String>,
-    /// Map of normalized target path -> normalized tracked file prerequisites (so running a
-    /// built checker binary like `./bin/checker` pins its non-`src/` source prerequisites).
-    built_targets: std::collections::HashMap<String, Vec<String>>,
+    /// Map of normalized target path -> map of normalized tracked file prerequisite ->
+    /// `only_via_lib_or_obj` (true when every path from the target to that file goes through a
+    /// library or object target, so ordinary `src/` app files linked via lib/obj targets don't
+    /// cause over-asking while direct `src/` prerequisites stay pinned).
+    built_targets: std::collections::HashMap<String, std::collections::BTreeMap<String, bool>>,
     unresolved: bool,
+}
+
+/// True when a Makefile intermediate target looks like a compiled object or library archive
+/// (e.g. `build/app.o`, `build/libapp.a`, `libfoo.so`, `libfoo.dylib`, `app.obj`).
+fn is_lib_or_obj_target(target_name: &str) -> bool {
+    let base = target_name
+        .rsplit('/')
+        .next()
+        .unwrap_or(target_name)
+        .to_ascii_lowercase();
+    base.ends_with(".o")
+        || base.ends_with(".obj")
+        || base.ends_with(".lo")
+        || base.ends_with(".bc")
+        || base.ends_with(".a")
+        || base.ends_with(".la")
+        || base.ends_with(".so")
+        || base.ends_with(".dylib")
+        || base.ends_with(".dll")
+        || base.ends_with(".lib")
+        || base.ends_with(".rlib")
+        || base.contains(".so.")
+        || base.starts_with("lib")
 }
 
 /// Parses a `Makefile` or `justfile` target's recipe lines (and prerequisites up to depth 4) when
@@ -4910,6 +4935,10 @@ fn expand_makefile_or_justfile_targets(
     let mut explicit_file: Option<String> = None;
     let mut make_dir: Option<String> = None;
     let mut requested_targets: Vec<String> = Vec::new();
+    // Command-line `VAR=val` overrides (`Some(val)` for a concrete simple value, `None` when
+    // dynamic/appending/empty so any file-wide definition is invalidated and left unexpanded).
+    let mut cli_overrides: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
     let mut idx = 1usize;
     while idx < words.len() {
         let w = words[idx].trim_matches(|c| matches!(c, '\'' | '"'));
@@ -4949,7 +4978,22 @@ fn expand_makefile_or_justfile_targets(
             idx += 2;
             continue;
         }
-        if w.starts_with('-') || (w.contains('=') && !w.starts_with('=')) {
+        if w.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        if let Some((raw_lhs, raw_rhs)) = w.split_once('=').filter(|(lhs, _)| !lhs.is_empty()) {
+            let is_append = raw_lhs.ends_with('+');
+            let is_cond = raw_lhs.ends_with('?');
+            let lhs = raw_lhs.trim_end_matches([':', '?', '+']).trim();
+            let rhs = raw_rhs.trim_matches(|c| matches!(c, '\'' | '"')).trim();
+            if !lhs.is_empty() && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                if !is_append && !is_cond && !rhs.is_empty() && !rhs.contains('$') {
+                    cli_overrides.insert(lhs.to_owned(), Some(rhs.to_owned()));
+                } else {
+                    cli_overrides.insert(lhs.to_owned(), None);
+                }
+            }
             idx += 1;
             continue;
         }
@@ -5056,6 +5100,12 @@ fn expand_makefile_or_justfile_targets(
     }
 
     let mut vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // Target-specific variable assignments (`check: DIR = web`, `check: DIR := web`, etc.):
+    // target -> (var_name -> Some(simple_val) or None when dynamic/appending/ambiguous).
+    let mut target_vars: std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, Option<String>>,
+    > = std::collections::HashMap::new();
     let mut targets: std::collections::HashMap<String, (Vec<String>, Vec<String>)> =
         std::collections::HashMap::new();
     let mut default_target: Option<String> = None;
@@ -5118,6 +5168,7 @@ fn expand_makefile_or_justfile_targets(
         }
         // Record simple variable assignments (`VAR = val`, `VAR := val`, `VAR ?= val`).
         // For `?=`, the first assignment wins (GNU Make semantics); for `=` / `:=`, last wins.
+        // Dynamic or appending reassignments clear any stale file-wide value.
         if let Some(eq_pos) = line.find('=') {
             let colon_pos = line.find(':');
             if colon_pos.is_none_or(|c| {
@@ -5125,21 +5176,36 @@ fn expand_makefile_or_justfile_targets(
             }) {
                 let before_eq = &line[..eq_pos];
                 let is_conditional = before_eq.ends_with('?');
-                let lhs = before_eq
-                    .trim_end_matches([':', '?', '+'])
-                    .trim()
-                    .trim_start_matches("export ")
-                    .trim();
-                let rhs = line[eq_pos + 1..].split('#').next().unwrap_or("").trim();
-                if !lhs.is_empty()
-                    && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                    && !rhs.is_empty()
-                    && !rhs.contains('$')
-                {
-                    if is_conditional {
-                        vars.entry(lhs.to_owned()).or_insert_with(|| rhs.to_owned());
+                let is_append = before_eq.ends_with('+');
+                let mut lhs_raw = before_eq.trim_end_matches([':', '?', '+']).trim();
+                let mut is_override = false;
+                loop {
+                    if let Some(rest) = lhs_raw.strip_prefix("export ") {
+                        lhs_raw = rest.trim_start();
+                    } else if let Some(rest) = lhs_raw.strip_prefix("override ") {
+                        is_override = true;
+                        lhs_raw = rest.trim_start();
+                    } else if let Some(rest) = lhs_raw.strip_prefix("private ") {
+                        lhs_raw = rest.trim_start();
                     } else {
-                        vars.insert(lhs.to_owned(), rhs.to_owned());
+                        break;
+                    }
+                }
+                let lhs = lhs_raw.trim();
+                let rhs = line[eq_pos + 1..].split('#').next().unwrap_or("").trim();
+                if !lhs.is_empty() && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    if is_override && cli_overrides.contains_key(lhs) {
+                        // `override` conflicts with CLI override: treat as unknown.
+                        cli_overrides.insert(lhs.to_owned(), None);
+                    }
+                    if !is_append && !rhs.is_empty() && !rhs.contains('$') {
+                        if is_conditional {
+                            vars.entry(lhs.to_owned()).or_insert_with(|| rhs.to_owned());
+                        } else {
+                            vars.insert(lhs.to_owned(), rhs.to_owned());
+                        }
+                    } else if !is_conditional {
+                        vars.remove(lhs);
                     }
                 }
                 continue;
@@ -5159,16 +5225,7 @@ fn expand_makefile_or_justfile_targets(
         } else {
             (after_colon, None)
         };
-        let prereqs: Vec<String> = prereqs_str
-            .split('#')
-            .next()
-            .unwrap_or("")
-            .split_whitespace()
-            .filter(|tok| *tok != "|")
-            .map(|tok| tok.trim_matches(|c| matches!(c, '(' | ')')).to_owned())
-            .filter(|tok| !tok.is_empty())
-            .collect();
-
+        let prereqs_no_comment = prereqs_str.split('#').next().unwrap_or("").trim();
         let target_names: Vec<String> = if is_just {
             before_colon
                 .split_whitespace()
@@ -5182,6 +5239,53 @@ fn expand_makefile_or_justfile_targets(
                 .map(str::to_owned)
                 .collect()
         };
+
+        // Target-specific variable assignment (`check: DIR = web`, `check: DIR := web`,
+        // `check: export DIR = web`, etc.). Do not treat its tokens as prerequisites or start
+        // a recipe block.
+        if !is_just && inline_recipe.is_none() {
+            if let Some(eq_pos) = prereqs_no_comment.find('=') {
+                let before_eq = &prereqs_no_comment[..eq_pos];
+                let is_conditional = before_eq.ends_with('?');
+                let is_append = before_eq.ends_with('+');
+                let mut lhs_raw = before_eq.trim_end_matches([':', '?', '+']).trim();
+                loop {
+                    if let Some(rest) = lhs_raw.strip_prefix("export ") {
+                        lhs_raw = rest.trim_start();
+                    } else if let Some(rest) = lhs_raw.strip_prefix("override ") {
+                        lhs_raw = rest.trim_start();
+                    } else if let Some(rest) = lhs_raw.strip_prefix("private ") {
+                        lhs_raw = rest.trim_start();
+                    } else {
+                        break;
+                    }
+                }
+                let lhs = lhs_raw.trim();
+                let rhs = prereqs_no_comment[eq_pos + 1..].trim();
+                if !lhs.is_empty() && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    let val =
+                        if !is_append && !is_conditional && !rhs.is_empty() && !rhs.contains('$') {
+                            Some(rhs.to_owned())
+                        } else {
+                            None
+                        };
+                    for name in &target_names {
+                        target_vars
+                            .entry(name.clone())
+                            .or_default()
+                            .insert(lhs.to_owned(), val.clone());
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let prereqs: Vec<String> = prereqs_no_comment
+            .split_whitespace()
+            .filter(|tok| *tok != "|")
+            .map(|tok| tok.trim_matches(|c| matches!(c, '(' | ')')).to_owned())
+            .filter(|tok| !tok.is_empty())
+            .collect();
         for name in target_names {
             if default_target.is_none() {
                 default_target = Some(name.clone());
@@ -5201,43 +5305,57 @@ fn expand_makefile_or_justfile_targets(
         }
     }
 
-    let substitute_known_make_vars = |cmd: &str| -> String {
-        let bytes = cmd.as_bytes();
-        let mut out = String::with_capacity(cmd.len());
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == b'$' && i + 2 < bytes.len() && matches!(bytes[i + 1], b'(' | b'{') {
-                let close = if bytes[i + 1] == b'(' { b')' } else { b'}' };
-                if let Some(rel_end) = bytes[i + 2..].iter().position(|&b| b == close) {
-                    let name = &cmd[i + 2..i + 2 + rel_end];
-                    if let Some(val) = vars.get(name) {
-                        out.push_str(val);
-                        i += 2 + rel_end + 1;
-                        continue;
+    let substitute_known_make_vars =
+        |cmd: &str,
+         scoped_target_vars: &std::collections::HashMap<String, Option<String>>|
+         -> String {
+            let bytes = cmd.as_bytes();
+            let mut out = String::with_capacity(cmd.len());
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'$' && i + 2 < bytes.len() && matches!(bytes[i + 1], b'(' | b'{') {
+                    let close = if bytes[i + 1] == b'(' { b')' } else { b'}' };
+                    if let Some(rel_end) = bytes[i + 2..].iter().position(|&b| b == close) {
+                        let name = &cmd[i + 2..i + 2 + rel_end];
+                        let resolved: Option<&str> = if let Some(ov) = cli_overrides.get(name) {
+                            ov.as_deref()
+                        } else if let Some(tv) = scoped_target_vars.get(name) {
+                            tv.as_deref()
+                        } else {
+                            vars.get(name).map(String::as_str)
+                        };
+                        if let Some(val) = resolved {
+                            out.push_str(val);
+                            i += 2 + rel_end + 1;
+                            continue;
+                        }
                     }
                 }
+                let Some(ch) = cmd[i..].chars().next() else {
+                    break;
+                };
+                out.push(ch);
+                i += ch.len_utf8();
             }
-            let Some(ch) = cmd[i..].chars().next() else {
-                break;
-            };
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-        out
-    };
+            out
+        };
 
-    let mut built_targets: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
+    let mut built_targets: std::collections::HashMap<
+        String,
+        std::collections::BTreeMap<String, bool>,
+    > = std::collections::HashMap::new();
     for t in targets.keys() {
         let Some(norm) = normalize_repo_rel(&recipe_cwd, t) else {
             continue;
         };
-        let mut file_prereqs = std::collections::BTreeSet::new();
-        let mut seen_t = std::collections::HashSet::new();
-        let mut q = std::collections::VecDeque::new();
-        q.push_back((t.as_str(), 0usize));
-        while let Some((cur_t, depth)) = q.pop_front() {
-            if depth >= 8 || !seen_t.insert(cur_t) {
+        // Track `(file_path -> only_via_lib_or_obj)`: a file reached via ANY route without a
+        // lib/obj intermediate target (such as a direct prerequisite at depth 0) gets `false`.
+        let mut file_prereqs = std::collections::BTreeMap::<String, bool>::new();
+        let mut seen_t = std::collections::HashSet::<(&str, bool)>::new();
+        let mut q = std::collections::VecDeque::<(&str, usize, bool)>::new();
+        q.push_back((t.as_str(), 0usize, false));
+        while let Some((cur_t, depth, via_lib_or_obj)) = q.pop_front() {
+            if depth >= 8 || !seen_t.insert((cur_t, via_lib_or_obj)) {
                 continue;
             }
             let Some((prereqs, _)) = targets.get(cur_t) else {
@@ -5246,29 +5364,53 @@ fn expand_makefile_or_justfile_targets(
             for p in prereqs {
                 if let Some(p_norm) = normalize_repo_rel(&recipe_cwd, p) {
                     if tree.contains_key(&p_norm) {
-                        file_prereqs.insert(p_norm);
+                        file_prereqs
+                            .entry(p_norm)
+                            .and_modify(|only_via| *only_via &= via_lib_or_obj)
+                            .or_insert(via_lib_or_obj);
                     }
                 }
-                if targets.contains_key(p) && !seen_t.contains(p.as_str()) {
-                    q.push_back((p.as_str(), depth + 1));
+                if targets.contains_key(p) {
+                    let next_via = via_lib_or_obj || is_lib_or_obj_target(p);
+                    if !seen_t.contains(&(p.as_str(), next_via)) {
+                        q.push_back((p.as_str(), depth + 1, next_via));
+                    }
                 }
             }
         }
-        built_targets.entry(norm).or_default().extend(file_prereqs);
+        let entry = built_targets.entry(norm).or_default();
+        for (path, only_via) in file_prereqs {
+            entry
+                .entry(path)
+                .and_modify(|cur| *cur &= only_via)
+                .or_insert(only_via);
+        }
     }
 
     let mut recipe_commands = Vec::new();
     let mut unresolved = has_includes || requested_targets.is_empty();
     let mut visited = std::collections::HashSet::new();
-    let mut pending: std::collections::VecDeque<(String, usize)> =
-        requested_targets.into_iter().map(|t| (t, 0usize)).collect();
-    while let Some((t, depth)) = pending.pop_front() {
+    let mut pending: std::collections::VecDeque<(
+        String,
+        usize,
+        std::collections::HashMap<String, Option<String>>,
+    )> = requested_targets
+        .into_iter()
+        .map(|t| (t, 0usize, std::collections::HashMap::new()))
+        .collect();
+    while let Some((t, depth, inherited_vars)) = pending.pop_front() {
         if !visited.insert(t.clone()) {
             continue;
         }
         if depth >= 4 {
             unresolved = true;
             continue;
+        }
+        let mut effective_target_vars = inherited_vars;
+        if let Some(own_vars) = target_vars.get(&t) {
+            for (k, v) in own_vars {
+                effective_target_vars.insert(k.clone(), v.clone());
+            }
         }
         let Some((prereqs, cmds)) = targets.get(&t) else {
             // Only mark unresolved if a top-level requested target is missing (file prerequisites
@@ -5280,11 +5422,11 @@ fn expand_makefile_or_justfile_targets(
         };
         for p in prereqs {
             if targets.contains_key(p) && !visited.contains(p) {
-                pending.push_back((p.clone(), depth + 1));
+                pending.push_back((p.clone(), depth + 1, effective_target_vars.clone()));
             }
         }
         for cmd in cmds {
-            recipe_commands.push(substitute_known_make_vars(cmd));
+            recipe_commands.push(substitute_known_make_vars(cmd, &effective_target_vars));
         }
     }
     if recipe_commands.is_empty() {
@@ -5336,8 +5478,10 @@ fn collect_pinned_script_files(
         std::collections::VecDeque::new();
     let mut processed_commands: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
-    let mut built_targets: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
+    let mut built_targets: std::collections::HashMap<
+        String,
+        std::collections::BTreeMap<String, bool>,
+    > = std::collections::HashMap::new();
     let mut unresolved = false;
     let mut has_bare_package_import = false;
     let mut invokes_test_runner = false;
@@ -5444,7 +5588,7 @@ fn collect_pinned_script_files(
     )>,
                                 built_targets: &mut std::collections::HashMap<
         String,
-        Vec<String>,
+        std::collections::BTreeMap<String, bool>,
     >,
                                 pinned: &mut std::collections::BTreeSet<String>,
                                 pinned_dirs: &mut std::collections::BTreeSet<String>,
@@ -5660,7 +5804,13 @@ fn collect_pinned_script_files(
                         *entry_count += 1;
                     }
                     for (k, v) in expanded.built_targets {
-                        built_targets.entry(k).or_default().extend(v);
+                        let entry = built_targets.entry(k).or_default();
+                        for (path, only_via) in v {
+                            entry
+                                .entry(path)
+                                .and_modify(|cur| *cur &= only_via)
+                                .or_insert(only_via);
+                        }
                     }
                     if expanded.unresolved {
                         *unresolved = true;
@@ -5851,10 +6001,11 @@ fn collect_pinned_script_files(
                 // 2. Binary produced by another target in the same Makefile (e.g. `./build/test_runner`,
                 //    `./calc_test`, `./bin/checker`, `./build/run_checks`): only when `cmd_word`
                 //    contains `/` and is NOT already a tracked file in `tree`. Pin tracked
-                //    (including transitive) source prerequisites; skip `src/` app code ONLY
-                //    for pure unit-test runners (`test` in binary name without `check`/`lint`),
-                //    never for checker binaries (`build/run_checks`, `bin/checker`) or
-                //    prerequisites named `*test*`/`*check*`.
+                //    (including transitive) source prerequisites; skip ordinary `src/` app code
+                //    when:
+                //    - the binary is a pure unit-test runner (`test` without `check`/`lint`), OR
+                //    - the `src/` file is reached ONLY through a library/object target (keeping
+                //      direct `src/` prerequisites of a checker binary pinned, e.g. p10).
                 if !cur_dir_unknown && cmd_word.contains('/') {
                     if let Some(norm) = normalize_repo_rel(&cur_dir, cmd_word) {
                         if !tree.contains_key(&norm) {
@@ -5868,15 +6019,20 @@ fn collect_pinned_script_files(
                                 let is_pure_test_binary = bin_base.contains("test")
                                     && !bin_base.contains("check")
                                     && !bin_base.contains("lint");
-                                for prereq in prereqs {
+                                for (prereq, &only_via_lib_or_obj) in prereqs {
                                     let pl = prereq.to_ascii_lowercase();
                                     let prereq_is_check_or_test =
                                         pl.contains("test") || pl.contains("check");
-                                    if is_pure_test_binary
-                                        && !prereq_is_check_or_test
-                                        && (is_ordinary_src_path(prereq) || !prereq.contains('/'))
-                                    {
-                                        continue;
+                                    if !prereq_is_check_or_test {
+                                        if is_pure_test_binary
+                                            && (is_ordinary_src_path(prereq)
+                                                || !prereq.contains('/'))
+                                        {
+                                            continue;
+                                        }
+                                        if only_via_lib_or_obj && is_ordinary_src_path(prereq) {
+                                            continue;
+                                        }
                                     }
                                     pinned.insert(prereq.clone());
                                 }
@@ -17773,5 +17929,189 @@ mod rr889_probes {
         let _ = enclosing_config_keys("'", 1);
         let _ = enclosing_config_keys("é:'a/b'", 4);
         let _ = enclosing_config_keys("", 5);
+    }
+
+    // Follow-up 1: Make command-line overrides (`make check DIR=web`) and target-specific
+    // variable assignments (`check: DIR = web`, including inherited target-specific assignments)
+    // override file-wide Make variables instead of resolving against the stale file-wide value.
+    #[test]
+    fn p14_make_cli_and_target_specific_var_overrides() {
+        // 1. CLI override: `make check DIR=web` overrides file-wide `DIR = packages/other`.
+        let cli_base = [
+            (
+                "Makefile",
+                "DIR = packages/other\ncheck:\n\tcd $(DIR) && node check.js\n",
+            ),
+            ("packages/other/check.js", "process.exit(0);\n"),
+            ("web/check.js", "process.exit(0);\n"),
+            ("src/app.js", "export const x = 1;\n"),
+        ];
+        assert!(
+            !carried(
+                &cli_base,
+                &["make", "check", "DIR=web"],
+                &[("web/check.js", "process.exit(1);\n")]
+            ),
+            "CLI override `make check DIR=web` must pin web/check.js"
+        );
+        assert!(
+            carried(
+                &cli_base,
+                &["make", "check", "DIR=web"],
+                &[("src/app.js", "export const x = 2;\n")]
+            ),
+            "CLI override `make check DIR=web` must still carry ordinary src/ edit"
+        );
+
+        // 2. Dynamic CLI override (`make check DIR=$(OTHER)`): marks dir unknown -> broad fallback.
+        assert!(
+            !carried(
+                &cli_base,
+                &["make", "check", "DIR=$(OTHER)"],
+                &[("web/check.js", "process.exit(1);\n")]
+            ),
+            "dynamic CLI override `DIR=$(OTHER)` must invalidate file-wide DIR and re-ask"
+        );
+
+        // 3. Target-specific assignment: `check: DIR = web` overrides file-wide `DIR = packages/other`.
+        let target_base = [
+            (
+                "Makefile",
+                "DIR = packages/other\ncheck: DIR = web\ncheck:\n\tcd $(DIR) && node check.js\n",
+            ),
+            ("packages/other/check.js", "process.exit(0);\n"),
+            ("web/check.js", "process.exit(0);\n"),
+            ("src/app.js", "export const x = 1;\n"),
+        ];
+        assert!(
+            !carried(
+                &target_base,
+                &["make", "check"],
+                &[("web/check.js", "process.exit(1);\n")]
+            ),
+            "target-specific `check: DIR = web` must pin web/check.js"
+        );
+        assert!(
+            carried(
+                &target_base,
+                &["make", "check"],
+                &[("src/app.js", "export const x = 2;\n")]
+            ),
+            "target-specific `check: DIR = web` must still carry ordinary src/ edit"
+        );
+
+        // 4. Inherited target-specific assignment (`all: DIR = web` -> `all: check`).
+        let inherited_base = [
+            (
+                "Makefile",
+                "DIR = packages/other\nall: DIR = web\nall: check\ncheck:\n\tcd $(DIR) && node check.js\n",
+            ),
+            ("packages/other/check.js", "process.exit(0);\n"),
+            ("web/check.js", "process.exit(0);\n"),
+        ];
+        assert!(
+            !carried(
+                &inherited_base,
+                &["make", "all"],
+                &[("web/check.js", "process.exit(1);\n")]
+            ),
+            "inherited target-specific `all: DIR = web` must pin web/check.js"
+        );
+
+        // 5. CLI override beats target-specific assignment.
+        let cli_vs_target = [
+            (
+                "Makefile",
+                "DIR = packages/other\ncheck: DIR = packages/other\ncheck:\n\tcd $(DIR) && node check.js\n",
+            ),
+            ("packages/other/check.js", "process.exit(0);\n"),
+            ("web/check.js", "process.exit(0);\n"),
+        ];
+        assert!(
+            !carried(
+                &cli_vs_target,
+                &["make", "check", "DIR=web"],
+                &[("web/check.js", "process.exit(1);\n")]
+            ),
+            "CLI override `DIR=web` must beat target-specific `check: DIR = packages/other`"
+        );
+    }
+
+    // Follow-up 2: Built checker binary linking app code through library/object targets must NOT
+    // over-pin ordinary `src/` app files, while keeping direct `src/` checker prerequisites (p10)
+    // and non-`src/` checker sources (p9) pinned.
+    #[test]
+    fn p15_built_checker_skips_src_via_lib_or_obj_keeps_direct_src() {
+        // Checker linking app code via a static library (`build/libapp.a` <- `build/app.o` <- `src/app.c`)
+        // plus direct checker source under `src/` (`src/run_checks.c`) and `hack/helper.c` via object.
+        let base = [
+            (
+                "Makefile",
+                "test: build/run_checks\n\t./build/run_checks\n\
+                 build/run_checks: src/run_checks.c build/helper.o build/libapp.a\n\tcc -o $@ $^\n\
+                 build/helper.o: hack/helper.c\n\tcc -c -o $@ $<\n\
+                 build/libapp.a: build/app.o\n\tar rcs $@ $^\n\
+                 build/app.o: src/app.c\n\tcc -c -o $@ $<\n",
+            ),
+            ("src/run_checks.c", "int main(void){return 0;}\n"),
+            ("hack/helper.c", "int h(void){return 0;}\n"),
+            ("src/app.c", "int app(void){return 1;}\n"),
+        ];
+        // Editing ordinary `src/app.c` reached only via lib/obj carries forward (no over-asking).
+        assert!(
+            carried(
+                &base,
+                &["make", "test"],
+                &[("src/app.c", "int app(void){return 2;}\n")]
+            ),
+            "ordinary src/app.c reached only through build/libapp.a -> build/app.o must carry forward"
+        );
+        // Direct `src/` prerequisite of the checker (`src/run_checks.c`) stays pinned (p10).
+        assert!(
+            !carried(
+                &base,
+                &["make", "test"],
+                &[("src/run_checks.c", "int main(void){return 1;}\n")]
+            ),
+            "direct src/run_checks.c prerequisite of built checker must stay pinned"
+        );
+        // Non-`src/` checker source reached via object (`hack/helper.c`) stays pinned (p9).
+        assert!(
+            !carried(
+                &base,
+                &["make", "test"],
+                &[("hack/helper.c", "int h(void){return 1;}\n")]
+            ),
+            "non-src hack/helper.c reached via build/helper.o must stay pinned"
+        );
+
+        // Also check direct `src/` prerequisite without `check`/`test` in its name (e.g. `src/entry.c`)
+        // vs app code reached only through an object target (`build/app.o` <- `src/app.c`).
+        let base_obj = [
+            (
+                "Makefile",
+                "test: bin/checker\n\t./bin/checker\n\
+                 bin/checker: src/entry.c build/app.o\n\tcc -o $@ $^\n\
+                 build/app.o: src/app.c\n\tcc -c -o $@ $<\n",
+            ),
+            ("src/entry.c", "int main(void){return 0;}\n"),
+            ("src/app.c", "int app(void){return 1;}\n"),
+        ];
+        assert!(
+            carried(
+                &base_obj,
+                &["make", "test"],
+                &[("src/app.c", "int app(void){return 2;}\n")]
+            ),
+            "src/app.c reached only through build/app.o must carry forward"
+        );
+        assert!(
+            !carried(
+                &base_obj,
+                &["make", "test"],
+                &[("src/entry.c", "int main(void){return 1;}\n")]
+            ),
+            "direct src/entry.c prerequisite of bin/checker must stay pinned"
+        );
     }
 }
