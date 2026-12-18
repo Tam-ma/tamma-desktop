@@ -694,10 +694,10 @@ pub(crate) enum SnapshotError {
 }
 
 /// Bounded retry budget for transient process-table snapshot failures.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 const PROCESS_SNAPSHOT_MAX_ATTEMPTS: usize = 5;
 
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 fn default_snapshot_retry_delay(attempt: usize) -> Duration {
     // 5ms, 10ms, 20ms, 40ms (bounded ~75ms worst case before failing closed).
     let shift = u32::try_from(attempt.saturating_sub(1)).unwrap_or(3).min(3);
@@ -706,7 +706,7 @@ fn default_snapshot_retry_delay(attempt: usize) -> Duration {
 
 /// Retries a process-table snapshot up to `max_attempts` on [`SnapshotError::Transient`].
 /// Stops immediately on [`SnapshotError::Permanent`] and returns `None` if all retries fail.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 pub(crate) fn snapshot_parents_with_retry<F>(
     max_attempts: usize,
     retry_delay: impl Fn(usize) -> Duration,
@@ -750,7 +750,7 @@ where
 /// strictly *after* `cur`, `cur`'s real parent has exited and the OS recycled `ppid` for a newer
 /// process (a real parent cannot be created after its child), so the ancestry chain terminates.
 /// Whenever creation time is unavailable for a tracked `ppid`, this remains strictly fail-closed.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 fn walk_parents_intersects(
     pid: u32,
     parents: &HashMap<u32, u32>,
@@ -791,7 +791,7 @@ fn walk_parents_intersects(
 
 /// Runs a bounded-retry process-table snapshot and checks ancestry; fails closed (`true`) if the
 /// snapshot cannot be obtained.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 fn ancestry_intersects_with_snapshot<F>(
     pid: u32,
     tracked: &HashSet<u32>,
@@ -867,9 +867,16 @@ fn parent_lookup() -> Option<ParentLookup> {
     Some(Box::new(linux_ppid))
 }
 
-/// macOS / BSD: one `ps` snapshot with #139's bounded retry; `None` (fail closed: the caller is
-/// not identified as an agent and is refused) when the table can't be read.
-#[cfg(all(unix, not(target_os = "linux")))]
+/// macOS: kernel-backed `proc_pidinfo(PROC_PIDTBSDINFO)` via [`super::macos_peer::ppid`],
+/// avoiding setuid `/bin/ps` which fails with `EPERM` inside macOS Seatbelt (`sandbox-exec`).
+#[cfg(target_os = "macos")]
+fn parent_lookup() -> Option<ParentLookup> {
+    Some(Box::new(super::macos_peer::ppid))
+}
+
+/// Other Unix / BSD: one `ps` snapshot with #139's bounded retry; `None` (fail closed: the
+/// caller is not identified as an agent and is refused) when the table can't be read.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn parent_lookup() -> Option<ParentLookup> {
     let parents = snapshot_parents_with_retry(
         PROCESS_SNAPSHOT_MAX_ATTEMPTS,
@@ -909,7 +916,7 @@ fn parent_lookup() -> Option<ParentLookup> {
 /// If the peer itself (`step == 0`) cannot be read (e.g. peer exited immediately after sending a
 /// request or `/proc` is restricted while an agent is active), this fails closed (`true`), matching
 /// the snapshot-based Windows/macOS check. Missing higher ancestors terminate the walk (`false`).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 fn walk_ppid_chain(
     pid: u32,
     tracked: &HashSet<u32>,
@@ -946,12 +953,17 @@ fn linux_ppid(pid: u32) -> Option<u32> {
     after_comm.split_whitespace().nth(1)?.parse().ok()
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn ancestry_intersects(pid: u32, tracked: &HashSet<u32>) -> bool {
+    walk_ppid_chain(pid, tracked, super::macos_peer::ppid)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn try_ps_parents() -> Result<HashMap<u32, u32>, SnapshotError> {
     ps_parents("ps".as_ref())
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn ps_parents(program: &std::ffi::OsStr) -> Result<HashMap<u32, u32>, SnapshotError> {
     let out = tamma_core::process::Cmd::new(program)
         .args(["-A", "-o", "pid=", "-o", "ppid="])
@@ -988,7 +1000,7 @@ fn ps_parents(program: &std::ffi::OsStr) -> Result<HashMap<u32, u32>, SnapshotEr
     Ok(parents)
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn ancestry_intersects(pid: u32, tracked: &HashSet<u32>) -> bool {
     ancestry_intersects_with_snapshot(
         pid,
@@ -2684,7 +2696,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     #[test]
     fn a_missing_process_table_program_reports_a_permanent_failure() {
         let temp = tempfile::tempdir().unwrap();
@@ -2695,6 +2707,60 @@ mod tests {
         ));
         let parents = try_ps_parents().unwrap();
         assert!(parents.contains_key(&std::process::id()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_ancestry_check_works_inside_seatbelt_sandbox() {
+        const SENTINEL: &str = "TAMMA_TEST_IN_SEATBELT";
+        if std::env::var_os(SENTINEL).is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let profile = "(version 1)\n(allow default)\n(deny file-read* file-write* (subpath \"/nonexistent-tamma-seatbelt-test\"))\n";
+            let out = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", profile])
+                .arg(&exe)
+                .args([
+                    "--exact",
+                    "ipc::governance::tests::macos_ancestry_check_works_inside_seatbelt_sandbox",
+                    "--nocapture",
+                ])
+                .env(SENTINEL, "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "sandboxed child test failed ({}):\nstdout:\n{}\nstderr:\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        // Confirm Seatbelt is actually active and blocks setuid `/bin/ps` with EPERM.
+        let ps_err = std::process::Command::new("/bin/ps")
+            .args(["-A", "-o", "pid=", "-o", "ppid="])
+            .output()
+            .unwrap_err();
+        assert_eq!(ps_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let me = std::process::id();
+        let parent =
+            super::super::macos_peer::ppid(me).expect("libproc ppid must work in Seatbelt");
+        let empty = HashSet::new();
+
+        // A live non-ancestor PID (e.g. a sibling/unrelated high PID) must not cause
+        // `is_agent_descendant` to fail closed.
+        let unrelated = tamma_core::agent_pids::AgentPidRegistry::new();
+        let _unrelated_guard = unrelated.register(999_999);
+        assert!(!is_agent_descendant(me, &unrelated, &empty));
+        assert_eq!(agent_root(me, &unrelated, &empty), None);
+
+        // An actual tracked ancestor must still be detected and blocked.
+        let ancestor = tamma_core::agent_pids::AgentPidRegistry::new();
+        let _ancestor_guard = ancestor.register(parent);
+        assert!(is_agent_descendant(me, &ancestor, &empty));
+        assert_eq!(agent_root(me, &ancestor, &empty), Some(parent));
     }
 
     #[test]
