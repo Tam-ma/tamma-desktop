@@ -45,6 +45,7 @@ import { readEscalation } from "../lawh/escalation";
 import { readFailedChecks, readNotDoneOpenWork } from "../workflows/not-done";
 import { i18n } from "../i18n/i18n.svelte";
 import { builtInLevels } from "../policy/custom-levels";
+import { parseActionOverrides, type ActionOverrideEntry } from "../policy/action-overrides";
 import { normalizeValidation } from "../config/layers";
 import { modelChoices, type ModelChoice } from "../config/settings-routing";
 import { TASK_KINDS, parseToml, validateConfig } from "../config/studio";
@@ -141,6 +142,8 @@ export class DaemonStore {
   customLevelsRemovedAt = $state<string | null>(null);
   /** Every action's built-in level (`built_in_levels` on `governance.dial.get`). */
   builtInLevels = $state<ActionClassThreshold[]>([]);
+  /** Active per-account action level settings (`action_overrides` on `governance.dial.get`). */
+  actionOverrides = $state<Record<string, ActionOverrideEntry>>({});
   /** Private "Needs you" secret cards (metadata only; values never come back). */
   secretRequests = $state<SecretRequestItem[]>([]);
   /** Cards whose save failed, kept with the message until the person dismisses them. */
@@ -1291,6 +1294,9 @@ export class DaemonStore {
     // short `dial_summary` list above).
     const builtIn = builtInLevels(raw["built_in_levels"]);
     if (builtIn.length > 0) this.builtInLevels = builtIn;
+    if ("action_overrides" in raw) {
+      this.actionOverrides = parseActionOverrides(raw["action_overrides"]);
+    }
     const removedAt = raw["custom_levels_removed_at"];
     this.customLevelsRemovedAt = typeof removedAt === "string" && removedAt ? removedAt : null;
     return value;
@@ -1299,6 +1305,16 @@ export class DaemonStore {
   async setAutonomy(value: number, surface: PolicySurface = "desktop"): Promise<number> {
     await this.call({op: "governance_dial_set", value, surface});
     return this.readAutonomy();
+  }
+
+  async setActionOverride(actionId: string, level: number | null, acknowledged?: string): Promise<void> {
+    await this.call({
+      op: "governance_action_override_set",
+      action_id: actionId,
+      level,
+      ...(acknowledged ? { acknowledged } : {}),
+    });
+    await this.readAutonomy();
   }
 
   setProjectCompleted(projectId: string, completed: boolean): Promise<Receipt> {

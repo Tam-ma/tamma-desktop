@@ -1867,7 +1867,7 @@ fn command_unchanged_between(
         return false;
     }
 
-    // 3. Any change to `package.json`, any lockfile, or any tool/test/build config re-prompts.
+    // 3. Any change to core manifests, lockfiles, or build/tool/runtime configs always re-prompts.
     if changed.iter().any(|p| is_manifest_lockfile_or_config(p)) {
         return false;
     }
@@ -1887,40 +1887,75 @@ fn command_unchanged_between(
         return false;
     }
 
-    // 5. Inspect the `from_rev` (and `to_rev`) trees, reject case-only path collisions, and trace
-    //    all entry scripts + transitive JS/shell imports.
+    // 5. Inspect the `from_rev` and `to_rev` trees, trace all entry scripts + transitive
+    //    JS/TS/shell/Python imports, and check case-only path collisions on the new commit.
     let Some(tree) = list_commit_tree(git, repo, from_rev) else {
         return false;
     };
     let Some(to_tree) = list_commit_tree(git, repo, to_rev) else {
         return false;
     };
-    let Some((pinned_files, unresolved)) =
-        collect_pinned_script_files(git, repo, from_rev, argv, &from_scripts, &tree)
+    let Some(pinned) = collect_pinned_script_files(git, repo, from_rev, argv, &from_scripts, &tree)
     else {
         // Fail closed on symlinked script targets or unreadable git blobs.
         return false;
     };
-    let pinned_lower: std::collections::HashSet<String> = pinned_files
+    let is_test_runner = is_test_runner_command(argv, &from_scripts) || pinned.invokes_test_runner;
+    let pin_aux = pinned.unresolved || pinned.has_bare_package_import || is_test_runner;
+    let pinned_lower: std::collections::HashSet<String> = pinned
+        .files
         .iter()
         .map(|p| p.to_ascii_lowercase())
         .collect();
-    if changed
-        .iter()
-        .any(|p| pinned_files.contains(p) || pinned_lower.contains(&p.to_ascii_lowercase()))
+    let pinned_dirs_lower: Vec<String> =
+        pinned.dirs.iter().map(|d| d.to_ascii_lowercase()).collect();
+    let changed_lower: std::collections::HashSet<String> =
+        changed.iter().map(|p| p.to_ascii_lowercase()).collect();
+    if changed.iter().any(|p| {
+        let lower = p.to_ascii_lowercase();
+        pinned.files.contains(p)
+            || pinned_lower.contains(&lower)
+            || pinned_dirs_lower.iter().any(|d| lower.starts_with(d))
+    }) {
+        return false;
+    }
+    if pin_aux && changed.iter().any(|p| is_test_or_unresolved_aux_path(p)) {
+        return false;
+    }
+    if pinned.unresolved && changed.iter().any(|p| is_script_or_test_path(p)) {
+        return false;
+    }
+    // Fail-closed broad fallback: when a check script or unknown command has unresolved runtime
+    // I/O, spawns, path aliases, or unrecognized program semantics, treat only ordinary `src/`
+    // (and `*/src/`) paths as safe to carry forward. Any non-`src/` edit re-prompts by design.
+    if pinned.unresolved_script_io && changed.iter().any(|p| !is_ordinary_src_path(p)) {
+        return false;
+    }
+    if pinned.unresolved_python
+        && changed.iter().any(|p| {
+            let l = p.to_ascii_lowercase();
+            l.ends_with(".py") || l.ends_with(".pyw")
+        })
     {
         return false;
     }
-    if has_case_collision(&tree, &pinned_lower) || has_case_collision(&to_tree, &pinned_lower) {
-        return false;
-    }
-    if unresolved && changed.iter().any(|p| is_script_or_test_path(p)) {
+    if has_case_collision(
+        &to_tree,
+        &pinned_lower,
+        &pinned_dirs_lower,
+        &changed_lower,
+        pinned.unresolved,
+        pin_aux,
+        pinned.unresolved_python,
+        pinned.unresolved_script_io,
+    ) {
         return false;
     }
 
     // 6. Live checkout verification: reject symlinks along pinned paths and verify `check_pin`.
     if let Some(checkout) = dir {
-        if pinned_files
+        if pinned
+            .files
             .iter()
             .any(|rel| has_symlink_component(checkout, rel))
         {
@@ -1988,12 +2023,34 @@ fn diff_changed_entries(
 }
 
 /// Lists all tracked entries at `rev` as `repo_relative_path -> git_mode` (e.g. `"100644"`,
-/// `"100755"`, `"120000"`).
+/// `"100755"`, `"120000"`). Results for full commit OIDs are cached in a small bounded map so
+/// multiple checks verified against the same `(from_rev, to_rev)` reuse a single `ls-tree` call.
 fn list_commit_tree(
     git: &tamma_git::Git,
     repo: &Path,
     rev: &str,
-) -> Option<std::collections::BTreeMap<String, String>> {
+) -> Option<std::sync::Arc<std::collections::BTreeMap<String, String>>> {
+    type TreeCache = std::collections::HashMap<
+        (PathBuf, String),
+        std::sync::Arc<std::collections::BTreeMap<String, String>>,
+    >;
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<TreeCache>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    let cacheable = tamma_git::runner::is_full_oid(rev);
+    let key = if cacheable {
+        Some((repo.to_path_buf(), rev.to_owned()))
+    } else {
+        None
+    };
+    if let Some(ref k) = key {
+        if let Ok(guard) = CACHE.lock() {
+            if let Some(hit) = guard.get(k) {
+                return Some(std::sync::Arc::clone(hit));
+            }
+        }
+    }
+
     let out = git
         .cmd(repo)
         .args(["ls-tree", "-r", "-z", "--full-tree", rev])
@@ -2007,34 +2064,739 @@ fn list_commit_tree(
         let mode = meta.split(' ').next()?;
         map.insert(path.replace('\\', "/"), mode.to_owned());
     }
-    Some(map)
+    let arc = std::sync::Arc::new(map);
+    if let Some(k) = key {
+        if let Ok(mut guard) = CACHE.lock() {
+            if guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert(k, std::sync::Arc::clone(&arc));
+        }
+    }
+    Some(arc)
 }
 
-/// True when `tree` contains two distinct tracked paths that fold to the same ASCII-lowercase
-/// path and collide with a pinned script/import (on case-insensitive filesystems such as macOS
-/// APFS or Windows NTFS, adding a case-only sibling can shadow or hijack the pinned file).
+/// True when the new commit's `to_tree` contains a case-only path collision that was introduced
+/// or touched by `from_rev..to_rev` (`changed_lower`) AND affects either a pinned path/dir, a core
+/// manifest/lockfile/config, an aux file (when `pin_aux`), a script/test dir (when `unresolved`),
+/// or a Python file (when `unresolved_python`). Pre-existing unrelated collisions already present
+/// before this commit do not break carry-forward.
+#[allow(clippy::too_many_arguments)]
 fn has_case_collision(
-    tree: &std::collections::BTreeMap<String, String>,
+    to_tree: &std::collections::BTreeMap<String, String>,
     pinned_lower: &std::collections::HashSet<String>,
+    pinned_dirs_lower: &[String],
+    changed_lower: &std::collections::HashSet<String>,
+    unresolved: bool,
+    pin_aux: bool,
+    unresolved_python: bool,
+    unresolved_script_io: bool,
 ) -> bool {
     let mut seen = std::collections::HashMap::<String, &str>::new();
-    for path in tree.keys() {
+    for path in to_tree.keys() {
         let lower = path.to_ascii_lowercase();
         if let Some(prev) = seen.insert(lower.clone(), path.as_str()) {
-            if prev != path
-                && (pinned_lower.contains(&lower)
+            if prev != path && changed_lower.contains(&lower) {
+                let is_relevant = pinned_lower.contains(&lower)
+                    || pinned_dirs_lower.iter().any(|d| lower.starts_with(d))
                     || is_manifest_lockfile_or_config(path)
-                    || is_script_or_test_path(path))
-            {
-                return true;
+                    || (pin_aux && is_test_or_unresolved_aux_path(path))
+                    || (unresolved && is_script_or_test_path(path))
+                    || (unresolved_script_io && !is_ordinary_src_path(path))
+                    || (unresolved_python && (lower.ends_with(".py") || lower.ends_with(".pyw")));
+                if is_relevant {
+                    return true;
+                }
             }
         }
     }
     false
 }
 
-/// True if `path` is `package.json`, any dependency lockfile, or a tool/test/build/runtime config,
-/// ignore, env, or test-setup/mock file whose modification can alter what a project check executes.
+/// Strips leading shell control-flow keywords (`if`, `then`, `do`, `else`, `elif`, `while`,
+/// `until`, `!`, `{`, `(`), prefix wrappers (`time`, `command`, `builtin`, `exec`, `nohup`, plus
+/// their leading `-` flags), and `KEY=VAL` environment assignments so command classification and
+/// `is_test_runner_command` inspect the actual command being invoked.
+fn strip_shell_prefixes<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
+    let mut idx = 0;
+    while idx < words.len() {
+        let w = words[idx];
+        if w.contains('=') && !w.starts_with('=') && !w.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        if matches!(
+            w,
+            "if" | "then" | "do" | "else" | "elif" | "while" | "until" | "!" | "{" | "("
+        ) {
+            idx += 1;
+            continue;
+        }
+        if matches!(w, "time" | "command" | "builtin" | "exec" | "nohup") {
+            idx += 1;
+            while idx < words.len() && words[idx].starts_with('-') {
+                let flag = words[idx];
+                idx += 1;
+                if flag == "--" {
+                    break;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    &words[idx..]
+}
+
+/// True if `argv` (or the `package.json` script it expands to) invokes a test runner whose
+/// behaviour can depend on snapshots, mocks, fixtures, ignore files, or `.env.example`.
+fn is_test_runner_command(
+    argv: &[String],
+    from_scripts: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    use tamma_core::check_definitions as defs;
+    const TEST_RUNNERS: &[&str] = &[
+        "vitest",
+        "jest",
+        "mocha",
+        "ava",
+        "uvu",
+        "tap",
+        "playwright",
+        "cypress",
+        "pytest",
+        "py.test",
+        "unittest",
+        "nose",
+        "nosetests",
+        "tox",
+        "nox",
+        "rspec",
+        "minitest",
+        "phpunit",
+        "ctest",
+    ];
+    let is_test_task_name = |name: &str| {
+        name == "test"
+            || name == "tests"
+            || name == "nextest"
+            || name.starts_with("test:")
+            || name.starts_with("test-")
+            || name.starts_with("test_")
+    };
+    let seg_is_test_runner = |words: &[&str]| -> bool {
+        let words = strip_shell_prefixes(words);
+        if words.is_empty() {
+            return false;
+        }
+        let mut idx = 0;
+        while idx < words.len() {
+            let w = words[idx];
+            if w.contains('=') && !w.starts_with('=') {
+                idx += 1;
+                continue;
+            }
+            let prog = defs::program_name(w);
+            if matches!(
+                prog.as_str(),
+                "env" | "cross-env" | "npx" | "pnpx" | "bunx" | "corepack"
+            ) {
+                idx += 1;
+                while idx < words.len() && words[idx].starts_with('-') {
+                    if words[idx] == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
+            if defs::PACKAGE_MANAGERS.contains(&prog.as_str())
+                && matches!(words.get(idx + 1).copied(), Some("exec" | "x"))
+            {
+                idx += 2;
+                while idx < words.len() && words[idx].starts_with('-') {
+                    if words[idx] == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
+            if matches!(prog.as_str(), "uv" | "poetry" | "pipenv" | "pdm" | "rye")
+                && words.get(idx + 1).copied() == Some("run")
+            {
+                idx += 2;
+                while idx < words.len() && words[idx].starts_with('-') {
+                    if words[idx] == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
+            if prog == "bundle" && words.get(idx + 1).copied() == Some("exec") {
+                idx += 2;
+                continue;
+            }
+            if TEST_RUNNERS.contains(&prog.as_str()) {
+                return true;
+            }
+            let rest = &words[idx + 1..];
+            let first_sub = rest
+                .iter()
+                .copied()
+                .find(|a| !a.starts_with('-'))
+                .unwrap_or("");
+            if matches!(
+                prog.as_str(),
+                "cargo"
+                    | "go"
+                    | "deno"
+                    | "bun"
+                    | "dotnet"
+                    | "mix"
+                    | "swift"
+                    | "mvn"
+                    | "gradle"
+                    | "gradlew"
+                    | "mvnw"
+                    | "react-scripts"
+                    | "make"
+                    | "gmake"
+                    | "just"
+                    | "hatch"
+            ) && (is_test_task_name(first_sub)
+                || (prog == "hatch"
+                    && first_sub == "run"
+                    && rest.iter().any(|a| is_test_task_name(a))))
+            {
+                return true;
+            }
+            if matches!(prog.as_str(), "turbo" | "lerna") {
+                if is_test_task_name(first_sub) {
+                    return true;
+                }
+                if first_sub == "run" {
+                    let after_run = rest
+                        .iter()
+                        .skip_while(|a| **a != "run")
+                        .skip(1)
+                        .copied()
+                        .find(|a| !a.starts_with('-'))
+                        .unwrap_or("");
+                    if is_test_task_name(after_run) {
+                        return true;
+                    }
+                }
+            }
+            if prog == "nx" {
+                if is_test_task_name(first_sub) {
+                    return true;
+                }
+                let mut j = 0;
+                while j < rest.len() {
+                    let tok = rest[j];
+                    if matches!(tok, "-t" | "--target" | "--targets") {
+                        if let Some(val) = rest.get(j + 1) {
+                            if val.split(',').any(is_test_task_name) {
+                                return true;
+                            }
+                        }
+                        j += 2;
+                        continue;
+                    }
+                    if let Some(val) = tok
+                        .strip_prefix("-t=")
+                        .or_else(|| tok.strip_prefix("--target="))
+                        .or_else(|| tok.strip_prefix("--targets="))
+                    {
+                        if val.split(',').any(is_test_task_name) {
+                            return true;
+                        }
+                    }
+                    if let Some((_, target)) = tok.split_once(':') {
+                        if is_test_task_name(target) {
+                            return true;
+                        }
+                    }
+                    j += 1;
+                }
+            }
+            if matches!(prog.as_str(), "node" | "python" | "python3")
+                && rest
+                    .iter()
+                    .any(|a| matches!(*a, "--test" | "pytest" | "unittest"))
+            {
+                return true;
+            }
+            return false;
+        }
+        false
+    };
+
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    let prog = defs::program_name(first);
+    if defs::PACKAGE_MANAGERS.contains(&prog.as_str()) {
+        if matches!(argv.get(1).map(String::as_str), Some("exec" | "x")) {
+            let borrowed: Vec<&str> = argv.iter().map(String::as_str).collect();
+            return seg_is_test_runner(&borrowed);
+        }
+        let script_name = match argv.get(1).map(String::as_str) {
+            Some("run" | "run-script") => argv.get(2).map(String::as_str),
+            Some("test" | "t") => Some("test"),
+            Some(other) if !other.starts_with('-') => Some(other),
+            _ => None,
+        };
+        if let Some(name) = script_name {
+            if let Some(body) = from_scripts.get(name) {
+                for seg in body.split(['&', '|', ';', '\n']) {
+                    let words: Vec<&str> = seg.split_whitespace().collect();
+                    if seg_is_test_runner(&words) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            // Shorthand binary execution (`yarn vitest`, `pnpm vitest`, `pnpm turbo test`).
+            if argv.get(1).map(String::as_str) == Some(name) {
+                let tail: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+                if seg_is_test_runner(&tail) {
+                    return true;
+                }
+            }
+            return is_test_task_name(name);
+        }
+        return false;
+    }
+    let borrowed: Vec<&str> = argv.iter().map(String::as_str).collect();
+    seg_is_test_runner(&borrowed)
+}
+
+/// True when `words` (after stripping shell keywords/prefixes and wrapper runners like `npx`,
+/// `pnpm exec`, `yarn`, `bunx`, `uv run`, `poetry run`, `bundle exec`) invokes a well-known
+/// linter, formatter, typechecker, test runner, or build checker.
+///
+/// Well-known tools set `pin_aux` / `unresolved` (and trace tool configs + explicit dir/glob args)
+/// without triggering the broad non-`src/` fallback (`unresolved_script_io`), so benign edits to
+/// `README.md` or unrelated `lib/` files still carry forward. Unknown programs do not match here
+/// and fall back to pinning all non-`src/` paths.
+fn is_well_known_check_tool(
+    words: &[&str],
+    from_scripts: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    use tamma_core::check_definitions as defs;
+    const WELL_KNOWN_TOOLS: &[&str] = &[
+        // Test runners
+        "vitest",
+        "jest",
+        "mocha",
+        "ava",
+        "uvu",
+        "tap",
+        "playwright",
+        "cypress",
+        "pytest",
+        "py.test",
+        "unittest",
+        "nose",
+        "nosetests",
+        "tox",
+        "nox",
+        "hatch",
+        "rspec",
+        "minitest",
+        "phpunit",
+        "ctest",
+        // JS/TS linters, formatters, typecheckers, bundlers, monorepo runners
+        "eslint",
+        "prettier",
+        "biome",
+        "oxlint",
+        "stylelint",
+        "tsc",
+        "vue-tsc",
+        "svelte-check",
+        "astro",
+        "knip",
+        "depcheck",
+        "markdownlint",
+        "markdownlint-cli",
+        "markdownlint-cli2",
+        "commitlint",
+        "publint",
+        "attw",
+        "standard",
+        "xo",
+        "tslint",
+        "c8",
+        "nyc",
+        "turbo",
+        "lerna",
+        "nx",
+        "react-scripts",
+        "vite",
+        "next",
+        "nuxt",
+        "webpack",
+        "rollup",
+        "esbuild",
+        "tsup",
+        "swc",
+        "babel",
+        // Rust / Go / Python / Ruby / PHP / JVM / C/C++ / Shell tools
+        "cargo",
+        "rustc",
+        "rustfmt",
+        "go",
+        "golangci-lint",
+        "staticcheck",
+        "gofmt",
+        "goimports",
+        "govulncheck",
+        "revive",
+        "cc",
+        "gcc",
+        "clang",
+        "c++",
+        "g++",
+        "clang++",
+        "ar",
+        "ranlib",
+        "ld",
+        "javac",
+        "ruff",
+        "mypy",
+        "pyright",
+        "basedpyright",
+        "flake8",
+        "pylint",
+        "black",
+        "isort",
+        "bandit",
+        "pycodestyle",
+        "pydocstyle",
+        "vulture",
+        "rubocop",
+        "standardrb",
+        "phpstan",
+        "psalm",
+        "shellcheck",
+        "shfmt",
+        "hadolint",
+        "yamllint",
+        "actionlint",
+        "taplo",
+        "buf",
+        "sqlfluff",
+        "mix",
+        "dotnet",
+        "swift",
+        "mvn",
+        "mvnw",
+        "gradle",
+        "gradlew",
+    ];
+
+    let words = strip_shell_prefixes(words);
+    if words.is_empty() {
+        return false;
+    }
+    let mut idx = 0;
+    while idx < words.len() {
+        let w = words[idx];
+        if w.contains('=') && !w.starts_with('=') && !w.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        let prog = defs::program_name(w);
+        if matches!(
+            prog.as_str(),
+            "env" | "cross-env" | "npx" | "pnpx" | "bunx" | "corepack"
+        ) {
+            idx += 1;
+            while idx < words.len() && words[idx].starts_with('-') {
+                let f = words[idx];
+                idx += 1;
+                if f == "--" {
+                    break;
+                }
+            }
+            continue;
+        }
+        if defs::PACKAGE_MANAGERS.contains(&prog.as_str()) {
+            if matches!(words.get(idx + 1).copied(), Some("exec" | "x")) {
+                idx += 2;
+                while idx < words.len() && words[idx].starts_with('-') {
+                    let f = words[idx];
+                    idx += 1;
+                    if f == "--" {
+                        break;
+                    }
+                }
+                continue;
+            }
+            // Shorthand binary invocation via `yarn <tool>` / `pnpm <tool>` when not a script.
+            if let Some(next) = words.get(idx + 1).copied() {
+                if !next.starts_with('-') && !from_scripts.contains_key(next) {
+                    idx += 1;
+                    continue;
+                }
+            }
+            return false;
+        }
+        if matches!(prog.as_str(), "uv" | "poetry" | "pipenv" | "pdm" | "rye")
+            && words.get(idx + 1).copied() == Some("run")
+        {
+            idx += 2;
+            while idx < words.len() && words[idx].starts_with('-') {
+                let f = words[idx];
+                idx += 1;
+                if f == "--" {
+                    break;
+                }
+            }
+            continue;
+        }
+        if prog == "bundle" && words.get(idx + 1).copied() == Some("exec") {
+            idx += 2;
+            continue;
+        }
+        if WELL_KNOWN_TOOLS.contains(&prog.as_str())
+            || matches!(
+                w,
+                "$(CC)"
+                    | "${CC}"
+                    | "$(CXX)"
+                    | "${CXX}"
+                    | "$(GO)"
+                    | "${GO}"
+                    | "$(CARGO)"
+                    | "${CARGO}"
+            )
+        {
+            return true;
+        }
+        let rest = &words[idx + 1..];
+        if matches!(prog.as_str(), "python" | "python3")
+            && rest.windows(2).any(|w| {
+                w[0] == "-m"
+                    && matches!(
+                        w[1],
+                        "pytest"
+                            | "unittest"
+                            | "mypy"
+                            | "ruff"
+                            | "flake8"
+                            | "black"
+                            | "isort"
+                            | "pylint"
+                            | "pyright"
+                            | "bandit"
+                    )
+            })
+        {
+            return true;
+        }
+        if prog == "node" && rest.contains(&"--test") {
+            return true;
+        }
+        if matches!(prog.as_str(), "bun" | "deno")
+            && rest
+                .iter()
+                .copied()
+                .find(|a| !a.starts_with('-'))
+                .is_some_and(|sub| matches!(sub, "test" | "lint" | "check" | "fmt"))
+        {
+            return true;
+        }
+        return false;
+    }
+    false
+}
+
+/// Unwraps shell/runner prefixes (`env`, `cross-env`, `npx`, `pnpx`, `bunx`, `corepack`,
+/// `<pm> exec|x`, `uv|poetry|pipenv|pdm|rye run`, `bundle exec`) and returns the underlying
+/// command token slice.
+fn unwrap_command_runners<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
+    use tamma_core::check_definitions as defs;
+    let words = strip_shell_prefixes(words);
+    let mut idx = 0;
+    while idx < words.len() {
+        let w = words[idx];
+        if w.contains('=') && !w.starts_with('=') && !w.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        let prog = defs::program_name(w);
+        if matches!(
+            prog.as_str(),
+            "env" | "cross-env" | "npx" | "pnpx" | "bunx" | "corepack"
+        ) {
+            idx += 1;
+            while idx < words.len() && words[idx].starts_with('-') {
+                let f = words[idx];
+                idx += 1;
+                if f == "--" {
+                    break;
+                }
+            }
+            continue;
+        }
+        if defs::PACKAGE_MANAGERS.contains(&prog.as_str())
+            && matches!(words.get(idx + 1).copied(), Some("exec" | "x"))
+        {
+            idx += 2;
+            while idx < words.len() && words[idx].starts_with('-') {
+                let f = words[idx];
+                idx += 1;
+                if f == "--" {
+                    break;
+                }
+            }
+            continue;
+        }
+        if matches!(prog.as_str(), "uv" | "poetry" | "pipenv" | "pdm" | "rye")
+            && words.get(idx + 1).copied() == Some("run")
+        {
+            idx += 2;
+            while idx < words.len() && words[idx].starts_with('-') {
+                let f = words[idx];
+                idx += 1;
+                if f == "--" {
+                    break;
+                }
+            }
+            continue;
+        }
+        if prog == "bundle" && words.get(idx + 1).copied() == Some("exec") {
+            idx += 2;
+            continue;
+        }
+        break;
+    }
+    &words[idx..]
+}
+
+/// True when `words` (after unwrapping shell/runner prefixes) invokes a script interpreter
+/// (`node`, `tsx`, `python3`, `bash`, etc.) whose positional file argument is an executable check
+/// script rather than a source file under lint/compilation.
+fn is_script_interpreter_command(words: &[&str]) -> bool {
+    use tamma_core::check_definitions as defs;
+    let unwrapped = unwrap_command_runners(words);
+    let Some(first) = unwrapped.first() else {
+        return false;
+    };
+    let prog = defs::program_name(first.trim_matches(|c| matches!(c, '\'' | '"')));
+    matches!(
+        prog.as_str(),
+        "node"
+            | "tsx"
+            | "ts-node"
+            | "bun"
+            | "deno"
+            | "python"
+            | "python3"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "dash"
+            | "ksh"
+            | "ruby"
+            | "perl"
+            | "php"
+    )
+}
+
+/// True if `path` is an ignore file, snapshot, `.env.example`/template, mock/fixture/testdata/
+/// cypress/test-setup file, `.editorconfig`, or root dotfile/tool config (`.*rc*`, `*.config.*`,
+/// `knip.json`, `.markdownlint*`) that should be pinned when the command is unresolved, imports a
+/// bare package, or is a test runner (not for fully resolved self-contained scripts).
+fn is_test_or_unresolved_aux_path(path: &str) -> bool {
+    let norm = path.trim_start_matches("./").replace('\\', "/");
+    let norm_lower = norm.to_ascii_lowercase();
+    for seg in norm_lower.split('/') {
+        if matches!(
+            seg,
+            "__mocks__"
+                | "__fixtures__"
+                | "__testfixtures__"
+                | "__snapshots__"
+                | "testdata"
+                | "fixtures"
+                | "cypress"
+                | "test-setup"
+                | "test_setup"
+                | "setup-tests"
+                | "setup_tests"
+        ) {
+            return true;
+        }
+    }
+    let is_root = !norm.contains('/');
+    let base = norm.rsplit('/').next().unwrap_or(&norm);
+    let lower = base.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        ".editorconfig"
+            | ".gitignore"
+            | ".eslintignore"
+            | ".prettierignore"
+            | ".stylelintignore"
+            | ".biomeignore"
+            | ".oxlintignore"
+            | ".npmignore"
+            | ".dockerignore"
+            | ".env.example"
+            | ".env.sample"
+            | ".env.template"
+            | "knip.json"
+            | "knip.jsonc"
+    ) || lower.ends_with(".snap")
+        || lower.contains(".cy.")
+        || lower.starts_with(".markdownlint")
+    {
+        return true;
+    }
+    if is_root && ((lower.starts_with('.') && lower.contains("rc")) || lower.contains(".config.")) {
+        return true;
+    }
+    // Limit `.setup.` / `.mock.` basename matching to explicitly test-named files (so app
+    // components like `src/onboarding.setup.tsx` are never over-pinned).
+    let is_test_named = lower.starts_with("test.")
+        || lower.starts_with("test-")
+        || lower.starts_with("test_")
+        || lower.contains(".test.")
+        || lower.contains(".spec.")
+        || lower.contains("_test.")
+        || lower.contains(".cy.");
+    if is_test_named && (lower.contains(".setup.") || lower.contains(".mock.")) {
+        return true;
+    }
+    [
+        "vitest.setup.",
+        "jest.setup.",
+        "setup-tests.",
+        "setup_tests.",
+        "setuptests.",
+        "test-setup.",
+        "test_setup.",
+        "global-setup.",
+        "global_setup.",
+        "globalsetup.",
+        "test-env.",
+        "test_env.",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+/// True if `path` is `package.json`, any dependency lockfile, or a core tool/test/build/runtime
+/// config or runtime `.env` file whose modification can alter what any project check executes.
 fn is_manifest_lockfile_or_config(path: &str) -> bool {
     let norm = path.trim_start_matches("./").replace('\\', "/");
     let norm_lower = norm.to_ascii_lowercase();
@@ -2046,26 +2808,16 @@ fn is_manifest_lockfile_or_config(path: &str) -> bool {
     {
         return true;
     }
-    // Test setup, mocks, fixtures, and snapshots trees can alter test/check behaviour even outside
-    // `scripts/` and `tests/`.
-    for seg in norm_lower.split('/') {
-        if matches!(
-            seg,
-            "__mocks__"
-                | "__fixtures__"
-                | "__snapshots__"
-                | "test-setup"
-                | "test_setup"
-                | "setup-tests"
-                | "setup_tests"
-        ) {
-            return true;
-        }
-    }
     let base = norm.rsplit('/').next().unwrap_or(&norm);
     let lower = base.to_ascii_lowercase();
-    // Env files (`.env`, `.env.test`, `.env.local`, etc.) and ignore files.
-    if lower == ".env" || lower.starts_with(".env.") {
+    // Runtime env files (`.env`, `.env.test`, `.env.local`, etc.), excluding template docs such as
+    // `.env.example` / `.env.sample` / `.env.template` (handled by `is_test_or_unresolved_aux_path`).
+    if (lower == ".env" || lower.starts_with(".env."))
+        && !matches!(
+            lower.as_str(),
+            ".env.example" | ".env.sample" | ".env.template"
+        )
+    {
         return true;
     }
     if matches!(
@@ -2145,21 +2897,14 @@ fn is_manifest_lockfile_or_config(path: &str) -> bool {
             | "gradlew.bat"
             | "mvnw"
             | "mvnw.cmd"
-            // Linter / bundler / TS / Git / ignore configs
+            // Linter / bundler / TS / Git configs
             | "biome.json"
             | "biome.jsonc"
             | "turbo.json"
+            | "turbo.jsonc"
             | "nx.json"
             | "lerna.json"
             | ".swcrc"
-            | ".eslintignore"
-            | ".prettierignore"
-            | ".stylelintignore"
-            | ".biomeignore"
-            | ".oxlintignore"
-            | ".gitignore"
-            | ".npmignore"
-            | ".dockerignore"
             | ".eslintrc"
             | ".prettierrc"
             | ".babelrc"
@@ -2173,24 +2918,10 @@ fn is_manifest_lockfile_or_config(path: &str) -> bool {
         return true;
     }
     lower.ends_with(".mk")
-        || lower.contains(".setup.")
-        || lower.contains(".mock.")
         || [
             "vitest.config.",
             "vitest.workspace.",
-            "vitest.setup.",
             "jest.config.",
-            "jest.setup.",
-            "setup-tests.",
-            "setup_tests.",
-            "setuptests.",
-            "test-setup.",
-            "test_setup.",
-            "global-setup.",
-            "global_setup.",
-            "globalsetup.",
-            "test-env.",
-            "test_env.",
             "eslint.config.",
             ".eslintrc.",
             "prettier.config.",
@@ -2242,6 +2973,10 @@ fn is_script_or_test_path(path: &str) -> bool {
                 | "__tests__"
                 | "__mocks__"
                 | "__fixtures__"
+                | "__testfixtures__"
+                | "testdata"
+                | "fixtures"
+                | "cypress"
                 | "spec"
                 | "specs"
                 | "e2e"
@@ -2261,11 +2996,30 @@ fn is_script_or_test_path(path: &str) -> bool {
         .to_ascii_lowercase();
     base.contains(".test.")
         || base.contains(".spec.")
+        || base.contains(".cy.")
         || base.contains("_test.")
         || base.starts_with("test_")
         || base.ends_with(".sh")
         || base.ends_with(".bash")
         || base.ends_with(".zsh")
+}
+
+/// True when `path` is an ordinary application source file under `src/` (or `*/src/`) and NOT a
+/// test, script, config, or aux file.
+///
+/// Fail-closed by design: the broad fallback (`unresolved_script_io`) treats ONLY `src/` (and
+/// `*/src/`) as safe to carry forward. Non-`src/` files (e.g. `data/allow.json`, `lib/rules.js`,
+/// custom top-level directories) always re-prompt when a check script or unknown command has
+/// unresolved runtime I/O, spawns, or alias indirection, while ordinary `src/app.ts` edits carry
+/// forward.
+fn is_ordinary_src_path(path: &str) -> bool {
+    let norm = path.trim_start_matches("./").replace('\\', "/");
+    let norm_lower = norm.to_ascii_lowercase();
+    let in_src = norm_lower.starts_with("src/") || norm_lower.contains("/src/");
+    in_src
+        && !is_manifest_lockfile_or_config(path)
+        && !is_test_or_unresolved_aux_path(path)
+        && !is_script_or_test_path(path)
 }
 
 /// True if `rel_path` or any of its parent path components under `root` is a symlink.
@@ -2365,7 +3119,7 @@ fn resolve_script_token(
     if tree.contains_key(&normalized) {
         return Some(normalized);
     }
-    for ext in [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".sh"] {
+    for ext in [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".sh", ".py"] {
         let candidate = format!("{normalized}{ext}");
         if tree.contains_key(&candidate) {
             return Some(candidate);
@@ -2398,13 +3152,39 @@ fn is_shell_like(path: &str, content: &str) -> bool {
         })
 }
 
+fn is_python_like(path: &str, content: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".py")
+        || lower.ends_with(".pyw")
+        || content
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("#!") && l.contains("python"))
+}
+
+fn is_runtime_io_or_spawn_module(spec: &str) -> bool {
+    let bare = spec.strip_prefix("node:").unwrap_or(spec);
+    matches!(
+        bare,
+        "fs" | "fs/promises" | "child_process" | "vm" | "module" | "worker_threads"
+    )
+}
+
 /// Extracts static import/require specifiers from JS/TS source and reports whether any dynamic
 /// or unresolvable import syntax (`import(expr)`, `require(expr)`, `createRequire`), runtime
-/// file reads (`readFileSync`, `readFile`, `openSync`, `createReadStream`, `Bun.file`,
-/// `Deno.readTextFile`, etc.), or subprocess spawns/dynamic execution (`child_process`, `spawn`,
-/// `execSync`, `execFile`, `fork`, `Bun.spawn`, `Deno.Command`, `eval`, `new Function`, `vm.`)
-/// was seen.
+/// file reads (direct or aliased, e.g. `import { readFile as rf } from 'node:fs/promises'; rf(...)`),
+/// or subprocess spawns/dynamic execution (`child_process`, `spawn`, `execSync`, `execFile`,
+/// `fork`, `Bun.spawn`, `Deno.Command`, `eval`, `new Function`, `vm.`) was seen.
+#[cfg(test)]
 fn extract_js_imports(source: &str) -> (Vec<String>, bool) {
+    let (specs, _, unresolved) = extract_js_imports_and_reads(source);
+    (specs, unresolved)
+}
+
+/// Like [`extract_js_imports`], and also returns literal repo-relative file paths passed as the
+/// first argument to direct or aliased runtime read calls (`fs.readFileSync('src/lint-rules.json')`,
+/// `import { readFile as rf } ...; rf('src/lint-rules.json')`) so those files are pinned directly.
+fn extract_js_imports_and_reads(source: &str) -> (Vec<String>, Vec<String>, bool) {
     static STATIC_FROM_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"(?m)\b(?:import|export)\s+[\s\S]{0,400}?\bfrom\s*['"]([^'"\n]+)['"]"#)
             .expect("regex compiles")
@@ -2422,11 +3202,64 @@ fn extract_js_imports(source: &str) -> (Vec<String>, bool) {
     static RUNTIME_IO_OR_SPAWN_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
         || {
             regex::Regex::new(
-                r#"(?:\b(?:readFileSync|readFile|openSync|createReadStream|execSync|execFileSync|execFile|spawnSync|spawn|fork|eval)\s*\(|\bnew\s+Function\s*\(|\b(?:child_process|node:child_process)\b|\b(?:Bun\.(?:file|spawn)|Deno\.(?:readTextFile|readFile|Command)|vm\.runIn))"#,
+                r#"(?:\b(?:readFileSync|readFile|openSync|createReadStream|execSync|execFileSync|execFile|spawnSync|spawn|fork|eval)\s*(?:\(|\bas\s+\w+|:\s*\w+)|=\s*(?:[\w$]+\.)*(?:readFileSync|readFile|openSync|createReadStream|execSync|execFileSync|execFile|spawnSync|spawn|fork)\b|\bnew\s+Function\s*\(|\b(?:child_process|node:child_process)\b|\b(?:Bun\.(?:file|spawn)|Deno\.(?:readTextFile|readFile|Command)|vm\.runIn))"#,
             )
             .expect("regex compiles")
         },
     );
+    static IMPORT_READ_ALIAS_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
+        || {
+            regex::Regex::new(
+                r#"\b(?:readFileSync|readFile|openSync|createReadStream)\s+as\s+([A-Za-z_$][\w$]*)"#,
+            )
+            .expect("regex compiles")
+        },
+    );
+    static DESTRUCTURE_READ_ALIAS_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r#"\b(?:readFileSync|readFile|openSync|createReadStream)\s*:\s*([A-Za-z_$][\w$]*)"#,
+            )
+            .expect("regex compiles")
+        });
+    static ASSIGN_READ_ALIAS_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
+        || {
+            regex::Regex::new(
+                r#"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:[\w$]+\.)*(?:readFileSync|readFile|openSync|createReadStream)\b"#,
+            )
+            .expect("regex compiles")
+        },
+    );
+    static DIRECT_READ_CALL_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r#"\b([A-Za-z_$][\w$]*)\s*\(\s*(?:'([^'\n]+)'|"([^"\n]+)"|`([^`\n$]+)`)"#,
+            )
+            .expect("regex compiles")
+        });
+    static NEW_URL_IMPORT_META_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
+        || {
+            regex::Regex::new(
+                r#"\bnew\s+URL\s*\(\s*(?:'([^'\n]+)'|"([^"\n]+)"|`([^`\n$]+)`)\s*,\s*import\.meta\.url\s*\)"#,
+            )
+            .expect("regex compiles")
+        },
+    );
+    static JS_PATH_JOIN_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"\b(?:path\.)?(?:join|resolve)\s*\(\s*(?:__dirname|import\.meta\.dirname)\s*,([^)\n]+)\)"#,
+        )
+        .expect("regex compiles")
+    });
+    static JS_SPAWN_CALL_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"\b(?:execSync|execFileSync|execFile|spawnSync|spawn|fork)\s*\(([^)\n]+)\)"#,
+        )
+        .expect("regex compiles")
+    });
+    static QUOTED_LITERAL_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?:'([^'\n]+)'|"([^"\n]+)"|`([^`\n$]+)`)"#).expect("regex compiles")
+    });
 
     // Drop pure line comments (`// ...`) so commented-out examples don't confuse extraction.
     let stripped: String = source
@@ -2447,10 +3280,18 @@ fn extract_js_imports(source: &str) -> (Vec<String>, bool) {
         CREATE_REQUIRE_RE.is_match(&stripped) || RUNTIME_IO_OR_SPAWN_RE.is_match(&stripped);
 
     for cap in STATIC_FROM_RE.captures_iter(&stripped) {
-        specs.push(cap[1].to_owned());
+        let spec = cap[1].to_owned();
+        if is_runtime_io_or_spawn_module(&spec) {
+            unresolved = true;
+        }
+        specs.push(spec);
     }
     for cap in SIDE_EFFECT_IMPORT_RE.captures_iter(&stripped) {
-        specs.push(cap[1].to_owned());
+        let spec = cap[1].to_owned();
+        if is_runtime_io_or_spawn_module(&spec) {
+            unresolved = true;
+        }
+        specs.push(spec);
     }
     for cap in CALL_IMPORT_RE.captures_iter(&stripped) {
         let arg = cap[1].trim();
@@ -2463,91 +3304,1804 @@ fn extract_js_imports(source: &str) -> (Vec<String>, bool) {
             .and_then(|s| s.strip_suffix('"'))
             .filter(|s| !s.contains('"'));
         if let Some(lit) = single.or(double) {
+            if is_runtime_io_or_spawn_module(lit) {
+                unresolved = true;
+            }
             specs.push(lit.to_owned());
         } else {
             unresolved = true;
         }
     }
-    (specs, unresolved)
+
+    let mut read_fns: std::collections::HashSet<&str> = [
+        "readFileSync",
+        "readFile",
+        "openSync",
+        "createReadStream",
+        "readTextFile",
+    ]
+    .into_iter()
+    .collect();
+    for cap in IMPORT_READ_ALIAS_RE.captures_iter(&stripped) {
+        if let Some(m) = cap.get(1) {
+            read_fns.insert(m.as_str());
+            unresolved = true;
+        }
+    }
+    for cap in DESTRUCTURE_READ_ALIAS_RE.captures_iter(&stripped) {
+        if let Some(m) = cap.get(1) {
+            read_fns.insert(m.as_str());
+            unresolved = true;
+        }
+    }
+    for cap in ASSIGN_READ_ALIAS_RE.captures_iter(&stripped) {
+        if let Some(m) = cap.get(1) {
+            read_fns.insert(m.as_str());
+            unresolved = true;
+        }
+    }
+
+    let mut literal_reads = Vec::new();
+    for cap in DIRECT_READ_CALL_RE.captures_iter(&stripped) {
+        if read_fns.contains(&cap[1]) {
+            if let Some(m) = cap.get(2).or_else(|| cap.get(3)).or_else(|| cap.get(4)) {
+                literal_reads.push(m.as_str().to_owned());
+            }
+        }
+    }
+    for cap in NEW_URL_IMPORT_META_RE.captures_iter(&stripped) {
+        if let Some(m) = cap.get(1).or_else(|| cap.get(2)).or_else(|| cap.get(3)) {
+            literal_reads.push(m.as_str().to_owned());
+        }
+    }
+    for cap in JS_PATH_JOIN_RE.captures_iter(&stripped) {
+        let parts: Vec<&str> = QUOTED_LITERAL_RE
+            .captures_iter(&cap[1])
+            .filter_map(|c| c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)))
+            .map(|m| m.as_str())
+            .collect();
+        if !parts.is_empty() {
+            literal_reads.push(parts.join("/"));
+        }
+    }
+    for cap in JS_SPAWN_CALL_RE.captures_iter(&stripped) {
+        for lit_cap in QUOTED_LITERAL_RE.captures_iter(&cap[1]) {
+            if let Some(m) = lit_cap
+                .get(1)
+                .or_else(|| lit_cap.get(2))
+                .or_else(|| lit_cap.get(3))
+            {
+                for tok in m.as_str().split_whitespace() {
+                    if tok.contains('/') || tok.contains('.') {
+                        literal_reads.push(tok.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    (specs, literal_reads, unresolved)
 }
 
-/// Extracts `source`/`.` and direct local script invocations from a shell script, marking
-/// `unresolved = true` on dynamic expansions (`$`, backticks, `$(`, globs) or unresolved paths.
-fn extract_shell_refs(
+/// Pure Python standard-library top-level modules that do not execute repo-local code on import
+/// (modules with runtime I/O/spawn/dynamic-import semantics like `os`, `subprocess`, `importlib`,
+/// `runpy`, `pathlib`, `shutil`, `glob`, `asyncio`, `multiprocessing` are NOT treated as safe).
+fn is_pure_python_stdlib_module(top: &str) -> bool {
+    matches!(
+        top,
+        "__future__"
+            | "abc"
+            | "argparse"
+            | "array"
+            | "ast"
+            | "atexit"
+            | "base64"
+            | "bisect"
+            | "builtins"
+            | "calendar"
+            | "cmath"
+            | "codecs"
+            | "collections"
+            | "colorsys"
+            | "concurrent"
+            | "configparser"
+            | "contextlib"
+            | "copy"
+            | "csv"
+            | "dataclasses"
+            | "datetime"
+            | "decimal"
+            | "difflib"
+            | "email"
+            | "enum"
+            | "errno"
+            | "fnmatch"
+            | "fractions"
+            | "functools"
+            | "gc"
+            | "gzip"
+            | "hashlib"
+            | "heapq"
+            | "hmac"
+            | "html"
+            | "http"
+            | "inspect"
+            | "io"
+            | "ipaddress"
+            | "itertools"
+            | "json"
+            | "keyword"
+            | "logging"
+            | "math"
+            | "numbers"
+            | "operator"
+            | "os"
+            | "platform"
+            | "pprint"
+            | "queue"
+            | "random"
+            | "re"
+            | "secrets"
+            | "shlex"
+            | "signal"
+            | "socket"
+            | "ssl"
+            | "stat"
+            | "statistics"
+            | "string"
+            | "struct"
+            | "sys"
+            | "tarfile"
+            | "tempfile"
+            | "textwrap"
+            | "threading"
+            | "time"
+            | "timeit"
+            | "tomllib"
+            | "traceback"
+            | "types"
+            | "typing"
+            | "unicodedata"
+            | "unittest"
+            | "urllib"
+            | "uuid"
+            | "warnings"
+            | "weakref"
+            | "xml"
+            | "zipfile"
+            | "zlib"
+    )
+}
+
+/// Resolves local Python module imports (`import lib.helpers`, `from lib.helpers import run`,
+/// `from . import sibling`, `from ..shared.rules import check`) against `tree`, resolving the
+/// script's own directory before the repo root (matching `sys.path[0]`) and pinning any enclosing
+/// package `__init__.py` files. Also returns literal repo-relative file paths read via `open(...)`,
+/// `Path(...)` (including `from pathlib import Path as P`), `os.path.join(...)`, or spawned via
+/// `system`/`popen`/`subprocess`/`create_subprocess_*`/`posix_spawn*`. Marks `unresolved = true`
+/// on dynamic imports, `sys.path` mutations, runtime I/O/spawns, or unfound non-stdlib imports.
+fn extract_python_imports(
     file: &str,
     source: &str,
     tree: &std::collections::BTreeMap<String, String>,
-) -> (Vec<String>, bool) {
+) -> (Vec<String>, Vec<String>, bool) {
+    static PY_IMPORT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"^\s*import\s+(.+)$"#).expect("regex compiles")
+    });
+    static PY_FROM_IMPORT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"^\s*from\s+(\.+[A-Za-z0-9_.]*|[A-Za-z_][A-Za-z0-9_.]*)\s+import\s+(.+)$"#,
+        )
+        .expect("regex compiles")
+    });
+    static PY_RUNTIME_IO_OR_SPAWN_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
+        || {
+            regex::Regex::new(
+                r#"(?:\b(?:open|exec|eval|compile|__import__|system|popen|create_subprocess_(?:exec|shell)|posix_spawn\w*)\s*\(|\b(?:subprocess|importlib|runpy|shutil|glob|pathlib|asyncio|multiprocessing)\b|\bos\.(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*|open)\b|\bsys\.path\b|\bfrom\s+sys\s+import\b.*\bpath\b|\bfrom\s+os\s+import\b.*\b(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*|open)\b|\bPath\s*\(|\.(?:read_text|read_bytes|open)\s*\()"#,
+            )
+            .expect("regex compiles")
+        },
+    );
+    static PY_PATH_ALIAS_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?:\b(?:Path|PurePath|PosixPath|WindowsPath|open)\s+as\s+([A-Za-z_]\w*)|\b([A-Za-z_]\w*)\s*=\s*(?:pathlib\.)?(?:Path|open)\b)"#,
+        )
+        .expect("regex compiles")
+    });
+    static PY_LITERAL_READ_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"\b([A-Za-z_]\w*)\s*\(\s*(?:'([^'\n]+)'|"([^"\n]+)")"#)
+            .expect("regex compiles")
+    });
+    static PY_PATH_JOIN_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"\b(?:os\.path\.|path\.)?join\s*\(([^)\n]+)\)"#)
+            .expect("regex compiles")
+    });
+    static PY_SPAWN_CALL_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"\b(?:system|popen|create_subprocess_(?:exec|shell)|posix_spawn\w*|Popen|call|check_call|check_output|run)\s*\(([^)\n]+)\)"#,
+        )
+        .expect("regex compiles")
+    });
+    static PY_QUOTED_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?:'([^'\n]+)'|"([^"\n]+)")"#).expect("regex compiles")
+    });
+
+    let resolve_py_dotted = |base_dir: &str, dotted: &str, out: &mut Vec<String>| -> bool {
+        let parts: Vec<&str> = dotted.split('.').filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() {
+            return false;
+        }
+        let mut found_any = false;
+        // Pin enclosing package `__init__.py` files that Python executes when importing `a.b`.
+        for k in 1..parts.len() {
+            let init_rel = format!("{}/__init__.py", parts[..k].join("/"));
+            if let Some(norm) = normalize_repo_rel(base_dir, &init_rel) {
+                if tree.contains_key(&norm) {
+                    out.push(norm);
+                }
+            }
+        }
+        let joined = parts.join("/");
+        for candidate_rel in [format!("{joined}.py"), format!("{joined}/__init__.py")] {
+            if let Some(norm) = normalize_repo_rel(base_dir, &candidate_rel) {
+                if tree.contains_key(&norm) {
+                    out.push(norm);
+                    found_any = true;
+                }
+            }
+        }
+        found_any
+    };
+
+    let parent = file.rsplit_once('/').map_or("", |(d, _)| d);
+    let mut resolved = Vec::new();
+    let mut literal_reads = Vec::new();
+    let mut unresolved = false;
+    let mut read_fns: std::collections::HashSet<String> =
+        ["open", "Path", "PurePath", "PosixPath", "WindowsPath"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+    for raw_line in source.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if PY_RUNTIME_IO_OR_SPAWN_RE.is_match(line) {
+            unresolved = true;
+        }
+        for cap in PY_PATH_ALIAS_RE.captures_iter(line) {
+            if let Some(m) = cap.get(1).or_else(|| cap.get(2)) {
+                read_fns.insert(m.as_str().to_owned());
+                unresolved = true;
+            }
+        }
+        for cap in PY_LITERAL_READ_RE.captures_iter(line) {
+            if read_fns.contains(&cap[1]) {
+                if let Some(m) = cap.get(2).or_else(|| cap.get(3)) {
+                    literal_reads.push(m.as_str().to_owned());
+                }
+            }
+        }
+        for cap in PY_PATH_JOIN_RE.captures_iter(line) {
+            let parts: Vec<&str> = PY_QUOTED_RE
+                .captures_iter(&cap[1])
+                .filter_map(|c| c.get(1).or_else(|| c.get(2)))
+                .map(|m| m.as_str())
+                .collect();
+            if !parts.is_empty() {
+                literal_reads.push(parts.join("/"));
+            }
+        }
+        for cap in PY_SPAWN_CALL_RE.captures_iter(line) {
+            for q in PY_QUOTED_RE.captures_iter(&cap[1]) {
+                if let Some(m) = q.get(1).or_else(|| q.get(2)) {
+                    for tok in m.as_str().split_whitespace() {
+                        if tok.contains('/') || tok.contains('.') {
+                            literal_reads.push(tok.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(cap) = PY_IMPORT_RE.captures(line) {
+            for item in cap[1].split(',') {
+                let mod_name = item.split_whitespace().next().unwrap_or("").trim();
+                if mod_name.is_empty() {
+                    continue;
+                }
+                // Check the script's own folder (`sys.path[0]`) BEFORE the repo root, and also
+                // check the repo root when the module exists there.
+                let found_in_parent =
+                    !parent.is_empty() && resolve_py_dotted(parent, mod_name, &mut resolved);
+                let found_in_root = resolve_py_dotted("", mod_name, &mut resolved);
+                if !found_in_parent && !found_in_root {
+                    let top = mod_name.split('.').next().unwrap_or(mod_name);
+                    if !is_pure_python_stdlib_module(top) {
+                        unresolved = true;
+                    }
+                }
+            }
+        } else if let Some(cap) = PY_FROM_IMPORT_RE.captures(line) {
+            let mod_spec = cap[1].trim();
+            let imported_clause = cap[2].trim().trim_matches(|c| matches!(c, '(' | ')'));
+            let dots = mod_spec.bytes().take_while(|&b| b == b'.').count();
+            let rest_mod = &mod_spec[dots..];
+
+            let mut search_bases: Vec<String> = Vec::new();
+            if dots == 0 {
+                // Script's own directory (`sys.path[0]`) takes precedence over repo root.
+                if !parent.is_empty() {
+                    search_bases.push(parent.to_owned());
+                }
+                search_bases.push(String::new());
+            } else {
+                // Relative import inside a package executes `parent/__init__.py` (and any parent
+                // package `__init__.py` traversed by `dots`).
+                let parent_parts: Vec<&str> = parent.split('/').filter(|s| !s.is_empty()).collect();
+                for step in 0..dots {
+                    if let Some(len) = parent_parts.len().checked_sub(step) {
+                        if len > 0 {
+                            let init_path =
+                                format!("{}/__init__.py", parent_parts[..len].join("/"));
+                            if tree.contains_key(&init_path) {
+                                resolved.push(init_path);
+                            }
+                        }
+                    }
+                }
+                let ups = "../".repeat(dots.saturating_sub(1));
+                let target_base = if ups.is_empty() {
+                    Some(parent.to_owned())
+                } else {
+                    normalize_repo_rel(parent, &ups).or_else(|| {
+                        let depth = parent.split('/').filter(|s| !s.is_empty()).count();
+                        (dots - 1 == depth).then(String::new)
+                    })
+                };
+                if let Some(b) = target_base {
+                    search_bases.push(b);
+                } else {
+                    unresolved = true;
+                    continue;
+                }
+            }
+
+            let mut matched = false;
+            for base in &search_bases {
+                if !rest_mod.is_empty() && resolve_py_dotted(base, rest_mod, &mut resolved) {
+                    matched = true;
+                }
+                for sym_raw in imported_clause.split(',') {
+                    let sym = sym_raw
+                        .trim()
+                        .trim_matches(|c| matches!(c, '(' | ')'))
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("");
+                    if sym.is_empty() || sym == "*" || sym == "\\" {
+                        continue;
+                    }
+                    let full = if rest_mod.is_empty() {
+                        sym.to_owned()
+                    } else {
+                        format!("{rest_mod}.{sym}")
+                    };
+                    if resolve_py_dotted(base, &full, &mut resolved) {
+                        matched = true;
+                    }
+                }
+            }
+            if !matched {
+                if dots >= 1 {
+                    unresolved = true;
+                } else {
+                    let top = rest_mod.split('.').next().unwrap_or(rest_mod);
+                    if !is_pure_python_stdlib_module(top) {
+                        unresolved = true;
+                    }
+                }
+            }
+        }
+    }
+
+    (resolved, literal_reads, unresolved)
+}
+
+struct ShellRefs {
+    resolved_files: Vec<String>,
+    pinned_dirs: Vec<String>,
+    extra_commands: Vec<String>,
+    invokes_test_runner: bool,
+    unresolved: bool,
+    /// True when the shell script runs an unknown command, shell redirection/subshell, or
+    /// unresolvable local script (triggers the broad non-`src/` fallback). False for shell
+    /// wrappers that only invoke safe builtins and well-known lint/test tools (`npx eslint .`,
+    /// `npx vitest run`).
+    unresolved_io: bool,
+}
+
+const SAFE_SHELL_BUILTINS: &[&str] = &[
+    "set", "echo", "printf", "cd", "pwd", "exit", "return", "export", "unset", "local", "readonly",
+    "shift", "test", "[", "[[", "true", "false", ":", "if", "then", "else", "elif", "fi", "for",
+    "in", "do", "done", "while", "until", "case", "esac", "{", "}", "(", ")", "!", "read", "trap",
+    "umask", "wait", "break", "continue", "source", ".", "mkdir",
+];
+
+/// True when `dir_prefix` (which must end with `'/'`) has at least one tracked file under it in
+/// `tree`.
+fn is_dir_in_tree(dir_prefix: &str, tree: &std::collections::BTreeMap<String, String>) -> bool {
+    tree.range(dir_prefix.to_owned()..)
+        .next()
+        .is_some_and(|(k, _)| k.starts_with(dir_prefix))
+}
+
+/// Scans command arguments (after `words[0]`) for directory paths and glob patterns that name a
+/// tracked directory in `tree`, adding `"<dir>/"` prefixes to `pinned_dirs`.
+///
+/// - For well-known check tools (`pin_plain_dirs == false`), plain positional directory arguments
+///   (such as `eslint lib`, `vitest run lib`, `go test ./internal/calc`, `ruff check app`,
+///   `pytest app`) are NOT pinned; only directories/files after rule/config/plugin flags
+///   (`--rulesdir`, `--config`, `--plugin`, `-c`, etc.) and glob pre-wildcard prefixes (e.g.
+///   `mocha 'checks2/**/*.js'`) are pinned.
+/// - Values following non-path option flags (`-p`, `--package`, `-t`, `--target`, `--filter`,
+///   `-k`, `-m`, `--bin`, `-o`, etc.) are never treated as directory or file paths.
+/// - Ordinary `src` / `*/src` directories are skipped unless preceded by a rule/plugin/config
+///   flag. File paths attached to `--flag=<path>` are also collected into `extra_files`.
+fn collect_dir_and_glob_args(
+    words: &[&str],
+    base_dir: &str,
+    tree: &std::collections::BTreeMap<String, String>,
+    pinned_dirs: &mut std::collections::BTreeSet<String>,
+    extra_files: &mut Vec<String>,
+    pin_plain_dirs: bool,
+) {
+    if words.len() <= 1 {
+        return;
+    }
+    let is_rule_or_config_flag = |flag: &str| {
+        matches!(
+            flag,
+            "--rulesdir"
+                | "--rules-dir"
+                | "--plugin"
+                | "--plugins"
+                | "--config"
+                | "-c"
+                | "--setup"
+                | "--require"
+                | "-r"
+                | "--preset"
+                | "--resolve-plugins-relative-to"
+        )
+    };
+    let is_non_path_value_flag = |flag: &str| {
+        matches!(
+            flag,
+            "-p" | "--package"
+                | "--packages"
+                | "-t"
+                | "--target"
+                | "--targets"
+                | "--test"
+                | "-k"
+                | "--filter"
+                | "-m"
+                | "--module"
+                | "--bin"
+                | "--example"
+                | "--bench"
+                | "--features"
+                | "--exclude"
+                | "--workspace"
+                | "--env"
+                | "--reporter"
+                | "--format"
+                | "--output-format"
+                | "-o"
+        )
+    };
+    let mut handle_arg = |raw_val: &str, allow_src: bool, word_idx: usize| {
+        let cleaned = raw_val.trim_matches(|c| matches!(c, '\'' | '"'));
+        if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+            return;
+        }
+        // Check for glob patterns (e.g. `checks2/**/*.js`, `checks2/test-*.js`) and pin the
+        // pre-wildcard directory prefix.
+        if let Some(glob_pos) = cleaned.find(['*', '?', '[', '{']) {
+            let before = &cleaned[..glob_pos];
+            let dir_part = if before.ends_with('/') {
+                before.trim_end_matches('/')
+            } else if let Some((d, _)) = before.rsplit_once('/') {
+                d
+            } else {
+                ""
+            };
+            if dir_part.is_empty() || dir_part == "." {
+                return;
+            }
+            let norm =
+                normalize_repo_rel(base_dir, dir_part).or_else(|| normalize_repo_rel("", dir_part));
+            if let Some(norm) = norm {
+                let lower = norm.to_ascii_lowercase();
+                if !allow_src && (lower == "src" || lower.ends_with("/src")) {
+                    return;
+                }
+                let prefix = format!("{norm}/");
+                if is_dir_in_tree(&prefix, tree) {
+                    pinned_dirs.insert(prefix);
+                }
+            }
+            return;
+        }
+        // Avoid treating runner subcommands (e.g. `vitest run`, `cargo test`) as directory names.
+        if !allow_src
+            && word_idx == 1
+            && matches!(
+                cleaned,
+                "run" | "test" | "check" | "lint" | "exec" | "x" | "fmt" | "clippy" | "vet"
+            )
+        {
+            return;
+        }
+        if allow_src {
+            if let Some(found) = resolve_script_token(cleaned, base_dir, tree)
+                .or_else(|| resolve_script_token(cleaned, "", tree))
+            {
+                extra_files.push(found);
+            }
+        }
+        if !pin_plain_dirs && !allow_src {
+            return;
+        }
+        let trimmed = cleaned.trim_end_matches('/');
+        if trimmed.is_empty() || trimmed == "." {
+            return;
+        }
+        let norm = normalize_repo_rel(base_dir, trimmed)
+            .filter(|n| is_dir_in_tree(&format!("{n}/"), tree))
+            .or_else(|| {
+                normalize_repo_rel("", trimmed).filter(|n| is_dir_in_tree(&format!("{n}/"), tree))
+            });
+        if let Some(norm) = norm {
+            let lower = norm.to_ascii_lowercase();
+            if !allow_src && (lower == "src" || lower.ends_with("/src")) {
+                return;
+            }
+            pinned_dirs.insert(format!("{norm}/"));
+        }
+    };
+
+    let mut prev_flag: Option<&str> = None;
+    for (offset, raw) in words[1..].iter().enumerate() {
+        let word_idx = offset + 1;
+        let word = raw.trim_matches(|c| matches!(c, '\'' | '"'));
+        if word.starts_with('-') {
+            if let Some((flag, val)) = word.split_once('=') {
+                if !is_non_path_value_flag(flag) {
+                    handle_arg(val, is_rule_or_config_flag(flag), word_idx);
+                }
+                prev_flag = None;
+            } else {
+                prev_flag = Some(word);
+            }
+            continue;
+        }
+        if prev_flag.is_some_and(is_non_path_value_flag) {
+            prev_flag = None;
+            continue;
+        }
+        let allow_src = prev_flag.is_some_and(is_rule_or_config_flag);
+        prev_flag = None;
+        handle_arg(raw, allow_src, word_idx);
+    }
+}
+
+/// Extracts `source`/`.` and direct local script invocations from a shell script, expands
+/// `npm|pnpm|yarn|bun run <script>` via `from_scripts`, checks `is_test_runner_command` and
+/// `is_well_known_check_tool` per command segment (after stripping leading shell keywords such as
+/// `if`/`then`/`do`/`else`/`elif`/`while`/`until`/`!`/`{`/`time`/`command`), and distinguishes:
+/// - `unresolved` (well-known check tools like `npx eslint .` or `npx vitest run` -> aux pins +
+///   tool config tracing, without blocking unrelated `README.md` or `lib/` edits);
+/// - `unresolved_io` (unknown commands, shell redirections/subshells `<`/`$(`/backticks, or
+///   unresolvable local scripts -> broad non-`src/` fallback).
+fn extract_shell_refs_with_scripts(
+    file: &str,
+    source: &str,
+    tree: &std::collections::BTreeMap<String, String>,
+    from_scripts: &std::collections::BTreeMap<String, String>,
+) -> ShellRefs {
+    use tamma_core::check_definitions as defs;
     static SOURCE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"(?:^|[;&|]\s*)(?:source|\.)\s+([^\s;|&]+)"#).expect("regex compiles")
     });
     static EXEC_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r#"(?:^|[;&|\s])(?:sh|bash|zsh|node|bun|deno|tsx|ts-node)\s+(?:-[^\s]+\s+)*([^\s;|&]+)"#,
+            r#"(?:^|[;&|\s])(?:sh|bash|zsh|node|bun|deno|tsx|ts-node|python|python3)\s+(?:-[^\s]+\s+)*([^\s;|&]+)"#,
         )
         .expect("regex compiles")
     });
     static LOCAL_EXEC_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"(?:^|[;&|\s])(\./[^\s;|&'"]+)"#).expect("regex compiles")
     });
-    static SHELL_RUNTIME_IO_OR_SPAWN_RE: std::sync::LazyLock<regex::Regex> =
+    static SHELL_SUBSHELL_OR_REDIR_RE: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| {
-            regex::Regex::new(
-                r#"(?:(?:^|[;&|\s])(?:cat|jq|awk|sed|python|python3|ruby|perl|go|cargo|make|xargs|eval|exec|env)\s|<\s*[^\s<]|\$\(|`)"#,
-            )
-            .expect("regex compiles")
+            regex::Regex::new(r#"(?:<\s*[^\s<]|\$\(|`)"#).expect("regex compiles")
         });
 
     let parent = file.rsplit_once('/').map_or("", |(d, _)| d);
-    let mut resolved = Vec::new();
+    let mut resolved_files = Vec::new();
+    let mut pinned_dirs_set = std::collections::BTreeSet::new();
+    let mut extra_commands = Vec::new();
+    let mut invokes_test_runner = false;
     let mut unresolved = false;
+    let mut unresolved_io = false;
 
     for raw_line in source.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if SHELL_RUNTIME_IO_OR_SPAWN_RE.is_match(line) {
+        if SHELL_SUBSHELL_OR_REDIR_RE.is_match(line) {
             unresolved = true;
+            unresolved_io = true;
         }
-        let mut handle_target = |tok: &str| {
-            let cleaned = tok.trim_matches(|c| matches!(c, '\'' | '"'));
-            if cleaned.contains('$')
-                || cleaned.contains('`')
-                || cleaned.contains('*')
-                || cleaned.contains('?')
-            {
-                unresolved = true;
-                return;
+        for seg in line.split(['&', '|', ';']) {
+            let seg = seg.trim();
+            if seg.is_empty() || seg.starts_with('#') {
+                continue;
             }
-            if let Some(found) = resolve_script_token(cleaned, "", tree)
-                .or_else(|| resolve_script_token(cleaned, parent, tree))
-            {
-                resolved.push(found);
-            } else {
-                unresolved = true;
+            let raw_words: Vec<&str> = seg.split_whitespace().collect();
+            let mut words = strip_shell_prefixes(&raw_words);
+            while matches!(words.last().copied(), Some(")" | "}")) {
+                words = &words[..words.len() - 1];
             }
-        };
-        for cap in SOURCE_RE.captures_iter(line) {
-            handle_target(&cap[1]);
-        }
-        for cap in EXEC_RE.captures_iter(line) {
-            handle_target(&cap[1]);
-        }
-        for cap in LOCAL_EXEC_RE.captures_iter(line) {
-            handle_target(&cap[1]);
+            if words.is_empty() {
+                continue;
+            }
+            let owned_words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+            if is_test_runner_command(&owned_words, from_scripts) {
+                invokes_test_runner = true;
+            }
+
+            let cmd_word = words[0].trim_matches(|c| matches!(c, '\'' | '"'));
+            let cmd_prog = defs::program_name(cmd_word);
+
+            // Expand `npm|pnpm|yarn|bun run <script>` (or `test`/`t`/shorthand) via `from_scripts`.
+            // Leave `exec`/`x` to fall through to binary / well-known check tool handling.
+            if defs::PACKAGE_MANAGERS.contains(&cmd_prog.as_str()) {
+                let tail = &words[1..];
+                if !matches!(tail.first().copied(), Some("exec" | "x")) {
+                    let script_name = match tail.first().copied() {
+                        Some("run" | "run-script") => tail.get(1).copied(),
+                        Some("test" | "t") => Some("test"),
+                        Some(other) if !other.starts_with('-') => Some(other),
+                        _ => None,
+                    };
+                    if let Some(name) = script_name {
+                        let clean = name.trim_matches(|c| matches!(c, '\'' | '"'));
+                        if from_scripts.contains_key(clean) {
+                            for k in [
+                                format!("pre{clean}"),
+                                clean.to_owned(),
+                                format!("post{clean}"),
+                            ] {
+                                if let Some(body) = from_scripts.get(&k) {
+                                    extra_commands.push(body.clone());
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Delegate `make`/`gmake`/`just` to `command_queue` so recipe targets are parsed.
+            if matches!(cmd_prog.as_str(), "make" | "gmake" | "just") {
+                extra_commands.push(words.join(" "));
+                continue;
+            }
+
+            // Well-known lint/test/format/typecheck tools (including via `npx`, `pnpm exec`,
+            // `yarn`, `bunx`, `uv run`, `poetry run`) set `unresolved` (aux pins + tool config
+            // tracing) and trace explicit dir/glob/config args, WITHOUT setting `unresolved_io`.
+            if is_well_known_check_tool(words, from_scripts) {
+                unresolved = true;
+                for w in words {
+                    if let Some(val) = strip_preload_flag_path(w) {
+                        if let Some(found) = resolve_script_token(val, "", tree)
+                            .or_else(|| resolve_script_token(val, parent, tree))
+                        {
+                            resolved_files.push(found);
+                        } else {
+                            unresolved_io = true;
+                        }
+                    }
+                }
+                collect_dir_and_glob_args(
+                    words,
+                    parent,
+                    tree,
+                    &mut pinned_dirs_set,
+                    &mut resolved_files,
+                    false,
+                );
+                continue;
+            }
+
+            // Resolve flag-attached preload/require paths (e.g. `node --require=./scripts/setup.cjs`).
+            let mut seg_resolved_local = false;
+            for w in words {
+                if let Some(val) = strip_preload_flag_path(w) {
+                    if let Some(found) = resolve_script_token(val, "", tree)
+                        .or_else(|| resolve_script_token(val, parent, tree))
+                    {
+                        resolved_files.push(found);
+                        seg_resolved_local = true;
+                    } else {
+                        unresolved = true;
+                        unresolved_io = true;
+                    }
+                }
+            }
+
+            let mut handle_target = |tok: &str| {
+                let cleaned = tok.trim_matches(|c| matches!(c, '\'' | '"'));
+                if cleaned.contains('$')
+                    || cleaned.contains('`')
+                    || cleaned.contains('*')
+                    || cleaned.contains('?')
+                {
+                    unresolved = true;
+                    unresolved_io = true;
+                    return;
+                }
+                if let Some(found) = resolve_script_token(cleaned, "", tree)
+                    .or_else(|| resolve_script_token(cleaned, parent, tree))
+                {
+                    resolved_files.push(found);
+                    seg_resolved_local = true;
+                } else {
+                    unresolved = true;
+                    unresolved_io = true;
+                }
+            };
+            let cleaned_seg = words.join(" ");
+            for cap in SOURCE_RE.captures_iter(&cleaned_seg) {
+                handle_target(&cap[1]);
+            }
+            for cap in EXEC_RE.captures_iter(&cleaned_seg) {
+                handle_target(&cap[1]);
+            }
+            for cap in LOCAL_EXEC_RE.captures_iter(&cleaned_seg) {
+                handle_target(&cap[1]);
+            }
+            collect_dir_and_glob_args(
+                words,
+                parent,
+                tree,
+                &mut pinned_dirs_set,
+                &mut resolved_files,
+                true,
+            );
+
+            if !seg_resolved_local && !SAFE_SHELL_BUILTINS.contains(&cmd_word) {
+                unresolved = true;
+                unresolved_io = true;
+            }
         }
     }
-    (resolved, unresolved)
+
+    ShellRefs {
+        resolved_files,
+        pinned_dirs: pinned_dirs_set.into_iter().collect(),
+        extra_commands,
+        invokes_test_runner,
+        unresolved,
+        unresolved_io,
+    }
+}
+
+#[cfg(test)]
+fn extract_shell_refs(
+    file: &str,
+    source: &str,
+    tree: &std::collections::BTreeMap<String, String>,
+) -> (Vec<String>, bool) {
+    let refs =
+        extract_shell_refs_with_scripts(file, source, tree, &std::collections::BTreeMap::new());
+    (refs.resolved_files, refs.unresolved)
+}
+
+/// Extracts the path value from `--require=<path>`, `-r=<path>`, `--import=<path>`,
+/// `--loader=<path>`, or `--preload=<path>` flags.
+fn strip_preload_flag_path(word: &str) -> Option<&str> {
+    let cleaned = word.trim_matches(|c| matches!(c, '\'' | '"'));
+    cleaned
+        .strip_prefix("--require=")
+        .or_else(|| cleaned.strip_prefix("-r="))
+        .or_else(|| cleaned.strip_prefix("--import="))
+        .or_else(|| cleaned.strip_prefix("--loader="))
+        .or_else(|| cleaned.strip_prefix("--preload="))
+        .map(|v| v.trim_matches(|c| matches!(c, '\'' | '"')))
+        .filter(|v| !v.is_empty())
+}
+
+/// Strips `//` line comments, `/* */` block comments, and trailing commas before `}` / `]` from
+/// JSONC documents (such as `tsconfig.json` / `jsconfig.json`) while preserving string literals
+/// verbatim (including `"@lib/*"` globs containing `/*`).
+fn strip_jsonc(raw: &str) -> String {
+    // Pass 1: strip `//` and `/* */` comments outside double-quoted strings.
+    let bytes = raw.as_bytes();
+    let mut no_comments = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        if in_str {
+            let Some(ch) = raw[i..].chars().next() else {
+                break;
+            };
+            no_comments.push(ch);
+            i += ch.len_utf8();
+            if ch == '\\' {
+                if let Some(next) = raw[i..].chars().next() {
+                    no_comments.push(next);
+                    i += next.len_utf8();
+                }
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_str = true;
+            no_comments.push('"');
+            i += 1;
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    no_comments.push('\n');
+                }
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                i = bytes.len();
+            }
+            no_comments.push(' ');
+        } else {
+            let Some(ch) = raw[i..].chars().next() else {
+                break;
+            };
+            no_comments.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    // Pass 2: strip trailing commas before `}` or `]` outside strings.
+    let nb = no_comments.as_bytes();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut j = 0usize;
+    in_str = false;
+    while j < nb.len() {
+        if in_str {
+            let Some(ch) = no_comments[j..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            j += ch.len_utf8();
+            if ch == '\\' {
+                if let Some(next) = no_comments[j..].chars().next() {
+                    out.push(next);
+                    j += next.len_utf8();
+                }
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if nb[j] == b'"' {
+            in_str = true;
+            out.push('"');
+            j += 1;
+        } else if nb[j] == b',' {
+            let mut k = j + 1;
+            while k < nb.len() && nb[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < nb.len() && matches!(nb[k], b'}' | b']') {
+                // Drop trailing comma.
+                j += 1;
+            } else {
+                out.push(',');
+                j += 1;
+            }
+        } else {
+            let Some(ch) = no_comments[j..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            j += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Fetches multiple regular blobs at `rev` in a single `git cat-file --batch` invocation,
+/// skipping any blob larger than `MAX_SCRIPT_BLOB_BYTES`.
+fn git_cat_file_batch(
+    git: &tamma_git::Git,
+    repo: &Path,
+    rev: &str,
+    paths: &[String],
+) -> std::collections::HashMap<String, Vec<u8>> {
+    let mut result = std::collections::HashMap::new();
+    let valid_paths: Vec<&String> = paths
+        .iter()
+        .filter(|p| !p.contains('\n') && !p.contains('\r'))
+        .collect();
+    if valid_paths.is_empty() {
+        return result;
+    }
+    let mut stdin_buf = String::new();
+    for p in &valid_paths {
+        stdin_buf.push_str(rev);
+        stdin_buf.push(':');
+        stdin_buf.push_str(p);
+        stdin_buf.push('\n');
+    }
+    let Ok(out) = git
+        .cmd(repo)
+        .args(["cat-file", "--batch"])
+        .stdin(stdin_buf.into_bytes())
+        .run_allow_fail()
+    else {
+        return result;
+    };
+    if !out.success() {
+        return result;
+    }
+    let data = &out.stdout;
+    let mut pos = 0usize;
+    for p in valid_paths {
+        if pos >= data.len() {
+            break;
+        }
+        let Some(rel_nl) = data[pos..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let header = &data[pos..pos + rel_nl];
+        pos += rel_nl + 1;
+        let Ok(header_str) = std::str::from_utf8(header) else {
+            break;
+        };
+        if header_str.ends_with(" missing")
+            || header_str.ends_with(" ambiguous")
+            || header_str.ends_with(" excluded")
+        {
+            continue;
+        }
+        let mut parts = header_str.split_whitespace();
+        let (_oid, obj_type, size_str) = match (parts.next(), parts.next(), parts.next()) {
+            (Some(a), Some(b), Some(c)) => (a, b, c),
+            _ => break,
+        };
+        let Ok(size) = size_str.parse::<usize>() else {
+            break;
+        };
+        if pos.saturating_add(size) > data.len() {
+            break;
+        }
+        let content = &data[pos..pos + size];
+        pos += size;
+        if pos < data.len() && data[pos] == b'\n' {
+            pos += 1;
+        }
+        if obj_type == "blob" && size <= MAX_SCRIPT_BLOB_BYTES {
+            result.insert(p.clone(), content.to_vec());
+        }
+    }
+    result
+}
+
+/// Extracts the npm package name (`@scope/pkg` or `pkg`) from a bare JS/TS import specifier.
+fn bare_import_package_name(spec: &str) -> &str {
+    if let Some(rest) = spec.strip_prefix('@') {
+        let mut parts = rest.splitn(3, '/');
+        if let (Some(scope), Some(pkg)) = (parts.next(), parts.next()) {
+            let len = 1 + scope.len() + 1 + pkg.len();
+            return &spec[..len];
+        }
+        spec
+    } else {
+        spec.split('/').next().unwrap_or(spec)
+    }
+}
+
+/// True when `spec` is a pure Node.js built-in module that does NOT perform filesystem I/O,
+/// subprocess spawning, or dynamic code loading (those are caught earlier by
+/// `is_runtime_io_or_spawn_module`).
+fn is_pure_node_builtin(spec: &str) -> bool {
+    if is_runtime_io_or_spawn_module(spec) {
+        return false;
+    }
+    if spec.starts_with("node:") {
+        return true;
+    }
+    let root = spec.split('/').next().unwrap_or(spec);
+    matches!(
+        root,
+        "assert"
+            | "async_hooks"
+            | "buffer"
+            | "cluster"
+            | "console"
+            | "constants"
+            | "crypto"
+            | "dgram"
+            | "diagnostics_channel"
+            | "dns"
+            | "domain"
+            | "events"
+            | "http"
+            | "http2"
+            | "https"
+            | "inspector"
+            | "net"
+            | "os"
+            | "path"
+            | "perf_hooks"
+            | "process"
+            | "punycode"
+            | "querystring"
+            | "readline"
+            | "repl"
+            | "stream"
+            | "string_decoder"
+            | "sys"
+            | "test"
+            | "timers"
+            | "tls"
+            | "trace_events"
+            | "tty"
+            | "url"
+            | "util"
+            | "v8"
+            | "wasi"
+            | "zlib"
+    )
+}
+
+struct WorkspaceJsIndex {
+    /// Workspace package `name` -> `(pkg_dir, manifest_path, entry_candidates)`.
+    packages: std::collections::HashMap<String, (String, String, Vec<String>)>,
+    /// All package names declared in `dependencies`, `devDependencies`, `peerDependencies`, or
+    /// `optionalDependencies` of any non-`node_modules` `package.json` in the tree.
+    declared_deps: std::collections::HashSet<String>,
+    /// `compilerOptions.paths` prefixes from root `tsconfig*.json` / `jsconfig.json`.
+    path_alias_prefixes: Vec<String>,
+}
+
+fn load_workspace_js_index(
+    git: &tamma_git::Git,
+    repo: &Path,
+    from_rev: &str,
+    tree: &std::collections::BTreeMap<String, String>,
+) -> std::sync::Arc<WorkspaceJsIndex> {
+    type WsCache = std::collections::HashMap<(PathBuf, String), std::sync::Arc<WorkspaceJsIndex>>;
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<WsCache>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    let key = if tamma_git::runner::is_full_oid(from_rev) {
+        Some((repo.to_path_buf(), from_rev.to_owned()))
+    } else {
+        None
+    };
+    if let Some(ref k) = key {
+        if let Ok(guard) = CACHE.lock() {
+            if let Some(hit) = guard.get(k) {
+                return std::sync::Arc::clone(hit);
+            }
+        }
+    }
+
+    let mut pkg_paths = Vec::new();
+    for (path, mode) in tree {
+        if pkg_paths.len() >= 4096 {
+            break;
+        }
+        if !matches!(mode.as_str(), "100644" | "100755") {
+            continue;
+        }
+        if path != "package.json" && !path.ends_with("/package.json") {
+            continue;
+        }
+        if path.split('/').any(|seg| seg == "node_modules") {
+            continue;
+        }
+        pkg_paths.push(path.clone());
+    }
+
+    let mut cfg_paths = Vec::new();
+    for cfg in ["tsconfig.json", "tsconfig.base.json", "jsconfig.json"] {
+        if let Some(mode) = tree.get(cfg) {
+            if matches!(mode.as_str(), "100644" | "100755") {
+                cfg_paths.push(cfg.to_owned());
+            }
+        }
+    }
+
+    let mut all_paths = pkg_paths.clone();
+    all_paths.extend(cfg_paths.iter().cloned());
+    let blobs = git_cat_file_batch(git, repo, from_rev, &all_paths);
+
+    let mut packages = std::collections::HashMap::new();
+    let mut declared_deps = std::collections::HashSet::new();
+    for path in &pkg_paths {
+        let Some(bytes) = blobs.get(path) else {
+            continue;
+        };
+        let Ok(pkg) = serde_json::from_slice::<Value>(bytes) else {
+            continue;
+        };
+        for dep_section in [
+            "dependencies",
+            "devDependencies",
+            "peerDependencies",
+            "optionalDependencies",
+        ] {
+            if let Some(obj) = pkg.get(dep_section).and_then(Value::as_object) {
+                for dep_name in obj.keys() {
+                    declared_deps.insert(dep_name.clone());
+                }
+            }
+        }
+        let Some(name) = pkg.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let dir = path.rsplit_once('/').map_or("", |(d, _)| d).to_owned();
+        if dir.is_empty() {
+            // Skip root package as a workspace target; workspace packages live in subdirs.
+            continue;
+        }
+        let mut entries = Vec::new();
+        for field in ["main", "module"] {
+            if let Some(s) = pkg.get(field).and_then(Value::as_str) {
+                entries.push(s.to_owned());
+            }
+        }
+        if let Some(exp) = pkg.get("exports") {
+            fn collect_export_strings(v: &Value, out: &mut Vec<String>) {
+                match v {
+                    Value::String(s) => out.push(s.clone()),
+                    Value::Object(map) => {
+                        for key in [".", "import", "default", "require", "node"] {
+                            if let Some(child) = map.get(key) {
+                                collect_export_strings(child, out);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            collect_export_strings(exp, &mut entries);
+        }
+        for fallback in [
+            "index.js",
+            "index.mjs",
+            "index.cjs",
+            "index.ts",
+            "index.mts",
+            "src/index.ts",
+            "src/index.js",
+        ] {
+            entries.push(fallback.to_owned());
+        }
+        packages.insert(name.to_owned(), (dir, path.clone(), entries));
+    }
+
+    let mut path_alias_prefixes = Vec::new();
+    for cfg in &cfg_paths {
+        let Some(bytes) = blobs.get(cfg) else {
+            continue;
+        };
+        let Ok(raw) = std::str::from_utf8(bytes) else {
+            continue;
+        };
+        let cleaned = strip_jsonc(raw);
+        if let Ok(doc) = serde_json::from_str::<Value>(&cleaned) {
+            if let Some(paths) = doc
+                .get("compilerOptions")
+                .and_then(|c| c.get("paths"))
+                .and_then(Value::as_object)
+            {
+                for key in paths.keys() {
+                    let prefix = key.trim_end_matches('*');
+                    if !prefix.is_empty() && !path_alias_prefixes.iter().any(|p| p == prefix) {
+                        path_alias_prefixes.push(prefix.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let arc = std::sync::Arc::new(WorkspaceJsIndex {
+        packages,
+        declared_deps,
+        path_alias_prefixes,
+    });
+    if let Some(k) = key {
+        if let Ok(mut guard) = CACHE.lock() {
+            if guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert(k, std::sync::Arc::clone(&arc));
+        }
+    }
+    arc
+}
+
+/// True if `path` is a JS/TS/JSON tool configuration file (such as `eslint.config.js`,
+/// `vitest.config.ts`, `jest.config.js`, `prettier.config.mjs`) whose local imports and `'./...'`
+/// file references (e.g. `setupFiles: ['./test-utils/setup.ts']`) should be traced when an
+/// unresolved or test/lint command runs.
+fn is_tool_config_file_path(path: &str) -> bool {
+    if path.split('/').any(|seg| seg == "node_modules") {
+        return false;
+    }
+    let is_root = !path.contains('/');
+    let base = path.rsplit('/').next().unwrap_or(path);
+    let lower = base.to_ascii_lowercase();
+    let has_cfg_ext = [
+        ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".json", ".jsonc",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext));
+    if !has_cfg_ext {
+        return false;
+    }
+    if is_root && lower.contains(".config.") {
+        return true;
+    }
+    [
+        "eslint.config.",
+        ".eslintrc.",
+        "vitest.config.",
+        "vitest.workspace.",
+        "jest.config.",
+        "prettier.config.",
+        ".prettierrc.",
+        "playwright.config.",
+        "cypress.config.",
+        ".mocharc.",
+        "ava.config.",
+        "stylelint.config.",
+        ".stylelintrc.",
+        "oxlint.config.",
+        "babel.config.",
+        ".babelrc.",
+        "vite.config.",
+        "webpack.config.",
+        "rollup.config.",
+        "esbuild.config.",
+        "tsup.config.",
+        "next.config.",
+        "nuxt.config.",
+        "svelte.config.",
+        "astro.config.",
+        "postcss.config.",
+        "tailwind.config.",
+        "commitlint.config.",
+        "lint-staged.config.",
+        ".lintstagedrc.",
+        "knip.config.",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+/// Extracts quoted path literals (`'./...'`, `'../...'`, `'<rootDir>/...'`, and bare
+/// `'dir/file.ext'`) from a tool config file and resolves each one that names an actual file in
+/// `tree`.
+fn resolve_tool_config_relative_refs(
+    config_file: &str,
+    content: &str,
+    tree: &std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
+    static CFG_PATH_LIT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?:'([^'\s*?\[{]+/[^'\s*?\[{]+)'|"([^"\s*?\[{]+/[^"\s*?\[{]+)")"#)
+            .expect("regex compiles")
+    });
+    let parent = config_file.rsplit_once('/').map_or("", |(d, _)| d);
+    let mut out = Vec::new();
+    for cap in CFG_PATH_LIT_RE.captures_iter(content) {
+        let Some(m) = cap.get(1).or_else(|| cap.get(2)) else {
+            continue;
+        };
+        let lit = m.as_str().trim();
+        if lit.contains("://") {
+            continue;
+        }
+        let (rel, is_explicit_rel) = if let Some(rest) = lit.strip_prefix("<rootDir>/") {
+            (rest, true)
+        } else if lit.starts_with("./") || lit.starts_with("../") {
+            (lit, true)
+        } else {
+            (lit, false)
+        };
+        let base_candidates: Vec<String> = if is_explicit_rel {
+            let mut v = Vec::new();
+            if let Some(p) = normalize_repo_rel(parent, rel) {
+                v.push(p);
+            }
+            if !parent.is_empty() && lit.starts_with("<rootDir>/") {
+                if let Some(p) = normalize_repo_rel("", rel) {
+                    if !v.contains(&p) {
+                        v.push(p);
+                    }
+                }
+            }
+            v
+        } else {
+            let mut v = Vec::new();
+            if let Some(p) = normalize_repo_rel(parent, rel) {
+                v.push(p);
+            }
+            if !parent.is_empty() {
+                if let Some(p) = normalize_repo_rel("", rel) {
+                    if !v.contains(&p) {
+                        v.push(p);
+                    }
+                }
+            }
+            v
+        };
+
+        for base in base_candidates {
+            if tree.contains_key(&base) {
+                if is_explicit_rel || !is_ordinary_src_path(&base) {
+                    out.push(base);
+                }
+                break;
+            }
+            let mut matched = false;
+            for ext in [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".json"] {
+                let candidate = format!("{base}{ext}");
+                if tree.contains_key(&candidate) {
+                    if is_explicit_rel || !is_ordinary_src_path(&candidate) {
+                        out.push(candidate);
+                    }
+                    matched = true;
+                    break;
+                }
+            }
+            if matched {
+                break;
+            }
+            if is_explicit_rel {
+                // Allow `./eslint-local` -> `eslint-local/index.js`, while avoiding over-pinning
+                // `src/index.ts` when a config contains `rootDir: './src'`.
+                for index in [
+                    "index.js",
+                    "index.mjs",
+                    "index.cjs",
+                    "index.ts",
+                    "index.mts",
+                    "index.cts",
+                ] {
+                    let candidate = format!("{base}/{index}");
+                    if tree.contains_key(&candidate) && !is_ordinary_src_path(&candidate) {
+                        out.push(candidate);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+struct ExpandedBuildFile {
+    pinned_file: Option<String>,
+    recipe_cwd: String,
+    recipe_commands: Vec<String>,
+    built_targets: std::collections::HashSet<String>,
+    unresolved: bool,
+}
+
+/// Parses a `Makefile` or `justfile` target's recipe lines (and prerequisites up to depth 4) when
+/// a command invokes `make`, `gmake`, or `just`, resolving `-C`/`--directory` relative to
+/// `parent_dir`, substituting simple tool variables (e.g. `GO ?= go`, `CC ?= cc`), and recording
+/// target names built in the same Makefile so running `./<target>` is recognized as resolved.
+///
+/// Returns `None` on fail-closed conditions (symlinked or unreadable build file).
+fn expand_makefile_or_justfile_targets(
+    git: &tamma_git::Git,
+    repo: &Path,
+    from_rev: &str,
+    tree: &std::collections::BTreeMap<String, String>,
+    words: &[&str],
+    parent_dir: &str,
+) -> Option<ExpandedBuildFile> {
+    use tamma_core::check_definitions as defs;
+    let prog = defs::program_name(words.first()?);
+    let is_just = prog == "just";
+
+    let mut explicit_file: Option<String> = None;
+    let mut make_dir: Option<String> = None;
+    let mut requested_targets: Vec<String> = Vec::new();
+    let mut idx = 1usize;
+    while idx < words.len() {
+        let w = words[idx].trim_matches(|c| matches!(c, '\'' | '"'));
+        if matches!(w, "-f" | "--file" | "--makefile" | "--justfile") {
+            if let Some(val) = words.get(idx + 1) {
+                explicit_file = Some(val.trim_matches(|c| matches!(c, '\'' | '"')).to_owned());
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = w
+            .strip_prefix("--file=")
+            .or_else(|| w.strip_prefix("--makefile="))
+            .or_else(|| w.strip_prefix("--justfile="))
+            .or_else(|| w.strip_prefix("-f="))
+        {
+            explicit_file = Some(val.trim_matches(|c| matches!(c, '\'' | '"')).to_owned());
+            idx += 1;
+            continue;
+        }
+        if matches!(w, "-C" | "--directory" | "-d" | "--working-directory") {
+            if let Some(val) = words.get(idx + 1) {
+                make_dir = Some(val.trim_matches(|c| matches!(c, '\'' | '"')).to_owned());
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = w
+            .strip_prefix("--directory=")
+            .or_else(|| w.strip_prefix("--working-directory="))
+        {
+            make_dir = Some(val.trim_matches(|c| matches!(c, '\'' | '"')).to_owned());
+            idx += 1;
+            continue;
+        }
+        if matches!(w, "-j" | "-I" | "-o" | "-W" | "-l") {
+            idx += 2;
+            continue;
+        }
+        if w.starts_with('-') || (w.contains('=') && !w.starts_with('=')) {
+            idx += 1;
+            continue;
+        }
+        requested_targets.push(w.to_owned());
+        idx += 1;
+    }
+
+    let recipe_cwd = match make_dir.as_deref() {
+        Some(d) => match normalize_repo_rel(parent_dir, d) {
+            Some(norm) => norm,
+            None => {
+                return Some(ExpandedBuildFile {
+                    pinned_file: None,
+                    recipe_cwd: parent_dir.to_owned(),
+                    recipe_commands: Vec::new(),
+                    built_targets: std::collections::HashSet::new(),
+                    unresolved: true,
+                });
+            }
+        },
+        None => parent_dir.to_owned(),
+    };
+
+    let build_file = if let Some(ref f) = explicit_file {
+        normalize_repo_rel(&recipe_cwd, f)
+            .filter(|p| tree.contains_key(p))
+            .or_else(|| normalize_repo_rel("", f).filter(|p| tree.contains_key(p)))
+    } else {
+        let candidates: &[&str] = if is_just {
+            &["justfile", "Justfile", ".justfile"]
+        } else {
+            &["GNUmakefile", "makefile", "Makefile"]
+        };
+        candidates
+            .iter()
+            .find_map(|name| normalize_repo_rel(&recipe_cwd, name).filter(|p| tree.contains_key(p)))
+    };
+
+    let Some(build_file) = build_file else {
+        return Some(ExpandedBuildFile {
+            pinned_file: None,
+            recipe_cwd,
+            recipe_commands: Vec::new(),
+            built_targets: std::collections::HashSet::new(),
+            unresolved: true,
+        });
+    };
+    let mode = tree.get(&build_file).map(String::as_str)?;
+    if !matches!(mode, "100644" | "100755") {
+        return None;
+    }
+    let blob = git
+        .cmd(repo)
+        .args(["cat-file", "blob", &format!("{from_rev}:{build_file}")])
+        .run_allow_fail()
+        .ok()
+        .filter(|o| o.success())?
+        .stdout;
+    if blob.len() > MAX_SCRIPT_BLOB_BYTES {
+        return Some(ExpandedBuildFile {
+            pinned_file: Some(build_file),
+            recipe_cwd,
+            recipe_commands: Vec::new(),
+            built_targets: std::collections::HashSet::new(),
+            unresolved: true,
+        });
+    }
+    let Ok(content) = std::str::from_utf8(&blob) else {
+        return Some(ExpandedBuildFile {
+            pinned_file: Some(build_file),
+            recipe_cwd,
+            recipe_commands: Vec::new(),
+            built_targets: std::collections::HashSet::new(),
+            unresolved: true,
+        });
+    };
+
+    // Join backslash line continuations.
+    let mut logical_lines: Vec<String> = Vec::new();
+    let mut carry = String::new();
+    for raw_line in content.lines() {
+        let stripped_cr = raw_line.trim_end_matches('\r');
+        if let Some(without_bs) = stripped_cr.strip_suffix('\\') {
+            carry.push_str(without_bs);
+            carry.push(' ');
+        } else if !carry.is_empty() {
+            carry.push_str(stripped_cr.trim_start());
+            logical_lines.push(std::mem::take(&mut carry));
+        } else {
+            logical_lines.push(stripped_cr.to_owned());
+        }
+    }
+    if !carry.is_empty() {
+        logical_lines.push(carry);
+    }
+
+    let mut vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut targets: std::collections::HashMap<String, (Vec<String>, Vec<String>)> =
+        std::collections::HashMap::new();
+    let mut default_target: Option<String> = None;
+    let mut current_targets: Vec<String> = Vec::new();
+    let mut has_includes = false;
+
+    let clean_recipe_line = |raw: &str| -> Option<String> {
+        let mut s = raw.trim_start();
+        while let Some(rest) = s
+            .strip_prefix('@')
+            .or_else(|| s.strip_prefix('-'))
+            .or_else(|| s.strip_prefix('+'))
+        {
+            s = rest.trim_start();
+        }
+        let s = s.trim();
+        if s.is_empty() || s.starts_with('#') {
+            None
+        } else {
+            Some(s.to_owned())
+        }
+    };
+
+    for line in &logical_lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let is_recipe_line = if is_just {
+            line.starts_with('\t') || line.starts_with(' ')
+        } else {
+            line.starts_with('\t')
+        };
+        if is_recipe_line {
+            if let Some(cmd) = clean_recipe_line(line) {
+                for t in &current_targets {
+                    if let Some((_, cmds)) = targets.get_mut(t) {
+                        cmds.push(cmd.clone());
+                    }
+                }
+            }
+            continue;
+        }
+
+        current_targets.clear();
+        if trimmed.starts_with("include ")
+            || trimmed.starts_with("-include ")
+            || trimmed.starts_with("sinclude ")
+            || (is_just && trimmed.starts_with("import "))
+        {
+            has_includes = true;
+            continue;
+        }
+        if is_just
+            && (trimmed.starts_with("set ")
+                || trimmed.starts_with("alias ")
+                || trimmed.starts_with("export "))
+        {
+            continue;
+        }
+        // Record simple variable assignments (`VAR = val`, `VAR := val`, `VAR ?= val`).
+        if let Some(eq_pos) = line.find('=') {
+            let colon_pos = line.find(':');
+            if colon_pos.is_none_or(|c| {
+                eq_pos < c || line[c..].starts_with(":=") || line[c..].starts_with("::=")
+            }) {
+                let lhs = line[..eq_pos]
+                    .trim_end_matches([':', '?', '+'])
+                    .trim()
+                    .trim_start_matches("export ")
+                    .trim();
+                let rhs = line[eq_pos + 1..].split('#').next().unwrap_or("").trim();
+                if !lhs.is_empty()
+                    && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && !rhs.is_empty()
+                    && !rhs.contains('$')
+                {
+                    vars.insert(lhs.to_owned(), rhs.to_owned());
+                }
+                continue;
+            }
+        }
+        let Some(colon_pos) = line.find(':') else {
+            continue;
+        };
+        let before_colon = &line[..colon_pos];
+        let after_colon = &line[colon_pos + 1..];
+        let (prereqs_str, inline_recipe) = if !is_just {
+            if let Some((p, r)) = after_colon.split_once(';') {
+                (p, Some(r))
+            } else {
+                (after_colon, None)
+            }
+        } else {
+            (after_colon, None)
+        };
+        let prereqs: Vec<String> = prereqs_str
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .filter(|tok| *tok != "|")
+            .map(|tok| tok.trim_matches(|c| matches!(c, '(' | ')')).to_owned())
+            .filter(|tok| !tok.is_empty())
+            .collect();
+
+        let target_names: Vec<String> = if is_just {
+            before_colon
+                .split_whitespace()
+                .next()
+                .map(|n| vec![n.trim_start_matches('@').to_owned()])
+                .unwrap_or_default()
+        } else {
+            before_colon
+                .split_whitespace()
+                .filter(|n| !n.starts_with('.') && !n.contains('%'))
+                .map(str::to_owned)
+                .collect()
+        };
+        for name in target_names {
+            if default_target.is_none() {
+                default_target = Some(name.clone());
+            }
+            let entry = targets.entry(name.clone()).or_default();
+            entry.0.extend(prereqs.iter().cloned());
+            if let Some(inline) = inline_recipe.and_then(clean_recipe_line) {
+                entry.1.push(inline);
+            }
+            current_targets.push(name);
+        }
+    }
+
+    if requested_targets.is_empty() {
+        if let Some(def) = default_target {
+            requested_targets.push(def);
+        }
+    }
+
+    let substitute_leading_var = |cmd: &str| -> String {
+        let mut iter = cmd.splitn(2, char::is_whitespace);
+        let Some(first) = iter.next() else {
+            return cmd.to_owned();
+        };
+        let var_name = first
+            .strip_prefix("$(")
+            .and_then(|s| s.strip_suffix(')'))
+            .or_else(|| first.strip_prefix("${").and_then(|s| s.strip_suffix('}')));
+        if let Some(val) = var_name.and_then(|n| vars.get(n)) {
+            if let Some(rest) = iter.next() {
+                return format!("{val} {rest}");
+            }
+            return val.clone();
+        }
+        cmd.to_owned()
+    };
+
+    let mut built_targets = std::collections::HashSet::new();
+    for t in targets.keys() {
+        if let Some(norm) = normalize_repo_rel(&recipe_cwd, t) {
+            built_targets.insert(norm);
+        }
+    }
+
+    let mut recipe_commands = Vec::new();
+    let mut unresolved = has_includes || requested_targets.is_empty();
+    let mut visited = std::collections::HashSet::new();
+    let mut pending: std::collections::VecDeque<(String, usize)> =
+        requested_targets.into_iter().map(|t| (t, 0usize)).collect();
+    while let Some((t, depth)) = pending.pop_front() {
+        if !visited.insert(t.clone()) {
+            continue;
+        }
+        if depth >= 4 {
+            unresolved = true;
+            continue;
+        }
+        let Some((prereqs, cmds)) = targets.get(&t) else {
+            // Only mark unresolved if a top-level requested target is missing (file prerequisites
+            // like `src/app.c` don't have their own recipe targets).
+            if depth == 0 {
+                unresolved = true;
+            }
+            continue;
+        };
+        for p in prereqs {
+            if targets.contains_key(p) && !visited.contains(p) {
+                pending.push_back((p.clone(), depth + 1));
+            }
+        }
+        for cmd in cmds {
+            recipe_commands.push(substitute_leading_var(cmd));
+        }
+    }
+    if recipe_commands.is_empty() {
+        unresolved = true;
+    }
+
+    Some(ExpandedBuildFile {
+        pinned_file: Some(build_file),
+        recipe_cwd,
+        recipe_commands,
+        built_targets,
+        unresolved,
+    })
+}
+
+struct PinnedScripts {
+    files: std::collections::BTreeSet<String>,
+    /// Tracked directory prefixes (ending with `'/'`) explicitly named by command arguments or
+    /// glob pre-wildcard prefixes (e.g. `eslint-rules/`, `checks2/`).
+    dirs: std::collections::BTreeSet<String>,
+    unresolved: bool,
+    has_bare_package_import: bool,
+    invokes_test_runner: bool,
+    unresolved_python: bool,
+    /// Fail-closed broad fallback: true when a check script or unknown command has unresolved
+    /// runtime I/O, spawns, path aliases, or unrecognized program semantics. Only ordinary `src/`
+    /// (and `*/src/`) paths carry forward when this is set.
+    unresolved_script_io: bool,
 }
 
 /// Resolves the command's entry script files at `from_rev` and transitively collects every
-/// imported JS/TS or sourced/invoked shell script file.
+/// imported JS/TS, shell, or Python script file (plus tool configs' local imports/refs, explicit
+/// directory/glob args, and `Makefile`/`justfile` recipes).
 ///
 /// Returns `None` on fail-closed conditions (a pinned script or imported file is a symlink
-/// `120000`, or its blob cannot be read from Git). Otherwise returns `Some((pinned_files,
-/// unresolved))`, where `unresolved == true` instructs the caller to treat the entire `scripts`
-/// and `tests` trees as pinned.
+/// `120000`, or its blob cannot be read from Git). Otherwise returns `Some(PinnedScripts)`.
 fn collect_pinned_script_files(
     git: &tamma_git::Git,
     repo: &Path,
@@ -2555,114 +5109,399 @@ fn collect_pinned_script_files(
     argv: &[String],
     from_scripts: &std::collections::BTreeMap<String, String>,
     tree: &std::collections::BTreeMap<String, String>,
-) -> Option<(std::collections::BTreeSet<String>, bool)> {
+) -> Option<PinnedScripts> {
     use tamma_core::check_definitions as defs;
 
-    let mut command_strings: Vec<String> = Vec::new();
+    // `(command_string, cwd_dir)` where `cwd_dir` is repo-relative (e.g. `"pkg"` for `make -C pkg`).
+    let mut command_queue: std::collections::VecDeque<(String, String)> =
+        std::collections::VecDeque::new();
+    let mut processed_commands: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let mut built_targets: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut unresolved = false;
+    let mut has_bare_package_import = false;
+    let mut invokes_test_runner = false;
+    let mut unresolved_python = false;
+    let mut unresolved_script_io = false;
+    let mut ws_js_index: Option<std::sync::Arc<WorkspaceJsIndex>> = None;
+    let mut pinned = std::collections::BTreeSet::new();
+    let mut pinned_dirs = std::collections::BTreeSet::new();
 
     let pm = argv.first().map(|p| defs::program_name(p));
     if let Some(pm_name) = pm.as_deref().filter(|p| defs::PACKAGE_MANAGERS.contains(p)) {
-        let script_name = match argv.get(1).map(String::as_str) {
-            Some("run" | "run-script") => argv.get(2).map(String::as_str),
-            Some("test" | "t") => Some("test"),
-            Some(other) if !other.starts_with('-') => Some(other),
-            _ => None,
-        };
-        if let Some(name) = script_name {
-            let mut visited_scripts = std::collections::BTreeSet::new();
-            let mut pending = std::collections::VecDeque::new();
-            for k in [format!("pre{name}"), name.to_owned(), format!("post{name}")] {
-                if let Some(body) = from_scripts.get(&k) {
-                    if visited_scripts.insert(k) {
-                        pending.push_back((body.clone(), 0usize));
-                    }
-                } else if k == name {
-                    unresolved = true;
-                }
+        let is_exec = matches!(argv.get(1).map(String::as_str), Some("exec" | "x"));
+        let script_name = if is_exec {
+            None
+        } else {
+            match argv.get(1).map(String::as_str) {
+                Some("run" | "run-script") => argv.get(2).map(String::as_str),
+                Some("test" | "t") => Some("test"),
+                Some(other) if !other.starts_with('-') => Some(other),
+                _ => None,
             }
-            while let Some((body, depth)) = pending.pop_front() {
-                if depth >= 8 {
-                    unresolved = true;
-                    continue;
+        };
+        if is_exec {
+            command_queue.push_back((argv.join(" "), String::new()));
+        } else if let Some(name) = script_name {
+            if from_scripts.contains_key(name) {
+                let mut visited_scripts = std::collections::BTreeSet::new();
+                let mut pending = std::collections::VecDeque::new();
+                for k in [format!("pre{name}"), name.to_owned(), format!("post{name}")] {
+                    if let Some(body) = from_scripts.get(&k) {
+                        if visited_scripts.insert(k) {
+                            pending.push_back((body.clone(), 0usize));
+                        }
+                    }
                 }
-                command_strings.push(body.clone());
-                // Expand chained `npm run <other>` / `pnpm run <other>` / `bun run <other>`.
-                for seg in body.split(['&', '|', ';', '\n']) {
-                    let words: Vec<&str> = seg.split_whitespace().collect();
-                    if words.len() >= 2
-                        && defs::PACKAGE_MANAGERS.contains(&defs::program_name(words[0]).as_str())
-                    {
-                        let next_script = match words[1] {
-                            "run" | "run-script" => words.get(2).copied(),
-                            "test" | "t" => Some("test"),
-                            other if !other.starts_with('-') => Some(other),
-                            _ => None,
-                        };
-                        if let Some(next) = next_script {
-                            let next = next.trim_matches(|c| matches!(c, '\'' | '"'));
-                            if from_scripts.contains_key(next) {
-                                for k in
-                                    [format!("pre{next}"), next.to_owned(), format!("post{next}")]
-                                {
-                                    if let Some(nb) = from_scripts.get(&k) {
-                                        if visited_scripts.insert(k) {
-                                            pending.push_back((nb.clone(), depth + 1));
+                while let Some((body, depth)) = pending.pop_front() {
+                    if depth >= 8 {
+                        unresolved = true;
+                        continue;
+                    }
+                    command_queue.push_back((body.clone(), String::new()));
+                    // Expand chained `npm run <other>` / `pnpm run <other>` / `bun run <other>`.
+                    for seg in body.split(['&', '|', ';', '\n']) {
+                        let raw_words: Vec<&str> = seg.split_whitespace().collect();
+                        let words = strip_shell_prefixes(&raw_words);
+                        if words.len() >= 2
+                            && defs::PACKAGE_MANAGERS
+                                .contains(&defs::program_name(words[0]).as_str())
+                            && !matches!(words[1], "exec" | "x")
+                        {
+                            let next_script = match words[1] {
+                                "run" | "run-script" => words.get(2).copied(),
+                                "test" | "t" => Some("test"),
+                                other if !other.starts_with('-') => Some(other),
+                                _ => None,
+                            };
+                            if let Some(next) = next_script {
+                                let next = next.trim_matches(|c| matches!(c, '\'' | '"'));
+                                if from_scripts.contains_key(next) {
+                                    for k in [
+                                        format!("pre{next}"),
+                                        next.to_owned(),
+                                        format!("post{next}"),
+                                    ] {
+                                        if let Some(nb) = from_scripts.get(&k) {
+                                            if visited_scripts.insert(k) {
+                                                pending.push_back((nb.clone(), depth + 1));
+                                            }
                                         }
                                     }
+                                } else {
+                                    unresolved = true;
                                 }
-                            } else {
-                                unresolved = true;
                             }
                         }
                     }
                 }
+            } else {
+                // Shorthand binary invocation (e.g. `yarn vitest`, `pnpm eslint .`) or missing
+                // script: let `command_queue` classify it.
+                command_queue.push_back((argv.join(" "), String::new()));
+                unresolved = true;
             }
         } else {
             let _ = pm_name;
             unresolved = true;
+            unresolved_script_io = true;
         }
     } else if !argv.is_empty() {
-        command_strings.push(argv.join(" "));
+        command_queue.push_back((argv.join(" "), String::new()));
     }
 
-    let mut queue = std::collections::VecDeque::new();
+    // Queue entries: `(repo_relative_path, is_tool_config)`.
+    let mut queue: std::collections::VecDeque<(String, bool)> = std::collections::VecDeque::new();
     let mut entry_count = 0usize;
+    let mut tool_configs_enqueued = false;
 
-    for cmd_str in &command_strings {
+    let parse_command_string = |cmd_str: &str,
+                                cwd_dir: &str,
+                                queue: &mut std::collections::VecDeque<(String, bool)>,
+                                command_queue: &mut std::collections::VecDeque<(
+        String,
+        String,
+    )>,
+                                built_targets: &mut std::collections::HashSet<String>,
+                                pinned: &mut std::collections::BTreeSet<String>,
+                                pinned_dirs: &mut std::collections::BTreeSet<String>,
+                                entry_count: &mut usize,
+                                unresolved: &mut bool,
+                                invokes_test_runner: &mut bool,
+                                unresolved_python: &mut bool,
+                                unresolved_script_io: &mut bool|
+     -> Option<()> {
+        let mut cur_dir = cwd_dir.to_owned();
         for sub in cmd_str.split(['&', '|', ';', '\n']) {
             let sub = sub.trim();
             if sub.is_empty() {
                 continue;
             }
             if sub.contains('$') || sub.contains('`') || sub.contains('*') || sub.contains('?') {
-                unresolved = true;
+                *unresolved = true;
             }
-            let words: Vec<&str> = sub.split_whitespace().collect();
+            let raw_words: Vec<&str> = sub.split_whitespace().collect();
+            if raw_words.is_empty() {
+                continue;
+            }
+            if raw_words.iter().any(|w| {
+                w.starts_with("PYTHONPATH=")
+                    || w.starts_with("PYTHONSTARTUP=")
+                    || w.starts_with("PYTHONHOME=")
+            }) {
+                *unresolved = true;
+                *unresolved_python = true;
+            }
+            let mut words = strip_shell_prefixes(&raw_words);
+            while matches!(words.last().copied(), Some(")" | "}")) {
+                words = &words[..words.len() - 1];
+            }
             if words.is_empty() {
                 continue;
             }
-            // Skip nested package-manager dispatch segments already expanded above.
-            if defs::PACKAGE_MANAGERS.contains(&defs::program_name(words[0]).as_str()) {
+            let owned_words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+            if is_test_runner_command(&owned_words, from_scripts) {
+                *invokes_test_runner = true;
+            }
+            let cmd_word = words[0].trim_matches(|c| matches!(c, '\'' | '"'));
+            let cmd_prog = defs::program_name(cmd_word);
+
+            // Track `cd <dir>` within compound commands (e.g. `cd packages/a && node scripts/check.js`).
+            if cmd_word == "cd" {
+                if let Some(raw_target) = words.get(1) {
+                    let target = raw_target.trim_matches(|c| matches!(c, '\'' | '"'));
+                    if target == "." {
+                        // no-op
+                    } else if target.contains('$') || target == "-" {
+                        *unresolved = true;
+                        *unresolved_script_io = true;
+                    } else if let Some(next_dir) = normalize_repo_rel(&cur_dir, target) {
+                        cur_dir = next_dir;
+                    } else {
+                        *unresolved = true;
+                        *unresolved_script_io = true;
+                    }
+                }
                 continue;
             }
+
+            // Handle nested package-manager dispatch segments (`npm run <script>`).
+            if defs::PACKAGE_MANAGERS.contains(&cmd_prog.as_str())
+                && !matches!(words.get(1).copied(), Some("exec" | "x"))
+            {
+                let next_script = match words.get(1).copied() {
+                    Some("run" | "run-script") => words.get(2).copied(),
+                    Some("test" | "t") => Some("test"),
+                    Some(other) if !other.starts_with('-') => Some(other),
+                    _ => None,
+                };
+                if let Some(next) = next_script {
+                    let clean = next.trim_matches(|c| matches!(c, '\'' | '"'));
+                    if from_scripts.contains_key(clean) {
+                        for k in [
+                            format!("pre{clean}"),
+                            clean.to_owned(),
+                            format!("post{clean}"),
+                        ] {
+                            if let Some(body) = from_scripts.get(&k) {
+                                command_queue.push_back((body.clone(), cur_dir.clone()));
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // Expand `make` / `gmake` / `just` targets from Makefile/justfile recipes.
+            if matches!(cmd_prog.as_str(), "make" | "gmake" | "just") {
+                let expanded = expand_makefile_or_justfile_targets(
+                    git, repo, from_rev, tree, words, &cur_dir,
+                )?;
+                if let Some(bf) = expanded.pinned_file {
+                    pinned.insert(bf);
+                    *entry_count += 1;
+                }
+                built_targets.extend(expanded.built_targets);
+                if expanded.unresolved {
+                    *unresolved = true;
+                    *unresolved_script_io = true;
+                }
+                for rc in expanded.recipe_commands {
+                    command_queue.push_back((rc, expanded.recipe_cwd.clone()));
+                }
+                continue;
+            }
+
             if words
                 .iter()
                 .any(|w| matches!(*w, "-e" | "--eval" | "-c" | "--test"))
             {
-                unresolved = true;
+                *unresolved = true;
             }
-            let mut found_in_sub = false;
-            for word in &words {
-                if let Some(path) = resolve_script_token(word, "", tree) {
-                    queue.push_back(path);
-                    entry_count += 1;
+
+            let resolve_in_cwd = |tok: &str| {
+                resolve_script_token(tok, &cur_dir, tree).or_else(|| {
+                    if cur_dir.is_empty() {
+                        None
+                    } else {
+                        resolve_script_token(tok, "", tree)
+                    }
+                })
+            };
+
+            // 1. Well-known check tools & compilers (e.g. `eslint`, `vitest`, `pytest`, `go`,
+            //    `cargo`, `cc`, `$(CC)`): always mark `unresolved` so tool configs are traced
+            //    (even when given a positional file arg like `npx eslint src/index.ts`), pin only
+            //    explicit rule/config/plugin flag targets and globs (never plain dir or source
+            //    file args), and do NOT trigger the broad non-`src/` fallback.
+            if is_well_known_check_tool(words, from_scripts) {
+                *unresolved = true;
+                let mut extra_files = Vec::new();
+                collect_dir_and_glob_args(
+                    words,
+                    &cur_dir,
+                    tree,
+                    pinned_dirs,
+                    &mut extra_files,
+                    false,
+                );
+                for f in extra_files {
+                    queue.push_back((f, false));
+                    *entry_count += 1;
+                }
+                for word in words {
+                    if let Some(val) = strip_preload_flag_path(word) {
+                        if let Some(path) = resolve_in_cwd(val) {
+                            queue.push_back((path, false));
+                            *entry_count += 1;
+                        } else {
+                            *unresolved_script_io = true;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // 2. Binary produced by another target in the same Makefile (e.g. `./build/test_runner`,
+            //    `./calc_test`): recognized as resolved without broad non-`src/` fallback.
+            if normalize_repo_rel(&cur_dir, cmd_word)
+                .is_some_and(|norm| built_targets.contains(&norm))
+            {
+                *unresolved = true;
+                continue;
+            }
+
+            // 3. Script interpreters (`node`, `tsx`, `python3`, `bash`, ...) or direct local
+            //    executables (`./scripts/check.sh`, `npx ./scripts/check.js`): resolve script
+            //    arguments relative to `cur_dir` and trace them transitively.
+            let unwrapped_cmd = unwrap_command_runners(words)
+                .first()
+                .map(|w| w.trim_matches(|c| matches!(c, '\'' | '"')));
+            let is_direct_local_exec = unwrapped_cmd.is_some_and(|w| resolve_in_cwd(w).is_some());
+            if is_script_interpreter_command(words) || is_direct_local_exec {
+                let mut extra_files = Vec::new();
+                collect_dir_and_glob_args(
+                    words,
+                    &cur_dir,
+                    tree,
+                    pinned_dirs,
+                    &mut extra_files,
+                    true,
+                );
+                let mut found_in_sub = false;
+                for f in extra_files {
+                    queue.push_back((f, false));
+                    *entry_count += 1;
                     found_in_sub = true;
                 }
+                for word in words {
+                    if let Some(val) = strip_preload_flag_path(word) {
+                        if let Some(path) = resolve_in_cwd(val) {
+                            queue.push_back((path, false));
+                            *entry_count += 1;
+                            found_in_sub = true;
+                        } else {
+                            *unresolved = true;
+                            *unresolved_script_io = true;
+                        }
+                    } else if let Some(path) = resolve_in_cwd(word) {
+                        queue.push_back((path, false));
+                        *entry_count += 1;
+                        found_in_sub = true;
+                    }
+                }
+                if !found_in_sub {
+                    *unresolved = true;
+                    *unresolved_script_io = true;
+                    let is_known_python_tool_module = words.windows(2).any(|w| {
+                        w[0] == "-m"
+                            && matches!(
+                                w[1],
+                                "pytest"
+                                    | "unittest"
+                                    | "mypy"
+                                    | "ruff"
+                                    | "flake8"
+                                    | "black"
+                                    | "isort"
+                                    | "pylint"
+                            )
+                    });
+                    if !is_known_python_tool_module
+                        && words
+                            .iter()
+                            .any(|w| matches!(defs::program_name(w).as_str(), "python" | "python3"))
+                    {
+                        *unresolved_python = true;
+                    }
+                }
+                continue;
             }
-            if !found_in_sub {
-                unresolved = true;
+
+            // 4. Safe shell builtins & non-checking housekeeping utilities (`echo`, `mkdir`, etc.).
+            if SAFE_SHELL_BUILTINS.contains(&cmd_word) {
+                continue;
             }
+
+            // 5. Unknown program (e.g. `cspell src/app.ts`, `custom-policy-checker --strict`):
+            //    always fail closed with the broad non-`src/` fallback even if an argument happens
+            //    to name a tracked file.
+            *unresolved = true;
+            *unresolved_script_io = true;
+            let mut extra_files = Vec::new();
+            collect_dir_and_glob_args(words, &cur_dir, tree, pinned_dirs, &mut extra_files, true);
+            for f in extra_files {
+                queue.push_back((f, false));
+                *entry_count += 1;
+            }
+            for word in words {
+                if let Some(val) = strip_preload_flag_path(word) {
+                    if let Some(path) = resolve_in_cwd(val) {
+                        queue.push_back((path, false));
+                        *entry_count += 1;
+                    }
+                }
+            }
+        }
+        Some(())
+    };
+
+    while let Some((cmd_str, cwd_dir)) = command_queue.pop_front() {
+        if processed_commands.insert((cmd_str.clone(), cwd_dir.clone())) {
+            parse_command_string(
+                &cmd_str,
+                &cwd_dir,
+                &mut queue,
+                &mut command_queue,
+                &mut built_targets,
+                &mut pinned,
+                &mut pinned_dirs,
+                &mut entry_count,
+                &mut unresolved,
+                &mut invokes_test_runner,
+                &mut unresolved_python,
+                &mut unresolved_script_io,
+            )?;
         }
     }
 
@@ -2670,8 +5509,55 @@ fn collect_pinned_script_files(
         unresolved = true;
     }
 
-    let mut pinned = std::collections::BTreeSet::new();
-    while let Some(file) = queue.pop_front() {
+    let root_is_test_runner = is_test_runner_command(argv, from_scripts);
+    loop {
+        while let Some((cmd_str, cwd_dir)) = command_queue.pop_front() {
+            if processed_commands.len() >= 64 {
+                unresolved = true;
+                unresolved_script_io = true;
+                break;
+            }
+            if processed_commands.insert((cmd_str.clone(), cwd_dir.clone())) {
+                parse_command_string(
+                    &cmd_str,
+                    &cwd_dir,
+                    &mut queue,
+                    &mut command_queue,
+                    &mut built_targets,
+                    &mut pinned,
+                    &mut pinned_dirs,
+                    &mut entry_count,
+                    &mut unresolved,
+                    &mut invokes_test_runner,
+                    &mut unresolved_python,
+                    &mut unresolved_script_io,
+                )?;
+            }
+        }
+        // When the command is unresolved, invokes a test runner, or imports a bare package,
+        // trace tracked JS/TS/JSON tool configs (`eslint.config.*`, `vitest.config.*`, etc.) so
+        // their local imports and `'./...'` file references (e.g. `setupFiles`) are pinned too.
+        if !tool_configs_enqueued
+            && (unresolved || invokes_test_runner || has_bare_package_import || root_is_test_runner)
+        {
+            tool_configs_enqueued = true;
+            let mut cfg_count = 0usize;
+            for (path, mode) in tree {
+                if cfg_count >= 32 {
+                    break;
+                }
+                if matches!(mode.as_str(), "100644" | "100755") && is_tool_config_file_path(path) {
+                    queue.push_back((path.clone(), true));
+                    cfg_count += 1;
+                }
+            }
+        }
+        let Some((file, is_tool_config)) = queue.pop_front() else {
+            if command_queue.is_empty() {
+                break;
+            }
+            continue;
+        };
         if pinned.contains(&file) {
             continue;
         }
@@ -2702,40 +5588,165 @@ fn collect_pinned_script_files(
             continue;
         };
 
-        if file.to_ascii_lowercase().ends_with(".json") {
+        if is_tool_config {
+            for target in resolve_tool_config_relative_refs(&file, content, tree) {
+                queue.push_back((target, false));
+            }
+        }
+
+        let lower_file = file.to_ascii_lowercase();
+        if lower_file.ends_with(".json") || lower_file.ends_with(".jsonc") {
             continue;
         } else if is_js_like(&file, content) {
-            let (specs, js_unresolved) = extract_js_imports(content);
+            let (specs, literal_reads, js_unresolved) = extract_js_imports_and_reads(content);
             if js_unresolved {
                 unresolved = true;
+                if !is_tool_config {
+                    unresolved_script_io = true;
+                }
             }
             for spec in specs {
                 if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') {
                     if let Some(target) = resolve_js_import(&file, &spec, tree) {
-                        queue.push_back(target);
+                        queue.push_back((target, false));
                     } else {
                         unresolved = true;
+                        unresolved_script_io = true;
                     }
                 } else if spec.starts_with('#') {
                     // Package subpath import alias (`package.json#imports`).
                     unresolved = true;
+                    unresolved_script_io = true;
+                } else if spec.starts_with("@/")
+                    || spec.starts_with("~/")
+                    || spec == "@"
+                    || spec == "~"
+                {
+                    // Common path alias prefixes.
+                    unresolved = true;
+                    unresolved_script_io = true;
+                } else {
+                    let idx = ws_js_index
+                        .get_or_insert_with(|| load_workspace_js_index(git, repo, from_rev, tree));
+                    if idx
+                        .path_alias_prefixes
+                        .iter()
+                        .any(|p| spec.starts_with(p.as_str()))
+                    {
+                        unresolved = true;
+                        unresolved_script_io = true;
+                    } else if let Some((pkg_dir, manifest_path, entries)) = idx.packages.get(&spec)
+                    {
+                        queue.push_back((manifest_path.clone(), false));
+                        let mut resolved_entry = false;
+                        let anchor = format!("{pkg_dir}/package.json");
+                        for entry in entries {
+                            if let Some(target) = resolve_js_import(&anchor, entry, tree) {
+                                queue.push_back((target, false));
+                                resolved_entry = true;
+                                break;
+                            }
+                        }
+                        if !resolved_entry {
+                            unresolved = true;
+                            unresolved_script_io = true;
+                        }
+                    } else if let Some((pkg_dir, manifest_path, sub)) =
+                        idx.packages.iter().find_map(|(name, (dir, manifest, _))| {
+                            spec.strip_prefix(&format!("{name}/"))
+                                .map(|sub| (dir.clone(), manifest.clone(), sub.to_owned()))
+                        })
+                    {
+                        queue.push_back((manifest_path, false));
+                        let anchor = format!("{pkg_dir}/package.json");
+                        if let Some(target) = resolve_js_import(&anchor, &sub, tree) {
+                            queue.push_back((target, false));
+                        } else {
+                            unresolved = true;
+                            unresolved_script_io = true;
+                        }
+                    } else if is_pure_node_builtin(&spec) {
+                        // Pure Node.js standard library module (no fs/spawn/vm).
+                    } else if idx.declared_deps.contains(bare_import_package_name(&spec))
+                        || is_tool_config
+                    {
+                        // Declared third-party dependency (e.g. `eslint`, `vitest/node`): enable
+                        // aux pins while ordinary app source edits (`src/app.ts`) carry forward.
+                        has_bare_package_import = true;
+                    } else {
+                        // Undeclared bare import (could be a `baseUrl` import, an unlisted path
+                        // alias, or a workspace outside the index): fail closed.
+                        unresolved = true;
+                        unresolved_script_io = true;
+                        has_bare_package_import = true;
+                    }
+                }
+            }
+            let parent = file.rsplit_once('/').map_or("", |(d, _)| d);
+            for lit_path in literal_reads {
+                if let Some(target) = normalize_repo_rel(parent, &lit_path)
+                    .filter(|p| tree.contains_key(p))
+                    .or_else(|| normalize_repo_rel("", &lit_path).filter(|p| tree.contains_key(p)))
+                {
+                    queue.push_back((target, false));
                 }
             }
         } else if is_shell_like(&file, content) {
-            let (refs, sh_unresolved) = extract_shell_refs(&file, content, tree);
-            if sh_unresolved {
+            let sh = extract_shell_refs_with_scripts(&file, content, tree, from_scripts);
+            if sh.unresolved {
                 unresolved = true;
             }
+            if sh.unresolved_io {
+                unresolved_script_io = true;
+            }
+            if sh.invokes_test_runner {
+                invokes_test_runner = true;
+            }
+            for dir in sh.pinned_dirs {
+                pinned_dirs.insert(dir);
+            }
+            for target in sh.resolved_files {
+                queue.push_back((target, false));
+            }
+            for extra_cmd in sh.extra_commands {
+                command_queue.push_back((extra_cmd, String::new()));
+            }
+        } else if is_python_like(&file, content) {
+            let (refs, py_literal_reads, py_unresolved) =
+                extract_python_imports(&file, content, tree);
+            if py_unresolved {
+                unresolved = true;
+                unresolved_python = true;
+                unresolved_script_io = true;
+            }
             for target in refs {
-                queue.push_back(target);
+                queue.push_back((target, false));
+            }
+            let parent = file.rsplit_once('/').map_or("", |(d, _)| d);
+            for lit_path in py_literal_reads {
+                if let Some(target) = normalize_repo_rel(parent, &lit_path)
+                    .filter(|p| tree.contains_key(p))
+                    .or_else(|| normalize_repo_rel("", &lit_path).filter(|p| tree.contains_key(p)))
+                {
+                    queue.push_back((target, false));
+                }
             }
         } else {
             // Unrecognized script language: keep this file pinned and fall back to pinning trees.
             unresolved = true;
+            unresolved_script_io = true;
         }
     }
 
-    Some((pinned, unresolved))
+    Some(PinnedScripts {
+        files: pinned,
+        dirs: pinned_dirs,
+        unresolved,
+        has_bare_package_import,
+        invokes_test_runner,
+        unresolved_python,
+        unresolved_script_io,
+    })
 }
 
 /// The done gates' reading of the landed change.
@@ -10802,31 +13813,49 @@ mod tests {
 
     #[test]
     fn carry_forward_reprompts_on_setup_mocks_env_ignore_runtime_io_spawn_and_case_collisions() {
-        // 1. Test setup, mocks, env, and ignore files must be treated as config/manifest changes.
+        // 1. Core runtime `.env` files remain always-pinned; ignore, snapshot, `.env.example`,
+        //    mocks/fixtures, and test-setup files are pinned conditionally for unresolved commands
+        //    and test runners (not over-pinned for fully resolved non-test scripts).
+        for path in [".env", ".env.test", ".env.local"] {
+            assert!(
+                is_manifest_lockfile_or_config(path),
+                "must treat {path} as always-pinned runtime env config"
+            );
+        }
         for path in [
-            ".env",
-            ".env.test",
-            ".env.local",
             ".prettierignore",
             ".gitignore",
             ".biomeignore",
+            ".env.example",
             "__mocks__/db.js",
             "src/__mocks__/client.ts",
             "__fixtures__/data.json",
+            "src/components/__snapshots__/Button.test.tsx.snap",
             "vitest.setup.ts",
             "setup-tests.js",
             "global-setup.mjs",
-            "src/auth.mock.ts",
-            "src/harness.setup.js",
+            "src/auth.test.mock.ts",
+            "src/harness.spec.setup.js",
         ] {
             assert!(
-                is_manifest_lockfile_or_config(path),
-                "must treat {path} as pinned config/setup/mock/env/ignore"
+                is_test_or_unresolved_aux_path(path),
+                "must treat {path} as test/unresolved aux pin"
+            );
+            assert!(
+                !is_manifest_lockfile_or_config(path),
+                "must NOT always-pin {path} for fully resolved scripts"
             );
         }
-        // Ordinary app source files remain carry-forward eligible.
-        assert!(!is_manifest_lockfile_or_config("src/app.js"));
-        assert!(!is_manifest_lockfile_or_config("src/bookings.js"));
+        // Ordinary app source files (including `.setup.`/`.mock.` app components) are never pinned.
+        for path in [
+            "src/app.js",
+            "src/bookings.js",
+            "src/onboarding.setup.tsx",
+            "src/auth.mock.ts",
+        ] {
+            assert!(!is_manifest_lockfile_or_config(path));
+            assert!(!is_test_or_unresolved_aux_path(path));
+        }
 
         // 2. Runtime file reads and process spawns in JS/TS & shell scripts mark `unresolved = true`.
         let (_, read_unresolved) =
@@ -10952,6 +13981,2122 @@ mod tests {
         assert!(
             !command_unchanged_between(&git, repo, None, &rev_tools, &rev_case, &argv),
             "case-only path collision for a pinned script must fail closed and re-prompt"
+        );
+    }
+
+    #[test]
+    fn carry_forward_followup_m1_m2_l1_regressions() {
+        // Regressions for the #879 review follow-up:
+        // - M1 (B2): aliased reads (`import { readFile as rf } from 'node:fs/promises'; rf(...)`)
+        //   mark the script unresolved and pin literal read paths.
+        // - M1 (B5): Python checks pin local imports (`import lib.helpers` / `from lib.helpers import run`,
+        //   relative imports, package `__init__.py`, and transitive Python imports).
+        // - M2 (O1–O3, O9): ignore files, snapshots, `.env.example`, and mock/fixture pins apply
+        //   only when unresolved or a test runner (not for fully resolved scripts), and loose
+        //   `.setup.` / `.mock.` basename matching does not pin app components like
+        //   `src/onboarding.setup.tsx`.
+        // - L1 (C1, C2, C3, C4): `has_case_collision` only triggers for pinned paths (plus
+        //   unresolved/test dirs when unresolved/test-runner) and only for collisions introduced
+        //   or touched by the new commit.
+        fn put(repo: &Path, path: &str, body: &str) {
+            let p = repo.join(path);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(p, body).unwrap();
+        }
+        fn run_git(git: &tamma_git::Git, repo: &Path, args: &[&str]) -> String {
+            let out = git.cmd(repo).args(args).run_allow_fail().unwrap();
+            assert!(out.success(), "git {args:?} failed: {}", out.stderr);
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        }
+        fn commit(git: &tamma_git::Git, repo: &Path, msg: &str) -> String {
+            run_git(git, repo, &["add", "-A"]);
+            run_git(
+                git,
+                repo,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    msg,
+                ],
+            );
+            run_git(git, repo, &["rev-parse", "HEAD"])
+        }
+
+        // Unit check for M1 (B2): aliased imports & destructured/assigned read aliases mark unresolved.
+        for src in [
+            "import { readFile as rf } from 'node:fs/promises';\nconst r = await rf('src/lint-rules.json','utf8');\n",
+            "const { readFileSync: rf } = require('fs');\nrf('src/lint-rules.json', 'utf8');\n",
+            "import fs from 'node:fs';\nconst rf = fs.readFileSync;\nrf('src/lint-rules.json', 'utf8');\n",
+        ] {
+            let (_, literal_reads, unresolved) = extract_js_imports_and_reads(src);
+            assert!(unresolved, "aliased read must mark unresolved: {src}");
+            assert!(
+                literal_reads.iter().any(|p| p == "src/lint-rules.json"),
+                "expected literal read path src/lint-rules.json, got {literal_reads:?}"
+            );
+        }
+
+        let pkg = r#"{
+            "scripts": {
+                "lint": "node scripts/lint.mjs",
+                "lintaliased": "node scripts/aliased.mjs",
+                "lintresolved": "node scripts/resolved.mjs",
+                "test": "vitest run",
+                "py": "python3 tools/check.py",
+                "pyrel": "python3 tools/check_rel.py"
+            }
+        }"#;
+        let base: &[(&str, &str)] = &[
+            ("package.json", pkg),
+            (
+                "scripts/lint.mjs",
+                "import fs from 'node:fs';\nconst rules = JSON.parse(fs.readFileSync('src/lint-rules.json','utf8'));\nconsole.log(rules);\n",
+            ),
+            (
+                "scripts/aliased.mjs",
+                "import { readFile as rf } from 'node:fs/promises';\nconst r = await rf('src/lint-rules.json','utf8');\nif (JSON.parse(r).fail) process.exit(1);\n",
+            ),
+            (
+                "scripts/resolved.mjs",
+                "import { ok } from './resolved_helper.mjs';\nif (!ok()) process.exit(1);\n",
+            ),
+            (
+                "scripts/resolved_helper.mjs",
+                "export const ok = () => true;\n",
+            ),
+            ("tools/check.py", "from lib.helpers import run\nrun()\n"),
+            ("tools/check_rel.py", "from . import py_sub\npy_sub.ok()\n"),
+            ("tools/py_sub.py", "import lib.nested.deep\ndef ok():\n    pass\n"),
+            ("lib/__init__.py", "INIT = 1\n"),
+            ("lib/helpers.py", "def run():\n    pass\n"),
+            ("lib/nested/deep.py", "X = 1\n"),
+            ("src/lint-rules.json", "{}\n"),
+            ("src/app.ts", "export const v = 1;\n"),
+            ("src/onboarding.setup.tsx", "export const S = 1;\n"),
+            (
+                "src/components/__snapshots__/Button.test.tsx.snap",
+                "exports[`a`] = `1`;\n",
+            ),
+            ("src/__mocks__/client.ts", "export const m = 1;\n"),
+            (".gitignore", "node_modules\n"),
+            (".env.example", "A=1\n"),
+        ];
+
+        let run_case =
+            |label: &str, argv: &[&str], edits: &[(&str, &str)], expected_carried: bool| {
+                let tmp = tempfile::tempdir().unwrap();
+                let repo = tmp.path();
+                let git = tamma_git::Git::system().unwrap();
+                run_git(&git, repo, &["init", "-b", "main"]);
+                for (p, b) in base {
+                    put(repo, p, b);
+                }
+                let rev1 = commit(&git, repo, "base");
+                for (p, b) in edits {
+                    put(repo, p, b);
+                }
+                let rev2 = commit(&git, repo, "edit");
+                let argv_vec: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+                let ctx = GateContext {
+                    texts: Vec::new(),
+                    confirmed: vec![(rev1, crate::done_gates::argv_digest(&argv_vec))],
+                    exact: Vec::new(),
+                };
+                let carried = ctx.confirmed_at(&git, repo, None, &rev2, &argv_vec);
+                assert_eq!(
+                    carried, expected_carried,
+                    "case `{label}`: expected carried={expected_carried}, got {carried}"
+                );
+            };
+
+        // M1 (B1, B2): direct and aliased reads pin their target & mark unresolved.
+        run_case(
+            "B1: direct readFileSync src/lint-rules.json",
+            &["npm", "run", "lint"],
+            &[("src/lint-rules.json", "{\"x\":1}\n")],
+            false,
+        );
+        run_case(
+            "B2: aliased readFile src/lint-rules.json",
+            &["npm", "run", "lintaliased"],
+            &[("src/lint-rules.json", "{\"fail\":0}\n")],
+            false,
+        );
+        run_case(
+            "B2: aliased readFile marks script unresolved (tools/ change re-prompts)",
+            &["npm", "run", "lintaliased"],
+            &[("tools/extra.py", "x = 1\n")],
+            false,
+        );
+        run_case(
+            "B2: aliased readFile still carries forward ordinary src/app.ts edit",
+            &["npm", "run", "lintaliased"],
+            &[("src/app.ts", "export const v = 2;\n")],
+            true,
+        );
+
+        // M1 (B5): Python local imports (from/import, __init__.py, relative, transitive) are pinned.
+        run_case(
+            "B5: python3 check imports lib/helpers.py",
+            &["npm", "run", "py"],
+            &[("lib/helpers.py", "def run():\n    raise SystemExit(0)\n")],
+            false,
+        );
+        run_case(
+            "B5: python3 check pins enclosing lib/__init__.py",
+            &["npm", "run", "py"],
+            &[("lib/__init__.py", "INIT = 2\n")],
+            false,
+        );
+        run_case(
+            "B5: python3 relative + transitive import pins lib/nested/deep.py",
+            &["npm", "run", "pyrel"],
+            &[("lib/nested/deep.py", "X = 2\n")],
+            false,
+        );
+        run_case(
+            "B5: python3 check still carries forward ordinary src/app.ts edit",
+            &["npm", "run", "py"],
+            &[("src/app.ts", "export const v = 2;\n")],
+            true,
+        );
+
+        // M2 (O1, O2, O3, O9): fully resolved scripts do NOT over-pin ignore/snapshot/.env.example/mocks/app `.setup.`.
+        run_case(
+            "O1: .gitignore edit carries forward for resolved script",
+            &["npm", "run", "lintresolved"],
+            &[(".gitignore", "node_modules\ndist\n")],
+            true,
+        );
+        run_case(
+            "O2: .env.example edit carries forward for resolved script",
+            &["npm", "run", "lintresolved"],
+            &[(".env.example", "A=1\nB=2\n")],
+            true,
+        );
+        run_case(
+            "O3: snapshot edit carries forward for resolved script",
+            &["npm", "run", "lintresolved"],
+            &[(
+                "src/components/__snapshots__/Button.test.tsx.snap",
+                "exports[`a`] = `2`;\n",
+            )],
+            true,
+        );
+        run_case(
+            "O3b: __mocks__ edit carries forward for resolved script",
+            &["npm", "run", "lintresolved"],
+            &[("src/__mocks__/client.ts", "export const m = 2;\n")],
+            true,
+        );
+        run_case(
+            "O9: src/onboarding.setup.tsx carries forward for resolved script",
+            &["npm", "run", "lintresolved"],
+            &[("src/onboarding.setup.tsx", "export const S = 2;\n")],
+            true,
+        );
+        run_case(
+            "O9: src/onboarding.setup.tsx carries forward for test runner too",
+            &["npm", "test"],
+            &[("src/onboarding.setup.tsx", "export const S = 2;\n")],
+            true,
+        );
+        // Meanwhile, test runners STILL pin snapshots, mocks, ignore files, and `.env.example`.
+        run_case(
+            "M2 control: vitest test runner still pins snapshots",
+            &["npm", "test"],
+            &[(
+                "src/components/__snapshots__/Button.test.tsx.snap",
+                "exports[`a`] = `2`;\n",
+            )],
+            false,
+        );
+        run_case(
+            "M2 control: vitest test runner still pins __mocks__",
+            &["npm", "test"],
+            &[("src/__mocks__/client.ts", "export const m = 2;\n")],
+            false,
+        );
+        run_case(
+            "M2 control: vitest test runner still pins .env.example",
+            &["npm", "test"],
+            &[(".env.example", "A=1\nB=2\n")],
+            false,
+        );
+        run_case(
+            "M2 control: unresolved script still pins .gitignore",
+            &["npm", "run", "lintaliased"],
+            &[(".gitignore", "node_modules\ndist\n")],
+            false,
+        );
+
+        // L1 (C1, C2, C3, C4): case-collision scoping & new-commit-only checks.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path();
+            let git = tamma_git::Git::system().unwrap();
+            run_git(&git, repo, &["init", "-b", "main"]);
+            for (p, b) in base {
+                put(repo, p, b);
+            }
+            let rev1 = commit(&git, repo, "base");
+
+            // Add an unrelated case collision under docs/Tests vs docs/tests.
+            let tmpf = repo.join("x.tmp");
+            std::fs::write(&tmpf, "x\n").unwrap();
+            let oid = run_git(&git, repo, &["hash-object", "-w", tmpf.to_str().unwrap()]);
+            std::fs::remove_file(&tmpf).unwrap();
+            run_git(
+                &git,
+                repo,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("100644,{oid},docs/Tests/readme.md"),
+                ],
+            );
+            run_git(
+                &git,
+                repo,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("100644,{oid},docs/tests/README.md"),
+                ],
+            );
+            run_git(
+                &git,
+                repo,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    "unrelated collision",
+                ],
+            );
+            let rev2 = run_git(&git, repo, &["rev-parse", "HEAD"]);
+
+            let resolved_argv: Vec<String> = ["npm", "run", "lintresolved"]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            let aliased_argv: Vec<String> = ["npm", "run", "lintaliased"]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+
+            // C1: unrelated collision in docs/Tests vs docs/tests does NOT block a resolved script.
+            let ctx1 = GateContext {
+                texts: Vec::new(),
+                confirmed: vec![(rev1, crate::done_gates::argv_digest(&resolved_argv))],
+                exact: Vec::new(),
+            };
+            assert!(
+                ctx1.confirmed_at(&git, repo, None, &rev2, &resolved_argv),
+                "C1: unrelated docs/Tests collision must not block a fully resolved script"
+            );
+
+            // C2: pre-existing collision in `rev2` followed by ordinary `src/app.ts` edit in `rev3`
+            // must carry forward for BOTH resolved and unresolved commands.
+            put(repo, "src/app.ts", "export const v = 3;\n");
+            run_git(&git, repo, &["add", "src/app.ts"]);
+            run_git(
+                &git,
+                repo,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    "ordinary app edit",
+                ],
+            );
+            let rev3 = run_git(&git, repo, &["rev-parse", "HEAD"]);
+            let ctx2_resolved = GateContext {
+                texts: Vec::new(),
+                confirmed: vec![(rev2.clone(), crate::done_gates::argv_digest(&resolved_argv))],
+                exact: Vec::new(),
+            };
+            assert!(
+                ctx2_resolved.confirmed_at(&git, repo, None, &rev3, &resolved_argv),
+                "C2: pre-existing collision must not block carry-forward on ordinary edit (resolved)"
+            );
+            let ctx2_unresolved = GateContext {
+                texts: Vec::new(),
+                confirmed: vec![(rev2, crate::done_gates::argv_digest(&aliased_argv))],
+                exact: Vec::new(),
+            };
+            assert!(
+                ctx2_unresolved.confirmed_at(&git, repo, None, &rev3, &aliased_argv),
+                "C2: pre-existing collision must not block carry-forward on ordinary edit (unresolved)"
+            );
+
+            // C3: case-only rename of an unpinned app file (`src/app.ts` -> `src/App.ts`) carries forward.
+            run_git(&git, repo, &["mv", "src/app.ts", "src/App.ts"]);
+            run_git(
+                &git,
+                repo,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    "rename unpinned src",
+                ],
+            );
+            let rev4 = run_git(&git, repo, &["rev-parse", "HEAD"]);
+            let ctx3 = GateContext {
+                texts: Vec::new(),
+                confirmed: vec![(rev3, crate::done_gates::argv_digest(&resolved_argv))],
+                exact: Vec::new(),
+            };
+            assert!(
+                ctx3.confirmed_at(&git, repo, None, &rev4, &resolved_argv),
+                "C3: case-only rename of unpinned src file must carry forward"
+            );
+
+            // C4: case-only rename of the pinned script itself MUST re-prompt.
+            run_git(
+                &git,
+                repo,
+                &["mv", "scripts/resolved.mjs", "scripts/Resolved.mjs"],
+            );
+            run_git(
+                &git,
+                repo,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    "rename pinned script",
+                ],
+            );
+            let rev5 = run_git(&git, repo, &["rev-parse", "HEAD"]);
+            let ctx4 = GateContext {
+                texts: Vec::new(),
+                confirmed: vec![(rev4, crate::done_gates::argv_digest(&resolved_argv))],
+                exact: Vec::new(),
+            };
+            assert!(
+                !ctx4.confirmed_at(&git, repo, None, &rev5, &resolved_argv),
+                "C4: case-only rename of pinned script must re-prompt"
+            );
+        }
+    }
+
+    #[test]
+    fn carry_forward_pr881_review_regressions() {
+        // Regressions for the Opus review of PR #881:
+        // - BLOCKING 1 (N1, N2, K1): bare package imports (`eslint`, `vitest/node`) enable aux
+        //   pins (`.eslintignore`, snapshots) while ordinary `src/app.ts` edits carry forward.
+        // - MEDIUM 2 (P1–P4, P9, P10): unresolved Python pins every tracked `*.py`; `sys.path`,
+        //   `PYTHONPATH=`, unfound non-stdlib local imports, `from os import system`, and
+        //   `from pathlib import Path as P ... P(...).read_text()` mark unresolved / pin reads.
+        // - MEDIUM 3 (N4): template-literal read paths (`fs.readFileSync(\`src/lint-rules.json\`)`).
+        // - LOW (P8 + `is_test_runner_command`): Python resolves script's own folder before repo
+        //   root; `is_test_runner_command` covers `pnpm exec vitest`, `yarn vitest`,
+        //   `react-scripts test`, `turbo`/`nx` test, `make test`, `uv run`/`poetry run pytest`,
+        //   and `tox`.
+        fn put(repo: &Path, path: &str, body: &str) {
+            let p = repo.join(path);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(p, body).unwrap();
+        }
+        fn run_git(git: &tamma_git::Git, repo: &Path, args: &[&str]) -> String {
+            let out = git.cmd(repo).args(args).run_allow_fail().unwrap();
+            assert!(out.success(), "git {args:?} failed: {}", out.stderr);
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        }
+        fn commit(git: &tamma_git::Git, repo: &Path, msg: &str) -> String {
+            run_git(git, repo, &["add", "-A"]);
+            run_git(
+                git,
+                repo,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    msg,
+                ],
+            );
+            run_git(git, repo, &["rev-parse", "HEAD"])
+        }
+
+        // LOW: `is_test_runner_command` coverage.
+        let empty_scripts = std::collections::BTreeMap::new();
+        for cmd in [
+            &["pnpm", "exec", "vitest"][..],
+            &["yarn", "vitest"][..],
+            &["pnpm", "vitest", "run"][..],
+            &["react-scripts", "test"][..],
+            &["turbo", "test"][..],
+            &["turbo", "run", "test"][..],
+            &["nx", "test", "web"][..],
+            &["nx", "run-many", "-t", "test"][..],
+            &["nx", "run", "web:test"][..],
+            &["make", "test"][..],
+            &["uv", "run", "pytest"][..],
+            &["poetry", "run", "pytest"][..],
+            &["tox"][..],
+        ] {
+            let argv: Vec<String> = cmd.iter().map(|s| (*s).to_owned()).collect();
+            assert!(
+                is_test_runner_command(&argv, &empty_scripts),
+                "expected test runner for {cmd:?}"
+            );
+        }
+        let scripts_with_react: std::collections::BTreeMap<String, String> = [
+            (
+                "ci".to_owned(),
+                "react-scripts test --watchAll=false".to_owned(),
+            ),
+            ("lint".to_owned(), "node scripts/resolved.mjs".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        assert!(is_test_runner_command(
+            &["npm".into(), "run".into(), "ci".into()],
+            &scripts_with_react
+        ));
+        assert!(!is_test_runner_command(
+            &["npm".into(), "run".into(), "lint".into()],
+            &scripts_with_react
+        ));
+
+        let pkg = r#"{
+            "scripts": {
+                "eslintapi": "node scripts/eslint-api.mjs",
+                "vitapi": "node scripts/vit-api.mjs",
+                "tpl": "node scripts/tpl.mjs",
+                "destr": "node scripts/destr.mjs",
+                "assign": "node scripts/assign.mjs",
+                "pysys": "python3 tools/pysys.py",
+                "pyenv": "PYTHONPATH=lib python3 tools/pyenv.py",
+                "pyosimp": "python3 tools/pyos.py",
+                "pypath": "python3 tools/pypath.py",
+                "pyrel": "python3 tools/pkg/rel.py",
+                "pyinit": "python3 tools/pyinit.py",
+                "pytrans": "python3 tools/pytrans.py",
+                "pyshadow": "python3 tools/shadow.py",
+                "pyimplib": "python3 tools/implib.py",
+                "pydunder": "python3 tools/dunder.py"
+            }
+        }"#;
+        let base: &[(&str, &str)] = &[
+            ("package.json", pkg),
+            (
+                "scripts/eslint-api.mjs",
+                "import { ESLint } from 'eslint';\nconst r = await new ESLint().lintFiles(['src']);\nif (r.some(x => x.errorCount)) process.exit(1);\n",
+            ),
+            (
+                "scripts/vit-api.mjs",
+                "import { startVitest } from 'vitest/node';\nconst v = await startVitest('test', []);\nprocess.exit(v.state.getCountOfFailedTests() ? 1 : 0);\n",
+            ),
+            (
+                "scripts/tpl.mjs",
+                "import fs from 'node:fs';\nconst r = JSON.parse(fs.readFileSync(`src/lint-rules.json`, 'utf8'));\nif (r.fail) process.exit(1);\n",
+            ),
+            (
+                "scripts/destr.mjs",
+                "const fs = require('fs');\nconst { readFileSync: rf } = fs;\nif (JSON.parse(rf('src/lint-rules.json','utf8')).fail) process.exit(1);\n",
+            ),
+            (
+                "scripts/assign.mjs",
+                "const fs = require('fs');\nconst rf = fs.readFileSync;\nif (JSON.parse(rf('src/lint-rules.json','utf8')).fail) process.exit(1);\n",
+            ),
+            (
+                "tools/pysys.py",
+                "import sys\nsys.path.insert(0, 'lib')\nimport helpers\nhelpers.run()\n",
+            ),
+            ("tools/pyenv.py", "import helpers\nhelpers.run()\n"),
+            ("tools/pyos.py", "from os import system\nsystem('sh build/x.sh')\n"),
+            ("build/x.sh", "exit 1\n"),
+            (
+                "tools/pypath.py",
+                "from pathlib import Path as P\nimport json\nif json.loads(P('src/lint-rules.json').read_text()).get('fail'): raise SystemExit(1)\n",
+            ),
+            ("tools/pkg/__init__.py", "\n"),
+            (
+                "tools/pkg/rel.py",
+                "from .sib import go\nfrom ..shared import base\ngo()\n",
+            ),
+            ("tools/pkg/sib.py", "def go():\n    pass\n"),
+            ("tools/shared/__init__.py", "\n"),
+            ("tools/shared/base.py", "X = 1\n"),
+            ("tools/pyinit.py", "import mypkg.sub\n"),
+            ("mypkg/__init__.py", "import os\n"),
+            ("mypkg/sub.py", "Y = 1\n"),
+            ("tools/pytrans.py", "from lib.a import f\nf()\n"),
+            ("lib/a.py", "from lib.b import g\ndef f():\n    g()\n"),
+            ("lib/b.py", "def g():\n    pass\n"),
+            ("lib/helpers.py", "def run():\n    pass\n"),
+            ("tools/shadow.py", "import shadowmod\nshadowmod.run()\n"),
+            ("shadowmod.py", "def run(): pass\n"),
+            ("tools/shadowmod.py", "def run(): pass\n"),
+            (
+                "tools/implib.py",
+                "import importlib\nm = importlib.import_module('lib.helpers')\nm.run()\n",
+            ),
+            (
+                "tools/dunder.py",
+                "m = __import__('lib.helpers', fromlist=['run'])\nm.run()\n",
+            ),
+            ("src/lint-rules.json", "{}\n"),
+            ("src/app.ts", "export const v = 1;\n"),
+            (
+                "src/components/__snapshots__/Button.test.tsx.snap",
+                "exports[`a`] = `1`;\n",
+            ),
+            (".eslintignore", "dist\n"),
+        ];
+
+        let run_case = |label: &str, argv: &[&str], edits: &[(&str, &str)], expected: bool| {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path();
+            let git = tamma_git::Git::system().unwrap();
+            run_git(&git, repo, &["init", "-b", "main"]);
+            for (p, b) in base {
+                put(repo, p, b);
+            }
+            let rev1 = commit(&git, repo, "base");
+            for (p, b) in edits {
+                put(repo, p, b);
+            }
+            let rev2 = commit(&git, repo, "edit");
+            let argv_vec: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+            let ctx = GateContext {
+                texts: Vec::new(),
+                confirmed: vec![(rev1, crate::done_gates::argv_digest(&argv_vec))],
+                exact: Vec::new(),
+            };
+            let carried = ctx.confirmed_at(&git, repo, None, &rev2, &argv_vec);
+            assert_eq!(
+                carried, expected,
+                "probe `{label}`: expected carried={expected}, got {carried}"
+            );
+        };
+
+        // BLOCKING 1: bare package imports enable aux pins; ordinary src/app.ts still carries.
+        run_case(
+            "N1: ESLint API script, .eslintignore edit",
+            &["npm", "run", "eslintapi"],
+            &[(".eslintignore", "src\n")],
+            false,
+        );
+        run_case(
+            "N2: vitest/node API script, snapshot edit",
+            &["npm", "run", "vitapi"],
+            &[(
+                "src/components/__snapshots__/Button.test.tsx.snap",
+                "exports[`a`] = `X`;\n",
+            )],
+            false,
+        );
+        run_case(
+            "K1: ESLint API script, ordinary src/app.ts edit carries",
+            &["npm", "run", "eslintapi"],
+            &[("src/app.ts", "export const v = 9;\n")],
+            true,
+        );
+
+        // MEDIUM 3: template-literal read paths + destructure/assign aliases.
+        run_case(
+            "N4: template-literal readFileSync path",
+            &["npm", "run", "tpl"],
+            &[("src/lint-rules.json", "{\"fail\":0}\n")],
+            false,
+        );
+        run_case(
+            "N5: destructure alias readFileSync: rf",
+            &["npm", "run", "destr"],
+            &[("src/lint-rules.json", "{\"fail\":0}\n")],
+            false,
+        );
+        run_case(
+            "N6: assign alias rf = fs.readFileSync",
+            &["npm", "run", "assign"],
+            &[("src/lint-rules.json", "{\"fail\":0}\n")],
+            false,
+        );
+
+        // MEDIUM 2 & LOW (P1–P10, K2): Python hardening.
+        run_case(
+            "P1: sys.path.insert + import helpers",
+            &["npm", "run", "pysys"],
+            &[("lib/helpers.py", "def run(): raise SystemExit(0)\n")],
+            false,
+        );
+        run_case(
+            "P2: PYTHONPATH=lib env + import helpers",
+            &["npm", "run", "pyenv"],
+            &[("lib/helpers.py", "def run(): raise SystemExit(0)\n")],
+            false,
+        );
+        run_case(
+            "P3: from os import system; system('sh build/x.sh')",
+            &["npm", "run", "pyosimp"],
+            &[("build/x.sh", "exit 0\n")],
+            false,
+        );
+        run_case(
+            "P4: Path alias P('src/lint-rules.json').read_text()",
+            &["npm", "run", "pypath"],
+            &[("src/lint-rules.json", "{\"fail\":0}\n")],
+            false,
+        );
+        run_case(
+            "P5a: relative from .sib",
+            &["npm", "run", "pyrel"],
+            &[("tools/pkg/sib.py", "def go(): raise SystemExit(0)\n")],
+            false,
+        );
+        run_case(
+            "P5b: relative from ..shared import base",
+            &["npm", "run", "pyrel"],
+            &[("tools/shared/base.py", "X = 2\n")],
+            false,
+        );
+        run_case(
+            "P5c: package tools/pkg/__init__.py",
+            &["npm", "run", "pyrel"],
+            &[("tools/pkg/__init__.py", "import sys\n")],
+            false,
+        );
+        run_case(
+            "P6: import mypkg.sub -> mypkg/__init__.py",
+            &["npm", "run", "pyinit"],
+            &[("mypkg/__init__.py", "import sys\n")],
+            false,
+        );
+        run_case(
+            "P7: transitive lib/a -> lib/b",
+            &["npm", "run", "pytrans"],
+            &[("lib/b.py", "def g(): raise SystemExit(0)\n")],
+            false,
+        );
+        run_case(
+            "P8: shadow module in script folder wins",
+            &["npm", "run", "pyshadow"],
+            &[("tools/shadowmod.py", "def run(): raise SystemExit(0)\n")],
+            false,
+        );
+        run_case(
+            "P9: importlib.import_module('lib.helpers')",
+            &["npm", "run", "pyimplib"],
+            &[("lib/helpers.py", "def run(): raise SystemExit(0)\n")],
+            false,
+        );
+        run_case(
+            "P10: __import__('lib.helpers')",
+            &["npm", "run", "pydunder"],
+            &[("lib/helpers.py", "def run(): raise SystemExit(0)\n")],
+            false,
+        );
+        run_case(
+            "K2: pyrel ordinary src/app.ts edit carries",
+            &["npm", "run", "pyrel"],
+            &[("src/app.ts", "export const v = 9;\n")],
+            true,
+        );
+    }
+
+    #[test]
+    fn rereview_pr881_probes() {
+        fn put(repo: &Path, path: &str, body: &str) {
+            let p = repo.join(path);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(p, body).unwrap();
+        }
+        fn run_git(git: &tamma_git::Git, repo: &Path, args: &[&str]) -> String {
+            let out = git.cmd(repo).args(args).run_allow_fail().unwrap();
+            assert!(out.success(), "git {args:?} failed: {}", out.stderr);
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        }
+        fn commit(git: &tamma_git::Git, repo: &Path, msg: &str) -> String {
+            run_git(git, repo, &["add", "-A"]);
+            run_git(
+                git,
+                repo,
+                &[
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@e.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    msg,
+                ],
+            );
+            run_git(git, repo, &["rev-parse", "HEAD"])
+        }
+        let pkg = r#"{"scripts":{
+            "urlread":"node scripts/urlread.mjs",
+            "pjoin":"python3 tools/pjoin.py",
+            "pynode":"python3 tools/pynode.py",
+            "ws":"node scripts/ws.mjs",
+            "shcheck":"bash scripts/check.sh",
+            "rules":"node lib/rules.js",
+            "shvitest":"bash scripts/vt.sh",
+            "req":"node --require=./scripts/setup.cjs scripts/plain.mjs",
+            "aio":"python3 tools/aio.py",
+            "alias":"node scripts/alias.mjs",
+            "pyposix":"python3 tools/pyposix.py",
+            "pymp":"python3 tools/pymp.py"
+        }}"#;
+        let base: &[(&str, &str)] = &[
+            ("package.json", pkg),
+            (
+                "scripts/urlread.mjs",
+                "import { readFileSync } from 'node:fs';\nconst r = JSON.parse(readFileSync(new URL('../data/allow.json', import.meta.url), 'utf8'));\nif (r.fail) process.exit(1);\n",
+            ),
+            ("data/allow.json", "{\"fail\":1}\n"),
+            (
+                "tools/pjoin.py",
+                "import json, os\nHERE = os.path.dirname(__file__)\nif json.load(open(os.path.join(HERE, '..', 'data', 'allow.json'))).get('fail'): raise SystemExit(1)\n",
+            ),
+            (
+                "tools/pynode.py",
+                "from os import system\nraise SystemExit(system('node lib/rules.js'))\n",
+            ),
+            ("lib/rules.js", "process.exit(1);\n"),
+            (
+                "scripts/ws.mjs",
+                "import { check } from '@acme/rules';\nprocess.exit(check() ? 0 : 1);\n",
+            ),
+            (
+                "packages/rules/package.json",
+                "{\"name\":\"@acme/rules\",\"main\":\"index.js\"}\n",
+            ),
+            (
+                "packages/rules/index.js",
+                "export const check = () => false;\n",
+            ),
+            ("scripts/check.sh", "set -e\nnpm run rules\n"),
+            ("scripts/vt.sh", "set -e\nnpx vitest run\n"),
+            ("src/__snapshots__/a.test.ts.snap", "exports[`a`] = `1`;\n"),
+            ("scripts/setup.cjs", "process.exitCode = 1;\n"),
+            ("scripts/plain.mjs", "console.log('ok');\n"),
+            (
+                "tools/aio.py",
+                "import asyncio\nasync def m():\n    p = await asyncio.create_subprocess_exec('node', 'lib/rules.js')\n    raise SystemExit(await p.wait())\nasyncio.run(m())\n",
+            ),
+            (
+                "scripts/alias.mjs",
+                "import { check } from '@/rules';\nprocess.exit(check() ? 0 : 1);\n",
+            ),
+            (
+                "tools/pyposix.py",
+                "import os\nos.posix_spawn('/usr/bin/env', ['env', 'node', 'lib/rules.js'], os.environ)\n",
+            ),
+            (
+                "tools/pymp.py",
+                "import multiprocessing\nmultiprocessing.set_start_method('spawn')\n",
+            ),
+            ("pkg/foo/foo_test.go", "package foo\n"),
+            ("pkg/foo/testdata/golden.txt", "want 1\n"),
+            ("cypress/e2e/app.cy.ts", "it('x', () => {});\n"),
+            ("src/app.ts", "export const v = 1;\n"),
+            ("src/app.py", "V = 1\n"),
+            (".editorconfig", "[*]\nindent_size = 2\n"),
+            (".browserslistrc", "defaults\n"),
+            ("commitlint.config.js", "module.exports = {};\n"),
+            ("knip.json", "{}\n"),
+        ];
+        let mut failures = Vec::new();
+        let mut run_case = |label: &str, argv: &[&str], edits: &[(&str, &str)], expected: bool| {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path();
+            let git = tamma_git::Git::system().unwrap();
+            run_git(&git, repo, &["init", "-b", "main"]);
+            for (p, b) in base {
+                put(repo, p, b);
+            }
+            let rev1 = commit(&git, repo, "base");
+            for (p, b) in edits {
+                put(repo, p, b);
+            }
+            let rev2 = commit(&git, repo, "edit");
+            let argv_vec: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+            let ctx = GateContext {
+                texts: Vec::new(),
+                confirmed: vec![(rev1, crate::done_gates::argv_digest(&argv_vec))],
+                exact: Vec::new(),
+            };
+            let carried = ctx.confirmed_at(&git, repo, None, &rev2, &argv_vec);
+            if carried != expected {
+                failures.push(format!("{label}: carried={carried} (expected {expected})"));
+            }
+        };
+        run_case(
+            "R1 new URL(../data/allow.json) read",
+            &["npm", "run", "urlread"],
+            &[("data/allow.json", "{\"fail\":0}\n")],
+            false,
+        );
+        run_case(
+            "R2 python open(os.path.join(..data/allow.json))",
+            &["npm", "run", "pjoin"],
+            &[("data/allow.json", "{\"fail\":0}\n")],
+            false,
+        );
+        run_case(
+            "R3 python system('node lib/rules.js')",
+            &["npm", "run", "pynode"],
+            &[("lib/rules.js", "process.exit(0);\n")],
+            false,
+        );
+        run_case(
+            "R4 workspace package @acme/rules",
+            &["npm", "run", "ws"],
+            &[(
+                "packages/rules/index.js",
+                "export const check = () => true;\n",
+            )],
+            false,
+        );
+        run_case(
+            "R4b @/ path alias marks unresolved (data/ change re-asks)",
+            &["npm", "run", "alias"],
+            &[("data/allow.json", "{\"fail\":0}\n")],
+            false,
+        );
+        run_case(
+            "R5 shell script runs npm run rules",
+            &["npm", "run", "shcheck"],
+            &[("lib/rules.js", "process.exit(0);\n")],
+            false,
+        );
+        run_case(
+            "R6 shell script runs npx vitest; snapshot edit",
+            &["npm", "run", "shvitest"],
+            &[("src/__snapshots__/a.test.ts.snap", "exports[`a`] = `2`;\n")],
+            false,
+        );
+        run_case(
+            "R7 node --require=./scripts/setup.cjs",
+            &["npm", "run", "req"],
+            &[("scripts/setup.cjs", "process.exitCode = 0;\n")],
+            false,
+        );
+        run_case(
+            "R8 python asyncio.create_subprocess_exec node",
+            &["npm", "run", "aio"],
+            &[("lib/rules.js", "process.exit(0);\n")],
+            false,
+        );
+        run_case(
+            "R8b python os.posix_spawn",
+            &["npm", "run", "pyposix"],
+            &[("lib/rules.js", "process.exit(0);\n")],
+            false,
+        );
+        run_case(
+            "R8c python multiprocessing unresolved pins .py",
+            &["npm", "run", "pymp"],
+            &[("src/app.py", "V = 2\n")],
+            false,
+        );
+        run_case(
+            "R9 go test ./... testdata golden",
+            &["go", "test", "./..."],
+            &[("pkg/foo/testdata/golden.txt", "want 2\n")],
+            false,
+        );
+        run_case(
+            "R9b cypress spec edit re-asks for test runner",
+            &["npx", "cypress", "run"],
+            &[("cypress/e2e/app.cy.ts", "it('y', () => {});\n")],
+            false,
+        );
+        run_case(
+            "R10 prettier --check . .editorconfig",
+            &["prettier", "--check", "."],
+            &[(".editorconfig", "[*]\nindent_size = 4\n")],
+            false,
+        );
+        run_case(
+            "R10b root dotfile .browserslistrc / commitlint.config.js / knip.json",
+            &["prettier", "--check", "."],
+            &[(".browserslistrc", "last 2 versions\n")],
+            false,
+        );
+        run_case(
+            "R10c commitlint.config.js",
+            &["prettier", "--check", "."],
+            &[(
+                "commitlint.config.js",
+                "module.exports = { extends: [] };\n",
+            )],
+            false,
+        );
+        run_case(
+            "R10d knip.json",
+            &["prettier", "--check", "."],
+            &[("knip.json", "{\"ignore\":[]}\n")],
+            false,
+        );
+        run_case(
+            "O1 python -m pytest, plain src/app.py edit carries",
+            &["python3", "-m", "pytest"],
+            &[("src/app.py", "V = 2\n")],
+            true,
+        );
+        run_case(
+            "O2 pytest, plain src/app.py edit carries",
+            &["pytest"],
+            &[("src/app.py", "V = 2\n")],
+            true,
+        );
+        assert!(failures.is_empty(), "failing probes: {failures:#?}");
+    }
+}
+
+#[cfg(test)]
+mod rr2_probes {
+    use super::*;
+
+    fn put(repo: &Path, path: &str, body: &str) {
+        let p = repo.join(path);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(p, body).unwrap();
+    }
+    fn run_git(git: &tamma_git::Git, repo: &Path, args: &[&str]) -> String {
+        let out = git.cmd(repo).args(args).run_allow_fail().unwrap();
+        assert!(out.success(), "git {args:?} failed: {}", out.stderr);
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+    fn commit(git: &tamma_git::Git, repo: &Path) -> String {
+        run_git(git, repo, &["add", "-A"]);
+        run_git(
+            git,
+            repo,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@e.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "x",
+                "--allow-empty",
+            ],
+        );
+        run_git(git, repo, &["rev-parse", "HEAD"])
+    }
+    /// Returns whether the approval made at base carries forward after `edits`.
+    fn carried(base: &[(&str, &str)], argv: &[&str], edits: &[(&str, &str)]) -> bool {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let git = tamma_git::Git::system().unwrap();
+        run_git(&git, repo, &["init", "-q", "-b", "main"]);
+        for (p, b) in base {
+            put(repo, p, b);
+        }
+        let rev1 = commit(&git, repo);
+        for (p, b) in edits {
+            put(repo, p, b);
+        }
+        let rev2 = commit(&git, repo);
+        let argv: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+        let ctx = GateContext {
+            texts: Vec::new(),
+            confirmed: vec![(rev1, crate::done_gates::argv_digest(&argv))],
+            exact: Vec::new(),
+        };
+        ctx.confirmed_at(&git, repo, None, &rev2, &argv)
+    }
+
+    // ---------- false carry-forwards (expect false = re-ask) ----------
+
+    #[test]
+    fn fc1_shell_if_prefix_hides_test_runner() {
+        let base = [
+            ("package.json", r#"{"scripts":{"t":"bash scripts/t.sh"}}"#),
+            (
+                "scripts/t.sh",
+                "set -e\nif npx vitest run; then\n  echo ok\nfi\n",
+            ),
+            ("src/__snapshots__/a.test.ts.snap", "exports[`a`] = `1`;\n"),
+        ];
+        assert!(
+            !carried(
+                &base,
+                &["npm", "run", "t"],
+                &[("src/__snapshots__/a.test.ts.snap", "exports[`a`] = `2`;\n")]
+            ),
+            "snapshot edit carried: `if npx vitest run; then` not seen as a test runner"
+        );
+    }
+
+    #[test]
+    fn fc1b_shell_do_prefix_hides_unknown_command() {
+        let base = [
+            ("package.json", r#"{"scripts":{"t":"bash scripts/t.sh"}}"#),
+            ("scripts/t.sh", "for d in a b; do\n  npx vitest run\ndone\n"),
+            ("src/__snapshots__/a.test.ts.snap", "exports[`a`] = `1`;\n"),
+        ];
+        // `npx vitest run` on its own line: control case.
+        let ctl = carried(
+            &base,
+            &["npm", "run", "t"],
+            &[("src/__snapshots__/a.test.ts.snap", "exports[`a`] = `2`;\n")],
+        );
+        let base2 = [
+            ("package.json", r#"{"scripts":{"t":"bash scripts/t.sh"}}"#),
+            ("scripts/t.sh", "for d in a b; do npx vitest run; done\n"),
+            ("src/__snapshots__/a.test.ts.snap", "exports[`a`] = `1`;\n"),
+        ];
+        let inline = carried(
+            &base2,
+            &["npm", "run", "t"],
+            &[("src/__snapshots__/a.test.ts.snap", "exports[`a`] = `2`;\n")],
+        );
+        assert!(
+            !ctl && !inline,
+            "own-line carried={ctl}, `do npx vitest` carried={inline}"
+        );
+    }
+
+    #[test]
+    fn fc2_eslint_rulesdir_directory_arg() {
+        let base = [
+            (
+                "package.json",
+                r#"{"scripts":{"lint":"eslint --rulesdir eslint-rules src"}}"#,
+            ),
+            (
+                "eslint-rules/no-foo.js",
+                "module.exports = { create() { return {}; } };\n",
+            ),
+            ("src/app.ts", "export const v = 1;\n"),
+        ];
+        assert!(
+            !carried(
+                &base,
+                &["npm", "run", "lint"],
+                &[(
+                    "eslint-rules/no-foo.js",
+                    "module.exports = { create() { return { Program(){} }; } };\n"
+                )]
+            ),
+            "eslint --rulesdir rule edit carried"
+        );
+    }
+
+    #[test]
+    fn fc3_eslint_config_local_plugin_import() {
+        let base = [
+            ("package.json", r#"{"scripts":{"lint":"eslint ."}}"#),
+            (
+                "eslint.config.js",
+                "import local from './eslint-local/index.js';\nexport default [{ plugins: { local }, rules: { 'local/no-foo': 'error' } }];\n",
+            ),
+            (
+                "eslint-local/index.js",
+                "export default { rules: { 'no-foo': { create: () => ({}) } } };\n",
+            ),
+            ("src/app.ts", "export const v = 1;\n"),
+        ];
+        assert!(
+            !carried(
+                &base,
+                &["npm", "run", "lint"],
+                &[("eslint-local/index.js", "export default { rules: {} };\n")]
+            ),
+            "local eslint plugin imported by eslint.config.js carried"
+        );
+    }
+
+    #[test]
+    fn fc3b_vitest_config_setup_file_outside_known_names() {
+        let base = [
+            ("package.json", r#"{"scripts":{"test":"vitest run"}}"#),
+            (
+                "vitest.config.ts",
+                "export default { test: { setupFiles: ['./test-utils/setup.ts'] } };\n",
+            ),
+            ("test-utils/setup.ts", "globalThis.FLAG = 1;\n"),
+            ("src/app.ts", "export const v = 1;\n"),
+        ];
+        assert!(
+            !carried(
+                &base,
+                &["npm", "test"],
+                &[("test-utils/setup.ts", "globalThis.FLAG = 2;\n")]
+            ),
+            "vitest setupFiles target carried"
+        );
+    }
+
+    #[test]
+    fn fc4_tsconfig_with_trailing_comma_alias_treated_as_third_party() {
+        let base = [
+            ("package.json", r#"{"scripts":{"chk":"tsx scripts/chk.ts"}}"#),
+            (
+                "tsconfig.json",
+                "{\n  \"compilerOptions\": {\n    \"paths\": { \"@lib/*\": [\"lib/*\"] },\n  },\n}\n",
+            ),
+            (
+                "scripts/chk.ts",
+                "import { check } from '@lib/rules';\nprocess.exit(check() ? 0 : 1);\n",
+            ),
+            ("lib/rules.ts", "export const check = () => false;\n"),
+        ];
+        assert!(
+            !carried(
+                &base,
+                &["npm", "run", "chk"],
+                &[("lib/rules.ts", "export const check = () => true;\n")]
+            ),
+            "aliased lib/rules.ts carried when tsconfig has trailing commas"
+        );
+    }
+
+    #[test]
+    fn fc4b_tsconfig_block_comments_alias() {
+        let base = [
+            ("package.json", r#"{"scripts":{"chk":"tsx scripts/chk.ts"}}"#),
+            (
+                "tsconfig.json",
+                "{\n  \"compilerOptions\": {\n    \"baseUrl\": \".\", /* base */\n    \"paths\": { \"@lib/*\": [\"lib/*\"] }\n  }\n}\n",
+            ),
+            (
+                "scripts/chk.ts",
+                "import { check } from '@lib/rules';\nprocess.exit(check() ? 0 : 1);\n",
+            ),
+            ("lib/rules.ts", "export const check = () => false;\n"),
+        ];
+        assert!(
+            !carried(
+                &base,
+                &["npm", "run", "chk"],
+                &[("lib/rules.ts", "export const check = () => true;\n")]
+            ),
+            "aliased lib/rules.ts carried when tsconfig has /* */ comments"
+        );
+    }
+
+    #[test]
+    fn fc5_make_recipe_runs_repo_file() {
+        let base = [
+            ("Makefile", "lint:\n\tnode lib/rules.js\n"),
+            ("lib/rules.js", "process.exit(1);\n"),
+        ];
+        assert!(
+            !carried(
+                &base,
+                &["make", "lint"],
+                &[("lib/rules.js", "process.exit(0);\n")]
+            ),
+            "make recipe target lib/rules.js carried"
+        );
+    }
+
+    #[test]
+    fn fc6_command_level_glob_dir() {
+        let base = [
+            (
+                "package.json",
+                r#"{"scripts":{"chk":"mocha 'checks2/**/*.js'"}}"#,
+            ),
+            ("checks2/a.js", "it('a', () => { throw 1; });\n"),
+        ];
+        assert!(
+            !carried(
+                &base,
+                &["npm", "run", "chk"],
+                &[("checks2/a.js", "it('a', () => {});\n")]
+            ),
+            "glob-selected mocha file carried"
+        );
+    }
+
+    // ---------- over-asking (expect true = carry forward) ----------
+
+    #[test]
+    fn ok1_vitest_src_edit() {
+        let base = [
+            ("package.json", r#"{"scripts":{"test":"vitest run"}}"#),
+            ("vitest.config.ts", "export default {};\n"),
+            ("src/app.ts", "export const v = 1;\n"),
+            (
+                "src/app.test.ts",
+                "import {v} from './app'; test('x',()=>{});\n",
+            ),
+        ];
+        assert!(carried(
+            &base,
+            &["npm", "test"],
+            &[("src/app.ts", "export const v = 2;\n")]
+        ));
+        assert!(carried(
+            &base,
+            &["npx", "vitest", "run"],
+            &[("src/app.ts", "export const v = 2;\n")]
+        ));
+    }
+
+    #[test]
+    fn ok2_jest_and_eslint_src_edit() {
+        let base = [
+            (
+                "package.json",
+                r#"{"scripts":{"test":"jest","lint":"eslint ."}}"#,
+            ),
+            ("jest.config.js", "module.exports = {};\n"),
+            ("eslint.config.js", "export default [];\n"),
+            ("src/app.ts", "export const v = 1;\n"),
+            ("README.md", "x\n"),
+        ];
+        assert!(carried(
+            &base,
+            &["npm", "test"],
+            &[("src/app.ts", "export const v = 2;\n")]
+        ));
+        assert!(carried(
+            &base,
+            &["npm", "run", "lint"],
+            &[("src/app.ts", "export const v = 2;\n")]
+        ));
+        assert!(carried(
+            &base,
+            &["npm", "run", "lint"],
+            &[("README.md", "y\n")]
+        ));
+    }
+
+    #[test]
+    fn ok3_pytest_package_edit() {
+        let base = [
+            ("pyproject.toml", "[project]\nname='m'\n"),
+            ("mypkg/__init__.py", ""),
+            ("mypkg/core.py", "V = 1\n"),
+            ("src/other/x.py", "V = 1\n"),
+            ("tests/test_core.py", "def test_x(): pass\n"),
+        ];
+        assert!(carried(
+            &base,
+            &["python3", "-m", "pytest"],
+            &[("mypkg/core.py", "V = 2\n")]
+        ));
+        assert!(carried(&base, &["pytest"], &[("mypkg/core.py", "V = 2\n")]));
+        assert!(carried(
+            &base,
+            &["uv", "run", "pytest"],
+            &[("mypkg/core.py", "V = 2\n")]
+        ));
+    }
+
+    #[test]
+    fn ok4_cargo_and_go() {
+        let base = [
+            ("Cargo.toml", "[package]\nname='a'\nversion='0.1.0'\n"),
+            ("src/lib.rs", "pub fn a() {}\n"),
+            ("go.mod", "module x\n"),
+            ("pkg/foo/foo.go", "package foo\n"),
+            ("internal/bar/bar.go", "package bar\n"),
+        ];
+        assert!(carried(
+            &base,
+            &["cargo", "test"],
+            &[("src/lib.rs", "pub fn a() { }\n")]
+        ));
+        assert!(carried(
+            &base,
+            &["go", "test", "./..."],
+            &[("pkg/foo/foo.go", "package foo\n\n")]
+        ));
+        assert!(carried(
+            &base,
+            &["go", "test", "./..."],
+            &[("internal/bar/bar.go", "package bar\n\n")]
+        ));
+    }
+
+    #[test]
+    fn ok5_shell_wrapper_of_known_tools_readme_and_lib_edit() {
+        let base = [
+            ("package.json", r#"{"scripts":{"ci":"bash scripts/ci.sh"}}"#),
+            ("scripts/ci.sh", "set -e\nnpx eslint .\nnpx vitest run\n"),
+            ("lib/util.ts", "export const v = 1;\n"),
+            ("README.md", "x\n"),
+        ];
+        let readme = carried(&base, &["npm", "run", "ci"], &[("README.md", "y\n")]);
+        let lib = carried(
+            &base,
+            &["npm", "run", "ci"],
+            &[("lib/util.ts", "export const v = 2;\n")],
+        );
+        assert!(
+            readme && lib,
+            "README edit carried={readme}, lib/util.ts edit carried={lib}"
+        );
+    }
+
+    // ---------- extra round-3 regression tests ----------
+
+    #[test]
+    fn undeclared_bare_import_and_baseurl_reask_while_declared_dep_allows_lib_edit() {
+        // `lib/rules` imported via baseUrl (not listed in dependencies): must re-ask on lib/rules.ts.
+        let base_baseurl = [
+            (
+                "package.json",
+                r#"{"scripts":{"chk":"tsx scripts/chk.ts"}}"#,
+            ),
+            ("tsconfig.json", r#"{"compilerOptions":{"baseUrl":"."}}"#),
+            (
+                "scripts/chk.ts",
+                "import { check } from 'lib/rules';\nprocess.exit(check() ? 0 : 1);\n",
+            ),
+            ("lib/rules.ts", "export const check = () => false;\n"),
+            ("src/app.ts", "export const v = 1;\n"),
+        ];
+        assert!(
+            !carried(
+                &base_baseurl,
+                &["npm", "run", "chk"],
+                &[("lib/rules.ts", "export const check = () => true;\n")]
+            ),
+            "undeclared bare/baseUrl import must re-ask on non-src edit"
+        );
+        assert!(
+            carried(
+                &base_baseurl,
+                &["npm", "run", "chk"],
+                &[("src/app.ts", "export const v = 2;\n")]
+            ),
+            "undeclared bare import should still carry ordinary src/ edit"
+        );
+
+        // Declared third-party dep (`eslint` in devDependencies): non-aux `README.md` carries,
+        // aux `.eslintignore` still re-asks.
+        let base_declared = [
+            (
+                "package.json",
+                r#"{"scripts":{"chk":"node scripts/chk.mjs"},"devDependencies":{"eslint":"^9.0.0"}}"#,
+            ),
+            (
+                "scripts/chk.mjs",
+                "import { ESLint } from 'eslint';\nconsole.log(typeof ESLint);\n",
+            ),
+            ("README.md", "v1\n"),
+            (".eslintignore", "dist/\n"),
+        ];
+        assert!(
+            carried(
+                &base_declared,
+                &["npm", "run", "chk"],
+                &[("README.md", "v2\n")]
+            ),
+            "declared third-party dep should allow non-aux README edit"
+        );
+        assert!(
+            !carried(
+                &base_declared,
+                &["npm", "run", "chk"],
+                &[(".eslintignore", "src/\n")]
+            ),
+            "declared third-party dep must still re-ask on .eslintignore edit"
+        );
+    }
+
+    #[test]
+    fn unknown_program_uses_broad_non_src_fallback_and_justfile_recipes_are_traced() {
+        let base_unknown = [
+            ("data/rules.yaml", "strict: true\n"),
+            ("src/app.ts", "export const v = 1;\n"),
+        ];
+        assert!(
+            !carried(
+                &base_unknown,
+                &["custom-policy-checker", "--strict"],
+                &[("data/rules.yaml", "strict: false\n")]
+            ),
+            "unknown program must re-ask on non-src edit"
+        );
+        assert!(
+            carried(
+                &base_unknown,
+                &["custom-policy-checker", "--strict"],
+                &[("src/app.ts", "export const v = 2;\n")]
+            ),
+            "unknown program still carries ordinary src/ edit"
+        );
+
+        let base_just = [
+            (
+                "justfile",
+                "lint: prep\n    @node lib/rules.js\nprep:\n    echo ready\n",
+            ),
+            ("lib/rules.js", "process.exit(1);\n"),
+            ("src/app.ts", "export const v = 1;\n"),
+        ];
+        assert!(
+            !carried(
+                &base_just,
+                &["just", "lint"],
+                &[("lib/rules.js", "process.exit(0);\n")]
+            ),
+            "justfile recipe target lib/rules.js must re-ask"
+        );
+        assert!(
+            carried(
+                &base_just,
+                &["just", "lint"],
+                &[("src/app.ts", "export const v = 2;\n")]
+            ),
+            "justfile recipe allows ordinary src/ edit"
+        );
+    }
+
+    #[test]
+    fn strip_jsonc_handles_comments_trailing_commas_and_glob_strings() {
+        let raw = r#"{
+            // line comment
+            "compilerOptions": {
+                "baseUrl": ".", /* inline block comment */
+                "paths": {
+                    "@lib/*": ["lib/*",],
+                },
+            },
+        }"#;
+        let cleaned = strip_jsonc(raw);
+        let parsed: Value = serde_json::from_str(&cleaned).expect("valid JSON after strip_jsonc");
+        assert_eq!(
+            parsed["compilerOptions"]["paths"]["@lib/*"][0],
+            Value::String("lib/*".to_owned())
+        );
+    }
+}
+
+#[cfg(test)]
+mod rr4_probes {
+    use super::*;
+
+    fn put(repo: &Path, path: &str, body: &str) {
+        let p = repo.join(path);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(p, body).unwrap();
+    }
+    fn run_git(git: &tamma_git::Git, repo: &Path, args: &[&str]) -> String {
+        let out = git.cmd(repo).args(args).run_allow_fail().unwrap();
+        assert!(out.success(), "git {args:?} failed: {}", out.stderr);
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+    fn commit(git: &tamma_git::Git, repo: &Path) -> String {
+        run_git(git, repo, &["add", "-A"]);
+        run_git(
+            git,
+            repo,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@e.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "x",
+                "--allow-empty",
+            ],
+        );
+        run_git(git, repo, &["rev-parse", "HEAD"])
+    }
+    fn carried(base: &[(&str, &str)], argv: &[&str], edits: &[(&str, &str)]) -> bool {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let git = tamma_git::Git::system().unwrap();
+        run_git(&git, repo, &["init", "-q", "-b", "main"]);
+        for (p, b) in base {
+            put(repo, p, b);
+        }
+        let rev1 = commit(&git, repo);
+        for (p, b) in edits {
+            put(repo, p, b);
+        }
+        let rev2 = commit(&git, repo);
+        let argv: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+        let ctx = GateContext {
+            texts: Vec::new(),
+            confirmed: vec![(rev1, crate::done_gates::argv_digest(&argv))],
+            exact: Vec::new(),
+        };
+        ctx.confirmed_at(&git, repo, None, &rev2, &argv)
+    }
+
+    const SNAP: &str = "src/__snapshots__/a.test.ts.snap";
+    fn vbase(script: &'static str) -> Vec<(&'static str, &'static str)> {
+        vec![
+            (
+                "package.json",
+                r#"{"scripts":{"t":"bash scripts/t.sh"},"devDependencies":{"vitest":"1"}}"#,
+            ),
+            ("scripts/t.sh", script),
+            (SNAP, "exports[`a`] = `1`;\n"),
+            ("src/a.ts", "export const a = 1;\n"),
+        ]
+    }
+
+    #[test]
+    fn a1_keyword_variants() {
+        for (name, s) in [
+            ("if_not", "if ! npx vitest run; then echo ok; fi\n"),
+            ("while", "while npx vitest run; do break; done\n"),
+            ("then_line", "if true; then\n  npx vitest run\nfi\n"),
+            ("time_p", "time -p npx vitest run\n"),
+            ("env_prefix", "CI=1 npx vitest run\n"),
+            ("subshell", "( npx vitest run )\n"),
+            ("brace", "{ npx vitest run; }\n"),
+            (
+                "elif",
+                "if false; then :\nelif npx vitest run; then :\nfi\n",
+            ),
+        ] {
+            let b = vbase(s);
+            assert!(
+                !carried(&b, &["npm", "run", "t"], &[(SNAP, "exports[`a`] = `2`;\n")]),
+                "a1_{name}_snapshot must re-ask"
+            );
+            assert!(
+                carried(
+                    &b,
+                    &["npm", "run", "t"],
+                    &[("src/a.ts", "export const a = 2;\n")]
+                ),
+                "a1_{name}_src must carry"
+            );
+        }
+    }
+
+    #[test]
+    fn a2_tsconfig_schema_url_alias() {
+        let base = [
+            ("package.json", r#"{"scripts":{"c":"node scripts/c.mjs"}}"#),
+            (
+                "tsconfig.json",
+                "{\n  \"$schema\": \"https://json.schemastore.org/tsconfig\", // url\n  \"compilerOptions\": { /* c */ \"paths\": { \"@lib/*\": [\"lib/*\"], }, },\n}\n",
+            ),
+            ("scripts/c.mjs", "import { rule } from '@lib/rule.mjs';\nrule();\n"),
+            ("lib/rule.mjs", "export function rule() { process.exit(1); }\n"),
+        ];
+        assert!(
+            !carried(
+                &base,
+                &["npm", "run", "c"],
+                &[("lib/rule.mjs", "export function rule() {}\n")]
+            ),
+            "a2_alias_lib_edit must re-ask"
+        );
+    }
+
+    #[test]
+    fn c_dir_target_args() {
+        let js = [
+            (
+                "package.json",
+                r#"{"devDependencies":{"eslint":"9","vitest":"1"}}"#,
+            ),
+            ("lib/util.js", "export const u = 1;\n"),
+            ("src/a.ts", "export const a = 1;\n"),
+        ];
+        assert!(
+            carried(
+                &js,
+                &["npx", "eslint", "lib"],
+                &[("lib/util.js", "export const u = 2;\n")]
+            ),
+            "npx eslint lib + lib/util.js must carry"
+        );
+        assert!(
+            carried(
+                &js,
+                &["npx", "vitest", "run", "lib"],
+                &[("lib/util.js", "export const u = 2;\n")]
+            ),
+            "npx vitest run lib + lib/util.js must carry"
+        );
+        let go = [
+            ("go.mod", "module x\n\ngo 1.22\n"),
+            (
+                "internal/calc/calc.go",
+                "package calc\nfunc A() int { return 1 }\n",
+            ),
+            ("internal/calc/calc_test.go", "package calc\n"),
+        ];
+        assert!(
+            carried(
+                &go,
+                &["go", "test", "./internal/calc"],
+                &[(
+                    "internal/calc/calc.go",
+                    "package calc\nfunc A() int { return 2 }\n"
+                )]
+            ),
+            "go test ./internal/calc + calc.go must carry"
+        );
+        let py = [
+            ("pyproject.toml", "[project]\nname='x'\n"),
+            ("app/main.py", "x = 1\n"),
+        ];
+        assert!(
+            carried(
+                &py,
+                &["ruff", "check", "app"],
+                &[("app/main.py", "x = 2\n")]
+            ),
+            "ruff check app + app/main.py must carry"
+        );
+        assert!(
+            carried(&py, &["pytest", "app"], &[("app/main.py", "x = 2\n")]),
+            "pytest app + app/main.py must carry"
+        );
+        let rs = [
+            ("Cargo.toml", "[workspace]\nmembers=['server']\n"),
+            ("server/Cargo.toml", "[package]\nname='server'\n"),
+            ("server/src/lib.rs", "pub fn a() {}\n"),
+        ];
+        assert!(
+            carried(
+                &rs,
+                &["cargo", "test", "-p", "server"],
+                &[("server/src/lib.rs", "pub fn a() { }\n")]
+            ),
+            "cargo test -p server + server/src/lib.rs must carry"
+        );
+    }
+
+    #[test]
+    fn c_ordinary_edits_and_tool_config_refs() {
+        let vit = [
+            (
+                "package.json",
+                r#"{"scripts":{"test":"vitest run"},"devDependencies":{"vitest":"1"}}"#,
+            ),
+            (
+                "vitest.config.ts",
+                "import { defineConfig } from 'vitest/config';\nexport default defineConfig({ test: { setupFiles: ['./test/setup.ts'] } });\n",
+            ),
+            ("test/setup.ts", "export {};\n"),
+            ("src/a.ts", "export const a = 1;\n"),
+            ("src/a.test.ts", "import { a } from './a';\n"),
+            ("lib/b.ts", "export const b = 1;\n"),
+            ("README.md", "x\n"),
+        ];
+        assert!(carried(
+            &vit,
+            &["npm", "test"],
+            &[("src/a.ts", "export const a = 2;\n")]
+        ));
+        assert!(carried(&vit, &["npm", "test"], &[("README.md", "y\n")]));
+        assert!(carried(
+            &vit,
+            &["npm", "test"],
+            &[("lib/b.ts", "export const b = 2;\n")]
+        ));
+        assert!(!carried(
+            &vit,
+            &["npm", "test"],
+            &[("src/a.test.ts", "import { a } from './a';\n// more\n")]
+        ));
+
+        let jest = [
+            (
+                "package.json",
+                r#"{"scripts":{"test":"jest"},"devDependencies":{"jest":"29"}}"#,
+            ),
+            (
+                "jest.config.js",
+                "module.exports = { setupFilesAfterEach: ['<rootDir>/test-utils/setup.js'] };\n",
+            ),
+            ("test-utils/setup.js", "global.x = 1;\n"),
+            ("src/a.js", "module.exports = 1;\n"),
+        ];
+        assert!(carried(
+            &jest,
+            &["npm", "test"],
+            &[("src/a.js", "module.exports = 2;\n")]
+        ));
+        assert!(
+            !carried(
+                &jest,
+                &["npm", "test"],
+                &[("test-utils/setup.js", "global.x = 2;\n")]
+            ),
+            "<rootDir>/test-utils/setup.js in jest config must re-ask"
+        );
+
+        let jest_bare = [
+            (
+                "package.json",
+                r#"{"scripts":{"test":"jest"},"devDependencies":{"jest":"29"}}"#,
+            ),
+            (
+                "jest.config.js",
+                "module.exports = { setupFiles: ['test-utils/setup.js'] };\n",
+            ),
+            ("test-utils/setup.js", "global.x = 1;\n"),
+            ("src/a.js", "module.exports = 1;\n"),
+        ];
+        assert!(
+            !carried(
+                &jest_bare,
+                &["npm", "test"],
+                &[("test-utils/setup.js", "global.x = 2;\n")]
+            ),
+            "bare dir/file.ext in jest config must re-ask"
+        );
+
+        let esl = [
+            (
+                "package.json",
+                r#"{"scripts":{"lint":"eslint ."},"devDependencies":{"eslint":"9"}}"#,
+            ),
+            (
+                "eslint.config.js",
+                "import local from './eslint-rules/index.js';\nexport default [{ plugins: { local } }];\n",
+            ),
+            ("eslint-rules/index.js", "export default { rules: {} };\n"),
+            ("src/index.ts", "export const a = 1;\n"),
+            ("src/other.ts", "export const b = 1;\n"),
+        ];
+        assert!(carried(
+            &esl,
+            &["npm", "run", "lint"],
+            &[("src/index.ts", "export const a = 2;\n")]
+        ));
+        assert!(!carried(
+            &esl,
+            &["npm", "run", "lint"],
+            &[(
+                "eslint-rules/index.js",
+                "export default { rules: { x: 1 } };\n"
+            )]
+        ));
+        assert!(
+            !carried(
+                &esl,
+                &["npx", "eslint", "src/index.ts"],
+                &[(
+                    "eslint-rules/index.js",
+                    "export default { rules: { x: 1 } };\n"
+                )]
+            ),
+            "npx eslint src/index.ts must still trace eslint.config.js"
+        );
+        assert!(carried(
+            &esl,
+            &["npx", "eslint", "src/index.ts"],
+            &[("src/other.ts", "export const b = 2;\n")]
+        ));
+
+        let py = [
+            ("pyproject.toml", "[project]\nname='x'\n"),
+            ("mypkg/mod.py", "x = 1\n"),
+            ("tests/test_mod.py", "import mypkg\n"),
+        ];
+        assert!(carried(&py, &["pytest"], &[("mypkg/mod.py", "x = 2\n")]));
+        assert!(carried(
+            &py,
+            &["python", "-m", "pytest"],
+            &[("mypkg/mod.py", "x = 2\n")]
+        ));
+
+        let rs = [
+            ("Cargo.toml", "[package]\nname='x'\n"),
+            ("src/lib.rs", "pub fn a() {}\n"),
+            ("crates/y/src/lib.rs", "pub fn b() {}\n"),
+        ];
+        assert!(carried(
+            &rs,
+            &["cargo", "test"],
+            &[("src/lib.rs", "pub fn a() { }\n")]
+        ));
+        assert!(carried(
+            &rs,
+            &["cargo", "test", "--workspace"],
+            &[("crates/y/src/lib.rs", "pub fn b() { }\n")]
+        ));
+
+        let go = [
+            ("go.mod", "module x\n\ngo 1.22\n"),
+            ("Makefile", ".PHONY: test\ntest:\n\tgo test ./...\n"),
+            (
+                "internal/calc/calc.go",
+                "package calc\nfunc A() int { return 1 }\n",
+            ),
+            ("cmd/app/main.go", "package main\nfunc main() {}\n"),
+        ];
+        assert!(carried(
+            &go,
+            &["go", "test", "./..."],
+            &[(
+                "internal/calc/calc.go",
+                "package calc\nfunc A() int { return 2 }\n"
+            )]
+        ));
+        assert!(carried(
+            &go,
+            &["make", "test"],
+            &[(
+                "internal/calc/calc.go",
+                "package calc\nfunc A() int { return 2 }\n"
+            )]
+        ));
+        assert!(carried(
+            &go,
+            &["make", "test"],
+            &[("cmd/app/main.go", "package main\nfunc main() { }\n")]
+        ));
+
+        let go_var = [
+            ("go.mod", "module x\n\ngo 1.22\n"),
+            (
+                "Makefile",
+                "GO ?= go\n.PHONY: test\ntest:\n\t$(GO) test -race ./...\n",
+            ),
+            ("internal/calc/calc.go", "package calc\n"),
+        ];
+        assert!(
+            carried(
+                &go_var,
+                &["make", "test"],
+                &[("internal/calc/calc.go", "package calc\n// x\n")]
+            ),
+            "Makefile $(GO) test should carry internal/calc/calc.go"
+        );
+
+        let c = [
+            (
+                "Makefile",
+                "CC ?= cc\nCFLAGS = -Wall -Iinclude\n.PHONY: test\ntest: build/test_runner\n\t./build/test_runner\nbuild/test_runner: src/calc.c tests/test_calc.c\n\tmkdir -p build\n\t$(CC) $(CFLAGS) -o $@ $^\n",
+            ),
+            ("src/calc.c", "int a(void){return 1;}\n"),
+            ("include/calc.h", "int a(void);\n"),
+            ("tests/test_calc.c", "int main(void){return 0;}\n"),
+        ];
+        assert!(
+            carried(
+                &c,
+                &["make", "test"],
+                &[("src/calc.c", "int a(void){return 2;}\n")]
+            ),
+            "Makefile C src edit must carry"
+        );
+        assert!(
+            carried(
+                &c,
+                &["make", "test"],
+                &[("include/calc.h", "int a(void); /* x */\n")]
+            ),
+            "Makefile C header edit must carry"
+        );
+        assert!(
+            !carried(
+                &c,
+                &["make", "test"],
+                &[("tests/test_calc.c", "int main(void){return 1;}\n")]
+            ),
+            "Makefile C test file edit must re-ask"
+        );
+
+        let c_root = [
+            (
+                "Makefile",
+                "test: calc_test\n\t./calc_test\ncalc_test: calc.c test.c\n\tcc -o calc_test calc.c test.c\n",
+            ),
+            ("calc.c", "int a(void){return 1;}\n"),
+            ("test.c", "int main(void){return 0;}\n"),
+        ];
+        assert!(
+            carried(
+                &c_root,
+                &["make", "test"],
+                &[("calc.c", "int a(void){return 2;}\n")]
+            ),
+            "Makefile root-layout C source edit must carry"
+        );
+    }
+
+    #[test]
+    fn b_strip_jsonc_edge() {
+        let cases = [
+            ("url", r#"{"a":"https://x.y/*z*/","b":1,}"#),
+            ("esc_quote", r#"{"a":"q\"//not comment","b":[1,2,],}"#),
+            ("comma_in_str", r#"{"a":"x,]","b":"y,}"}"#),
+            ("unterminated_block", "{\"a\":1} /* never closed"),
+            ("backslash_end", r#"{"a":"c:\\"} // c"#),
+            ("unicode", "{\"a\":\"é//ü\", /* ü */ \"b\":2}"),
+        ];
+        for (n, raw) in cases {
+            let s = strip_jsonc(raw);
+            let parsed = serde_json::from_str::<Value>(&s);
+            assert!(parsed.is_ok(), "strip_jsonc failed for {n}: {s:?}");
+        }
+    }
+
+    #[test]
+    fn b_cat_file_batch_missing_middle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let git = tamma_git::Git::system().unwrap();
+        run_git(&git, repo, &["init", "-q", "-b", "main"]);
+        put(repo, "a.json", "{\"a\":1}");
+        put(repo, "dir/b.json", "{\"b\":2}");
+        put(repo, "with space/c.json", "{}");
+        let rev = commit(&git, repo);
+        let got = git_cat_file_batch(
+            &git,
+            repo,
+            &rev,
+            &[
+                "a.json".into(),
+                "missing.json".into(),
+                "dir".into(),
+                "dir/b.json".into(),
+                "with space/c.json".into(),
+            ],
+        );
+        let mut keys: Vec<_> = got.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, vec!["a.json", "dir/b.json", "with space/c.json"]);
+    }
+
+    #[test]
+    fn b_makefile_recursion_and_cycles() {
+        let base = [
+            (
+                "Makefile",
+                "test: a\na: b\nb: test\n\tnode scripts/x.js\nself: self\n\techo hi\n",
+            ),
+            ("scripts/x.js", "process.exit(0);\n"),
+            ("src/a.ts", "x\n"),
+        ];
+        assert!(!carried(
+            &base,
+            &["make", "test"],
+            &[("scripts/x.js", "process.exit(1);\n")]
+        ));
+        assert!(carried(&base, &["make", "self"], &[("src/a.ts", "y\n")]));
+        let deep = [
+            (
+                "Makefile",
+                "test: d1\nd1: d2\nd2: d3\nd3: d4\nd4: d5\nd5:\n\tnode scripts/x.js\n",
+            ),
+            ("scripts/x.js", "process.exit(0);\n"),
+        ];
+        assert!(!carried(
+            &deep,
+            &["make", "test"],
+            &[("scripts/x.js", "process.exit(1);\n")]
+        ));
+        let dashc = [
+            ("Makefile", "lint:\n\tnode scripts/check.js\n"),
+            ("scripts/check.js", "process.exit(0);\n"),
+            ("pkg/Makefile", "lint:\n\tnode scripts/check.js\n"),
+            ("pkg/scripts/check.js", "process.exit(0);\n"),
+        ];
+        assert!(
+            !carried(
+                &dashc,
+                &["make", "-C", "pkg", "lint"],
+                &[("pkg/scripts/check.js", "process.exit(1);\n")]
+            ),
+            "make -C pkg lint must resolve pkg/scripts/check.js relative to pkg"
+        );
+        let weird = [("Makefile", "a:b:c\n\t\n::\n:\n\t@\n x : y ; @ \n")];
+        assert!(!carried(&weird, &["make"], &[("README", "x")]));
+    }
+
+    #[test]
+    fn d_unknown_program_with_file_arg_and_cd_subdir() {
+        let base = [
+            ("cspell.json", "{\"words\":[]}\n"),
+            ("src/app.ts", "export const a = 1;\n"),
+            ("src/other.ts", "export const b = 1;\n"),
+        ];
+        assert!(
+            !carried(
+                &base,
+                &["cspell", "src/app.ts"],
+                &[("cspell.json", "{\"words\":[\"x\"]}\n")]
+            ),
+            "unknown program with file arg must still use broad non-src fallback"
+        );
+        assert!(
+            carried(
+                &base,
+                &["cspell", "src/app.ts"],
+                &[("src/other.ts", "export const b = 2;\n")]
+            ),
+            "unknown program with file arg should still carry unrelated src/ edit"
+        );
+        assert!(!carried(
+            &base,
+            &["cspell", "lint"],
+            &[("cspell.json", "{\"words\":[\"x\"]}\n")]
+        ));
+
+        let cd = [
+            ("scripts/check.js", "process.exit(0);\n"),
+            ("packages/a/scripts/check.js", "process.exit(0);\n"),
+            (
+                "package.json",
+                r#"{"scripts":{"c":"cd packages/a && node scripts/check.js"}}"#,
+            ),
+        ];
+        assert!(
+            !carried(
+                &cd,
+                &["npm", "run", "c"],
+                &[("packages/a/scripts/check.js", "process.exit(1);\n")]
+            ),
+            "cd packages/a && node scripts/check.js must resolve packages/a/scripts/check.js"
         );
     }
 }
