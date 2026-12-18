@@ -1215,6 +1215,9 @@ fn unreported_model_and_launch_only_opus_stay_unknown_with_estimated_cost() {
         single_request: false,
         tool_activity: false,
     });
+    // Registering the account starts model discovery in the background; wait for it here so
+    // the `opus` pin below never races it (the pin only accepts a model the account lists).
+    fx.hub.models_refresh("claude-work").unwrap();
     let res = fx
         .hub
         .run_turn(spec(json!({
