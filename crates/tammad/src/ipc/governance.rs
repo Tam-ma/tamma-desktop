@@ -180,6 +180,7 @@ const BENCHMARK_RUN_ACTION: &str = "set a benchmark run's Fast-decisions setting
 pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'static str> {
     match method {
         "governance.dial.set" => Some("change the automation level or policy overrides"),
+        "governance.action_override.set" => Some("change an action's automation level"),
         // Environment labels decide how much a person must approve on a server or database.
         "governance.environments.set" => Some("label environments"),
         // Finishing the tutorial turns automation on at the chosen level.
@@ -1788,6 +1789,7 @@ while True:
         for method in [
             "governance.dial.set",
             "governance.dial.request",
+            "governance.action_override.set",
             "governance.environments.set",
             "pty.spawn",
             "pty.lease.handoff",

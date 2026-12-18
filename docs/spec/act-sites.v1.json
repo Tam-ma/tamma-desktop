@@ -7924,12 +7924,28 @@
       "site": "tx.execute("
     },
     {
-      "count": 1,
+      "count": 2,
       "events": [
         "POLICY.CUSTOM_LEVELS.DROPPED"
       ],
       "file": "crates/tamma-workflows/src/policy.rs",
       "function": "drop_custom_levels",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "POLICY.ACTION_OVERRIDE.CHANGED",
+        "POLICY.OVERRIDE.ACK_REQUIRED",
+        "POLICY.OVERRIDE.BELOW_MIN_LEVEL",
+        "POLICY.OVERRIDE.LOCKED",
+        "POLICY.OVERRIDE.NOT_ALLOWED",
+        "POLICY.OVERRIDE.OUT_OF_RANGE",
+        "POLICY.OVERRIDE.UNKNOWN_ACTION"
+      ],
+      "file": "crates/tamma-workflows/src/policy.rs",
+      "function": "governance_action_override_set",
       "kind": "durable_state",
       "site": "tx.execute("
     },
