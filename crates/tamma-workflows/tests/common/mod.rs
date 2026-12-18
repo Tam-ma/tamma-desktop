@@ -283,11 +283,21 @@ fn snapshot_dir_recursive(root: &Path, dir: &Path, out: &mut Vec<TemplateEntry>)
             out.push(TemplateEntry::Dir(rel));
             snapshot_dir_recursive(root, &path, out);
         } else {
-            let bytes = std::fs::read(&path).unwrap();
+            // Git can remove transient files (locks, temp objects) after it exits; a file that
+            // vanished between listing and reading is not part of the template.
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => panic!("read template file {}: {e}", path.display()),
+            };
             #[cfg(unix)]
             let mode = {
                 use std::os::unix::fs::PermissionsExt;
-                entry.metadata().unwrap().permissions().mode() & 0o7777
+                match std::fs::metadata(&path) {
+                    Ok(meta) => meta.permissions().mode() & 0o7777,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => panic!("stat template file {}: {e}", path.display()),
+                }
             };
             out.push(TemplateEntry::File {
                 rel,
@@ -314,6 +324,9 @@ fn template_git_entries() -> &'static [TemplateEntry] {
         git(&repo, &["config", "user.name", "Test"]);
         git(&repo, &["config", "user.email", "test@example.invalid"]);
         git(&repo, &["config", "commit.gpgsign", "false"]);
+        // No background gc or maintenance may rewrite .git while it is being snapshotted.
+        git(&repo, &["config", "gc.auto", "0"]);
+        git(&repo, &["config", "maintenance.auto", "false"]);
         std::fs::write(repo.join("README.md"), "hello\n").unwrap();
         git(&repo, &["add", "-A"]);
         git(&repo, &["commit", "-q", "--no-verify", "-m", "init"]);
