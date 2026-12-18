@@ -88,6 +88,7 @@
   let initialPinned = false;
   let prevItemCount = 0;
   let prevMargin = 0;
+  let anchorScrollTop = 0;
   let prevBottomPadding = untrack(() => effectiveBottomPadding);
   let prevTotalSize = 0;
   let userScrollHold = false;
@@ -241,9 +242,13 @@
     // cannot anchor a reader who scrolled past it while its content was loading.
     // Leave the top of the log and anyone reading the header itself alone.
     const delta = margin - prevMargin;
-    if (_el && count && delta && _el.scrollTop > 0 && _el.scrollTop >= prevMargin) {
-      _el.scrollTop += delta;
+    // Anchor from the reader's last own position: when the header shrinks the browser has
+    // already clamped scrollTop, so adjusting the clamped value would throw a reader near the
+    // end above it.
+    if (_el && count && delta && anchorScrollTop > 0 && anchorScrollTop >= prevMargin) {
+      _el.scrollTop = anchorScrollTop + delta;
     }
+    if (_el) anchorScrollTop = _el.scrollTop;
     prevMargin = margin;
     const padEnd = effectiveBottomPadding;
     // `setOptions` re-notifies the store; reading it untracked avoids a loop.
@@ -457,6 +462,7 @@
   }
 
   function onScroll(): void {
+    if (scrollEl) anchorScrollTop = scrollEl.scrollTop;
     const el = scrollEl;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
