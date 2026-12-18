@@ -1365,6 +1365,27 @@ pub fn resolve_executable_in_os_env(
     None
 }
 
+/// Environment variables consulted during executable and Windows npm-shim resolution.
+///
+/// If any of these is present in a native `OsString` environment snapshot but cannot be
+/// represented as UTF-8 when a UTF-8 shim lookup is required, resolution fails closed rather
+/// than silently dropping the variable.
+const RESOLUTION_CRITICAL_ENV_VARS: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "NPM_CONFIG_PREFIX",
+    "NVM_SYMLINK",
+    "NVM_HOME",
+    "FNM_DIR",
+    "MISE_DATA_DIR",
+    "XDG_DATA_HOME",
+    "ASDF_DATA_DIR",
+];
+
 /// Native `OsString`-environment counterpart of [`build_command_no_window`].
 ///
 /// Resolves `program` without converting `PATH` to UTF-8 (so a `PATH` containing non-UTF-8
@@ -1392,18 +1413,16 @@ pub fn build_command_no_window_os(
     let (target, final_args): (PathBuf, Vec<std::ffi::OsString>) = if is_windows
         && is_windows_batch_shim(&resolved)
     {
-        // Batch-shim inspection consults `PATH`/`PATHEXT`/install dirs; fail closed if any
-        // critical variable cannot be represented as UTF-8.
+        // Batch-shim inspection consults `PATH`, `PATHEXT`, and Windows/Unix install-folder
+        // variables; fail closed if any critical variable cannot be represented as UTF-8.
         let mut shim_env: Vec<(String, String)> = Vec::new();
         for (k, v) in env {
             let Some(ks) = k.to_str() else {
                 continue;
             };
-            if ks.eq_ignore_ascii_case("PATH")
-                || ks.eq_ignore_ascii_case("PATHEXT")
-                || ks.eq_ignore_ascii_case("HOME")
-                || ks.eq_ignore_ascii_case("USERPROFILE")
-                || ks.eq_ignore_ascii_case("NPM_CONFIG_PREFIX")
+            if RESOLUTION_CRITICAL_ENV_VARS
+                .iter()
+                .any(|critical| ks.eq_ignore_ascii_case(critical))
             {
                 let Some(vs) = v.to_str() else {
                     return Err(std::io::Error::new(
