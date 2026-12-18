@@ -1734,7 +1734,15 @@ impl Workflows {
             && !flow_context.is_empty()
             && allow_external_flow
             && (!remote_target || allow_remote_interactions);
-        let interactive_flow_planned = will_run_isolated_flow || will_run_external_flow;
+        // A static HTML page served by Tamma's read-only loopback preview server writes no app
+        // data and hits no external backend, so run the interactive flow whenever the user asked
+        // for work (`brief`/`requirements`/`design`).
+        let will_run_static_flow = preview_command.is_none()
+            && preview_url.is_none()
+            && static_dir.is_some()
+            && (!asked.trim().is_empty() || !design.is_empty());
+        let interactive_flow_planned =
+            will_run_isolated_flow || will_run_external_flow || will_run_static_flow;
 
         // Discover any local git-ignored `.env*` files that would be copied into the temporary
         // preview worktree BEFORE the governance gate so the person sees them named and must
@@ -1789,6 +1797,8 @@ impl Workflows {
             }
         } else if will_run_external_flow {
             " Also runs an automated end-to-end interactive flow (which may create or modify data) against the target URL.".to_owned()
+        } else if will_run_static_flow {
+            " Also runs an automated end-to-end interactive flow against the local static page preview.".to_owned()
         } else {
             String::new()
         };
@@ -2086,10 +2096,12 @@ impl Workflows {
         // - an app Tamma itself started from `preview_command` inside an isolated temp preview
         //   worktree (never silently inside the sealed implementation worktree), OR
         // - an external URL where the user explicitly opted in (`allow_interactive_flow: true`,
-        //   which also forced a human consent gate above, and respecting `allow_remote_interactions`).
+        //   which also forced a human consent gate above, and respecting `allow_remote_interactions`), OR
+        // - a local static HTML page served read-only on loopback by Tamma.
         let allow_interactive_flow = (will_run_isolated_flow && preview_worktree_guard.is_some())
             || (will_run_external_flow
-                && (is_loopback_url(&target_url) || allow_remote_interactions));
+                && (is_loopback_url(&target_url) || allow_remote_interactions))
+            || (will_run_static_flow && is_loopback_url(&target_url));
 
         let mut result = self.execute_headless_checks(
             wf,
@@ -2140,6 +2152,11 @@ impl Workflows {
                 } else {
                     Some("interactive flow disabled for preview target".to_owned())
                 }
+            } else if !has_preview_command
+                && !has_preview_url
+                && (!asked.trim().is_empty() || !design.is_empty())
+            {
+                Some("static page preview: interactive flow not run".to_owned())
             } else {
                 None
             };
@@ -10701,5 +10718,200 @@ mod probes_r4 {
             "a requested flow that never ran must not read PASSED: {brief}"
         );
         assert!(res.event_status() != "passed", "event_status = passed");
+    }
+}
+
+#[cfg(test)]
+mod probes_r5 {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
+    use tamma_computer_use::{memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig};
+
+    fn svc(tmp: &std::path::Path) -> Workflows {
+        svc_with_chat(tmp, None)
+    }
+
+    fn svc_with_chat(
+        tmp: &std::path::Path,
+        chat: Option<Arc<dyn crate::ports::ChatModel>>,
+    ) -> Workflows {
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        fake.set_console(vec![]);
+        fake.set_network(vec![]);
+        let mut rt_cfg = RuntimeConfig::new(tmp.join("native"));
+        let mut backends = Backends::platform_default();
+        backends.browser = vec![Arc::new(fake)];
+        rt_cfg.backends = backends;
+        rt_cfg.clock = Arc::new(ManualClock::new(0));
+        let rt = Arc::new(NativeRuntime::open(rt_cfg, memory_sink().0).unwrap());
+        let mut wf_cfg = crate::WorkflowsConfig::new(
+            tmp.join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        wf_cfg.ports.native = Some(rt);
+        if let Some(chat) = chat {
+            wf_cfg.ports.chat = chat;
+        }
+        let wf_svc = Workflows::open(wf_cfg, Arc::new(|_| Ok(()))).unwrap();
+        let ticks: Vec<Value> = crate::tutorial::STATEMENTS
+            .iter()
+            .map(|(s, st)| json!({"screen": s, "statement": st, "at": "2026-12-01T10:00:00Z"}))
+            .collect();
+        wf_svc
+            .governance_tutorial_complete(
+                json!({"version": crate::tutorial::TUTORIAL_VERSION, "level": 100, "ticks": ticks}),
+                "local",
+            )
+            .unwrap();
+        wf_svc
+    }
+
+    fn insert(wf_svc: &Workflows, id: &str, params: Value) -> WorkflowRow {
+        let row = WorkflowRow {
+            workflow_id: id.into(),
+            definition_id: "adl.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "ISSUE-S".into(),
+            project_id: "proj".into(),
+            correlation_id: "corr".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params,
+            outputs: Default::default(),
+            accepted: Default::default(),
+            graph: Vec::new(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: "2026-12-18T00:00:00Z".into(),
+            updated_at: "2026-12-18T00:00:00Z".into(),
+        };
+        wf_svc
+            .tx(|tx| {
+                tx.execute(
+                    "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id, project_id, correlation_id, status, stage_index, generation, dry_run, params, graph, accepted, outputs, escalation, occurrence_id, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, '[]', '{}', '{}', NULL, NULL, ?11, ?11)",
+                    rusqlite::params![
+                        row.workflow_id, row.definition_id, row.definition_version, row.issue_id,
+                        row.project_id, row.correlation_id, row.status, row.stage_index,
+                        row.generation, serde_json::to_string(&row.params).unwrap(), row.created_at,
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        row
+    }
+
+    /// R5-A: a static built page (no preview_url, no preview_command) with a requested flow:
+    /// the flow runs (or if unverified, never reads PASSED without an exercised flow).
+    #[test]
+    fn probe_r5_static_page_requested_flow_skipped_reads_passed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join("index.html"),
+            "<html><body><button id=add>Add</button><ul id=list></ul></body></html>",
+        )
+        .unwrap();
+        let wf_svc = svc(tmp.path());
+        let row = insert(
+            &wf_svc,
+            "wf-static",
+            json!({"brief": "Add a todo item with the Add button and see it in the list", "repo_path": repo}),
+        );
+        let step = wf_svc
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        let crate::engine::Step::Done {
+            output: Some(out), ..
+        } = step
+        else {
+            panic!("expected Done");
+        };
+        let res: VisualVerifyResult = serde_json::from_value(out).unwrap();
+        let brief = format_review_brief(&res);
+        assert!(
+            res.event_status() != "passed",
+            "a requested flow that never ran on a static page reads {}: {brief}",
+            res.event_status()
+        );
+    }
+
+    /// Static page with a real flow planner actually exercises the interactive flow on loopback
+    /// and passes once a real click/type/select action succeeds.
+    #[test]
+    fn r5_static_page_exercises_requested_interactive_flow_and_passes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join("index.html"),
+            "<html><body><button id=add>Add</button><ul id=list></ul></body></html>",
+        )
+        .unwrap();
+        let chat = crate::ports::ScriptedChat::new();
+        chat.push(crate::ports::ChatReply {
+            text: r#"{"done":false,"label":"click-add","actions":[{"kind":"click","target":"Sign in"}]}"#.into(),
+            tool_calls: Vec::new(),
+            provider_instance_id: Some("scripted".into()),
+            output_tokens: 16,
+            models: Default::default(),
+        });
+        chat.push(crate::ports::ChatReply {
+            text: r#"{"done":true,"passed":true,"summary":"Clicked button and verified static page interaction."}"#.into(),
+            tool_calls: Vec::new(),
+            provider_instance_id: Some("scripted".into()),
+            output_tokens: 16,
+            models: Default::default(),
+        });
+        let wf_svc = svc_with_chat(tmp.path(), Some(chat.clone()));
+        let row = insert(
+            &wf_svc,
+            "wf-static-pass",
+            json!({"brief": "Add a todo item with the Add button and see it in the list", "repo_path": repo}),
+        );
+        let step = wf_svc
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        let crate::engine::Step::Done {
+            output: Some(out), ..
+        } = step
+        else {
+            panic!("expected Done");
+        };
+        let res: VisualVerifyResult = serde_json::from_value(out).unwrap();
+        assert_eq!(
+            chat.calls().len(),
+            2,
+            "flow planner must run on static page"
+        );
+        assert!(res.passed, "exercised static flow should pass: {res:?}");
+        assert_eq!(res.event_status(), "passed");
+        assert_eq!(res.checks.interactions.executed_count, Some(1));
+    }
+
+    /// R5-B: a skip reason never hides a blocking failure.
+    #[test]
+    fn probe_r5_skip_reason_never_masks_blocking() {
+        let mut r = VisualVerifyResult::skipped_result("wf", "x", "y");
+        r.skipped = false;
+        r.skip_reason = None;
+        r.blocks_completion = true;
+        r.passed = false;
+        r.flow_skipped_reason = Some("external preview_url without allow_interactive_flow".into());
+        push_finding(
+            &mut r.findings,
+            "interactions",
+            "blocking",
+            "[flow] step failed".into(),
+        );
+        assert_eq!(r.event_status(), "failed");
+        let brief = format_review_brief(&r);
+        assert!(brief.contains("FAILED"), "{brief}");
+        assert!(!brief.contains("UNVERIFIED"), "{brief}");
     }
 }
