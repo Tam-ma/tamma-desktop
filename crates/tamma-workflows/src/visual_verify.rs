@@ -2732,13 +2732,19 @@ struct VisualPreviewWorktree {
     git: tamma_git::Git,
     repo: PathBuf,
     path: PathBuf,
+    shared_entries: Vec<String>,
+    _parent: tempfile::TempDir,
 }
 
 impl VisualPreviewWorktree {
     fn create(ws: &tamma_git::Workspace, repo: &Path, commit: &str) -> Option<Self> {
         let git = ws.git().clone();
         let _ = git.cmd(repo).args(["worktree", "prune"]).run_allow_fail();
-        let path = std::env::temp_dir().join(format!("tamma-vv-{}", crate::service::new_id()));
+        let parent = tempfile::Builder::new()
+            .prefix("tamma-vv-")
+            .tempdir()
+            .ok()?;
+        let path = parent.path().join("checkout");
         let added = git
             .cmd(repo)
             .args([
@@ -2753,11 +2759,13 @@ impl VisualPreviewWorktree {
         if !added.success() {
             return None;
         }
-        let _ = ws.share_deps_into_checkout(repo, &path);
+        let shared_entries = ws.share_deps_into_checkout(repo, &path);
         Some(Self {
             git,
             repo: repo.to_path_buf(),
             path,
+            shared_entries,
+            _parent: parent,
         })
     }
 
@@ -2768,6 +2776,9 @@ impl VisualPreviewWorktree {
 
 impl Drop for VisualPreviewWorktree {
     fn drop(&mut self) {
+        for rel in &self.shared_entries {
+            let _ = tamma_git::deps::remove_worktree_dep_entry(&self.path, rel);
+        }
         let _ = self
             .git
             .cmd(&self.repo)
@@ -2778,7 +2789,6 @@ impl Drop for VisualPreviewWorktree {
                 self.path.to_string_lossy().as_ref(),
             ])
             .run_allow_fail();
-        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
