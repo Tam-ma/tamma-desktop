@@ -65,6 +65,7 @@ import {
   type LawhDecision,
   type PolicySurface,
   type Receipt,
+  type ReviewKind,
   type SubThread,
 } from "../ipc/types";
 import { EventBatcher, type BatcherOptions } from "./batcher";
@@ -205,6 +206,14 @@ export class DaemonStore {
   pendingPairingCount = $derived(this.state.pendingPairings.length);
 
   chatProjectId = $derived(this.state.activeProjectId ?? (this.isLive ? "default" : null));
+
+  /** Preview the same history revision as the corresponding review in the conversation. */
+  reviewVersion(projectId: string, workflowId: string, kind: ReviewKind): string {
+    const row = this.state.threads[projectId]?.find((item) =>
+      item.kind === "review" && item.workflowId === workflowId && item.reviewKind === kind,
+    );
+    return row?.kind === "review" ? row.version : "";
+  }
 
   private transport: Transport | null = null;
   private unsubscribe: Unsubscribe | null = null;

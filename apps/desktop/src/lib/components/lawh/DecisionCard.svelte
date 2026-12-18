@@ -105,12 +105,6 @@
   const needsFeedback = $derived(isTask && (isMultiVoter ? selected === "request_revision" : pendingOption === "request_revision"));
   const project = $derived(daemon.state.projects.find((p) => p.id === decision.projectId)?.name ?? decision.projectId);
   const reviewKind = $derived(decision.documentType === "plan" ? "plan" : "diff");
-  const reviewVersion = $derived.by(() => {
-    const row = daemon.state.threads[decision.projectId]?.find((item) =>
-      item.kind === "review" && item.workflowId === decision.workflowId && item.reviewKind === reviewKind,
-    );
-    return row?.kind === "review" ? row.version : "";
-  });
   const headerLabel = $derived(formatDecisionHeader(decision, project));
   const displayTitle = $derived(plainDecisionTitle(decision.title, decision));
   const escalation = $derived(decision.escalation);
@@ -467,7 +461,9 @@
       </ul>
     {/if}
     {#if escalation.reviewKind && decision.workflowId && decision.documentType !== "plan" && decision.documentType !== "review"}
-      <ReviewThread workflowId={decision.workflowId} kind={escalation.reviewKind} documentId={escalation.reviewId ?? decision.documentId} />
+      <ReviewThread workflowId={decision.workflowId} kind={escalation.reviewKind}
+        version={daemon.reviewVersion(decision.projectId, decision.workflowId, escalation.reviewKind)}
+        documentId={escalation.reviewId ?? decision.documentId} />
     {/if}
   {:else if displaySummary && (!compact || isTask)}
     <CollapsibleSummary text={displaySummary} class="mt-1 text-muted" />
@@ -502,7 +498,9 @@
   {:else if decision.commitPush}<p class="mt-2 text-xs text-muted" data-testid="commit-push-note">{i18n.t(decision.commitPushOnly ? "commitPush.approvePushNote" : "commitPush.approveNote")}</p>{/if}
   {#if decision.documentBody || decision.documentId}
     {#if decision.workflowId && (decision.documentType === "plan" || decision.documentType === "review")}
-      <ReviewThread workflowId={decision.workflowId} kind={reviewKind} version={reviewVersion} documentId={decision.documentId} />
+      <ReviewThread workflowId={decision.workflowId} kind={reviewKind}
+        version={daemon.reviewVersion(decision.projectId, decision.workflowId, reviewKind)}
+        documentId={decision.documentId} />
     {/if}
     <DocumentPreview {decision} hideVerdict={!!verdict} projectName={project} maxHeight={compact ? "14rem" : "22rem"} />
   {/if}

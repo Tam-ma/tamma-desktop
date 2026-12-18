@@ -1,10 +1,13 @@
 import { cleanup, render, screen } from "@testing-library/svelte";
+import { tick } from "svelte";
 import { afterEach, expect, it, vi } from "vitest";
-import type { ReviewKind } from "../../ipc/types";
+import type { LawhDecision, ReviewKind } from "../../ipc/types";
+import { lawhAccess } from "../../lawh/access.svelte";
 import { daemon } from "../../stores/daemon.svelte";
 import { projectStoredEvent } from "../../stores/projection";
 import { initialDaemonState } from "../../stores/reducer";
 import OrcRow from "../canvas/OrcRow.svelte";
+import DecisionCard from "../lawh/DecisionCard.svelte";
 
 afterEach(() => {
   cleanup();
@@ -43,4 +46,36 @@ it("shows the implementer's reply on the mounted diff review as soon as implemen
   complete("implement");
   expect(await screen.findByText("Comment 1 · Boundary covered")).toBeVisible();
   expect(daemon.state.threads["p"]?.find((row) => row.id === "plan")).toMatchObject({ version: "p1" });
+});
+
+it.each([
+  ["hosted", "diff"], ["hosted", "plan"], ["escalation", "diff"], ["escalation", "plan"],
+] as const)("refreshes the %s preview on settlement of its %s review", async (surface, kind) => {
+  const { round, status } = setupReview(kind);
+  const decision: LawhDecision = {
+    id: "task-a", projectId: "p", workflowId: "w", title: "Review", summary: "", url: "",
+    status: "pending", at: 0, severity: "normal", options: [], myVote: null, lockedOption: null,
+  };
+  if (surface === "hosted") {
+    vi.spyOn(lawhAccess, "on", "get").mockReturnValue(true);
+    decision.documentType = kind === "plan" ? "plan" : "review";
+    decision.documentId = "subject";
+    daemon.state.decisions = [decision];
+    render(OrcRow, { props: { item: {
+      kind: "decision", id: "d", decisionId: decision.id, title: decision.title, severity: "normal", at: 1,
+    } } });
+  } else {
+    decision.escalation = {
+      reasonCode: null, reason: null, question: null, issues: [], reviews: null, reviewKind: kind, reviewId: "r",
+    };
+    render(DecisionCard, { props: { decision } });
+  }
+  const toggle = await screen.findByTestId("review-thread-toggle");
+  expect(toggle).toHaveTextContent("Request changes");
+  complete(kind === "plan" ? "diff_review" : "plan");
+  await tick();
+  expect(status).toHaveBeenCalledTimes(1);
+  status.mockResolvedValue({ review_history: [{ ...round, settled: "accept" }] });
+  complete(kind === "plan" ? "plan" : "diff_review");
+  expect(await screen.findByText(/Accepted \(settled\)/)).toBe(toggle);
 });
