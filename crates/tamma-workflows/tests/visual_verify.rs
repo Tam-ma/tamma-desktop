@@ -3091,7 +3091,14 @@ struct SiteFixtureState {
     current_visit: u64,
     /// Completed `(visit_id, path)` pairs tagged with `current_visit` at request-arrival time.
     seen_in_visit: Vec<(u64, String)>,
+    /// Visits whose request for the retry-delayed path completed (only set with a retry delay).
+    delayed_done_in_visit: Vec<u64>,
 }
+
+/// Visit-tagged request history from [`run_headless_site_fixture_with_retry_delay`]:
+/// completed `(visit, path)` pairs in completion order, and the visits whose delayed request
+/// completed.
+type VisitHistory = (Vec<(u64, String)>, Vec<u64>);
 
 fn run_headless_site_fixture(
     start_path: &'static str,
@@ -3100,14 +3107,15 @@ fn run_headless_site_fixture(
     ok_paths: &'static [&'static str],
     interactions: Option<serde_json::Value>,
 ) -> (serde_json::Value, Vec<String>) {
-    run_headless_site_fixture_with_retry_delay(
+    let (vv, paths, _) = run_headless_site_fixture_with_retry_delay(
         start_path,
         pages,
         issue_id,
         ok_paths,
         interactions,
         None,
-    )
+    );
+    (vv, paths)
 }
 
 fn run_headless_site_fixture_with_retry_delay(
@@ -3117,7 +3125,7 @@ fn run_headless_site_fixture_with_retry_delay(
     ok_paths: &'static [&'static str],
     interactions: Option<serde_json::Value>,
     retry_path_delay: Option<(&'static str, Duration)>,
-) -> (serde_json::Value, Vec<String>) {
+) -> (serde_json::Value, Vec<String>, VisitHistory) {
     let tiny_png: &'static [u8] = &[
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
         0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
@@ -3234,6 +3242,9 @@ fn run_headless_site_fixture_with_retry_delay(
                         let (lock, cvar) = &*seen_conn;
                         let mut guard = lock.lock().unwrap();
                         guard.seen.push(path.clone());
+                        if should_delay.is_some() {
+                            guard.delayed_done_in_visit.push(req_visit);
+                        }
                         guard.seen_in_visit.push((req_visit, path));
                         cvar.notify_all();
                     }));
@@ -3277,8 +3288,12 @@ fn run_headless_site_fixture_with_retry_delay(
     let _ = handle.join();
     let vv = s["outputs"]["visual_verify"].clone();
     assert_chrome_ran(&vv);
-    let paths = seen_paths.0.lock().unwrap().seen.clone();
-    (vv, paths)
+    let state = seen_paths.0.lock().unwrap();
+    let history = (
+        state.seen_in_visit.clone(),
+        state.delayed_done_in_visit.clone(),
+    );
+    (vv, state.seen.clone(), history)
 }
 
 fn run_headless_custom_full(
@@ -4185,18 +4200,35 @@ fn headless_declared_icon_navigating_away_before_collection_blocks() {
     // Regression: on workflow retries, `/__wait_path` must stay scoped to the current visit
     // even when the retry's `/favicon.ico` response is delayed by 180 ms (so a prior visit's
     // `/favicon.ico` cannot prematurely release navigation to `/clean`).
-    let (vv_delayed, paths_delayed) = run_headless_site_fixture_with_retry_delay(
-        "/",
-        vec![("/", first_html), ("/clean", clean_html)],
-        "UI-NAV-AWAY-ICON-404-DELAYED-RETRY",
-        &[],
-        None,
-        Some(("/favicon.ico", Duration::from_millis(180))),
-    );
+    let (vv_delayed, paths_delayed, (visits, delayed_visits)) =
+        run_headless_site_fixture_with_retry_delay(
+            "/",
+            vec![("/", first_html), ("/clean", clean_html)],
+            "UI-NAV-AWAY-ICON-404-DELAYED-RETRY",
+            &[],
+            None,
+            Some(("/favicon.ico", Duration::from_millis(180))),
+        );
     assert!(
         paths_delayed.iter().any(|p| p == "/favicon.ico")
             && paths_delayed.iter().any(|p| p == "/clean"),
         "Chrome should request /favicon.ico and navigate to /clean on delayed retry; seen={paths_delayed:?}, vv={vv_delayed}"
+    );
+    // The cumulative history alone could be satisfied by the first visit, so require that a
+    // retry's delayed `/favicon.ico` completed and only then did that retry navigate to `/clean`
+    // (the `/clean` page is the next visit, served after the delayed favicon finished).
+    let delayed_then_clean = delayed_visits.iter().any(|&v| {
+        let fav_done = visits
+            .iter()
+            .position(|(vis, p)| *vis == v && p == "/favicon.ico");
+        let clean = visits
+            .iter()
+            .position(|(vis, p)| *vis == v + 1 && p == "/clean");
+        matches!((fav_done, clean), (Some(f), Some(c)) if f < c)
+    });
+    assert!(
+        delayed_then_clean,
+        "a delayed retry must finish its own /favicon.ico before navigating to /clean; visits={visits:?}, delayed={delayed_visits:?}, vv={vv_delayed}"
     );
     assert_eq!(
         vv_delayed["passed"], false,
