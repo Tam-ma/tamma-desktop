@@ -576,7 +576,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             K::Review,
             "reviewer",
             "review-diff",
-            "Review the exact implementation diff against the plan and test spec. The diff, plan, test spec, and visual check summary are already supplied — only read repository files when surrounding context not in the diff is genuinely needed, and focus findings on real bugs, regressions, or missing requirements. For any UI or frontend file changed (HTML, JS, TS, Svelte, JSX/TSX, CSS), inspect every changed UI file and trace each asked user flow end to end: event listeners, select/input option values, dependent-control resets (e.g. changing room/date/category after picking a value), request payload, server handling, and post-action UI reload; do NOT treat static string/regex tests over HTML/JS source as proof that interactive flows or design checks work, and treat any broken primary user flow as a blocking finding. When verdict is request_changes, every entry in issues must include severity (blocking | major | minor | nit).",
+            "Review the exact implementation diff against the plan and test spec. The diff, plan, test spec, and visual check summary are already supplied — only read repository files when surrounding context not in the diff is genuinely needed, and focus findings on real bugs, regressions, or missing requirements. When the diff input lists changed UI files, inspect each of them and trace each asked user flow end to end: event listeners, select/input option values, dependent-control resets (e.g. changing room/date/category after picking a value), request payload, server handling, and post-action UI reload; do NOT treat static string/regex tests over HTML/JS source as proof that interactive flows or design checks work, and treat any broken primary user flow as a blocking finding. When verdict is request_changes, every entry in issues must include severity (blocking | major | minor | nit).",
             &["plan", "test_spec"],
             0,
         ),
@@ -11740,6 +11740,99 @@ mod tests {
         })));
     }
 
+    fn diff_section(path: &str, body: &str) -> String {
+        format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n+{body}\n")
+    }
+
+    /// Review of #875: a large lockfile or bundle must not push production source out of the
+    /// budget, and a file cut part-way is named as partly shown with a visible marker.
+    #[test]
+    fn prioritize_review_diff_keeps_source_ahead_of_generated_and_marks_partial_files() {
+        let big = "x".repeat(4000);
+        let diff = [
+            diff_section("package-lock.json", &big),
+            diff_section("public/app.js", "function move() {}"),
+            diff_section("public/vendor/chart.min.js", &big),
+            diff_section("src/server.js", "app.post('/move')"),
+        ]
+        .concat();
+        let (out, truncated, ui, omitted, partial) = prioritize_review_diff(&diff, 2000);
+        assert!(truncated);
+        assert!(
+            out.contains("function move()") && out.contains("app.post('/move')"),
+            "{out}"
+        );
+        assert_eq!(ui, vec!["public/app.js".to_owned()]);
+        assert_eq!(
+            omitted,
+            vec![
+                "package-lock.json".to_owned(),
+                "public/vendor/chart.min.js".to_owned()
+            ]
+        );
+        assert!(partial.is_empty());
+        assert!(out.len() <= 2000);
+
+        // A source file bigger than the space left is shown in part, marked, and named.
+        let diff = [
+            diff_section("src/a.rs", "fn a() {}"),
+            diff_section("src/b.rs", &"y".repeat(5000)),
+        ]
+        .concat();
+        let (out, _, _, omitted, partial) = prioritize_review_diff(&diff, 3000);
+        assert!(out.contains("fn a() {}"));
+        assert!(out.contains("[… rest of src/b.rs not shown …]"), "{out}");
+        assert_eq!(partial, vec!["src/b.rs".to_owned()]);
+        assert!(omitted.is_empty());
+        assert!(out.len() <= 3000);
+    }
+
+    #[test]
+    fn review_diff_paths_parse_quoted_and_odd_names_and_classify_by_role() {
+        let quoted = "diff --git \"a/test/caf\\303\\251.js\" \"b/test/caf\\303\\251.js\"\nindex 1..2\n--- \"a/test/caf\\303\\251.js\"\n+++ \"b/test/caf\\303\\251.js\"\n@@ -1 +1 @@\n+x\n";
+        assert_eq!(
+            extract_diff_section_path(quoted).as_deref(),
+            Some("test/café.js")
+        );
+        let quoted_binary =
+            "diff --git \"a/caf\\303\\251.png\" \"b/caf\\303\\251.png\"\nBinary files differ\n";
+        assert_eq!(
+            extract_diff_section_path(quoted_binary).as_deref(),
+            Some("café.png")
+        );
+        let spaced = "diff --git a/x b/y.js b/x b/y.js\nnew mode 100755\n";
+        assert_eq!(
+            extract_diff_section_path(spaced).as_deref(),
+            Some("x b/y.js")
+        );
+        let deleted = "diff --git a/src/old.rs b/src/old.rs\ndeleted file mode 100644\n--- a/src/old.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n";
+        assert_eq!(
+            extract_diff_section_path(deleted).as_deref(),
+            Some("src/old.rs")
+        );
+        let renamed = "diff --git a/src/a.rs b/src/b.rs\nsimilarity index 90%\nrename from src/a.rs\nrename to src/b.rs\n";
+        assert_eq!(
+            extract_diff_section_path(renamed).as_deref(),
+            Some("src/b.rs")
+        );
+
+        assert!(!is_ui_review_path("src/client/http.rs"));
+        assert!(!is_ui_review_path("public/logo.png"));
+        assert!(!is_ui_review_path("public/vendor/chart.min.js"));
+        assert!(is_ui_review_path("public/app.js"));
+        assert!(is_ui_review_path("src/pages/index.tsx"));
+        for test in [
+            "src/test_api.py",
+            "spec/models/user_spec.rb",
+            "crates/x/src/tests.rs",
+            "readme.md",
+        ] {
+            assert!(is_test_or_doc_review_path(test), "{test}");
+        }
+        assert!(!is_test_or_doc_review_path("prompts/reviewer.md"));
+        assert!(is_generated_review_path("cargo.lock"));
+    }
+
     #[test]
     fn format_review_diff_input_inlines_fenced_diff_and_marks_truncation() {
         let small = " src/app.js | 2 +-\n@@ -1 +1 @@\n-old\n+new\n";
@@ -11846,9 +11939,49 @@ fn build_review_diff_input(
     format!("Review the exact commit {head} against base {base}. Inspect git diff {base} {head}.")
 }
 
+/// Lockfiles, minified bundles, build output, vendored code and binary assets: real changes the
+/// reviewer rarely needs inline, so they go last and never crowd out source files.
+fn is_generated_review_path(lower: &str) -> bool {
+    let base = lower.rsplit('/').next().unwrap_or(lower);
+    let lockfile = [
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "bun.lockb",
+        "bun.lock",
+        "cargo.lock",
+        "poetry.lock",
+        "pipfile.lock",
+        "uv.lock",
+        "gemfile.lock",
+        "composer.lock",
+        "go.sum",
+    ]
+    .contains(&base);
+    let minified = base.contains(".min.") || base.ends_with(".map");
+    let generated_dir = [
+        "dist/",
+        "build/",
+        "vendor/",
+        "node_modules/",
+        "out/",
+        ".next/",
+    ]
+    .iter()
+    .any(|dir| lower.starts_with(dir) || lower.contains(&format!("/{dir}")));
+    let binary_asset = [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svg", ".woff", ".woff2", ".ttf",
+        ".otf", ".pdf", ".zip",
+    ]
+    .iter()
+    .any(|ext| base.ends_with(ext));
+    lockfile || minified || generated_dir || binary_asset
+}
+
 fn is_ui_review_path(path: &str) -> bool {
     let lower = path.trim_start_matches("./").to_ascii_lowercase();
-    if is_test_or_doc_review_path(&lower) {
+    if is_test_or_doc_review_path(&lower) || is_generated_review_path(&lower) {
         return false;
     }
     let ext_ui = [
@@ -11856,6 +11989,10 @@ fn is_ui_review_path(path: &str) -> bool {
     ]
     .iter()
     .any(|ext| lower.ends_with(ext));
+    // A UI folder only makes a script a UI file; `src/client/http.rs` is not frontend code.
+    let web_script = [".js", ".mjs", ".cjs", ".ts", ".mts"]
+        .iter()
+        .any(|ext| lower.ends_with(ext));
     let dir_ui = [
         "public/",
         "web/",
@@ -11868,38 +12005,123 @@ fn is_ui_review_path(path: &str) -> bool {
     ]
     .iter()
     .any(|dir| lower.starts_with(dir) || lower.contains(&format!("/{dir}")));
-    ext_ui || dir_ui
+    ext_ui || (web_script && dir_ui)
 }
 
 fn is_test_or_doc_review_path(lower: &str) -> bool {
     let base = lower.rsplit('/').next().unwrap_or(lower);
+    let doc_name = ["readme", "changelog", "contributing", "license", "history"]
+        .iter()
+        .any(|name| base.starts_with(name));
     lower.starts_with("test/")
         || lower.starts_with("tests/")
+        || lower.starts_with("spec/")
         || lower.starts_with("docs/")
         || lower.contains("/test/")
         || lower.contains("/tests/")
+        || lower.contains("/spec/")
+        || lower.contains("/docs/")
         || lower.contains("/__tests__/")
         || base.contains(".test.")
         || base.contains(".spec.")
         || base.contains("_test.")
-        || base.ends_with(".md")
+        || base.contains("_spec.")
+        || base.starts_with("test_")
+        || base == "tests.rs"
+        || (base.ends_with(".md") && doc_name)
 }
 
+/// Undoes git's C-style path quoting (`"caf\303\251.js"`), returning raw text unchanged.
+fn unquote_git_path(s: &str) -> String {
+    let Some(inner) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return s.to_owned();
+    };
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' || i + 1 >= bytes.len() {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        let c = bytes[i + 1];
+        let octal = bytes
+            .get(i + 1..i + 4)
+            .filter(|d| d.iter().all(|b| (b'0'..=b'7').contains(b)));
+        if let Some(d) = octal {
+            out.push((d[0] - b'0') * 64 + (d[1] - b'0') * 8 + (d[2] - b'0'));
+            i += 4;
+            continue;
+        }
+        out.push(match c {
+            b'n' => b'\n',
+            b't' => b'\t',
+            b'r' => b'\r',
+            b'a' => 0x07,
+            b'b' => 0x08,
+            b'f' => 0x0c,
+            b'v' => 0x0b,
+            other => other,
+        });
+        i += 2;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The changed file's path for one `diff --git` section: the `+++`/`---` header (quoted or not),
+/// then `rename to`, then the `diff --git a/P b/P` line split by length (exact for non-renames,
+/// even when the path itself contains ` b/`).
 fn extract_diff_section_path(section: &str) -> Option<String> {
-    let first_line = section.lines().next()?;
+    let mut lines = section.lines();
+    let first_line = lines.next()?;
     let rest = first_line.strip_prefix("diff --git ")?;
-    let b_part = rest.rsplit(" b/").next()?;
-    Some(b_part.trim().trim_matches('"').to_owned())
+    let mut minus = None;
+    for line in lines {
+        if line.starts_with("@@") || line.starts_with("diff --git ") {
+            break;
+        }
+        if let Some(p) = line.strip_prefix("+++ ") {
+            let p = unquote_git_path(p.trim_end());
+            if p != "/dev/null" {
+                return Some(p.strip_prefix("b/").unwrap_or(&p).to_owned());
+            }
+        } else if let Some(p) = line.strip_prefix("--- ") {
+            let p = unquote_git_path(p.trim_end());
+            if p != "/dev/null" {
+                minus = Some(p.strip_prefix("a/").unwrap_or(&p).to_owned());
+            }
+        } else if let Some(p) = line.strip_prefix("rename to ") {
+            return Some(unquote_git_path(p.trim_end()));
+        }
+    }
+    if let Some(p) = minus {
+        return Some(p);
+    }
+    if let Some(inner) = rest.strip_prefix('"') {
+        // Quoted header: `"a/…" "b/…"`; the b side is the last quoted string.
+        let start = inner.find("\" \"")? + 2;
+        let b = unquote_git_path(&inner[start..]);
+        return Some(b.strip_prefix("b/").unwrap_or(&b).to_owned());
+    }
+    // `a/P b/P` with the same P on both sides: len = 2 * len(P) + 5.
+    let n = rest.len().checked_sub(5)? / 2;
+    if rest.len() == 2 * n + 5 && rest.is_char_boundary(2 + n) && rest[2..2 + n] == rest[n + 5..] {
+        return Some(rest[n + 5..].to_owned());
+    }
+    rest.rsplit(" b/").next().map(|p| p.trim().to_owned())
 }
 
 /// Reorders unified diff sections so the `--stat` preamble comes first, followed by UI/frontend
-/// files, other production code, and finally test/doc files, keeping the head within `max_bytes`
-/// (instead of letting `inputs::bounded` drop the head of the diff). Returns
-/// `(bounded_reordered_diff, truncated, ui_files, omitted_files)`.
+/// files, other production code, test/doc files, and last generated files (lockfiles, bundles,
+/// build output). Whole files are packed in that order; a file that does not fit is skipped so
+/// smaller files after it still get in, and skipped non-generated files then get any space left,
+/// cut with a visible marker. Returns
+/// `(bounded_reordered_diff, truncated, ui_files, omitted_files, partial_files)`.
 fn prioritize_review_diff(
     diff: &str,
     max_bytes: usize,
-) -> (String, bool, Vec<String>, Vec<String>) {
+) -> (String, bool, Vec<String>, Vec<String>, Vec<String>) {
     let truncate_head = |s: &str, limit: usize| -> String {
         if s.len() <= limit {
             return s.to_owned();
@@ -11924,6 +12146,7 @@ fn prioritize_review_diff(
             truncated,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         );
     };
     let preamble = &diff[..start];
@@ -11937,8 +12160,10 @@ fn prioritize_review_diff(
             .unwrap_or(body.len());
         let chunk = &body[offset..next];
         let path = extract_diff_section_path(chunk).unwrap_or_default();
-        let lower = path.to_ascii_lowercase();
-        let tier = if is_ui_review_path(&path) {
+        let lower = path.trim_start_matches("./").to_ascii_lowercase();
+        let tier = if is_generated_review_path(&lower) {
+            3
+        } else if is_ui_review_path(&path) {
             0
         } else if !is_test_or_doc_review_path(&lower) {
             1
@@ -11960,34 +12185,36 @@ fn prioritize_review_diff(
     let truncated = total_len > max_bytes;
 
     let mut out = String::with_capacity(total_len.min(max_bytes));
-    let mut omitted = Vec::new();
-    if preamble.len() <= max_bytes {
-        out.push_str(preamble);
-    } else {
-        out.push_str(&truncate_head(preamble, max_bytes));
-    }
-    for (_, path, chunk) in &sections {
-        let remaining = max_bytes.saturating_sub(out.len());
-        if remaining == 0 {
-            if !path.is_empty() {
-                omitted.push(path.clone());
-            }
-            continue;
-        }
-        if chunk.len() <= remaining {
-            out.push_str(chunk);
+    out.push_str(&truncate_head(preamble, max_bytes));
+    let mut skipped: Vec<&(u8, String, &str)> = Vec::new();
+    for section in &sections {
+        if section.2.len() <= max_bytes.saturating_sub(out.len()) {
+            out.push_str(section.2);
         } else {
-            out.push_str(&truncate_head(chunk, remaining));
-            if !path.is_empty() {
-                omitted.push(path.clone());
-            }
+            skipped.push(section);
         }
     }
-    (out, truncated, ui_files, omitted)
+    let mut omitted = Vec::new();
+    let mut partial = Vec::new();
+    const MIN_PARTIAL: usize = 1024;
+    for (tier, path, chunk) in skipped {
+        let note = format!("\n[… rest of {path} not shown …]\n");
+        let remaining = max_bytes.saturating_sub(out.len());
+        if *tier < 3 && remaining >= MIN_PARTIAL + note.len() {
+            out.push_str(&truncate_head(chunk, remaining - note.len()));
+            out.push_str(&note);
+            if !path.is_empty() {
+                partial.push(path.clone());
+            }
+        } else if !path.is_empty() {
+            omitted.push(path.clone());
+        }
+    }
+    (out, truncated, ui_files, omitted, partial)
 }
 
 fn format_review_diff_input(base: &str, head: &str, diff: &str, max_bytes: usize) -> String {
-    let (ordered, truncated, ui_files, omitted) = prioritize_review_diff(diff, max_bytes);
+    let (ordered, truncated, ui_files, omitted, partial) = prioritize_review_diff(diff, max_bytes);
     let ui_note = if ui_files.is_empty() {
         String::new()
     } else {
@@ -12003,8 +12230,13 @@ fn format_review_diff_input(base: &str, head: &str, diff: &str, max_bytes: usize
         } else {
             format!(" Omitted files: {}.", omitted.join(", "))
         };
+        let partial_note = if partial.is_empty() {
+            String::new()
+        } else {
+            format!(" Partly shown (cut where marked): {}.", partial.join(", "))
+        };
         format!(
-            "Review the exact commit {head} against base {base}.{ui_note} `git diff --stat --patch {base} {head}` truncated at {max_bytes} bytes (UI and production source files prioritized; inspect any omitted files with `git diff {base} {head} -- <path>`).{omitted_note}\n{fenced_diff}"
+            "Review the exact commit {head} against base {base}.{ui_note} `git diff --stat --patch {base} {head}` truncated at {max_bytes} bytes (UI and production source files prioritized; inspect any omitted files with `git diff {base} {head} -- <path>`).{omitted_note}{partial_note}\n{fenced_diff}"
         )
     } else {
         format!(
