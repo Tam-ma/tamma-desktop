@@ -443,10 +443,15 @@ pub const VISUAL_AUDIT_SCRIPT: &str = r##"(async () => {
         let status = 0;
         let timedOut = false;
         try {
-          let resp = await timedFetch(job.checkUrl, 'HEAD');
-          if (resp.status === 405) {
-            resp = await timedFetch(job.checkUrl, 'GET');
-          }
+          // Probe same-origin links with GET (matching real anchor navigation and avoiding
+          // false 404/405 responses + console errors on GET-only routes), cancelling the body
+          // immediately after headers arrive so large downloads are never buffered.
+          const resp = await timedFetch(job.checkUrl, 'GET');
+          try {
+            if (resp.body && typeof resp.body.cancel === 'function') {
+              await resp.body.cancel();
+            }
+          } catch (_e) {}
           status = resp.status;
         } catch (err) {
           timedOut = err && err.name === 'AbortError';
@@ -575,3 +580,24 @@ pub const VISUAL_AUDIT_SCRIPT: &str = r##"(async () => {
     contrast_measured_count: contrastMeasuredCount,
   };
 })()"##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_probe_uses_get_and_cancels_body_instead_of_head() {
+        assert!(
+            VISUAL_AUDIT_SCRIPT.contains("timedFetch(job.checkUrl, 'GET')"),
+            "same-origin link probe must use GET so GET-only routes do not emit bogus HEAD 404s"
+        );
+        assert!(
+            VISUAL_AUDIT_SCRIPT.contains("resp.body.cancel()"),
+            "link probe should cancel body stream after headers arrive"
+        );
+        assert!(
+            !VISUAL_AUDIT_SCRIPT.contains("timedFetch(job.checkUrl, 'HEAD')"),
+            "link probe must not send HEAD"
+        );
+    }
+}

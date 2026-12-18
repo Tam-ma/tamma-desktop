@@ -1390,7 +1390,7 @@ const SNAPSHOT_JS: &str = r##"(() => {
   let idx = 0;
   for (const el of Array.from(document.querySelectorAll(sel)).slice(0, 200)) {
     const st = window.getComputedStyle(el);
-    if (st.display === 'none') continue;
+    if (st.display === 'none' || st.visibility === 'hidden' || el.getClientRects().length === 0) continue;
     idx += 1;
     const nodeId = 'n' + idx;
     el.setAttribute('data-tamma-node', nodeId);
@@ -1411,14 +1411,22 @@ const SNAPSHOT_JS: &str = r##"(() => {
       const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
       if (lbl) labelText = (lbl.innerText || lbl.textContent || '').trim();
     }
+    if (!labelText) {
+      const wrap = el.closest('label');
+      if (wrap) {
+        const clone = wrap.cloneNode(true);
+        clone.querySelectorAll('select, input, textarea, button').forEach((c) => c.remove());
+        labelText = (clone.innerText || clone.textContent || '').trim();
+      }
+    }
     const name = (
       el.getAttribute('aria-label') ||
       labelText ||
-      el.innerText ||
-      el.textContent ||
+      (tag === 'select' ? '' : (el.innerText || el.textContent)) ||
       el.getAttribute('placeholder') ||
       el.getAttribute('title') ||
       el.getAttribute('name') ||
+      el.id ||
       ''
     ).trim().slice(0, 160);
     const value = (tag === 'input' || tag === 'textarea' || tag === 'select')
