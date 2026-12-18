@@ -7020,9 +7020,14 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
     httpd.serve_forever()
 "#;
         let argv = vec!["python3".into(), "-c".into(), script.into()];
-        let (url, guard) =
-            start_preview_command_with_timeout(tmp.path(), &argv, None, Duration::from_secs(5), &pids)
-                .expect("silent server bound to injected $PORT should be discovered");
+        let (url, guard) = start_preview_command_with_timeout(
+            tmp.path(),
+            &argv,
+            None,
+            Duration::from_secs(5),
+            &pids,
+        )
+        .expect("silent server bound to injected $PORT should be discovered");
         assert!(
             url.starts_with("http://127.0.0.1:") && url.ends_with('/'),
             "unexpected discovered url: {url}"
