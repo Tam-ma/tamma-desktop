@@ -995,29 +995,81 @@ mod tests {
         }
     }
 
+    /// Barrier that wakes every waiting thread with `false` if any participant aborts or panics,
+    /// preventing test hangs when a worker fails during setup or command preparation.
+    struct AbortBarrier {
+        total: usize,
+        state: std::sync::Mutex<(usize, usize, bool)>,
+        cv: std::sync::Condvar,
+    }
+
+    impl AbortBarrier {
+        fn new(total: usize) -> Self {
+            Self {
+                total,
+                state: std::sync::Mutex::new((0, 0, false)),
+                cv: std::sync::Condvar::new(),
+            }
+        }
+
+        fn abort(&self) {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.2 = true;
+            self.cv.notify_all();
+        }
+
+        fn wait(&self) -> bool {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.2 {
+                return false;
+            }
+            let generation = s.1;
+            s.0 += 1;
+            if s.0 == self.total {
+                s.0 = 0;
+                s.1 += 1;
+                self.cv.notify_all();
+                return true;
+            }
+            while s.1 == generation && !s.2 {
+                s = self.cv.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+            !s.2
+        }
+    }
+
+    struct AbortOnDrop(Arc<AbortBarrier>, Arc<AbortBarrier>);
+
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+            self.1.abort();
+        }
+    }
+
     /// Regression test for macOS `pipe()` + `ioctl(FIOCLEX)` FD-inheritance race: synchronized
     /// concurrent sandbox spawns with long-lived `sleep` children held alive past the foreground
     /// deadline must always see `NoReport` (EOF), never `Timeout`.
     #[test]
     fn concurrent_spawns_do_not_turn_no_report_into_timeout() {
-        use std::sync::Barrier;
-
-        const BG_WORKERS: usize = 3;
-        const ITERS: usize = 150;
-        let start = Arc::new(Barrier::new(BG_WORKERS + 1));
-        let end = Arc::new(Barrier::new(BG_WORKERS + 1));
+        const BG_WORKERS: usize = 4;
+        const ITERS: usize = 250;
+        let start = Arc::new(AbortBarrier::new(BG_WORKERS + 1));
+        let end = Arc::new(AbortBarrier::new(BG_WORKERS + 1));
 
         let mut handles = Vec::with_capacity(BG_WORKERS);
-        for _ in 0..BG_WORKERS {
+        for worker in 0..BG_WORKERS {
             let start = Arc::clone(&start);
             let end = Arc::clone(&end);
-            handles.push(std::thread::spawn(move || {
+            handles.push(std::thread::spawn(move || -> Result<(), String> {
+                let _abort = AbortOnDrop(Arc::clone(&start), Arc::clone(&end));
                 let f = fixture();
                 let state = f.policy.state_root().to_path_buf();
                 let dir = state.join(SANDBOX_DIR);
-                private_dir(&dir).unwrap();
+                private_dir(&dir).map_err(|e| format!("worker {worker} private_dir: {e:?}"))?;
                 let canary = dir.join("canary");
-                ensure_canary(&canary).unwrap();
+                ensure_canary(&canary)
+                    .map_err(|e| format!("worker {worker} ensure_canary: {e:?}"))?;
                 let sb = Sandbox {
                     backend: Arc::new(ReportAndSleep),
                     probe: PathBuf::from("/bin/sh"),
@@ -1026,38 +1078,71 @@ mod tests {
                     canary,
                     report_timeout: Duration::from_secs(5),
                 };
-                for _ in 0..ITERS {
+                for i in 0..ITERS {
                     let cmd = sb
                         .command(&f.policy, Path::new("/bin/true"), [""; 0])
-                        .unwrap();
-                    start.wait();
-                    let _child = cmd.spawn().ok().map(KillOnDrop);
-                    // Hold the sleeping child alive until after the foreground spawn finishes (or
+                        .map_err(|e| format!("worker {worker} iter {i} prepare: {e:?}"))?;
+                    if !start.wait() {
+                        break;
+                    }
+                    let spawn_res = cmd.spawn().map(KillOnDrop);
+                    // Hold any sleeping child alive until after the foreground spawn finishes (or
                     // hits its timeout) so any leaked stdout write FD deterministically stalls EOF.
-                    end.wait();
+                    let synced = end.wait();
+                    match spawn_res {
+                        Ok(_child) => {}
+                        Err(e) => {
+                            return Err(format!("worker {worker} iter {i} spawn: {e:?}"));
+                        }
+                    }
+                    if !synced {
+                        break;
+                    }
                 }
+                Ok(())
             }));
         }
 
-        let f = fixture();
-        let sb = sandbox(&f, "exit 0".into(), Duration::from_millis(300));
-        let mut first_failure = None;
-        for i in 0..ITERS {
-            let cmd = sb
-                .command(&f.policy, Path::new("/bin/true"), [""; 0])
-                .unwrap();
-            start.wait();
-            let err = cmd.spawn().err();
-            end.wait();
-            if err != Some(Unavailable::NoReport) && first_failure.is_none() {
-                first_failure = Some((i, err));
+        let fg_result: Result<(), String> = (|| {
+            let _abort = AbortOnDrop(Arc::clone(&start), Arc::clone(&end));
+            let f = fixture();
+            let sb = sandbox(&f, "exit 0".into(), Duration::from_millis(300));
+            for i in 0..ITERS {
+                let cmd = sb
+                    .command(&f.policy, Path::new("/bin/true"), [""; 0])
+                    .map_err(|e| format!("foreground iter {i} prepare: {e:?}"))?;
+                if !start.wait() {
+                    break;
+                }
+                let err = cmd.spawn().err();
+                let synced = end.wait();
+                if err != Some(Unavailable::NoReport) {
+                    return Err(format!(
+                        "foreground iter {i} expected Some(NoReport), got {err:?}"
+                    ));
+                }
+                if !synced {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+
+        let mut bg_errors = Vec::new();
+        for (worker, h) in handles.into_iter().enumerate() {
+            match h.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => bg_errors.push(e),
+                Err(_) => bg_errors.push(format!("worker {worker} panicked")),
             }
         }
-        for h in handles {
-            h.join().unwrap();
-        }
+        assert!(
+            bg_errors.is_empty(),
+            "background worker failures: {bg_errors:?}"
+        );
         assert_eq!(
-            first_failure, None,
+            fg_result,
+            Ok(()),
             "concurrent spawn leaked stdout write FD and stalled instead of seeing EOF"
         );
     }
