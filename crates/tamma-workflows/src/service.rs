@@ -319,6 +319,10 @@ pub struct WorkflowState {
     /// The step briefs of debug and coding runs on Tamma AI, by run id: RAM only (a server
     /// directive's brief is never stored); after a restart the local policy's brief stands in.
     pub(crate) dev_briefs: Mutex<HashMap<String, String>>,
+    /// The Brain step's original raw role per debug/coding run id (RAM only, like the brief).
+    pub(crate) dev_brain_roles: Mutex<HashMap<String, String>>,
+    /// The Brain step's original raw role per requirements run id (RAM only).
+    pub(crate) req_brain_roles: Mutex<HashMap<String, String>>,
     /// A `file_issue` step's call per run (memory only, like the brief).
     pub(crate) dev_file_issues: Mutex<HashMap<String, crate::deferred_issue::DeferredIssue>>,
     /// What Tamma AI steps measured, for the runs' evidence folders: RAM only.
@@ -431,6 +435,8 @@ impl Workflows {
             drive_done: Condvar::new(),
             devrun_wake_on_exit: Mutex::new(HashMap::new()),
             dev_briefs: Mutex::new(HashMap::new()),
+            dev_brain_roles: Mutex::new(HashMap::new()),
+            req_brain_roles: Mutex::new(HashMap::new()),
             dev_file_issues: Mutex::new(HashMap::new()),
             live_evidence: Mutex::new(Vec::new()),
             review_asks: Mutex::new(HashMap::new()),

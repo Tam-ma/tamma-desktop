@@ -346,14 +346,18 @@ impl StageDef {
         }
     }
 
-    pub(crate) fn agent(&self) -> &str {
+    pub(crate) fn agent(&self) -> String {
         match self {
-            StageDef::Cloud { .. } => "Tamma AI",
-            StageDef::Lifecycle { spec, .. } => &spec.role,
-            StageDef::Implement { .. } => "implementer",
-            StageDef::VisualVerify { role, .. } => role,
-            StageDef::Effect { .. } => "forge",
-            StageDef::Local { .. } => "Tamma",
+            StageDef::Cloud { .. } => "Tamma AI".into(),
+            StageDef::Lifecycle { spec, .. } => {
+                tamma_providers::roles::recorded_role(Some(&spec.role))
+            }
+            StageDef::Implement { .. } => {
+                tamma_providers::roles::recorded_role(Some("implementer"))
+            }
+            StageDef::VisualVerify { .. } => crate::visual_verify::VISUAL_VERIFY_EXECUTOR.into(),
+            StageDef::Effect { .. } => "forge".into(),
+            StageDef::Local { .. } => "Tamma".into(),
         }
     }
 }
@@ -403,11 +407,7 @@ impl WorkflowDefinition {
                     add("implementer", &mut roles);
                     add("debugger", &mut roles);
                 }
-                StageDef::VisualVerify { role, .. } => {
-                    if !roles.contains(&role.as_str()) {
-                        roles.push(role);
-                    }
-                }
+                StageDef::VisualVerify { .. } => {}
                 // Tamma AI dispatches its steps back to this computer's accounts, as any of
                 // these roles.
                 StageDef::Cloud { .. } => {
@@ -1938,6 +1938,9 @@ fn sub_thread_waiting_on(
         "status": status,
         "workflowId": wf.workflow_id,
     });
+    if matches!(stage, StageDef::VisualVerify { .. }) {
+        payload["executor"] = json!(crate::visual_verify::VISUAL_VERIFY_EXECUTOR);
+    }
     if let Some(on) = waiting_on {
         payload["waitingOn"] = json!(on);
     }
@@ -2147,7 +2150,7 @@ fn stage_started(conn: &Connection, wf: &WorkflowRow, stage: &StageDef) -> Resul
     let mut payload =
         json!({"stage_id": stage.id(), "stage_index": wf.stage_index, "actor": actor});
     if let Some(role) = role {
-        payload["role"] = json!(role);
+        payload["role"] = json!(tamma_providers::roles::recorded_role(Some(role)));
     }
     if attempt > 1 {
         payload["attempt"] = json!(attempt);
@@ -2824,7 +2827,7 @@ impl Workflows {
                     } else {
                         "pending"
                     };
-                    json!({
+                    let mut entry = json!({
                         "stage_id": s.id(),
                         "kind": match s {
                             StageDef::Cloud { .. } => "cloud",
@@ -2834,12 +2837,17 @@ impl Workflows {
                             StageDef::Effect { .. } => "effect",
                             StageDef::Local { .. } => "local",
                         },
-                        "role": s.agent(),
                         "action_key": s.action_key(),
                         "state": state,
                         "failure": if state == "error" { wf.escalation.as_ref() } else { None },
                         "document_id": wf.accepted.get(s.id()),
-                    })
+                    });
+                    if matches!(s, StageDef::VisualVerify { .. }) {
+                        entry["executor"] = json!(crate::visual_verify::VISUAL_VERIFY_EXECUTOR);
+                    } else {
+                        entry["role"] = json!(s.agent());
+                    }
+                    entry
                 })
                 .collect();
             let mut stmt = c.prepare("SELECT bookmark_id FROM bookmarks WHERE workflow_id = ?1 AND closed_at IS NULL ORDER BY opened_at")?;
@@ -2972,17 +2980,22 @@ impl Workflows {
                     } else {
                         "pending"
                     };
-                    json!({
+                    let mut node = json!({
                         "thread_id": format!("{}:{}", wf.workflow_id, s.id()),
                         "kind": "stage",
                         "stage_id": s.id(),
-                        "role_id": s.agent(),
                         "title": stage_title(s.id()),
                         "work_state": stage_work_state(state),
                         "status": state,
                         "depth": 1,
                         "children": [],
-                    })
+                    });
+                    if matches!(s, StageDef::VisualVerify { .. }) {
+                        node["executor"] = json!(crate::visual_verify::VISUAL_VERIFY_EXECUTOR);
+                    } else {
+                        node["role_id"] = json!(s.agent());
+                    }
+                    node
                 })
                 .collect();
             let count = 1 + stages.len();
@@ -8471,6 +8484,7 @@ impl Workflows {
             }
             set.enforce(&available)?;
             let turn_id = format!("{}:{step}:{attempt}:{}", wf.workflow_id, wf.generation);
+            let live_turn_id = uuid::Uuid::now_v7().to_string();
             self.tx(|tx| {
                 crate::inputs::record(
                     tx,
@@ -8479,6 +8493,7 @@ impl Workflows {
                         project_id: &wf.project_id,
                         run_id: None,
                         turn_id: &turn_id,
+                        live_turn_id: Some(&live_turn_id),
                     },
                     &set,
                 )
@@ -8494,6 +8509,7 @@ impl Workflows {
                 .implementer
                 .implement(&ImplementRequest {
                     stage_id: Some(stage_id.to_owned()),
+                    live_turn_id: Some(live_turn_id),
                     context,
                     requirements: asked.approved.as_ref().map(|a| a.text()),
                     checks,

@@ -344,6 +344,7 @@ impl DaemonExecutor {
         // The request, the person's answers, the approved requirements and the earlier steps'
         // outputs never went to the server (it has hashes only): the step reads them here,
         // with the change and Tamma's own check output its role needs.
+        let live_turn_id = uuid::Uuid::now_v7().to_string();
         let local = match (self.workflows.upgrade(), self.workflow.as_ref()) {
             (Some(w), Some(wf)) => {
                 let run_id = ctx.run_id.to_string();
@@ -358,6 +359,7 @@ impl DaemonExecutor {
                     checks: matches!(role, Role::Reviewer | Role::Repairer)
                         .then_some(checks)
                         .flatten(),
+                    live_turn_id: Some(live_turn_id.as_str()),
                 };
                 match w.cloud_turn_inputs(wf, &step) {
                     Ok(text) => Some(Zeroizing::new(text)),
@@ -457,8 +459,14 @@ Return a JSON object with:
             Default::default()
         };
         let spec = TurnSpec {
-            stage_id: None,
-            place: Default::default(),
+            stage_id: Some(d.stage_id.clone()),
+            place: tamma_providers::hub::TurnPlace {
+                step_id: Some(format!("{}-{}", d.stage_id, d.step_seq)),
+                stage: Some(d.stage_id.clone()),
+                brain_role: Some(role.as_str().to_owned()),
+                live_turn_id: Some(live_turn_id),
+                ..Default::default()
+            },
             required_session: None,
             // A step's agent never puts itself to sleep, as the approvals below hold too.
             approval_policy: tamma_providers::approvals::ReadPolicy {
@@ -1350,6 +1358,7 @@ impl DaemonExecutor {
                 stage_id: directive.stage_id.clone(),
                 step_seq: directive.step_seq,
                 brief: directive.compiled_brief.clone(),
+                brain_role: Some(directive.role.as_str().to_owned()),
             },
             &stopped,
         );

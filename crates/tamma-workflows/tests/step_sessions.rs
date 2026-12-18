@@ -66,18 +66,21 @@ fn every_workflow_step_starts_a_fresh_session_and_the_report_resumes_the_edits()
     requirements
         .turn(&RequirementsTurn {
             op_id: "req-op".into(),
+            live_turn_id: None,
             workflow_id: WF.into(),
             project_id: "proj".into(),
             cwd: None,
             approval_policy: Default::default(),
             stage: "write".into(),
             action: "write".into(),
+            brain_role: None,
             prompt: "Write the requirements.".into(),
         })
         .unwrap();
     agent
         .run(&AgentRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             cwd: None,
             review_authors: Vec::new(),
@@ -110,6 +113,7 @@ fn every_workflow_step_starts_a_fresh_session_and_the_report_resumes_the_edits()
     agent
         .implement(&ImplementRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             project_id: "proj".into(),
             workflow_id: WF.into(),
@@ -132,6 +136,7 @@ fn every_workflow_step_starts_a_fresh_session_and_the_report_resumes_the_edits()
     agent
         .turn(&DevTurn {
             work_stage: None,
+            live_turn_id: None,
             op_id: "op-1".into(),
             workflow_id: WF.into(),
             project_id: "proj".into(),
@@ -141,6 +146,7 @@ fn every_workflow_step_starts_a_fresh_session_and_the_report_resumes_the_edits()
             role: "developer".into(),
             action: "green".into(),
             routing_role: "implementer".into(),
+            brain_role: None,
             prompt: "Make the tests pass.".into(),
             approval_policy: Default::default(),
         })
@@ -170,5 +176,120 @@ fn every_workflow_step_starts_a_fresh_session_and_the_report_resumes_the_edits()
     assert!(
         report.native_thread_id.is_some(),
         "the report resumes the edits' session"
+    );
+}
+
+#[test]
+fn implement_and_report_followup_record_distinct_live_turn_ids_and_phase_step_identities() {
+    use std::sync::Mutex;
+    let dir = tempfile::tempdir().unwrap();
+    let factory = ScriptedFactory::new();
+    let mut cfg = HubConfig::new(dir.path().join("providers"));
+    cfg.factory = factory.clone();
+    cfg.clock = Arc::new(SystemClock);
+    cfg.ambient = AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+    let events: Arc<Mutex<Vec<tamma_providers::events::ProviderEvent>>> = Arc::default();
+    let sink = events.clone();
+    let hub = Arc::new(
+        ProviderHub::open(
+            cfg,
+            Arc::new(move |e| sink.lock().unwrap().push(e)),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    hub.register(spec(json!({
+        "instance_id": "a", "driver": "claude", "account": "a", "models": ["m"]
+    })))
+    .unwrap();
+    hub.set_chain(spec(json!({
+        "chain": {
+            "id": "implementer", "scope": {"role": "implementer"},
+            "entries": [{"instance_id": "a", "model": "m"}]
+        }
+    })))
+    .unwrap();
+    let act_events: Arc<Mutex<Vec<tamma_providers::events::ProviderEvent>>> = Arc::default();
+    let act_sink = act_events.clone();
+    let turns = Arc::new(ActiveTurnRegistry::new(Arc::new(move |e| {
+        act_sink.lock().unwrap().push(e)
+    })));
+    let agent = HubAgent::new(hub, turns);
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let worktree = tamma_core::paths::canonicalize(&worktree).unwrap();
+
+    // Non-JSON reply triggers the report follow-up.
+    agent
+        .implement(&ImplementRequest {
+            stage_id: Some("implement".into()),
+            live_turn_id: Some("live-red-0".into()),
+            approval_policy: Default::default(),
+            project_id: "proj".into(),
+            workflow_id: WF.into(),
+            worktree_path: worktree,
+            phase: ImplementPhase::Red,
+            plan: json!({"summary": "Plan."}),
+            test_spec: None,
+            design_brief: None,
+            diagnosis: None,
+            attempt: 0,
+            role_prompt: None,
+            context: Vec::new(),
+            requirements: None,
+            checks: None,
+            open_review: None,
+            env_facts: None,
+            person_notes: Vec::new(),
+        })
+        .unwrap();
+
+    let evs = events.lock().unwrap().clone();
+    let costs: Vec<_> = evs
+        .iter()
+        .filter(|e| e.event_type == tamma_providers::events::TURN_USAGE_RECORDED)
+        .collect();
+    assert_eq!(
+        costs.len(),
+        2,
+        "expected edit + report follow-up cost turns: {costs:?}"
+    );
+    let edit_cost = &costs[0].payload;
+    let report_cost = &costs[1].payload;
+    assert_eq!(edit_cost["stage_id"], "implement");
+    assert_eq!(edit_cost["stage"], "red");
+    assert_eq!(edit_cost["step_id"], "red:a0");
+    assert_eq!(edit_cost["live_turn_id"], "live-red-0");
+
+    assert_eq!(report_cost["stage_id"], "implement");
+    assert_eq!(report_cost["stage"], "red:report");
+    assert_eq!(report_cost["step_id"], "red:a0:report");
+    let report_live_id = report_cost["live_turn_id"]
+        .as_str()
+        .expect("report follow-up live_turn_id");
+    assert_ne!(report_live_id, "live-red-0");
+
+    let resolved: Vec<_> = evs
+        .iter()
+        .filter(|e| e.event_type == tamma_providers::events::ROLE_RESOLVED)
+        .collect();
+    assert_eq!(resolved.len(), 2);
+    assert_eq!(resolved[0].payload["stage"], "red");
+    assert_eq!(resolved[1].payload["stage"], "red:report");
+
+    let started_ids: Vec<String> = act_events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_type == "ACT.SESSION.STARTED")
+        .filter_map(|e| e.payload["turnId"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        started_ids.contains(&"live-red-0".to_owned()),
+        "{started_ids:?}"
+    );
+    assert!(
+        started_ids.contains(&report_live_id.to_owned()),
+        "{started_ids:?}"
     );
 }

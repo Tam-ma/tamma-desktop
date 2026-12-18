@@ -48,8 +48,16 @@ use crate::error::{Result, WorkflowError};
 use crate::governance::shipped_catalog;
 use crate::service::Workflows;
 
-/// Workflow role that owns visual UI verification (never a provider).
+/// Executor that runs deterministic/headless visual UI verification (never a model role).
+pub const VISUAL_VERIFY_EXECUTOR: &str = "tamma";
+
+/// Legacy role constant retained for backward-compatible callers/fixtures; deterministic visual
+/// verification runs under [`VISUAL_VERIFY_EXECUTOR`] with no model role.
 pub const VISUAL_VERIFY_ROLE: &str = "tester";
+
+fn default_visual_verify_executor() -> String {
+    VISUAL_VERIFY_EXECUTOR.to_owned()
+}
 
 /// Governance action id for the visual verify step (provisional browser automation level).
 pub const ACTION_VISUAL_VERIFY: &str = "agent-action:visual-verify";
@@ -632,8 +640,13 @@ pub struct VisualVerifyResult {
     /// Audit trail of every accepted finding (who accepted, which finding, and why).
     #[serde(default)]
     pub acceptances: Vec<VisualFindingAcceptance>,
-    /// Always `"tester"`, never a provider name.
-    pub role: String,
+    /// Executor that ran the check (`"tamma"` for deterministic/headless and skipped checks).
+    #[serde(default = "default_visual_verify_executor")]
+    pub executor: String,
+    /// Model role only when a model turn actually ran visual verification (`None` for
+    /// deterministic/headless or skipped checks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     pub backend: String,
     pub headless: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -661,7 +674,8 @@ impl VisualVerifyResult {
             accepted_by: None,
             accepted_reason: None,
             acceptances: Vec::new(),
-            role: VISUAL_VERIFY_ROLE.to_owned(),
+            executor: VISUAL_VERIFY_EXECUTOR.to_owned(),
+            role: None,
             backend: BackendKind::HeadlessChromium.as_str().to_owned(),
             headless: true,
             url: None,
@@ -823,10 +837,13 @@ pub fn format_review_brief(result: &VisualVerifyResult) -> String {
 }
 
 fn format_check_results(result: &VisualVerifyResult) -> String {
+    let who = match result.role.as_deref().filter(|s| !s.is_empty()) {
+        Some(role) => format!("role: {role}"),
+        None => format!("executor: {}", result.executor),
+    };
     if result.skipped {
         return format!(
-            "Visual UI verification (role: {}): {}",
-            result.role,
+            "Visual UI verification ({who}): {}",
             if result.summary.is_empty() {
                 format!(
                     "Screen checks skipped: {}",
@@ -845,8 +862,7 @@ fn format_check_results(result: &VisualVerifyResult) -> String {
         "FAILED (blocking findings — blocks completion unless fixed or accepted by the user)"
     };
     let mut lines = vec![format!(
-        "Visual UI verification (role: {}, background {}): {} — layout={}, console_errors={}, broken_links={}, broken_images={}, interactions={}, contrast={}, screenshots={}.",
-        result.role,
+        "Visual UI verification ({who}, background {}): {} — layout={}, console_errors={}, broken_links={}, broken_images={}, interactions={}, contrast={}, screenshots={}.",
         result.backend,
         verdict,
         if result.checks.layout.passed { "pass" } else { "fail" },
@@ -926,14 +942,18 @@ pub fn completion_blocker(wf: &WorkflowRow) -> Option<Value> {
             preview.join("; ")
         )
     };
-    Some(json!({
+    let mut blocker = json!({
         "kind": "visual_verify",
         "stage_id": "visual_verify",
-        "role": out["role"].as_str().unwrap_or(VISUAL_VERIFY_ROLE),
+        "executor": out["executor"].as_str().unwrap_or(VISUAL_VERIFY_EXECUTOR),
         "blocks_completion": true,
         "finding_count": blocking_findings.len(),
         "reason": reason,
-    }))
+    });
+    if let Some(role) = out["role"].as_str().filter(|s| !s.is_empty()) {
+        blocker["role"] = json!(role);
+    }
+    Some(blocker)
 }
 
 /// True when the workflow's visual UI check failed with unaccepted blocking findings.
@@ -2268,7 +2288,8 @@ impl Workflows {
             accepted_by: None,
             accepted_reason: None,
             acceptances: Vec::new(),
-            role: VISUAL_VERIFY_ROLE.to_owned(),
+            executor: VISUAL_VERIFY_EXECUTOR.to_owned(),
+            role: None,
             backend: session.backend.as_str().to_owned(),
             headless: session.capabilities.headless && session.backend.is_headless(),
             url: Some(strip_url_credentials(target_url)),
@@ -2309,7 +2330,7 @@ pub(crate) fn emit_visual_verify_event(
         "project_id": wf.project_id,
         "issue_id": wf.issue_id,
         "stage_id": stage_id,
-        "role": result.role,
+        "executor": result.executor,
         "status": result.event_status(),
         "summary": result.summary,
         "passed": result.passed,
@@ -2328,6 +2349,9 @@ pub(crate) fn emit_visual_verify_event(
         "governed_actions": result.governed_actions,
         "design_check_count": result.design_checks.len(),
     });
+    if let Some(role) = result.role.as_deref().filter(|s| !s.is_empty()) {
+        payload["role"] = Value::String(role.to_owned());
+    }
     if let Some(reason) = &result.skip_reason {
         payload["skip_reason"] = Value::String(reason.clone());
     }
@@ -2359,7 +2383,8 @@ fn failed_setup_result(workflow_id: &str, reason: &str) -> VisualVerifyResult {
         accepted_by: None,
         accepted_reason: None,
         acceptances: Vec::new(),
-        role: VISUAL_VERIFY_ROLE.to_owned(),
+        executor: VISUAL_VERIFY_EXECUTOR.to_owned(),
+        role: None,
         backend: BackendKind::HeadlessChromium.as_str().to_owned(),
         headless: true,
         url: None,
@@ -2683,62 +2708,133 @@ fn collect_console_errors(
     const PAGE_LIMIT: usize = 100;
     const MAX_PAGES: usize = 20;
 
-    let mut new_entries: Vec<Value> = Vec::new();
-    for _ in 0..MAX_PAGES {
-        let Ok(page_val) = broker.console(
-            thread_id,
-            session_id,
-            tamma_computer_use::browser::broker::ConsoleFilter {
-                level: Some("error".to_owned()),
-                contains: None,
-                offset: Some(cursor.seen_console),
-                limit: Some(PAGE_LIMIT),
-            },
-        ) else {
-            break;
-        };
-        let Some(page) = page_val["entries"].as_array() else {
-            break;
-        };
-        let count = page.len();
-        cursor.seen_console = cursor.seen_console.saturating_add(count);
-        new_entries.extend(page.iter().cloned());
-        if count < PAGE_LIMIT {
-            break;
+    let read_console_pages = |cursor: &mut ConsoleErrorCursor, entries: &mut Vec<Value>| {
+        for _ in 0..MAX_PAGES {
+            let Ok(page_val) = broker.console(
+                thread_id,
+                session_id,
+                tamma_computer_use::browser::broker::ConsoleFilter {
+                    level: Some("error".to_owned()),
+                    contains: None,
+                    offset: Some(cursor.seen_console),
+                    limit: Some(PAGE_LIMIT),
+                },
+            ) else {
+                break;
+            };
+            let Some(page) = page_val["entries"].as_array() else {
+                break;
+            };
+            let count = page.len();
+            cursor.seen_console = cursor.seen_console.saturating_add(count);
+            entries.extend(page.iter().cloned());
+            if count < PAGE_LIMIT {
+                break;
+            }
         }
-    }
+    };
+
+    let read_network_pages = |cursor: &mut ConsoleErrorCursor,
+                              raw_network: &mut Vec<Value>,
+                              network_read_failed: &mut bool,
+                              reached_network_end: &mut bool| {
+        *reached_network_end = false;
+        for _ in 0..MAX_PAGES {
+            let Ok(page_val) = broker.network(
+                thread_id,
+                session_id,
+                tamma_computer_use::browser::broker::NetworkFilter {
+                    url_contains: None,
+                    min_status: Some(400),
+                    resource_type: None,
+                    offset: Some(cursor.seen_failed_network),
+                    limit: Some(PAGE_LIMIT),
+                },
+            ) else {
+                *network_read_failed = true;
+                break;
+            };
+            let Some(page) = page_val["entries"].as_array() else {
+                *network_read_failed = true;
+                break;
+            };
+            let count = page.len();
+            cursor.seen_failed_network = cursor.seen_failed_network.saturating_add(count);
+            raw_network.extend(page.iter().cloned());
+            if count < PAGE_LIMIT {
+                *reached_network_end = true;
+                break;
+            }
+        }
+    };
+
+    let mut new_entries: Vec<Value> = Vec::new();
+    read_console_pages(cursor, &mut new_entries);
 
     let was_network_unsynced = cursor.network_unsynced;
     let mut raw_network: Vec<Value> = Vec::new();
     let mut network_read_failed = false;
     let mut reached_network_end = false;
-    for _ in 0..MAX_PAGES {
-        let Ok(page_val) = broker.network(
-            thread_id,
-            session_id,
-            tamma_computer_use::browser::broker::NetworkFilter {
-                url_contains: None,
-                min_status: Some(400),
-                resource_type: None,
-                offset: Some(cursor.seen_failed_network),
-                limit: Some(PAGE_LIMIT),
-            },
-        ) else {
-            network_read_failed = true;
-            break;
+    read_network_pages(
+        cursor,
+        &mut raw_network,
+        &mut network_read_failed,
+        &mut reached_network_end,
+    );
+
+    // If `broker.network()` observed failed HTTP responses (e.g. a 404) whose `request_id` was
+    // not yet present in the earlier `broker.console()` read, drain console errors once more so a
+    // `Log.entryAdded` arriving right after `Network.responseReceived` is captured in this pass.
+    let has_unmatched_failed_net = raw_network.iter().any(|n| {
+        let Some(status) = n["status"].as_u64() else {
+            return false;
         };
-        let Some(page) = page_val["entries"].as_array() else {
-            network_read_failed = true;
-            break;
-        };
-        let count = page.len();
-        cursor.seen_failed_network = cursor.seen_failed_network.saturating_add(count);
-        raw_network.extend(page.iter().cloned());
-        if count < PAGE_LIMIT {
-            reached_network_end = true;
-            break;
+        if status < 400 {
+            return false;
+        }
+        match n["request_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(rid) => !new_entries
+                .iter()
+                .any(|e| e["request_id"].as_str().map(str::trim) == Some(rid)),
+            None => new_entries.is_empty(),
+        }
+    });
+    if has_unmatched_failed_net {
+        let before_second_console = new_entries.len();
+        read_console_pages(cursor, &mut new_entries);
+        // If that second console read picked up newly arrived entries (e.g. Chrome's automatic
+        // `/favicon.ico` 404 arriving during the second read) whose `request_id` is not yet in
+        // `raw_network` or `cursor.known_requests`, run one final bounded network read before
+        // deciding so a clean page is never falsely blocked by an unread network entry.
+        let needs_final_network = new_entries[before_second_console..].iter().any(|e| {
+            match e["request_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(rid) => {
+                    !cursor.known_requests.contains_key(rid)
+                        && !raw_network
+                            .iter()
+                            .any(|n| n["request_id"].as_str().map(str::trim) == Some(rid))
+                }
+                None => e["text"].as_str().is_some_and(is_network_console_message),
+            }
+        });
+        if needs_final_network && !network_read_failed && reached_network_end {
+            read_network_pages(
+                cursor,
+                &mut raw_network,
+                &mut network_read_failed,
+                &mut reached_network_end,
+            );
         }
     }
+
     if network_read_failed || !reached_network_end {
         cursor.network_unsynced = true;
         cursor.pending_404s.retain(|u| u.request_id.is_some());
@@ -6626,5 +6722,139 @@ mod rev580r6 {
                 "{findings:?}"
             );
         }
+    }
+
+    #[test]
+    fn second_console_read_reconciles_newly_arrived_favicon_with_final_network_read() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+        use tamma_computer_use::browser::backend::{
+            BackendCapabilities, BrowserBackend, ConsoleEntry, DeclaredIconsSnapshot, DocumentInfo,
+            NetworkEntry, TabTarget,
+        };
+        use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
+        use tamma_computer_use::{
+            memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig,
+        };
+
+        #[derive(Debug)]
+        struct ScriptedPollBackend {
+            inner: FakeBrowserBackend,
+            console_calls: Mutex<VecDeque<Vec<ConsoleEntry>>>,
+            network_calls: Mutex<VecDeque<Vec<NetworkEntry>>>,
+        }
+
+        impl BrowserBackend for ScriptedPollBackend {
+            fn kind(&self) -> BackendKind {
+                self.inner.kind()
+            }
+            fn capabilities(&self) -> BackendCapabilities {
+                self.inner.capabilities()
+            }
+            fn open_tab(&self, target: TabTarget<'_>) -> tamma_computer_use::Result<String> {
+                self.inner.open_tab(target)
+            }
+            fn close_tab(&self, tab: &str) {
+                self.inner.close_tab(tab)
+            }
+            fn document(&self, tab: &str) -> tamma_computer_use::Result<DocumentInfo> {
+                self.inner.document(tab)
+            }
+            fn navigate(&self, tab: &str, url: &str) -> tamma_computer_use::Result<DocumentInfo> {
+                self.inner.navigate(tab, url)
+            }
+            fn declared_icon_urls(
+                &self,
+                tab: &str,
+            ) -> tamma_computer_use::Result<DeclaredIconsSnapshot> {
+                self.inner.declared_icon_urls(tab)
+            }
+            fn console(&self, _tab: &str) -> tamma_computer_use::Result<Vec<ConsoleEntry>> {
+                let mut q = self.console_calls.lock().unwrap();
+                Ok(q.pop_front().unwrap_or_default())
+            }
+            fn network(&self, _tab: &str) -> tamma_computer_use::Result<Vec<NetworkEntry>> {
+                let mut q = self.network_calls.lock().unwrap();
+                Ok(q.pop_front().unwrap_or_default())
+            }
+        }
+
+        let fav_net = |id: &str| NetworkEntry {
+            method: "GET".into(),
+            url: "http://127.0.0.1:4173/favicon.ico".into(),
+            status: 404,
+            status_text: Some("Not Found".into()),
+            resource_type: "other".into(),
+            request_headers: Vec::new(),
+            request_id: Some(id.into()),
+            initiator_type: Some("other".into()),
+            loader_id: Some("loader-1".into()),
+        };
+        let fav_console = |id: &str| ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                .into(),
+            url: Some("http://127.0.0.1:4173/favicon.ico".into()),
+            request_id: Some(id.into()),
+        };
+
+        // Sequence reproduced by review:
+        // 1. First console read: empty.
+        // 2. First network read: sees an earlier unmatched failed request (`req-1`) -> triggers
+        //    the second console read.
+        // 3. Second console read: Chrome's automatic `/favicon.ico` 404 (`req-2`) has just arrived
+        //    on console while its network entry was not yet present in read #2.
+        // 4. Final bounded network read: returns `[req-1, req-2]`, proving `req-2` is an automatic
+        //    favicon probe on a clean page -> 0 blocking findings.
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        fake.set_loader_id(Some("loader-1".into()));
+        fake.set_declared_icon_urls(vec![]);
+        let scripted = Arc::new(ScriptedPollBackend {
+            inner: fake,
+            console_calls: Mutex::new(VecDeque::from([vec![], vec![fav_console("fav-2")]])),
+            network_calls: Mutex::new(VecDeque::from([
+                vec![fav_net("fav-1")],
+                vec![fav_net("fav-1"), fav_net("fav-2")],
+            ])),
+        });
+        let mut cfg = RuntimeConfig::new(tmp.path().join("native-second-read-fav"));
+        let mut backends = Backends::platform_default();
+        backends.browser = vec![scripted.clone()];
+        cfg.backends = backends;
+        cfg.clock = Arc::new(ManualClock::new(0));
+        let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+        let session = rt
+            .browser
+            .open_headless_session("t-second-read", Some("http://127.0.0.1:4173/".into()))
+            .unwrap();
+
+        let mut cursor = ConsoleErrorCursor::default();
+        let mut findings = Vec::new();
+        let added = collect_console_errors(
+            &rt.browser,
+            "t-second-read",
+            &session.session_id,
+            "initial",
+            &mut cursor,
+            &mut findings,
+        );
+        assert_eq!(
+            added, 0,
+            "automatic /favicon.ico 404 arriving during second console read must be reconciled via final network read: {findings:?}"
+        );
+        assert!(
+            findings.is_empty(),
+            "expected clean page with 0 findings: {findings:?}"
+        );
+        assert!(
+            cursor.pending_404s.is_empty(),
+            "reconciled automatic favicon probe must not remain pending (len={})",
+            cursor.pending_404s.len()
+        );
+        assert!(
+            scripted.network_calls.lock().unwrap().is_empty(),
+            "final bounded network read must have been performed"
+        );
     }
 }

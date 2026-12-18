@@ -115,6 +115,7 @@ export const PROJECTED_TYPES = [
   "SUBTHREAD.OUTPUT.APPENDED",
   "SUBTHREAD.STEER.SUBMITTED",
   "SUBTHREAD.STEER.REPLIED",
+  "THREAD.ROLE.UPDATED",
   "THREAD.MESSAGE.QUEUED",
   "THREAD.STEER.APPLIED",
   "THREAD.AGENT_MESSAGE.SENT",
@@ -144,6 +145,7 @@ export const PROJECTED_TYPES = [
   "PREVIEW.SERVER.STARTED",
   "SIMULATOR.DEVICE.BOOTED",
   "PROVIDER_RUN.FINISH.SUCCEEDED",
+  "PROVIDER_RUN.FINISH.FAILED",
   "REQUIREMENTS.RUN.STARTED",
   "REQUIREMENTS.RUN.STEPPED",
   "REQUIREMENTS.RUN.WAITING",
@@ -424,23 +426,59 @@ export function plainStageTitle(title: string | null): string | null {
 }
 
 const WORKFLOW_STAGE_META: Record<string, { title: string; agent: string }> = {
-  brief: { title: "Work brief", agent: "planner" },
-  research: { title: "Research", agent: "researcher" },
-  ambiguity: { title: "Clarity check", agent: "analyst" },
-  plan: { title: "Plan", agent: "planner" },
-  epic: { title: "Write the epic", agent: "analyst" },
-  stories: { title: "Write the stories", agent: "analyst" },
+  brief: { title: "Work brief", agent: "architect" },
+  research: { title: "Research", agent: "lead" },
+  ambiguity: { title: "Clarity check", agent: "lead" },
+  plan: { title: "Plan", agent: "architect" },
+  epic: { title: "Write the epic", agent: "lead" },
+  stories: { title: "Write the stories", agent: "lead" },
   docs: { title: "Write the spec files", agent: "tamma" },
   ux_design: { title: "Design the interface", agent: "ux_designer" },
   test_spec: { title: "Plan tests", agent: "tester" },
-  implement: { title: "Implement", agent: "implementer" },
-  visual_verify: { title: "Check app screens", agent: "tester" },
+  implement: { title: "Implement", agent: "developer" },
+  visual_verify: { title: "Check app screens", agent: "tamma" },
   diff_review: { title: "Review changes", agent: "reviewer" },
   push: { title: "Push changes", agent: "forge" },
   pr: { title: "Open pull request", agent: "forge" },
   merge: { title: "Merge", agent: "forge" },
-  triage: { title: "Triage", agent: "triager" },
+  triage: { title: "Triage", agent: "lead" },
 };
+
+/** Maps legacy raw routing role names on older sub-thread events to the owner's role name. */
+function canonicalSubAgentRole(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  if (lower.startsWith("reviewer-")) return "reviewer";
+  switch (lower) {
+    case "orc":
+    case "orchestrator":
+      return "chat";
+    case "implementer":
+    case "repairer":
+    case "debugger":
+    case "devops":
+    case "coder":
+    case "senior_developer":
+      return "developer";
+    case "planner":
+      return "architect";
+    case "researcher":
+    case "analyst":
+    case "triager":
+      return "lead";
+    case "tech-writer":
+    case "tech_writer":
+      return "writer";
+    case "ux-designer":
+      return "ux_designer";
+    case "security":
+      return "reviewer";
+    case "qa":
+    case "qa-lead":
+      return "tester";
+    default:
+      return raw;
+  }
+}
 
 function workflowStageMeta(stageId: string): { title: string; agent: string } {
   const base = stageId.replace(/-r\d+$/, "");
@@ -462,16 +500,19 @@ function upsertWorkflowStageSubThread(
     projectId: string;
     stageId: string;
     status: SubThreadStatus;
+    agent?: string;
     failure?: { code: string; message: string; details: unknown };
   },
 ): void {
   const id = `${opts.workflowId}:${opts.stageId}`;
   const meta = workflowStageMeta(opts.stageId);
+  const resolvedAgent = opts.agent ? canonicalSubAgentRole(opts.agent) : meta.agent;
   const existing = state.subThreads.find((s) => s.id === id);
   if (existing) {
     existing.status = opts.status;
     existing.workflowId = opts.workflowId;
     existing.workflowStage = true;
+    if (opts.agent) existing.agent = resolvedAgent;
     if (!existing.title) existing.title = meta.title;
     if (opts.failure) existing.failure = opts.failure;
     else if (opts.status !== "error") delete existing.failure;
@@ -481,7 +522,7 @@ function upsertWorkflowStageSubThread(
   state.subThreads.push({
     id,
     projectId: opts.projectId,
-    agent: meta.agent,
+    agent: resolvedAgent,
     workflowId: opts.workflowId,
     workflowStage: true,
     title: meta.title,
@@ -1519,12 +1560,14 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const stageTitle = plainStageTitle(str(p, "title"));
       const parentThreadId = str(p, "parentThreadId") ?? str(p, "parent_thread_id");
       const isLead = bool(p, "isLead") ?? bool(p, "is_lead");
+      const nextAgent = str(p, "executor") ?? str(p, "agent");
       if (existing) {
         // Older daemons say "waiting" for a stage whose run is busy on its own coding run:
         // nothing is asked of you, so it stays working. A status that says what it waits on
         // (`waitingOn`, e.g. a tool approval of that coding run) is taken as given.
         const said = str(p, "waitingOn") !== null;
         if (status) existing.status = status === "waiting" && !said && busyCodingStage(state, id, str(p, "workflowId") ?? existing.workflowId ?? null) ? "running" : status;
+        if (nextAgent) existing.agent = canonicalSubAgentRole(nextAgent);
         const workflowId = str(p, "workflowId");
         if (workflowId) existing.workflowId = workflowId;
         if (parentThreadId) existing.parentThreadId = parentThreadId;
@@ -1542,7 +1585,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       state.subThreads.push({
         id,
         projectId,
-        agent: str(p, "agent") ?? "agent",
+        agent: canonicalSubAgentRole(nextAgent ?? "agent"),
         ...(failure ? { failure } : {}),
         ...(str(p,"workflowId") ? {workflowId: String(p["workflowId"])} : {}),
         ...(parentThreadId ? { parentThreadId } : {}),
@@ -1552,6 +1595,14 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         status: status === "waiting" && str(p, "waitingOn") === null && busyCodingStage(state, id, str(p, "workflowId")) ? "running" : status ?? "running",
         lines: [],
       });
+      return;
+    }
+    case "THREAD.ROLE.UPDATED": {
+      const id = str(p, "threadId") ?? str(p, "subThreadId");
+      const nextRole = str(p, "role") ?? str(p, "agent");
+      if (!id || !nextRole) return;
+      const existing = state.subThreads.find((s) => s.id === id);
+      if (existing) existing.agent = canonicalSubAgentRole(nextRole);
       return;
     }
     case "SUBTHREAD.OUTPUT.APPENDED":
@@ -2022,39 +2073,190 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       effects.push({ type: "attention", tab: "simulator" });
       return;
     }
-    case "PROVIDER_RUN.FINISH.SUCCEEDED": {
-      // Live Usage history: one row per completed provider turn.
+    case "PROVIDER_RUN.FINISH.SUCCEEDED":
+    case "PROVIDER_RUN.FINISH.FAILED": {
+      // Live Usage history: per-model harness records when split (plus any unattributed residual
+      // so Desktop always matches the authoritative turn tokens & cost), else one turn row.
+      const isSuccess = ev.type === "PROVIDER_RUN.FINISH.SUCCEEDED";
       const usage = p["usage"] && typeof p["usage"] === "object" ? (p["usage"] as Payload) : null;
       const account = str(p, "accountId");
       if (!usage || !account) return;
-      // The model a usage row is priced and grouped by: the model the tool reported, else the
-      // one Tamma asked it for (`resolvedModel`), else the requested one. Events from before
-      // `modelSource` carried the priced model as `actualModel` whatever its kind.
-      const model = str(p, "actualModel") ?? str(p, "resolvedModel") ?? str(p, "model") ?? "Default model";
-      // The model that ran: only what the tool reported, never the requested or resolved
-      // model. An event without `modelSource` predates that rule, so the model that ran is
-      // unknown however its `actualModel` reads.
-      const actualModel = str(p, "modelSource") === "reported" ? str(p, "actualModel") : undefined;
-      const cached = num(usage, "cached_input_tokens") ?? 0;
-      const cacheWrite = num(usage, "cache_write_input_tokens") ?? 0;
-      state.usage.push({
-        id: ev.event_id || ev.seq,
-        at: at(ev),
-        provider: account.split(/[:/]/)[0] || account,
-        account,
-        environment: "local",
-        model,
-        // TokenUsage counts cached input separately from input_tokens; reasoning is output.
-        input: num(usage, "input_tokens") ?? 0,
-        output: (num(usage, "output_tokens") ?? 0) + (num(usage, "reasoning_tokens") ?? 0),
-        cacheRead: cached,
-        cacheWrite,
-        speed: "standard",
-        session: str(p, "workflowId") ?? ev.correlation_id,
-        reportedUsd: num(usage, "cost_usd"),
-      });
+      // Only a provider-reported model names the actual model; legacy `selected`, `catalog`,
+      // `account_default`, `unresolved`, or absent `modelSource` all normalize to `"unknown"`
+      // to match daemon totals and CLI timing.
+      const modelSource = str(p, "modelSource");
+      const actualModel = modelSource === "reported" ? str(p, "actualModel") : undefined;
+      const model = modelSource === "reported" ? (actualModel ?? "unknown") : "unknown";
+      const baseId = ev.event_id || ev.seq;
+      const provider = account.split(/[:/]/)[0] || account;
+      const session = str(p, "workflowId") ?? ev.correlation_id;
+      const costNotes = Array.isArray(p["costNotes"]) ? (p["costNotes"] as unknown[]) : [];
+      const turnIncomplete = costNotes.some((n) => n === "incomplete_pricing" || n === "price_unknown");
+      const rawCostSource = str(p, "costSource");
+      const turnCostSource =
+        rawCostSource === "provider_reported" || rawCostSource === "model_priced" || rawCostSource === "unpriced"
+          ? rawCostSource
+          : undefined;
+      const turnCostMicros = num(p, "costMicros");
+      const turnCostUsdStr = str(p, "costUsd");
+      const parsedTurnCostUsd =
+        turnCostMicros !== null
+          ? turnCostMicros / 1e6
+          : turnCostUsdStr !== null && Number.isFinite(Number(turnCostUsdStr))
+            ? Number(turnCostUsdStr)
+            : undefined;
+      const topInput = num(usage, "input_tokens") ?? 0;
+      const topOutput = (num(usage, "output_tokens") ?? 0) + (num(usage, "reasoning_tokens") ?? 0);
+      const topCacheRead = num(usage, "cached_input_tokens") ?? 0;
+      const topCacheWrite = num(usage, "cache_write_input_tokens") ?? 0;
+      const rawSplits = Array.isArray(p["modelUsage"]) ? (p["modelUsage"] as unknown[]) : [];
+      const validSplits = rawSplits.filter(
+        (entry): entry is Payload => typeof entry === "object" && entry !== null && typeof (entry as Payload)["model"] === "string",
+      );
+      let turnSplitMismatch = costNotes.includes("split_mismatch");
+      if (validSplits.length > 0 && turnCostSource === "provider_reported" && parsedTurnCostUsd !== undefined && !turnSplitMismatch) {
+        let anyEntryCost = false;
+        let anyEntryUnpriced = false;
+        let entryCostSum = 0;
+        for (const entry of validSplits) {
+          const entryMicros = num(entry, "cost_micros");
+          const entryCostStr = str(entry, "cost_usd");
+          const entryUsd =
+            entryMicros !== null
+              ? entryMicros / 1e6
+              : entryCostStr !== null && Number.isFinite(Number(entryCostStr))
+                ? Number(entryCostStr)
+                : null;
+          if (entryUsd !== null) {
+            anyEntryCost = true;
+            entryCostSum += entryUsd;
+          } else {
+            anyEntryUnpriced = true;
+          }
+        }
+        if (anyEntryCost && (Math.abs(entryCostSum - parsedTurnCostUsd) > 1e-6 || anyEntryUnpriced)) {
+          turnSplitMismatch = true;
+        }
+      }
+      const turnMeta =
+        turnCostSource !== undefined || parsedTurnCostUsd !== undefined
+          ? {
+              turnCostUsd: parsedTurnCostUsd ?? null,
+              ...(turnCostSource !== undefined ? { turnCostSource } : {}),
+              ...(turnIncomplete ? { turnIncompletePricing: true } : {}),
+              ...(turnSplitMismatch ? { turnSplitMismatch: true } : {}),
+            }
+          : {};
+      if (validSplits.length > 0) {
+        let splitInput = 0;
+        let splitOutput = 0;
+        let splitCacheRead = 0;
+        let splitCacheWrite = 0;
+        for (let idx = 0; idx < validSplits.length; idx++) {
+          const entry = validSplits[idx]!;
+          const entryModel = str(entry, "model") ?? "unknown";
+          const entryUsage = entry["usage"] && typeof entry["usage"] === "object" ? (entry["usage"] as Payload) : {};
+          const eIn = num(entryUsage, "input_tokens") ?? 0;
+          const eOut = (num(entryUsage, "output_tokens") ?? 0) + (num(entryUsage, "reasoning_tokens") ?? 0);
+          const eCr = num(entryUsage, "cached_input_tokens") ?? 0;
+          const eCw = num(entryUsage, "cache_write_input_tokens") ?? 0;
+          splitInput += eIn;
+          splitOutput += eOut;
+          splitCacheRead += eCr;
+          splitCacheWrite += eCw;
+          const entryMicros = num(entry, "cost_micros");
+          const entryCostStr = str(entry, "cost_usd");
+          const entryUsd =
+            entryMicros !== null
+              ? entryMicros / 1e6
+              : entryCostStr !== null && Number.isFinite(Number(entryCostStr))
+                ? Number(entryCostStr)
+                : null;
+          const rawEntrySource = str(entry, "cost_source");
+          const entrySource =
+            rawEntrySource === "provider_reported" || rawEntrySource === "model_priced" || rawEntrySource === "unpriced"
+              ? rawEntrySource
+              : entryUsd !== null
+                ? "model_priced"
+                : "unpriced";
+          state.usage.push({
+            id: `${baseId}:${idx}`,
+            turnId: baseId,
+            at: at(ev),
+            provider,
+            account,
+            environment: "local",
+            model: entryModel,
+            input: eIn,
+            output: eOut,
+            cacheRead: eCr,
+            cacheWrite: eCw,
+            speed: "standard",
+            session,
+            storedCostUsd: entryUsd,
+            costSource: entrySource,
+            ...(entrySource === "unpriced" ? { incompletePricing: true } : {}),
+            ...turnMeta,
+          });
+        }
+        // Keep any unattributed token residual as its own `"unknown"` entry (never synthesize
+        // per-model cost shares — Desktop totals use the single authoritative `turnCostUsd`).
+        const remInput = Math.max(0, topInput - splitInput);
+        const remOutput = Math.max(0, topOutput - splitOutput);
+        const remCacheRead = Math.max(0, topCacheRead - splitCacheRead);
+        const remCacheWrite = Math.max(0, topCacheWrite - splitCacheWrite);
+        const hasTokenRem = remInput + remOutput + remCacheRead + remCacheWrite > 0;
+        if (hasTokenRem) {
+          state.usage.push({
+            id: `${baseId}:unattributed`,
+            turnId: baseId,
+            at: at(ev),
+            provider,
+            account,
+            environment: "local",
+            model: "unknown",
+            input: remInput,
+            output: remOutput,
+            cacheRead: remCacheRead,
+            cacheWrite: remCacheWrite,
+            speed: "standard",
+            session,
+            storedCostUsd: null,
+            costSource: "unpriced",
+            incompletePricing: true,
+            ...turnMeta,
+          });
+        }
+      } else {
+        const reportedUsd = num(usage, "cost_usd");
+        state.usage.push({
+          id: baseId,
+          turnId: baseId,
+          at: at(ev),
+          provider,
+          account,
+          environment: "local",
+          model,
+          // TokenUsage counts cached input separately from input_tokens; reasoning is output.
+          input: topInput,
+          output: topOutput,
+          cacheRead: topCacheRead,
+          cacheWrite: topCacheWrite,
+          speed: "standard",
+          session,
+          reportedUsd,
+          ...(turnCostSource !== undefined || parsedTurnCostUsd !== undefined
+            ? {
+                storedCostUsd: parsedTurnCostUsd ?? null,
+                ...(turnCostSource !== undefined ? { costSource: turnCostSource } : {}),
+              }
+            : {}),
+          ...(turnIncomplete ? { incompletePricing: true } : {}),
+          ...turnMeta,
+        });
+      }
       if (state.usage.length > MAX_USAGE_RECORDS) state.usage.splice(0, state.usage.length - MAX_USAGE_RECORDS);
-      if (account !== "TypeSafe/Jev" && ev.correlation_id) {
+      if (isSuccess && account !== "TypeSafe/Jev" && ev.correlation_id) {
         const match = [...state.decisionEvaluations]
           .reverse()
           .find((d) => d.correlationId === ev.correlation_id && d.pointId === "P3");
@@ -2306,10 +2508,12 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const blocksCompletion = bool(p, "blocks_completion") ?? (!passed && !skipped);
       const summary = str(p, "summary");
       const skipReason = str(p, "skip_reason");
+      const executor = str(p, "executor") ?? "tamma";
       upsertWorkflowStageSubThread(state, {
         workflowId,
         projectId,
         stageId,
+        agent: executor,
         status: blocksCompletion && !skipped ? "error" : "done",
         ...(blocksCompletion && !skipped
           ? {

@@ -1070,6 +1070,7 @@ impl DevBackend for RecoveryDevBackend {
                     stage_id: coding::DESIGN.into(),
                     brief: String::new(),
                     round: 0,
+                    brain_role: None,
                     file_issue: None,
                 },
             })
@@ -1768,6 +1769,7 @@ impl DevBackend for PersistentUnknownInstanceDevBackend {
                 step_seq: 1,
                 brief: String::new(),
                 round: 0,
+                brain_role: None,
                 file_issue: None,
             },
         })

@@ -5364,6 +5364,7 @@ impl Workflows {
                                     "{}:completion:{}",
                                     wf.workflow_id, wf.generation
                                 ),
+                                live_turn_id: None,
                             },
                             &set,
                         )

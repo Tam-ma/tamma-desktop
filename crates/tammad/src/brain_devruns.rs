@@ -114,6 +114,7 @@ pub(crate) fn decision(d: Decision) -> DevDecision {
             step_seq: step.step_seq,
             brief: step.compiled_brief.clone(),
             round: 0,
+            brain_role: Some(step.role.as_str().to_owned()),
             // The `file_issue` step's exact call: what to file, kept in memory like the brief.
             file_issue: step.exact_calls.iter().find_map(|c| match c {
                 ExactCall::FileIssue(f) => Some(crate::brain_exec::deferred_issue(f)),

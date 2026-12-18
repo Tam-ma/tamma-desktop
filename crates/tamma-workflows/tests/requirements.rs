@@ -3820,8 +3820,8 @@ fn requirements_turns_record_the_product_owner_who_does_them() {
     let steps: Vec<&str> = recorded.iter().map(|(_, s)| s.as_str()).collect();
     assert_eq!(steps, ["assess-1", "write-2"], "{recorded:?}");
     assert!(
-        recorded.iter().all(|(r, _)| r == "product_owner"),
-        "not the planner routing role: {recorded:?}"
+        recorded.iter().all(|(r, _)| r == "architect"),
+        "the owner role whose model list ran it: {recorded:?}"
     );
 }
 
