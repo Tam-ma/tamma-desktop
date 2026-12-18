@@ -1940,8 +1940,9 @@ const CODE_COMPLETION_PROMPT: &str = concat!(
     "For any asked browser/UI flow, inspect the actual frontend event handlers, select/input ",
     "option values, dependent-control state resets (such as changing a room, date, or category ",
     "after choosing a value), request payloads, and post-action UI reloads in the diff (and ",
-    "`screen_check` when present); do not assume a static string/regex test over HTML/JS or an ",
-    "unexercised form works, and mark the item `done:false` if a primary UI flow would drop or ",
+    "`screen_check` when present); do not treat a static string/regex test over HTML/JS as proof ",
+    "the flow works, but do not mark an item false only because no browser exercised it: mark the ",
+    "item `done:false` when you find in the code or `screen_check` that a primary UI flow would drop or ",
     "reset user input, post unchanged/wrong values, or fail to update the rendered UI. ",
     "If an asked item cannot be verified on this machine because it requires an outside client, ",
     "physical device, external account/service, or production environment (for example, checking ",
@@ -7998,20 +7999,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn completion_prompts_and_premerge_check_enforce_ui_flow_verification() {
-        assert!(
-            CODE_COMPLETION_PROMPT.contains("dependent-control state resets")
-                && CODE_COMPLETION_PROMPT.contains("static string/regex test"),
-            "CODE_COMPLETION_PROMPT must require inspecting UI flow logic"
-        );
-        assert!(
-            PREMERGE_ASK_PROMPT.contains("dependent-control state resets")
-                && PREMERGE_ASK_PROMPT.contains("static string/regex tests"),
-            "PREMERGE_ASK_PROMPT must require tracing UI flow logic before merge"
-        );
-
-        // Pre-merge check must surface an unaccepted blocking visual_verify finding BEFORE merge.
+    fn premerge_visual_verify_check(visual: serde_json::Value) -> Option<String> {
+        // Returns the failing reason of the pre-merge visual_verify check, if one is present.
         let r = reuse_repo();
         let git = r.wf.cfg.ports.workspace.as_ref().unwrap().git();
         let base = git.head(&r.repo).unwrap().unwrap();
@@ -8034,24 +8023,7 @@ mod tests {
         let head = git.head(&r.repo).unwrap().unwrap();
 
         let mut outputs = serde_json::Map::new();
-        outputs.insert(
-            "visual_verify".into(),
-            json!({
-                "passed": false,
-                "skipped": false,
-                "blocks_completion": true,
-                "executor": "tamma",
-                "findings": [
-                    {
-                        "id": "vf-1",
-                        "check": "interactions",
-                        "severity": "blocking",
-                        "message": "[flow] Move to time resets when room changes; booking stayed at old time.",
-                        "accepted": false
-                    }
-                ]
-            }),
-        );
+        outputs.insert("visual_verify".into(), visual);
         let wf = WorkflowRow {
             workflow_id: "wf-premerge-vv".into(),
             definition_id: "adl.issue-to-pr".into(),
@@ -8081,18 +8053,65 @@ mod tests {
             r.wf.premerge_check_for(&wf, &impl_out)
                 .unwrap()
                 .expect("premerge check");
-        let vv_check = pre
-            .checks
+        pre.checks
             .iter()
             .find(|c| c.id == "visual_verify")
-            .expect("premerge check must include visual_verify blocker");
-        assert!(!vv_check.ok);
+            .map(|c| {
+                assert!(!c.ok, "{c:?}");
+                c.reason.clone().unwrap_or_default()
+            })
+    }
+
+    #[test]
+    fn completion_prompts_and_premerge_check_enforce_ui_flow_verification() {
         assert!(
-            vv_check
-                .reason
-                .as_deref()
-                .is_some_and(|m| m.contains("Move to time resets")),
-            "{vv_check:?}"
+            CODE_COMPLETION_PROMPT.contains("dependent-control state resets")
+                && CODE_COMPLETION_PROMPT.contains("static string/regex test")
+                && CODE_COMPLETION_PROMPT
+                    .contains("do not mark an item false only because no browser exercised it"),
+            "CODE_COMPLETION_PROMPT must require inspecting UI flow logic"
         );
+        assert!(
+            PREMERGE_ASK_PROMPT.contains("dependent-control state resets")
+                && PREMERGE_ASK_PROMPT.contains("static string/regex tests"),
+            "PREMERGE_ASK_PROMPT must require tracing UI flow logic before merge"
+        );
+
+        // Pre-merge check must surface an unaccepted blocking visual_verify finding BEFORE merge.
+        let reason = premerge_visual_verify_check(json!({
+                "passed": false,
+                "skipped": false,
+                "blocks_completion": true,
+                "executor": "tamma",
+                "findings": [
+                    {
+                        "id": "vf-1",
+                        "check": "interactions",
+                        "severity": "blocking",
+                        "message": "[flow] Move to time resets when room changes; booking stayed at old time.",
+                        "accepted": false
+                    }
+                ]
+            }))
+        .expect("premerge check must include visual_verify blocker");
+        assert!(reason.contains("Move to time resets"), "{reason}");
+    }
+
+    /// No pre-merge visual blocker when the check was skipped, the finding was accepted, or it is
+    /// only a warning, so the gate never stalls a run on a result the person already settled.
+    #[test]
+    fn premerge_check_ignores_settled_or_non_blocking_visual_findings() {
+        let finding = |severity: &str, accepted: bool| json!({"id": "vf-1", "check": "interactions", "severity": severity, "message": "flow broke", "accepted": accepted});
+        for visual in [
+            json!({"passed": true, "skipped": true, "blocks_completion": false, "findings": []}),
+            json!({"passed": false, "skipped": false, "blocks_completion": true, "executor": "tamma", "findings": [finding("blocking", true)]}),
+            json!({"passed": false, "skipped": false, "blocks_completion": true, "executor": "tamma", "findings": [finding("warning", false)]}),
+        ] {
+            assert_eq!(
+                premerge_visual_verify_check(visual.clone()),
+                None,
+                "{visual}"
+            );
+        }
     }
 }
