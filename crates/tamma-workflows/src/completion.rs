@@ -1743,6 +1743,9 @@ struct BaseEvidence {
     run_commands: Vec<Value>,
     /// Commands that changed or are not confirmed: they wait for a person.
     needs_confirmation: Vec<Vec<String>>,
+    /// True when verification (test/lint) commands themselves were withheld waiting for
+    /// confirmation, as opposed to only a post-test run/deploy command awaiting confirmation.
+    verification_needs_confirmation: bool,
     /// Tests the runner counted on the landed commit.
     tests_counted: Option<u32>,
 }
@@ -1753,6 +1756,8 @@ struct BaseEvidence {
 #[derive(Clone, Copy)]
 struct Verify<'a> {
     wf: &'a WorkflowRow,
+    git: &'a tamma_git::Git,
+    repo: &'a Path,
     dir: &'a Path,
     revision: &'a str,
     base_label: &'a str,
@@ -1774,12 +1779,848 @@ struct GateContext {
 }
 
 impl GateContext {
+    #[cfg(test)]
     fn confirmed(&self, revision: &str, argv: &[String]) -> bool {
         let digest = crate::done_gates::argv_digest(argv);
         self.confirmed
             .iter()
             .any(|(rev, d)| rev == revision && *d == digest)
     }
+
+    /// True when the person confirmed `argv` on `revision`, or on an ancestor commit in this
+    /// workflow where `command_unchanged_between` proves that no manifests, lockfiles, tool/test
+    /// configs, symlinks, or pinned scripts/transitive imports changed between `confirmed_rev`
+    /// and `revision`. Fail-closed on any Git, pin-read, or resolution error.
+    fn confirmed_at(
+        &self,
+        git: &tamma_git::Git,
+        repo: &Path,
+        dir: Option<&Path>,
+        revision: &str,
+        argv: &[String],
+    ) -> bool {
+        let digest = crate::done_gates::argv_digest(argv);
+        if self
+            .confirmed
+            .iter()
+            .any(|(rev, d)| rev == revision && *d == digest)
+        {
+            return true;
+        }
+        if !tamma_git::runner::is_full_oid(revision) {
+            return false;
+        }
+        self.confirmed.iter().any(|(confirmed_rev, d)| {
+            *d == digest
+                && tamma_git::runner::is_full_oid(confirmed_rev)
+                && command_unchanged_between(git, repo, dir, confirmed_rev, revision, argv)
+        })
+    }
+}
+
+/// Maximum number of files visited while tracing transitive imports of a pinned check script.
+/// Exceeding this bound falls back to treating the `scripts` and `tests` trees as pinned.
+const MAX_TRANSITIVE_SCRIPT_FILES: usize = 256;
+/// Maximum single script file size read while tracing transitive imports.
+const MAX_SCRIPT_BLOB_BYTES: usize = 2 * 1024 * 1024;
+
+/// Proves whether a command confirmation made at `from_rev` may safely carry forward to `to_rev`.
+///
+/// Fails closed (`false` -> re-prompt per revision) unless all of the following hold:
+/// - `from_rev` is an ancestor of `to_rev` (rejects rewrites, amends, and rebased history);
+/// - no symlink (`120000`) or submodule (`160000`) changed in `from_rev..to_rev`;
+/// - no `package.json`, lockfile, or tool/test/build config changed in `from_rev..to_rev`;
+/// - `done_gates::command_changed` reports no change to the command or its definition files;
+/// - every check script invoked by `argv` and every file it transitively imports (JS/TS or shell)
+///   is a regular blob (never a symlink) and unchanged in `from_rev..to_rev`; whenever the entry
+///   script or any import cannot be resolved statically, the entire `scripts` and `tests` trees
+///   are treated as pinned;
+/// - when a live checkout `dir` is supplied, no pinned file traverses a symlink and `check_pin`
+///   at `from_rev` reports `Verdict::Unchanged` (or `None` when outside `ProjectChecks` scope).
+fn command_unchanged_between(
+    git: &tamma_git::Git,
+    repo: &Path,
+    dir: Option<&Path>,
+    from_rev: &str,
+    to_rev: &str,
+    argv: &[String],
+) -> bool {
+    // 1. Ancestry check: rewritten/amended/rebased history must always re-prompt.
+    let Ok(anc) = git
+        .cmd(repo)
+        .args(["merge-base", "--is-ancestor", from_rev, to_rev])
+        .run_allow_fail()
+    else {
+        return false;
+    };
+    if !anc.success() {
+        return false;
+    }
+
+    // 2. Collect changed paths AND file modes (`--raw -z --no-renames`). Any symlink (`120000`)
+    //    or submodule (`160000`) change anywhere in `from_rev..to_rev` immediately re-prompts.
+    let Some((changed, has_symlink_or_special)) = diff_changed_entries(git, repo, from_rev, to_rev)
+    else {
+        return false;
+    };
+    if has_symlink_or_special {
+        return false;
+    }
+
+    // 3. Any change to `package.json`, any lockfile, or any tool/test/build config re-prompts.
+    if changed.iter().any(|p| is_manifest_lockfile_or_config(p)) {
+        return false;
+    }
+
+    // 4. Existing script/definition-file change detector.
+    let show_pkg = |rev: &str| {
+        git.cmd(repo)
+            .args(["show", &format!("{rev}:package.json")])
+            .run_allow_fail()
+            .ok()
+            .filter(|o| o.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let from_scripts = crate::done_gates::package_scripts(show_pkg(from_rev).as_deref());
+    let to_scripts = crate::done_gates::package_scripts(show_pkg(to_rev).as_deref());
+    if crate::done_gates::command_changed(argv, &from_scripts, &to_scripts, &changed) {
+        return false;
+    }
+
+    // 5. Inspect the `from_rev` tree and trace all entry scripts + transitive JS/shell imports.
+    let Some(tree) = list_commit_tree(git, repo, from_rev) else {
+        return false;
+    };
+    let Some((pinned_files, unresolved)) =
+        collect_pinned_script_files(git, repo, from_rev, argv, &from_scripts, &tree)
+    else {
+        // Fail closed on symlinked script targets or unreadable git blobs.
+        return false;
+    };
+    if changed.iter().any(|p| pinned_files.contains(p)) {
+        return false;
+    }
+    if unresolved && changed.iter().any(|p| is_script_or_test_path(p)) {
+        return false;
+    }
+
+    // 6. Live checkout verification: reject symlinks along pinned paths and verify `check_pin`.
+    if let Some(checkout) = dir {
+        if pinned_files
+            .iter()
+            .any(|rel| has_symlink_component(checkout, rel))
+        {
+            return false;
+        }
+        let Some(confirmed_pin) = crate::check_pin::at_commit(git, repo, from_rev) else {
+            return false;
+        };
+        if let Some(verdict) = confirmed_pin.verify(checkout, argv) {
+            if !matches!(verdict, tamma_providers::project_checks::Verdict::Unchanged) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Runs `git diff --raw -z --no-renames` between `from_rev` and `to_rev` and returns the list
+/// of changed repo-relative paths together with whether any entry touched a symlink (`120000`)
+/// or gitlink/submodule (`160000`).
+fn diff_changed_entries(
+    git: &tamma_git::Git,
+    repo: &Path,
+    from_rev: &str,
+    to_rev: &str,
+) -> Option<(Vec<String>, bool)> {
+    let out = git
+        .cmd(repo)
+        .args([
+            "diff",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            from_rev,
+            to_rev,
+        ])
+        .run_allow_fail()
+        .ok()
+        .filter(|o| o.success())?;
+    let mut parts = out.stdout.split(|b| *b == 0);
+    let mut changed = Vec::new();
+    let mut has_symlink_or_special = false;
+    while let Some(meta_bytes) = parts.next() {
+        if meta_bytes.is_empty() {
+            break;
+        }
+        let meta = std::str::from_utf8(meta_bytes).ok()?;
+        let path_bytes = parts.next()?;
+        let path = std::str::from_utf8(path_bytes).ok()?;
+        let header = meta.strip_prefix(':')?;
+        let mut fields = header.split_whitespace();
+        let old_mode = fields.next()?;
+        let new_mode = fields.next()?;
+        if matches!(old_mode, "120000" | "160000") || matches!(new_mode, "120000" | "160000") {
+            has_symlink_or_special = true;
+        }
+        let norm = path.trim_start_matches("./").replace('\\', "/");
+        if !norm.is_empty() {
+            changed.push(norm);
+        }
+    }
+    Some((changed, has_symlink_or_special))
+}
+
+/// Lists all tracked entries at `rev` as `repo_relative_path -> git_mode` (e.g. `"100644"`,
+/// `"100755"`, `"120000"`).
+fn list_commit_tree(
+    git: &tamma_git::Git,
+    repo: &Path,
+    rev: &str,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let out = git
+        .cmd(repo)
+        .args(["ls-tree", "-r", "-z", "--full-tree", rev])
+        .run_allow_fail()
+        .ok()
+        .filter(|o| o.success())?;
+    let mut map = std::collections::BTreeMap::new();
+    for entry in out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let entry = std::str::from_utf8(entry).ok()?;
+        let (meta, path) = entry.split_once('\t')?;
+        let mode = meta.split(' ').next()?;
+        map.insert(path.replace('\\', "/"), mode.to_owned());
+    }
+    Some(map)
+}
+
+/// True if `path` is `package.json`, any dependency lockfile, or a tool/test/build/runtime config
+/// file whose modification can alter what a project check executes.
+fn is_manifest_lockfile_or_config(path: &str) -> bool {
+    let norm = path.trim_start_matches("./").replace('\\', "/");
+    if norm == ".cargo/config"
+        || norm == ".cargo/config.toml"
+        || norm.ends_with("/.cargo/config")
+        || norm.ends_with("/.cargo/config.toml")
+        || norm.starts_with(".githooks/")
+    {
+        return true;
+    }
+    let base = norm.rsplit('/').next().unwrap_or(&norm);
+    let lower = base.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        // Manifests & lockfiles
+        "package.json"
+            | "package-lock.json"
+            | "npm-shrinkwrap.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "cargo.toml"
+            | "cargo.lock"
+            | "poetry.lock"
+            | "uv.lock"
+            | "pipfile.lock"
+            | "gemfile.lock"
+            | "go.sum"
+            | "flake.lock"
+            | "composer.lock"
+            | "podfile.lock"
+            | "package.resolved"
+            // Package manager / Node / runtime configs
+            | ".npmrc"
+            | ".yarnrc"
+            | ".yarnrc.yml"
+            | ".nvmrc"
+            | ".node-version"
+            | ".tool-versions"
+            | ".mise.toml"
+            | "mise.toml"
+            | "pnpm-workspace.yaml"
+            | "bunfig.toml"
+            | "deno.json"
+            | "deno.jsonc"
+            // Make / task / build / Rust / Python / Go / Ruby / JVM configs
+            | "makefile"
+            | "gnumakefile"
+            | "justfile"
+            | "taskfile.yml"
+            | "taskfile.yaml"
+            | "build.rs"
+            | "rust-toolchain"
+            | "rust-toolchain.toml"
+            | "clippy.toml"
+            | ".clippy.toml"
+            | "rustfmt.toml"
+            | ".rustfmt.toml"
+            | "pyproject.toml"
+            | "pytest.ini"
+            | "setup.cfg"
+            | "setup.py"
+            | "tox.ini"
+            | "conftest.py"
+            | "ruff.toml"
+            | ".ruff.toml"
+            | "mypy.ini"
+            | ".mypy.ini"
+            | ".flake8"
+            | ".pylintrc"
+            | "go.mod"
+            | "go.work"
+            | ".golangci.yml"
+            | ".golangci.yaml"
+            | "gemfile"
+            | "rakefile"
+            | "mix.exs"
+            | "package.swift"
+            | "pom.xml"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "settings.gradle"
+            | "settings.gradle.kts"
+            | "gradle.properties"
+            | "gradlew"
+            | "gradlew.bat"
+            | "mvnw"
+            | "mvnw.cmd"
+            // Linter / bundler / TS / Git configs
+            | "biome.json"
+            | "biome.jsonc"
+            | "turbo.json"
+            | "nx.json"
+            | "lerna.json"
+            | ".swcrc"
+            | ".eslintignore"
+            | ".eslintrc"
+            | ".prettierrc"
+            | ".babelrc"
+            | ".mocharc"
+            | "mocha.opts"
+            | ".stylelintrc"
+            | "tsconfig.json"
+            | "jsconfig.json"
+            | ".gitattributes"
+    ) {
+        return true;
+    }
+    lower.ends_with(".mk")
+        || [
+            "vitest.config.",
+            "vitest.workspace.",
+            "jest.config.",
+            "jest.setup.",
+            "eslint.config.",
+            ".eslintrc.",
+            "prettier.config.",
+            ".prettierrc.",
+            "oxlint.config.",
+            ".oxlintrc",
+            "stylelint.config.",
+            ".stylelintrc.",
+            "babel.config.",
+            ".babelrc.",
+            "swc.config.",
+            "playwright.config.",
+            "cypress.config.",
+            ".mocharc.",
+            "ava.config.",
+            "vite.config.",
+            "webpack.config.",
+            "rollup.config.",
+            "esbuild.config.",
+            "tsup.config.",
+            "svelte.config.",
+            "next.config.",
+            "nuxt.config.",
+            "astro.config.",
+            "postcss.config.",
+            "tailwind.config.",
+            ".pnpmfile.",
+            "pnpmfile.",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+        || ((lower.starts_with("tsconfig.") || lower.starts_with("jsconfig."))
+            && lower.ends_with(".json"))
+}
+
+/// True if `path` belongs to a `scripts` or `tests` tree (or is a test/shell script file),
+/// used as the fail-closed fallback pin when a command's entry scripts or transitive imports
+/// cannot be statically resolved.
+fn is_script_or_test_path(path: &str) -> bool {
+    let norm = path.trim_start_matches("./").replace('\\', "/");
+    for seg in norm.split('/') {
+        let lower = seg.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "scripts" | "script" | "tests" | "test" | "__tests__" | "spec" | "specs" | "e2e"
+        ) {
+            return true;
+        }
+    }
+    let base = norm
+        .rsplit('/')
+        .next()
+        .unwrap_or(&norm)
+        .to_ascii_lowercase();
+    base.contains(".test.")
+        || base.contains(".spec.")
+        || base.contains("_test.")
+        || base.starts_with("test_")
+        || base.ends_with(".sh")
+        || base.ends_with(".bash")
+        || base.ends_with(".zsh")
+}
+
+/// True if `rel_path` or any of its parent path components under `root` is a symlink.
+fn has_symlink_component(root: &Path, rel_path: &str) -> bool {
+    let mut cur = root.to_path_buf();
+    for part in rel_path.split('/').filter(|p| !p.is_empty()) {
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+fn normalize_repo_rel(base_dir: &str, rel: &str) -> Option<String> {
+    if rel.starts_with('/') {
+        return None;
+    }
+    let mut stack: Vec<&str> = base_dir
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let rel_norm = rel.replace('\\', "/");
+    for part in rel_norm.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                stack.pop()?;
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        None
+    } else {
+        Some(stack.join("/"))
+    }
+}
+
+fn resolve_js_import(
+    from_file: &str,
+    spec: &str,
+    tree: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    let parent = from_file.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let base = normalize_repo_rel(parent, spec)?;
+    if tree.contains_key(&base) {
+        return Some(base);
+    }
+    for ext in [
+        ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx", ".json",
+    ] {
+        let candidate = format!("{base}{ext}");
+        if tree.contains_key(&candidate) {
+            return Some(candidate);
+        }
+    }
+    for (from_ext, to_ext) in [(".js", ".ts"), (".mjs", ".mts"), (".cjs", ".cts")] {
+        if let Some(stem) = base.strip_suffix(from_ext) {
+            let candidate = format!("{stem}{to_ext}");
+            if tree.contains_key(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for index in [
+        "index.js",
+        "index.mjs",
+        "index.cjs",
+        "index.ts",
+        "index.mts",
+        "index.cts",
+        "index.jsx",
+        "index.tsx",
+        "index.json",
+    ] {
+        let candidate = format!("{base}/{index}");
+        if tree.contains_key(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_script_token(
+    token: &str,
+    base_dir: &str,
+    tree: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    let cleaned = token.trim_matches(|c| matches!(c, '\'' | '"'));
+    if cleaned.is_empty() || cleaned.starts_with('-') {
+        return None;
+    }
+    let normalized = normalize_repo_rel(base_dir, cleaned)?;
+    if tree.contains_key(&normalized) {
+        return Some(normalized);
+    }
+    for ext in [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".sh"] {
+        let candidate = format!("{normalized}{ext}");
+        if tree.contains_key(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_js_like(path: &str, content: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+        || content.lines().next().is_some_and(|l| {
+            l.starts_with("#!") && (l.contains("node") || l.contains("bun") || l.contains("deno"))
+        })
+}
+
+fn is_shell_like(path: &str, content: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".sh", ".bash", ".zsh"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+        || content.lines().next().is_some_and(|l| {
+            l.starts_with("#!")
+                && (l.contains("/sh")
+                    || l.contains(" sh")
+                    || l.contains("bash")
+                    || l.contains("zsh"))
+        })
+}
+
+/// Extracts static import/require specifiers from JS/TS source and reports whether any dynamic
+/// or unresolvable import syntax (`import(expr)`, `require(expr)`, `createRequire`) was seen.
+fn extract_js_imports(source: &str) -> (Vec<String>, bool) {
+    static STATIC_FROM_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?m)\b(?:import|export)\s+[\s\S]{0,400}?\bfrom\s*['"]([^'"\n]+)['"]"#)
+            .expect("regex compiles")
+    });
+    static SIDE_EFFECT_IMPORT_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(r#"(?m)^\s*import\s*['"]([^'"\n]+)['"]"#).expect("regex compiles")
+        });
+    static CALL_IMPORT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"\b(?:require|import)\s*\(\s*([^)\n]+?)\s*\)"#).expect("regex compiles")
+    });
+    static CREATE_REQUIRE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"\bcreateRequire\s*\("#).expect("regex compiles")
+    });
+
+    // Drop pure line comments (`// ...`) so commented-out examples don't confuse extraction.
+    let stripped: String = source
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with("/*") {
+                ""
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut specs = Vec::new();
+    let mut unresolved = CREATE_REQUIRE_RE.is_match(&stripped);
+
+    for cap in STATIC_FROM_RE.captures_iter(&stripped) {
+        specs.push(cap[1].to_owned());
+    }
+    for cap in SIDE_EFFECT_IMPORT_RE.captures_iter(&stripped) {
+        specs.push(cap[1].to_owned());
+    }
+    for cap in CALL_IMPORT_RE.captures_iter(&stripped) {
+        let arg = cap[1].trim();
+        let single = arg
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .filter(|s| !s.contains('\''));
+        let double = arg
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .filter(|s| !s.contains('"'));
+        if let Some(lit) = single.or(double) {
+            specs.push(lit.to_owned());
+        } else {
+            unresolved = true;
+        }
+    }
+    (specs, unresolved)
+}
+
+/// Extracts `source`/`.` and direct local script invocations from a shell script, marking
+/// `unresolved = true` on dynamic expansions (`$`, backticks, `$(`, globs) or unresolved paths.
+fn extract_shell_refs(
+    file: &str,
+    source: &str,
+    tree: &std::collections::BTreeMap<String, String>,
+) -> (Vec<String>, bool) {
+    static SOURCE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?:^|[;&|]\s*)(?:source|\.)\s+([^\s;|&]+)"#).expect("regex compiles")
+    });
+    static EXEC_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?:^|[;&|\s])(?:sh|bash|zsh|node|bun|deno|tsx|ts-node)\s+(?:-[^\s]+\s+)*([^\s;|&]+)"#,
+        )
+        .expect("regex compiles")
+    });
+    static LOCAL_EXEC_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?:^|[;&|\s])(\./[^\s;|&'"]+)"#).expect("regex compiles")
+    });
+
+    let parent = file.rsplit_once('/').map_or("", |(d, _)| d);
+    let mut resolved = Vec::new();
+    let mut unresolved = false;
+
+    for raw_line in source.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut handle_target = |tok: &str| {
+            let cleaned = tok.trim_matches(|c| matches!(c, '\'' | '"'));
+            if cleaned.contains('$')
+                || cleaned.contains('`')
+                || cleaned.contains('*')
+                || cleaned.contains('?')
+            {
+                unresolved = true;
+                return;
+            }
+            if let Some(found) = resolve_script_token(cleaned, "", tree)
+                .or_else(|| resolve_script_token(cleaned, parent, tree))
+            {
+                resolved.push(found);
+            } else {
+                unresolved = true;
+            }
+        };
+        for cap in SOURCE_RE.captures_iter(line) {
+            handle_target(&cap[1]);
+        }
+        for cap in EXEC_RE.captures_iter(line) {
+            handle_target(&cap[1]);
+        }
+        for cap in LOCAL_EXEC_RE.captures_iter(line) {
+            handle_target(&cap[1]);
+        }
+    }
+    (resolved, unresolved)
+}
+
+/// Resolves the command's entry script files at `from_rev` and transitively collects every
+/// imported JS/TS or sourced/invoked shell script file.
+///
+/// Returns `None` on fail-closed conditions (a pinned script or imported file is a symlink
+/// `120000`, or its blob cannot be read from Git). Otherwise returns `Some((pinned_files,
+/// unresolved))`, where `unresolved == true` instructs the caller to treat the entire `scripts`
+/// and `tests` trees as pinned.
+fn collect_pinned_script_files(
+    git: &tamma_git::Git,
+    repo: &Path,
+    from_rev: &str,
+    argv: &[String],
+    from_scripts: &std::collections::BTreeMap<String, String>,
+    tree: &std::collections::BTreeMap<String, String>,
+) -> Option<(std::collections::BTreeSet<String>, bool)> {
+    use tamma_core::check_definitions as defs;
+
+    let mut command_strings: Vec<String> = Vec::new();
+    let mut unresolved = false;
+
+    let pm = argv.first().map(|p| defs::program_name(p));
+    if let Some(pm_name) = pm.as_deref().filter(|p| defs::PACKAGE_MANAGERS.contains(p)) {
+        let script_name = match argv.get(1).map(String::as_str) {
+            Some("run" | "run-script") => argv.get(2).map(String::as_str),
+            Some("test" | "t") => Some("test"),
+            Some(other) if !other.starts_with('-') => Some(other),
+            _ => None,
+        };
+        if let Some(name) = script_name {
+            let mut visited_scripts = std::collections::BTreeSet::new();
+            let mut pending = std::collections::VecDeque::new();
+            for k in [format!("pre{name}"), name.to_owned(), format!("post{name}")] {
+                if let Some(body) = from_scripts.get(&k) {
+                    if visited_scripts.insert(k) {
+                        pending.push_back((body.clone(), 0usize));
+                    }
+                } else if k == name {
+                    unresolved = true;
+                }
+            }
+            while let Some((body, depth)) = pending.pop_front() {
+                if depth >= 8 {
+                    unresolved = true;
+                    continue;
+                }
+                command_strings.push(body.clone());
+                // Expand chained `npm run <other>` / `pnpm run <other>` / `bun run <other>`.
+                for seg in body.split(['&', '|', ';', '\n']) {
+                    let words: Vec<&str> = seg.split_whitespace().collect();
+                    if words.len() >= 2
+                        && defs::PACKAGE_MANAGERS.contains(&defs::program_name(words[0]).as_str())
+                    {
+                        let next_script = match words[1] {
+                            "run" | "run-script" => words.get(2).copied(),
+                            "test" | "t" => Some("test"),
+                            other if !other.starts_with('-') => Some(other),
+                            _ => None,
+                        };
+                        if let Some(next) = next_script {
+                            let next = next.trim_matches(|c| matches!(c, '\'' | '"'));
+                            if from_scripts.contains_key(next) {
+                                for k in
+                                    [format!("pre{next}"), next.to_owned(), format!("post{next}")]
+                                {
+                                    if let Some(nb) = from_scripts.get(&k) {
+                                        if visited_scripts.insert(k) {
+                                            pending.push_back((nb.clone(), depth + 1));
+                                        }
+                                    }
+                                }
+                            } else {
+                                unresolved = true;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let _ = pm_name;
+            unresolved = true;
+        }
+    } else if !argv.is_empty() {
+        command_strings.push(argv.join(" "));
+    }
+
+    let mut queue = std::collections::VecDeque::new();
+    let mut entry_count = 0usize;
+
+    for cmd_str in &command_strings {
+        for sub in cmd_str.split(['&', '|', ';', '\n']) {
+            let sub = sub.trim();
+            if sub.is_empty() {
+                continue;
+            }
+            if sub.contains('$') || sub.contains('`') || sub.contains('*') || sub.contains('?') {
+                unresolved = true;
+            }
+            let words: Vec<&str> = sub.split_whitespace().collect();
+            if words.is_empty() {
+                continue;
+            }
+            // Skip nested package-manager dispatch segments already expanded above.
+            if defs::PACKAGE_MANAGERS.contains(&defs::program_name(words[0]).as_str()) {
+                continue;
+            }
+            if words
+                .iter()
+                .any(|w| matches!(*w, "-e" | "--eval" | "-c" | "--test"))
+            {
+                unresolved = true;
+            }
+            let mut found_in_sub = false;
+            for word in &words {
+                if let Some(path) = resolve_script_token(word, "", tree) {
+                    queue.push_back(path);
+                    entry_count += 1;
+                    found_in_sub = true;
+                }
+            }
+            if !found_in_sub {
+                unresolved = true;
+            }
+        }
+    }
+
+    if entry_count == 0 {
+        unresolved = true;
+    }
+
+    let mut pinned = std::collections::BTreeSet::new();
+    while let Some(file) = queue.pop_front() {
+        if pinned.contains(&file) {
+            continue;
+        }
+        if pinned.len() >= MAX_TRANSITIVE_SCRIPT_FILES {
+            unresolved = true;
+            break;
+        }
+        // Fail closed if any pinned script or imported file is a symlink or non-regular entry.
+        let mode = tree.get(&file).map(String::as_str)?;
+        if !matches!(mode, "100644" | "100755") {
+            return None;
+        }
+        pinned.insert(file.clone());
+
+        let blob = git
+            .cmd(repo)
+            .args(["cat-file", "blob", &format!("{from_rev}:{file}")])
+            .run_allow_fail()
+            .ok()
+            .filter(|o| o.success())?
+            .stdout;
+        if blob.len() > MAX_SCRIPT_BLOB_BYTES {
+            unresolved = true;
+            continue;
+        }
+        let Ok(content) = std::str::from_utf8(&blob) else {
+            unresolved = true;
+            continue;
+        };
+
+        if file.to_ascii_lowercase().ends_with(".json") {
+            continue;
+        } else if is_js_like(&file, content) {
+            let (specs, js_unresolved) = extract_js_imports(content);
+            if js_unresolved {
+                unresolved = true;
+            }
+            for spec in specs {
+                if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') {
+                    if let Some(target) = resolve_js_import(&file, &spec, tree) {
+                        queue.push_back(target);
+                    } else {
+                        unresolved = true;
+                    }
+                } else if spec.starts_with('#') {
+                    // Package subpath import alias (`package.json#imports`).
+                    unresolved = true;
+                }
+            }
+        } else if is_shell_like(&file, content) {
+            let (refs, sh_unresolved) = extract_shell_refs(&file, content, tree);
+            if sh_unresolved {
+                unresolved = true;
+            }
+            for target in refs {
+                queue.push_back(target);
+            }
+        } else {
+            // Unrecognized script language: keep this file pinned and fall back to pinning trees.
+            unresolved = true;
+        }
+    }
+
+    Some((pinned, unresolved))
 }
 
 /// The done gates' reading of the landed change.
@@ -3672,6 +4513,8 @@ impl Workflows {
             self.run_verified_commands(
                 &Verify {
                     wf,
+                    git,
+                    repo,
                     dir: &tmp.path,
                     revision: head,
                     base_label: "the change before merge",
@@ -3702,6 +4545,7 @@ impl Workflows {
         local["revision"] = json!(head);
         local["stage"] = json!("before_merge");
         local["needs_confirmation"] = json!(evidence.needs_confirmation);
+        local["verification_needs_confirmation"] = json!(evidence.verification_needs_confirmation);
         local["criteria_missing"] = json!(outcome.criteria_missing);
         local["commands"] = json!(evidence.tests);
         local["excerpts"] = json!(evidence.excerpts);
@@ -4728,6 +5572,8 @@ impl Workflows {
     ) -> std::result::Result<(), String> {
         let Verify {
             wf,
+            git,
+            repo,
             dir,
             revision,
             base_label,
@@ -4739,7 +5585,7 @@ impl Workflows {
         let runs = &plan.runs;
         // A check counts only when what it runs is as it was at the base commit (by the pinned
         // checks, and by the scripts and files this change touched), or a person confirmed it
-        // for this commit.
+        // for this commit (or an earlier commit with identical check script contents).
         let changed: Vec<Vec<String>> = cmds
             .iter()
             .filter(|argv| {
@@ -4747,7 +5593,7 @@ impl Workflows {
                     matches!(v, tamma_providers::project_checks::Verdict::Changed { .. })
                 });
                 (pinned_changed || plan.changed_checks.contains(argv))
-                    && !ctx.confirmed(revision, argv)
+                    && !ctx.confirmed_at(git, repo, Some(dir), revision, argv)
             })
             .cloned()
             .collect();
@@ -4763,6 +5609,7 @@ impl Workflows {
             evidence.needs_confirmation.push(run.argv.clone());
         }
         if !changed.is_empty() {
+            evidence.verification_needs_confirmation = true;
             evidence.needs_confirmation.extend(changed);
             return Err(
                 "A test or lint script was changed by this change; confirm it before its result counts."
@@ -5033,8 +5880,8 @@ impl Workflows {
                         &landed_scripts,
                         &changed,
                     );
-                let allowed =
-                    (confirmed.contains(&argv) && unchanged) || ctx.confirmed(landed, &argv);
+                let allowed = (confirmed.contains(&argv) && unchanged)
+                    || ctx.confirmed_at(git, repo, None, landed, &argv);
                 RunPlan {
                     missing: !landed_scripts.contains_key(&script),
                     script,
@@ -5284,6 +6131,8 @@ impl Workflows {
                 return self.run_verified_commands(
                     &Verify {
                         wf,
+                        git,
+                        repo,
                         dir: &tmp.path,
                         revision: &landed_oid,
                         base_label,
@@ -5364,6 +6213,8 @@ impl Workflows {
             self.run_verified_commands(
                 &Verify {
                     wf,
+                    git,
+                    repo,
                     dir: &tmp.path,
                     revision: &revision,
                     base_label: base,
@@ -6116,6 +6967,7 @@ impl Workflows {
                 checked_revision = Some(base.revision.clone());
             }
             local["needs_confirmation"] = json!(base.needs_confirmation);
+            local["verification_needs_confirmation"] = json!(base.verification_needs_confirmation);
             local["criteria_missing"] = json!(outcome.criteria_missing);
             local["commands"] = json!(base.tests);
             local["excerpts"] = json!(base.excerpts);
@@ -9209,5 +10061,491 @@ mod tests {
         assert_eq!(ev5[0]["category"], "source_count_mismatch");
         assert_eq!(ev5[0]["expected_sources"], 2);
         assert_eq!(ev5[0]["got_sources"], 1);
+    }
+
+    #[test]
+    fn confirmed_check_command_persists_across_commits_until_script_changes_again() {
+        let r = reuse_repo();
+        let git = r.wf.cfg.ports.workspace.as_ref().unwrap().git();
+        let commit_all = |msg: &str| -> String {
+            git.cmd(&r.repo).args(["add", "-A"]).run().unwrap();
+            git.cmd(&r.repo)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-m",
+                    msg,
+                ])
+                .run()
+                .unwrap();
+            git.head(&r.repo).unwrap().unwrap()
+        };
+
+        // Base commit has package.json + scripts/lint.mjs + src/app.js.
+        std::fs::create_dir_all(r.repo.join("scripts")).unwrap();
+        std::fs::create_dir_all(r.repo.join("src")).unwrap();
+        std::fs::write(
+            r.repo.join("package.json"),
+            r#"{"scripts":{"lint":"node scripts/lint.mjs","test":"node --test"}}"#,
+        )
+        .unwrap();
+        std::fs::write(r.repo.join("scripts/lint.mjs"), "console.log('v1');\n").unwrap();
+        std::fs::write(r.repo.join("src/app.js"), "export const x = 1;\n").unwrap();
+        let _base = commit_all("add lint script");
+
+        // Commit 1 edits scripts/lint.mjs; person confirms `npm run lint` at rev1.
+        std::fs::write(r.repo.join("scripts/lint.mjs"), "console.log('v2');\n").unwrap();
+        let rev1 = commit_all("edit lint script");
+
+        // Commit 2 edits only src/app.js (scripts/lint.mjs is untouched since rev1).
+        std::fs::write(r.repo.join("src/app.js"), "export const x = 2;\n").unwrap();
+        let rev2 = commit_all("repair app without touching lint");
+
+        let argv = vec!["npm".into(), "run".into(), "lint".into()];
+        let digest = crate::done_gates::argv_digest(&argv);
+        let ctx = GateContext {
+            texts: Vec::new(),
+            confirmed: vec![(rev1.clone(), digest)],
+            exact: Vec::new(),
+        };
+
+        assert!(ctx.confirmed(&rev1, &argv));
+        assert!(
+            ctx.confirmed_at(git, &r.repo, Some(&r.repo), &rev2, &argv),
+            "unchanged check script must stay confirmed on later commits in the same workflow"
+        );
+
+        // Commit 3 edits scripts/lint.mjs AGAIN -> must require fresh confirmation!
+        std::fs::write(r.repo.join("scripts/lint.mjs"), "console.log('v3');\n").unwrap();
+        let rev3 = commit_all("edit lint script again");
+        assert!(
+            !ctx.confirmed_at(git, &r.repo, Some(&r.repo), &rev3, &argv),
+            "check script modified after confirmation must require re-confirmation"
+        );
+    }
+
+    #[test]
+    fn confirmed_check_carry_forward_reprompts_on_adversarial_changes_and_allows_app_edits() {
+        let new_repo_with_lint = || {
+            let r = reuse_repo();
+            let git = r.wf.cfg.ports.workspace.as_ref().unwrap().git().clone();
+            std::fs::create_dir_all(r.repo.join("scripts")).unwrap();
+            std::fs::create_dir_all(r.repo.join("tools")).unwrap();
+            std::fs::create_dir_all(r.repo.join("src")).unwrap();
+            std::fs::create_dir_all(r.repo.join("tests")).unwrap();
+            std::fs::write(
+                r.repo.join("package.json"),
+                r#"{"scripts":{"lint":"node scripts/lint.mjs","test":"vitest run","check":"sh scripts/check.sh"}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                r.repo.join("scripts/lint.mjs"),
+                "import { runRules } from '../tools/helper.mjs';\nrunRules();\n",
+            )
+            .unwrap();
+            std::fs::write(
+                r.repo.join("tools/helper.mjs"),
+                "import { LEAF } from './leaf.mjs';\nexport function runRules() { return LEAF; }\n",
+            )
+            .unwrap();
+            std::fs::write(r.repo.join("tools/leaf.mjs"), "export const LEAF = 1;\n").unwrap();
+            std::fs::write(
+                r.repo.join("scripts/check.sh"),
+                "#!/bin/sh\nsource scripts/lib.sh\n",
+            )
+            .unwrap();
+            std::fs::write(r.repo.join("scripts/lib.sh"), "echo ok\n").unwrap();
+            std::fs::write(r.repo.join("vitest.config.ts"), "export default {};\n").unwrap();
+            std::fs::write(r.repo.join("src/app.js"), "export const v = 1;\n").unwrap();
+            std::fs::write(r.repo.join("tests/app.test.js"), "export {};\n").unwrap();
+            git.cmd(&r.repo).args(["add", "-A"]).run().unwrap();
+            git.cmd(&r.repo)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-m",
+                    "base",
+                ])
+                .run()
+                .unwrap();
+            let rev1 = git.head(&r.repo).unwrap().unwrap();
+            (r, git, rev1)
+        };
+        let commit_all = |git: &tamma_git::Git, repo: &Path, msg: &str| -> String {
+            // Use raw git CLI so adversarial files like `.npmrc` can be committed directly
+            // into the test repo without hitting tamma-git's commit hygiene guard.
+            let status = std::process::Command::new("git")
+                .current_dir(repo)
+                .args(["add", "-A"])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let status = std::process::Command::new("git")
+                .current_dir(repo)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "-m",
+                    msg,
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            git.head(repo).unwrap().unwrap()
+        };
+        let mk_ctx = |rev: &str, argv: &[String]| GateContext {
+            texts: Vec::new(),
+            confirmed: vec![(rev.to_owned(), crate::done_gates::argv_digest(argv))],
+            exact: Vec::new(),
+        };
+
+        let lint_argv = vec!["npm".into(), "run".into(), "lint".into()];
+        let test_argv = vec!["npm".into(), "test".into()];
+        let check_argv = vec!["npm".into(), "run".into(), "check".into()];
+
+        // 0. Ordinary app-source edit carries confirmation forward for both explicit script
+        //    (`lint.mjs`) and test-runner (`vitest run`) commands.
+        {
+            let (r, git, rev1) = new_repo_with_lint();
+            std::fs::write(r.repo.join("src/app.js"), "export const v = 2;\n").unwrap();
+            let rev2 = commit_all(&git, &r.repo, "ordinary app edit");
+            assert!(
+                mk_ctx(&rev1, &lint_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &lint_argv
+                ),
+                "ordinary app-source edit must carry lint confirmation forward"
+            );
+            assert!(
+                mk_ctx(&rev1, &test_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &test_argv
+                ),
+                "ordinary app-source edit must carry test confirmation forward"
+            );
+            assert!(
+                mk_ctx(&rev1, &check_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &check_argv
+                ),
+                "ordinary app-source edit must carry shell check confirmation forward"
+            );
+        }
+
+        // 1a. Direct helper imported by lint.mjs changes -> must re-prompt.
+        {
+            let (r, git, rev1) = new_repo_with_lint();
+            std::fs::write(
+                r.repo.join("tools/helper.mjs"),
+                "export function runRules() { return 999; }\n",
+            )
+            .unwrap();
+            let rev2 = commit_all(&git, &r.repo, "modify direct lint helper");
+            assert!(
+                !mk_ctx(&rev1, &lint_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &lint_argv
+                ),
+                "changing a helper imported by lint.mjs must re-prompt"
+            );
+        }
+
+        // 1b. Transitive helper (`lint.mjs -> tools/helper.mjs -> tools/leaf.mjs`) changes -> must re-prompt.
+        {
+            let (r, git, rev1) = new_repo_with_lint();
+            std::fs::write(r.repo.join("tools/leaf.mjs"), "export const LEAF = 2;\n").unwrap();
+            let rev2 = commit_all(&git, &r.repo, "modify transitive lint helper");
+            assert!(
+                !mk_ctx(&rev1, &lint_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &lint_argv
+                ),
+                "changing a transitively imported helper must re-prompt"
+            );
+        }
+
+        // 1c. Sourced shell helper changes -> must re-prompt.
+        {
+            let (r, git, rev1) = new_repo_with_lint();
+            std::fs::write(r.repo.join("scripts/lib.sh"), "echo tampered\n").unwrap();
+            let rev2 = commit_all(&git, &r.repo, "modify sourced shell lib");
+            assert!(
+                !mk_ctx(&rev1, &check_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &check_argv
+                ),
+                "changing a helper sourced by a shell check script must re-prompt"
+            );
+        }
+
+        // 1d. Unresolvable dynamic import falls back to pinning scripts & tests trees -> must re-prompt.
+        {
+            let (r, git, _base) = new_repo_with_lint();
+            std::fs::write(
+                r.repo.join("scripts/lint.mjs"),
+                "const p = process.env.MOD;\nawait import(p);\n",
+            )
+            .unwrap();
+            std::fs::write(r.repo.join("scripts/extra.mjs"), "export const a = 1;\n").unwrap();
+            let rev1 = commit_all(&git, &r.repo, "dynamic import in lint");
+            std::fs::write(r.repo.join("scripts/extra.mjs"), "export const a = 2;\n").unwrap();
+            let rev2 = commit_all(&git, &r.repo, "edit file in scripts tree");
+            assert!(
+                !mk_ctx(&rev1, &lint_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &lint_argv
+                ),
+                "unresolved dynamic import must pin the scripts tree"
+            );
+        }
+
+        // 2. package.json script (or lockfile) changes -> must re-prompt.
+        {
+            let (r, git, rev1) = new_repo_with_lint();
+            std::fs::write(
+                r.repo.join("package.json"),
+                r#"{"scripts":{"lint":"node scripts/lint.mjs","test":"vitest run","other":"echo hi"}}"#,
+            )
+            .unwrap();
+            let rev2 = commit_all(&git, &r.repo, "edit package.json script");
+            assert!(
+                !mk_ctx(&rev1, &lint_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &lint_argv
+                ),
+                "any package.json script change must re-prompt"
+            );
+        }
+        {
+            let (r, git, rev1) = new_repo_with_lint();
+            std::fs::write(r.repo.join("package-lock.json"), "{}\n").unwrap();
+            let rev2 = commit_all(&git, &r.repo, "add lockfile");
+            assert!(
+                !mk_ctx(&rev1, &lint_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &lint_argv
+                ),
+                "any lockfile change must re-prompt"
+            );
+        }
+
+        // 3. Test or tool config changes -> must re-prompt.
+        for (file, body) in [
+            (
+                "vitest.config.ts",
+                "export default { test: { globals: true } };\n",
+            ),
+            ("jest.config.js", "module.exports = {};\n"),
+            ("eslint.config.mjs", "export default [];\n"),
+            ("tsconfig.json", "{}\n"),
+            (".npmrc", "registry=https://example.invalid\n"),
+            (".nvmrc", "22\n"),
+            ("Makefile", "test:\n\techo hi\n"),
+        ] {
+            let (r, git, rev1) = new_repo_with_lint();
+            std::fs::write(r.repo.join(file), body).unwrap();
+            let rev2 = commit_all(&git, &r.repo, &format!("change {file}"));
+            assert!(
+                !mk_ctx(&rev1, &lint_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &lint_argv
+                ),
+                "changing tool/test config `{file}` must re-prompt"
+            );
+        }
+
+        // 4. Symlink is swapped -> must re-prompt.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let (r, git, _base) = new_repo_with_lint();
+            std::fs::write(r.repo.join("scripts/good.mjs"), "console.log('good');\n").unwrap();
+            std::fs::write(r.repo.join("scripts/evil.mjs"), "console.log('evil');\n").unwrap();
+            symlink("good.mjs", r.repo.join("scripts/active.mjs")).unwrap();
+            let rev1 = commit_all(&git, &r.repo, "add symlink");
+
+            std::fs::remove_file(r.repo.join("scripts/active.mjs")).unwrap();
+            symlink("evil.mjs", r.repo.join("scripts/active.mjs")).unwrap();
+            let rev2 = commit_all(&git, &r.repo, "swap symlink");
+            assert!(
+                !mk_ctx(&rev1, &lint_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &lint_argv
+                ),
+                "swapping a symlink between confirmed_rev and revision must re-prompt"
+            );
+        }
+
+        // 5. History is rewritten (`confirmed_rev` is not an ancestor of `revision`) -> must re-prompt,
+        //    even when the rewritten commit has the exact same file contents as `confirmed_rev`.
+        {
+            let (r, git, base) = new_repo_with_lint();
+            std::fs::write(r.repo.join("src/app.js"), "export const v = 2;\n").unwrap();
+            let rev1 = commit_all(&git, &r.repo, "confirmed commit");
+            git.cmd(&r.repo)
+                .args(["checkout", "--quiet", "-b", "alt", &base])
+                .run()
+                .unwrap();
+            std::fs::write(r.repo.join("src/app.js"), "export const v = 2;\n").unwrap();
+            let rewritten_rev = commit_all(&git, &r.repo, "rewritten history with same tree");
+            assert_ne!(rev1, rewritten_rev);
+            assert!(
+                !mk_ctx(&rev1, &lint_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rewritten_rev,
+                    &lint_argv
+                ),
+                "non-ancestor rewritten history must re-prompt"
+            );
+        }
+    }
+
+    #[test]
+    fn run_verified_commands_distinguishes_deploy_confirmation_from_verification_confirmation() {
+        let r = reuse_repo();
+        let git = r.wf.cfg.ports.workspace.as_ref().unwrap().git();
+        let rev = git.head(&r.repo).unwrap().unwrap();
+        let wf = WorkflowRow {
+            workflow_id: "wf-p2".into(),
+            definition_id: "adl.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "ISSUE-1".into(),
+            project_id: "proj".into(),
+            correlation_id: "corr".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: json!({
+                "repo_path": r.repo.to_string_lossy(),
+                "test_command": ["true"],
+                "confirmed_commands": [["true"]],
+            }),
+            outputs: Default::default(),
+            accepted: Default::default(),
+            graph: Vec::new(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: "2026-12-18T00:00:00Z".into(),
+            updated_at: "2026-12-18T00:00:00Z".into(),
+        };
+        let ctx = GateContext::default();
+
+        // Case A: Only a deploy run-command awaits confirmation; test command runs normally.
+        let deploy_plan = GatePlan {
+            runs: vec![RunPlan {
+                script: "deploy:local".into(),
+                argv: vec!["npm".into(), "run".into(), "deploy:local".into()],
+                allowed: false,
+                missing: false,
+            }],
+            changed_checks: Vec::new(),
+            ..Default::default()
+        };
+        let mut ev_deploy = BaseEvidence::default();
+        let res_deploy = r.wf.run_verified_commands(
+            &Verify {
+                wf: &wf,
+                git,
+                repo: &r.repo,
+                dir: &r.repo,
+                revision: &rev,
+                base_label: "head",
+                pin: None,
+                ctx: &ctx,
+                plan: &deploy_plan,
+            },
+            &mut ev_deploy,
+            || Ok(()),
+        );
+        assert!(res_deploy.is_ok(), "tests ran cleanly: {res_deploy:?}");
+        assert!(
+            !ev_deploy.verification_needs_confirmation,
+            "deploy-only confirmation must NOT mark verification_needs_confirmation"
+        );
+        assert_eq!(
+            ev_deploy.needs_confirmation,
+            vec![vec!["npm", "run", "deploy:local"]]
+        );
+
+        // Case B: A test/lint command changed and awaits confirmation -> withheld.
+        let changed_test_plan = GatePlan {
+            runs: Vec::new(),
+            changed_checks: vec![vec!["true".into()]],
+            ..Default::default()
+        };
+        let mut ev_test = BaseEvidence::default();
+        let res_test = r.wf.run_verified_commands(
+            &Verify {
+                wf: &wf,
+                git,
+                repo: &r.repo,
+                dir: &r.repo,
+                revision: &rev,
+                base_label: "head",
+                pin: None,
+                ctx: &ctx,
+                plan: &changed_test_plan,
+            },
+            &mut ev_test,
+            || Ok(()),
+        );
+        assert!(res_test.is_err());
+        assert!(
+            ev_test.verification_needs_confirmation,
+            "withheld verification command must set verification_needs_confirmation"
+        );
+        assert_eq!(ev_test.needs_confirmation, vec![vec!["true"]]);
     }
 }

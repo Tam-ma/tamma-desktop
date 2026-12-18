@@ -10356,38 +10356,11 @@ impl Workflows {
         }
         // A check that only a person can clear (a changed command waiting for their OK, or a
         // gate skipped behind one) is no work for an agent: it goes straight to the person.
-        let needs_person = result.local["needs_confirmation"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty());
-        let fixable = |c: &&crate::completion::Check| -> bool {
-            if c.ok || c.reason.as_deref() == Some(crate::done_gates::SKIPPED) {
-                return false;
-            }
-            match c.id.as_str() {
-                "tests_on_head" => {
-                    !(needs_person
-                        && result.local["commands"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .all(|c| c["exit_code"] == 0))
-                }
-                "run_command" => result.local["run_commands"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|r| r["state"] != "passed" && r["state"] != "needs_confirmation"),
-                // Gridcalc run 10: when every open exact-string proof is `input_also_holds`,
-                // another auto-fix round cannot satisfy mutation testing; escalate once to the
-                // person instead of looping.
-                "exact_strings" => exact_strings_is_fixable(&result.local),
-                // An unreadable pre-merge ask reply names no open items for the implementer to
-                // fix; fail closed to the person instead of spending a blind repair round.
-                "ask_completed" => !c.open.is_empty(),
-                _ => true,
-            }
-        };
-        let to_fix: Vec<&crate::completion::Check> = result.checks.iter().filter(fixable).collect();
+        let to_fix: Vec<&crate::completion::Check> = result
+            .checks
+            .iter()
+            .filter(|c| premerge_check_is_fixable(c, &result.local))
+            .collect();
         if !to_fix.is_empty()
             && self.can_fix_before_merge(wf, to_fix.iter().map(|c| c.id.as_str()))?
         {
@@ -11741,6 +11714,115 @@ mod tests {
     }
 
     #[test]
+    fn premerge_check_is_fixable_skips_acceptance_and_exact_strings_when_tests_await_confirmation()
+    {
+        let local_waiting = json!({
+            "needs_confirmation": [["npm", "run", "lint"]],
+            "verification_needs_confirmation": true,
+            "commands": [],
+        });
+        let tests_check = crate::completion::Check::new(
+            crate::done_gates::DoneGate::TestsOnHead,
+            Err("A test or lint script was changed by this change; confirm it before its result counts.".into()),
+        );
+        let acceptance_check = crate::completion::Check::new(
+            crate::done_gates::DoneGate::Acceptance,
+            Err("No passing test or recorded manual check for AC-1.".into()),
+        )
+        .with_open(vec!["AC-1".into()]);
+        let exact_check = crate::completion::Check::new(
+            crate::done_gates::DoneGate::ExactStrings,
+            Err("The asked exact strings could not be checked: the change's tests did not run here.".into()),
+        );
+        assert!(!premerge_check_is_fixable(&tests_check, &local_waiting));
+        assert!(!premerge_check_is_fixable(
+            &acceptance_check,
+            &local_waiting
+        ));
+        assert!(!premerge_check_is_fixable(&exact_check, &local_waiting));
+
+        // When no confirmation is pending, failing acceptance IS fixable by the developer.
+        let local_no_confirm = json!({
+            "needs_confirmation": [],
+            "verification_needs_confirmation": false,
+            "commands": [{"exit_code": 0}],
+        });
+        assert!(premerge_check_is_fixable(
+            &acceptance_check,
+            &local_no_confirm
+        ));
+    }
+
+    #[test]
+    fn premerge_check_is_fixable_repairs_independent_failures_alongside_pending_deploy_confirmation(
+    ) {
+        // Tests ran and passed, while a deploy run-command awaits person confirmation.
+        // `needs_confirmation` is non-empty, but `verification_needs_confirmation` is false.
+        let local_deploy_pending = json!({
+            "needs_confirmation": [["npm", "run", "deploy:local"]],
+            "verification_needs_confirmation": false,
+            "commands": [{"command": ["npm", "test"], "exit_code": 0}],
+            "run_commands": [
+                {"script": "deploy:local", "command": ["npm", "run", "deploy:local"], "state": "needs_confirmation"}
+            ],
+            "exact_proofs": [{"verdict": "not_caught"}],
+        });
+        let acceptance_check = crate::completion::Check::new(
+            crate::done_gates::DoneGate::Acceptance,
+            Err("No passing test or recorded manual check for AC-2.".into()),
+        )
+        .with_open(vec!["AC-2".into()]);
+        let exact_check = crate::completion::Check::new(
+            crate::done_gates::DoneGate::ExactStrings,
+            Err("Exact string 'ready: yes' was not proven by tests.".into()),
+        );
+        let ask_check = crate::completion::Check::new(
+            crate::done_gates::DoneGate::AskCompleted,
+            Err("Still requested: show warning banner.".into()),
+        )
+        .with_open(vec!["show warning banner".into()]);
+        let run_cmd_check = crate::completion::Check::new(
+            crate::done_gates::DoneGate::RunCommand,
+            Err("The deploy:local command requires confirmation before it can run.".into()),
+        );
+
+        assert!(
+            premerge_check_is_fixable(&acceptance_check, &local_deploy_pending),
+            "uncovered acceptance criterion must still trigger auto-repair when only deploy awaits confirmation"
+        );
+        assert!(
+            premerge_check_is_fixable(&exact_check, &local_deploy_pending),
+            "fixable exact-string failure must still trigger auto-repair when only deploy awaits confirmation"
+        );
+        assert!(
+            premerge_check_is_fixable(&ask_check, &local_deploy_pending),
+            "open ask item must still trigger auto-repair when only deploy awaits confirmation"
+        );
+        assert!(
+            !premerge_check_is_fixable(&run_cmd_check, &local_deploy_pending),
+            "run_command itself awaiting confirmation must not trigger auto-repair"
+        );
+
+        // A failing test alongside a pending deploy confirmation is also fixable.
+        let local_tests_failed_and_deploy_pending = json!({
+            "needs_confirmation": [["npm", "run", "deploy:local"]],
+            "verification_needs_confirmation": false,
+            "commands": [{"command": ["npm", "test"], "exit_code": 1}],
+            "run_commands": [
+                {"script": "deploy:local", "command": ["npm", "run", "deploy:local"], "state": "needs_confirmation"}
+            ],
+        });
+        let tests_failed = crate::completion::Check::new(
+            crate::done_gates::DoneGate::TestsOnHead,
+            Err("Tests failed (exit code 1).".into()),
+        );
+        assert!(
+            premerge_check_is_fixable(&tests_failed, &local_tests_failed_and_deploy_pending),
+            "real test failure alongside pending deploy confirmation must trigger auto-repair"
+        );
+    }
+
+    #[test]
     fn format_review_diff_input_inlines_fenced_diff_and_marks_truncation() {
         let small = " src/app.js | 2 +-\n@@ -1 +1 @@\n-old\n+new\n";
         let full = format_review_diff_input("base123", "head456", small, 1024);
@@ -11814,9 +11896,38 @@ fn format_review_diff_input(base: &str, head: &str, diff: &str, max_bytes: usize
     }
 }
 
-/// Whether a failed `exact_strings` pre-merge check should trigger an automatic fixing round.
-/// Returns `false` when every un-proven proof has verdict `input_also_holds` (so the run
-/// escalates once to the person instead of looping).
+/// Whether a failed pre-merge check should trigger an automatic fixing round.
+/// Uses the explicit `verification_needs_confirmation` signal from `completion.rs` so pending
+/// deploy/run-command confirmations do not suppress auto-repair of independent failures.
+fn premerge_check_is_fixable(c: &crate::completion::Check, local: &Value) -> bool {
+    if c.ok || c.reason.as_deref() == Some(crate::done_gates::SKIPPED) {
+        return false;
+    }
+    let tests_blocked_on_confirmation = local["verification_needs_confirmation"]
+        .as_bool()
+        .unwrap_or(false);
+    match c.id.as_str() {
+        "tests_on_head" => !tests_blocked_on_confirmation,
+        // Acceptance and exact-string proofs depend on running tests; when verification commands
+        // themselves were withheld waiting for confirmation, escalate to the person instead of
+        // launching an automatic repair round.
+        "acceptance" => !tests_blocked_on_confirmation,
+        "run_command" => local["run_commands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|r| r["state"] != "passed" && r["state"] != "needs_confirmation"),
+        // Gridcalc run 10: when every open exact-string proof is `input_also_holds`,
+        // another auto-fix round cannot satisfy mutation testing; escalate once to the
+        // person instead of looping.
+        "exact_strings" => !tests_blocked_on_confirmation && exact_strings_is_fixable(local),
+        // An unreadable pre-merge ask reply names no open items for the implementer to
+        // fix; fail closed to the person instead of spending a blind repair round.
+        "ask_completed" => !c.open.is_empty(),
+        _ => true,
+    }
+}
+
 fn exact_strings_is_fixable(local: &Value) -> bool {
     let proofs = local["exact_proofs"]
         .as_array()
