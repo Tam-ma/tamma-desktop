@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 453 | 427 |
 | network | 115 | 115 |
-| durable_state | 672 | 267 |
-| **all** | **1243** | **809** |
+| durable_state | 674 | 267 |
+| **all** | **1245** | **809** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -194,7 +194,7 @@ acts **Tamma itself** performs outside a turn.
 | File | Function: sites | Event today |
 |---|---|---|
 | `approval_memory.rs` | `governance_memory_remove`: 1 durable_state; `open`: 1 durable_state; `remember`: 2 durable_state | (event via helper), APPROVAL.MEMORY.REMEMBERED [APPROVAL.MEMORY.REMOVED] |
-| `completion.rs` | `commit_decision`: 2 durable_state; `drop`: 1 fs_write; `record`: 1 durable_state; `record_input`: 1 durable_state; `retract_turn_input`: 1 durable_state | (event via helper) [WORKFLOW.COMPLETION.CHECKED, WORKFLOW.COMPLETION.OVERRIDE_CARRIED, WORKFLOW.EXACT_STRING.MUTATED, WORKFLOW.RUN.NOT_DONE] |
+| `completion.rs` | `commit_decision`: 2 durable_state; `drop`: 1 fs_write; `record`: 1 durable_state; `record_input`: 1 durable_state; `retract_turn_input`: 1 durable_state | (event via helper) [WORKFLOW.COMPLETION.CHECKED, WORKFLOW.COMPLETION.FORMAT_RETRIED, WORKFLOW.COMPLETION.OVERRIDE_CARRIED, WORKFLOW.EXACT_STRING.MUTATED, WORKFLOW.RUN.NOT_DONE] |
 | `design_budget.rs` | `allow_held`: 1 durable_state; `design_budget_set`: 2 durable_state; `hold`: 1 durable_state; `learn_price`: 1 durable_state; `reserve_design_spend`: 1 durable_state; `settle_design_spend`: 2 durable_state; `take_allowed`: 1 durable_state | DESIGN.APPROVAL.ALLOWED, DESIGN.BUDGET.SET, DESIGN.BUDGET.SPENT [DESIGN.BUDGET.APPROVED] |
 | `design_snapshot.rs` | `acquire`: 2 fs_write; `clear_readonly`: 1 fs_write; `create_symlink`: 1 fs_write; `make_removable`: 1 fs_write; `remove_path`: 2 fs_write; `set_executable`: 1 fs_write; `write_entry`: 2 fs_write | none |
 | `design_tools.rs` | `save_design`: 4 fs_write | none |
@@ -217,7 +217,7 @@ acts **Tamma itself** performs outside a turn.
 | `orc/asks.rs` | `answer_escalation`: 1 durable_state | LAWH.DECISION.LOCKED, TASK.GATE.RESOLVED |
 | `orc/peer.rs` | `dispatch_outbound_peer`: 1 durable_state; `orc_peer_receive`: 1 durable_state; `orc_peer_send`: 2 durable_state; `record_and_deliver_reply`: 1 durable_state; `save_inbound`: 1 durable_state; `save_outbound`: 1 durable_state | (event via helper) [ORC.PEER.APPROVAL_REQUIRED, ORC.PEER.QUEUED, ORC.PEER.RECEIVED, ORC.PEER.REJECTED, ORC.PEER.REPLIED, ORC.PEER.SENT, …] |
 | `orc/subthreads.rs` | `finish_side_quest`: 1 durable_state | (event via helper) [ORC.CONTEXT.READ, ORC.SIDE_QUEST.FINISHED, ORC.SIDE_QUEST.STARTED] |
-| `policy.rs` | `close_stranded_level_requests`: 1 durable_state; `drop_custom_levels`: 1 durable_state; `governance_dial_request`: 1 durable_state; `store_policy`: 1 durable_state | POLICY.CUSTOM_LEVELS.DROPPED, POLICY.DIAL.OUT_OF_RANGE, TASK.GATE.CANCELLED [POLICY.AUTONOMY.CHANGED, POLICY.GENERATION.CONFLICT, POLICY.TUTORIAL.COMPLETED] |
+| `policy.rs` | `close_stranded_level_requests`: 1 durable_state; `drop_custom_levels`: 2 durable_state; `governance_action_override_set`: 1 durable_state; `governance_dial_request`: 1 durable_state; `store_policy`: 1 durable_state | POLICY.ACTION_OVERRIDE.CHANGED, POLICY.CUSTOM_LEVELS.DROPPED, POLICY.DIAL.OUT_OF_RANGE, POLICY.OVERRIDE.ACK_REQUIRED, POLICY.OVERRIDE.BELOW_MIN_LEVEL, POLICY.OVERRIDE.LOCKED, POLICY.OVERRIDE.NOT_ALLOWED, POLICY.OVERRIDE.OUT_OF_RANGE, POLICY.OVERRIDE.UNKNOWN_ACTION, TASK.GATE.CANCELLED [POLICY.AUTONOMY.CHANGED, POLICY.GENERATION.CONFLICT, POLICY.TUTORIAL.COMPLETED] |
 | `ports.rs` | `implement`: 2 fs_write | none |
 | `repo_files.rs` | `land`: 2 fs_write; `put_new`: 1 fs_write; `put_over`: 1 fs_write; `set_hashes`: 1 durable_state; `sweep`: 1 fs_write; `undo`: 2 fs_write; `write_in_place`: 2 fs_write; `write_planned`: 1 fs_write | (event via helper) [WORKFLOW.DOCS.PATH_WRITTEN, WORKFLOW.DOCS.ROLLED_BACK] |
 | `repo_hygiene.rs` | `hygiene_apply`: 1 durable_state; `hygiene_approve`: 2 durable_state; `hygiene_check`: 2 durable_state; `hygiene_store_proposal`: 1 durable_state; `repo_hygiene_keep`: 3 durable_state; `repo_hygiene_replaced`: 1 durable_state | (event via helper) [REPO.HYGIENE.RECORDED] |
