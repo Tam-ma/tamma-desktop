@@ -3182,8 +3182,8 @@ impl ActiveTurnRegistry {
         if spec.workflow_id.is_empty() || spec.workflow_id.len() > 128 {
             return Err(HubError::invalid("workflow_id must be 1-128 bytes"));
         }
-        // Where git's system and global config live, asked of git once per process (and
-        // environment) here, before any approval needs it: an approval reads the files itself.
+        // Warm git's system and global config paths asynchronously once per process environment
+        // so turn registration never blocks on slow probes; approvals still discover lazily.
         crate::approvals::git_config::warm();
         let agent = self.agent.get().cloned();
         // Audits and agent-channel records carry the requesting agent's project: a turn that

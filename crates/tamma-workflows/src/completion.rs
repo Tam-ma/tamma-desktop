@@ -60,6 +60,9 @@ pub const OVERRIDE_EVENT: &str = crate::done_gates::OVERRIDE_EVENT;
 /// Reuse of a person's exact-string decision after the automatic fix round.
 pub const OVERRIDE_CARRIED_EVENT: &str = "WORKFLOW.COMPLETION.OVERRIDE_CARRIED";
 
+/// Emitted when a completion or pre-merge ask check performs a format-correction retry.
+pub const FORMAT_RETRY_EVENT: &str = "WORKFLOW.COMPLETION.FORMAT_RETRIED";
+
 /// Stable error code returned when a non-person tries to confirm or override a not-done run.
 pub const OVERRIDE_PERSON_ONLY: &str = crate::done_gates::OVERRIDE_PERSON_ONLY;
 
@@ -1740,6 +1743,9 @@ struct BaseEvidence {
     run_commands: Vec<Value>,
     /// Commands that changed or are not confirmed: they wait for a person.
     needs_confirmation: Vec<Vec<String>>,
+    /// True when verification (test/lint) commands themselves were withheld waiting for
+    /// confirmation, as opposed to only a post-test run/deploy command awaiting confirmation.
+    verification_needs_confirmation: bool,
     /// Tests the runner counted on the landed commit.
     tests_counted: Option<u32>,
 }
@@ -1750,6 +1756,8 @@ struct BaseEvidence {
 #[derive(Clone, Copy)]
 struct Verify<'a> {
     wf: &'a WorkflowRow,
+    git: &'a tamma_git::Git,
+    repo: &'a Path,
     dir: &'a Path,
     revision: &'a str,
     base_label: &'a str,
@@ -1771,12 +1779,963 @@ struct GateContext {
 }
 
 impl GateContext {
+    #[cfg(test)]
     fn confirmed(&self, revision: &str, argv: &[String]) -> bool {
         let digest = crate::done_gates::argv_digest(argv);
         self.confirmed
             .iter()
             .any(|(rev, d)| rev == revision && *d == digest)
     }
+
+    /// True when the person confirmed `argv` on `revision`, or on an ancestor commit in this
+    /// workflow where `command_unchanged_between` proves that no manifests, lockfiles, tool/test
+    /// configs, symlinks, or pinned scripts/transitive imports changed between `confirmed_rev`
+    /// and `revision`. Fail-closed on any Git, pin-read, or resolution error.
+    fn confirmed_at(
+        &self,
+        git: &tamma_git::Git,
+        repo: &Path,
+        dir: Option<&Path>,
+        revision: &str,
+        argv: &[String],
+    ) -> bool {
+        let digest = crate::done_gates::argv_digest(argv);
+        if self
+            .confirmed
+            .iter()
+            .any(|(rev, d)| rev == revision && *d == digest)
+        {
+            return true;
+        }
+        if !tamma_git::runner::is_full_oid(revision) {
+            return false;
+        }
+        self.confirmed.iter().any(|(confirmed_rev, d)| {
+            *d == digest
+                && tamma_git::runner::is_full_oid(confirmed_rev)
+                && command_unchanged_between(git, repo, dir, confirmed_rev, revision, argv)
+        })
+    }
+}
+
+/// Maximum number of files visited while tracing transitive imports of a pinned check script.
+/// Exceeding this bound falls back to treating the `scripts` and `tests` trees as pinned.
+const MAX_TRANSITIVE_SCRIPT_FILES: usize = 256;
+/// Maximum single script file size read while tracing transitive imports.
+const MAX_SCRIPT_BLOB_BYTES: usize = 2 * 1024 * 1024;
+
+/// Proves whether a command confirmation made at `from_rev` may safely carry forward to `to_rev`.
+///
+/// Fails closed (`false` -> re-prompt per revision) unless all of the following hold:
+/// - `from_rev` is an ancestor of `to_rev` (rejects rewrites, amends, and rebased history);
+/// - no symlink (`120000`) or submodule (`160000`) changed in `from_rev..to_rev`;
+/// - no `package.json`, lockfile, or tool/test/build config changed in `from_rev..to_rev`;
+/// - `done_gates::command_changed` reports no change to the command or its definition files;
+/// - every check script invoked by `argv` and every file it transitively imports (JS/TS or shell)
+///   is a regular blob (never a symlink) and unchanged in `from_rev..to_rev`; whenever the entry
+///   script or any import cannot be resolved statically, the entire `scripts` and `tests` trees
+///   are treated as pinned;
+/// - when a live checkout `dir` is supplied, no pinned file traverses a symlink and `check_pin`
+///   at `from_rev` reports `Verdict::Unchanged` (or `None` when outside `ProjectChecks` scope).
+fn command_unchanged_between(
+    git: &tamma_git::Git,
+    repo: &Path,
+    dir: Option<&Path>,
+    from_rev: &str,
+    to_rev: &str,
+    argv: &[String],
+) -> bool {
+    // 1. Ancestry check: rewritten/amended/rebased history must always re-prompt.
+    let Ok(anc) = git
+        .cmd(repo)
+        .args(["merge-base", "--is-ancestor", from_rev, to_rev])
+        .run_allow_fail()
+    else {
+        return false;
+    };
+    if !anc.success() {
+        return false;
+    }
+
+    // 2. Collect changed paths AND file modes (`--raw -z --no-renames`). Any symlink (`120000`)
+    //    or submodule (`160000`) change anywhere in `from_rev..to_rev` immediately re-prompts.
+    let Some((changed, has_symlink_or_special)) = diff_changed_entries(git, repo, from_rev, to_rev)
+    else {
+        return false;
+    };
+    if has_symlink_or_special {
+        return false;
+    }
+
+    // 3. Any change to `package.json`, any lockfile, or any tool/test/build config re-prompts.
+    if changed.iter().any(|p| is_manifest_lockfile_or_config(p)) {
+        return false;
+    }
+
+    // 4. Existing script/definition-file change detector.
+    let show_pkg = |rev: &str| {
+        git.cmd(repo)
+            .args(["show", &format!("{rev}:package.json")])
+            .run_allow_fail()
+            .ok()
+            .filter(|o| o.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let from_scripts = crate::done_gates::package_scripts(show_pkg(from_rev).as_deref());
+    let to_scripts = crate::done_gates::package_scripts(show_pkg(to_rev).as_deref());
+    if crate::done_gates::command_changed(argv, &from_scripts, &to_scripts, &changed) {
+        return false;
+    }
+
+    // 5. Inspect the `from_rev` (and `to_rev`) trees, reject case-only path collisions, and trace
+    //    all entry scripts + transitive JS/shell imports.
+    let Some(tree) = list_commit_tree(git, repo, from_rev) else {
+        return false;
+    };
+    let Some(to_tree) = list_commit_tree(git, repo, to_rev) else {
+        return false;
+    };
+    let Some((pinned_files, unresolved)) =
+        collect_pinned_script_files(git, repo, from_rev, argv, &from_scripts, &tree)
+    else {
+        // Fail closed on symlinked script targets or unreadable git blobs.
+        return false;
+    };
+    let pinned_lower: std::collections::HashSet<String> = pinned_files
+        .iter()
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
+    if changed
+        .iter()
+        .any(|p| pinned_files.contains(p) || pinned_lower.contains(&p.to_ascii_lowercase()))
+    {
+        return false;
+    }
+    if has_case_collision(&tree, &pinned_lower) || has_case_collision(&to_tree, &pinned_lower) {
+        return false;
+    }
+    if unresolved && changed.iter().any(|p| is_script_or_test_path(p)) {
+        return false;
+    }
+
+    // 6. Live checkout verification: reject symlinks along pinned paths and verify `check_pin`.
+    if let Some(checkout) = dir {
+        if pinned_files
+            .iter()
+            .any(|rel| has_symlink_component(checkout, rel))
+        {
+            return false;
+        }
+        let Some(confirmed_pin) = crate::check_pin::at_commit(git, repo, from_rev) else {
+            return false;
+        };
+        if let Some(verdict) = confirmed_pin.verify(checkout, argv) {
+            if !matches!(verdict, tamma_providers::project_checks::Verdict::Unchanged) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Runs `git diff --raw -z --no-renames` between `from_rev` and `to_rev` and returns the list
+/// of changed repo-relative paths together with whether any entry touched a symlink (`120000`)
+/// or gitlink/submodule (`160000`).
+fn diff_changed_entries(
+    git: &tamma_git::Git,
+    repo: &Path,
+    from_rev: &str,
+    to_rev: &str,
+) -> Option<(Vec<String>, bool)> {
+    let out = git
+        .cmd(repo)
+        .args([
+            "diff",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            from_rev,
+            to_rev,
+        ])
+        .run_allow_fail()
+        .ok()
+        .filter(|o| o.success())?;
+    let mut parts = out.stdout.split(|b| *b == 0);
+    let mut changed = Vec::new();
+    let mut has_symlink_or_special = false;
+    while let Some(meta_bytes) = parts.next() {
+        if meta_bytes.is_empty() {
+            break;
+        }
+        let meta = std::str::from_utf8(meta_bytes).ok()?;
+        let path_bytes = parts.next()?;
+        let path = std::str::from_utf8(path_bytes).ok()?;
+        let header = meta.strip_prefix(':')?;
+        let mut fields = header.split_whitespace();
+        let old_mode = fields.next()?;
+        let new_mode = fields.next()?;
+        if matches!(old_mode, "120000" | "160000") || matches!(new_mode, "120000" | "160000") {
+            has_symlink_or_special = true;
+        }
+        let norm = path.trim_start_matches("./").replace('\\', "/");
+        if !norm.is_empty() {
+            changed.push(norm);
+        }
+    }
+    Some((changed, has_symlink_or_special))
+}
+
+/// Lists all tracked entries at `rev` as `repo_relative_path -> git_mode` (e.g. `"100644"`,
+/// `"100755"`, `"120000"`).
+fn list_commit_tree(
+    git: &tamma_git::Git,
+    repo: &Path,
+    rev: &str,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let out = git
+        .cmd(repo)
+        .args(["ls-tree", "-r", "-z", "--full-tree", rev])
+        .run_allow_fail()
+        .ok()
+        .filter(|o| o.success())?;
+    let mut map = std::collections::BTreeMap::new();
+    for entry in out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let entry = std::str::from_utf8(entry).ok()?;
+        let (meta, path) = entry.split_once('\t')?;
+        let mode = meta.split(' ').next()?;
+        map.insert(path.replace('\\', "/"), mode.to_owned());
+    }
+    Some(map)
+}
+
+/// True when `tree` contains two distinct tracked paths that fold to the same ASCII-lowercase
+/// path and collide with a pinned script/import (on case-insensitive filesystems such as macOS
+/// APFS or Windows NTFS, adding a case-only sibling can shadow or hijack the pinned file).
+fn has_case_collision(
+    tree: &std::collections::BTreeMap<String, String>,
+    pinned_lower: &std::collections::HashSet<String>,
+) -> bool {
+    let mut seen = std::collections::HashMap::<String, &str>::new();
+    for path in tree.keys() {
+        let lower = path.to_ascii_lowercase();
+        if let Some(prev) = seen.insert(lower.clone(), path.as_str()) {
+            if prev != path
+                && (pinned_lower.contains(&lower)
+                    || is_manifest_lockfile_or_config(path)
+                    || is_script_or_test_path(path))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True if `path` is `package.json`, any dependency lockfile, or a tool/test/build/runtime config,
+/// ignore, env, or test-setup/mock file whose modification can alter what a project check executes.
+fn is_manifest_lockfile_or_config(path: &str) -> bool {
+    let norm = path.trim_start_matches("./").replace('\\', "/");
+    let norm_lower = norm.to_ascii_lowercase();
+    if norm_lower == ".cargo/config"
+        || norm_lower == ".cargo/config.toml"
+        || norm_lower.ends_with("/.cargo/config")
+        || norm_lower.ends_with("/.cargo/config.toml")
+        || norm_lower.starts_with(".githooks/")
+    {
+        return true;
+    }
+    // Test setup, mocks, fixtures, and snapshots trees can alter test/check behaviour even outside
+    // `scripts/` and `tests/`.
+    for seg in norm_lower.split('/') {
+        if matches!(
+            seg,
+            "__mocks__"
+                | "__fixtures__"
+                | "__snapshots__"
+                | "test-setup"
+                | "test_setup"
+                | "setup-tests"
+                | "setup_tests"
+        ) {
+            return true;
+        }
+    }
+    let base = norm.rsplit('/').next().unwrap_or(&norm);
+    let lower = base.to_ascii_lowercase();
+    // Env files (`.env`, `.env.test`, `.env.local`, etc.) and ignore files.
+    if lower == ".env" || lower.starts_with(".env.") {
+        return true;
+    }
+    if matches!(
+        lower.as_str(),
+        // Manifests & lockfiles
+        "package.json"
+            | "package-lock.json"
+            | "npm-shrinkwrap.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "cargo.toml"
+            | "cargo.lock"
+            | "poetry.lock"
+            | "uv.lock"
+            | "pipfile.lock"
+            | "gemfile.lock"
+            | "go.sum"
+            | "flake.lock"
+            | "composer.lock"
+            | "podfile.lock"
+            | "package.resolved"
+            // Package manager / Node / runtime configs
+            | ".npmrc"
+            | ".yarnrc"
+            | ".yarnrc.yml"
+            | ".nvmrc"
+            | ".node-version"
+            | ".tool-versions"
+            | ".mise.toml"
+            | "mise.toml"
+            | "pnpm-workspace.yaml"
+            | "bunfig.toml"
+            | "deno.json"
+            | "deno.jsonc"
+            // Make / task / build / Rust / Python / Go / Ruby / JVM configs
+            | "makefile"
+            | "gnumakefile"
+            | "justfile"
+            | "taskfile.yml"
+            | "taskfile.yaml"
+            | "build.rs"
+            | "rust-toolchain"
+            | "rust-toolchain.toml"
+            | "clippy.toml"
+            | ".clippy.toml"
+            | "rustfmt.toml"
+            | ".rustfmt.toml"
+            | "pyproject.toml"
+            | "pytest.ini"
+            | "setup.cfg"
+            | "setup.py"
+            | "tox.ini"
+            | "conftest.py"
+            | "ruff.toml"
+            | ".ruff.toml"
+            | "mypy.ini"
+            | ".mypy.ini"
+            | ".flake8"
+            | ".pylintrc"
+            | "go.mod"
+            | "go.work"
+            | ".golangci.yml"
+            | ".golangci.yaml"
+            | "gemfile"
+            | "rakefile"
+            | "mix.exs"
+            | "package.swift"
+            | "pom.xml"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "settings.gradle"
+            | "settings.gradle.kts"
+            | "gradle.properties"
+            | "gradlew"
+            | "gradlew.bat"
+            | "mvnw"
+            | "mvnw.cmd"
+            // Linter / bundler / TS / Git / ignore configs
+            | "biome.json"
+            | "biome.jsonc"
+            | "turbo.json"
+            | "nx.json"
+            | "lerna.json"
+            | ".swcrc"
+            | ".eslintignore"
+            | ".prettierignore"
+            | ".stylelintignore"
+            | ".biomeignore"
+            | ".oxlintignore"
+            | ".gitignore"
+            | ".npmignore"
+            | ".dockerignore"
+            | ".eslintrc"
+            | ".prettierrc"
+            | ".babelrc"
+            | ".mocharc"
+            | "mocha.opts"
+            | ".stylelintrc"
+            | "tsconfig.json"
+            | "jsconfig.json"
+            | ".gitattributes"
+    ) {
+        return true;
+    }
+    lower.ends_with(".mk")
+        || lower.contains(".setup.")
+        || lower.contains(".mock.")
+        || [
+            "vitest.config.",
+            "vitest.workspace.",
+            "vitest.setup.",
+            "jest.config.",
+            "jest.setup.",
+            "setup-tests.",
+            "setup_tests.",
+            "setuptests.",
+            "test-setup.",
+            "test_setup.",
+            "global-setup.",
+            "global_setup.",
+            "globalsetup.",
+            "test-env.",
+            "test_env.",
+            "eslint.config.",
+            ".eslintrc.",
+            "prettier.config.",
+            ".prettierrc.",
+            "oxlint.config.",
+            ".oxlintrc",
+            "stylelint.config.",
+            ".stylelintrc.",
+            "babel.config.",
+            ".babelrc.",
+            "swc.config.",
+            "playwright.config.",
+            "cypress.config.",
+            ".mocharc.",
+            "ava.config.",
+            "vite.config.",
+            "webpack.config.",
+            "rollup.config.",
+            "esbuild.config.",
+            "tsup.config.",
+            "svelte.config.",
+            "next.config.",
+            "nuxt.config.",
+            "astro.config.",
+            "postcss.config.",
+            "tailwind.config.",
+            ".pnpmfile.",
+            "pnpmfile.",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+        || ((lower.starts_with("tsconfig.") || lower.starts_with("jsconfig."))
+            && lower.ends_with(".json"))
+}
+
+/// True if `path` belongs to a `scripts`, `tests`, `tools`, or `config` tree (or is a test/shell
+/// script file), used as the fail-closed fallback pin when a command's entry scripts or
+/// transitive imports cannot be statically resolved (including runtime file reads or spawns).
+fn is_script_or_test_path(path: &str) -> bool {
+    let norm = path.trim_start_matches("./").replace('\\', "/");
+    for seg in norm.split('/') {
+        let lower = seg.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "scripts"
+                | "script"
+                | "tests"
+                | "test"
+                | "__tests__"
+                | "__mocks__"
+                | "__fixtures__"
+                | "spec"
+                | "specs"
+                | "e2e"
+                | "tools"
+                | "bin"
+                | "checks"
+                | "config"
+                | "configs"
+        ) {
+            return true;
+        }
+    }
+    let base = norm
+        .rsplit('/')
+        .next()
+        .unwrap_or(&norm)
+        .to_ascii_lowercase();
+    base.contains(".test.")
+        || base.contains(".spec.")
+        || base.contains("_test.")
+        || base.starts_with("test_")
+        || base.ends_with(".sh")
+        || base.ends_with(".bash")
+        || base.ends_with(".zsh")
+}
+
+/// True if `rel_path` or any of its parent path components under `root` is a symlink.
+fn has_symlink_component(root: &Path, rel_path: &str) -> bool {
+    let mut cur = root.to_path_buf();
+    for part in rel_path.split('/').filter(|p| !p.is_empty()) {
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+fn normalize_repo_rel(base_dir: &str, rel: &str) -> Option<String> {
+    if rel.starts_with('/') {
+        return None;
+    }
+    let mut stack: Vec<&str> = base_dir
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let rel_norm = rel.replace('\\', "/");
+    for part in rel_norm.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                stack.pop()?;
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        None
+    } else {
+        Some(stack.join("/"))
+    }
+}
+
+fn resolve_js_import(
+    from_file: &str,
+    spec: &str,
+    tree: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    let parent = from_file.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let base = normalize_repo_rel(parent, spec)?;
+    if tree.contains_key(&base) {
+        return Some(base);
+    }
+    for ext in [
+        ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx", ".json",
+    ] {
+        let candidate = format!("{base}{ext}");
+        if tree.contains_key(&candidate) {
+            return Some(candidate);
+        }
+    }
+    for (from_ext, to_ext) in [(".js", ".ts"), (".mjs", ".mts"), (".cjs", ".cts")] {
+        if let Some(stem) = base.strip_suffix(from_ext) {
+            let candidate = format!("{stem}{to_ext}");
+            if tree.contains_key(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for index in [
+        "index.js",
+        "index.mjs",
+        "index.cjs",
+        "index.ts",
+        "index.mts",
+        "index.cts",
+        "index.jsx",
+        "index.tsx",
+        "index.json",
+    ] {
+        let candidate = format!("{base}/{index}");
+        if tree.contains_key(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_script_token(
+    token: &str,
+    base_dir: &str,
+    tree: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    let cleaned = token.trim_matches(|c| matches!(c, '\'' | '"'));
+    if cleaned.is_empty() || cleaned.starts_with('-') {
+        return None;
+    }
+    let normalized = normalize_repo_rel(base_dir, cleaned)?;
+    if tree.contains_key(&normalized) {
+        return Some(normalized);
+    }
+    for ext in [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".sh"] {
+        let candidate = format!("{normalized}{ext}");
+        if tree.contains_key(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_js_like(path: &str, content: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+        || content.lines().next().is_some_and(|l| {
+            l.starts_with("#!") && (l.contains("node") || l.contains("bun") || l.contains("deno"))
+        })
+}
+
+fn is_shell_like(path: &str, content: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".sh", ".bash", ".zsh"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+        || content.lines().next().is_some_and(|l| {
+            l.starts_with("#!")
+                && (l.contains("/sh")
+                    || l.contains(" sh")
+                    || l.contains("bash")
+                    || l.contains("zsh"))
+        })
+}
+
+/// Extracts static import/require specifiers from JS/TS source and reports whether any dynamic
+/// or unresolvable import syntax (`import(expr)`, `require(expr)`, `createRequire`), runtime
+/// file reads (`readFileSync`, `readFile`, `openSync`, `createReadStream`, `Bun.file`,
+/// `Deno.readTextFile`, etc.), or subprocess spawns/dynamic execution (`child_process`, `spawn`,
+/// `execSync`, `execFile`, `fork`, `Bun.spawn`, `Deno.Command`, `eval`, `new Function`, `vm.`)
+/// was seen.
+fn extract_js_imports(source: &str) -> (Vec<String>, bool) {
+    static STATIC_FROM_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?m)\b(?:import|export)\s+[\s\S]{0,400}?\bfrom\s*['"]([^'"\n]+)['"]"#)
+            .expect("regex compiles")
+    });
+    static SIDE_EFFECT_IMPORT_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(r#"(?m)^\s*import\s*['"]([^'"\n]+)['"]"#).expect("regex compiles")
+        });
+    static CALL_IMPORT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"\b(?:require|import)\s*\(\s*([^)\n]+?)\s*\)"#).expect("regex compiles")
+    });
+    static CREATE_REQUIRE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"\bcreateRequire\s*\("#).expect("regex compiles")
+    });
+    static RUNTIME_IO_OR_SPAWN_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
+        || {
+            regex::Regex::new(
+                r#"(?:\b(?:readFileSync|readFile|openSync|createReadStream|execSync|execFileSync|execFile|spawnSync|spawn|fork|eval)\s*\(|\bnew\s+Function\s*\(|\b(?:child_process|node:child_process)\b|\b(?:Bun\.(?:file|spawn)|Deno\.(?:readTextFile|readFile|Command)|vm\.runIn))"#,
+            )
+            .expect("regex compiles")
+        },
+    );
+
+    // Drop pure line comments (`// ...`) so commented-out examples don't confuse extraction.
+    let stripped: String = source
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with("/*") {
+                ""
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut specs = Vec::new();
+    let mut unresolved =
+        CREATE_REQUIRE_RE.is_match(&stripped) || RUNTIME_IO_OR_SPAWN_RE.is_match(&stripped);
+
+    for cap in STATIC_FROM_RE.captures_iter(&stripped) {
+        specs.push(cap[1].to_owned());
+    }
+    for cap in SIDE_EFFECT_IMPORT_RE.captures_iter(&stripped) {
+        specs.push(cap[1].to_owned());
+    }
+    for cap in CALL_IMPORT_RE.captures_iter(&stripped) {
+        let arg = cap[1].trim();
+        let single = arg
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .filter(|s| !s.contains('\''));
+        let double = arg
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .filter(|s| !s.contains('"'));
+        if let Some(lit) = single.or(double) {
+            specs.push(lit.to_owned());
+        } else {
+            unresolved = true;
+        }
+    }
+    (specs, unresolved)
+}
+
+/// Extracts `source`/`.` and direct local script invocations from a shell script, marking
+/// `unresolved = true` on dynamic expansions (`$`, backticks, `$(`, globs) or unresolved paths.
+fn extract_shell_refs(
+    file: &str,
+    source: &str,
+    tree: &std::collections::BTreeMap<String, String>,
+) -> (Vec<String>, bool) {
+    static SOURCE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?:^|[;&|]\s*)(?:source|\.)\s+([^\s;|&]+)"#).expect("regex compiles")
+    });
+    static EXEC_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?:^|[;&|\s])(?:sh|bash|zsh|node|bun|deno|tsx|ts-node)\s+(?:-[^\s]+\s+)*([^\s;|&]+)"#,
+        )
+        .expect("regex compiles")
+    });
+    static LOCAL_EXEC_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?:^|[;&|\s])(\./[^\s;|&'"]+)"#).expect("regex compiles")
+    });
+    static SHELL_RUNTIME_IO_OR_SPAWN_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r#"(?:(?:^|[;&|\s])(?:cat|jq|awk|sed|python|python3|ruby|perl|go|cargo|make|xargs|eval|exec|env)\s|<\s*[^\s<]|\$\(|`)"#,
+            )
+            .expect("regex compiles")
+        });
+
+    let parent = file.rsplit_once('/').map_or("", |(d, _)| d);
+    let mut resolved = Vec::new();
+    let mut unresolved = false;
+
+    for raw_line in source.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if SHELL_RUNTIME_IO_OR_SPAWN_RE.is_match(line) {
+            unresolved = true;
+        }
+        let mut handle_target = |tok: &str| {
+            let cleaned = tok.trim_matches(|c| matches!(c, '\'' | '"'));
+            if cleaned.contains('$')
+                || cleaned.contains('`')
+                || cleaned.contains('*')
+                || cleaned.contains('?')
+            {
+                unresolved = true;
+                return;
+            }
+            if let Some(found) = resolve_script_token(cleaned, "", tree)
+                .or_else(|| resolve_script_token(cleaned, parent, tree))
+            {
+                resolved.push(found);
+            } else {
+                unresolved = true;
+            }
+        };
+        for cap in SOURCE_RE.captures_iter(line) {
+            handle_target(&cap[1]);
+        }
+        for cap in EXEC_RE.captures_iter(line) {
+            handle_target(&cap[1]);
+        }
+        for cap in LOCAL_EXEC_RE.captures_iter(line) {
+            handle_target(&cap[1]);
+        }
+    }
+    (resolved, unresolved)
+}
+
+/// Resolves the command's entry script files at `from_rev` and transitively collects every
+/// imported JS/TS or sourced/invoked shell script file.
+///
+/// Returns `None` on fail-closed conditions (a pinned script or imported file is a symlink
+/// `120000`, or its blob cannot be read from Git). Otherwise returns `Some((pinned_files,
+/// unresolved))`, where `unresolved == true` instructs the caller to treat the entire `scripts`
+/// and `tests` trees as pinned.
+fn collect_pinned_script_files(
+    git: &tamma_git::Git,
+    repo: &Path,
+    from_rev: &str,
+    argv: &[String],
+    from_scripts: &std::collections::BTreeMap<String, String>,
+    tree: &std::collections::BTreeMap<String, String>,
+) -> Option<(std::collections::BTreeSet<String>, bool)> {
+    use tamma_core::check_definitions as defs;
+
+    let mut command_strings: Vec<String> = Vec::new();
+    let mut unresolved = false;
+
+    let pm = argv.first().map(|p| defs::program_name(p));
+    if let Some(pm_name) = pm.as_deref().filter(|p| defs::PACKAGE_MANAGERS.contains(p)) {
+        let script_name = match argv.get(1).map(String::as_str) {
+            Some("run" | "run-script") => argv.get(2).map(String::as_str),
+            Some("test" | "t") => Some("test"),
+            Some(other) if !other.starts_with('-') => Some(other),
+            _ => None,
+        };
+        if let Some(name) = script_name {
+            let mut visited_scripts = std::collections::BTreeSet::new();
+            let mut pending = std::collections::VecDeque::new();
+            for k in [format!("pre{name}"), name.to_owned(), format!("post{name}")] {
+                if let Some(body) = from_scripts.get(&k) {
+                    if visited_scripts.insert(k) {
+                        pending.push_back((body.clone(), 0usize));
+                    }
+                } else if k == name {
+                    unresolved = true;
+                }
+            }
+            while let Some((body, depth)) = pending.pop_front() {
+                if depth >= 8 {
+                    unresolved = true;
+                    continue;
+                }
+                command_strings.push(body.clone());
+                // Expand chained `npm run <other>` / `pnpm run <other>` / `bun run <other>`.
+                for seg in body.split(['&', '|', ';', '\n']) {
+                    let words: Vec<&str> = seg.split_whitespace().collect();
+                    if words.len() >= 2
+                        && defs::PACKAGE_MANAGERS.contains(&defs::program_name(words[0]).as_str())
+                    {
+                        let next_script = match words[1] {
+                            "run" | "run-script" => words.get(2).copied(),
+                            "test" | "t" => Some("test"),
+                            other if !other.starts_with('-') => Some(other),
+                            _ => None,
+                        };
+                        if let Some(next) = next_script {
+                            let next = next.trim_matches(|c| matches!(c, '\'' | '"'));
+                            if from_scripts.contains_key(next) {
+                                for k in
+                                    [format!("pre{next}"), next.to_owned(), format!("post{next}")]
+                                {
+                                    if let Some(nb) = from_scripts.get(&k) {
+                                        if visited_scripts.insert(k) {
+                                            pending.push_back((nb.clone(), depth + 1));
+                                        }
+                                    }
+                                }
+                            } else {
+                                unresolved = true;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let _ = pm_name;
+            unresolved = true;
+        }
+    } else if !argv.is_empty() {
+        command_strings.push(argv.join(" "));
+    }
+
+    let mut queue = std::collections::VecDeque::new();
+    let mut entry_count = 0usize;
+
+    for cmd_str in &command_strings {
+        for sub in cmd_str.split(['&', '|', ';', '\n']) {
+            let sub = sub.trim();
+            if sub.is_empty() {
+                continue;
+            }
+            if sub.contains('$') || sub.contains('`') || sub.contains('*') || sub.contains('?') {
+                unresolved = true;
+            }
+            let words: Vec<&str> = sub.split_whitespace().collect();
+            if words.is_empty() {
+                continue;
+            }
+            // Skip nested package-manager dispatch segments already expanded above.
+            if defs::PACKAGE_MANAGERS.contains(&defs::program_name(words[0]).as_str()) {
+                continue;
+            }
+            if words
+                .iter()
+                .any(|w| matches!(*w, "-e" | "--eval" | "-c" | "--test"))
+            {
+                unresolved = true;
+            }
+            let mut found_in_sub = false;
+            for word in &words {
+                if let Some(path) = resolve_script_token(word, "", tree) {
+                    queue.push_back(path);
+                    entry_count += 1;
+                    found_in_sub = true;
+                }
+            }
+            if !found_in_sub {
+                unresolved = true;
+            }
+        }
+    }
+
+    if entry_count == 0 {
+        unresolved = true;
+    }
+
+    let mut pinned = std::collections::BTreeSet::new();
+    while let Some(file) = queue.pop_front() {
+        if pinned.contains(&file) {
+            continue;
+        }
+        if pinned.len() >= MAX_TRANSITIVE_SCRIPT_FILES {
+            unresolved = true;
+            break;
+        }
+        // Fail closed if any pinned script or imported file is a symlink or non-regular entry.
+        let mode = tree.get(&file).map(String::as_str)?;
+        if !matches!(mode, "100644" | "100755") {
+            return None;
+        }
+        pinned.insert(file.clone());
+
+        let blob = git
+            .cmd(repo)
+            .args(["cat-file", "blob", &format!("{from_rev}:{file}")])
+            .run_allow_fail()
+            .ok()
+            .filter(|o| o.success())?
+            .stdout;
+        if blob.len() > MAX_SCRIPT_BLOB_BYTES {
+            unresolved = true;
+            continue;
+        }
+        let Ok(content) = std::str::from_utf8(&blob) else {
+            unresolved = true;
+            continue;
+        };
+
+        if file.to_ascii_lowercase().ends_with(".json") {
+            continue;
+        } else if is_js_like(&file, content) {
+            let (specs, js_unresolved) = extract_js_imports(content);
+            if js_unresolved {
+                unresolved = true;
+            }
+            for spec in specs {
+                if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') {
+                    if let Some(target) = resolve_js_import(&file, &spec, tree) {
+                        queue.push_back(target);
+                    } else {
+                        unresolved = true;
+                    }
+                } else if spec.starts_with('#') {
+                    // Package subpath import alias (`package.json#imports`).
+                    unresolved = true;
+                }
+            }
+        } else if is_shell_like(&file, content) {
+            let (refs, sh_unresolved) = extract_shell_refs(&file, content, tree);
+            if sh_unresolved {
+                unresolved = true;
+            }
+            for target in refs {
+                queue.push_back(target);
+            }
+        } else {
+            // Unrecognized script language: keep this file pinned and fall back to pinning trees.
+            unresolved = true;
+        }
+    }
+
+    Some((pinned, unresolved))
 }
 
 /// The done gates' reading of the landed change.
@@ -1937,6 +2896,13 @@ const CODE_COMPLETION_PROMPT: &str = concat!(
     "Do not fail an earlier answer as a conflicting duplicate of an approved choice. ",
     "Mark an item false only when a real requested capability, behavior, bug fix or ",
     "explicit requirement is missing, broken or unverified locally in the landed result. ",
+    "For any asked browser/UI flow, inspect the actual frontend event handlers, select/input ",
+    "option values, dependent-control state resets (such as changing a room, date, or category ",
+    "after choosing a value), request payloads, and post-action UI reloads in the diff (and ",
+    "`screen_check` when present); do not treat a static string/regex test over HTML/JS as proof ",
+    "the flow works, but do not mark an item false only because no browser exercised it: mark the ",
+    "item `done:false` when you find in the code or `screen_check` that a primary UI flow would drop or ",
+    "reset user input, post unchanged/wrong values, or fail to update the rendered UI. ",
     "If an asked item cannot be verified on this machine because it requires an outside client, ",
     "physical device, external account/service, or production environment (for example, checking ",
     "how a real third-party calendar or mail app behaves on refresh), and the code and local tests ",
@@ -1957,7 +2923,9 @@ const CODE_COMPLETION_PROMPT: &str = concat!(
     "`cannot_check_here:true`, `dependency`, `limitation`, and `reason` only for items that ",
     "genuinely cannot be checked here; ",
     "one short phrase per item, grouping related sub-points rather than splitting every sentence ",
-    "into a separate item). Set `landing_goal` to `local_merge`, `pr_open`, or `pr_merge` according ",
+    "into a separate item). The outer `sources` array must have the exact same length and order as ",
+    "the input `sources` array (one non-empty inner array per input source; never merge multiple ",
+    "input sources into a single inner array). Set `landing_goal` to `local_merge`, `pr_open`, or `pr_merge` according ",
     "to the user’s requested outcome (default `pr_merge` if a pull request was merged, ",
     "otherwise `local_merge`). For each plan task in order return a boolean. Missing, partial, ",
     "uncertain or deferred work is false, including claims that rely on omitted parts of the diff. ",
@@ -1980,6 +2948,12 @@ const PREMERGE_ASK_PROMPT: &str = concat!(
     "Mark an item false only when a real requested capability, behavior, bug fix or explicit ",
     "requirement is missing or broken in the change, including existing behavior the request ",
     "says must keep working that the change breaks. ",
+    "For any asked browser/UI flow, trace the actual frontend event handlers, select/input ",
+    "option values, dependent-control state resets (such as changing a room, date, or category ",
+    "after choosing a value), request payloads, and post-action UI reloads in `change_diff`; ",
+    "do not treat static string/regex tests over HTML/JS source as proof that the UI flow works, ",
+    "and mark the item `done:false` if a primary UI flow would drop or reset user input, post ",
+    "unchanged/wrong values, or fail to update the rendered UI. ",
     "Read the person's rules the way they mean them, not to the letter: judge each item by ",
     "the evident intent of the request. Never mark an item false on a literal edge-case reading ",
     "that contradicts that intent. For example, a rule about a header row \"whose non-blank ",
@@ -1999,15 +2973,244 @@ const PREMERGE_ASK_PROMPT: &str = concat!(
     "`production_only`), and a short plain-English `reason` instead of failing it. Never use ",
     "`cannot_check_here` for anything that can be verified locally. ",
     "For each source, in order, return a nonempty, concise list of `{text,done}` items (one short ",
-    "phrase per item, grouping related sub-points). Missing, partial, uncertain or deferred work is false. ",
+    "phrase per item, grouping related sub-points). The outer `sources` array must have the exact ",
+    "same length and order as the input `sources` array (one non-empty inner array per input ",
+    "source; never merge multiple input sources into a single inner array). Missing, partial, uncertain or deferred work is false. ",
     "For each plan task in `plan_tasks`, in order, return a boolean: done in the change. ",
     "Set `landing_goal` to `local_merge`, `pr_open`, or `pr_merge` according to the user’s ",
     "requested outcome (default `local_merge`). ",
     "Return only JSON {\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"...\",\"done\":true}]],\"tasks\":[true]}. Evidence:\n"
 );
 
+#[cfg(test)]
 fn build_code_completion_prompt(data: &str) -> String {
     format!("{CODE_COMPLETION_PROMPT}{data}")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormatErrorCategory {
+    UnexpectedToolCalls,
+    MalformedJson,
+    SchemaMismatch,
+    SourceCountMismatch,
+    EmptySourceGroup,
+}
+
+impl FormatErrorCategory {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::UnexpectedToolCalls => "unexpected_tool_calls",
+            Self::MalformedJson => "malformed_json",
+            Self::SchemaMismatch => "schema_mismatch",
+            Self::SourceCountMismatch => "source_count_mismatch",
+            Self::EmptySourceGroup => "empty_source_group",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct NegativeReplyFindings {
+    /// Non-empty item texts explicitly marked not-done or malformed in `sources`.
+    missing_items: Vec<String>,
+    /// True if any source item was marked not-done (even with blank text or in truncated JSON).
+    has_negative_item: bool,
+    /// True if `tasks` contained any `false` entry.
+    has_negative_task: bool,
+}
+
+impl NegativeReplyFindings {
+    fn any(&self) -> bool {
+        self.has_negative_item || self.has_negative_task || !self.missing_items.is_empty()
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.has_negative_item |= other.has_negative_item;
+        self.has_negative_task |= other.has_negative_task;
+        for text in other.missing_items {
+            if !self.missing_items.contains(&text) {
+                self.missing_items.push(text);
+            }
+        }
+    }
+
+    fn to_items(&self) -> Vec<Item> {
+        self.missing_items
+            .iter()
+            .map(|text| Item {
+                text: text.clone(),
+                done: false,
+                cannot_check_here: false,
+                dependency: None,
+                limitation: None,
+                reason: None,
+                malformed: false,
+            })
+            .collect()
+    }
+}
+
+fn collect_negative_source_values(val: &Value, out: &mut NegativeReplyFindings) {
+    match val {
+        Value::Array(arr) => {
+            for entry in arr {
+                collect_negative_source_values(entry, out);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(done_val) = map.get("done") {
+                if done_val != &Value::Bool(true) {
+                    out.has_negative_item = true;
+                    if let Some(text) = map
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let clean = tamma_core::redact::sanitize(text, 2048);
+                        if !out.missing_items.contains(&clean) {
+                            out.missing_items.push(clean);
+                        }
+                    }
+                }
+            }
+            // A malformed reply can key its source groups by index (`{"0": [...], "1": [...]}`)
+            // instead of listing them; a negative inside must still be found.
+            for (key, child) in map {
+                if key != "done" && key != "text" {
+                    collect_negative_source_values(child, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Scans a raw completion reply for any identifiable negative finding (`done: false` items or
+/// `tasks` containing `false`), even when the reply also has a structural defect such as stray
+/// tool calls, a missing `landing_goal`, an empty source group, or truncated JSON.
+fn inspect_reply_negatives(reply_text: &str) -> NegativeReplyFindings {
+    let mut out = NegativeReplyFindings::default();
+    match extract_completion_json(reply_text) {
+        CompletionJson::Object(val) => {
+            if let Some(sources) = val.get("sources") {
+                collect_negative_source_values(sources, &mut out);
+            }
+            if let Some(tasks) = val.get("tasks").and_then(Value::as_array) {
+                if tasks.iter().any(|t| *t != Value::Bool(true)) {
+                    out.has_negative_task = true;
+                }
+            }
+        }
+        CompletionJson::Malformed => {
+            static DONE_FALSE_RE: std::sync::LazyLock<regex::Regex> =
+                std::sync::LazyLock::new(|| {
+                    regex::Regex::new(r#""done"\s*:\s*false\b"#).expect("regex compiles")
+                });
+            static TASK_FALSE_RE: std::sync::LazyLock<regex::Regex> =
+                std::sync::LazyLock::new(|| {
+                    regex::Regex::new(r#""tasks"\s*:\s*\[[^\]]*\bfalse\b"#).expect("regex compiles")
+                });
+            if DONE_FALSE_RE.is_match(reply_text) {
+                out.has_negative_item = true;
+            }
+            if TASK_FALSE_RE.is_match(reply_text) {
+                out.has_negative_task = true;
+            }
+        }
+        CompletionJson::NonJsonProse => {}
+    }
+    out
+}
+
+fn inspect_parsed_negatives(
+    sources: &[Vec<Item>],
+    tasks: Option<&[bool]>,
+) -> NegativeReplyFindings {
+    let mut out = NegativeReplyFindings::default();
+    for group in sources {
+        for item in group {
+            if !item.done || item.malformed {
+                out.has_negative_item = true;
+                let trimmed = item.text.trim();
+                if !trimmed.is_empty() {
+                    let clean = tamma_core::redact::sanitize(trimmed, 2048);
+                    if !out.missing_items.contains(&clean) {
+                        out.missing_items.push(clean);
+                    }
+                }
+            }
+        }
+    }
+    if tasks.is_some_and(|ts| ts.iter().any(|done| !*done)) {
+        out.has_negative_task = true;
+    }
+    out
+}
+
+fn format_negative_preserved_verdict(
+    negatives: &NegativeReplyFindings,
+    fallback_cause: &str,
+) -> String {
+    if !negatives.missing_items.is_empty() {
+        format!(
+            "Still requested: {} ({fallback_cause})",
+            negatives.missing_items.join(", ")
+        )
+    } else if negatives.has_negative_task {
+        format!("Plan tasks not finished ({fallback_cause})")
+    } else {
+        fallback_cause.to_owned()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_format_retry_event(
+    workflows: &Workflows,
+    workflow_id: &str,
+    project_id: &str,
+    generation: i64,
+    stage: &'static str,
+    attempt: u32,
+    category: FormatErrorCategory,
+    expected_sources: usize,
+    got_sources: Option<usize>,
+) {
+    let mut payload = json!({
+        "workflow_id": workflow_id,
+        "status": "running",
+        "project_id": project_id,
+        "generation": generation,
+        "stage": stage,
+        "attempt": attempt,
+        "category": category.as_str(),
+        "expected_sources": expected_sources,
+    });
+    if let Some(got) = got_sources {
+        payload["got_sources"] = json!(got);
+    }
+    let _ = workflows.tx(|tx| {
+        ev(FORMAT_RETRY_EVENT, payload)
+            .tag("workflowId", workflow_id)
+            .tag("projectId", project_id)
+            .emit(tx)
+    });
+}
+
+fn format_prompt_with_source_count(
+    template: &str,
+    source_count: usize,
+    correction: Option<&str>,
+    data: &str,
+) -> String {
+    let prefix = template.strip_suffix("Evidence:\n").unwrap_or(template);
+    let shape_note = format!(
+        "Input `sources` has {source_count} {} — output `sources` MUST be an array of exactly {source_count} non-empty inner arrays in 1-to-1 order. ",
+        if source_count == 1 { "entry" } else { "entries" },
+    );
+    match correction {
+        Some(note) => format!("{prefix}{shape_note}FORMAT CORRECTION: {note}\nEvidence:\n{data}"),
+        None => format!("{prefix}{shape_note}Evidence:\n{data}"),
+    }
 }
 
 /// Checks that cannot pass until the work is on the base branch.
@@ -3438,6 +4641,8 @@ impl Workflows {
             self.run_verified_commands(
                 &Verify {
                     wf,
+                    git,
+                    repo,
                     dir: &tmp.path,
                     revision: head,
                     base_label: "the change before merge",
@@ -3464,10 +4669,18 @@ impl Workflows {
         });
         let mut checks = vec![Check::new(DoneGate::TestsOnHead, tests)];
         checks.extend(outcome.completion_checks());
+        if let Some(blocker) = crate::visual_verify::completion_blocker(wf) {
+            let reason = blocker["reason"]
+                .as_str()
+                .unwrap_or("App screen checks found blocking problems.")
+                .to_owned();
+            checks.push(Check::new(DoneGate::VisualVerify, Err(reason)));
+        }
         let mut local = outcome.evidence;
         local["revision"] = json!(head);
         local["stage"] = json!("before_merge");
         local["needs_confirmation"] = json!(evidence.needs_confirmation);
+        local["verification_needs_confirmation"] = json!(evidence.verification_needs_confirmation);
         local["criteria_missing"] = json!(outcome.criteria_missing);
         local["commands"] = json!(evidence.tests);
         local["excerpts"] = json!(evidence.excerpts);
@@ -3791,26 +5004,8 @@ impl AskInputs {
             data["implementer_replies"] = self.replies.clone();
         }
         let data = tamma_core::redact::redact(&data.to_string());
-        request.prompt = format!("{PREMERGE_ASK_PROMPT}{data}");
-        let Ok(reply) = chat.reply(&request) else {
-            return None;
-        };
-        let fail_closed = |cause: &str| {
-            fail_closed_on_malformed_json.then(|| AskRead {
-                check: Check::new(DoneGate::AskCompleted, Err(not_verified(cause, &asked))),
-                reuse: None,
-            })
-        };
-        if !reply.tool_calls.is_empty() {
-            return fail_closed("Tamma's completion check reply could not be read.");
-        }
-        let raw_json = match extract_completion_json(&reply.text) {
-            CompletionJson::Object(v) => v,
-            CompletionJson::NonJsonProse => return None,
-            CompletionJson::Malformed => {
-                return fail_closed("Tamma's completion check reply could not be read.");
-            }
-        };
+        request.prompt =
+            format_prompt_with_source_count(PREMERGE_ASK_PROMPT, asked.len(), None, &data);
         #[derive(Deserialize)]
         struct Assessment {
             sources: Vec<Vec<Item>>,
@@ -3819,27 +5014,229 @@ impl AskInputs {
             #[serde(default, deserialize_with = "deserialize_opt_bool_vec")]
             tasks: Option<Vec<bool>>,
         }
-        let assessment = match serde_json::from_value::<Assessment>(raw_json) {
-            Ok(a) => a,
-            Err(_) => {
-                return fail_closed("Tamma's completion check reply could not be read.");
-            }
-        };
+        enum ParseOutcome {
+            NonJsonProse,
+            /// A structural defect occurred alongside at least one identifiable negative finding
+            /// (`done: false` or `tasks` containing `false`): never retry, fail closed preserving
+            /// the negative finding(s).
+            NegativePreserved {
+                verdict: std::result::Result<(), String>,
+                open: Vec<String>,
+            },
+            RetryableFormat {
+                category: FormatErrorCategory,
+                got_sources: Option<usize>,
+                correction: String,
+                verdict: std::result::Result<(), String>,
+            },
+            Parsed {
+                assessment: Assessment,
+                groups: Vec<Vec<Item>>,
+                items: Vec<Item>,
+                verdict: std::result::Result<(), String>,
+            },
+        }
         let local_scope = LocalScope::collect(Some(git), Some(&self.repo), &diff);
         let diff_summary = summarize_diff_for_judge(&diff);
-        let (groups, mut items, verdict) =
-            ask_verdict_with_judge(assessment.sources, &asked, &local_scope, |idx, item| {
-                judge_outside_only_item(workflows, chat, &request, idx, item, &diff_summary)
-            });
-        if verdict.is_err() && items.is_empty() {
-            // The JSON reply didn't fit the requests (e.g. empty or wrong number of source lists):
-            // during the opportunistic review read return None so pre-merge retries; at the
-            // pre-merge gate itself fail closed so nothing merges unverified.
-            return fail_closed_on_malformed_json.then(|| AskRead {
-                check: Check::new(DoneGate::AskCompleted, verdict),
-                reuse: None,
-            });
-        }
+        let parse_reply = |reply: crate::ports::ChatReply, req: &ChatRequest| -> ParseOutcome {
+            let raw_negatives = inspect_reply_negatives(&reply.text);
+            let structural_or_negative = |category: FormatErrorCategory,
+                                          got_sources: Option<usize>,
+                                          verdict: std::result::Result<(), String>,
+                                          correction: String,
+                                          negatives: NegativeReplyFindings|
+             -> ParseOutcome {
+                if negatives.any() {
+                    let cause = verdict.err().unwrap_or_else(|| {
+                        "Tamma's completion check reply could not be read.".to_owned()
+                    });
+                    return ParseOutcome::NegativePreserved {
+                        verdict: Err(format_negative_preserved_verdict(&negatives, &cause)),
+                        open: negatives.missing_items,
+                    };
+                }
+                ParseOutcome::RetryableFormat {
+                    category,
+                    got_sources,
+                    correction,
+                    verdict,
+                }
+            };
+            if !reply.tool_calls.is_empty() {
+                let cause = "Tamma's completion check reply could not be read.";
+                return structural_or_negative(
+                    FormatErrorCategory::UnexpectedToolCalls,
+                    None,
+                    Err(not_verified(cause, &asked)),
+                    format!(
+                        "Do not call tools. Return only a single JSON object whose `sources` array has exactly {} non-empty inner arrays.",
+                        asked.len()
+                    ),
+                    raw_negatives,
+                );
+            }
+            let raw_json = match extract_completion_json(&reply.text) {
+                CompletionJson::Object(v) => v,
+                CompletionJson::NonJsonProse => return ParseOutcome::NonJsonProse,
+                CompletionJson::Malformed => {
+                    let cause = "Tamma's completion check reply could not be read.";
+                    return structural_or_negative(
+                        FormatErrorCategory::MalformedJson,
+                        None,
+                        Err(not_verified(cause, &asked)),
+                        format!(
+                            "Previous reply was not valid JSON. Return only one valid JSON object whose `sources` array has exactly {} non-empty inner arrays.",
+                            asked.len()
+                        ),
+                        raw_negatives,
+                    );
+                }
+            };
+            let assessment = match serde_json::from_value::<Assessment>(raw_json) {
+                Ok(a) => a,
+                Err(_) => {
+                    let cause = "Tamma's completion check reply could not be read.";
+                    return structural_or_negative(
+                        FormatErrorCategory::SchemaMismatch,
+                        None,
+                        Err(not_verified(cause, &asked)),
+                        format!(
+                            "Previous JSON did not match the required schema. Return only JSON {{\"landing_goal\":\"local_merge\",\"sources\":[[{{\"text\":\"...\",\"done\":true}}]],\"tasks\":[true]}} with exactly {} non-empty inner arrays in `sources`.",
+                            asked.len()
+                        ),
+                        raw_negatives,
+                    );
+                }
+            };
+            let mut combined_negatives = raw_negatives;
+            combined_negatives.merge(inspect_parsed_negatives(
+                &assessment.sources,
+                assessment.tasks.as_deref(),
+            ));
+            let got_len = assessment.sources.len();
+            let (groups, items, verdict) = ask_verdict_with_judge(
+                assessment.sources.clone(),
+                &asked,
+                &local_scope,
+                |idx, item| judge_outside_only_item(workflows, chat, req, idx, item, &diff_summary),
+            );
+            if verdict.is_err() && items.is_empty() {
+                let (category, correction) = if got_len != asked.len() {
+                    (
+                        FormatErrorCategory::SourceCountMismatch,
+                        format!(
+                            "Previous reply returned {} inner {} in `sources`, but input `sources` has {} entries. Do not merge sources into one list; return exactly {} non-empty inner arrays in `sources` matching the {} input entries 1-to-1 in order.",
+                            got_len,
+                            if got_len == 1 { "list" } else { "lists" },
+                            asked.len(),
+                            asked.len(),
+                            asked.len(),
+                        ),
+                    )
+                } else {
+                    (
+                        FormatErrorCategory::EmptySourceGroup,
+                        format!(
+                            "Previous reply left one or more inner arrays in `sources` empty or blank. Every one of the {} inner arrays must contain at least one `{{\"text\":\"...\",\"done\":true|false}}` object with non-empty text.",
+                            asked.len(),
+                        ),
+                    )
+                };
+                return structural_or_negative(
+                    category,
+                    Some(got_len),
+                    verdict,
+                    correction,
+                    combined_negatives,
+                );
+            }
+            ParseOutcome::Parsed {
+                assessment,
+                groups,
+                items,
+                verdict,
+            }
+        };
+        let Ok(reply) = chat.reply(&request) else {
+            return None;
+        };
+        let first = parse_reply(reply, &request);
+        let (assessment, groups, mut items, verdict) = match first {
+            ParseOutcome::NonJsonProse => return None,
+            ParseOutcome::NegativePreserved { verdict, open } => {
+                return fail_closed_on_malformed_json.then(|| AskRead {
+                    check: Check::new(DoneGate::AskCompleted, verdict).with_open(open),
+                    reuse: None,
+                });
+            }
+            ParseOutcome::Parsed {
+                assessment,
+                groups,
+                items,
+                verdict,
+            } => (assessment, groups, items, verdict),
+            ParseOutcome::RetryableFormat {
+                category,
+                got_sources,
+                verdict: first_verdict,
+                correction,
+            } => {
+                // During the opportunistic review read return None so pre-merge retries later;
+                // at the synchronous pre-merge gate perform one focused format-correction retry
+                // before failing closed so a single length/JSON slip does not trigger a full rework.
+                if !fail_closed_on_malformed_json {
+                    return None;
+                }
+                let wf_id = request
+                    .run_id
+                    .as_deref()
+                    .unwrap_or(request.message_id.as_str());
+                record_format_retry_event(
+                    workflows,
+                    wf_id,
+                    &request.project_id,
+                    self.generation,
+                    "before_merge",
+                    2,
+                    category,
+                    asked.len(),
+                    got_sources,
+                );
+                let mut retry_req = request.clone();
+                retry_req.prompt = format_prompt_with_source_count(
+                    PREMERGE_ASK_PROMPT,
+                    asked.len(),
+                    Some(&correction),
+                    &data,
+                );
+                match chat.reply(&retry_req).map(|r| parse_reply(r, &retry_req)) {
+                    Ok(ParseOutcome::Parsed {
+                        assessment,
+                        groups,
+                        items,
+                        verdict,
+                    }) => (assessment, groups, items, verdict),
+                    Ok(ParseOutcome::NegativePreserved { verdict, open }) => {
+                        return Some(AskRead {
+                            check: Check::new(DoneGate::AskCompleted, verdict).with_open(open),
+                            reuse: None,
+                        });
+                    }
+                    Ok(ParseOutcome::RetryableFormat { verdict, .. }) => {
+                        return Some(AskRead {
+                            check: Check::new(DoneGate::AskCompleted, verdict),
+                            reuse: None,
+                        });
+                    }
+                    Ok(ParseOutcome::NonJsonProse) | Err(_) => {
+                        return Some(AskRead {
+                            check: Check::new(DoneGate::AskCompleted, first_verdict),
+                            reuse: None,
+                        });
+                    }
+                }
+            }
+        };
         let verdict = match &self.ledger {
             Some(l) => left_out_verdict(l, &diff, &mut items, verdict),
             None => verdict,
@@ -4310,6 +5707,8 @@ impl Workflows {
     ) -> std::result::Result<(), String> {
         let Verify {
             wf,
+            git,
+            repo,
             dir,
             revision,
             base_label,
@@ -4321,7 +5720,7 @@ impl Workflows {
         let runs = &plan.runs;
         // A check counts only when what it runs is as it was at the base commit (by the pinned
         // checks, and by the scripts and files this change touched), or a person confirmed it
-        // for this commit.
+        // for this commit (or an earlier commit with identical check script contents).
         let changed: Vec<Vec<String>> = cmds
             .iter()
             .filter(|argv| {
@@ -4329,7 +5728,7 @@ impl Workflows {
                     matches!(v, tamma_providers::project_checks::Verdict::Changed { .. })
                 });
                 (pinned_changed || plan.changed_checks.contains(argv))
-                    && !ctx.confirmed(revision, argv)
+                    && !ctx.confirmed_at(git, repo, Some(dir), revision, argv)
             })
             .cloned()
             .collect();
@@ -4345,6 +5744,7 @@ impl Workflows {
             evidence.needs_confirmation.push(run.argv.clone());
         }
         if !changed.is_empty() {
+            evidence.verification_needs_confirmation = true;
             evidence.needs_confirmation.extend(changed);
             return Err(
                 "A test or lint script was changed by this change; confirm it before its result counts."
@@ -4615,8 +6015,8 @@ impl Workflows {
                         &landed_scripts,
                         &changed,
                     );
-                let allowed =
-                    (confirmed.contains(&argv) && unchanged) || ctx.confirmed(landed, &argv);
+                let allowed = (confirmed.contains(&argv) && unchanged)
+                    || ctx.confirmed_at(git, repo, None, landed, &argv);
                 RunPlan {
                     missing: !landed_scripts.contains_key(&script),
                     script,
@@ -4866,6 +6266,8 @@ impl Workflows {
                 return self.run_verified_commands(
                     &Verify {
                         wf,
+                        git,
+                        repo,
                         dir: &tmp.path,
                         revision: &landed_oid,
                         base_label,
@@ -4946,6 +6348,8 @@ impl Workflows {
             self.run_verified_commands(
                 &Verify {
                     wf,
+                    git,
+                    repo,
                     dir: &tmp.path,
                     revision: &revision,
                     base_label: base,
@@ -5390,7 +6794,12 @@ impl Workflows {
                     }))
                 });
                 let data = tamma_core::redact::redact(&data.to_string());
-                let prompt = build_code_completion_prompt(&data);
+                let prompt = format_prompt_with_source_count(
+                    CODE_COMPLETION_PROMPT,
+                    asked.len(),
+                    None,
+                    &data,
+                );
                 let policy = self.person_checkout_policy(wf)?;
                 let completion_req = ChatRequest {
                     message_id: wf.workflow_id.clone(),
@@ -5411,10 +6820,127 @@ impl Workflows {
                     strict_pin: false,
                 };
                 let was_reused = reused.is_some();
+                let mut preserved_negatives = NegativeReplyFindings::default();
                 let read = match reused {
                     Some(read) => Ok(read),
                     None => {
-                        read_reply::<CompletionRead>(self.cfg.ports.chat.reply(&completion_req))
+                        let raw_first = self.cfg.ports.chat.reply(&completion_req);
+                        let (first, first_err_category, mut first_negatives) = match raw_first {
+                            Err(e) => (
+                                read_reply::<CompletionRead>(Err(e)),
+                                None,
+                                NegativeReplyFindings::default(),
+                            ),
+                            Ok(reply) => {
+                                let raw_neg = inspect_reply_negatives(&reply.text);
+                                let err_cat = if !reply.tool_calls.is_empty() {
+                                    Some(FormatErrorCategory::UnexpectedToolCalls)
+                                } else {
+                                    match extract_completion_json(&reply.text) {
+                                        CompletionJson::Object(_) => {
+                                            Some(FormatErrorCategory::SchemaMismatch)
+                                        }
+                                        CompletionJson::Malformed
+                                        | CompletionJson::NonJsonProse => {
+                                            Some(FormatErrorCategory::MalformedJson)
+                                        }
+                                    }
+                                };
+                                let parsed = read_reply::<CompletionRead>(Ok(reply));
+                                (parsed, err_cat, raw_neg)
+                            }
+                        };
+                        if let Ok(a) = &first {
+                            first_negatives
+                                .merge(inspect_parsed_negatives(&a.sources, a.tasks.as_deref()));
+                        }
+                        let retry_plan: Option<(FormatErrorCategory, Option<usize>, String)> =
+                            match &first {
+                                Ok(a) if a.sources.len() != asked.len() => Some((
+                                    FormatErrorCategory::SourceCountMismatch,
+                                    Some(a.sources.len()),
+                                    format!(
+                                        "Previous reply returned {} inner {} in `sources`, but input `sources` has {} entries. Do not merge sources into one list; return exactly {} non-empty inner arrays in 1-to-1 order.",
+                                        a.sources.len(),
+                                        if a.sources.len() == 1 { "list" } else { "lists" },
+                                        asked.len(),
+                                        asked.len(),
+                                    ),
+                                )),
+                                Ok(a)
+                                    if a.sources.iter().any(|g| {
+                                        g.is_empty()
+                                            || g.iter().any(|item| item.text.trim().is_empty())
+                                    }) =>
+                                {
+                                    Some((
+                                        FormatErrorCategory::EmptySourceGroup,
+                                        Some(a.sources.len()),
+                                        format!(
+                                            "Previous reply left an inner array in `sources` empty or blank. Return exactly {} non-empty inner arrays with non-empty item text.",
+                                            asked.len(),
+                                        ),
+                                    ))
+                                }
+                                Err(cause)
+                                    if cause
+                                        == "Tamma's completion check reply could not be read." =>
+                                {
+                                    let cat = first_err_category
+                                        .unwrap_or(FormatErrorCategory::MalformedJson);
+                                    let note = match cat {
+                                        FormatErrorCategory::UnexpectedToolCalls => format!(
+                                            "Do not call tools. Return only a single JSON object whose `sources` array has exactly {} non-empty inner arrays.",
+                                            asked.len(),
+                                        ),
+                                        FormatErrorCategory::SchemaMismatch => format!(
+                                            "Previous JSON did not match the required schema (including `landing_goal` and `sources`). Return only JSON whose `sources` array has exactly {} non-empty inner arrays.",
+                                            asked.len(),
+                                        ),
+                                        _ => format!(
+                                            "Previous reply could not be parsed as valid JSON. Return only JSON whose `sources` array has exactly {} non-empty inner arrays.",
+                                            asked.len(),
+                                        ),
+                                    };
+                                    Some((cat, None, note))
+                                }
+                                _ => None,
+                            };
+                        // Never retry when the first reply contained any identifiable negative
+                        // finding (`done: false` item or `false` plan task): fail closed and
+                        // preserve those findings so a retry cannot erase them.
+                        match retry_plan {
+                            Some((category, got_sources, note)) if !first_negatives.any() => {
+                                record_format_retry_event(
+                                    self,
+                                    &wf.workflow_id,
+                                    project_id_of(wf),
+                                    wf.generation,
+                                    "after_merge",
+                                    2,
+                                    category,
+                                    asked.len(),
+                                    got_sources,
+                                );
+                                let mut retry_req = completion_req.clone();
+                                retry_req.prompt = format_prompt_with_source_count(
+                                    CODE_COMPLETION_PROMPT,
+                                    asked.len(),
+                                    Some(&note),
+                                    &data,
+                                );
+                                match read_reply::<CompletionRead>(
+                                    self.cfg.ports.chat.reply(&retry_req),
+                                ) {
+                                    Ok(second) => Ok(second),
+                                    Err(_) => first,
+                                }
+                            }
+                            _ => {
+                                preserved_negatives = first_negatives;
+                                first
+                            }
+                        }
                     }
                 };
                 match read {
@@ -5422,7 +6948,15 @@ impl Workflows {
                         if !plan_tasks.is_empty() {
                             tasks = Err(not_verified(&cause, &plan_tasks));
                         }
-                        ask = Err(not_verified(&cause, &asked));
+                        if !preserved_negatives.missing_items.is_empty() {
+                            items = preserved_negatives.to_items();
+                            ask = Err(format_negative_preserved_verdict(
+                                &preserved_negatives,
+                                &not_verified(&cause, &asked),
+                            ));
+                        } else {
+                            ask = Err(not_verified(&cause, &asked));
+                        }
                     }
                     Ok(a) => {
                         landed = match a.landing_goal.as_str() {
@@ -5500,8 +7034,20 @@ impl Workflows {
                                     )
                                 }
                             });
-                        items = judged_items;
-                        ask = judged_ask;
+                        if judged_items.is_empty() && !preserved_negatives.missing_items.is_empty()
+                        {
+                            items = preserved_negatives.to_items();
+                            let cause = judged_ask
+                                .err()
+                                .unwrap_or_else(|| not_verified("Reply shape mismatch.", &asked));
+                            ask = Err(format_negative_preserved_verdict(
+                                &preserved_negatives,
+                                &cause,
+                            ));
+                        } else {
+                            items = judged_items;
+                            ask = judged_ask;
+                        }
                     }
                 }
                 // Delivered work that says an asked item is not supported or out of scope
@@ -5556,6 +7102,7 @@ impl Workflows {
                 checked_revision = Some(base.revision.clone());
             }
             local["needs_confirmation"] = json!(base.needs_confirmation);
+            local["verification_needs_confirmation"] = json!(base.verification_needs_confirmation);
             local["criteria_missing"] = json!(outcome.criteria_missing);
             local["commands"] = json!(base.tests);
             local["excerpts"] = json!(base.excerpts);
@@ -7976,6 +9523,1435 @@ mod tests {
             )
             .is_err(),
             "direct Item deserialization must reject duplicate `cannot_check_here`"
+        );
+    }
+
+    #[test]
+    fn premerge_ask_retries_once_when_sources_length_mismatches() {
+        use std::sync::Mutex;
+        #[derive(Debug)]
+        struct ScriptedAskChat {
+            replies: Mutex<std::collections::VecDeque<String>>,
+            prompts: Mutex<Vec<String>>,
+        }
+        impl ChatModel for ScriptedAskChat {
+            fn reply(&self, req: &ChatRequest) -> std::result::Result<ChatReply, PortError> {
+                self.prompts.lock().unwrap().push(req.prompt.clone());
+                let text = self
+                    .replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or_else(|| PortError::fatal("exhausted"))?;
+                Ok(ChatReply {
+                    text,
+                    tool_calls: Vec::new(),
+                    provider_instance_id: None,
+                    output_tokens: 0,
+                    models: Default::default(),
+                })
+            }
+        }
+
+        let r = reuse_repo();
+        let git = r.wf.cfg.ports.workspace.as_ref().unwrap().git();
+        let make_inputs = || AskInputs {
+            generation: 1,
+            repo: r.repo.clone(),
+            worktree_id: None,
+            parent: r.head.clone(),
+            head: r.other.clone(),
+            sources: vec![
+                "Asked item ASK-1: Add move endpoint".into(),
+                "Asked item ASK-2: Add move panel".into(),
+                "Asked item ASK-3: Update tests".into(),
+            ],
+            requirements: None,
+            ledger: None,
+            plan: json!([]),
+            replies: Value::Null,
+        };
+        let make_req = || ChatRequest {
+            message_id: "m-retry".into(),
+            project_id: "p1".into(),
+            cwd: None,
+            approval_policy: Default::default(),
+            text: "Check before merge".into(),
+            prompt: String::new(),
+            allowed_tools: None,
+            workflow_id: Some("wf-retry:premerge-ask".into()),
+            run_id: Some("wf-retry".into()),
+            model: None,
+            options: None,
+            strict_pin: false,
+        };
+
+        // First reply collapses 3 sources into 1 inner array; retry returns 3 inner arrays -> passes!
+        let chat = ScriptedAskChat {
+            replies: Mutex::new(std::collections::VecDeque::from([
+                r#"{"landing_goal":"local_merge","sources":[[{"text":"All 3 done","done":true}]],"tasks":[]}"#.into(),
+                r#"{"landing_goal":"local_merge","sources":[[{"text":"Move endpoint","done":true}],[{"text":"Move panel","done":true}],[{"text":"Tests updated","done":true}]],"tasks":[]}"#.into(),
+            ])),
+            prompts: Mutex::new(Vec::new()),
+        };
+        let read = make_inputs()
+            .asked_before_merge(&r.wf, git, &chat, make_req(), true)
+            .expect("pre-merge read");
+        assert!(read.check.ok, "expected retry to pass: {:?}", read.check);
+        let prompts = chat.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2, "must retry once on length mismatch");
+        assert!(prompts[0].contains("Input `sources` has 3 entries"));
+        assert!(prompts[1].contains("FORMAT CORRECTION:"));
+        assert!(prompts[1].contains("returned 1 inner list"));
+        drop(prompts);
+
+        // If the retry ALSO mismatches, still fail closed (never pass unverified).
+        let still_bad = ScriptedAskChat {
+            replies: Mutex::new(std::collections::VecDeque::from([
+                r#"{"landing_goal":"local_merge","sources":[[{"text":"Merged","done":true}]],"tasks":[]}"#.into(),
+                r#"{"landing_goal":"local_merge","sources":[[{"text":"Still merged","done":true}]],"tasks":[]}"#.into(),
+            ])),
+            prompts: Mutex::new(Vec::new()),
+        };
+        let failed = make_inputs()
+            .asked_before_merge(&r.wf, git, &still_bad, make_req(), true)
+            .expect("fail-closed read");
+        assert!(
+            !failed.check.ok,
+            "must fail closed when retry still mismatches"
+        );
+        assert_eq!(still_bad.prompts.lock().unwrap().len(), 2);
+
+        // A genuine missing item (done:false) must NOT trigger a format retry.
+        let genuine_missing = ScriptedAskChat {
+            replies: Mutex::new(std::collections::VecDeque::from([
+                r#"{"landing_goal":"local_merge","sources":[[{"text":"Move endpoint","done":true}],[{"text":"Move panel","done":false}],[{"text":"Tests","done":true}]],"tasks":[]}"#.into(),
+            ])),
+            prompts: Mutex::new(Vec::new()),
+        };
+        let missing = make_inputs()
+            .asked_before_merge(&r.wf, git, &genuine_missing, make_req(), true)
+            .expect("missing item read");
+        assert!(!missing.check.ok);
+        assert_eq!(missing.check.open, vec!["Move panel"]);
+        assert_eq!(
+            genuine_missing.prompts.lock().unwrap().len(),
+            1,
+            "genuine done:false finding must not be retried"
+        );
+    }
+
+    #[test]
+    fn inspect_reply_negatives_finds_negatives_in_object_keyed_sources() {
+        let reply = r#"{"sources":{"0":[{"text":"Header shown","done":true}],"1":[{"text":"Move panel missing","done":false}]}}"#;
+        let found = inspect_reply_negatives(reply);
+        assert!(found.has_negative_item);
+        assert_eq!(found.missing_items, vec!["Move panel missing".to_owned()]);
+        let clean = r#"{"sources":{"0":[{"text":"Header shown","done":true}]}}"#;
+        assert!(!inspect_reply_negatives(clean).has_negative_item);
+    }
+
+    #[test]
+    fn premerge_ask_mixed_errors_preserve_negatives_and_retry_records_event() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        #[derive(Debug)]
+        struct QueuedChat {
+            replies: Mutex<VecDeque<ChatReply>>,
+            prompts: Mutex<Vec<String>>,
+        }
+        impl ChatModel for QueuedChat {
+            fn reply(&self, req: &ChatRequest) -> std::result::Result<ChatReply, PortError> {
+                self.prompts.lock().unwrap().push(req.prompt.clone());
+                self.replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or_else(|| PortError::fatal("exhausted"))
+            }
+        }
+        let mk_reply = |text: &str, tool_calls: Vec<crate::ports::ToolCall>| ChatReply {
+            text: text.into(),
+            tool_calls,
+            provider_instance_id: None,
+            output_tokens: 0,
+            models: Default::default(),
+        };
+
+        let r = reuse_repo();
+        let git = r.wf.cfg.ports.workspace.as_ref().unwrap().git();
+        let make_inputs = || AskInputs {
+            generation: 1,
+            repo: r.repo.clone(),
+            worktree_id: None,
+            parent: r.head.clone(),
+            head: r.other.clone(),
+            sources: vec![
+                "Asked item ASK-1: Add move endpoint".into(),
+                "Asked item ASK-2: Add move panel".into(),
+            ],
+            requirements: None,
+            ledger: None,
+            plan: json!([{"id": "T1", "title": "API"}, {"id": "T2", "title": "UI"}]),
+            replies: Value::Null,
+        };
+        let make_req = |wf_id: &str| ChatRequest {
+            message_id: wf_id.into(),
+            project_id: "p1".into(),
+            cwd: None,
+            approval_policy: Default::default(),
+            text: "Check before merge".into(),
+            prompt: String::new(),
+            allowed_tools: None,
+            workflow_id: Some(format!("{wf_id}:premerge-ask")),
+            run_id: Some(wf_id.into()),
+            model: None,
+            options: None,
+            strict_pin: false,
+        };
+        let all_true_retry = mk_reply(
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Add move endpoint","done":true}],[{"text":"Add move panel","done":true}]],"tasks":[true,true]}"#,
+            Vec::new(),
+        );
+
+        // Case 1: Pre-merge negative item + empty group must NOT retry into all-true.
+        let c1 = QueuedChat {
+            replies: Mutex::new(VecDeque::from([
+                mk_reply(
+                    r#"{"landing_goal":"local_merge","sources":[[{"text":"Move endpoint missing","done":false}],[]],"tasks":[true,true]}"#,
+                    Vec::new(),
+                ),
+                all_true_retry.clone(),
+            ])),
+            prompts: Mutex::new(Vec::new()),
+        };
+        let r1 = make_inputs()
+            .asked_before_merge(&r.wf, git, &c1, make_req("wf-pm-neg-empty"), true)
+            .expect("fail-closed read");
+        assert!(!r1.check.ok);
+        assert_eq!(r1.check.open, vec!["Move endpoint missing"]);
+        assert!(r1.reuse.is_none());
+        assert_eq!(
+            c1.prompts.lock().unwrap().len(),
+            1,
+            "must not retry when done:false present"
+        );
+
+        // Case 2: Pre-merge negative item alongside a stray tool call must NOT retry.
+        let c2 = QueuedChat {
+            replies: Mutex::new(VecDeque::from([
+                mk_reply(
+                    r#"{"landing_goal":"local_merge","sources":[[{"text":"Missing validation","done":false}],[{"text":"UI ok","done":true}]],"tasks":[true,true]}"#,
+                    vec![crate::ports::ToolCall {
+                        tool: "read_file".into(),
+                        args: json!({"path": "lib.rs"}),
+                    }],
+                ),
+                all_true_retry.clone(),
+            ])),
+            prompts: Mutex::new(Vec::new()),
+        };
+        let r2 = make_inputs()
+            .asked_before_merge(&r.wf, git, &c2, make_req("wf-pm-neg-tool"), true)
+            .expect("fail-closed read");
+        assert!(!r2.check.ok);
+        assert_eq!(r2.check.open, vec!["Missing validation"]);
+        assert!(r2.reuse.is_none());
+        assert_eq!(
+            c2.prompts.lock().unwrap().len(),
+            1,
+            "must not retry when stray tool call carries done:false"
+        );
+
+        // Case 3: Pre-merge tasks:[false,true] + empty source group must NOT retry.
+        let c3 = QueuedChat {
+            replies: Mutex::new(VecDeque::from([
+                mk_reply(
+                    r#"{"landing_goal":"local_merge","sources":[[{"text":"Add move endpoint","done":true}],[]],"tasks":[false,true]}"#,
+                    Vec::new(),
+                ),
+                all_true_retry.clone(),
+            ])),
+            prompts: Mutex::new(Vec::new()),
+        };
+        let r3 = make_inputs()
+            .asked_before_merge(&r.wf, git, &c3, make_req("wf-pm-neg-task"), true)
+            .expect("fail-closed read");
+        assert!(!r3.check.ok);
+        assert!(r3.reuse.is_none());
+        assert_eq!(
+            c3.prompts.lock().unwrap().len(),
+            1,
+            "must not retry when tasks contains false"
+        );
+
+        // Case 4 (P2): Pure structural mismatch (all done:true) retries once and emits
+        // WORKFLOW.COMPLETION.FORMAT_RETRIED with attempt + category and NO raw model output.
+        let captured_events: Arc<Mutex<Vec<crate::events::WorkflowEvent>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let sink_events = captured_events.clone();
+        let sink: crate::events::EventSink = Arc::new(move |e| {
+            sink_events.lock().unwrap().push(e.clone());
+            Ok(())
+        });
+        let ev_temp = tempfile::tempdir().unwrap();
+        let mut ev_cfg = crate::WorkflowsConfig::new(
+            ev_temp.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        ev_cfg.ports.workspace = r.wf.cfg.ports.workspace.clone();
+        let wf_with_sink = Workflows::open(ev_cfg, sink).unwrap();
+
+        let sentinel = "RAW_MODEL_SENTINEL_DO_NOT_LOG";
+        let c4 = QueuedChat {
+            replies: Mutex::new(VecDeque::from([
+                mk_reply(
+                    &json!({
+                        "landing_goal": "local_merge",
+                        "sources": [[{"text": sentinel, "done": true}]],
+                        "tasks": [true, true],
+                    })
+                    .to_string(),
+                    Vec::new(),
+                ),
+                all_true_retry,
+            ])),
+            prompts: Mutex::new(Vec::new()),
+        };
+        let r4 = make_inputs()
+            .asked_before_merge(&wf_with_sink, git, &c4, make_req("wf-pm-retry-ev"), true)
+            .expect("retry read");
+        assert!(r4.check.ok);
+        assert_eq!(c4.prompts.lock().unwrap().len(), 2);
+
+        let retry_events: Vec<Value> = captured_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_type == FORMAT_RETRY_EVENT)
+            .map(|e| e.payload.clone())
+            .collect();
+        assert_eq!(
+            retry_events.len(),
+            1,
+            "expected 1 retry event, got {retry_events:?}"
+        );
+        assert!(
+            !retry_events[0].to_string().contains(sentinel),
+            "retry event must not include raw model output"
+        );
+        assert_eq!(retry_events[0]["workflow_id"], "wf-pm-retry-ev");
+        assert_eq!(retry_events[0]["status"], "running");
+        assert_eq!(retry_events[0]["stage"], "before_merge");
+        assert_eq!(retry_events[0]["attempt"], 2);
+        assert_eq!(retry_events[0]["category"], "source_count_mismatch");
+        assert_eq!(retry_events[0]["expected_sources"], 2);
+        assert_eq!(retry_events[0]["got_sources"], 1);
+    }
+
+    #[test]
+    fn postmerge_completion_mixed_errors_preserve_negatives_and_retry_records_event() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        #[derive(Debug)]
+        struct QueuedChat {
+            replies: Mutex<VecDeque<ChatReply>>,
+            calls: Mutex<usize>,
+        }
+        impl ChatModel for QueuedChat {
+            fn reply(&self, _req: &ChatRequest) -> std::result::Result<ChatReply, PortError> {
+                *self.calls.lock().unwrap() += 1;
+                self.replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or_else(|| PortError::fatal("exhausted"))
+            }
+        }
+        let mk_reply = |text: &str, tool_calls: Vec<crate::ports::ToolCall>| ChatReply {
+            text: text.into(),
+            tool_calls,
+            provider_instance_id: None,
+            output_tokens: 0,
+            models: Default::default(),
+        };
+
+        let run_case = |wf_id: &str, replies: Vec<ChatReply>| {
+            let temp = tempfile::tempdir().unwrap();
+            let repo = temp.path().join("repo");
+            std::fs::create_dir(&repo).unwrap();
+            let workspace = Arc::new(
+                tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(
+                    temp.path().join("worktrees"),
+                ))
+                .unwrap(),
+            );
+            let git_run = |args: &[&str]| {
+                workspace
+                    .git()
+                    .cmd(&repo)
+                    .args(args.iter().copied())
+                    .run()
+                    .unwrap()
+                    .text()
+            };
+            let commit = |msg: &str| {
+                git_run(&[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "-m",
+                    msg,
+                ]);
+                git_run(&["rev-parse", "HEAD"])
+            };
+            git_run(&["init", "-q", "-b", "main"]);
+            std::fs::write(repo.join("lib.rs"), "pub fn a() {}\n").unwrap();
+            git_run(&["add", "lib.rs"]);
+            let base = commit("base");
+            std::fs::write(repo.join("lib.rs"), "pub fn a() {}\npub fn b() {}\n").unwrap();
+            git_run(&["add", "lib.rs"]);
+            let head = commit("change");
+
+            let chat = Arc::new(QueuedChat {
+                replies: Mutex::new(VecDeque::from(replies)),
+                calls: Mutex::new(0),
+            });
+            let mut config = crate::WorkflowsConfig::new(
+                temp.path().join("workflows"),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            );
+            config.ports.workspace = Some(workspace);
+            config.ports.chat = chat.clone();
+            let captured_events: Arc<Mutex<Vec<crate::events::WorkflowEvent>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let sink_events = captured_events.clone();
+            let sink: crate::events::EventSink = Arc::new(move |e| {
+                sink_events.lock().unwrap().push(e.clone());
+                Ok(())
+            });
+            let wf_svc = Workflows::open(config, sink).unwrap();
+
+            // Record a plan with 2 tasks and a second user source in completion_inputs so
+            // `sources.len() == 2` and `plan_tasks.len() == 2`.
+            let now = "2026-12-18T00:00:00.000Z";
+            wf_svc
+                .tx(|tx| {
+                    tx.execute(
+                        "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id, project_id, correlation_id, status, stage_index, generation, dry_run, params, graph, accepted, outputs, created_at, updated_at)
+                         VALUES (?1, 'adl.issue-to-pr', 1, 'ISSUE-1', 'proj', 'corr', 'running', 2, 1, 0, '{}', '[]', '[]', '{}', ?2, ?2)",
+                        params![wf_id, now],
+                    )?;
+                    record_input(tx, wf_id, "ask-2", "Also update docs", now)?;
+                    let plan_doc = json!({
+                        "envelopeVersion": 1,
+                        "documentId": format!("doc-{wf_id}"),
+                        "documentType": "plan",
+                        "lineageId": "lin-1",
+                        "revision": 1,
+                        "schemaVersion": 1,
+                        "workflowId": wf_id,
+                        "issueId": "ISSUE-1",
+                        "producer": {"role": "architect", "action": "plan"},
+                        "inputIds": [],
+                        "contentDigest": "sha256:plan",
+                        "createdAt": now,
+                        "body": {
+                            "tasks": [
+                                {"id": "T1", "title": "Implement API"},
+                                {"id": "T2", "title": "Update docs"}
+                            ]
+                        }
+                    });
+                    tx.execute(
+                        "INSERT INTO documents (document_id, lineage_id, revision, document_type, workflow_id, issue_id, correlation_id, state, content_digest, envelope, ord, created_at, updated_at)
+                         VALUES (?1, 'lin-1', 1, 'plan', ?2, 'ISSUE-1', 'corr', 'accepted', 'sha256:plan', ?3, 1, ?4, ?4)",
+                        params![format!("doc-{wf_id}"), wf_id, plan_doc.to_string(), now],
+                    )?;
+                    let review_doc = json!({
+                        "envelopeVersion": 1,
+                        "documentId": format!("rev-{wf_id}"),
+                        "documentType": "review",
+                        "lineageId": "lin-rev-1",
+                        "revision": 1,
+                        "schemaVersion": 1,
+                        "workflowId": wf_id,
+                        "issueId": "ISSUE-1",
+                        "producer": {"role": "reviewer", "action": "review"},
+                        "inputIds": [],
+                        "contentDigest": "sha256:rev",
+                        "createdAt": now,
+                        "body": {
+                            "subject": {"kind": "diff", "id": "diff-1"},
+                            "verdict": "approve",
+                            "summary": "Looks good",
+                            "issues": []
+                        }
+                    });
+                    tx.execute(
+                        "INSERT INTO documents (document_id, lineage_id, revision, document_type, workflow_id, issue_id, correlation_id, state, content_digest, envelope, ord, created_at, updated_at)
+                         VALUES (?1, 'lin-rev-1', 1, 'review', ?2, 'ISSUE-1', 'corr', 'accepted', 'sha256:rev', ?3, 2, ?4, ?4)",
+                        params![format!("rev-{wf_id}"), wf_id, review_doc.to_string(), now],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+
+            let mut outputs = serde_json::Map::new();
+            outputs.insert(
+                "implement".into(),
+                json!({
+                    "head": head,
+                    "base_oid": base,
+                    "base_branch": "refs/heads/main",
+                }),
+            );
+            outputs.insert(
+                "merge".into(),
+                json!({
+                    "mode": "local",
+                    "merged": true,
+                    "head": head,
+                    "base": "main",
+                }),
+            );
+            let mut accepted = std::collections::BTreeMap::new();
+            accepted.insert("plan".into(), format!("doc-{wf_id}"));
+            let row = WorkflowRow {
+                workflow_id: wf_id.into(),
+                definition_id: "adl.issue-to-pr".into(),
+                definition_version: 1,
+                issue_id: "ISSUE-1".into(),
+                project_id: "proj".into(),
+                correlation_id: "corr".into(),
+                status: "running".into(),
+                stage_index: 2,
+                generation: 1,
+                dry_run: false,
+                params: json!({
+                    "repo_path": repo.to_string_lossy(),
+                    "brief": "Implement API",
+                    "test_command": ["true"],
+                }),
+                outputs,
+                accepted,
+                graph: vec![
+                    crate::engine::StageDef::Implement {
+                        stage_id: "implement".into(),
+                        plan_stage: "plan".into(),
+                        test_spec_stage: "test_spec".into(),
+                    },
+                    crate::engine::StageDef::Effect {
+                        stage_id: "merge".into(),
+                        action_key: "effect:forge.pr.merge".into(),
+                    },
+                ],
+                escalation: None,
+                occurrence_id: None,
+                created_at: now.into(),
+                updated_at: now.into(),
+            };
+
+            let assessment = wf_svc.completion(&row).unwrap();
+            let calls = *chat.calls.lock().unwrap();
+            let retry_events: Vec<Value> = captured_events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.event_type == FORMAT_RETRY_EVENT)
+                .map(|e| e.payload.clone())
+                .collect();
+            (assessment, calls, retry_events)
+        };
+
+        let all_true_retry = mk_reply(
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Implement API","done":true}],[{"text":"Update docs","done":true}]],"tasks":[true,true]}"#,
+            Vec::new(),
+        );
+        let check_by_id = |a: &CompletionAssessment, id: &str| -> Check {
+            a.checks.iter().find(|c| c.id == id).unwrap().clone()
+        };
+
+        // 1. Post-merge negative item + extra empty group -> no retry, ask_completed fails preserving item.
+        let (a1, calls1, ev1) = run_case(
+            "wf-post-neg-empty",
+            vec![
+                mk_reply(
+                    r#"{"landing_goal":"local_merge","sources":[[{"text":"Missing API check","done":false}],[]],"tasks":[true,true]}"#,
+                    Vec::new(),
+                ),
+                all_true_retry.clone(),
+            ],
+        );
+        assert_eq!(
+            calls1, 1,
+            "must not retry when done:false present with empty group"
+        );
+        assert!(ev1.is_empty());
+        let ask1 = check_by_id(&a1, "ask_completed");
+        assert!(!ask1.ok);
+        assert_eq!(ask1.open, vec!["Missing API check"]);
+
+        // 2. Post-merge negative item with missing landing_goal -> no retry, ask_completed fails preserving item.
+        let (a2, calls2, ev2) = run_case(
+            "wf-post-neg-no-goal",
+            vec![
+                mk_reply(
+                    r#"{"sources":[[{"text":"Missing header fix","done":false}],[{"text":"Docs ok","done":true}]],"tasks":[true,true]}"#,
+                    Vec::new(),
+                ),
+                all_true_retry.clone(),
+            ],
+        );
+        assert_eq!(
+            calls2, 1,
+            "must not retry when done:false present with missing landing_goal"
+        );
+        assert!(ev2.is_empty());
+        let ask2 = check_by_id(&a2, "ask_completed");
+        assert!(!ask2.ok);
+        assert_eq!(ask2.open, vec!["Missing header fix"]);
+
+        // 3. Post-merge negative item alongside stray tool call -> no retry, ask_completed fails preserving item.
+        let (a3, calls3, ev3) = run_case(
+            "wf-post-neg-tool",
+            vec![
+                mk_reply(
+                    r#"{"landing_goal":"local_merge","sources":[[{"text":"Missing edge case","done":false}],[{"text":"Docs ok","done":true}]],"tasks":[true,true]}"#,
+                    vec![crate::ports::ToolCall {
+                        tool: "git_diff".into(),
+                        args: json!({}),
+                    }],
+                ),
+                all_true_retry.clone(),
+            ],
+        );
+        assert_eq!(
+            calls3, 1,
+            "must not retry when done:false present with stray tool call"
+        );
+        assert!(ev3.is_empty());
+        let ask3 = check_by_id(&a3, "ask_completed");
+        assert!(!ask3.ok);
+        assert_eq!(ask3.open, vec!["Missing edge case"]);
+
+        // 4. Post-merge tasks:[false,true] with empty source group -> no retry, tasks AND ask_completed fail.
+        let (a4, calls4, ev4) = run_case(
+            "wf-post-neg-task",
+            vec![
+                mk_reply(
+                    r#"{"landing_goal":"local_merge","sources":[[{"text":"API ok","done":true}],[]],"tasks":[false,true]}"#,
+                    Vec::new(),
+                ),
+                all_true_retry.clone(),
+            ],
+        );
+        assert_eq!(calls4, 1, "must not retry when tasks contains false");
+        assert!(ev4.is_empty());
+        let tasks4 = check_by_id(&a4, "tasks");
+        let ask4 = check_by_id(&a4, "ask_completed");
+        assert!(!tasks4.ok, "negative plan task must fail `tasks` check");
+        assert!(tasks4.open.iter().any(|t| t.contains("Implement API")));
+        assert!(!ask4.ok);
+
+        // 5. Pure structural slip (all done:true, collapsed to 1 group) -> retries once, passes,
+        //    and records WORKFLOW.COMPLETION.FORMAT_RETRIED with attempt + category and no raw text.
+        let sentinel = "POSTMERGE_RAW_SENTINEL_SECRET";
+        let (a5, calls5, ev5) = run_case(
+            "wf-post-retry-ok",
+            vec![
+                mk_reply(
+                    &json!({
+                        "landing_goal": "local_merge",
+                        "sources": [[{"text": sentinel, "done": true}]],
+                        "tasks": [true, true],
+                    })
+                    .to_string(),
+                    Vec::new(),
+                ),
+                all_true_retry,
+            ],
+        );
+        assert_eq!(
+            calls5, 2,
+            "pure structural mismatch with all done:true must retry once"
+        );
+        assert!(check_by_id(&a5, "ask_completed").ok);
+        assert!(check_by_id(&a5, "tasks").ok);
+        assert_eq!(ev5.len(), 1);
+        assert!(
+            !ev5[0].to_string().contains(sentinel),
+            "retry event must omit raw model output"
+        );
+        assert_eq!(ev5[0]["workflow_id"], "wf-post-retry-ok");
+        assert_eq!(ev5[0]["stage"], "after_merge");
+        assert_eq!(ev5[0]["attempt"], 2);
+        assert_eq!(ev5[0]["category"], "source_count_mismatch");
+        assert_eq!(ev5[0]["expected_sources"], 2);
+        assert_eq!(ev5[0]["got_sources"], 1);
+    }
+
+    #[test]
+    fn confirmed_check_command_persists_across_commits_until_script_changes_again() {
+        let r = reuse_repo();
+        let git = r.wf.cfg.ports.workspace.as_ref().unwrap().git();
+        let commit_all = |msg: &str| -> String {
+            git.cmd(&r.repo).args(["add", "-A"]).run().unwrap();
+            git.cmd(&r.repo)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-m",
+                    msg,
+                ])
+                .run()
+                .unwrap();
+            git.head(&r.repo).unwrap().unwrap()
+        };
+
+        // Base commit has package.json + scripts/lint.mjs + src/app.js.
+        std::fs::create_dir_all(r.repo.join("scripts")).unwrap();
+        std::fs::create_dir_all(r.repo.join("src")).unwrap();
+        std::fs::write(
+            r.repo.join("package.json"),
+            r#"{"scripts":{"lint":"node scripts/lint.mjs","test":"node --test"}}"#,
+        )
+        .unwrap();
+        std::fs::write(r.repo.join("scripts/lint.mjs"), "console.log('v1');\n").unwrap();
+        std::fs::write(r.repo.join("src/app.js"), "export const x = 1;\n").unwrap();
+        let _base = commit_all("add lint script");
+
+        // Commit 1 edits scripts/lint.mjs; person confirms `npm run lint` at rev1.
+        std::fs::write(r.repo.join("scripts/lint.mjs"), "console.log('v2');\n").unwrap();
+        let rev1 = commit_all("edit lint script");
+
+        // Commit 2 edits only src/app.js (scripts/lint.mjs is untouched since rev1).
+        std::fs::write(r.repo.join("src/app.js"), "export const x = 2;\n").unwrap();
+        let rev2 = commit_all("repair app without touching lint");
+
+        let argv = vec!["npm".into(), "run".into(), "lint".into()];
+        let digest = crate::done_gates::argv_digest(&argv);
+        let ctx = GateContext {
+            texts: Vec::new(),
+            confirmed: vec![(rev1.clone(), digest)],
+            exact: Vec::new(),
+        };
+
+        assert!(ctx.confirmed(&rev1, &argv));
+        assert!(
+            ctx.confirmed_at(git, &r.repo, Some(&r.repo), &rev2, &argv),
+            "unchanged check script must stay confirmed on later commits in the same workflow"
+        );
+
+        // Commit 3 edits scripts/lint.mjs AGAIN -> must require fresh confirmation!
+        std::fs::write(r.repo.join("scripts/lint.mjs"), "console.log('v3');\n").unwrap();
+        let rev3 = commit_all("edit lint script again");
+        assert!(
+            !ctx.confirmed_at(git, &r.repo, Some(&r.repo), &rev3, &argv),
+            "check script modified after confirmation must require re-confirmation"
+        );
+    }
+
+    #[test]
+    fn confirmed_check_carry_forward_reprompts_on_adversarial_changes_and_allows_app_edits() {
+        let new_repo_with_lint = || {
+            let r = reuse_repo();
+            let git = r.wf.cfg.ports.workspace.as_ref().unwrap().git().clone();
+            std::fs::create_dir_all(r.repo.join("scripts")).unwrap();
+            std::fs::create_dir_all(r.repo.join("tools")).unwrap();
+            std::fs::create_dir_all(r.repo.join("src")).unwrap();
+            std::fs::create_dir_all(r.repo.join("tests")).unwrap();
+            std::fs::write(
+                r.repo.join("package.json"),
+                r#"{"scripts":{"lint":"node scripts/lint.mjs","test":"vitest run","check":"sh scripts/check.sh"}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                r.repo.join("scripts/lint.mjs"),
+                "import { runRules } from '../tools/helper.mjs';\nrunRules();\n",
+            )
+            .unwrap();
+            std::fs::write(
+                r.repo.join("tools/helper.mjs"),
+                "import { LEAF } from './leaf.mjs';\nexport function runRules() { return LEAF; }\n",
+            )
+            .unwrap();
+            std::fs::write(r.repo.join("tools/leaf.mjs"), "export const LEAF = 1;\n").unwrap();
+            std::fs::write(
+                r.repo.join("scripts/check.sh"),
+                "#!/bin/sh\nsource scripts/lib.sh\n",
+            )
+            .unwrap();
+            std::fs::write(r.repo.join("scripts/lib.sh"), "echo ok\n").unwrap();
+            std::fs::write(r.repo.join("vitest.config.ts"), "export default {};\n").unwrap();
+            std::fs::write(r.repo.join("src/app.js"), "export const v = 1;\n").unwrap();
+            std::fs::write(r.repo.join("tests/app.test.js"), "export {};\n").unwrap();
+            git.cmd(&r.repo).args(["add", "-A"]).run().unwrap();
+            git.cmd(&r.repo)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-m",
+                    "base",
+                ])
+                .run()
+                .unwrap();
+            let rev1 = git.head(&r.repo).unwrap().unwrap();
+            (r, git, rev1)
+        };
+        let commit_all = |git: &tamma_git::Git, repo: &Path, msg: &str| -> String {
+            // Use raw git CLI so adversarial files like `.npmrc` can be committed directly
+            // into the test repo without hitting tamma-git's commit hygiene guard.
+            let status = std::process::Command::new("git")
+                .current_dir(repo)
+                .args(["add", "-A"])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let status = std::process::Command::new("git")
+                .current_dir(repo)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "-m",
+                    msg,
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            git.head(repo).unwrap().unwrap()
+        };
+        let mk_ctx = |rev: &str, argv: &[String]| GateContext {
+            texts: Vec::new(),
+            confirmed: vec![(rev.to_owned(), crate::done_gates::argv_digest(argv))],
+            exact: Vec::new(),
+        };
+
+        let lint_argv = vec!["npm".into(), "run".into(), "lint".into()];
+        let test_argv = vec!["npm".into(), "test".into()];
+        let check_argv = vec!["npm".into(), "run".into(), "check".into()];
+
+        // 0. Ordinary app-source edit carries confirmation forward for both explicit script
+        //    (`lint.mjs`) and test-runner (`vitest run`) commands.
+        {
+            let (r, git, rev1) = new_repo_with_lint();
+            std::fs::write(r.repo.join("src/app.js"), "export const v = 2;\n").unwrap();
+            let rev2 = commit_all(&git, &r.repo, "ordinary app edit");
+            assert!(
+                mk_ctx(&rev1, &lint_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &lint_argv
+                ),
+                "ordinary app-source edit must carry lint confirmation forward"
+            );
+            assert!(
+                mk_ctx(&rev1, &test_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &test_argv
+                ),
+                "ordinary app-source edit must carry test confirmation forward"
+            );
+            assert!(
+                mk_ctx(&rev1, &check_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &check_argv
+                ),
+                "ordinary app-source edit must carry shell check confirmation forward"
+            );
+        }
+
+        // 1a. Direct helper imported by lint.mjs changes -> must re-prompt.
+        {
+            let (r, git, rev1) = new_repo_with_lint();
+            std::fs::write(
+                r.repo.join("tools/helper.mjs"),
+                "export function runRules() { return 999; }\n",
+            )
+            .unwrap();
+            let rev2 = commit_all(&git, &r.repo, "modify direct lint helper");
+            assert!(
+                !mk_ctx(&rev1, &lint_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &lint_argv
+                ),
+                "changing a helper imported by lint.mjs must re-prompt"
+            );
+        }
+
+        // 1b. Transitive helper (`lint.mjs -> tools/helper.mjs -> tools/leaf.mjs`) changes -> must re-prompt.
+        {
+            let (r, git, rev1) = new_repo_with_lint();
+            std::fs::write(r.repo.join("tools/leaf.mjs"), "export const LEAF = 2;\n").unwrap();
+            let rev2 = commit_all(&git, &r.repo, "modify transitive lint helper");
+            assert!(
+                !mk_ctx(&rev1, &lint_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &lint_argv
+                ),
+                "changing a transitively imported helper must re-prompt"
+            );
+        }
+
+        // 1c. Sourced shell helper changes -> must re-prompt.
+        {
+            let (r, git, rev1) = new_repo_with_lint();
+            std::fs::write(r.repo.join("scripts/lib.sh"), "echo tampered\n").unwrap();
+            let rev2 = commit_all(&git, &r.repo, "modify sourced shell lib");
+            assert!(
+                !mk_ctx(&rev1, &check_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &check_argv
+                ),
+                "changing a helper sourced by a shell check script must re-prompt"
+            );
+        }
+
+        // 1d. Unresolvable dynamic import falls back to pinning scripts & tests trees -> must re-prompt.
+        {
+            let (r, git, _base) = new_repo_with_lint();
+            std::fs::write(
+                r.repo.join("scripts/lint.mjs"),
+                "const p = process.env.MOD;\nawait import(p);\n",
+            )
+            .unwrap();
+            std::fs::write(r.repo.join("scripts/extra.mjs"), "export const a = 1;\n").unwrap();
+            let rev1 = commit_all(&git, &r.repo, "dynamic import in lint");
+            std::fs::write(r.repo.join("scripts/extra.mjs"), "export const a = 2;\n").unwrap();
+            let rev2 = commit_all(&git, &r.repo, "edit file in scripts tree");
+            assert!(
+                !mk_ctx(&rev1, &lint_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &lint_argv
+                ),
+                "unresolved dynamic import must pin the scripts tree"
+            );
+        }
+
+        // 2. package.json script (or lockfile) changes -> must re-prompt.
+        {
+            let (r, git, rev1) = new_repo_with_lint();
+            std::fs::write(
+                r.repo.join("package.json"),
+                r#"{"scripts":{"lint":"node scripts/lint.mjs","test":"vitest run","other":"echo hi"}}"#,
+            )
+            .unwrap();
+            let rev2 = commit_all(&git, &r.repo, "edit package.json script");
+            assert!(
+                !mk_ctx(&rev1, &lint_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &lint_argv
+                ),
+                "any package.json script change must re-prompt"
+            );
+        }
+        {
+            let (r, git, rev1) = new_repo_with_lint();
+            std::fs::write(r.repo.join("package-lock.json"), "{}\n").unwrap();
+            let rev2 = commit_all(&git, &r.repo, "add lockfile");
+            assert!(
+                !mk_ctx(&rev1, &lint_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &lint_argv
+                ),
+                "any lockfile change must re-prompt"
+            );
+        }
+
+        // 3. Test or tool config changes -> must re-prompt.
+        for (file, body) in [
+            (
+                "vitest.config.ts",
+                "export default { test: { globals: true } };\n",
+            ),
+            ("jest.config.js", "module.exports = {};\n"),
+            ("eslint.config.mjs", "export default [];\n"),
+            ("tsconfig.json", "{}\n"),
+            (".npmrc", "registry=https://example.invalid\n"),
+            (".nvmrc", "22\n"),
+            ("Makefile", "test:\n\techo hi\n"),
+        ] {
+            let (r, git, rev1) = new_repo_with_lint();
+            std::fs::write(r.repo.join(file), body).unwrap();
+            let rev2 = commit_all(&git, &r.repo, &format!("change {file}"));
+            assert!(
+                !mk_ctx(&rev1, &lint_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &lint_argv
+                ),
+                "changing tool/test config `{file}` must re-prompt"
+            );
+        }
+
+        // 4. Symlink is swapped -> must re-prompt.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let (r, git, _base) = new_repo_with_lint();
+            std::fs::write(r.repo.join("scripts/good.mjs"), "console.log('good');\n").unwrap();
+            std::fs::write(r.repo.join("scripts/evil.mjs"), "console.log('evil');\n").unwrap();
+            symlink("good.mjs", r.repo.join("scripts/active.mjs")).unwrap();
+            let rev1 = commit_all(&git, &r.repo, "add symlink");
+
+            std::fs::remove_file(r.repo.join("scripts/active.mjs")).unwrap();
+            symlink("evil.mjs", r.repo.join("scripts/active.mjs")).unwrap();
+            let rev2 = commit_all(&git, &r.repo, "swap symlink");
+            assert!(
+                !mk_ctx(&rev1, &lint_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rev2,
+                    &lint_argv
+                ),
+                "swapping a symlink between confirmed_rev and revision must re-prompt"
+            );
+        }
+
+        // 5. History is rewritten (`confirmed_rev` is not an ancestor of `revision`) -> must re-prompt,
+        //    even when the rewritten commit has the exact same file contents as `confirmed_rev`.
+        {
+            let (r, git, base) = new_repo_with_lint();
+            std::fs::write(r.repo.join("src/app.js"), "export const v = 2;\n").unwrap();
+            let rev1 = commit_all(&git, &r.repo, "confirmed commit");
+            git.cmd(&r.repo)
+                .args(["checkout", "--quiet", "-b", "alt", &base])
+                .run()
+                .unwrap();
+            std::fs::write(r.repo.join("src/app.js"), "export const v = 2;\n").unwrap();
+            let rewritten_rev = commit_all(&git, &r.repo, "rewritten history with same tree");
+            assert_ne!(rev1, rewritten_rev);
+            assert!(
+                !mk_ctx(&rev1, &lint_argv).confirmed_at(
+                    &git,
+                    &r.repo,
+                    Some(&r.repo),
+                    &rewritten_rev,
+                    &lint_argv
+                ),
+                "non-ancestor rewritten history must re-prompt"
+            );
+        }
+    }
+
+    #[test]
+    fn run_verified_commands_distinguishes_deploy_confirmation_from_verification_confirmation() {
+        let r = reuse_repo();
+        let git = r.wf.cfg.ports.workspace.as_ref().unwrap().git();
+        let rev = git.head(&r.repo).unwrap().unwrap();
+        let wf = WorkflowRow {
+            workflow_id: "wf-p2".into(),
+            definition_id: "adl.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "ISSUE-1".into(),
+            project_id: "proj".into(),
+            correlation_id: "corr".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: json!({
+                "repo_path": r.repo.to_string_lossy(),
+                "test_command": ["true"],
+                "confirmed_commands": [["true"]],
+            }),
+            outputs: Default::default(),
+            accepted: Default::default(),
+            graph: Vec::new(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: "2026-12-18T00:00:00Z".into(),
+            updated_at: "2026-12-18T00:00:00Z".into(),
+        };
+        let ctx = GateContext::default();
+
+        // Case A: Only a deploy run-command awaits confirmation; test command runs normally.
+        let deploy_plan = GatePlan {
+            runs: vec![RunPlan {
+                script: "deploy:local".into(),
+                argv: vec!["npm".into(), "run".into(), "deploy:local".into()],
+                allowed: false,
+                missing: false,
+            }],
+            changed_checks: Vec::new(),
+            ..Default::default()
+        };
+        let mut ev_deploy = BaseEvidence::default();
+        let res_deploy = r.wf.run_verified_commands(
+            &Verify {
+                wf: &wf,
+                git,
+                repo: &r.repo,
+                dir: &r.repo,
+                revision: &rev,
+                base_label: "head",
+                pin: None,
+                ctx: &ctx,
+                plan: &deploy_plan,
+            },
+            &mut ev_deploy,
+            || Ok(()),
+        );
+        assert!(res_deploy.is_ok(), "tests ran cleanly: {res_deploy:?}");
+        assert!(
+            !ev_deploy.verification_needs_confirmation,
+            "deploy-only confirmation must NOT mark verification_needs_confirmation"
+        );
+        assert_eq!(
+            ev_deploy.needs_confirmation,
+            vec![vec!["npm", "run", "deploy:local"]]
+        );
+
+        // Case B: A test/lint command changed and awaits confirmation -> withheld.
+        let changed_test_plan = GatePlan {
+            runs: Vec::new(),
+            changed_checks: vec![vec!["true".into()]],
+            ..Default::default()
+        };
+        let mut ev_test = BaseEvidence::default();
+        let res_test = r.wf.run_verified_commands(
+            &Verify {
+                wf: &wf,
+                git,
+                repo: &r.repo,
+                dir: &r.repo,
+                revision: &rev,
+                base_label: "head",
+                pin: None,
+                ctx: &ctx,
+                plan: &changed_test_plan,
+            },
+            &mut ev_test,
+            || Ok(()),
+        );
+        assert!(res_test.is_err());
+        assert!(
+            ev_test.verification_needs_confirmation,
+            "withheld verification command must set verification_needs_confirmation"
+        );
+        assert_eq!(ev_test.needs_confirmation, vec![vec!["true"]]);
+    }
+
+    fn premerge_visual_verify_check(visual: serde_json::Value) -> Option<String> {
+        // Returns the failing reason of the pre-merge visual_verify check, if one is present.
+        let r = reuse_repo();
+        let git = r.wf.cfg.ports.workspace.as_ref().unwrap().git();
+        let base = git.head(&r.repo).unwrap().unwrap();
+        std::fs::write(r.repo.join("app.js"), "console.log('broken ui');\n").unwrap();
+        git.cmd(&r.repo).args(["add", "-A"]).run().unwrap();
+        git.cmd(&r.repo)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "ui change",
+            ])
+            .run()
+            .unwrap();
+        let head = git.head(&r.repo).unwrap().unwrap();
+
+        let mut outputs = serde_json::Map::new();
+        outputs.insert("visual_verify".into(), visual);
+        let wf = WorkflowRow {
+            workflow_id: "wf-premerge-vv".into(),
+            definition_id: "adl.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "ISSUE-1".into(),
+            project_id: "proj".into(),
+            correlation_id: "corr".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: json!({
+                "repo_path": r.repo.to_string_lossy(),
+                "test_command": ["true"],
+                "confirmed_commands": [["true"]],
+            }),
+            outputs,
+            accepted: Default::default(),
+            graph: Vec::new(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: "2026-12-18T00:00:00Z".into(),
+            updated_at: "2026-12-18T00:00:00Z".into(),
+        };
+        let impl_out = json!({"head": head, "base_oid": base});
+        let pre =
+            r.wf.premerge_check_for(&wf, &impl_out)
+                .unwrap()
+                .expect("premerge check");
+        pre.checks
+            .iter()
+            .find(|c| c.id == "visual_verify")
+            .map(|c| {
+                assert!(!c.ok, "{c:?}");
+                c.reason.clone().unwrap_or_default()
+            })
+    }
+
+    #[test]
+    fn completion_prompts_and_premerge_check_enforce_ui_flow_verification() {
+        assert!(
+            CODE_COMPLETION_PROMPT.contains("dependent-control state resets")
+                && CODE_COMPLETION_PROMPT.contains("static string/regex test")
+                && CODE_COMPLETION_PROMPT
+                    .contains("do not mark an item false only because no browser exercised it"),
+            "CODE_COMPLETION_PROMPT must require inspecting UI flow logic"
+        );
+        assert!(
+            PREMERGE_ASK_PROMPT.contains("dependent-control state resets")
+                && PREMERGE_ASK_PROMPT.contains("static string/regex tests"),
+            "PREMERGE_ASK_PROMPT must require tracing UI flow logic before merge"
+        );
+
+        // Pre-merge check must surface an unaccepted blocking visual_verify finding BEFORE merge.
+        let reason = premerge_visual_verify_check(json!({
+                "passed": false,
+                "skipped": false,
+                "blocks_completion": true,
+                "executor": "tamma",
+                "findings": [
+                    {
+                        "id": "vf-1",
+                        "check": "interactions",
+                        "severity": "blocking",
+                        "message": "[flow] Move to time resets when room changes; booking stayed at old time.",
+                        "accepted": false
+                    }
+                ]
+            }))
+        .expect("premerge check must include visual_verify blocker");
+        assert!(reason.contains("Move to time resets"), "{reason}");
+    }
+
+    /// No pre-merge visual blocker when the check was skipped, the finding was accepted, or it is
+    /// only a warning, so the gate never stalls a run on a result the person already settled.
+    #[test]
+    fn premerge_check_ignores_settled_or_non_blocking_visual_findings() {
+        let finding = |severity: &str, accepted: bool| json!({"id": "vf-1", "check": "interactions", "severity": severity, "message": "flow broke", "accepted": accepted});
+        for visual in [
+            json!({"passed": true, "skipped": true, "blocks_completion": false, "findings": []}),
+            json!({"passed": false, "skipped": false, "blocks_completion": true, "executor": "tamma", "findings": [finding("blocking", true)]}),
+            json!({"passed": false, "skipped": false, "blocks_completion": true, "executor": "tamma", "findings": [finding("warning", false)]}),
+        ] {
+            assert_eq!(
+                premerge_visual_verify_check(visual.clone()),
+                None,
+                "{visual}"
+            );
+        }
+    }
+
+    #[test]
+    fn carry_forward_reprompts_on_setup_mocks_env_ignore_runtime_io_spawn_and_case_collisions() {
+        // 1. Test setup, mocks, env, and ignore files must be treated as config/manifest changes.
+        for path in [
+            ".env",
+            ".env.test",
+            ".env.local",
+            ".prettierignore",
+            ".gitignore",
+            ".biomeignore",
+            "__mocks__/db.js",
+            "src/__mocks__/client.ts",
+            "__fixtures__/data.json",
+            "vitest.setup.ts",
+            "setup-tests.js",
+            "global-setup.mjs",
+            "src/auth.mock.ts",
+            "src/harness.setup.js",
+        ] {
+            assert!(
+                is_manifest_lockfile_or_config(path),
+                "must treat {path} as pinned config/setup/mock/env/ignore"
+            );
+        }
+        // Ordinary app source files remain carry-forward eligible.
+        assert!(!is_manifest_lockfile_or_config("src/app.js"));
+        assert!(!is_manifest_lockfile_or_config("src/bookings.js"));
+
+        // 2. Runtime file reads and process spawns in JS/TS & shell scripts mark `unresolved = true`.
+        let (_, read_unresolved) =
+            extract_js_imports("import fs from 'node:fs';\nconst rules = fs.readFileSync('config/rules.json', 'utf8');");
+        assert!(read_unresolved, "readFileSync must mark unresolved");
+
+        let (_, spawn_unresolved) = extract_js_imports(
+            "import { execFileSync } from 'node:child_process';\nexecFileSync('node', ['tools/check.mjs']);",
+        );
+        assert!(spawn_unresolved, "child_process spawn must mark unresolved");
+
+        let (_, pure_unresolved) =
+            extract_js_imports("import { check } from './helper.mjs';\ncheck();");
+        assert!(!pure_unresolved, "pure static import should stay resolved");
+
+        let tree: std::collections::BTreeMap<String, String> = [
+            ("scripts/run.sh".into(), "100755".into()),
+            ("scripts/lib.sh".into(), "100644".into()),
+        ]
+        .into_iter()
+        .collect();
+        let (_, sh_spawn_unresolved) =
+            extract_shell_refs("scripts/run.sh", "python3 tools/check.py\n", &tree);
+        assert!(
+            sh_spawn_unresolved,
+            "shell spawning python3 must mark unresolved"
+        );
+
+        let (_, sh_read_unresolved) =
+            extract_shell_refs("scripts/run.sh", "cat config/rules.txt\n", &tree);
+        assert!(
+            sh_read_unresolved,
+            "shell reading external file must mark unresolved"
+        );
+
+        // 3. End-to-end git repo checks: runtime read/spawn + tools/config change re-prompts,
+        //    while ordinary src/app.js change still carries forward; case-only path collision re-prompts.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let git = tamma_git::Git::system().unwrap();
+        let run_git = |args: &[&str]| {
+            let out = git.cmd(repo).args(args).run_allow_fail().unwrap();
+            assert!(out.success(), "git {args:?} failed: {}", out.stderr);
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let commit_all = |msg: &str| {
+            run_git(&["add", "-A"]);
+            run_git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                msg,
+            ]);
+            run_git(&["rev-parse", "HEAD"])
+        };
+        run_git(&["init", "-b", "main"]);
+        std::fs::create_dir_all(repo.join("scripts")).unwrap();
+        std::fs::create_dir_all(repo.join("tools")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"scripts":{"lint":"node scripts/lint.mjs"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("scripts/lint.mjs"),
+            "import fs from 'node:fs';\nimport { ok } from './Helper.mjs';\nconst cfg = fs.readFileSync('tools/rules.json', 'utf8');\nif (!ok(cfg)) process.exit(1);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("scripts/Helper.mjs"),
+            "export const ok = () => true;\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("tools/rules.json"), "{}\n").unwrap();
+        std::fs::write(repo.join("src/app.js"), "export const x = 1;\n").unwrap();
+        let rev1 = commit_all("init");
+
+        let argv = vec!["npm".into(), "run".into(), "lint".into()];
+
+        // Ordinary app edit still carries forward even though lint.mjs calls readFileSync.
+        std::fs::write(repo.join("src/app.js"), "export const x = 2;\n").unwrap();
+        let rev_app = commit_all("edit app");
+        assert!(
+            command_unchanged_between(&git, repo, None, &rev1, &rev_app, &argv),
+            "ordinary src/app.js edit must still carry confirmation forward"
+        );
+
+        // Editing tools/rules.json (outside scripts/) when lint.mjs does runtime readFileSync MUST re-prompt.
+        std::fs::write(repo.join("tools/rules.json"), r#"{"strict":false}"#).unwrap();
+        let rev_tools = commit_all("edit tools rules");
+        assert!(
+            !command_unchanged_between(&git, repo, None, &rev1, &rev_tools, &argv),
+            "editing tools/rules.json with runtime readFileSync must re-prompt"
+        );
+
+        // Adding a case-only sibling (`scripts/helper.mjs` alongside `scripts/Helper.mjs`) in Git index
+        // MUST re-prompt (prevents case-insensitive filesystem shadowing).
+        let helper_blob = run_git(&["hash-object", "-w", "scripts/Helper.mjs"]);
+        run_git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{helper_blob},scripts/helper.mjs"),
+        ]);
+        run_git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "case-only sibling",
+        ]);
+        let rev_case = run_git(&["rev-parse", "HEAD"]);
+        assert!(
+            !command_unchanged_between(&git, repo, None, &rev_tools, &rev_case, &argv),
+            "case-only path collision for a pinned script must fail closed and re-prompt"
         );
     }
 }

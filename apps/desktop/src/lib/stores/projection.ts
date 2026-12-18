@@ -12,7 +12,7 @@ import { guidanceFor } from "../brain/tamma-ai";
 import { en, type MessageKey } from "../i18n/catalog.en";
 import { i18n } from "../i18n/i18n.svelte";
 import { formatStatusLabel } from "../workflows/completion";
-import { plainNotDoneSummary, plainNotDoneTitle } from "../workflows/not-done";
+import { plainNotDoneSummary, plainNotDoneTitle, readFailedChecks } from "../workflows/not-done";
 import { clarificationQuestions } from "../lawh/clarification";
 import { isOpaqueId } from "../lawh/document-view";
 import { escalationTitle, readEscalation } from "../lawh/escalation";
@@ -702,13 +702,23 @@ export function codingStatusLines(status: { waiting_on?: unknown; coding?: unkno
  * The work run a coding (or debug) run works for follows it: its step while it works, waiting on
  * you while it asks you something, and nothing of it once the coding run ends.
  */
-function followCodingRun(state: DaemonState, type: string, p: Payload): void {
+function followCodingRun(state: DaemonState, ev: StoredEvent, p: Payload): void {
+  const type = ev.type;
   const workId = str(p, "workId");
   const run = workId ? state.workflowRuns[workId] : undefined;
-  if (!run || run.status !== "waiting") return;
+  if (!run) return;
+  // The child can start its first turn before the parent publishes WORKFLOW.RUN.WAITING.
+  // Neither step changes nor a debug hand-off move the coding attempt's start.
+  const kind = str(p, "kind") ?? "coding";
+  if ((type === "DEVRUN.RUN.STARTED" || type === "DEVRUN.RUN.RETRIED") && (kind === "coding" || kind === "debug")) {
+    const attempts = run.delegatedAttempts ??= {};
+    attempts[kind] = { runId: str(p, "runId"), startedAt: at(ev) };
+    if (kind === "coding") delete attempts.debug;
+  }
+  if (run.status !== "waiting") return;
   // Only a run that waits on its coding run follows it.
   if (!run.codingWait && !run.codingAsks && !run.codingStalled) return;
-  const current = { kind: str(p, "kind") ?? "coding", step: str(p, "stage") };
+  const current = { kind, step: str(p, "stage") };
   const root = !str(p, "parentRunId");
   switch (type) {
     case "DEVRUN.RUN.WAITING":
@@ -848,9 +858,10 @@ function ensureWorkflowRun(
 
 export function plainDecisionSummary(
   summary: string,
-  context?: { documentBody?: Record<string, unknown> | null } | null,
+  context?: { documentBody?: Record<string, unknown> | null; notDoneChecks?: readonly string[] } | null,
 ): string {
-  const rewritten = plainNotDoneSummary(summary).replace(/^Review the review and decide/i, "Check the reviewer's verdict and decide");
+  const text = context?.notDoneChecks ? plainNotDoneSummary(summary, context.notDoneChecks) : summary;
+  const rewritten = text.replace(/^Review the review and decide/i, "Check the reviewer's verdict and decide");
   const verdict =
     typeof context?.documentBody?.["verdict"] === "string"
       ? context.documentBody["verdict"].trim().toLowerCase()
@@ -920,12 +931,16 @@ function formatDocumentAcceptanceTitle(subject: string, version: number): string
  */
 export function plainDecisionTitle(
   title: string,
-  context?: { documentType?: string | null; documentBody?: Record<string, unknown> | null } | null,
+  context?: {
+    documentType?: string | null;
+    documentBody?: Record<string, unknown> | null;
+    notDone?: boolean;
+    notDoneChecks?: readonly string[];
+  } | null,
 ): string {
   const trimmed = title.trim();
   if (!trimmed) return title;
-  const notDone = plainNotDoneTitle(trimmed);
-  if (notDone !== trimmed) return notDone;
+  if (context?.notDoneChecks || context?.notDone) return plainNotDoneTitle(trimmed, context.notDoneChecks);
   const escalation = escalationTitle(trimmed);
   if (escalation !== trimmed) return escalation;
 
@@ -1426,7 +1441,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // Debug and coding runs: events carry ids, stages and counts only; the run is read from tammad.
       const projectId = str(p, "projectId") ?? tag(ev, "projectId");
       if (projectId) effects.push({ type: "devruns.refresh", projectId });
-      followCodingRun(state, ev.type, p);
+      followCodingRun(state, ev, p);
       return;
     }
     case "ORC.MESSAGE.SUBMITTED":
@@ -1460,6 +1475,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         ...(brainRunId ? { brainRunId } : {}),
         role: orc ? "orc" : "user",
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),
+        ...(orc && p["kind"] === "run.fixing" && !health ? { repairNotice: true } : {}),
         text: health ?? text,
         at: at(ev),
         streaming: false,
@@ -1847,7 +1863,9 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           : (existing?.documentBody ?? null);
       const workflowId = str(p, "workflowId") ?? tag(ev, "workflowId") ?? existing?.workflowId;
       const stepTitles = stringMap(p["stepTitles"]) ?? existing?.stepTitles;
-      const normalizedTitle = plainDecisionTitle(title, { documentType: docType, documentBody: docBody });
+      const checks = notDone && subject ? { notDoneChecks: readFailedChecks(subject) } : {};
+      const display = { documentType: docType, documentBody: docBody, ...checks };
+      const normalizedTitle = plainDecisionTitle(title, display);
       const command = existing?.command ?? (subject ? str(subject, "command") : null) ?? undefined;
       const rawTruncated = subject ? num(subject, "command_truncated") : null;
       const commandTruncated = existing?.command
@@ -1859,7 +1877,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         id,
         projectId,
         title: normalizedTitle,
-        summary: plainDecisionSummary(str(p, "summary") ?? "", { documentBody: docBody }),
+        summary: plainDecisionSummary(str(p, "summary") ?? "", display),
+        ...checks,
         ...(command ? { command } : {}),
         ...(commandTruncated ? { commandTruncated } : {}),
         url: str(p, "url") ?? "",
@@ -2300,6 +2319,16 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // Asking you or stalled, it is still followed: its next step says it works again.
       const coding = p["coding"] && typeof p["coding"] === "object" ? (p["coding"] as Payload) : null;
       const codingRun = { kind: (coding && str(coding, "kind")) ?? "coding", step: coding ? str(coding, "step") : null };
+      // A capped replay can start at the wait. Its bookmark identifies the root
+      // run, but the provider may have started work before this event was written.
+      if (p["gate"] === "devrun" || p["waiting_on"] === "coding") {
+        const attempts = run.delegatedAttempts ??= {};
+        const runId = str(p, "bookmark_id");
+        if (runId && attempts.coding?.runId !== runId) {
+          if (attempts.coding) delete attempts.debug;
+          attempts.coding = { runId };
+        }
+      }
       clearCodingRun(run);
       if (!isEscalated && p["held_for"] === "orchestrator") {
         // A question held for the Orchestrator is not yours yet: the run works on.
@@ -2391,9 +2420,9 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           stageId,
           status: "done",
         });
-        // A settle proposal can precede the final acceptance gate. Read the history again
-        // when the review stage actually advances.
-        const reviewKind = stageId === "plan" ? "plan" : stageId === "diff_review" ? "diff" : null;
+        // Review stages commit settlements. Implementation also writes replies to the
+        // previous diff review before the next review starts.
+        const reviewKind = stageId === "plan" ? "plan" : stageId === "diff_review" || stageId === "implement" ? "diff" : null;
         if (reviewKind) {
           const row = state.threads[run.projectId]?.find((item) =>
             item.kind === "review" && item.workflowId === run.workflowId && item.reviewKind === reviewKind,

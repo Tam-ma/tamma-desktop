@@ -14,6 +14,8 @@ import { requirements, normalizeRun as requirementsRun } from "../../requirement
 import { daemon } from "../../stores/daemon.svelte";
 import { initialDaemonState } from "../../stores/reducer";
 import { ui } from "../../stores/ui.svelte";
+import { usage } from "../../stores/usage.svelte";
+import { normalizeTotals } from "../../usage/turn-costs";
 import { normalizeTurnPage } from "../../usage/provider-setup";
 import OrcThread from "../canvas/OrcThread.svelte";
 import OngoingWorkflows from "../nav/OngoingWorkflows.svelte";
@@ -337,4 +339,39 @@ describe("the dock's link to the approval card in the thread", () => {
     expect(rowIds()).toContain("card:approval:turn-1/r1");
     expect(document.activeElement).toBe(within(screen.getByTestId("orc-stream")).getByTestId("approval-card"));
   });
+});
+
+it("does not remove a review above the next message when the approvals poll publishes another empty list", async () => {
+  daemon.state.threads["p"] = [
+    { kind: "review", id: "review", workflowId: "w", reviewKind: "diff", version: "v1", at: T0 },
+    message(1),
+  ];
+  const status = vi.mocked(daemon.call).mockResolvedValue({
+    review_history: [{
+      kind: "diff", document_id: "r", subject_id: "changes", verdict: "approve",
+      summary: "Ready", issues: [], reviewers: [], responses: [], changes: [],
+    }],
+  });
+  render(OrcThread);
+  const review = await screen.findByTestId("review-thread-toggle");
+  status.mockClear().mockReturnValue(new Promise(() => {}));
+  daemon.approvals = [];
+  await tick();
+  expect(review).toBeInTheDocument();
+  expect(status).not.toHaveBeenCalled();
+});
+
+it("keeps the completion cost line mounted when approvals publish another empty list", async () => {
+  daemon.state.threads["p"] = [{
+    kind: "completion", id: "done", workflowId: "w", projectId: "p", at: T0,
+    verdict: "all_done", checks: [], askedItems: [], summary: "Complete", nextStep: null,
+  }];
+  const totals = vi.spyOn(usage, "turnTotals").mockResolvedValue(normalizeTotals({ total: { turns: 1 } }));
+  render(OrcThread);
+  const cost = await screen.findByTestId("run-cost-summary");
+  totals.mockClear().mockReturnValue(new Promise(() => {}));
+  daemon.approvals = [];
+  await tick();
+  expect(cost).toBeInTheDocument();
+  expect(totals).not.toHaveBeenCalled();
 });
