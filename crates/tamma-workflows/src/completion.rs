@@ -1887,8 +1887,12 @@ fn command_unchanged_between(
         return false;
     }
 
-    // 5. Inspect the `from_rev` tree and trace all entry scripts + transitive JS/shell imports.
+    // 5. Inspect the `from_rev` (and `to_rev`) trees, reject case-only path collisions, and trace
+    //    all entry scripts + transitive JS/shell imports.
     let Some(tree) = list_commit_tree(git, repo, from_rev) else {
+        return false;
+    };
+    let Some(to_tree) = list_commit_tree(git, repo, to_rev) else {
         return false;
     };
     let Some((pinned_files, unresolved)) =
@@ -1897,7 +1901,17 @@ fn command_unchanged_between(
         // Fail closed on symlinked script targets or unreadable git blobs.
         return false;
     };
-    if changed.iter().any(|p| pinned_files.contains(p)) {
+    let pinned_lower: std::collections::HashSet<String> = pinned_files
+        .iter()
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
+    if changed
+        .iter()
+        .any(|p| pinned_files.contains(p) || pinned_lower.contains(&p.to_ascii_lowercase()))
+    {
+        return false;
+    }
+    if has_case_collision(&tree, &pinned_lower) || has_case_collision(&to_tree, &pinned_lower) {
         return false;
     }
     if unresolved && changed.iter().any(|p| is_script_or_test_path(p)) {
@@ -1996,20 +2010,64 @@ fn list_commit_tree(
     Some(map)
 }
 
-/// True if `path` is `package.json`, any dependency lockfile, or a tool/test/build/runtime config
-/// file whose modification can alter what a project check executes.
+/// True when `tree` contains two distinct tracked paths that fold to the same ASCII-lowercase
+/// path and collide with a pinned script/import (on case-insensitive filesystems such as macOS
+/// APFS or Windows NTFS, adding a case-only sibling can shadow or hijack the pinned file).
+fn has_case_collision(
+    tree: &std::collections::BTreeMap<String, String>,
+    pinned_lower: &std::collections::HashSet<String>,
+) -> bool {
+    let mut seen = std::collections::HashMap::<String, &str>::new();
+    for path in tree.keys() {
+        let lower = path.to_ascii_lowercase();
+        if let Some(prev) = seen.insert(lower.clone(), path.as_str()) {
+            if prev != path
+                && (pinned_lower.contains(&lower)
+                    || is_manifest_lockfile_or_config(path)
+                    || is_script_or_test_path(path))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True if `path` is `package.json`, any dependency lockfile, or a tool/test/build/runtime config,
+/// ignore, env, or test-setup/mock file whose modification can alter what a project check executes.
 fn is_manifest_lockfile_or_config(path: &str) -> bool {
     let norm = path.trim_start_matches("./").replace('\\', "/");
-    if norm == ".cargo/config"
-        || norm == ".cargo/config.toml"
-        || norm.ends_with("/.cargo/config")
-        || norm.ends_with("/.cargo/config.toml")
-        || norm.starts_with(".githooks/")
+    let norm_lower = norm.to_ascii_lowercase();
+    if norm_lower == ".cargo/config"
+        || norm_lower == ".cargo/config.toml"
+        || norm_lower.ends_with("/.cargo/config")
+        || norm_lower.ends_with("/.cargo/config.toml")
+        || norm_lower.starts_with(".githooks/")
     {
         return true;
     }
+    // Test setup, mocks, fixtures, and snapshots trees can alter test/check behaviour even outside
+    // `scripts/` and `tests/`.
+    for seg in norm_lower.split('/') {
+        if matches!(
+            seg,
+            "__mocks__"
+                | "__fixtures__"
+                | "__snapshots__"
+                | "test-setup"
+                | "test_setup"
+                | "setup-tests"
+                | "setup_tests"
+        ) {
+            return true;
+        }
+    }
     let base = norm.rsplit('/').next().unwrap_or(&norm);
     let lower = base.to_ascii_lowercase();
+    // Env files (`.env`, `.env.test`, `.env.local`, etc.) and ignore files.
+    if lower == ".env" || lower.starts_with(".env.") {
+        return true;
+    }
     if matches!(
         lower.as_str(),
         // Manifests & lockfiles
@@ -2087,7 +2145,7 @@ fn is_manifest_lockfile_or_config(path: &str) -> bool {
             | "gradlew.bat"
             | "mvnw"
             | "mvnw.cmd"
-            // Linter / bundler / TS / Git configs
+            // Linter / bundler / TS / Git / ignore configs
             | "biome.json"
             | "biome.jsonc"
             | "turbo.json"
@@ -2095,6 +2153,13 @@ fn is_manifest_lockfile_or_config(path: &str) -> bool {
             | "lerna.json"
             | ".swcrc"
             | ".eslintignore"
+            | ".prettierignore"
+            | ".stylelintignore"
+            | ".biomeignore"
+            | ".oxlintignore"
+            | ".gitignore"
+            | ".npmignore"
+            | ".dockerignore"
             | ".eslintrc"
             | ".prettierrc"
             | ".babelrc"
@@ -2108,11 +2173,24 @@ fn is_manifest_lockfile_or_config(path: &str) -> bool {
         return true;
     }
     lower.ends_with(".mk")
+        || lower.contains(".setup.")
+        || lower.contains(".mock.")
         || [
             "vitest.config.",
             "vitest.workspace.",
+            "vitest.setup.",
             "jest.config.",
             "jest.setup.",
+            "setup-tests.",
+            "setup_tests.",
+            "setuptests.",
+            "test-setup.",
+            "test_setup.",
+            "global-setup.",
+            "global_setup.",
+            "globalsetup.",
+            "test-env.",
+            "test_env.",
             "eslint.config.",
             ".eslintrc.",
             "prettier.config.",
@@ -2148,16 +2226,30 @@ fn is_manifest_lockfile_or_config(path: &str) -> bool {
             && lower.ends_with(".json"))
 }
 
-/// True if `path` belongs to a `scripts` or `tests` tree (or is a test/shell script file),
-/// used as the fail-closed fallback pin when a command's entry scripts or transitive imports
-/// cannot be statically resolved.
+/// True if `path` belongs to a `scripts`, `tests`, `tools`, or `config` tree (or is a test/shell
+/// script file), used as the fail-closed fallback pin when a command's entry scripts or
+/// transitive imports cannot be statically resolved (including runtime file reads or spawns).
 fn is_script_or_test_path(path: &str) -> bool {
     let norm = path.trim_start_matches("./").replace('\\', "/");
     for seg in norm.split('/') {
         let lower = seg.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "scripts" | "script" | "tests" | "test" | "__tests__" | "spec" | "specs" | "e2e"
+            "scripts"
+                | "script"
+                | "tests"
+                | "test"
+                | "__tests__"
+                | "__mocks__"
+                | "__fixtures__"
+                | "spec"
+                | "specs"
+                | "e2e"
+                | "tools"
+                | "bin"
+                | "checks"
+                | "config"
+                | "configs"
         ) {
             return true;
         }
@@ -2307,7 +2399,11 @@ fn is_shell_like(path: &str, content: &str) -> bool {
 }
 
 /// Extracts static import/require specifiers from JS/TS source and reports whether any dynamic
-/// or unresolvable import syntax (`import(expr)`, `require(expr)`, `createRequire`) was seen.
+/// or unresolvable import syntax (`import(expr)`, `require(expr)`, `createRequire`), runtime
+/// file reads (`readFileSync`, `readFile`, `openSync`, `createReadStream`, `Bun.file`,
+/// `Deno.readTextFile`, etc.), or subprocess spawns/dynamic execution (`child_process`, `spawn`,
+/// `execSync`, `execFile`, `fork`, `Bun.spawn`, `Deno.Command`, `eval`, `new Function`, `vm.`)
+/// was seen.
 fn extract_js_imports(source: &str) -> (Vec<String>, bool) {
     static STATIC_FROM_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"(?m)\b(?:import|export)\s+[\s\S]{0,400}?\bfrom\s*['"]([^'"\n]+)['"]"#)
@@ -2323,6 +2419,14 @@ fn extract_js_imports(source: &str) -> (Vec<String>, bool) {
     static CREATE_REQUIRE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"\bcreateRequire\s*\("#).expect("regex compiles")
     });
+    static RUNTIME_IO_OR_SPAWN_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
+        || {
+            regex::Regex::new(
+                r#"(?:\b(?:readFileSync|readFile|openSync|createReadStream|execSync|execFileSync|execFile|spawnSync|spawn|fork|eval)\s*\(|\bnew\s+Function\s*\(|\b(?:child_process|node:child_process)\b|\b(?:Bun\.(?:file|spawn)|Deno\.(?:readTextFile|readFile|Command)|vm\.runIn))"#,
+            )
+            .expect("regex compiles")
+        },
+    );
 
     // Drop pure line comments (`// ...`) so commented-out examples don't confuse extraction.
     let stripped: String = source
@@ -2339,7 +2443,8 @@ fn extract_js_imports(source: &str) -> (Vec<String>, bool) {
         .join("\n");
 
     let mut specs = Vec::new();
-    let mut unresolved = CREATE_REQUIRE_RE.is_match(&stripped);
+    let mut unresolved =
+        CREATE_REQUIRE_RE.is_match(&stripped) || RUNTIME_IO_OR_SPAWN_RE.is_match(&stripped);
 
     for cap in STATIC_FROM_RE.captures_iter(&stripped) {
         specs.push(cap[1].to_owned());
@@ -2385,6 +2490,13 @@ fn extract_shell_refs(
     static LOCAL_EXEC_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"(?:^|[;&|\s])(\./[^\s;|&'"]+)"#).expect("regex compiles")
     });
+    static SHELL_RUNTIME_IO_OR_SPAWN_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r#"(?:(?:^|[;&|\s])(?:cat|jq|awk|sed|python|python3|ruby|perl|go|cargo|make|xargs|eval|exec|env)\s|<\s*[^\s<]|\$\(|`)"#,
+            )
+            .expect("regex compiles")
+        });
 
     let parent = file.rsplit_once('/').map_or("", |(d, _)| d);
     let mut resolved = Vec::new();
@@ -2394,6 +2506,9 @@ fn extract_shell_refs(
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
+        }
+        if SHELL_RUNTIME_IO_OR_SPAWN_RE.is_match(line) {
+            unresolved = true;
         }
         let mut handle_target = |tok: &str| {
             let cleaned = tok.trim_matches(|c| matches!(c, '\'' | '"'));
@@ -10547,5 +10662,160 @@ mod tests {
             "withheld verification command must set verification_needs_confirmation"
         );
         assert_eq!(ev_test.needs_confirmation, vec![vec!["true"]]);
+    }
+
+    #[test]
+    fn carry_forward_reprompts_on_setup_mocks_env_ignore_runtime_io_spawn_and_case_collisions() {
+        // 1. Test setup, mocks, env, and ignore files must be treated as config/manifest changes.
+        for path in [
+            ".env",
+            ".env.test",
+            ".env.local",
+            ".prettierignore",
+            ".gitignore",
+            ".biomeignore",
+            "__mocks__/db.js",
+            "src/__mocks__/client.ts",
+            "__fixtures__/data.json",
+            "vitest.setup.ts",
+            "setup-tests.js",
+            "global-setup.mjs",
+            "src/auth.mock.ts",
+            "src/harness.setup.js",
+        ] {
+            assert!(
+                is_manifest_lockfile_or_config(path),
+                "must treat {path} as pinned config/setup/mock/env/ignore"
+            );
+        }
+        // Ordinary app source files remain carry-forward eligible.
+        assert!(!is_manifest_lockfile_or_config("src/app.js"));
+        assert!(!is_manifest_lockfile_or_config("src/bookings.js"));
+
+        // 2. Runtime file reads and process spawns in JS/TS & shell scripts mark `unresolved = true`.
+        let (_, read_unresolved) =
+            extract_js_imports("import fs from 'node:fs';\nconst rules = fs.readFileSync('config/rules.json', 'utf8');");
+        assert!(read_unresolved, "readFileSync must mark unresolved");
+
+        let (_, spawn_unresolved) = extract_js_imports(
+            "import { execFileSync } from 'node:child_process';\nexecFileSync('node', ['tools/check.mjs']);",
+        );
+        assert!(spawn_unresolved, "child_process spawn must mark unresolved");
+
+        let (_, pure_unresolved) =
+            extract_js_imports("import { check } from './helper.mjs';\ncheck();");
+        assert!(!pure_unresolved, "pure static import should stay resolved");
+
+        let tree: std::collections::BTreeMap<String, String> = [
+            ("scripts/run.sh".into(), "100755".into()),
+            ("scripts/lib.sh".into(), "100644".into()),
+        ]
+        .into_iter()
+        .collect();
+        let (_, sh_spawn_unresolved) =
+            extract_shell_refs("scripts/run.sh", "python3 tools/check.py\n", &tree);
+        assert!(
+            sh_spawn_unresolved,
+            "shell spawning python3 must mark unresolved"
+        );
+
+        let (_, sh_read_unresolved) =
+            extract_shell_refs("scripts/run.sh", "cat config/rules.txt\n", &tree);
+        assert!(
+            sh_read_unresolved,
+            "shell reading external file must mark unresolved"
+        );
+
+        // 3. End-to-end git repo checks: runtime read/spawn + tools/config change re-prompts,
+        //    while ordinary src/app.js change still carries forward; case-only path collision re-prompts.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let git = tamma_git::Git::system().unwrap();
+        let run_git = |args: &[&str]| {
+            let out = git.cmd(repo).args(args).run_allow_fail().unwrap();
+            assert!(out.success(), "git {args:?} failed: {}", out.stderr);
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let commit_all = |msg: &str| {
+            run_git(&["add", "-A"]);
+            run_git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                msg,
+            ]);
+            run_git(&["rev-parse", "HEAD"])
+        };
+        run_git(&["init", "-b", "main"]);
+        std::fs::create_dir_all(repo.join("scripts")).unwrap();
+        std::fs::create_dir_all(repo.join("tools")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"scripts":{"lint":"node scripts/lint.mjs"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("scripts/lint.mjs"),
+            "import fs from 'node:fs';\nimport { ok } from './Helper.mjs';\nconst cfg = fs.readFileSync('tools/rules.json', 'utf8');\nif (!ok(cfg)) process.exit(1);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("scripts/Helper.mjs"),
+            "export const ok = () => true;\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("tools/rules.json"), "{}\n").unwrap();
+        std::fs::write(repo.join("src/app.js"), "export const x = 1;\n").unwrap();
+        let rev1 = commit_all("init");
+
+        let argv = vec!["npm".into(), "run".into(), "lint".into()];
+
+        // Ordinary app edit still carries forward even though lint.mjs calls readFileSync.
+        std::fs::write(repo.join("src/app.js"), "export const x = 2;\n").unwrap();
+        let rev_app = commit_all("edit app");
+        assert!(
+            command_unchanged_between(&git, repo, None, &rev1, &rev_app, &argv),
+            "ordinary src/app.js edit must still carry confirmation forward"
+        );
+
+        // Editing tools/rules.json (outside scripts/) when lint.mjs does runtime readFileSync MUST re-prompt.
+        std::fs::write(repo.join("tools/rules.json"), r#"{"strict":false}"#).unwrap();
+        let rev_tools = commit_all("edit tools rules");
+        assert!(
+            !command_unchanged_between(&git, repo, None, &rev1, &rev_tools, &argv),
+            "editing tools/rules.json with runtime readFileSync must re-prompt"
+        );
+
+        // Adding a case-only sibling (`scripts/helper.mjs` alongside `scripts/Helper.mjs`) in Git index
+        // MUST re-prompt (prevents case-insensitive filesystem shadowing).
+        let helper_blob = run_git(&["hash-object", "-w", "scripts/Helper.mjs"]);
+        run_git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{helper_blob},scripts/helper.mjs"),
+        ]);
+        run_git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "case-only sibling",
+        ]);
+        let rev_case = run_git(&["rev-parse", "HEAD"]);
+        assert!(
+            !command_unchanged_between(&git, repo, None, &rev_tools, &rev_case, &argv),
+            "case-only path collision for a pinned script must fail closed and re-prompt"
+        );
     }
 }
