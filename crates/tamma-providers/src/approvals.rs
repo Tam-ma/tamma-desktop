@@ -4954,6 +4954,7 @@ impl ProbePool {
         }
     }
 
+    #[cfg(any(unix, test))]
     fn run_bounded<T: Send + 'static>(
         &'static self,
         timeout: std::time::Duration,
