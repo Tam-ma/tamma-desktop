@@ -251,7 +251,7 @@ enum TemplateEntry {
         rel: PathBuf,
         bytes: Vec<u8>,
         #[cfg(unix)]
-        executable: bool,
+        mode: u32,
     },
     Symlink {
         rel: PathBuf,
@@ -285,15 +285,15 @@ fn snapshot_dir_recursive(root: &Path, dir: &Path, out: &mut Vec<TemplateEntry>)
         } else {
             let bytes = std::fs::read(&path).unwrap();
             #[cfg(unix)]
-            let executable = {
+            let mode = {
                 use std::os::unix::fs::PermissionsExt;
-                (entry.metadata().unwrap().permissions().mode() & 0o111) != 0
+                entry.metadata().unwrap().permissions().mode() & 0o7777
             };
             out.push(TemplateEntry::File {
                 rel,
                 bytes,
                 #[cfg(unix)]
-                executable,
+                mode,
             });
         }
     }
@@ -334,16 +334,15 @@ fn write_template_git_repo(dst: &Path) {
                 rel,
                 bytes,
                 #[cfg(unix)]
-                executable,
+                mode,
             } => {
                 let path = dst.join(rel);
                 std::fs::write(&path, bytes).unwrap();
                 #[cfg(unix)]
-                if *executable {
+                {
                     use std::os::unix::fs::PermissionsExt;
-                    let mut perms = std::fs::metadata(&path).unwrap().permissions();
-                    perms.set_mode(perms.mode() | 0o111);
-                    std::fs::set_permissions(&path, perms).unwrap();
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(*mode))
+                        .unwrap();
                 }
             }
             TemplateEntry::Symlink {

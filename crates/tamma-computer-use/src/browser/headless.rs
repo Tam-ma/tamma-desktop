@@ -1211,15 +1211,30 @@ impl HeadlessChromiumBackend {
         await_promise: bool,
         deadline: Option<Instant>,
     ) -> Result<Value> {
-        let res = t.cdp.send(
-            Some(&t.session_id),
-            "Runtime.evaluate",
-            json!({
-                "expression": expression,
-                "returnByValue": true,
-                "awaitPromise": await_promise,
-            }),
-        )?;
+        let params = json!({
+            "expression": expression,
+            "returnByValue": true,
+            "awaitPromise": await_promise,
+        });
+        let res = match deadline {
+            Some(d) => {
+                let remaining = d.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(CuError::unavailable(
+                        "CDP command `Runtime.evaluate` timed out",
+                    ));
+                }
+                t.cdp.send_with_timeout(
+                    Some(&t.session_id),
+                    "Runtime.evaluate",
+                    params,
+                    remaining,
+                )?
+            }
+            None => t
+                .cdp
+                .send(Some(&t.session_id), "Runtime.evaluate", params)?,
+        };
         match deadline {
             Some(d) => t.drain_cdp_until(d),
             None => t.drain_cdp(),
@@ -1263,7 +1278,9 @@ impl HeadlessChromiumBackend {
     fn wait_for_settle(t: &mut HeadlessTab, max_wait: Duration) {
         let deadline = Instant::now() + max_wait;
         Self::wait_for_network_quiet(t, deadline, Duration::from_millis(80));
-        let _ = Self::eval_in_tab_with_deadline(t, SETTLE_JS, true, Some(deadline));
+        if Instant::now() < deadline {
+            let _ = Self::eval_in_tab_with_deadline(t, SETTLE_JS, true, Some(deadline));
+        }
         t.drain_cdp_until(deadline);
         if !t.in_flight.is_empty() && Instant::now() < deadline {
             Self::wait_for_network_quiet(t, deadline, Duration::from_millis(60));
@@ -2332,6 +2349,144 @@ mod tests {
             .unwrap();
 
         backend.close_tab("tab");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn wait_for_settle_skips_eval_when_network_wait_exhausts_budget() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        let (cdp, mut peer) = super::super::cdp::TestPeer::pair();
+        let eval_seen = Arc::new(AtomicBool::new(false));
+        let eval_seen_peer = eval_seen.clone();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        let server = std::thread::spawn(move || {
+            while let Some(req) = peer.command() {
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                match method {
+                    "Runtime.evaluate" => {
+                        eval_seen_peer.store(true, Ordering::SeqCst);
+                        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                        peer.send(&json!({"id": id, "result": {"result": {"value": true}}}));
+                    }
+                    "Browser.close" => {
+                        peer.send(&json!({"id": id, "result": {}}));
+                        break;
+                    }
+                    _ => peer.send(&json!({"id": id, "result": {}})),
+                }
+            }
+        });
+
+        let exe = std::env::current_exe().unwrap();
+        let (process, _its_pipe) = ChromeProcessGuard::spawn(&exe, &["--list".to_owned()]).unwrap();
+        let mut tab = HeadlessTab {
+            process,
+            cdp,
+            session_id: "session".to_owned(),
+            target_id: "target".to_owned(),
+            url: "https://fixture.invalid/app".to_owned(),
+            document_seq: 1,
+            viewport: DEFAULT_VIEWPORT,
+            console: Vec::new(),
+            network: Vec::new(),
+            in_flight: HashSet::new(),
+            observer_installed: false,
+        };
+        tab.ingest(vec![CdpEvent {
+            session_id: Some("session".to_owned()),
+            method: "Network.requestWillBeSent".to_owned(),
+            params: json!({
+                "requestId": "stuck-request",
+                "type": "Fetch",
+                "request": {"method": "GET", "url": "https://fixture.invalid/slow"}
+            }),
+        }]);
+
+        let budget = Duration::from_millis(200);
+        let started = Instant::now();
+        HeadlessChromiumBackend::wait_for_settle(&mut tab, budget);
+        let elapsed = started.elapsed();
+
+        let _ = release_tx.send(());
+        assert!(
+            !eval_seen.load(Ordering::SeqCst),
+            "settle must skip Runtime.evaluate when network wait already consumed the budget"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "settle exceeded its {budget:?} budget with an in-flight request: {elapsed:?}"
+        );
+
+        tab.shutdown();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn wait_for_settle_bounds_slow_eval_to_remaining_budget() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        let (cdp, mut peer) = super::super::cdp::TestPeer::pair();
+        let eval_seen = Arc::new(AtomicBool::new(false));
+        let eval_seen_peer = eval_seen.clone();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        let server = std::thread::spawn(move || {
+            while let Some(req) = peer.command() {
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                match method {
+                    "Runtime.evaluate" => {
+                        eval_seen_peer.store(true, Ordering::SeqCst);
+                        // Simulate a slow page settle eval that would take far longer than the budget.
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                        peer.send(&json!({"id": id, "result": {"result": {"value": true}}}));
+                    }
+                    "Browser.close" => {
+                        peer.send(&json!({"id": id, "result": {}}));
+                        break;
+                    }
+                    _ => peer.send(&json!({"id": id, "result": {}})),
+                }
+            }
+        });
+
+        let exe = std::env::current_exe().unwrap();
+        let (process, _its_pipe) = ChromeProcessGuard::spawn(&exe, &["--list".to_owned()]).unwrap();
+        let mut tab = HeadlessTab {
+            process,
+            cdp,
+            session_id: "session".to_owned(),
+            target_id: "target".to_owned(),
+            url: "https://fixture.invalid/app".to_owned(),
+            document_seq: 1,
+            viewport: DEFAULT_VIEWPORT,
+            console: Vec::new(),
+            network: Vec::new(),
+            in_flight: HashSet::new(),
+            observer_installed: false,
+        };
+
+        let budget = Duration::from_millis(250);
+        let started = Instant::now();
+        HeadlessChromiumBackend::wait_for_settle(&mut tab, budget);
+        let elapsed = started.elapsed();
+
+        let _ = release_tx.send(());
+        assert!(
+            eval_seen.load(Ordering::SeqCst),
+            "settle should still attempt Runtime.evaluate while budget remains"
+        );
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "settle ran far past its {budget:?} budget on a slow Runtime.evaluate: {elapsed:?}"
+        );
+
+        tab.shutdown();
         server.join().unwrap();
     }
 
