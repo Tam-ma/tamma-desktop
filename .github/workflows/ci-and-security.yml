@@ -460,6 +460,9 @@ jobs:
       - run: cargo test --locked -p tammad --lib -- brain_exec::tests::sec816_gap
         env:
           TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
+      # macOS libproc ancestry checks (including the live Seatbelt sandbox test where setuid
+      # `/bin/ps` fails with EPERM).
+      - run: cargo test --locked -p tammad --lib -- ipc::macos_peer ipc::governance::tests::macos_ancestry_check_works_inside_seatbelt_sandbox ipc::governance::tests::classify_ppid_chain
 
   precommit-hook-windows:
     name: Pre-commit secret check (Windows)
