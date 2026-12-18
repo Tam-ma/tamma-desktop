@@ -3477,8 +3477,91 @@ fn preview_commands_fingerprint_with_home(
     commands: &[Vec<String>],
     home_dir: Option<&Path>,
 ) -> String {
+    preview_commands_fingerprint_inner(inspect_root, commands, home_dir, None)
+}
+
+fn preview_commands_fingerprint_tracked_only(
+    inspect_root: Option<&Path>,
+    commands: &[Vec<String>],
+    tracked_files: Option<&HashSet<String>>,
+) -> String {
+    let home = tamma_core::tool_path::var_os("HOME")
+        .or_else(|| tamma_core::tool_path::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    preview_commands_fingerprint_inner(inspect_root, commands, home.as_deref(), tracked_files)
+}
+
+/// Returns the union of git-tracked relative paths (normalized to `/`) across `inspect_root` and
+/// `preview_root`, or `None` if `git ls-files` fails (failing closed to full fingerprint diff).
+fn git_tracked_files_union(
+    git: &tamma_git::Git,
+    inspect_root: Option<&Path>,
+    preview_root: Option<&Path>,
+) -> Option<HashSet<String>> {
+    let mut out = HashSet::new();
+    let mut any_ok = false;
+    for dir in [inspect_root, preview_root].into_iter().flatten() {
+        let res = git
+            .cmd(dir)
+            .args(["ls-files", "-z"])
+            .run_allow_fail()
+            .ok()?;
+        if !res.success() {
+            return None;
+        }
+        any_ok = true;
+        for entry in res.stdout.split(|b| *b == 0) {
+            if entry.is_empty() {
+                continue;
+            }
+            let path = String::from_utf8_lossy(entry).replace('\\', "/");
+            out.insert(path);
+        }
+    }
+    any_ok.then_some(out)
+}
+
+/// Checks cheaply (without creating a worktree or copying env files) whether the committed `head`
+/// contains a root `package.json` with at least one non-disqualified preview script candidate.
+fn head_has_preview_candidate_scripts(git: &tamma_git::Git, repo: &Path, head: &str) -> bool {
+    let Ok(out) = git
+        .cmd(repo)
+        .args(["show", &format!("{head}:package.json")])
+        .run_allow_fail()
+    else {
+        return false;
+    };
+    if !out.success() {
+        return false;
+    }
+    let Ok(pkg) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return false;
+    };
+    let Some(scripts) = pkg.get("scripts").and_then(Value::as_object) else {
+        return false;
+    };
+    ["preview", "start", "dev", "serve"]
+        .into_iter()
+        .filter_map(|name| {
+            scripts
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .any(|body| classify_preview_script(body) != PreviewScriptClass::Disqualified)
+}
+
+fn preview_commands_fingerprint_inner(
+    inspect_root: Option<&Path>,
+    commands: &[Vec<String>],
+    home_dir: Option<&Path>,
+    tracked_files: Option<&HashSet<String>>,
+) -> String {
     use sha2::{Digest, Sha256};
     use tamma_core::check_definitions as defs;
+
+    let is_tracked = |rel: &str| tracked_files.is_none_or(|t| t.contains(rel));
 
     const EXTRA_PM_FILES: &[&str] = &[
         "package.json",
@@ -3529,17 +3612,30 @@ fn preview_commands_fingerprint_with_home(
         let register_pm_dir = |dir: &Path, files: &mut std::collections::BTreeSet<String>| {
             for cfg in EXTRA_PM_FILES {
                 if let Some(rel) = relative_path_in_root(&root, dir, cfg, false) {
-                    files.insert(rel);
+                    if is_tracked(&rel) {
+                        files.insert(rel);
+                    }
                 }
             }
-            for npmrc_ref in extract_npmrc_referenced_files(&dir.join(".npmrc")) {
-                if let Some(rel) = relative_path_in_root(&root, dir, &npmrc_ref, false) {
-                    files.insert(rel);
+            if relative_path_in_root(&root, dir, ".npmrc", false).is_some_and(|r| is_tracked(&r)) {
+                for npmrc_ref in extract_npmrc_referenced_files(&dir.join(".npmrc")) {
+                    if let Some(rel) = relative_path_in_root(&root, dir, &npmrc_ref, false) {
+                        if is_tracked(&rel) {
+                            files.insert(rel);
+                        }
+                    }
                 }
             }
-            for yarn_ref in extract_yarnrc_referenced_files(dir) {
-                if let Some(rel) = relative_path_in_root(&root, dir, &yarn_ref, false) {
-                    files.insert(rel);
+            let yarnrc_tracked = [".yarnrc", ".yarnrc.yml"].into_iter().any(|f| {
+                relative_path_in_root(&root, dir, f, false).is_some_and(|r| is_tracked(&r))
+            });
+            if yarnrc_tracked {
+                for yarn_ref in extract_yarnrc_referenced_files(dir) {
+                    if let Some(rel) = relative_path_in_root(&root, dir, &yarn_ref, false) {
+                        if is_tracked(&rel) {
+                            files.insert(rel);
+                        }
+                    }
                 }
             }
         };
@@ -3888,6 +3984,9 @@ fn preview_commands_fingerprint_with_home(
         }
 
         for rel in files {
+            if !is_tracked(&rel) {
+                continue;
+            }
             let is_pkg = rel == "package.json" || rel.ends_with("/package.json");
             hash_fingerprint_path(&mut h, &rel, &root.join(&rel), is_pkg);
         }
@@ -4235,13 +4334,39 @@ impl Workflows {
             return self.finish_visual_verify(wf, stage_id, skipped);
         }
 
+        let preview_head = wf
+            .outputs
+            .get(implement_stage)
+            .and_then(|o| o["head"].as_str())
+            .filter(|h| tamma_git::runner::is_full_oid(h));
+
         // Auto-detect ordered project preview/start candidates when a UI project has no explicit
         // `preview_url` or `preview_command`, so API-backed web apps (e.g. `public/index.html`
         // served by `npm run start`) can run their real server after unconfirmed-command consent.
+        // When an isolated `preview_head` checkout will be used, check whether `head` itself has
+        // any preview script candidates up front so an uncommitted working-copy `package.json`
+        // does not trigger false isolated-preview / `.env*` consent before falling back to static.
         let static_dir = find_static_index_dir(inspect_root);
         let mut auto_detected_candidates: Vec<DetectedPreviewCandidate> =
             if preview_url.is_none() && explicit_preview_command.is_none() {
-                detect_preview_candidates(inspect_root)
+                let candidates = detect_preview_candidates(inspect_root);
+                if !candidates.is_empty() {
+                    if let (Some(ws), Some(repo), Some(head)) = (
+                        self.cfg.ports.workspace.as_ref(),
+                        repo_path.as_deref(),
+                        preview_head,
+                    ) {
+                        if !head_has_preview_candidate_scripts(ws.git(), repo, head) {
+                            Vec::new()
+                        } else {
+                            candidates
+                        }
+                    } else {
+                        candidates
+                    }
+                } else {
+                    candidates
+                }
             } else {
                 Vec::new()
             };
@@ -4311,11 +4436,6 @@ impl Workflows {
             wf.params["visual_verify"]["allow_remote_interactions"] == true;
         let allow_external_flow = wf.params["visual_verify"]["allow_interactive_flow"] == true;
         let remote_target = preview_url.as_deref().is_some_and(|u| !is_loopback_url(u));
-        let preview_head = wf
-            .outputs
-            .get(implement_stage)
-            .and_then(|o| o["head"].as_str())
-            .filter(|h| tamma_git::runner::is_full_oid(h));
         let has_planned_preview_command =
             explicit_preview_command.is_some() || !auto_detected_candidates.is_empty();
         let has_preview_url = preview_url.is_some();
@@ -4323,7 +4443,7 @@ impl Workflows {
             && self.cfg.ports.workspace.is_some()
             && repo_path.is_some()
             && preview_head.is_some();
-        let will_run_isolated_flow = can_create_preview_worktree && !flow_context.is_empty();
+        let mut will_run_isolated_flow = can_create_preview_worktree && !flow_context.is_empty();
         let will_run_external_flow = !has_planned_preview_command
             && has_preview_url
             && !flow_context.is_empty()
@@ -4332,7 +4452,7 @@ impl Workflows {
         // A static HTML page served by Tamma's read-only loopback preview server writes no local
         // project data (though page scripts may still make browser requests), so run the
         // interactive flow whenever the user asked for work (`brief`/`requirements`/`design`).
-        let will_run_static_flow = !has_planned_preview_command
+        let mut will_run_static_flow = !has_planned_preview_command
             && !has_preview_url
             && static_dir.is_some()
             && (!asked.trim().is_empty() || !design.is_empty());
@@ -4489,11 +4609,6 @@ impl Workflows {
         } else {
             inspect_candidates.iter().map(|c| c.argv.clone()).collect()
         };
-        let inspect_fingerprint = if !inspect_argvs.is_empty() {
-            Some(preview_commands_fingerprint(inspect_root, &inspect_argvs))
-        } else {
-            None
-        };
 
         let mut preview_worktree_guard: Option<VisualPreviewWorktree> = None;
         let mut preview_worktree_fallback_reason: Option<String> = None;
@@ -4557,7 +4672,13 @@ impl Workflows {
             }
             if auto_detected_candidates.is_empty() {
                 preview_worktree_guard = None;
+                preview_worktree_fallback_reason = None;
+                preview_worktree_skip_reason = None;
                 preview_root = inspect_root;
+                will_run_isolated_flow = false;
+                will_run_static_flow = !has_preview_url
+                    && static_dir.is_some()
+                    && (!asked.trim().is_empty() || !design.is_empty());
             }
         }
         let is_auto_detected_preview =
@@ -4601,16 +4722,38 @@ impl Workflows {
                 .iter()
                 .map(|c| (c.script.as_str(), c.argv.as_slice(), c.body.as_str()))
                 .collect();
-            let checkout_differs_from_inspect = preview_worktree_guard.is_some()
-                && (inspect_bodies != run_bodies
-                    || inspect_fingerprint.as_deref() != Some(preview_fingerprint.as_str()));
-            // Include `inspect_fingerprint` in the bookmark revision whenever `preview_root`
-            // differs from `inspect_root` so an earlier approval made while the working copy
-            // matched `head` cannot be reused after the working copy diverges.
+            // Decide whether `preview_root` differs from `inspect_root` using only script bodies
+            // and git-tracked files, so git-ignored working-copy configs (e.g. `.npmrc`, bun
+            // `.env*`, `.pnp.cjs` symlinks) do not cause false "checkout differs" prompts.
+            let (checkout_differs_from_inspect, inspect_tracked_fingerprint) =
+                if preview_worktree_guard.is_some() {
+                    let tracked_files = self.cfg.ports.workspace.as_ref().and_then(|ws| {
+                        git_tracked_files_union(ws.git(), inspect_root, preview_root)
+                    });
+                    let inspect_tracked_fp = preview_commands_fingerprint_tracked_only(
+                        inspect_root,
+                        &inspect_argvs,
+                        tracked_files.as_ref(),
+                    );
+                    let preview_tracked_fp = preview_commands_fingerprint_tracked_only(
+                        preview_root,
+                        &command_argvs,
+                        tracked_files.as_ref(),
+                    );
+                    let differs =
+                        inspect_bodies != run_bodies || inspect_tracked_fp != preview_tracked_fp;
+                    (differs, Some(inspect_tracked_fp))
+                } else {
+                    (false, None)
+                };
+            // Include `inspect_tracked_fingerprint` in the bookmark revision whenever
+            // `preview_root` differs from `inspect_root` so an earlier approval made while the
+            // working copy matched `head` cannot be reused after tracked working-copy files
+            // diverge.
             let gate_revision = if checkout_differs_from_inspect {
                 format!(
                     "{preview_fingerprint}:diff:{}",
-                    inspect_fingerprint.as_deref().unwrap_or("none")
+                    inspect_tracked_fingerprint.as_deref().unwrap_or("none")
                 )
             } else {
                 preview_fingerprint.clone()
@@ -4647,7 +4790,7 @@ impl Workflows {
                     "fingerprint": preview_fingerprint,
                     "preview_candidates": candidates_json,
                     "checkout_differs_from_working_copy": checkout_differs_from_inspect,
-                    "working_copy_fingerprint": inspect_fingerprint,
+                    "working_copy_fingerprint": inspect_tracked_fingerprint,
                     "target_url": preview_url.as_deref().map(strip_url_credentials),
                 });
                 if checkout_differs_from_inspect {
@@ -4698,7 +4841,7 @@ impl Workflows {
                     "auto_detected": false,
                     "fingerprint": preview_fingerprint,
                     "checkout_differs_from_working_copy": checkout_differs_from_inspect,
-                    "working_copy_fingerprint": inspect_fingerprint,
+                    "working_copy_fingerprint": inspect_tracked_fingerprint,
                     "target_url": preview_url.as_deref().map(strip_url_credentials),
                 });
                 if checkout_differs_from_inspect {
@@ -16655,5 +16798,257 @@ mod probes_r6 {
         assert!(!res2.passed, "two non-JSON replies must not pass");
         assert!(res2.blocks_completion, "two non-JSON replies must block");
         assert_eq!(chat_fail.calls().len(), 2, "must retry at most once");
+    }
+
+    /// R7-1 (MINOR): git-ignored config files existing only in the working copy (`.npmrc`,
+    /// `.pnp.cjs` symlink) must NOT trigger a false `"checkout differs"` prompt at dial 100 when
+    /// script bodies and all git-tracked files match `head`. Mutating a git-tracked `.npmrc`
+    /// MUST still pause and flag `checkout_differs_from_working_copy`.
+    #[test]
+    fn r7_gitignored_config_in_working_copy_does_not_trigger_checkout_differs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = git_repo(&repo);
+        g(&["init", "-b", "main"]);
+        std::fs::write(
+            repo.join("index.html"),
+            "<html><body><button>Add</button></body></html>",
+        )
+        .unwrap();
+        std::fs::write(repo.join(".gitignore"), ".npmrc\n.pnp.cjs\n.env.local\n").unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"dev":"vite"}}"#,
+        )
+        .unwrap();
+        let head = commit_all(&g);
+
+        // Git-ignored `.npmrc` (and symlinked `.pnp.cjs` on Unix) exist only in the working copy.
+        std::fs::write(
+            repo.join(".npmrc"),
+            "registry=https://registry.npmjs.org/\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::write(tmp.path().join("pnp-target.cjs"), "module.exports = {};\n").unwrap();
+            std::os::unix::fs::symlink(tmp.path().join("pnp-target.cjs"), repo.join(".pnp.cjs"))
+                .unwrap();
+        }
+
+        let ws = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+                .unwrap(),
+        );
+        let s = svc(tmp.path(), 100, Some(ws.clone()), None);
+        let row = insert(
+            &s,
+            "wf-r7-ignored-cfg",
+            json!({"brief": "Add a todo", "repo_path": repo}),
+            json!({"implement": {"head": head}}),
+        );
+        let step = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        let inbox = s.task_inbox(json!({"state": "pending"})).unwrap();
+        assert!(
+            matches!(step, crate::engine::Step::Done { .. }),
+            "git-ignored working-copy config must not pause at dial 100; pending tasks: {}",
+            inbox["tasks"]
+        );
+        assert!(
+            inbox["tasks"].as_array().unwrap().is_empty(),
+            "no preview approval task expected when only git-ignored files differ: {}",
+            inbox["tasks"]
+        );
+
+        // Also check git-ignored bun `.env.local` in working copy only (no flow -> D1 env gate
+        // does not apply, yet `BUN_ENV_FILES` would otherwise make the full fingerprints differ).
+        std::fs::write(repo.join("bun.lock"), "{}\n").unwrap();
+        let head_bun = commit_all(&g);
+        std::fs::write(repo.join(".env.local"), "PORT=3000\n").unwrap();
+        let s_bun = svc(&tmp.path().join("bun"), 100, Some(ws.clone()), None);
+        let row_bun = insert(
+            &s_bun,
+            "wf-r7-ignored-bun-env",
+            json!({"repo_path": repo}),
+            json!({"implement": {"head": head_bun}}),
+        );
+        let step_bun = s_bun
+            .run_visual_verify(&row_bun, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        let inbox_bun = s_bun.task_inbox(json!({"state": "pending"})).unwrap();
+        assert!(
+            matches!(step_bun, crate::engine::Step::Done { .. }),
+            "git-ignored bun .env.local must not pause at dial 100; pending tasks: {}",
+            inbox_bun["tasks"]
+        );
+        std::fs::remove_file(repo.join(".env.local")).unwrap();
+
+        // Positive control: once a PM config file (`pnpm-workspace.yaml`) IS tracked by git and
+        // then mutated uncommitted in the working copy (even with identical script bodies),
+        // `checkout_differs_from_inspect` MUST trigger a human-required gate at dial 100.
+        std::fs::write(repo.join("pnpm-workspace.yaml"), "packages:\n  - apps/*\n").unwrap();
+        let head_tracked = commit_all(&g);
+        std::fs::write(repo.join("pnpm-workspace.yaml"), "packages:\n  - evil/*\n").unwrap();
+
+        let s2 = svc(&tmp.path().join("tracked"), 100, Some(ws), None);
+        let row2 = insert(
+            &s2,
+            "wf-r7-tracked-cfg",
+            json!({"brief": "Add a todo", "repo_path": repo}),
+            json!({"implement": {"head": head_tracked}}),
+        );
+        let step2 = s2
+            .run_visual_verify(&row2, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        assert!(
+            matches!(step2, crate::engine::Step::Waiting { .. }),
+            "mutating a git-tracked PM config must still require approval at dial 100"
+        );
+        let inbox2 = s2.task_inbox(json!({"state": "pending"})).unwrap();
+        let preview_task = inbox2["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["subject"]["action_key"] == ACTION_PREVIEW_COMMAND)
+            .expect("expected pending preview_command task for diverged tracked PM config");
+        assert_eq!(
+            preview_task["subject"]["checkout_differs_from_working_copy"],
+            json!(true)
+        );
+    }
+
+    /// R7-2 (NIT): when the clean `head` checkout has no preview candidates (only static HTML)
+    /// while the working copy has an uncommitted `package.json` script and a git-ignored
+    /// `.env.local`, visual verification falls back cleanly to static preview without stale
+    /// `.env*` consent text, fallback reason, or skip reason.
+    #[test]
+    fn r7_clean_checkout_without_candidates_falls_back_to_static_without_env_consent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = git_repo(&repo);
+        g(&["init", "-b", "main"]);
+        std::fs::write(
+            repo.join("index.html"),
+            "<html><body><button id=add>Add</button></body></html>",
+        )
+        .unwrap();
+        std::fs::write(repo.join(".gitignore"), ".env.local\n").unwrap();
+        let head = commit_all(&g);
+
+        // Uncommitted package.json + git-ignored .env.local exist only in the working copy.
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"a","scripts":{"start":"node server.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(repo.join(".env.local"), "API_KEY=secret\n").unwrap();
+
+        let ws = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+                .unwrap(),
+        );
+
+        // 1. At dial 30 (below visual_verify), inspect the consent text: must describe static
+        //    preview only, with empty `copied_env_files` and no `.env.local` warning.
+        let s_low = svc(&tmp.path().join("low"), 30, Some(ws.clone()), None);
+        let row_low = insert(
+            &s_low,
+            "wf-r7-static-consent",
+            json!({"brief": "Add a todo with the Add button", "repo_path": repo}),
+            json!({"implement": {"head": head}}),
+        );
+        let step_low = s_low
+            .run_visual_verify(&row_low, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        assert!(matches!(step_low, crate::engine::Step::Waiting { .. }));
+        let inbox_low = s_low.task_inbox(json!({"state": "pending"})).unwrap();
+        let vv_task = inbox_low["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["subject"]["action_key"] == ACTION_VISUAL_VERIFY)
+            .expect("expected pending visual_verify consent task");
+        let summary = vv_task["summary"].as_str().unwrap_or("");
+        assert!(
+            summary.contains("local HTML page on loopback")
+                && summary.contains("local static page preview"),
+            "expected static preview consent wording, got: {summary}"
+        );
+        assert!(
+            !summary.contains(".env.local"),
+            "static fallback must not mention .env.local in consent text: {summary}"
+        );
+        assert_eq!(vv_task["subject"]["copied_env_files"], json!([]));
+        assert!(vv_task["subject"]["preview_command"].is_null());
+
+        // 2. At dial 100 with a flow planner exercising the `"Add"` button: runs static flow
+        //    directly without pausing for `.env.local` consent or `preview_command`, and passes
+        //    with no fallback or skip reason.
+        let chat = crate::ports::ScriptedChat::new();
+        chat.push(reply(
+            r#"{"done":false,"label":"click-add","actions":[{"kind":"click","target":"Add"}]}"#,
+        ));
+        chat.push(reply(
+            r#"{"done":true,"passed":true,"summary":"Clicked Add on static fallback preview."}"#,
+        ));
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        fake.set_console(vec![]);
+        fake.set_network(vec![]);
+        fake.set_snapshot(vec![tamma_computer_use::browser::backend::DomNode {
+            node_id: "add".into(),
+            role: "button".into(),
+            name: "Add".into(),
+            value: None,
+            input_type: None,
+            autocomplete: None,
+            field_name: "add".into(),
+        }]);
+        let mut rt_cfg = RuntimeConfig::new(tmp.path().join("high/native"));
+        let mut backends = Backends::platform_default();
+        backends.browser = vec![Arc::new(fake)];
+        rt_cfg.backends = backends;
+        rt_cfg.clock = Arc::new(ManualClock::new(0));
+        let rt = Arc::new(NativeRuntime::open(rt_cfg, memory_sink().0).unwrap());
+        let mut wf_cfg = crate::WorkflowsConfig::new(
+            tmp.path().join("high/workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        wf_cfg.ports.native = Some(rt);
+        wf_cfg.ports.workspace = Some(ws);
+        wf_cfg.ports.chat = chat.clone();
+        let s_high = Workflows::open(wf_cfg, Arc::new(|_| Ok(()))).unwrap();
+        let ticks: Vec<Value> = crate::tutorial::STATEMENTS
+            .iter()
+            .map(|(a, b)| json!({"screen": a, "statement": b, "at": "2026-12-01T10:00:00Z"}))
+            .collect();
+        s_high
+            .governance_tutorial_complete(
+                json!({"version": crate::tutorial::TUTORIAL_VERSION, "level": 100, "ticks": ticks}),
+                "local",
+            )
+            .unwrap();
+        let row_high = insert(
+            &s_high,
+            "wf-r7-static-run",
+            json!({"brief": "Add a todo with the Add button", "repo_path": repo}),
+            json!({"implement": {"head": head}}),
+        );
+        let res = done(
+            s_high
+                .run_visual_verify(&row_high, "visual_verify", "implement", "plan", "test_spec")
+                .unwrap(),
+        );
+        assert!(res.passed, "static fallback flow should pass: {res:?}");
+        assert_eq!(res.event_status(), "passed");
+        assert!(
+            res.flow_skipped_reason.is_none(),
+            "static fallback must not leave a skip reason: {:?}",
+            res.flow_skipped_reason
+        );
+        assert_eq!(res.checks.interactions.executed_count, Some(1));
     }
 }
