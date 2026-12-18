@@ -573,6 +573,19 @@ fn serve_fixture(mut stream: TcpStream) {
             "text/html; charset=utf-8",
             MISSING_SCRIPT_HTML.as_bytes(),
         ),
+        "/delayed" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            br##"<!doctype html>
+<html><head><style>body{background:white;color:#111} @keyframes pulse {from {opacity:0.6} to {opacity:1}} #dot{animation:pulse 2.4s}</style></head>
+<body><h1>Account overview</h1><div id="dot">Loading profile</div>
+<script>fetch('/profile').then(r=>{if(!r.ok)console.error('Profile load failed');})</script>
+</body></html>"##,
+        ),
+        "/profile" => {
+            std::thread::sleep(Duration::from_millis(1900));
+            ("500 Internal Server Error", "text/plain", b"error")
+        }
         "/pixel.png" => ("200 OK", "image/png", TINY_PNG),
         "/favicon.ico" => ("204 No Content", "image/x-icon", b""),
         _ => ("404 Not Found", "text/plain; charset=utf-8", b"Not Found"),
@@ -4789,4 +4802,52 @@ fn visual_verify_records_tamma_executor_with_no_model_role_across_events_and_pro
         assert_eq!(ev.payload["executor"], "tamma", "{}", ev.payload);
         assert!(ev.payload.get("role").is_none(), "{}", ev.payload);
     }
+}
+
+#[test]
+fn headless_delayed_500_unsettled_page_never_false_passes() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    let server = FixtureServer::start();
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/delayed.txt", "delayed\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "UI-DELAYED-SETTLE",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": server.url("/delayed"),
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let vv = &s["outputs"]["visual_verify"];
+    assert_chrome_ran(vv);
+    assert_eq!(
+        vv["passed"], false,
+        "a page whose delayed fetch exhausts the settle budget must never false-pass: {vv}"
+    );
+    assert_eq!(
+        vv["blocks_completion"], true,
+        "an unsettled page with a delayed 500 fetch must block completion: {vv}"
+    );
+    let findings = vv["findings"].as_array().expect("findings array");
+    assert!(
+        findings.iter().any(|f| {
+            f["severity"] == "blocking"
+                && matches!(f["check"].as_str(), Some("settle" | "console_errors"))
+        }),
+        "expected a blocking settle or console_errors finding: {vv}"
+    );
 }

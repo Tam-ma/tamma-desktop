@@ -13,7 +13,7 @@ pub mod visual_audit;
 
 pub use backend::{
     Appearance, BackendCapabilities, BackendKind, BrowserBackend, OriginSecret, PreviewOp,
-    ScreenshotCapture, ScreenshotInfo, UnattachedBackend, Viewport,
+    ScreenshotCapture, ScreenshotInfo, SettleStatus, UnattachedBackend, Viewport,
 };
 pub use broker::{BrowserBroker, BrowserCounts, OpenSession, ReaderSession, SessionView};
 pub use external::{AttachGrant, AttachRequest, ExternalBrowser};
