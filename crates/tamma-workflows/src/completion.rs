@@ -8837,7 +8837,20 @@ mod tests {
         let git = r.wf.cfg.ports.workspace.as_ref().unwrap().git();
         let commit_all = |msg: &str| -> String {
             git.cmd(&r.repo).args(["add", "-A"]).run().unwrap();
-            git.cmd(&r.repo).args(["commit", "-m", msg]).run().unwrap();
+            git.cmd(&r.repo)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-m",
+                    msg,
+                ])
+                .run()
+                .unwrap();
             git.head(&r.repo).unwrap().unwrap()
         };
 
@@ -8920,7 +8933,17 @@ mod tests {
             std::fs::write(r.repo.join("tests/app.test.js"), "export {};\n").unwrap();
             git.cmd(&r.repo).args(["add", "-A"]).run().unwrap();
             git.cmd(&r.repo)
-                .args(["commit", "-m", "base"])
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-m",
+                    "base",
+                ])
                 .run()
                 .unwrap();
             let rev1 = git.head(&r.repo).unwrap().unwrap();
