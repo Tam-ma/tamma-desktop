@@ -460,6 +460,15 @@ pub struct UnavailableCheck {
     pub required: bool,
 }
 
+/// One test-contract change approved by `red_review`: records the accepted red-test hash and
+/// the stated reason (e.g. a conflicting unrequested test fix, or a requirement-cited update to
+/// an existing tracked test's expectation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedRedChange {
+    pub sha256: String,
+    pub reason: String,
+}
+
 /// What a run keeps on this computer besides its documents: the closed values the UI shows
 /// and the local text the next stages need. Never sent, never in events.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -545,6 +554,19 @@ pub struct Facts {
     /// manifest would count the dependencies green rightly adds as an edit to the tests.
     #[serde(default)]
     pub guarded_test_files: Vec<String>,
+    /// Pre-existing git-tracked test files captured at `red`, kept distinct from newly written
+    /// `red_files` so the tracked-test guard can enforce requirement citations and anti-weakening
+    /// checks specifically on pre-existing tracked tests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracked_test_files: Vec<String>,
+    /// Pre-existing tracked test files modified by the current `green`/`session` attempt that
+    /// passed the deterministic citation and anti-weakening guard and are up for `red_review`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_tracked_test_files: Vec<String>,
+    /// Exact names of newly written tests observed running (and not skipped) at `red`, so
+    /// conflict detection requires every new test to run and pass before flagging a conflict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub red_new_tests: Vec<String>,
     /// The run's red hash was recorded before the guarded files were kept, over each whole file
     /// as read (no line-end change, no test part): it is checked the same way, so a run resumed
     /// across the upgrade does not read as an edit of its tests.
@@ -557,6 +579,54 @@ pub struct Facts {
     pub lint_red_hash: Option<(String, Option<String>)>,
     #[serde(default)]
     pub red_tests_sha256: Option<String>,
+    /// True once this Desktop build recorded `red_tests_sha256` on a run: lets remote (`brain`)
+    /// runs safely restore unreasoned/rejected edits without clobbering a run resumed from an
+    /// older Desktop whose stored `red_tests_sha256` still points at the original RED snapshot.
+    #[serde(default)]
+    pub remote_red_hash_tracked: bool,
+    /// The proposed red-test hash submitted from `green` (or `session`) with a
+    /// `red_change_reason` while a remote (`brain`) coding run waits for `red_review` to accept
+    /// or reject it — kept across failed attempts just like `coding::State`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_red_tests_sha256: Option<String>,
+    /// The stated reason that accompanied `proposed_red_tests_sha256`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_red_change_reason: Option<String>,
+    /// Every test-contract change approved by `red_review` on this run, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approved_red_changes: Vec<ApprovedRedChange>,
+    /// Pre-existing baseline tests that failed after `green` while every newly written red test
+    /// passed — the signature of a conflict between a frozen new test (or unrequested design
+    /// change) and existing behaviour.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub existing_test_conflict: Vec<String>,
+    /// Working-tree git blob snapshot of every pre-existing tracked test file and tracked test
+    /// helper captured when the run started (before the model runs). Used as the comparison and
+    /// restore baseline so uncommitted user edits are never overwritten or misattributed to the
+    /// model, and files whose `#[cfg(test)]` module is later deleted stay tracked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base_tracked_snapshot: Vec<(String, Option<String>)>,
+    /// True when pre-run baseline snapshotting encountered an unreadable regular file: never
+    /// fall back to restoring from the committed `base` tree when the snapshot is incomplete.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub base_tracked_snapshot_incomplete: bool,
+    /// True once full base-revision test & transitive-helper discovery has been computed and
+    /// cached in `tracked_test_files` for this run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub base_discovery_done: bool,
+    /// Transient escalation reason when a changed existing tracked test cannot be verified
+    /// against the base implementation (no runnable test command, or base fails to build).
+    #[serde(skip)]
+    pub base_verify_escalation: Option<String>,
+    /// Persistent restore journal written to the run store BEFORE in-place base verification
+    /// swaps working-tree files to their `base` versions. Cleared once restored; if the process
+    /// crashes or is cancelled mid-verification, the next drive/cancel replays it first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_verify_journal: Option<BaseVerifyJournal>,
+    /// Original assertions from pre-existing tracked tests that were removed or modified relative
+    /// to the pre-run baseline. `red_review` must approve every entry item by item with its AC.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_tracked_assertions: Vec<super::tracked_guard::ChangedAssertion>,
     /// The guarded test files as they were at each red hash a step may be held to: red's, and
     /// a green change with a reason a reviewer may accept. Tamma puts them back when a step
     /// edits them without a reason, or the reviewer rejects the change (newest last).
@@ -672,6 +742,15 @@ pub struct Facts {
     /// cleared on recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error_data: Option<serde_json::Value>,
+}
+
+/// Persistent restore journal for in-place base verification. Every entry stores the pre-swap
+/// working-tree state of a path: `Some(oid)` for a git blob written via `hash-object -w`,
+/// `Some("__tamma_symlink__:<target>")` for a symlink, or `None` if the file did not exist before.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseVerifyJournal {
+    pub worktree: String,
+    pub entries: Vec<(String, Option<String>)>,
 }
 
 /// The guarded test files at one red hash: each file's git blob (`None`: the file was missing).

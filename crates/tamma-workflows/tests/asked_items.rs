@@ -1666,6 +1666,79 @@ fn orc_asks_person(run: &Run, work: &str, args: Value) -> Value {
     card
 }
 
+/// Gridcalc: the same formula is in both the starting sheet and the expected result. The
+/// person can accept that evidence on the first card, without adding a note or retrying.
+#[test]
+fn accepting_a_formula_also_in_the_input_resumes_the_run_before_push() {
+    let (h, repo) = Harness::new().with_git();
+    let run = open(h);
+    run.model.push("write", write_reply(&["ASK-1".into()], &[]));
+    let sort_test = r#"import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { sort } from '../src/sort.js';
+test('AC-1 sort formulas', () => {
+  const rows = ['=B3*C3', '=B2*C2'];
+  const out = sort(rows);
+  assert.equal(out[0], '=B2*C2');
+});
+"#;
+    run.h.implementer.on(
+        ImplementPhase::Green,
+        &[
+            (
+                "src/sort.js",
+                "export const sort = rows => rows.toSorted();\n",
+            ),
+            ("test/sort.test.js", sort_test),
+        ],
+    );
+    run.h.runner.outcomes(&[false, true, true, true, true]);
+    let brief = "After sorting, the first formula must show exactly \"=B2*C2\".";
+    let (work, req) = run.start_messages("adl.issue-to-pr", Some(&repo), &[("brief", brief)]);
+    run.approve(&req);
+    let held = run.status(&work);
+    assert_eq!(failed_checks(&held), ["exact_strings"], "{held}");
+    assert_eq!(
+        held["outputs"]["done_evidence"]["exact_proofs"][0]["verdict"], "input_also_holds",
+        "{held}"
+    );
+    let stage = held["stage_index"].as_u64().unwrap() as usize;
+    assert_eq!(held["stages"][stage]["stage_id"], "push");
+    assert!(held["outputs"]["merge"].is_null());
+    let card = orc_asks_person(
+        &run,
+        &work,
+        json!({"workflow_id": work, "retry_recommended": false}),
+    );
+    assert_eq!(card["subject"]["accept_as_is"], true, "{card}");
+    assert!(
+        card["options"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{card}"))
+            .iter()
+            .any(|o| o["id"] == "accept" && o["label"] == "Accept as is"),
+        "{card}"
+    );
+    let reply = common::respond(&run.wf, &card, "accept", json!({}));
+    assert_eq!(reply["resumed"], true, "{reply}");
+    assert!(run
+        .h
+        .events_of("TASK.GATE.RESOLVED")
+        .iter()
+        .any(|event| event["task_id"] == card["task_id"] && event["status"] == "accept"));
+    let done = run.status(&work);
+    assert_eq!(done["outputs"]["merge"]["merged"], true, "{done}");
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(
+        done["completion_check"]["overridden_checks"],
+        json!(["exact_strings"])
+    );
+    assert!(common::pending_task(&run.wf, &work).is_null());
+    let overrides = run.h.events_of(tamma_workflows::completion::OVERRIDE_EVENT);
+    assert_eq!(overrides.len(), 1);
+    assert_eq!(overrides[0]["overridden_checks"], json!(["exact_strings"]));
+}
+
 /// The recommended option of a card, if any.
 fn recommended(card: &Value) -> Vec<String> {
     card["options"]
