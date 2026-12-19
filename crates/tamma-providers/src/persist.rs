@@ -149,7 +149,11 @@ mod tests {
 
         let err = replace_with(tmp, path, |_, _| Err(refused()), |_| Ok(())).unwrap_err();
         assert!(err.message.contains("permission denied"), "{}", err.message);
-        assert!(!err.message.contains("could not be removed"), "{}", err.message);
+        assert!(
+            !err.message.contains("could not be removed"),
+            "{}",
+            err.message
+        );
 
         replace_with(tmp, path, |_, _| Ok(()), |_| Err(busy())).unwrap();
     }
