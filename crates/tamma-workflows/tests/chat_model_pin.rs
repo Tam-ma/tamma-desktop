@@ -352,6 +352,114 @@ fn a_chat_with_no_account_left_stops_with_the_reason_and_offers_nothing() {
         .any(|e| e.event_type == "PROVIDER_FAILOVER.QUOTA.SWITCH_OFFERED"));
 }
 
+/// PROBE (review r4): a cancel that lands after the turn already ended (the timeout race:
+/// the worker's `forget_turn` ran just before the caller's `cancel_turn`) is never cleared,
+/// so a later turn on the same key (a re-run of visual_verify reuses
+/// `<wf>:<stage>:flow:<turn>`) is cancelled before it starts.
+#[test]
+fn probe_r4_stale_cancel_poisons_next_turn_on_same_key() {
+    let (_factory, chat) = chat();
+    let mut req = request(None);
+    req.workflow_id = Some("wf-1:visual_verify:flow:1".into());
+    // First run: turn ends, worker forgets, THEN the timed-out caller cancels.
+    let first = chat.reply(&req);
+    assert!(first.is_ok(), "{first:?}");
+    chat.forget_turn(&req);
+    chat.cancel_turn(&req);
+    // Second run of visual_verify, same key.
+    let second = chat.reply(&req);
+    assert!(
+        second.is_ok(),
+        "a stale cancel must not cancel a later turn on the same key: {second:?}"
+    );
+}
+
+// ---- review r5 probes ----
+
+/// R5-1: the caller's per-call flag is set before the turn registers (cancel arrives between
+/// thread spawn and the `live_turns` insert): the turn must not run on the provider.
+#[test]
+fn probe_r5_external_flag_set_before_registration_stops_turn() {
+    let (factory, chat) = chat();
+    let mut req = request(None);
+    req.workflow_id = Some("wf-1:visual_verify:flow:1:a".into());
+    let flag = std::sync::atomic::AtomicBool::new(true);
+    let res = chat.reply_cancellable(&req, &flag);
+    assert!(
+        res.is_err(),
+        "pre-set cancel flag must stop the turn: {res:?}"
+    );
+    let turns =
+        factory.account("first").counters().turns + factory.account("second").counters().turns;
+    assert_eq!(
+        turns, 0,
+        "no provider turn may run after a pre-registration cancel"
+    );
+}
+
+/// R5-2: cancel_turn while the driver turn is live must reach the driver (TurnControl), so the
+/// CLI process is stopped; the reply ends as an error, not as a completed answer.
+#[test]
+fn probe_r5_cancel_turn_mid_turn_reaches_driver() {
+    let (factory, chat) = chat();
+    let mut req = request(None);
+    req.workflow_id = Some("wf-1:visual_verify:flow:1:b".into());
+    factory
+        .account("first")
+        .next_interactive_turn(tamma_providers::drivers::InteractiveTurn {
+            text_before: "working".into(),
+            wait_for_steer: true,
+            ..Default::default()
+        });
+    let c2 = chat.clone();
+    let r2 = req.clone();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        c2.cancel_turn(&r2);
+    });
+    let started = std::time::Instant::now();
+    let flag = std::sync::atomic::AtomicBool::new(false);
+    let res = chat.reply_cancellable(&req, &flag);
+    t.join().unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "driver was not stopped: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        res.is_err(),
+        "a mid-turn cancel must stop the reply: {res:?}"
+    );
+    assert_eq!(
+        factory.account("second").counters().turns,
+        0,
+        "cancel must not fail over"
+    );
+}
+
+/// R5-3: live_turns entry is removed after the turn (RAII), even on error; a later cancel_turn
+/// is a no-op and the next turn on the same key runs.
+#[test]
+fn probe_r5_live_entry_dropped_after_error_turn() {
+    let (factory, chat) = chat();
+    let mut req = request(None);
+    req.workflow_id = Some("wf-1:visual_verify:flow:1:c".into());
+    let c2 = chat.clone();
+    let r2 = req.clone();
+    factory
+        .account("first")
+        .during_next_turn(move || c2.cancel_turn(&r2));
+    let _ = chat.reply(&req);
+    chat.forget_turn(&req);
+    chat.cancel_turn(&req);
+    let again = chat.reply(&req);
+    assert!(again.is_ok(), "{again:?}");
+    assert!(
+        format!("{chat:?}").contains("live_turns: Mutex { data: {}"),
+        "live_turns must be empty: {chat:?}"
+    );
+}
+
 /// What Claude Code printed for the account the benchmark of 2026-12-19 failed over to.
 const PAST_DUE: &str = "Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly), or use an Anthropic API key instead";
 

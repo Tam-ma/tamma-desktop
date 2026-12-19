@@ -8307,6 +8307,33 @@ impl Workflows {
         )
     }
 
+    /// Approval gate that always asks the user regardless of autonomy dial and binds the bookmark
+    /// to `fingerprint`, so any change in the governed checkout/command re-prompts.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn action_gate_human_required_at_revision(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        action_key: &str,
+        level: Option<u8>,
+        title: &str,
+        summary: &str,
+        subject: Value,
+        fingerprint: &str,
+    ) -> Result<Option<Step>> {
+        self.action_gate_inner(
+            wf,
+            stage_id,
+            action_key,
+            title,
+            Some(summary),
+            Some(subject),
+            true,
+            Some(format!("g{}:{fingerprint}", wf.generation)),
+            level,
+        )
+    }
+
     /// While the automation tutorial is unfinished, asks a person before `stage_id` runs.
     /// `None` once the tutorial is finished, or once a person has said yes to this step.
     fn tutorial_hold(&self, wf: &WorkflowRow, stage_id: &str) -> Result<Option<Step>> {
