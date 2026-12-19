@@ -913,7 +913,7 @@ pub fn classify_cli_stderr(cli: StderrCli, stderr: &str) -> ProviderError {
     // Only what is never the account's plan or sign-in reads through (a rate limit, a prompt
     // too long, a full disk). Quota, usage, plan, model or sign-in words here are a test's or
     // a tool's ("Billing › renders ...").
-    let never_the_accounts = |text: &str| {
+    let plain_kinds_only = |text: &str| {
         let e = classify_plain(text);
         match e.kind {
             ErrorKind::RateLimited | ErrorKind::ContextOverflow | ErrorKind::DiskFull => {
@@ -927,7 +927,7 @@ pub fn classify_cli_stderr(cli: StderrCli, stderr: &str) -> ProviderError {
     };
     let (own, from) = cli_error_lines(stderr, cli);
     if own.is_empty() {
-        return never_the_accounts(stderr);
+        return plain_kinds_only(stderr);
     }
     let signed_out = own.iter().any(|l| cli.signed_out(l));
     let own = own.join("\n");
@@ -943,7 +943,7 @@ pub fn classify_cli_stderr(cli: StderrCli, stderr: &str) -> ProviderError {
         }
     }
     if from == OwnLines::SignInOnly {
-        return never_the_accounts(&own);
+        return plain_kinds_only(&own);
     }
     let mut e = classify_plain(&own);
     if e.kind == ErrorKind::AuthExpired {
