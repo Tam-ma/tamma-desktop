@@ -40,7 +40,7 @@ import {
 } from "../decisions/fast-decisions";
 import { appendChatTurnEvents, settleCommittedTurn, type ChatStream } from "./chat-stream";
 import { approvalRecords } from "./approval-records.svelte";
-import { asStudioConfig, decisionOptions, plainDecisionSummary, plainDecisionTitle, pushThread, subThreadWaitsOnApproval, syncProjectDecisions } from "./projection";
+import { asStudioConfig, attachOpenAskAnswer, decisionOptions, detachOpenAskAnswer, plainDecisionSummary, plainDecisionTitle, pushThread, subThreadWaitsOnApproval, syncProjectDecisions } from "./projection";
 import { readEscalation } from "../lawh/escalation";
 import { readFailedChecks, readNotDoneOpenWork } from "../workflows/not-done";
 import { i18n } from "../i18n/i18n.svelte";
@@ -1082,9 +1082,14 @@ export class DaemonStore {
     commandId?: string,
     pick?: ChatModelPick | null,
     attachments?: readonly DraftAttachment[] | null,
+    targetAskId?: string | null,
   ): Promise<string | null> {
     const project_id = this.chatProjectId;
     if (!project_id) throw new Error(i18n.t("chat.select"));
+    const now = Date.now();
+    const replyToAskId = commandId
+      ? attachOpenAskAnswer(this.state, project_id, commandId, text, now, targetAskId)
+      : null;
     const staged = attachments && attachments.length > 0 ? attachments : null;
     const echoAttachments: MessageAttachment[] | undefined = staged?.map((a) => ({
       id: a.id,
@@ -1103,11 +1108,12 @@ export class DaemonStore {
       pushThread(this.state, project_id, {
         kind: "message",
         id: commandId,
-        at: Date.now(),
+        at: now,
         role: "user",
         author: "you",
         streaming: false,
         text,
+        ...(replyToAskId ? { replyToAskId } : {}),
         ...(echoAttachments ? { attachments: echoAttachments } : {}),
       });
     }
@@ -1129,6 +1135,7 @@ export class DaemonStore {
       }));
     } catch (error) {
       if (echo) this.state.threads[project_id] = this.state.threads[project_id]?.filter(item => item !== echo) ?? [];
+      if (replyToAskId) detachOpenAskAnswer(this.state, project_id, replyToAskId);
       throw error;
     } finally {
       const remaining = (this.chatInFlight[project_id] ?? 1) - 1;
