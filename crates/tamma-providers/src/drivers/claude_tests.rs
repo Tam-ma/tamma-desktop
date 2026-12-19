@@ -652,6 +652,7 @@ fn context(config: Value) -> (tempfile::TempDir, DriverContext) {
         cwd: None,
         mcp_servers: Vec::new(),
         agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+        sandbox_write_roots: Vec::new(),
     };
     (tmp, ctx)
 }
@@ -2498,4 +2499,21 @@ fn claude_interleaved_subagent_streams_keep_per_parent_usage() {
             .total(),
         55
     );
+}
+
+/// `TAMMA_SANDBOX_WRITE_ROOTS`: the write limit lives only in the turn's sandbox launcher, so a
+/// turn the hub could not prepare one for refuses to start instead of writing anywhere.
+#[test]
+fn write_roots_without_a_sandbox_launcher_refuse_the_turn() {
+    let (tmp, mut ctx) = context(json!({"binary": "/nonexistent/claude-never-runs"}));
+    ctx.sandbox_write_roots = vec![tmp.path().to_path_buf()];
+    let req = TurnRequest::new("wf", "a", "claude-opus-5-5", "go");
+    let err = ClaudeDriver::new().run_turn(&ctx, &req).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Unsupported, "{err:?}");
+    assert!(
+        err.message.contains("TAMMA_SANDBOX_WRITE_ROOTS"),
+        "{}",
+        err.message
+    );
+    assert!(!err.outcome_uncertain, "nothing ran");
 }

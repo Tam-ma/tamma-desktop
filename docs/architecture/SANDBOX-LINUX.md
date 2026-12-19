@@ -184,6 +184,10 @@ Two more steps protect the command from what the host hands it:
   can exit while the command still runs. The run's own process management stops commands.
 - **The empty `.git` folder.** At the full level, a run folder without `.git` gets an empty
   `.git` folder, which is the mount point that keeps one from being made.
+- **No `TAMMA_SANDBOX_WRITE_ROOTS`.** On macOS this variable makes the run folder read only
+  and lets commands write only in the listed folders and the scratch folder. Neither Linux
+  level supports that yet, so a policy with write roots is refused
+  (`sandbox.policy_not_expressible`). The run folder never silently stays writable.
 
 ## Open question for the owner
 

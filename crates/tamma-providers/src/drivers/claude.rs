@@ -2477,6 +2477,15 @@ impl ProviderDriver for ClaudeDriver {
                 }
             }
         }
+        // `TAMMA_SANDBOX_WRITE_ROOTS`: the limit lives only in the launcher's sandbox, so a turn
+        // without one would write anywhere. It does not start.
+        if !ctx.sandbox_write_roots.is_empty() && launcher_guard.is_none() {
+            return fail(ProviderError::unsupported(format!(
+                "{} is set, but this turn's shell commands could not be confined to those \
+                 folders (Tamma's command sandbox is unavailable for it); the turn did not start",
+                tamma_core::sandbox_write_roots::ENV
+            )));
+        }
         let launch = match self.prepare_with_sandbox(ctx, req, tamma_bypass_token.as_deref()) {
             Ok(l) => l,
             Err(e) => return fail(e),

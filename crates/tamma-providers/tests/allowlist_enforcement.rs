@@ -316,6 +316,7 @@ fn fixture(driver: &str, config: Value, account_home: AccountHome) -> Fixture {
         cwd: Some(work.clone()),
         mcp_servers: Vec::new(),
         agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+        sandbox_write_roots: Vec::new(),
     };
     Fixture {
         _tmp: tmp,
