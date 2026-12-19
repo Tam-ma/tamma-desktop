@@ -115,6 +115,17 @@ jobs:
       - name: Watch query tests
         run: python3 -I scripts/test-unread-shell.py
 
+  coverage-profile-pruning:
+    name: Coverage Profile Pruning Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      # The coverage job (main only) sets aside a profile that cannot be merged and fails past a
+      # few; this proves that on a pull request, without running the 40-minute coverage job.
+      - name: Profile pruning tests
+        run: python3 -I scripts/ci/test-prune-profraw.py
+
   docs-link-audit:
     name: Docs Relative Link Audit
     runs-on: ubuntu-latest
