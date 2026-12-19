@@ -1120,6 +1120,11 @@ fn a_delivered_value_ends_only_once_read_and_a_moment_after() {
     // The writer keeps its end until the reader has taken every byte (so it is out of `open`),
     // then `LINGER` more, so its close never races the reader's next `read`. A reader that
     // takes its time still gets the value and then end-of-file.
+    //
+    // Only a close inside `LINGER` of the read that took the last byte is a failure. The writer
+    // sees the value taken during that read at the earliest, so the bound is taken before the
+    // read starts: a bound taken after it returns moves later whenever this thread is
+    // descheduled in between, and an on-time close can then land inside it.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pipe");
     fifo::create(&path).unwrap();
@@ -1133,7 +1138,9 @@ fn a_delivered_value_ends_only_once_read_and_a_moment_after() {
     std::thread::sleep(fifo::LINGER * 3);
     let mut got = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
+    let mut last_read_started = Instant::now();
     while got.len() < "lingering-marker-09".len() {
+        last_read_started = Instant::now();
         match read_now(&mut probe) {
             Some(b) => {
                 assert!(!b.is_empty(), "ended before the value was read");
@@ -1145,12 +1152,12 @@ fn a_delivered_value_ends_only_once_read_and_a_moment_after() {
             }
         }
     }
-    let read_at = Instant::now();
     assert_eq!(got, b"lingering-marker-09");
     // Past the writer's check that the value was taken, still inside `LINGER`.
     std::thread::sleep(fifo::LINGER / 2);
     let now = read_now(&mut probe);
-    if read_at.elapsed() < fifo::LINGER {
+    // Measured after the check read returns, so the check ran no later than this.
+    if last_read_started.elapsed() < fifo::LINGER {
         assert_eq!(now, None, "the writer closed before the value was read");
     }
     ends_soon(&mut probe);
