@@ -598,7 +598,9 @@ fn lookups_do_not_use_up_the_actions_of_a_reply() {
 
     let out = wf
         .orc_chat(
-            json!({"text": "Why did it stop?", "project_id": "proj"}),
+            // Not status-shaped: "Why did it stop?" now routes to the status-answer flow
+            // (D15-26), which only answers. This request asks for an action after lookups.
+            json!({"text": "Get it running again.", "project_id": "proj"}),
             "local:test",
         )
         .unwrap();
