@@ -8,7 +8,7 @@
 2. **`pipeline-setup`, `ci-health`, `ci-maintenance`, `toolchain-upgrade` (Full):** Design & verify CI/CD PR (`pipeline-setup`); add `ci-only-debug`, `revert` call, and main coverage trend (`ci-health`); prove median CI duration drop (`ci-maintenance`); runtime/CI image upgrade PR (`toolchain-upgrade`).
 3. **`artifact-publish`, `container-image`, `preview-env` (Full):** Reproducible build → `pentester` scan → sign & push digest + `retention` cleanup (`artifact-publish`); `write`/`slim`/`base-update` Dockerfile with size & CVE delta (`container-image`); per-PR preview deploy, smoke, URL post, and auto-teardown on close (`preview-env`).
 
-## Evidence & Contract Test (`CT-1b` Full Local Parity: 16/16)
+## Evidence & Contract Test (`CT-1b` 100% Local-Assigned Parity)
 
 | Job | Measurable result | Failure case |
 |---|---|---|
@@ -21,7 +21,7 @@
 | `container-image` | `write`/`slim`/`base-update` Dockerfile emits computed image-size and CVE deltas, non-root user | Shipping a root user, unreduced critical CVEs, or missing size/CVE proof |
 | `preview-env` | Per-PR preview deploys, passes smoke, posts URL, and tears down cleanly on PR close | Leaking preview resources after PR close or skipping smoke check |
 
-Also runs **`CT-1b`** confirming **16/16** Local jobs have executable Lite and Full counterparts.
+Also runs **`CT-1b`** confirming **100%** of Local-assigned jobs (baseline 17/17 incl. `status-answer`) have executable Lite and Full counterparts.
 
 ## Dependencies
 

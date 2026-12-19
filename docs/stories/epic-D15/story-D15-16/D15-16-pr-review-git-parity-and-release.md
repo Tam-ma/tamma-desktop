@@ -11,7 +11,7 @@
    - `release`: **split into `prepare`** (blockers → semver → plan → notes/changelog → release PR merged with **auto-deploy suppressed** so merging produces **zero** tags, releases, or deploys) **and `publish`** (human gate → tag + platform release → `artifact-publish` → single `deployment-pipeline` → announce), enabling safe `release-train` coordination.
    - `hotfix` (branch from prod tag → fix → fast review → patch `release(prepare)` → human gate → `release(publish)` [single deploy, no duplicate post-release deploy] → `backport`) & `flag-rollout` (1%→10%→50%→100% with `sre` health & gate per step → `feature-flag(remove)`).
 
-## Evidence & Contract Test (`CT-1b` Wave 4 Gate: 15/16 Local Parity)
+## Evidence & Contract Test (`CT-1b` Wave 4 Baseline Local Parity)
 
 | Job | Measurable result | Failure case |
 |---|---|---|
@@ -27,7 +27,7 @@
 | `hotfix` | Patch `release(prepare)` → human gate → `release(publish)` (**exactly 1** deploy, zero deploys on reject) → `backport` PR | Running a duplicate `deployment-pipeline` after `release(publish)` or deploying on rejected gate |
 | `flag-rollout` | 1%→10%→50%→100% steps each record `sre` health + human gate → `feature-flag(remove)` | Advancing rollout step on failing health check or skipping gate |
 
-Also advances **`CT-1b`** executable Local → Lite → Full parity to 15/16 Local jobs.
+Also advances **`CT-1b`** executable Local → Lite → Full parity for all Wave 0–4 Local-assigned jobs (baseline 16/17 incl. `status-answer`).
 
 ## Dependencies
 

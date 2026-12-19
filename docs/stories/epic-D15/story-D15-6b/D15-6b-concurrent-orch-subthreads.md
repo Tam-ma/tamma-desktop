@@ -11,7 +11,7 @@ Implements the owner rule (*"now one thing, the orch should be able to handle mu
 3. **Resolve current `origin/main` conflicts:**
    - **Move `requirements` out of `orc:<project>` (`crates/tamma-workflows/src/requirements/driver.rs:99-101`, `orc.rs:2399`):** Run each requirements flow in its own flow sub-thread instead of binding it to the main project thread `orc:<project>`.
    - **Remove single-flow refusal while requirements is open (`crates/tamma-workflows/src/orc.rs:2394-2408`):** Allow the orchestrator to start a second top-level flow in a new sub-thread while an existing requirements run is open, without requiring the person's `new_request` bypass.
-   - **Replace hardcoded 4-thread side-quest cap (`crates/tamma-workflows/src/orc/subthreads.rs:575`, `MAX_LIVE_SIDE_QUESTS = 4`):** Apply the parallel-flow concurrency policy decided by the owner in **D-9** (do not hardcode a cap before **D-9** is answered).
+   - **Replace hardcoded 4-thread side-quest cap (`crates/tamma-workflows/src/orc/subthreads.rs:575`, `MAX_LIVE_SIDE_QUESTS = 4`):** Remove the hardcoded cap (`MAX_LIVE_SIDE_QUESTS = 4`); per Lawh D-9 (decided), hardware capacity or user setting decides how many top-level flow sub-threads run at once.
 
 ## Evidence & Contract Test
 
@@ -19,8 +19,8 @@ Implements the owner rule (*"now one thing, the orch should be able to handle mu
 |---|---|---|
 | Concurrent top-level flows | Orchestrator starts `requirements` (flow A) and `debug` (flow B) in the same project while A is open → both run concurrently in distinct sub-threads; `orc:<project>` main thread stays free | Refusing flow B with `WORKFLOW.START.REQUIREMENTS_OPEN` or attaching flow A to `orc:<project>` |
 | Nested flow containment | `work` spawns nested `requirements` → `plan` → `coding` → `ui-test` → all nested flows share `work`'s single sub-thread (`subthread_count == 1`) | Creating a new sub-thread for any nested child flow |
-| Parallel cap policy (**D-9**) | Enforces the **D-9** owner-chosen concurrency behavior instead of hardcoded `MAX_LIVE_SIDE_QUESTS = 4` | Silently rejecting a 5th concurrent flow under an unapproved hardcoded cap |
+| Parallel concurrency (D-9 decided) | Hardware capacity or user setting governs concurrent top-level flow sub-threads (no hardcoded cap of 4) | Silently rejecting a 5th concurrent flow under a hardcoded cap |
 
 ## Dependencies
 
-- [D15-6](../story-D15-6/D15-6-escalation-and-computed-proofs.md) · Lawh decision **D-9**
+- [D15-6](../story-D15-6/D15-6-escalation-and-computed-proofs.md)

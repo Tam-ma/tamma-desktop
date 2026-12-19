@@ -20,4 +20,4 @@
 
 ## Dependencies
 
-- [D15-5](../story-D15-5/D15-5-skills-and-flow-selection.md), [D15-10](../story-D15-10/D15-10-solution-design-principles-refactor-ux.md), [D15-20](../story-D15-20/D15-20-hosting-deploy-iac-and-infra-ops.md) · Lawh decision **D-6**
+- [D15-5](../story-D15-5/D15-5-skills-and-flow-selection.md), [D15-10](../story-D15-10/D15-10-solution-design-principles-refactor-ux.md), [D15-20](../story-D15-20/D15-20-hosting-deploy-iac-and-infra-ops.md)

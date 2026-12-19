@@ -7,7 +7,7 @@
 1. **`incident-response` (Full — grows Story 41-22):** Alert triage, severity/roles (`sre`), redacted telemetry, gated mitigations (`emergency-rollback`, flag-off, `revert`, `hotfix`, `runbook(follow)`), status cadence (`tech_writer`), RCA, `postmortem`, `runbook(write)`; Desktop chat narration.
 2. **`emergency-rollback` (Full — grows Story 41-31):** Prod-only rollback with mandatory human approval (`deploy.rollback.production` (101)), superseded-release recheck, post-rollback smoke check (`tester`), and Desktop bridge.
 3. **`postmortem` (Full — promotes 41-22 sub-flow):** Timeline from DCB events → blameless postmortem (`sre`) → panel review → tracked follow-up issues with owners & due dates.
-4. **`support-triage` (Full):** Intake + missing repro (`product_owner`, skill `support`) → dupe search (`researcher`) → impact severity + SLA + owner → reporter ack (`tech_writer`) → hand to `triage` or `incident-response` (sev1/2).
+4. **`support-triage` (Full):** Intake + missing repro (`support` role, decided D-5) → dupe search (`support`, `researcher`) → impact severity + SLA + owner (`support`) → reporter ack (`support`) → hand to `triage` or `incident-response` (sev1/2).
 5. **`runbook` (Full):** Keep existing `docs-task` `docType=runbook` write mode (`DocsWork.cs:32-37`); add `follow` (one gated step at a time, each logged, failed check routes to `escalation`), `review` (diff vs. live → PR), and `rehearse` (safe env → fix PR).
 6. **`shift-handover` (Full, scheduled):** Gather shift log + open incidents/escalations → handover note (`sre`) → next on-call acknowledges.
 
@@ -24,4 +24,4 @@
 
 ## Dependencies
 
-- [D15-6](../story-D15-6/D15-6-escalation-and-computed-proofs.md), [D15-7](../story-D15-7/D15-7-core-orchestrator-tools.md), [D15-16](../story-D15-16/D15-16-pr-review-git-parity-and-release.md) · Lawh decision **D-5**
+- [D15-6](../story-D15-6/D15-6-escalation-and-computed-proofs.md), [D15-7](../story-D15-7/D15-7-core-orchestrator-tools.md), [D15-16](../story-D15-16/D15-16-pr-review-git-parity-and-release.md)

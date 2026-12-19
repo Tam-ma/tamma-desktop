@@ -1,6 +1,6 @@
 # Engineer Flow Catalog — Architecture & Design
 
-**Status:** Draft (aligned with D13 Model Routing, D14 Full-Mode Brain-Driven, and approved owner rules)  
+**Status:** Confirmed (aligned with D13 Model Routing, D14 Full-Mode Brain-Driven, confirmed owner Lawh decisions, and `status-answer` + right-pane Overview)  
 **Date:** 2026-12-17  
 **Epic:** D15  
 **Repos:**
@@ -14,21 +14,21 @@
 
 ## 1. System Topology & Purpose-Based Tier Nesting
 
-Tamma runs engineering flows across three strictly nested tiers (**Local 16 < Lite 39 < Full 119**):
+Tamma runs engineering flows across three strictly nested tiers (initial baseline **Local 17 < Lite 40 < Full 120**, including `status-answer`; per Lawh `tier-split`, the owner decides per flow and roles follow dynamically):
 
 ```mermaid
 flowchart LR
-    CAT["Contract Catalog (flow-catalog.v1.json)<br/>119 Jobs · Purpose Map · 12 Roles · Skills · End/Event Vocab"]
+    CAT["Contract Catalog (flow-catalog.v1.json)<br/>120 Jobs · Purpose Map · 15 Roles · Skills · End/Event Vocab"]
 
-    subgraph Local["Local Tier (16 jobs · 8 roles)"]
+    subgraph Local["Local Tier (baseline 17 jobs · derived roles)"]
         LCAT["tamma-workflows catalog<br/>(adl.* offline definitions)"]
     end
 
-    subgraph Lite["Lite Tier (39 jobs · 9 roles)"]
+    subgraph Lite["Lite Tier (baseline 40 jobs · derived roles)"]
         LPACK["tamma-brain-core reference pack<br/>(pack-1.2.0.json static JSON)"]
     end
 
-    subgraph Full["Full Tier (119 jobs · 12 roles)"]
+    subgraph Full["Full Tier (baseline 120 jobs · 15 roles)"]
         ELSA["Elsa Brain Cell + SaaS Cell<br/>(WorkflowSeeder → Postgres → Studio-editable)"]
         ROUTER["BrainCellWorkflowRouter (D14-2)<br/>Brain-only Flow, Fork, Gate & Verdict Control"]
     end
@@ -50,7 +50,7 @@ flowchart LR
 
 ### Core Architectural Invariants
 
-1. **Purpose nesting (`Local < Lite < Full`), not ID/step cloning:** Each of the 16 Local jobs maps in `flow-catalog.v1.json` to a Lite counterpart (39 total) and a Full counterpart (119 total). Counterparts may have different IDs (`adl.triage` → `lite-triage` → `desktop-triage`) and progressively deeper stages, roles, and checks.
+1. **Purpose nesting (`Local < Lite < Full`), not ID/step cloning:** Per Lawh `tier-split` (D-8), the owner decides each job's tier placement, with the initial baseline of 17 Local → 40 Lite → 120 Full jobs (including `status-answer`) mapped in `flow-catalog.v1.json`. Counterparts may have different IDs (`adl.triage` → `lite-triage` → `desktop-triage`) and progressively deeper stages, roles, and checks.
 2. **Full mode: Brain alone owns flow, forks, retries, gates, and verdicts:** Desktop never overrides Brain's decisions (removes local Desktop Jev forks, `brain_exec/triage.rs:524-527` rewriting `draft.split`, and `triage.rs:380-385` dropping the local draft on any single negative review vote). Brain supplies final labels on `labels.write`; Desktop executes directives, enforces local safety invariants (sandbox confinement, pin integrity, secret-push block), and reports facts + computed proofs.
 3. **Zero source code on the wire:** Every receipt struct uses `deny_unknown_fields` and carries only closed enums, booleans, counts, numeric metrics, or SHA-256 digests—never source code, paths, diffs, or secrets.
 4. **Flow choice never picks a model (Owner Rule 3):** Jev `P3` model sizing (`hub/model_size.rs`) is removed unconditionally. Every AI turn resolves its model strictly through its canonical `role` in D13 `ModelRoutingConfig`.
@@ -94,7 +94,7 @@ Per Owner Rule 11 (*"now one thing, the orch should be able to handle multiple f
   1. `crates/tamma-workflows/src/orc.rs:2394-2408` refuses a second flow (`WORKFLOW.START.REQUIREMENTS_OPEN`) while the project's requirements run is open; only the person's explicit `new_request` starts separate work.
   2. `crates/tamma-workflows/src/requirements/driver.rs:99-101` (used at `orc.rs:2399`) places the requirements run in the main project thread `orc:<project>` instead of a sub-thread.
   3. `crates/tamma-workflows/src/orc/subthreads.rs:575` caps background side threads (`MAX_LIVE_SIDE_QUESTS`) at **4** per project.
-- **Parallel-flow cap (open in D-9):** Whether to enforce a cap on concurrent flow sub-threads (and what that cap should be) is left open in **D-9** for the owner to decide.
+- **Parallel-flow concurrency (Lawh D-9 decided):** No hardcoded cap (`MAX_LIVE_SIDE_QUESTS = 4` removed); hardware capacity or user setting decides how many top-level flow sub-threads run at once.
 
 ---
 
@@ -108,7 +108,7 @@ One checked-in schema file **`schemas/flow-catalog.v1.json`** mirrored across al
 |---|---|
 | **Job & tier map** | Declares `job_id`, `area`, `local_id?`, `lite_id?`, `full_id`, `added_in_tier`, `reach` (`O/M/S/D`), `pool` (`Desktop`, `Saas`, or `Both`), `ai_roles_by_tier`, and `stages`. |
 | **Explicit variants** | Fast path (`brief`) and `premerge`/`completion` are named catalog stages/variants—no silent runtime rewrites. |
-| **Terminal end states** | Fixed vocabulary: `completed`, `failed`, `cancelled`, `halted` (`terminal: true`). `paused` (human wait / escalation) is `terminal: false`. Max **one** terminal event per `(run_id, generation)`; reopening emits `RUN.REOPENED` starting `generation + 1` (**D-7**). |
+| **Terminal end states** | Fixed vocabulary: `completed`, `failed`, `cancelled`, `halted` (`terminal: true`). `paused` (human wait / escalation) is `terminal: false`. Max **one** terminal event per `(run_id, generation)`; reopening emits `RUN.REOPENED` starting `generation + 1`. |
 | **Uniform fields** | Separate `definitionId` vs. `runId`; single `turnId`; `status` (run state) vs. `outcome` (event result); closed `reasonCode`; required `STAGE.STARTED.role`; `schema_version` bumped on shape changes. |
 
 ### 3.2 Unified `escalation` Backbone (Never Auto-Resumes Stopped Runs)
@@ -139,7 +139,7 @@ stateDiagram-v2
 | **Perf / CI delta** | N-run mean, stdev, p50/p95/p99 before vs. after | `perf_delta { metric, before, after, stdev, beyond_noise }` |
 | **Stability / race** | N-run varied order/seed/parallelism or `-race`/TSan | `stability { runs, failures_before, failures_after, race_clean }` |
 | **DB & restore** | Dry-run vs. commit `rowsAffected` equality; restore timer + integrity counts | `db_proof { dry_run_rows, applied_rows, backup_age_h, rto_s }` |
-| **Tool / gate proof** | Empty IaC plan, CVE delta, DNS/TLS/cert probe, Mermaid render exit 0, 100% AC trace | `tool_proof { check_kind, passed, before_count?, after_count? }` |
+| **Tool / gate proof** | Empty IaC plan, CVE delta, DNS/TLS/cert probe, Mermaid render exit 0, 100% AC trace, `status-answer` claim-to-read-source backing | `tool_proof { check_kind, passed, before_count?, after_count? }` |
 
 ### 3.4 Control Plane Parity Across All 3 Tiers (Local, Lite, Full)
 
@@ -159,16 +159,16 @@ Narration, Stop, Intervene, Refusal (Insist-never-force), and Interruption Follo
 
 ### 4.1 Wire `Role` Enum & Exact Tiered Settings (Zero Grouping)
 
-Expand `Role` across `tamma-brain-protocol/src/v1.rs`, `tamma-brain-client/src/protocol.rs`, and `Tamma.ElsaServer/BrainCell/BrainCellDtos.cs` to the **12 canonical roles**:
-`orchestrator`, `product_owner`, `developer`, `devops`, `sre`, `tester`, `architect`, `reviewer`, `pentester`, `tech_writer`, `ux_designer`, `researcher`.
+Expand `Role` across `tamma-brain-protocol/src/v1.rs`, `tamma-brain-client/src/protocol.rs`, and `Tamma.ElsaServer/BrainCell/BrainCellDtos.cs` to the **15 canonical roles**:
+`orchestrator`, `product_owner`, `developer`, `devops`, `sre`, `tester`, `architect`, `reviewer`, `pentester`, `tech_writer`, `ux_designer`, `researcher`, `dba`, `scrum_master`, `support`.
 
-- **Desktop Settings (`tamma-providers/src/roles.rs`, `apps/desktop/src/lib/settings/roles.ts`):** Replace the 8 grouped `WORK_ROLES` buckets with 12 ungrouped roles. Visible roles for tier `T` are derived strictly from `flow-catalog.v1.json`'s implemented flows at the current wave (`SettingsRoles(T) == Union(ai_turn_roles(implemented(T)))`), converging to the final `8 / 9 / 12` role counts at the final gate (Wave 6 `D15-24`).
+- **Desktop Settings (`tamma-providers/src/roles.rs`, `apps/desktop/src/lib/settings/roles.ts`):** Replace the 8 grouped `WORK_ROLES` buckets with 15 ungrouped roles. Visible roles for tier `T` are derived strictly and dynamically from `flow-catalog.v1.json`'s implemented flows for tier `T` (`SettingsRoles(T) == Union(ai_turn_roles(implemented(T)))`) — per Lawh `tier-split` (D-8), roles follow from the flows each tier has rather than hardcoded counts.
 - **Security role split:** Security & threat-model design runs as `architect` (`skill: "security-design"`); security review, audits, and triage security seat run as `pentester`; security code fixes run as `developer`.
-- **Legacy mapping:** `orc`/`chat` → `orchestrator`; `implementer`/`debugger`/`repairer`/`coder`/`senior_developer` → `developer`; `planner` → `architect`; `analyst`/`triager` → `product_owner`; `security` → `pentester`; `writer`/`tech-writer` → `tech_writer`; `ux-designer` → `ux_designer`; `lead` → splits to `product_owner` + `researcher`.
+- **Legacy mapping:** `orc`/`chat` → `orchestrator`; `implementer`/`debugger`/`repairer`/`coder`/`senior_developer` → `developer`; `planner` → `architect`; `analyst`/`triager` → `product_owner`; `security` → `pentester`; `writer`/`tech-writer` → `tech_writer`; `ux-designer` → `ux_designer`; `lead` → splits to `product_owner` + `researcher`; `scrum_master` stays canonical `scrum_master`.
 
 ### 4.2 Skills Attachment (`skill` on `ProviderTurn` & `StageDef`)
 
-Steps attach an optional `skill: Option<String>` alongside `role` (`solution-architecture`, `domain-architecture`, `network-architecture`, `cloud-architecture`, `enterprise-architecture`, `design-principles`, `security-design`, `database`, `scrum`, `project-management`, `support`). `role` selects the Settings model order; `skill` loads `prompts/skills/<skill>.md` and output validators. `ModelTier` is deprecated/ignored for model selection on v3.
+Steps attach an optional `skill: Option<String>` alongside `role`: the 7 `architect` skills (`solution-architecture`, `domain-architecture`, `network-architecture`, `cloud-architecture`, `enterprise-architecture`, `design-principles`, `security-design`, decided D-6) plus `project-management` (pending D-3 PM role clarification before Wave 6). `database`, `scrum`, and `support` are **own canonical roles** (`dba`, `scrum_master`, `support`, decided D-2/D-4/D-5), not skills. `role` selects the Settings model order; `skill` loads `prompts/skills/<skill>.md` and output validators. `ModelTier` is deprecated/ignored for model selection on v3.
 
 ### 4.3 Separating Logical Step Owner, Review Operation, and Executed Role
 
@@ -181,7 +181,7 @@ Fixing `brain_exec.rs:613` and `tamma-brain-client/src/triage.rs:34,42`:
    - Today `brain_exec.rs:613` extracts review votes only when `role == Role::Reviewer`, which breaks specialist review seats (`developer`, `tester`, `pentester`, `devops`) on `decision.review.*`.
    - Add an explicit operation flag on `StepDirective` / `ExactCall::ProviderTurn` (`review_vote: bool` or `output_schema: "review_vote" | "review_findings"`). `DaemonExecutor` parses `review_approved` / `ReviewVerdict` whenever the directive declares a review operation—regardless of which role ran the turn.
 3. **End-to-end `executed_role` serialization & triage protocol updates (`tamma-brain-client`, `tamma-brain-protocol`, `BrainCellDtos.cs`, `DesktopTriagePolicy.cs:134-151`):**
-   - Update `DESKTOP_TRIAGE_STAGES` to include `"decision.review.pentester"` (keeping `"decision.review.security"` as a legacy v1/v2 alias) and team-split stages per **D-1**.
+   - Update `DESKTOP_TRIAGE_STAGES` to include `"decision.review.pentester"` (keeping `"decision.review.security"` as a legacy v1/v2 alias) and 5-role triage-team draft/vote split stages (D-1 decided).
    - Preserve `executed_role` across the **real production serialization path**—not just the test-checked `ALLOWED_RECEIPT_FIELDS` allowlist: wire it through Desktop's receipt builders (`brain_exec.rs` / `brain_exec/triage.rs`), `tamma-brain-client`/`tamma-brain-protocol` typed `StepReceipt`, Brain's typed `StepReceipt` (`BrainCellDtos.cs`), and Elsa's `DesktopTriagePolicy.ReceiptJsonFor` (`DesktopTriagePolicy.cs:134-151`, which today rebuilds a fresh `StepReceipt` and would drop any uncopied field), plus `ALLOWED_RECEIPT_FIELDS` (`&["status", "review_approved", "triage", "executed_role"]`). Verified end-to-end across Desktop → gateway → Brain → `ReceiptJsonFor` on AI turns (and omitted on bookkeeping steps).
 
 ---
@@ -192,6 +192,7 @@ Fixing `brain_exec.rs:613` and `tamma-brain-client/src/triage.rs:34,42`:
 - **Full mode — zero Desktop forks or overrides:**
   - Brain's `BrainCellWorkflowRouter` (feeding D14-2) and Elsa policies resolve **100%** of flow selection, forks (`TriageSize`, `FailureRecovery`, `ReviewResult`, `VerifyRepair`, `Notification`), retries, gates, and verdicts from closed `ClientStartFacts` + `TaskSignals`.
   - **Remove all Desktop Jev forks from the Full-mode path**, delete `triage_size_fork` overriding `draft.split` (`crates/tammad/src/brain_exec/triage.rs:524-527`), and delete `triage_state().drop_draft()` wiping the draft on a single negative review vote (`triage.rs:380-385`). Brain supplies the exact final `tamma:` labels on `labels.write`; Desktop only writes them and never recalculates triage verdicts locally.
+- **Mandatory `status-answer` flow-selection rule (`D15-26`):** On every tier (Local, Lite, Full, and SaaS WebSocket chat), any status-shaped user question (*"is X done?"*, *"what's waiting on me?"*, *"did we decide Y?"*, *"why did the run stop?"*) routes unconditionally to `status-answer`, never to a direct orchestrator answer. Live sources always win over docs/PR bodies, and a computed done check rejects any state claim lacking a source read in `gather`, looping back to `gather`.
 - **Local / Lite mode:** Offline Local (and Lite pack start) may use deterministic rules + optional abstract Jev `FlowSelection` strictly to pick a **flow**, never a model and never in Full mode.
 
 ---
@@ -201,12 +202,12 @@ Fixing `brain_exec.rs:613` and `tamma-brain-client/src/triage.rs:34,42`:
 ### 6.1 Wave 0 Triage Delta Across All 3 Repos
 
 - **Local (`tamma-desktop`):** `adl.triage` runs as `orchestrator` ("Local, triage should be to orch"); remove `"triager"` everywhere; delete `brain_exec/triage.rs:524-527` split override and `triage.rs:380-385` `drop_draft()` override (write Brain's supplied labels verbatim on `labels.write`); separate review vote extraction from `Role::Reviewer`; allow `executed_role` + `decision.review.pentester` in `tamma-brain-client/src/triage.rs`.
-- **Lite (`tamma-brain`):** Expand `Role` to 12 roles; allow `executed_role` + `decision.review.pentester` in `tamma-brain-protocol/src/triage.rs`; add `lite-triage` (`product_owner` + `orchestrator` bookkeeping) to `pack-1.2.0.json`; Lite `split-work` uses a **Lite-only team** (`developer`, `product_owner`, `tester` — never `pentester`/`devops`).
-- **Full (`tamma`):** Expand `BrainRole` to 12 roles; fix `DesktopTriagePolicy.cs` to match `TriageItemCycleWorkflow.cs` + `RolePhaseMap.cs` (`orchestrator`, `developer`, `product_owner`, 4 specialist seats `developer`/`tester`/`pentester`/`devops` each on its own model list, and team `split.decompose` per **D-1**).
+- **Lite (`tamma-brain`):** Expand `Role` to 15 roles; allow `executed_role` + `decision.review.pentester` in `tamma-brain-protocol/src/triage.rs`; add `lite-triage` (`product_owner` + `orchestrator` bookkeeping) to `pack-1.2.0.json`; Lite `split-work` uses a **Lite-only team** (`developer`, `product_owner`, `tester` — never `pentester`/`devops`).
+- **Full (`tamma`):** Expand `BrainRole` to 15 roles; fix `DesktopTriagePolicy.cs` to match `TriageItemCycleWorkflow.cs` + `RolePhaseMap.cs` (`orchestrator`, `developer`, `product_owner`, 4 specialist seats `developer`/`tester`/`pentester`/`devops` each on its own model list, and 5-role triage-team draft & vote `split.decompose` with `orchestrator` tie-break, D-1 decided).
 
 ### 6.2 Wave 7 Lawh Review Harness
 
-`scripts/flow-review-publish` reads `flow-catalog.v1.json` + captured real run traces and publishes **119 Lawh sections** (strictly **one item per job**, showing Local/Lite/Full side by side with steps, roles, triggers, gates, end outcomes, tier additions, and real run evidence per version). `docs/stories/epic-D15/review-status.yaml` tracks each job individually: **each job is done once its own Lawh item is approved** (covering all its tier versions); all 119 approved closes Epic D15.
+`scripts/flow-review-publish` reads `flow-catalog.v1.json` + captured real run traces and publishes **120 Lawh sections** (strictly **one item per job**, showing Local/Lite/Full side by side with steps, roles, triggers, gates, per-flow tier choice, end outcomes, tier additions, and real run evidence per version). `docs/stories/epic-D15/review-status.yaml` tracks each job individually: **each job is done once its own Lawh item is approved** (covering all its tier versions); all 120 approved closes Epic D15. Wave 7 runs once each job has real run evidence; do not block building earlier waves on it.
 
 ---
 
@@ -214,11 +215,11 @@ Fixing `brain_exec.rs:613` and `tamma-brain-client/src/triage.rs:34,42`:
 
 | Test ID | Active from | What it asserts |
 |---|---|---|
-| **CT-1a · Planned Tier Nesting** | Wave 1 (`D15-4`) | `flow-catalog.v1.json` maps every Local job to a Lite and Full counterpart, every Lite job to a Full counterpart, and satisfies `local_count < lite_count < full_count` (`16 < 39 < 119`). |
-| **CT-1b · Executable Tier Nesting** | Incremental per wave; full parity at Wave 5–6 | Every flow marked `implemented` in `flow-catalog.v1.json` resolves to an executable Local definition / Lite pack entry / Full Elsa definition; full 16/16 Local→Lite→Full executable parity gated after Wave 4 (`D15-16`) + Wave 5 (`D15-19`), and full 16 < 39 < 119 at Wave 6 (`D15-24`). |
-| **CT-2 · Exact Roles × Tier Equality** | Incremental from Wave 0 (`D15-1`); final `8/9/12` at Wave 6 | At each wave, for every tier `T`, `SettingsRoles(T) == Union(ai_turn_roles(implemented(T)))` (**exact equality** over implemented flows, zero legacy names); final gate (`D15-24`) enforces exact `8 / 9 / 12` counts. |
+| **CT-1a · Planned Tier Nesting** | Wave 1 (`D15-4`) | `flow-catalog.v1.json` maps every Local job to a Lite and Full counterpart, every Lite job to a Full counterpart, and satisfies `local_count < lite_count < full_count` (initial baseline `17 < 40 < 120`, derived dynamically from per-flow tier assignments). |
+| **CT-1b · Executable Tier Nesting** | Incremental per wave; full parity at Wave 5–6 | Every flow marked `implemented` in `flow-catalog.v1.json` resolves to an executable Local definition / Lite pack entry / Full Elsa definition; 100% of Local-assigned flows achieve Local→Lite→Full executable parity by Wave 5 (`D15-19`), and 100% of all catalog flows by Wave 6 (`D15-24`). |
+| **CT-2 · Exact Roles × Tier Equality** | Incremental from Wave 0 (`D15-1`); full catalog at Wave 6 | At every wave, for every tier `T`, `SettingsRoles(T) == Union(ai_turn_roles(implemented(T)))` (**exact equality** derived dynamically from each tier's implemented flows over the 15 canonical roles, zero legacy names). |
 | **CT-3 · Executed-Role & Review-Op Integrity** | Wave 0 (`D15-2`, `D15-2b`, `D15-3`) | Every `ProviderTurn` reports `executed_role == expected_role` from real `brain_exec.rs:584` `run_turn_streaming` → `run_turn_inner` admission (including failover); bookkeeping steps report `executed_role == None`; specialist review turns extract votes regardless of role; Desktop never overrides Brain's `triage.split` or final labels. |
 | **CT-4 · Zero-Code Privacy & Terminal Ends** | Wave 1 (`D15-4`, `D15-6`) | `deny_unknown_fields` on all receipt/proof structs; rejects paths/secrets/free text; max 1 terminal event per `(run_id, generation)`. |
 | **CT-5 · Flow Choice Never Picks Model** | Wave 1 (`D15-5`) | `hub/model_size.rs` model switching is gone; every AI turn uses the #1 available model in its role's D13 `ModelRoutingConfig`. |
-| **CT-6 · Studio Seed Pool Audit** | Incremental from Wave 1 (`D15-4`); all 119 at Wave 6 | Every **implemented** Full catalog workflow is DB-seeded (`IsReadonly = false`) in its intended pool (`Desktop`, `Saas`, or `Both`), absent from wrong pools, and preserves Studio edits across restarts; final gate (`D15-24`) asserts all 119 definitions. |
+| **CT-6 · Studio Seed Pool Audit** | Incremental from Wave 1 (`D15-4`); all 120 at Wave 6 | Every **implemented** Full catalog workflow is DB-seeded (`IsReadonly = false`) in its intended pool (`Desktop`, `Saas`, or `Both`), absent from wrong pools, and preserves Studio edits across restarts; final gate (`D15-24`) asserts all 120 definitions. |
 | **CT-7 · Cross-Tier Control Plane & Stop Guard** | Wave 1 (`D15-6`) | Shared test on **Local, Lite, and Full**: Narration → Stop (including during escalation) → Escalation resolve → Daemon restart → Delayed follow-up (*Continue* or *Leave it*, zero auto-resume) + Refusal insist-never-force. |

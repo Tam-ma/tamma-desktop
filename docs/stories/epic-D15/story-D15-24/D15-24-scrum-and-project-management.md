@@ -5,8 +5,8 @@
 ## Behaviour
 
 1. **Tracker data layer (`Tam-ma/tamma`):** Add `goal` to `SprintPlan`/iterations, DoR & DoD checklists, daily remaining-work snapshots (burndown), and velocity computed from closed iterations (`EstimateScale.cs`).
-2. **8 Scrum flows (Full, `scrum` skill on agent roles `product_owner` + `researcher` + `tech_writer` per **D-2**):** `backlog-prioritization`, `backlog-refinement`, `sprint-planning`, `daily-scrum` (grows Story 41-7 `standup-synthesis`), `sprint-review`, `retrospective`, `sprint-close`, `sprint-change`.
-3. **8 PM flows (Full, `project-management` skill on agent roles `product_owner` + `researcher` + `tech_writer` + `architect` per **D-3**):** `roadmap-planning`, `status-report`, `project-charter`, `project-plan`, `risk-review`, `scope-change`, `release-train` (runs `release(prepare)` per repo in dependency order with auto-deploy suppressed on PR merge → **joint human go/no-go gate** → runs `release(publish)` only if approved, 1 deploy/repo), `project-close`.
+2. **8 Scrum flows (Full, canonical `scrum_master` role — decided D-2 — with `product_owner`, `researcher`, `tech_writer`):** `backlog-prioritization`, `backlog-refinement`, `sprint-planning`, `daily-scrum` (grows Story 41-7 `standup-synthesis`), `sprint-review`, `retrospective`, `sprint-close`, `sprint-change`.
+3. **8 PM flows (Full; note: `project-manager` D-3 was withdrawn with owner question *"i said the orch is PM right or not?"* — confirm PM role assignment with owner before Wave 6 implementation):** `roadmap-planning`, `status-report`, `project-charter`, `project-plan`, `risk-review`, `scope-change`, `release-train` (runs `release(prepare)` per repo in dependency order with auto-deploy suppressed on PR merge → **joint human go/no-go gate** → runs `release(publish)` only if approved, 1 deploy/repo), `project-close`.
 
 ## Evidence & Contract Test (Final Gates: `CT-1b`, `CT-2`, `CT-6`)
 
@@ -31,8 +31,8 @@ Every one of the 16 jobs asserts a concrete measurable result and failure case:
 | `release-train` | All repos `release(prepare)` succeed (zero auto-deploy) → joint human go/no-go → `release(publish)` in order (**exactly 1** deploy/repo) | **Go/no-go rejected → asserts `tags == 0`, `releases == 0`, `deploys == 0` across all repos; approved → asserts >1 deploy/repo fails** |
 | `project-close` | Zero open/unmoved items + final retro + lessons-learned doc + archived | Archiving while open items remain unmoved |
 
-Also enforces the **final Wave 6 gates**: **`CT-1b`** (`Local (16) < Lite (39) < Full (119)`), **`CT-2`** (exact final `8 / 9 / 12` Settings roles), and **`CT-6`** (all 119 Full workflow definitions Studio-seeded in their intended pools).
+Also enforces the **final Wave 6 gates**: **`CT-1b`** (100% of catalog flows obeying `local_count < lite_count < full_count`, baseline `17 < 40 < 120`), **`CT-2`** (exact dynamic equality `SettingsRoles(T) == Union(ai_turn_roles(implemented(T)))` over the 15 canonical roles), and **`CT-6`** (all 120 Full workflow definitions Studio-seeded in their intended pools).
 
 ## Dependencies
 
-- [D15-12](../story-D15-12/D15-12-requirements-plan-spec-split-work.md), [D15-16](../story-D15-16/D15-16-pr-review-git-parity-and-release.md), [D15-23](../story-D15-23/D15-23-docs-diagrams-onboarding-meetings.md) · Lawh decisions **D-2**, **D-3**
+- [D15-12](../story-D15-12/D15-12-requirements-plan-spec-split-work.md), [D15-16](../story-D15-16/D15-16-pr-review-git-parity-and-release.md), [D15-23](../story-D15-23/D15-23-docs-diagrams-onboarding-meetings.md) *(confirm D-3 withdrawn PM role question with owner before starting Wave 6)*

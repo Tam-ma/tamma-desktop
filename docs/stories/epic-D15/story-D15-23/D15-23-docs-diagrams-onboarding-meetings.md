@@ -12,9 +12,9 @@
 
 | Job | Measurable result | Failure case |
 |---|---|---|
-| `docs-task` | Supports `task` & `impact` modes plus all 8 `docType` wire values (`user` [default, optional alias `user-guide`], `api`, `runbook`, `readme`, `contributing`, `migration-guide`, `architecture`, `code-comments`) on Full and Lite (Lite uses only the 9 Lite roles) | Breaking existing `impact` mode or `user`/`runbook` `docType` wire values, or referencing non-Lite role on Lite |
+| `docs-task` | Supports `task` & `impact` modes plus all 8 `docType` wire values (`user` [default, optional alias `user-guide`], `api`, `runbook`, `readme`, `contributing`, `migration-guide`, `architecture`, `code-comments`) on Full and Lite (Lite uses only the roles of Lite-assigned flows) | Breaking existing `impact` mode or `user`/`runbook` `docType` wire values, or referencing non-Lite role on Lite |
 | `diagram-update` | Mermaid draft passes `tool_proof` from real `diagram.render` exit 0, reviewed and committed | Invalid Mermaid syntax passing gate or committing unrendered diagram |
-| `meeting-actions` | Extracted actions confirmed by human before linked tracker issues are created (Lite uses only 9 Lite roles) | Creating unconfirmed issues or dropping action owners |
+| `meeting-actions` | Extracted actions confirmed by human before linked tracker issues are created (Lite uses only the roles of Lite-assigned flows) | Creating unconfirmed issues or dropping action owners |
 | `docs-drift-scan` | Scheduled scan compares recent merges vs. docs and files drift issues or starts `docs-task` | Schedule failing to trigger or filing empty no-drift issues |
 | `onboarding` | Fresh dev setup verified, `CONTRIBUTING` refreshed, good-first issues labelled, `mentorship` linked | Failing fresh dev-setup check silently |
 | `mentorship` | Real quality-gate coverage output recorded (simulated fallback in `QualityGateCheckActivity.cs:137,247,314` removed) | Returning simulated/hardcoded coverage when coverage tool fails |

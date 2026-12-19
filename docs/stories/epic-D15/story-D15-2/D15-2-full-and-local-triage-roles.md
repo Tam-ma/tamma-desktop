@@ -4,7 +4,7 @@
 
 ## Behaviour
 
-1. **Full `desktop-triage` (`Tamma.ElsaServer/BrainCell/DesktopTriagePolicy.cs`, `RolePhaseMap.cs`):** Fix to match `TriageItemCycleWorkflow.cs`: `mark`/`split.create`/`labels.write`/`unmark` (`orchestrator` bookkeeping, no LLM); `triage.context` → `developer` (`triage-context-scan`); `ambiguity.*`, `decision.ac`, `decision.draft` → `product_owner`; `decision.review.*` → 4 specialist seats (`developer` [`triage-defect`], `tester` [`triage-defect`], `pentester` [`assess-vulnerability`], `devops` [`diagnose-incident`]), each selecting from its own Settings model list; `split.decompose` → team split per **D-1**.
+1. **Full `desktop-triage` (`Tamma.ElsaServer/BrainCell/DesktopTriagePolicy.cs`, `RolePhaseMap.cs`):** Fix to match `TriageItemCycleWorkflow.cs`: `mark`/`split.create`/`labels.write`/`unmark` (`orchestrator` bookkeeping, no LLM); `triage.context` → `developer` (`triage-context-scan`); `ambiguity.*`, `decision.ac`, `decision.draft` → `product_owner`; `decision.review.*` → 4 specialist seats (`developer` [`triage-defect`], `tester` [`triage-defect`], `pentester` [`assess-vulnerability`], `devops` [`diagnose-incident`]), each selecting from its own Settings model list; `split.decompose` → 5-role triage team drafts & votes (Lawh D-1 Option A decided: `developer` drafts 2–8 ordered children; `product_owner`, `tester`, `pentester`, `devops` review & vote on their own model lists, majority ≤2 rounds; `orchestrator` decides on tie or no agreement).
 2. **Separate review operation from `Role::Reviewer` (`brain_exec.rs:613`):** Add explicit review-operation metadata (`review_vote` / `output_schema`) on `StepDirective` so `DaemonExecutor` extracts `review_approved` votes on any specialist role turn, not only `Role::Reviewer`.
 3. **Preserve `executed_role` across the real serialization path (`brain_exec.rs`, `brain_exec/triage.rs`, `tamma-brain-client`, `tamma-brain-protocol`, `BrainCellDtos.cs`, `DesktopTriagePolicy.cs:134-151`):** Add `"decision.review.pentester"` (keeping `"decision.review.security"` only as legacy alias) and propagate `executed_role` end-to-end through Desktop's receipt builders, typed `StepReceipt` on client/gateway/Brain, and Elsa's `DesktopTriagePolicy.ReceiptJsonFor` (`DesktopTriagePolicy.cs:134-151`), in addition to `ALLOWED_RECEIPT_FIELDS`.
 4. **Local `adl.triage` (`tamma-workflows/src/engine.rs:679-684`, `role_prompts.rs`):** Run strictly under `"orchestrator"` ("Local, triage should be to orch") and remove `"triager"`.
@@ -19,4 +19,4 @@
 
 ## Dependencies
 
-- [D15-1](../story-D15-1/D15-1-canonical-roles-tiered-settings.md) · Lawh decision **D-1**
+- [D15-1](../story-D15-1/D15-1-canonical-roles-tiered-settings.md)
