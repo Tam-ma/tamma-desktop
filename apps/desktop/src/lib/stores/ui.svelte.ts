@@ -398,9 +398,8 @@ export class UiStore {
   }
 
   openCheckpoint(checkpointId: string): void {
-    this.focusCheckpoint = checkpointId;
-    this.focusCheckpointRequest += 1;
     if (!this.showDiffPrTab) {
+      // Nothing is remembered: turning the tab on later must not jump to this checkpoint.
       this.notice = {
         level: "info",
         message: i18n.t("overview.diffHiddenNotice"),
@@ -411,6 +410,8 @@ export class UiStore {
       };
       return;
     }
+    this.focusCheckpoint = checkpointId;
+    this.focusCheckpointRequest += 1;
     this.openRight("diff");
   }
 
@@ -546,7 +547,11 @@ export class UiStore {
    * which case the tab is only badged.
    */
   attention(tab: RightTab): void {
-    if (!isRightTabEnabled(tab, i18n.experimental, this.showDiffPrTab)) return;
+    if (!isRightTabEnabled(tab, i18n.experimental, this.showDiffPrTab)) {
+      // Without Lawh the Decisions tab is off, but a pending decision still shows (and opens) in Overview.
+      if (tab !== "lawh") return;
+      tab = "overview";
+    }
     if (this.autoOpen && !this.zen) {
       this.rightOpen = true;
       this.setRightTab(tab);

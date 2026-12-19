@@ -32,6 +32,7 @@
       state: daemon.state,
       approvals: daemon.approvals,
       lawhEnabled: lawhAccess.on,
+      subThreads: daemon.projectSubThreads,
       t: (k, p) => i18n.t(k, p),
     }),
   );
@@ -39,8 +40,13 @@
   let selectedDoc = $state<{ title: string; docType?: string; body: string; source?: SourceLink; loading?: boolean } | null>(null);
   let previewEl = $state<HTMLElement | null>(null);
   let previewSeq = 0;
+  let previewOpener: HTMLElement | null = null;
 
-  function showPreview(doc: { title: string; docType?: string; body: string; source?: SourceLink; loading?: boolean }): void {
+  /** Shows a preview; returns its sequence number so a late document fetch can't overwrite a newer preview. */
+  function showPreview(doc: { title: string; docType?: string; body: string; source?: SourceLink; loading?: boolean }): number {
+    const seq = ++previewSeq;
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    previewOpener = active instanceof HTMLElement ? active : null;
     selectedDoc = doc;
     queueMicrotask(() => {
       if (previewEl) {
@@ -50,6 +56,15 @@
         previewEl.focus({ preventScroll: true });
       }
     });
+    return seq;
+  }
+
+  function closePreview(): void {
+    selectedDoc = null;
+    previewSeq++;
+    const opener = previewOpener;
+    previewOpener = null;
+    if (opener?.isConnected) opener.focus();
   }
 
   async function hydrateDocument(docId: string, seq: number, fallbackBody: string): Promise<void> {
@@ -57,9 +72,9 @@
     try {
       const res = (await daemon.call({ op: "document_get", document_id: docId })) as Record<string, unknown> | null;
       if (seq !== previewSeq || !selectedDoc) return;
-      const env = (res?.["document"] as Record<string, unknown> | undefined) ?? res;
-      const bodyObj = (env?.["body"] as Record<string, unknown> | undefined) ?? env;
-      const formatted = formatDocumentBody(bodyObj);
+      const env = res?.["document"] as Record<string, unknown> | undefined;
+      // Only the document's own body is shown; never the response envelope.
+      const formatted = formatDocumentBody(env?.["body"] as Record<string, unknown> | undefined);
       selectedDoc = {
         ...selectedDoc,
         body: formatted ?? fallbackBody,
@@ -88,6 +103,10 @@
       else ui.openView("inbox");
       return;
     }
+    if (source.kind === "inbox") {
+      ui.openView("inbox");
+      return;
+    }
     if (source.kind === "thread" && source.id) {
       openSubThread(source.id);
       return;
@@ -113,8 +132,7 @@
     if (target.kind === "doc") {
       const fallback = target.body ?? i18n.t("overview.docs.previewUnavailable", { id: target.docId });
       const needsFetch = !target.body && daemon.connection.phase === "connected";
-      const seq = ++previewSeq;
-      showPreview({
+      const seq = showPreview({
         title: target.title,
         docType: target.docType,
         body: needsFetch ? i18n.t("overview.docs.loading") : fallback,
@@ -131,6 +149,10 @@
     }
     if (target.kind === "thread") {
       openSubThread(target.threadId);
+      return;
+    }
+    if (target.kind === "inbox") {
+      ui.openView("inbox");
       return;
     }
     if (target.kind === "run") {
@@ -167,6 +189,20 @@
     }
   }
 
+  /** Whether clicking a source does something; otherwise it renders as plain text. */
+  function sourceActionable(source: SourceLink): boolean {
+    if (source.kind === "inbox") return true;
+    if (source.kind === "event") return Boolean(source.url);
+    return Boolean(source.id || source.url);
+  }
+
+  function docTypeLabel(docType: string | undefined): string {
+    if (docType === "spec") return i18n.t("overview.docType.spec");
+    if (docType === "design") return i18n.t("overview.docType.design");
+    if (docType === "plan") return i18n.t("overview.docType.plan");
+    return docType ?? "";
+  }
+
   function handleTreeSelect(node: OverviewTreeNode, target: OverviewNodeTarget): void {
     handleTarget(node.title, target);
   }
@@ -174,8 +210,7 @@
   function openDocCard(doc: OverviewDocItem): void {
     const fallback = doc.body ?? doc.summary;
     const needsFetch = !doc.body && doc.source.kind === "doc" && Boolean(doc.source.id) && daemon.connection.phase === "connected";
-    const seq = ++previewSeq;
-    showPreview({
+    const seq = showPreview({
       title: doc.title,
       docType: doc.docType,
       body: needsFetch ? i18n.t("overview.docs.loading") : fallback,
@@ -218,9 +253,16 @@
   {/if}
 
   {#if selectedDoc}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions (Esc closes the focused preview) -->
     <section
       bind:this={previewEl}
       tabindex="-1"
+      onkeydown={(e) => {
+        if (e.key === "Escape") {
+          e.stopPropagation();
+          closePreview();
+        }
+      }}
       class="rounded-lg border border-accent/40 bg-surface-2 p-3 text-xs focus:outline-2 focus:outline-accent"
       aria-label={selectedDoc.title}
       data-testid="overview-inline-doc"
@@ -228,7 +270,7 @@
       <div class="flex items-start justify-between gap-2">
         <div class="min-w-0">
           {#if selectedDoc.docType}
-            <span class="chip !h-4 text-[10px] uppercase">{selectedDoc.docType}</span>
+            <span class="chip !h-4 text-[10px] uppercase">{docTypeLabel(selectedDoc.docType)}</span>
           {/if}
           <h3 class="mt-1 truncate text-xs font-semibold text-fg">{selectedDoc.title}</h3>
         </div>
@@ -236,7 +278,7 @@
           type="button"
           class="icon-btn !size-6 shrink-0"
           aria-label={i18n.t("overview.docs.closePreview")}
-          onclick={() => (selectedDoc = null)}
+          onclick={closePreview}
           data-testid="overview-inline-doc-close"
         >
           <Icon name="x" size={13} />
@@ -270,13 +312,17 @@
               <Icon name="alert" size={12} class="shrink-0" />
               <span class="truncate font-medium">{i18n.t("overview.status.stalePrefix")}: <bdi>{flag.text}</bdi></span>
             </span>
-            <button
-              type="button"
-              class="shrink-0 underline hover:opacity-80"
-              onclick={() => openSource(flag.source)}
-            >
-              {flag.source.label}
-            </button>
+            {#if sourceActionable(flag.source)}
+              <button
+                type="button"
+                class="shrink-0 underline hover:opacity-80"
+                onclick={() => openSource(flag.source)}
+              >
+                {flag.source.label}
+              </button>
+            {:else}
+              <span class="shrink-0">{flag.source.label}</span>
+            {/if}
           </div>
         {/each}
       </div>
@@ -301,18 +347,24 @@
                     <bdi>{item.text}</bdi>
                     {#if item.waitingOn}
                       <span class="ms-1 rounded bg-warn/15 px-1 py-0.5 text-[10px] font-medium text-warn">
-                        {i18n.t("overview.status.waitingOn", { who: item.waitingOn })}
+                        {item.waitingOn === i18n.t("overview.actor.you")
+                          ? i18n.t("overview.status.waitingOnYou")
+                          : i18n.t("overview.status.waitingOn", { who: item.waitingOn })}
                       </span>
                     {/if}
                   </span>
-                  <button
-                    type="button"
-                    class="shrink-0 font-mono text-[10px] text-accent underline-offset-2 hover:underline"
-                    onclick={() => openSource(item.source)}
-                    data-testid="overview-source-link"
-                  >
-                    {item.source.label}
-                  </button>
+                  {#if sourceActionable(item.source)}
+                    <button
+                      type="button"
+                      class="shrink-0 font-mono text-[10px] text-accent underline-offset-2 hover:underline"
+                      onclick={() => openSource(item.source)}
+                      data-testid="overview-source-link"
+                    >
+                      {item.source.label}
+                    </button>
+                  {:else}
+                    <span class="shrink-0 font-mono text-[10px] text-muted" data-testid="overview-source-label">{item.source.label}</span>
+                  {/if}
                 </li>
               {/each}
             </ul>
@@ -328,14 +380,18 @@
               {#each model.status.next as item (item.id)}
                 <li class="flex items-start justify-between gap-2 text-2xs">
                   <span class="min-w-0 flex-1 text-fg"><bdi>{item.text}</bdi></span>
-                  <button
-                    type="button"
-                    class="shrink-0 font-mono text-[10px] text-accent underline-offset-2 hover:underline"
-                    onclick={() => openSource(item.source)}
-                    data-testid="overview-source-link"
-                  >
-                    {item.source.label}
-                  </button>
+                  {#if sourceActionable(item.source)}
+                    <button
+                      type="button"
+                      class="shrink-0 font-mono text-[10px] text-accent underline-offset-2 hover:underline"
+                      onclick={() => openSource(item.source)}
+                      data-testid="overview-source-link"
+                    >
+                      {item.source.label}
+                    </button>
+                  {:else}
+                    <span class="shrink-0 font-mono text-[10px] text-muted" data-testid="overview-source-label">{item.source.label}</span>
+                  {/if}
                 </li>
               {/each}
             </ul>
@@ -351,14 +407,18 @@
               {#each model.status.done as item (item.id)}
                 <li class="flex items-start justify-between gap-2 text-2xs">
                   <span class="min-w-0 flex-1 text-muted"><bdi>{item.text}</bdi></span>
-                  <button
-                    type="button"
-                    class="shrink-0 font-mono text-[10px] text-accent underline-offset-2 hover:underline"
-                    onclick={() => openSource(item.source)}
-                    data-testid="overview-source-link"
-                  >
-                    {item.source.label}
-                  </button>
+                  {#if sourceActionable(item.source)}
+                    <button
+                      type="button"
+                      class="shrink-0 font-mono text-[10px] text-accent underline-offset-2 hover:underline"
+                      onclick={() => openSource(item.source)}
+                      data-testid="overview-source-link"
+                    >
+                      {item.source.label}
+                    </button>
+                  {:else}
+                    <span class="shrink-0 font-mono text-[10px] text-muted" data-testid="overview-source-label">{item.source.label}</span>
+                  {/if}
                 </li>
               {/each}
             </ul>
@@ -395,17 +455,24 @@
               {#each group.tasks as task (task.id)}
                 {@const meta = STATUS_META[task.status]}
                 <li>
-                  <button
-                    type="button"
-                    class="flex w-full items-center justify-between gap-2 rounded px-1 py-0.5 text-start text-2xs hover:bg-surface-2"
-                    onclick={() => handleTarget(task.title, task.target)}
-                  >
+                  {#snippet row()}
                     <span class="min-w-0 flex-1 truncate text-fg" title={task.title}><bdi>{task.title}</bdi></span>
                     <span class="inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] leading-none {meta.badgeClass}">
                       <Icon name={meta.icon} size={9} />
                       <span>{i18n.t(meta.labelKey)}</span>
                     </span>
-                  </button>
+                  {/snippet}
+                  {#if task.target.kind === "none"}
+                    <div class="flex w-full items-center justify-between gap-2 px-1 py-0.5 text-2xs">{@render row()}</div>
+                  {:else}
+                    <button
+                      type="button"
+                      class="flex w-full items-center justify-between gap-2 rounded px-1 py-0.5 text-start text-2xs hover:bg-surface-2"
+                      onclick={() => handleTarget(task.title, task.target)}
+                    >
+                      {@render row()}
+                    </button>
+                  {/if}
                 </li>
               {/each}
             </ul>
@@ -468,7 +535,7 @@
           >
             <div class="min-w-0 flex-1">
               <div class="flex items-center gap-1.5">
-                <span class="text-[10px] font-semibold tracking-wide text-muted uppercase">{doc.docType}</span>
+                <span class="text-[10px] font-semibold tracking-wide text-muted uppercase">{docTypeLabel(doc.docType)}</span>
                 {#if doc.stale}
                   <span class="rounded bg-warn/15 px-1 py-0.5 text-[10px] font-medium text-warn">
                     {i18n.t("overview.status.stalePrefix")}

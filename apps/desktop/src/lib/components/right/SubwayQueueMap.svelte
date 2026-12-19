@@ -36,6 +36,8 @@
   const LABEL_TOP = MAIN_Y - 48;
   const BRANCH_FIRST_OFFSET = 40;
   const BRANCH_GAP_Y = 40;
+  /** A branch off the last station (no later fan-in station yet) ends inside the line's padding. */
+  const TAIL_X = PAD_X - 12;
 
   const maxBranches = $derived(
     map.stations.reduce((max, st) => Math.max(max, st.branches.length), 0),
@@ -58,7 +60,7 @@
   function branchPath(stationIdx: number, branch: SubwayBranch, branchOffsetIdx: number): string {
     const x1 = stationX(stationIdx);
     const rejoinIdx = Math.min(Math.max(branch.rejoinIndex, stationIdx), map.stations.length - 1);
-    const x2 = rejoinIdx === stationIdx ? x1 + (rtl ? -STEP_X * 0.72 : STEP_X * 0.72) : stationX(rejoinIdx);
+    const x2 = rejoinIdx === stationIdx ? x1 + (rtl ? -TAIL_X : TAIL_X) : stationX(rejoinIdx);
     const by = branchY(branchOffsetIdx);
     const mid1 = x1 + (x2 - x1) * 0.25;
     const mid2 = x1 + (x2 - x1) * 0.75;
@@ -68,7 +70,7 @@
   function branchDotX(stationIdx: number, branch: SubwayBranch): number {
     const x1 = stationX(stationIdx);
     const rejoinIdx = Math.min(Math.max(branch.rejoinIndex, stationIdx), map.stations.length - 1);
-    const x2 = rejoinIdx === stationIdx ? x1 + (rtl ? -STEP_X * 0.72 : STEP_X * 0.72) : stationX(rejoinIdx);
+    const x2 = rejoinIdx === stationIdx ? x1 + (rtl ? -TAIL_X : TAIL_X) : stationX(rejoinIdx);
     return (x1 + x2) / 2;
   }
 
@@ -133,8 +135,16 @@
   });
 </script>
 
+<!-- Esc dismisses the reason tooltip (WCAG 1.4.13). -->
 <div
   class="flex flex-col gap-2"
+  onkeydown={(e) => {
+    if (e.key === "Escape" && hoveredId) {
+      e.stopPropagation();
+      hoveredId = null;
+    }
+  }}
+  role="presentation"
   dir={i18n.dir}
   data-testid="subway-queue-map"
   data-direction={i18n.dir}

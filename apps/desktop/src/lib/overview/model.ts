@@ -103,7 +103,7 @@ export const STATUS_META: Record<WorkStatus, StatusMeta> = {
   },
 };
 
-export type SourceLinkKind = "decision" | "event" | "run" | "thread" | "pr" | "doc";
+export type SourceLinkKind = "decision" | "event" | "run" | "thread" | "pr" | "doc" | "inbox";
 
 export interface SourceLink {
   kind: SourceLinkKind;
@@ -149,6 +149,8 @@ export type OverviewNodeTarget =
   | { kind: "thread"; threadId: string }
   | { kind: "decision"; decisionId: string }
   | { kind: "pr"; url: string; number: number }
+  /** "Waiting on you" (tool approvals, start proposals). */
+  | { kind: "inbox" }
   | { kind: "none" };
 
 export interface StatusRollup {
@@ -323,6 +325,35 @@ function runStatusToWorkStatus(run: WorkflowRunState): WorkStatus {
   return "in_progress";
 }
 
+/** A run that is still moving (not finished, failed, cancelled or stalled). */
+function runIsLive(run: WorkflowRunState): boolean {
+  return (run.status === "running" || run.status === "waiting" || run.status === "escalated") && !run.codingStalled;
+}
+
+/**
+ * Roll a run's stages up, letting the run's own state win when it is terminal or stuck:
+ * a cancelled run whose current stage still says "running" is blocked, not in progress.
+ */
+function rollupRun(childStatuses: readonly WorkStatus[], runSt: WorkStatus): StatusRollup {
+  const rollup = rollupStatuses(childStatuses, runSt);
+  if (runSt === "blocked" || runSt === "waiting_on_person" || runSt === "done") rollup.status = runSt;
+  return rollup;
+}
+
+/** The current stage of a stuck run carries the run's state. */
+function stageWorkStatus(run: WorkflowRunState, stage: WorkflowRunState["stages"][string]): WorkStatus {
+  const st = stageStatusToWorkStatus(stage.status, stage.title || stage.stageId);
+  if (stage.stageId !== run.currentStageId || st === "done") return st;
+  const runSt = runStatusToWorkStatus(run);
+  return runSt === "blocked" || runSt === "waiting_on_person" ? runSt : st;
+}
+
+/** The most recently updated run for the same issue (or the run itself when it has none). */
+function newestRunFor(runs: readonly WorkflowRunState[], run: WorkflowRunState): WorkflowRunState {
+  if (!run.issueId) return run;
+  return runs.filter((r) => r.issueId === run.issueId).reduce((a, b) => (b.updatedAt > a.updatedAt ? b : a), run);
+}
+
 export type OverviewTranslator = (key: MessageKey, params?: Params) => string;
 
 const MAX_DONE_TASK_STATIONS = 4;
@@ -354,10 +385,12 @@ export interface BuildOverviewInput {
   state: DaemonState;
   approvals: readonly OverviewApproval[];
   lawhEnabled: boolean;
+  /** Live sub-threads (`daemon.projectSubThreads`: approval waits and live children applied). */
+  subThreads?: readonly SubThread[];
   t?: OverviewTranslator;
 }
 
-export function buildOverviewModel({ state, approvals, lawhEnabled, t = (k, p) => i18n.t(k, p) }: BuildOverviewInput): OverviewModel {
+export function buildOverviewModel({ state, approvals, lawhEnabled, subThreads, t = (k, p) => i18n.t(k, p) }: BuildOverviewInput): OverviewModel {
   const project =
     state.projects.find((p) => p.id === state.activeProjectId) ??
     state.projects.find((p) => !p.scratch) ??
@@ -371,7 +404,7 @@ export function buildOverviewModel({ state, approvals, lawhEnabled, t = (k, p) =
 
   const projectTasks = state.tasks.filter((t) => !projectId || !t.projectId || t.projectId === projectId);
   const projectMilestones = state.milestones.filter((m) => !projectId || !m.projectId || m.projectId === projectId);
-  const projectSubThreads = state.subThreads.filter((s) => !projectId || s.projectId === projectId);
+  const projectSubThreads = (subThreads ?? state.subThreads).filter((s) => !projectId || s.projectId === projectId);
   const projectApprovals = approvals.filter((a) => !projectId || !a.projectId || a.projectId === projectId);
   const projectDecisions = state.decisions.filter((d) => {
     if (projectId && d.projectId && d.projectId !== projectId) return false;
@@ -498,7 +531,7 @@ function buildStatusSummary(args: {
       id: `wait-appr-${a.turnId}-${a.requestId}`,
       text: a.summary || a.toolName,
       waitingOn: youLabel,
-      source: { kind: "event", label: t("overview.source.approval"), id: a.requestId },
+      source: { kind: "inbox", label: t("overview.source.approval"), id: a.requestId },
     });
   }
 
@@ -512,12 +545,19 @@ function buildStatusSummary(args: {
         text: t("overview.reason.runCompleted", { label }),
         source: { kind: "run", label: t("overview.source.run"), id: run.workflowId },
       });
+    } else if (
+      run.status === "cancelled" ||
+      (wStatus === "blocked" && !runIsLive(run) && !run.codingStalled && run !== newestRunFor(args.runs, run))
+    ) {
+      // A cancelled run, or an older failed run that a newer run of the same work replaced,
+      // is history: it waits on nobody.
+      continue;
     } else if (wStatus === "waiting_on_person" || wStatus === "blocked") {
       const reason = runWaitingReason(run, t) ?? t(STATUS_META[wStatus].labelKey);
       waiting.push({
         id: `wait-run-${run.workflowId}`,
         text: t("overview.reason.runWaiting", { label, reason }),
-        waitingOn: youLabel,
+        waitingOn: wStatus === "waiting_on_person" ? youLabel : undefined,
         source: { kind: "run", label: t("overview.source.run"), id: run.workflowId },
       });
     } else {
@@ -538,7 +578,7 @@ function buildStatusSummary(args: {
       done.push({
         id: `done-comp-${comp.id}`,
         text: comp.summary || t("overview.status.done"),
-        source: { kind: "event", label: t("overview.source.completion"), id: comp.workflowId },
+        source: { kind: "run", label: t("overview.source.completion"), id: comp.workflowId },
       });
     }
     if (comp.nextStep && !comp.closed) {
@@ -583,7 +623,7 @@ function buildStatusSummary(args: {
         id: `wait-prop-${item.proposalId}`,
         text: item.label,
         waitingOn: youLabel,
-        source: { kind: "event", label: t("overview.source.startApproval"), id: item.proposalId },
+        source: { kind: "inbox", label: t("overview.source.startApproval"), id: item.proposalId },
       });
     }
   }
@@ -651,7 +691,7 @@ function buildUserGroups(args: {
       title: a.summary || a.toolName,
       status: "waiting_on_person",
       detail: t("overview.reason.approvalRequested"),
-      target: { kind: "none" },
+      target: { kind: "inbox" },
     });
   }
 
@@ -764,25 +804,26 @@ function buildStatusTree(args: {
     const storyNodes: OverviewTreeNode[] = msTasks.map((task) => {
       usedTaskIds.add(task.id);
       const st = taskStatusToWorkStatus(task.status);
+      // `args.runs` is newest first, so this is the run that currently stands for the task.
       const matchingRun = args.runs.find((r) => r.issueId === task.id);
       const taskChildren: OverviewTreeNode[] = matchingRun
         ? Object.values(matchingRun.stages).map((stage) => {
-            const stageSt = stageStatusToWorkStatus(stage.status, stage.title || stage.stageId);
+            const stageSt = stageWorkStatus(matchingRun, stage);
             return {
               id: `stage:${matchingRun.workflowId}:${stage.stageId}`,
               kind: "task",
               title: stage.title || stage.stageId,
               status: stageSt,
               rollup: rollupStatuses([], stageSt),
-              onActivePath: matchingRun.currentStageId === stage.stageId && matchingRun.status === "running",
+              onActivePath: matchingRun.currentStageId === stage.stageId && runIsLive(matchingRun),
               reason: stage.failure?.message,
               target: stageTarget(matchingRun, stage),
               children: [],
             };
           })
         : [];
-      const rollup = taskChildren.length
-        ? rollupStatuses(taskChildren.map((c) => c.status), st)
+      const rollup = matchingRun
+        ? rollupRun(taskChildren.map((c) => c.status), runStatusToWorkStatus(matchingRun))
         : rollupStatuses([], st);
       const onActivePath =
         rollup.status === "in_progress" ||
@@ -830,14 +871,14 @@ function buildStatusTree(args: {
     const runStories: OverviewTreeNode[] = unlinkedRuns.map((run) => {
       const stages = Object.values(run.stages);
       const stageNodes: OverviewTreeNode[] = stages.map((stage) => {
-        const st = stageStatusToWorkStatus(stage.status, stage.title || stage.stageId);
+        const st = stageWorkStatus(run, stage);
         return {
           id: `stage:${run.workflowId}:${stage.stageId}`,
           kind: "task",
           title: stage.title || stage.stageId,
           status: st,
           rollup: rollupStatuses([], st),
-          onActivePath: run.currentStageId === stage.stageId && run.status !== "completed",
+          onActivePath: run.currentStageId === stage.stageId && runIsLive(run),
           reason: stage.failure?.message,
           target: stageTarget(run, stage),
           children: [],
@@ -860,9 +901,7 @@ function buildStatusTree(args: {
         });
       }
       const runSt = runStatusToWorkStatus(run);
-      const rollup = stageNodes.length
-        ? rollupStatuses(stageNodes.map((n) => n.status), runSt)
-        : rollupStatuses([], runSt);
+      const rollup = rollupRun(stageNodes.map((n) => n.status), runSt);
       return {
         id: `run:${run.workflowId}`,
         kind: "story",
@@ -930,6 +969,9 @@ function buildStatusTree(args: {
   const projectRollup = epicNodes.length
     ? rollupStatuses(epicNodes.map((e) => e.status), projectFallback)
     : rollupStatuses([], projectFallback);
+  const pendingDecision = args.decisions.find((d) => d.status === "pending");
+  // A pending decision means the project waits on a person, whatever its epics say.
+  if (pendingDecision && projectRollup.status !== "blocked") projectRollup.status = "waiting_on_person";
 
   return {
     id: `project:${args.project.id}`,
@@ -939,9 +981,7 @@ function buildStatusTree(args: {
     status: projectRollup.status,
     rollup: projectRollup,
     onActivePath: epicNodes.some((e) => e.onActivePath),
-    target: args.decisions[0]
-      ? { kind: "decision", decisionId: args.decisions[0].id }
-      : { kind: "none" },
+    target: pendingDecision ? { kind: "decision", decisionId: pendingDecision.id } : { kind: "none" },
     children: epicNodes,
   };
 }
@@ -988,7 +1028,7 @@ function buildSubwayMap(args: {
     );
     for (let i = 0; i < stages.length; i++) {
       const stage = stages[i]!;
-      const st = stageStatusToWorkStatus(stage.status, stage.title || stage.stageId);
+      const st = stageWorkStatus(activeRun, stage);
       const isCurrent =
         activeRun.currentStageId === stage.stageId &&
         activeRun.status !== "completed" &&
@@ -1051,7 +1091,13 @@ function buildSubwayMap(args: {
     if (currentIndex >= 0) stations[currentIndex]!.isCurrent = true;
   }
   if (currentIndex >= 0 && stations[currentIndex]!.branches.length === 0) {
-    const parallelSubs = args.subThreads.filter((s) => s.status !== "done").slice(0, 3);
+    const current = stations[currentIndex]!;
+    // Only this line's own parallel work: the active run's sub-threads (or unattached ones when
+    // there is no run), never the current station's own thread and never other runs' threads.
+    const parallelSubs = args.subThreads
+      .filter((s) => s.status !== "done" && s.title !== current.title)
+      .filter((s) => (activeRun ? s.workflowId === activeRun.workflowId : !s.workflowId))
+      .slice(0, 3);
     if (parallelSubs.length > 0) {
       stations[currentIndex]!.branches = parallelSubs.map((sub, bIdx) => ({
         id: `br-${sub.id}`,
@@ -1063,6 +1109,12 @@ function buildSubwayMap(args: {
         rejoinIndex: Math.min(currentIndex + 1, stations.length - 1),
         target: { kind: "thread", threadId: sub.id },
       }));
+    }
+  }
+
+  for (let i = 0; i < stations.length; i++) {
+    for (const br of stations[i]!.branches) {
+      if (br.rejoinIndex <= i && i < stations.length - 1) br.rejoinIndex = i + 1;
     }
   }
 

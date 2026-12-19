@@ -368,3 +368,131 @@ describe("Right-Pane Overview & Diff/PR toggle (D15-26)", () => {
     expect(model.subway.stations[curIdx]!.branches.map((b) => b.label)).toEqual(["Active branch"]);
   });
 });
+
+describe("Overview review fixes (D15-26 round 2)", () => {
+  function project(): void {
+    daemon.state.projects = [
+      { id: "p1", name: "P1", scratch: false, branch: null, pr: null, status: "running", currentTask: "", activeSubThreads: 0, pendingDecisions: 0, completed: false },
+    ];
+    daemon.state.activeProjectId = "p1";
+  }
+
+  it("a cancelled run whose current stage still says running is blocked, not in progress, and not on the active path", () => {
+    project();
+    daemon.state.workflowRuns = {
+      "wf-x": {
+        workflowId: "wf-x", projectId: "p1", definitionId: "adl.feature", issueId: "X-1", source: "local",
+        status: "cancelled", currentStageId: "implement",
+        stages: {
+          plan: { stageId: "plan", title: "Plan", status: "done" },
+          implement: { stageId: "implement", title: "Implement", status: "running" },
+        },
+        updatedAt: Date.now(),
+      },
+    };
+    const model = buildOverviewModel({ state: daemon.state, approvals: [], lawhEnabled: false });
+    const runNode = model.tree!.children.flatMap((e) => e.children).find((n) => n.id === "run:wf-x")!;
+    expect(runNode.status).toBe("blocked");
+    expect(runNode.children.find((c) => c.title === "Implement")!.status).toBe("blocked");
+    expect(runNode.children.some((c) => c.onActivePath)).toBe(false);
+    // A cancelled run waits on nobody.
+    expect(model.status.waiting.some((w) => w.id === "wait-run-wf-x")).toBe(false);
+  });
+
+  it("a stalled coding run shows blocked in the tree, matching the status list and the map", () => {
+    project();
+    daemon.state.workflowRuns = {
+      "wf-s": {
+        workflowId: "wf-s", projectId: "p1", definitionId: "adl.feature", issueId: "S-1", source: "local",
+        status: "running", currentStageId: "implement", codingStalled: { kind: "stall", step: "implement" },
+        stages: { implement: { stageId: "implement", title: "Implement", status: "running" } },
+        updatedAt: Date.now(),
+      },
+    } as unknown as typeof daemon.state.workflowRuns;
+    const model = buildOverviewModel({ state: daemon.state, approvals: [], lawhEnabled: false });
+    const runNode = model.tree!.children.flatMap((e) => e.children).find((n) => n.id === "run:wf-s")!;
+    expect(runNode.status).toBe("blocked");
+    expect(model.subway.stations[model.subway.currentIndex]!.status).toBe("blocked");
+  });
+
+  it("uses the live sub-thread overlay, so a thread waiting on your approval shows as waiting", () => {
+    project();
+    const sub = { id: "s1", workflowId: "", projectId: "p1", agent: "developer", title: "Edit files", status: "running" as const, lines: [] };
+    daemon.state.subThreads = [sub];
+    const model = buildOverviewModel({
+      state: daemon.state, approvals: [], lawhEnabled: false,
+      subThreads: [{ ...sub, status: "waiting" }],
+    });
+    const dev = model.byUser.find((g) => g.actor === "developer")!;
+    expect(dev.tasks[0]!.status).toBe("waiting_on_person");
+  });
+
+  it("parallel branches belong to the active run, never repeat the station's own thread, and rejoin at the next station", () => {
+    project();
+    daemon.state.tasks = [
+      { id: "T-NEXT", title: "Upcoming work", status: "todo", priority: "medium", milestoneId: null, projectId: "p1", source: "linear", url: "", assignee: null, labels: [] },
+    ];
+    daemon.state.workflowRuns = {
+      "wf-1": {
+        workflowId: "wf-1", projectId: "p1", definitionId: "adl.feature", issueId: "T-CUR", source: "local",
+        status: "running", currentStageId: "implement",
+        stages: { implement: { stageId: "implement", title: "Implement", status: "running" } },
+        updatedAt: Date.now(),
+      },
+    };
+    daemon.state.subThreads = [
+      { id: "own", workflowId: "wf-1", projectId: "p1", agent: "developer", title: "Implement", status: "running", lines: [] },
+      { id: "par", workflowId: "wf-1", projectId: "p1", agent: "tester", title: "Write tests", status: "running", lines: [] },
+      { id: "other", workflowId: "wf-other", projectId: "p1", agent: "reviewer", title: "Other run", status: "running", lines: [] },
+    ];
+    const model = buildOverviewModel({ state: daemon.state, approvals: [], lawhEnabled: false });
+    const cur = model.subway.currentIndex;
+    const branches = model.subway.stations[cur]!.branches;
+    expect(branches.map((b) => b.label)).toEqual(["Write tests"]);
+    expect(model.subway.stations[cur + 1]!.title).toBe("Upcoming work");
+    expect(branches[0]!.rejoinIndex).toBe(cur + 1);
+  });
+
+  it("approvals open Waiting on you, and a source with nowhere to go renders as plain text", async () => {
+    project();
+    daemon.state.tasks = [
+      { id: "T-NEXT", title: "Upcoming work", status: "todo", priority: "medium", milestoneId: null, projectId: "p1", source: "linear", url: "", assignee: null, labels: [] },
+    ];
+    daemon.approvals = [
+      { turnId: "turn-1", requestId: "req-1", toolName: "write_file", summary: "Write config", projectId: "p1" },
+    ] as unknown as typeof daemon.approvals;
+    const model = buildOverviewModel({ state: daemon.state, approvals: daemon.approvals, lawhEnabled: false });
+    expect(model.status.waiting.find((w) => w.id === "wait-appr-turn-1-req-1")!.source.kind).toBe("inbox");
+    expect(model.byUser.find((g) => g.kind === "person")!.tasks[0]!.target.kind).toBe("inbox");
+
+    render(RightPane);
+    const link = screen.getAllByTestId("overview-source-link").find((el) => el.textContent?.trim() === "Approval")!;
+    await fireEvent.click(link);
+    expect(ui.view).toBe("inbox");
+    // The tracker task has no URL and no run: its label is plain text, not a dead button.
+    expect(screen.getAllByTestId("overview-source-label").some((el) => el.textContent?.trim() === "T-NEXT")).toBe(true);
+  });
+
+  it("a pending decision marks the project as waiting on a person and is the project's target", () => {
+    project();
+    daemon.state.milestones = [{ id: "m1", name: "Epic", projectId: "p1", targetDate: null, progress: 0 }];
+    daemon.state.tasks = [
+      { id: "S-1", title: "Story", status: "todo", priority: "medium", milestoneId: "m1", projectId: "p1", source: "linear", url: "", assignee: null, labels: [] },
+    ];
+    daemon.state.decisions = [
+      { id: "task-d1", title: "Approve plan", status: "pending", source: "task", projectId: "p1", url: "", summary: "" },
+    ] as unknown as typeof daemon.state.decisions;
+    const model = buildOverviewModel({ state: daemon.state, approvals: [], lawhEnabled: false });
+    expect(model.tree!.status).toBe("waiting_on_person");
+    expect(model.tree!.target).toEqual({ kind: "decision", decisionId: "task-d1" });
+  });
+
+  it("without Lawh, a pending decision still auto-opens the pane, on Overview", () => {
+    setLawh(false);
+    ui.autoOpen = true;
+    ui.rightOpen = false;
+    ui.attention("lawh");
+    expect(ui.rightOpen).toBe(true);
+    expect(ui.rightTab).toBe("overview");
+  });
+});

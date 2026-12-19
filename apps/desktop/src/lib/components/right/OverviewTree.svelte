@@ -55,7 +55,7 @@
           type="button"
           class="mt-0.5 flex size-4 shrink-0 items-center justify-center rounded text-muted hover:bg-raised hover:text-fg"
           aria-expanded={expanded}
-          aria-label={expanded ? i18n.t("overview.tree.collapse") : i18n.t("overview.tree.expand")}
+          aria-label={`${node.title}: ${expanded ? i18n.t("overview.tree.collapse") : i18n.t("overview.tree.expand")}`}
           onclick={() => toggle(node.id, expanded)}
           data-testid="overview-tree-toggle"
         >
@@ -67,13 +67,7 @@
         </span>
       {/if}
 
-      <button
-        type="button"
-        class="min-w-0 flex-1 text-start"
-        aria-current={isDeepestActive ? "location" : undefined}
-        onclick={() => onSelect(node, node.target)}
-        data-testid="overview-tree-select"
-      >
+      {#snippet nodeBody()}
         <div class="flex flex-wrap items-center gap-1.5">
           <span class="min-w-0 flex-1 truncate text-xs font-medium text-fg" title={node.title}>
             <bdi>{node.title}</bdi>
@@ -122,7 +116,24 @@
         {:else if node.subtitle}
           <p class="mt-0.5 truncate text-[11px] text-faint">{node.subtitle}</p>
         {/if}
-      </button>
+      {/snippet}
+      <!-- A node with nothing to open is plain text, not a button that does nothing. -->
+      {#if node.target.kind === "none"}
+        <div class="min-w-0 flex-1 text-start" aria-current={isDeepestActive ? "location" : undefined} data-testid="overview-tree-select" data-actionable="false">
+          {@render nodeBody()}
+        </div>
+      {:else}
+        <button
+          type="button"
+          class="min-w-0 flex-1 text-start"
+          aria-current={isDeepestActive ? "location" : undefined}
+          onclick={() => onSelect(node, node.target)}
+          data-testid="overview-tree-select"
+          data-actionable="true"
+        >
+          {@render nodeBody()}
+        </button>
+      {/if}
     </div>
 
     {#if expanded}

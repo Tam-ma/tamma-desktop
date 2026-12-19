@@ -58,7 +58,8 @@
 
   // -- Lawh -------------------------------------------------------------------
   $effect(() => {
-    if (daemon.connection.phase === "connected" && ui.rightTab === "lawh") {
+    // Overview (the default tab) shows decisions and tasks too, so it loads them as well.
+    if (daemon.connection.phase === "connected" && (ui.rightTab === "lawh" || (ui.rightTab === "overview" && lawhAccess.on))) {
       void daemon.refreshDecisions().catch(() => {});
       void daemon.refreshTasks().catch(() => {});
     }
@@ -266,7 +267,7 @@
   {/if}
 {/snippet}
 
-<aside class="flex h-full min-h-0 flex-col bg-surface" aria-label={i18n.browserEnabled || i18n.simulatorEnabled ? "Preview and decisions pane" : "Decisions and diff pane"} data-testid="right-pane">
+<aside class="flex h-full min-h-0 flex-col bg-surface" aria-label={i18n.browserEnabled || i18n.simulatorEnabled ? i18n.t("right.paneLabelPreview") : i18n.t("right.paneLabel")} data-testid="right-pane">
   <Tabs.Root value={ui.rightTab} onValueChange={(v) => ui.setRightTab(v as RightTab)} class="flex min-h-0 flex-1 flex-col">
     <Tabs.List class="grid h-11 shrink-0 {tabGridCols} gap-1 border-b border-line px-1.5 py-1.5">
       {#each visibleTabs as tab (tab.id)}
