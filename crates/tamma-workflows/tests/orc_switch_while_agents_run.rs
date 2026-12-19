@@ -737,7 +737,8 @@ fn a_side_quest_runs_on_a_background_thread_and_the_orchestrator_answers_at_once
         .push(reply("I am looking it up and will tell you.", &[]));
     let out = wf
         .orc_project_chat(
-            json!({"project_id": "proj", "text": "Is anything running?"}),
+            // Not status-shaped: "Is anything running?" now goes to the status-answer flow.
+            json!({"project_id": "proj", "text": "Look up what changed in the release notes."}),
             "local:test",
             root.clone(),
         )

@@ -1678,6 +1678,18 @@ mod tests {
             })
             .unwrap();
         assert_eq!(stale_events, 1);
+
+        // The loop back to gather is recorded, once.
+        let retried: i64 = wfs
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM outbox WHERE event_type = 'WORKFLOW.STAGE.RETRIED'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(retried, 1);
     }
 
     #[test]

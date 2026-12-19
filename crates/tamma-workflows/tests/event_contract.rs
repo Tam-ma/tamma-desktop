@@ -1102,6 +1102,11 @@ fn every_emitted_event_appends_to_a_real_store() {
                         // (a_secret_named_file_in_the_worktree_stops_the_docs_commit) and the
                         // repo_files unit tests.
                         "WORKFLOW.DOCS.ROLLED_BACK",
+                        // Recorded only when the status-answer done check finds a claim with no
+                        // source and sends the run back to gather; the public API gives no way to
+                        // make a claim unsourced. Produced by the status_answer unit test
+                        // workflow_loops_back_to_gather_on_unsourced_claim_and_flags_stale_docs.
+                        "WORKFLOW.STAGE.RETRIED",
                     ]
                     .contains(&ty.as_str())
                 {

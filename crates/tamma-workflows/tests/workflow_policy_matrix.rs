@@ -481,7 +481,9 @@ fn each_catalog_stage_can_only_read_outputs_from_preceding_stages_of_the_right_t
                     match op {
                         HygieneApply | CommitRun | CommitPush | WriteDocs => true,
                         HygieneCheck | HygienePropose | HygieneApprove | HygieneReport
-                        | CommitStage | CommitCheck | CommitApprove | CommitReport => false,
+                        | CommitStage | CommitCheck | CommitApprove | CommitReport
+                        | StatusClassify | StatusGather | StatusReconcile | StatusAnswer
+                        | StatusFixStale => false,
                     },
                 ),
             };
