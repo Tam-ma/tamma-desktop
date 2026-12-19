@@ -150,6 +150,8 @@ impl Account {
                     );
                 }
                 if k == ConnectorKind::Github {
+                    // Filing, labelling and commenting on issues.
+                    caps.insert("issues".into(), cap(true, write, missing(write_scope)));
                     caps.insert(
                         "projects_v2".into(),
                         cap(

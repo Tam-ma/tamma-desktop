@@ -15,8 +15,12 @@
   import TryAgainButton from "../usage/TryAgainButton.svelte";
   import { codingStatusLines, limitsWaitNow, limitsWaitText, plainDecisionTitle, runApprovalCount, runChipText } from "../../stores/projection";
   import { ui } from "../../stores/ui.svelte";
+  import { plainRepairNotice } from "../../workflows/not-done";
   import { formatStatusLabel } from "../../workflows/completion";
+  import { tammaAi } from "../../brain/brain.svelte";
+  import { waitsForBrainRun } from "../../brain/tamma-ai";
   import AgentMessageBubble from "./AgentMessageBubble.svelte";
+  import BrainWaitCard from "./BrainWaitCard.svelte";
   import AgentMessageRow from "./AgentMessageRow.svelte";
   import InterventionCard from "./InterventionCard.svelte";
   import PeerMessageRow from "./PeerMessageRow.svelte";
@@ -43,6 +47,17 @@
     });
   /** The wait as it stands now: the accounts' live limits win over what the event said. */
   const liveWait = (w: LimitsWait): LimitsWait => limitsWaitNow(w, usage.accounts);
+  /** The open questions of the Tamma AI run this note says is paused: answered here, in the
+   *  thread, as well as in Settings. They live in memory only (`brain_run_pending`). */
+  const runWaits = $derived(
+    item.kind === "message" && item.brainRunId ? waitsForBrainRun(tammaAi.waits, item.brainRunId) : [],
+  );
+  let now = $state(Date.now());
+  $effect(() => {
+    if (runWaits.length === 0) return;
+    const t = setInterval(() => (now = Date.now()), 1000);
+    return () => clearInterval(t);
+  });
   let actionText = $state("");
   let busy = $state(false);
   async function openAction() {
@@ -134,8 +149,13 @@
     {:else if item.failure}
       <p class="thread-measure text-prose break-words whitespace-pre-wrap text-muted">{i18n.t(item.failure === "provider_turn.no_ready_provider" ? "chat.noProvider" : item.failure === "weaker_model_only" ? "chat.weakerModelOnly" : item.failure === "context_too_small" ? "chat.contextTooSmall" : item.failure === "cancelled" ? "chat.stopped" : "chat.unavailable")}{#if item.streaming}<span class="ml-0.5 inline-block h-4 w-0.5 animate-pulse rounded-full bg-accent align-middle"></span>{/if}</p>
     {:else}
-      <MarkdownText class="thread-measure" text={item.text} streaming={item.streaming} />
+      <MarkdownText class="thread-measure" text={item.repairNotice ? plainRepairNotice(item.text) : item.text} streaming={item.streaming} />
     {/if}
+    {#each runWaits as wait (wait.runId + "/" + wait.waitId)}
+      <div class="thread-measure" data-testid="thread-brain-wait">
+        <BrainWaitCard {wait} {now} onRespond={(choice, answer) => tammaAi.respond(wait, choice, answer)} />
+      </div>
+    {/each}
     <span class="mt-0.5 block text-2xs text-faint opacity-0 transition-opacity duration-150 group-hover:opacity-100">{time(item.at)}</span>
   </article>
 {:else if item.kind === "agent_sent" || item.kind === "agent_wait"}
@@ -174,7 +194,10 @@
           {#if summary}<p class="mt-1 line-clamp-3 whitespace-pre-wrap text-xs text-muted">{summary}</p>{/if}
         {/if}
         {#if decision?.workflowId && (decision.documentType === "plan" || decision.documentType === "review")}
-          <ReviewThread workflowId={decision.workflowId} kind={decision.documentType === "plan" ? "plan" : "diff"} documentId={decision.documentId} />
+          {@const kind = decision.documentType === "plan" ? "plan" : "diff"}
+          <ReviewThread workflowId={decision.workflowId} {kind}
+            version={daemon.reviewVersion(decision.projectId, decision.workflowId, kind)}
+            documentId={decision.documentId} />
         {/if}
       </div>
       {#if decided}<span class="chip shrink-0 border-ok/40 bg-ok/10 text-ok" data-testid="orc-row-decided"><Icon name="lock" size={11} />{decided}</span>{/if}

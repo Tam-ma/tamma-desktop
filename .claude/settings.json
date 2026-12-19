@@ -1,0 +1,14 @@
+{
+  "extraKnownMarketplaces": {
+    "agent-trail": {
+      "source": {
+        "source": "github",
+        "repo": "Hamza-Labs-Core/agent-trail",
+        "ref": "v0"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "trail@agent-trail": true
+  }
+}

