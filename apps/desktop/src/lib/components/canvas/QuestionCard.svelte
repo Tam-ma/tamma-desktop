@@ -22,6 +22,17 @@
   const questions = $derived(message.askQuestions ?? []);
   const options = $derived(message.askOptions ?? []);
   const answered = $derived(Boolean(message.answeredText && message.answeredText.trim().length > 0));
+  const superseded = $derived.by(() => {
+    if (answered) return false;
+    const pid = daemon.chatProjectId;
+    if (!pid) return false;
+    const thread = daemon.state.threads[pid];
+    if (!thread) return false;
+    const idx = thread.findIndex((row) => row.id === message.id);
+    if (idx < 0) return false;
+    return thread.slice(idx + 1).some((row) => row.kind === "message" && row.role === "user");
+  });
+  const closed = $derived(answered || superseded);
   const multiStep = $derived(questions.length > 1);
 
   const synthesized = $derived(
@@ -71,7 +82,7 @@
     return singleDraft.trim();
   }
 
-  const canSend = $derived(!answered && !sending && composeAnswer().length > 0);
+  const canSend = $derived(!closed && !sending && composeAnswer().length > 0);
 
   function pickSingleOption(option: string): void {
     singleDraft = option;
@@ -89,9 +100,25 @@
     error = null;
   }
 
+  function onTabKeydown(e: KeyboardEvent, index: number): void {
+    const rtl = typeof document !== "undefined" && document.documentElement.dir === "rtl";
+    const nextKey = rtl ? "ArrowLeft" : "ArrowRight";
+    const prevKey = rtl ? "ArrowRight" : "ArrowLeft";
+    let target: number | null = null;
+    if (e.key === nextKey) target = (index + 1) % questions.length;
+    else if (e.key === prevKey) target = (index - 1 + questions.length) % questions.length;
+    else if (e.key === "Home") target = 0;
+    else if (e.key === "End") target = questions.length - 1;
+    if (target === null) return;
+    e.preventDefault();
+    goToStep(target);
+    const el = typeof document !== "undefined" ? document.getElementById(`${uid}-tab-${target}`) : null;
+    el?.focus();
+  }
+
   async function submit(): Promise<void> {
     const text = composeAnswer();
-    if (!text || sending || answered) return;
+    if (!text || sending || closed) return;
     sending = true;
     error = null;
     try {
@@ -99,7 +126,7 @@
         typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
           ? crypto.randomUUID()
           : `ask-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      await daemon.sendOrc(text, commandId);
+      await daemon.sendOrc(text, commandId, undefined, message.id);
     } catch {
       error = i18n.t("chat.question.sendFailed");
     } finally {
@@ -117,7 +144,7 @@
 </script>
 
 <section
-  class="my-1.5 rounded-lg border {answered ? 'border-line bg-surface-2/80' : 'border-accent/40 bg-surface-2'} px-4 py-3 text-sm"
+  class="my-1.5 rounded-lg border {closed ? 'border-line bg-surface-2/80' : 'border-accent/40 bg-surface-2'} px-4 py-3 text-sm"
   aria-labelledby="{uid}-title"
   data-testid="question-card"
   data-message-id={message.id}
@@ -128,26 +155,28 @@
       <Icon
         name={answered ? "checkCircle" : "message"}
         size={15}
-        class="shrink-0 {answered ? 'text-ok' : 'text-accent'}"
+        class="shrink-0 {answered ? 'text-ok' : closed ? 'text-muted' : 'text-accent'}"
       />
       <h3 id="{uid}-title" class="truncate text-xs font-semibold text-fg">
         {i18n.t("chat.question.title")}
       </h3>
-      {#if !answered && multiStep}
+      {#if !closed && multiStep}
         <span class="text-2xs text-muted" data-testid="question-card-step-counter">
           {i18n.t("chat.question.stepOf", { current: clampedStep + 1, total: questions.length })}
         </span>
       {/if}
     </div>
     <div class="flex shrink-0 items-center gap-2">
-      <span
-        class="chip !h-5 text-2xs {answered ? 'border-ok/40 bg-ok/10 text-ok' : 'border-accent/40 bg-accent/10 text-accent'}"
-        data-testid="question-card-status"
-      >
-        {#if answered}<Icon name="check" size={11} />{/if}{i18n.t(
-          answered ? "chat.question.answered" : "chat.question.waiting",
-        )}
-      </span>
+      {#if !superseded}
+        <span
+          class="chip !h-5 text-2xs {answered ? 'border-ok/40 bg-ok/10 text-ok' : 'border-accent/40 bg-accent/10 text-accent'}"
+          data-testid="question-card-status"
+        >
+          {#if answered}<Icon name="check" size={11} />{/if}{i18n.t(
+            answered ? "chat.question.answered" : "chat.question.waiting",
+          )}
+        </span>
+      {/if}
       <span class="text-2xs text-faint">{time(message.at)}</span>
     </div>
   </div>
@@ -158,7 +187,7 @@
     </div>
   {/if}
 
-  {#if questions.length > 0 && !answered}
+  {#if questions.length > 0 && !closed}
     {#if multiStep}
       <div
         class="mt-2.5 flex flex-wrap items-center gap-1.5"
@@ -173,6 +202,7 @@
             type="button"
             role="tab"
             id="{uid}-tab-{i}"
+            tabindex={active ? 0 : -1}
             aria-selected={active}
             aria-controls="{uid}-panel"
             class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-2xs transition-colors {active
@@ -182,6 +212,7 @@
                 : 'border-line bg-surface text-muted hover:text-fg'}"
             disabled={sending}
             onclick={() => goToStep(i)}
+            onkeydown={(e) => onTabKeydown(e, i)}
             data-testid="question-card-step-tab"
             data-step={i}
             data-question={q.id}
@@ -223,7 +254,7 @@
                 {@const selected = (multiDrafts[q.id] ?? "") === option}
                 <button
                   type="button"
-                  class="btn btn-sm h-auto py-1 text-left whitespace-normal {selected
+                  class="btn btn-sm h-auto py-1 text-start whitespace-normal {selected
                     ? 'border-accent bg-accent/15 font-medium text-fg'
                     : ''}"
                   aria-pressed={selected}
@@ -262,7 +293,7 @@
         ></textarea>
       </div>
     {/if}
-  {:else if questions.length > 0 && answered}
+  {:else if questions.length > 0 && closed}
     <ol class="mt-2.5 space-y-2" data-testid="question-card-list">
       {#each questions as q, i (q.id)}
         <li
@@ -283,7 +314,7 @@
         </li>
       {/each}
     </ol>
-  {:else if !answered}
+  {:else if !closed}
     {#if options.length > 0}
       <div class="mt-2.5">
         <p class="mb-1.5 text-2xs font-medium text-muted">{i18n.t("chat.question.suggestedHeading")}</p>
@@ -296,7 +327,7 @@
             {@const selected = singleDraft === option}
             <button
               type="button"
-              class="btn btn-sm h-auto py-1 text-left whitespace-normal {selected
+              class="btn btn-sm h-auto py-1 text-start whitespace-normal {selected
                 ? 'border-accent bg-accent/15 font-medium text-fg'
                 : ''}"
               aria-pressed={selected}
@@ -328,7 +359,7 @@
     ></textarea>
   {/if}
 
-  {#if !answered}
+  {#if !closed}
     <div class="mt-2.5 flex items-center justify-between gap-2">
       <div>
         {#if multiStep && !isFirstStep}
@@ -339,7 +370,7 @@
             onclick={() => goToStep(clampedStep - 1)}
             data-testid="question-card-back"
           >
-            <Icon name="arrowLeft" size={12} />{i18n.t("chat.question.back")}
+            <Icon name="arrowLeft" size={12} class="rtl:-scale-x-100" />{i18n.t("chat.question.back")}
           </button>
         {/if}
       </div>
@@ -352,7 +383,7 @@
             onclick={() => goToStep(clampedStep + 1)}
             data-testid="question-card-next"
           >
-            {i18n.t("chat.question.next")}<Icon name="arrowRight" size={12} />
+            {i18n.t("chat.question.next")}<Icon name="arrowRight" size={12} class="rtl:-scale-x-100" />
           </button>
         {:else}
           <button

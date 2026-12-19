@@ -193,6 +193,89 @@ describe("QuestionCard and chat.ask projection", () => {
     const { container } = render(OrcRow, { props: { item: userRow } });
     expect(container.textContent?.trim()).toBe("");
   });
+
+  it("attaches user reply even when a trailing non-ask orc message appears after chat.ask and avoids fallback id collisions", async () => {
+    const state = initialDaemonState();
+    projectStoredEvent(
+      state,
+      event(
+        "ORC.MESSAGE.APPENDED",
+        {
+          projectId: "proj-1",
+          text: "1. First\n2. Second",
+          author: "orc",
+          asks: true,
+          questions: [
+            { id: "q2", text: "First question?", options: ["A"] },
+            { text: "Second question without explicit id?", options: ["B"] },
+          ],
+        },
+        "ev-ask-trailing",
+      ),
+      [],
+    );
+    // A trailing plain orc note lands after the question card before the user responds.
+    projectStoredEvent(
+      state,
+      event(
+        "ORC.MESSAGE.APPENDED",
+        {
+          projectId: "proj-1",
+          text: "Waiting for your decision.",
+          author: "orc",
+          asks: false,
+        },
+        "ev-orc-note",
+      ),
+      [],
+    );
+    projectStoredEvent(
+      state,
+      event(
+        "ORC.MESSAGE.SUBMITTED",
+        {
+          projectId: "proj-1",
+          text: "1. A\n2. B",
+          author: "user",
+          commandId: "cmd-reply-trailing",
+        },
+        "ev-reply-trailing",
+      ),
+      [],
+    );
+
+    const thread = state.threads["proj-1"] ?? [];
+    expect(thread).toHaveLength(3);
+    const askRow = thread[0];
+    const userRow = thread[2];
+    expect(askRow?.kind).toBe("message");
+    expect(userRow?.kind).toBe("message");
+    if (!askRow || !userRow || askRow.kind !== "message" || userRow.kind !== "message") return;
+
+    // Fallback id must skip `q2` (already taken) and assign `q3`.
+    expect(askRow.askQuestions?.map((q) => q.id)).toEqual(["q2", "q3"]);
+    // User reply still attaches to the ask card across the intervening non-ask orc row.
+    expect(askRow.answeredText).toBe("1. A\n2. B");
+    expect(userRow.replyToAskId).toBe(askRow.id);
+
+    // Submitting directly from a QuestionCard passes its message.id as targetAskId and flips icons in RTL.
+    const sendSpy = vi.spyOn(daemon, "sendOrc").mockResolvedValue(null);
+    const openAsk: MessageItem = {
+      ...askRow,
+      answeredText: null,
+      answeredAt: null,
+    };
+    render(OrcRow, { props: { item: openAsk } });
+    const tabs = screen.getAllByTestId("question-card-step-tab");
+    expect(tabs[0]).toHaveAttribute("tabindex", "0");
+    expect(tabs[1]).toHaveAttribute("tabindex", "-1");
+    await fireEvent.keyDown(tabs[0]!, { key: "ArrowRight" });
+    expect(tabs[1]).toHaveAttribute("aria-selected", "true");
+    await fireEvent.click(screen.getByTestId("question-card-option"));
+    await fireEvent.click(screen.getByTestId("question-card-send"));
+    await waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
+    expect(sendSpy.mock.calls[0]?.[3]).toBe(openAsk.id);
+  });
 });
 
 describe("RequirementsCard formatted Q&A history", () => {

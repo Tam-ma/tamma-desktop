@@ -1067,11 +1067,18 @@ export class DaemonStore {
    * Sends one chat message. `pick` is the account, model and options chosen in the message box
    * for this turn; without it the project's own default model answers.
    */
-  async sendOrc(text: string, commandId?: string, pick?: ChatModelPick | null): Promise<string | null> {
+  async sendOrc(
+    text: string,
+    commandId?: string,
+    pick?: ChatModelPick | null,
+    targetAskId?: string | null,
+  ): Promise<string | null> {
     const project_id = this.chatProjectId;
     if (!project_id) throw new Error(i18n.t("chat.select"));
     const now = Date.now();
-    const replyToAskId = commandId ? attachOpenAskAnswer(this.state, project_id, commandId, text, now) : null;
+    const replyToAskId = commandId
+      ? attachOpenAskAnswer(this.state, project_id, commandId, text, now, targetAskId)
+      : null;
     if (commandId) {
       pushThread(this.state, project_id, {
         kind: "message",

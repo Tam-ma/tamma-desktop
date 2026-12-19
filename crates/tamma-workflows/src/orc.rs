@@ -1110,7 +1110,6 @@ fn parse_ask_questions(raw: &Value) -> Vec<Value> {
         if text.is_empty() {
             continue;
         }
-        let default_id = format!("q{}", out.len() + 1);
         let raw_id: String = item
             .get("id")
             .and_then(Value::as_str)
@@ -1122,7 +1121,13 @@ fn parse_ask_questions(raw: &Value) -> Vec<Value> {
         let id = if !raw_id.is_empty() && !seen_ids.contains(&raw_id) {
             raw_id
         } else {
-            default_id
+            let mut n = out.len() + 1;
+            let mut candidate = format!("q{n}");
+            while seen_ids.contains(&candidate) {
+                n += 1;
+                candidate = format!("q{n}");
+            }
+            candidate
         };
         seen_ids.insert(id.clone());
         let options = item
@@ -5060,5 +5065,14 @@ mod requirements_open_tests {
         assert_eq!(qs[1]["id"], "q2");
         assert_eq!(qs[1]["text"], "Fallback id on collision");
         assert_eq!(qs[1]["options"], json!(["Yes", "No"]));
+
+        // Explicit `q2` followed by an unnamed item must not collide on `q2`.
+        let collided = parse_ask_questions(&json!([
+            {"id": "q2", "text": "First question"},
+            {"text": "Second question without id"}
+        ]));
+        assert_eq!(collided.len(), 2);
+        assert_eq!(collided[0]["id"], "q2");
+        assert_eq!(collided[1]["id"], "q3");
     }
 }

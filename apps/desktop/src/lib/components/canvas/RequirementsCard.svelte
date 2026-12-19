@@ -80,6 +80,22 @@
     activeStep = index;
   }
 
+  function onStepTabKeydown(e: KeyboardEvent, index: number): void {
+    const rtl = typeof document !== "undefined" && document.documentElement.dir === "rtl";
+    const nextKey = rtl ? "ArrowLeft" : "ArrowRight";
+    const prevKey = rtl ? "ArrowRight" : "ArrowLeft";
+    let target: number | null = null;
+    if (e.key === nextKey) target = (index + 1) % waitQuestions.length;
+    else if (e.key === prevKey) target = (index - 1 + waitQuestions.length) % waitQuestions.length;
+    else if (e.key === "Home") target = 0;
+    else if (e.key === "End") target = waitQuestions.length - 1;
+    if (target === null) return;
+    e.preventDefault();
+    goToStep(target);
+    const el = typeof document !== "undefined" ? document.getElementById(`${uid}-req-tab-${target}`) : null;
+    el?.focus();
+  }
+
   // Read the run's questions and document once per wait (and again when it moves on).
   let loaded = "";
   $effect(() => {
@@ -222,6 +238,7 @@
             type="button"
             role="tab"
             id="{uid}-req-tab-{i}"
+            tabindex={activeTab ? 0 : -1}
             aria-selected={activeTab}
             aria-controls="{uid}-req-panel"
             class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-2xs transition-colors {activeTab
@@ -231,6 +248,7 @@
                 : 'border-line bg-surface text-muted hover:text-fg'}"
             disabled={sending !== null}
             onclick={() => goToStep(i)}
+            onkeydown={(e) => onStepTabKeydown(e, i)}
             data-testid="requirements-step-tab"
             data-step={i}
             data-question={q.id}
@@ -267,7 +285,7 @@
                 {@const selected = answers[q.id] === option}
                 <button
                   type="button"
-                  class="btn btn-sm h-auto py-1 text-left whitespace-normal {selected ? 'border-accent bg-accent/15 font-medium text-fg' : ''}"
+                  class="btn btn-sm h-auto py-1 text-start whitespace-normal {selected ? 'border-accent bg-accent/15 font-medium text-fg' : ''}"
                   aria-pressed={selected}
                   aria-label={i18n.t("requirements.suggestedLabel", { option })}
                   onclick={() => (answers = { ...answers, [q.id]: option })}
@@ -300,7 +318,7 @@
       <div class="flex flex-wrap items-center gap-2">
         {#if multiStep && !isFirstStep}
           <button type="button" class="btn btn-sm" disabled={sending !== null} onclick={() => goToStep(clampedStep - 1)} data-testid="requirements-back">
-            <Icon name="arrowLeft" size={12} />{i18n.t("chat.question.back")}
+            <Icon name="arrowLeft" size={12} class="rtl:-scale-x-100" />{i18n.t("chat.question.back")}
           </button>
         {/if}
         {#if offers.has("proceed")}
@@ -313,7 +331,7 @@
       <div>
         {#if multiStep && !isLastStep}
           <button type="button" class="btn btn-sm btn-primary" disabled={sending !== null} onclick={() => goToStep(clampedStep + 1)} data-testid="requirements-next">
-            {i18n.t("chat.question.next")}<Icon name="arrowRight" size={12} />
+            {i18n.t("chat.question.next")}<Icon name="arrowRight" size={12} class="rtl:-scale-x-100" />
           </button>
         {:else}
           <button type="button" class="btn btn-sm btn-primary" disabled={sending !== null || !canAnswer} onclick={() => void send("answer")} data-testid="requirements-send">{sending === "answer" ? i18n.t("requirements.sending") : i18n.t("requirements.send")}</button>

@@ -1074,7 +1074,12 @@ function parseAskQuestions(raw: unknown): AskQuestionItem[] {
     const text = typeof q["text"] === "string" ? q["text"].trim().slice(0, 2000) : "";
     if (!text) continue;
     const rawId = typeof q["id"] === "string" ? q["id"].trim().slice(0, 64) : "";
-    const id = rawId && !seen.has(rawId) ? rawId : `q${out.length + 1}`;
+    let id = rawId && !seen.has(rawId) ? rawId : "";
+    if (!id) {
+      let n = out.length + 1;
+      while (seen.has(`q${n}`)) n++;
+      id = `q${n}`;
+    }
     seen.add(id);
     out.push({ id, text, options: parseAskOptions(q["options"]) });
     if (out.length >= 8) break;
@@ -1117,7 +1122,9 @@ export function attachOpenAskAnswer(
       thread[i] = { ...row, answeredText: text, answeredAt };
       return row.id;
     }
-    if (row.role === "orc" || row.role === "user") return null;
+    // Skip non-ask orchestrator messages (e.g. a trailing note after `chat.ask`) so the user's
+    // reply still attaches to the open question card; stop once we reach an earlier user turn.
+    if (row.role === "user") return null;
   }
   return null;
 }
