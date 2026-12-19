@@ -68,7 +68,8 @@ fn desktop_link(workflow_id: Option<&str>, cursor: Option<i64>) -> String {
 pub const DEFINITION_ID: &str = "status-answer";
 pub const DEFINITION_ALIAS: &str = "adl.status-answer";
 pub const STALE_FLAGGED_EVENT: &str = "STATUS.STALE.FLAGGED";
-pub const ANSWERED_EVENT: &str = "STATUS.ANSWERED";
+/// Event types follow `AGGREGATE.ACTION.STATUS`, which the event store enforces.
+pub const ANSWERED_EVENT: &str = "STATUS.ANSWER.COMPLETED";
 /// Maximum gather retries when the deterministic claim-source check finds unsourced claims.
 pub const MAX_GATHER_LOOPS: u32 = 3;
 
@@ -264,8 +265,15 @@ const MAX_STATUS_QUESTION_WORDS: usize = 24;
 ///     "is/did/has/was" ("is it done?"), and the state word ends the question, give or take
 ///     fillers or more work ("merged into the release branch");
 ///   - "how's <work> going?", "where is <work> at?", "what happened to <work>?";
-/// - or, in Arabic, a status phrase with no imperative and no code noun (see
+///   - a short whole question with only fillers after it ("status?", "are we done?", "what's
+///     new?"; not "what's new in the release?");
+///   - "did we decide <short name>?" (not "… to use rust", not "… on a color for the button");
+/// - or, in Arabic and only after every English guard, a status phrase followed by nothing,
+///   fillers or the work, with no imperative, no code noun and no English word (see
 ///   [`is_arabic_status_question`]).
+///
+/// The work is a work noun ("the PR", "the project", "the pull request"; not "the request")
+/// or an id (`D15`, `D15-26`, `#855`, `ISSUE-7`; not `s3`, `x86` or `i18n`).
 pub fn is_status_question(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -275,10 +283,6 @@ pub fn is_status_question(text: &str) -> bool {
     let lower = lower.replace(['’', '‘'], "'");
     if lower.split_whitespace().count() > MAX_STATUS_QUESTION_WORDS || lower.contains('\n') {
         return false;
-    }
-
-    if is_arabic_status_question(&lower) {
-        return true;
     }
 
     // Requests, even ones that mention status ("make the status panel collapsible").
@@ -382,6 +386,10 @@ pub fn is_status_question(text: &str) -> bool {
     {
         return false;
     }
+    // Arabic, after every English guard: "ما الحالة؟ can you fix it" is a request.
+    if is_arabic_status_question(&lower) {
+        return true;
+    }
     let w: Vec<&str> = w.iter().map(String::as_str).collect();
 
     // Opening phrases, then nothing, fillers, or the work.
@@ -392,15 +400,46 @@ pub fn is_status_question(text: &str) -> bool {
             }
         }
     }
-    // Decisions are named by anything ("did we decide model-routing?").
+    // Short whole questions: only fillers may follow ("what's new in the release?" asks
+    // about a release's contents, not the project's status).
+    for whole in [
+        "status",
+        "are we done",
+        "what is new",
+        "anything new",
+        "any news",
+    ] {
+        if strip_words(&w, whole).is_some_and(|rest| rest.iter().all(|x| FILLERS.contains(x))) {
+            return true;
+        }
+    }
+    // Decisions are named by anything ("did we decide model-routing?"), but by a short name
+    // only: not a clause ("to use rust") or a thing in another thing ("on a color for the
+    // button").
     for opening in [
         "did we decide",
         "have we decided",
         "was it decided",
         "has it been decided",
     ] {
-        if strip_words(&w, opening).is_some_and(|rest| rest.len() <= 6) {
-            return true;
+        if let Some(rest) = strip_words(&w, opening) {
+            let rest = match rest.first() {
+                Some(&("on" | "about")) => &rest[1..],
+                _ => rest,
+            };
+            let rest: Vec<&str> = rest
+                .iter()
+                .copied()
+                .filter(|x| !FILLERS.contains(x))
+                .collect();
+            if !rest.is_empty()
+                && rest.len() <= 4
+                && rest
+                    .iter()
+                    .all(|x| !PREPOSITIONS.contains(x) && !CLAUSE_WORDS.contains(x))
+            {
+                return true;
+            }
         }
     }
     // "How's D15 going?", "how is the PR coming along?"
@@ -461,7 +500,7 @@ pub fn is_status_question(text: &str) -> bool {
 
 /// Opening phrases (contractions spelled out: "what's" → "what is") that make a status question
 /// when followed by nothing, fillers or the work.
-const STRICT_OPENINGS: [&str; 47] = [
+const STRICT_OPENINGS: [&str; 49] = [
     "what is waiting",
     "who is waiting",
     "what is blocked",
@@ -501,10 +540,12 @@ const STRICT_OPENINGS: [&str; 47] = [
     "are the plans waiting",
     "any updates",
     "any update",
-    "any news",
     "any progress",
-    "anything new",
-    "what is new",
+    "any blockers",
+    "what is pending",
+    "what is left",
+    "what needs my attention",
+    "what needs attention",
     "what is next",
     "what comes next",
     "what is done",
@@ -535,7 +576,7 @@ const MID_REQUESTS: [&str; 18] = [
 
 /// Nouns naming the work a status question is about. A subject is about the work only when
 /// its last word is one of these ("the run", not "the run button").
-const WORK_NOUNS: [&str; 43] = [
+const WORK_NOUNS: [&str; 44] = [
     "review",
     "reviews",
     "deploy",
@@ -578,11 +619,12 @@ const WORK_NOUNS: [&str; 43] = [
     "agent",
     "agents",
     "checks",
-    "request",
+    "project",
+    "projects",
 ];
 
 /// State words a status question asks about.
-const ASKS_STATE: [&str; 30] = [
+const ASKS_STATE: [&str; 29] = [
     "done",
     "finished",
     "finish",
@@ -610,7 +652,6 @@ const ASKS_STATE: [&str; 30] = [
     "failed",
     "fail",
     "pass",
-    "broken",
     "doing",
     "succeed",
 ];
@@ -677,6 +718,10 @@ fn find_words(w: &[&str], needle: &[&str]) -> Option<usize> {
 /// A story/epic id, an issue/PR number, or a number right after a work noun ("run 1").
 fn is_work_word(w: &[&str], i: usize) -> bool {
     let word = w[i];
+    // "the pull request", never "the request" alone (an HTTP request is not the work).
+    if matches!(word, "request" | "requests") {
+        return i > 0 && matches!(w[i - 1], "pull" | "merge" | "change");
+    }
     WORK_NOUNS.contains(&word)
         || has_work_ref(word)
         || (word.chars().all(|c| c.is_ascii_digit()) && i > 0 && WORK_NOUNS.contains(&w[i - 1]))
@@ -739,10 +784,15 @@ fn is_work_subject(subject: &[&str], it_allowed: bool) -> bool {
     true
 }
 
-/// Arabic status questions (the app ships an Arabic locale): whole words, diacritics ignored.
-/// Never a request (an imperative such as اكتب, احذف, غيّر anywhere), never about code (متغير,
-/// دالة, …), and the subject-taking phrases ("ما حالة" the status of, "ما التالي" what next,
-/// "هل تم" has … been done, "ماذا بعد" what after) only about the work.
+/// Arabic status questions (the app ships an Arabic locale), read word by word with diacritics
+/// ignored. Like English:
+/// - the message opens with a status phrase, and what follows it is nothing, fillers ("من
+///   فضلك", "الآن") or the work ("في المشروع", "D15"); "ما حالة" (the status of), "ما التالي"
+///   (what next), "هل تم" (has … been done) and "ماذا بعد" (what after) also need the work;
+/// - an imperative (اكتب, احذف, غيّر, …) or a code noun (متغير, دالة, للصفحة, …) anywhere makes
+///   it something else, and so does any Latin word that is not an id ("can you fix it");
+/// - proclitics (و, ف, ب, ل, لل, ال) are stripped before nouns are compared, so "للمشروع" is
+///   the project and "للصفحة" the page.
 fn is_arabic_status_question(lower: &str) -> bool {
     const PHRASES: [&str; 10] = [
         "ما الحالة",
@@ -757,7 +807,7 @@ fn is_arabic_status_question(lower: &str) -> bool {
         "هل انتهت",
     ];
     const NEED_WORK: [&str; 5] = ["ما حالة", "ما هي حالة", "ما التالي", "هل تم", "ماذا بعد"];
-    const WORK: [&str; 22] = [
+    const WORK: [&str; 23] = [
         "المشروع",
         "العمل",
         "المهمة",
@@ -775,11 +825,34 @@ fn is_arabic_status_question(lower: &str) -> bool {
         "الإصدار",
         "النشر",
         "الدمج",
-        "دمج",
         "الفرع",
         "الوكيل",
         "الوكلاء",
         "الاختبارات",
+        "الملحمة",
+        "التذكرة",
+    ];
+    // Words that may follow a phrase without changing what is asked.
+    const FILLERS: [&str; 19] = [
+        "من",
+        "فضلك",
+        "رجاء",
+        "لو",
+        "سمحت",
+        "الآن",
+        "الان",
+        "حاليا",
+        "حتى",
+        "لي",
+        "لنا",
+        "في",
+        "على",
+        "عن",
+        "مع",
+        "إلى",
+        "الى",
+        "يا",
+        "هنا",
     ];
     // Imperatives and requests ("من فضلك" alone is only politeness).
     const REQUESTS: [&str; 41] = [
@@ -826,58 +899,142 @@ fn is_arabic_status_question(lower: &str) -> bool {
         "نحتاج",
     ];
     // Code, not work: "ما حالة المتغير في الدالة؟" is a programming question.
-    const CODE: [&str; 22] = [
+    const CODE: [&str; 16] = [
         "متغير",
-        "المتغير",
         "متغيرات",
         "دالة",
-        "الدالة",
         "دوال",
         "تسلسل",
-        "التسلسل",
         "ملف",
-        "الملف",
         "كود",
-        "الكود",
-        "الشيفرة",
         "شيفرة",
         "زر",
-        "الزر",
-        "المستخدم",
+        "مستخدم",
         "مصفوفة",
-        "المصفوفة",
-        "الخادم",
-        "الصفحة",
-        "الكائن",
+        "خادم",
+        "صفحة",
+        "كائن",
+        "مكون",
+        "قائمة",
     ];
-    // Arabic diacritics (fatha … sukun, shadda) do not change the word: "غيّر" is "غير".
+
+    // Arabic diacritics (fatha … sukun, shadda) and the tatweel do not change the word.
     let plain: String = lower
         .chars()
-        .filter(|c| !('\u{064B}'..='\u{0652}').contains(c))
+        .filter(|c| !('\u{064B}'..='\u{0652}').contains(c) && *c != '\u{0640}')
         .collect();
-    let has = |words: &[&str]| words.iter().any(|w| contains_word(&plain, w));
-    if has(&REQUESTS) || has(&CODE) {
+    let words: Vec<&str> = plain
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '؟' | '?' | '،' | ',' | '.' | '!' | '؛' | ';' | ':')
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    if !words.iter().any(|w| w.chars().any(is_arabic_letter)) {
         return false;
     }
-    has(&PHRASES) || (has(&NEED_WORK) && (has(&WORK) || has_work_ref(&plain)))
+    // A Latin word is fine only as an id ("ما حالة D15؟"), never as English ("… fix it").
+    if words
+        .iter()
+        .any(|w| w.chars().any(|c| c.is_ascii_alphabetic()) && !has_work_ref(w))
+    {
+        return false;
+    }
+    let in_set = |word: &str, set: &[&str]| -> bool {
+        arabic_stems(word).iter().any(|stem| {
+            set.iter()
+                .any(|entry| arabic_stems(entry).contains(stem) && !stem.is_empty())
+        })
+    };
+    if words
+        .iter()
+        .any(|w| REQUESTS.contains(w) || in_set(w, &CODE))
+    {
+        return false;
+    }
+    let is_work = |i: usize, tail: &[&str]| {
+        let w = tail[i];
+        in_set(w, &WORK)
+            || has_work_ref(w)
+            || (w.chars().all(|c| c.is_ascii_digit()) && i > 0 && in_set(tail[i - 1], &WORK))
+    };
+    let tail_ok =
+        |tail: &[&str]| (0..tail.len()).all(|i| FILLERS.contains(&tail[i]) || is_work(i, tail));
+    let has_work = |tail: &[&str]| (0..tail.len()).any(|i| is_work(i, tail));
+    let strip = |phrase: &str| -> Option<Vec<&str>> {
+        let p: Vec<&str> = phrase.split(' ').collect();
+        words.starts_with(&p).then(|| words[p.len()..].to_vec())
+    };
+    PHRASES
+        .iter()
+        .filter_map(|p| strip(p))
+        .any(|tail| tail_ok(&tail))
+        || NEED_WORK
+            .iter()
+            .filter_map(|p| strip(p))
+            .any(|tail| tail_ok(&tail) && has_work(&tail))
 }
 
-/// A story/epic id (`d15`, `d15-26`) or an issue/PR number (`#855`).
+fn is_arabic_letter(c: char) -> bool {
+    ('\u{0621}'..='\u{064A}').contains(&c)
+}
+
+/// A word and its forms without proclitics: "وللمشروع" → "مشروع", "المشروع" → "مشروع",
+/// "بناء" stays "بناء" (its own forms are kept too, so a word that starts with ب or ل is
+/// still itself).
+fn arabic_stems(word: &str) -> Vec<String> {
+    let mut forms = vec![word.to_owned()];
+    for conj in ["و", "ف"] {
+        if let Some(rest) = word.strip_prefix(conj) {
+            if rest.chars().count() >= 3 {
+                forms.push(rest.to_owned());
+            }
+        }
+    }
+    let mut out = forms.clone();
+    for form in &forms {
+        for prefix in ["بال", "كال", "لل", "ال", "ب", "ل", "ك"] {
+            if let Some(rest) = form.strip_prefix(prefix) {
+                if rest.chars().count() >= 2 {
+                    out.push(rest.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// An id naming the work: a story or epic (`d15`, `d15-26`), an issue or PR number (`#855`),
+/// or a tracker key (`issue-7`, `abc-123`). Not any letter with digits: `s3`, `x86`, `m1`,
+/// `k8s`, `h100` and `i18n` are things, not work.
 fn has_work_ref(lower: &str) -> bool {
+    const NOT_KEYS: [&str; 8] = ["utf", "sha", "iso", "rfc", "ipv", "aes", "md", "ucs"];
     lower
+        .to_lowercase()
         .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '#')
         .any(|tok| {
             let tok = tok.trim_matches('-');
-            (tok.starts_with('#') && tok.len() > 1 && tok[1..].chars().all(|c| c.is_ascii_digit()))
-                || (tok.len() > 1
-                    && tok.starts_with(|c: char| c.is_ascii_alphabetic())
-                    && tok
-                        .chars()
-                        .skip(1)
-                        .take_while(|c| c.is_ascii_digit())
-                        .count()
-                        > 0
-                    && tok.chars().filter(|c| c.is_ascii_alphabetic()).count() <= 2)
+            if let Some(n) = tok.strip_prefix('#') {
+                return !n.is_empty() && n.chars().all(|c| c.is_ascii_digit());
+            }
+            let digits_parts = |s: &str| {
+                !s.is_empty()
+                    && s.split('-')
+                        .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+            };
+            if let Some(rest) = tok.strip_prefix('d') {
+                if digits_parts(rest) {
+                    return true;
+                }
+            }
+            match tok.split_once('-') {
+                Some((key, num)) => {
+                    (2..=10).contains(&key.len())
+                        && key.chars().all(|c| c.is_ascii_lowercase())
+                        && !NOT_KEYS.contains(&key)
+                        && digits_parts(num)
+                }
+                None => false,
+            }
         })
 }
 
@@ -1093,6 +1250,9 @@ pub fn classify_question(question: &str) -> StatusClassification {
         && ([
             "waiting",
             "blocked",
+            "blockers",
+            "pending",
+            "attention",
             "pending decisions",
             "pending approvals",
             "open decisions",
@@ -1564,7 +1724,7 @@ fn gather_tasks(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceR
     let mut stmt = c.prepare(
         "SELECT task_id, kind, workflow_id, issue_id, title, summary, state, resolved_by, revision, updated_at
          FROM tasks WHERE project_id = ?1
-         ORDER BY CASE WHEN state = 'pending' THEN 0 ELSE 1 END, updated_at DESC LIMIT ?2",
+         ORDER BY CASE WHEN LOWER(TRIM(state)) = 'pending' THEN 0 ELSE 1 END, updated_at DESC LIMIT ?2",
     )?;
     let rows = stmt
         .query_map(params![ctx.project_id, TASK_ROWS as i64], |r| {
@@ -1601,7 +1761,8 @@ fn gather_tasks(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceR
         if !matches_subject(ctx.tokens, &combined) {
             continue;
         }
-        let norm_state = match state.as_str() {
+        let lower_state = state.trim().to_ascii_lowercase();
+        let norm_state = match lower_state.as_str() {
             "resolved" => "decided",
             other => other,
         };
@@ -1704,7 +1865,7 @@ fn replaced_runs(
 fn gather_runs(c: &rusqlite::Connection, ctx: &GatherCtx<'_>) -> Result<SourceRead> {
     let pending_cards: BTreeSet<String> = {
         let mut q = c.prepare(
-            "SELECT DISTINCT workflow_id FROM tasks WHERE project_id = ?1 AND state = 'pending'",
+            "SELECT DISTINCT workflow_id FROM tasks WHERE project_id = ?1 AND LOWER(TRIM(state)) = 'pending'",
         )?;
         let ids = q
             .query_map([ctx.project_id], |r| r.get::<_, String>(0))?
@@ -2899,7 +3060,6 @@ mod tests {
             "Are the unit tests running in CI on every push?",
             "Can you rename 'project status' to 'Overview'?",
             "The overview pane shows the project status twice and the subway map overlaps the tree when the window is narrow, and I want to refactor it so that each section owns its own scroll area",
-            "status?",
         ] {
             assert!(!is_status_question(non_q), "expected non-status: {non_q}");
         }
@@ -3579,5 +3739,93 @@ mod tests {
         ev.seq = 99;
         let rec = reconcile_sources(&[ev, row], vec!["workflow runs".into()]);
         assert_eq!(rec.claims[0].source_id, "run:wf-9");
+    }
+
+    #[test]
+    fn round4_routing_probes() {
+        for q in [
+            "What's the status of the project?",
+            "is the project done?",
+            "how is the project going?",
+            "any blockers?",
+            "what's pending?",
+            "what's left?",
+            "what needs my attention?",
+            "are we done?",
+            "status?",
+            "what's new?",
+            "Is the pull request merged?",
+            "Did we decide model-routing?",
+            "Did we decide on flow-catalog?",
+            "Is ISSUE-7 done?",
+            "Is D15-26 done?",
+            "ما التالي للمشروع؟",
+            "ما الحالة؟",
+            "ما الحالة من فضلك؟",
+            "هل انتهى المشروع؟",
+            "أين وصلنا في المشروع؟",
+            "ما حالة D15؟",
+            "هل تم دمج الطلب؟",
+        ] {
+            assert!(is_status_question(q), "expected status question: {q}");
+        }
+        for non_q in [
+            // Arabic phrases need the end, fillers or the work after them.
+            "ما هي الحالة الاجتماعية؟",
+            "ما الحالة الافتراضية للمكون؟",
+            "ما هي الحالة الافتراضية للـ state في React؟",
+            "هل انتهى التحميل؟",
+            "هل انتهى الفيلم؟",
+            "هل انتهى الوقت؟",
+            "هل انتهت صلاحية التوكن؟",
+            "ماذا ينتظر الجيل القادم؟",
+            "وين وصلنا في الدرس؟",
+            "أين وصلنا في الكتاب؟",
+            "ما حالة الإصدار 3 من بايثون؟",
+            "ما هي الحالة المطلوبة للصفحة؟",
+            // English guards run before the Arabic path.
+            "ما الحالة؟ can you fix it",
+            "ما حالة D15؟ implement it",
+            "ما الحالة؟ please add a test",
+            "ما الحالة status code function()",
+            "ما الحالة؟ fix the login bug",
+            // Letters with digits are not ids.
+            "what's running on s3?",
+            "is the build green on x86?",
+            "is the build done on m1?",
+            "why did the build fail on s3?",
+            "is anything running on k8s?",
+            "who is waiting on h100?",
+            "is i18n done?",
+            // "request" alone, and "what's new in …".
+            "is the request done?",
+            "did the request fail?",
+            "what is the request doing?",
+            "what's new in the release?",
+            "what's new in this release?",
+            "what's new in the build?",
+            // Decisions with a clause or a thing in a thing.
+            "did we decide to use rust?",
+            "did we decide on a color for the button?",
+            // "broken" is not a state asked about.
+            "Is the build broken?",
+        ] {
+            assert!(!is_status_question(non_q), "expected non-status: {non_q}");
+        }
+    }
+
+    #[test]
+    fn card_states_are_read_in_any_case() {
+        let c = scratch_db();
+        c.execute_batch(
+            "INSERT INTO tasks VALUES ('t-1','decision','wf-1','D1','p1','Pick db','','Pending',NULL,1,'2026-12-01T00:00:00Z');
+             INSERT INTO workflows VALUES ('wf-1','adl.feature','D1','p1','waiting',2,NULL,'2026-12-18T00:00:00Z');",
+        )
+        .unwrap();
+        let read = gather_tasks(&c, &ctx_all()).unwrap();
+        assert_eq!(read.sources[0].waiting_on.as_deref(), Some("You"));
+        assert_eq!(read.sources[0].state, "pending");
+        let runs = gather_runs(&c, &ctx_all()).unwrap();
+        assert_eq!(runs.sources[0].waiting_on.as_deref(), Some("You"));
     }
 }

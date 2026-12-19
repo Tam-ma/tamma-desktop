@@ -301,8 +301,16 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         provider_instance_id: None,
         output_tokens: 3,
     });
+    // Not status-shaped, so the queued reply (and its tool calls) answers this turn.
     wf.orc_chat(
-        json!({"text": "status?", "project_id": "proj"}),
+        json!({"text": "Tell me about the tools.", "project_id": "proj"}),
+        "local:test",
+    )
+    .unwrap();
+    // A status question goes to the status-answer flow (no model reply consumed): its events
+    // reach the real store below too.
+    wf.orc_chat(
+        json!({"text": "What's waiting on me?", "project_id": "proj"}),
         "local:test",
     )
     .unwrap();
