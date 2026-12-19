@@ -20,9 +20,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+pub use tamma_sandbox::Unavailable;
 use tamma_sandbox::{
     BackendKind, Confined, Policy, PolicyError, Purpose, RunPaths, Sandbox, SandboxConfig,
-    Unavailable,
 };
 
 /// Subcommand marker hosted by `tammad` (and `tamma`) to execute one agent shell command inside
@@ -154,6 +154,17 @@ impl CommandSandbox {
         run_root: &Path,
         scratch: &Path,
     ) -> Result<(Policy, Vec<PathBuf>), PolicyError> {
+        let (builder, accepted_ro) = self.policy_builder(run_root, scratch)?;
+        Ok((builder.build()?, accepted_ro))
+    }
+
+    /// [`Self::build_policy`] before it is built, so a caller may add the network a turn's
+    /// commands get (local servers) and nothing else.
+    fn policy_builder(
+        &self,
+        run_root: &Path,
+        scratch: &Path,
+    ) -> Result<(tamma_sandbox::PolicyBuilder, Vec<PathBuf>), PolicyError> {
         let run_canon = std::fs::canonicalize(run_root).map_err(|_| PolicyError::PathMissing)?;
         let extra_ro = worktree_git_read_roots(&run_canon, &self.home, &self.state_root);
         let mut accepted_ro = Vec::new();
@@ -185,8 +196,62 @@ impl CommandSandbox {
                 accepted_ro.push(dir);
             }
         }
-        let policy = builder.build()?;
-        Ok((policy, accepted_ro))
+        Ok((builder, accepted_ro))
+    }
+
+    /// The policy one of Tamma's own runs of a confirmed project check gets (TAM-110): the
+    /// turn policy of [`Self::build_policy`] for the same folders (writes only in `run_root`
+    /// and `scratch`; Tamma's data, the home folder's secrets and `.env` files unreadable; no
+    /// outbound network), plus local servers exactly as [`Self::prepare_launcher`] gives a
+    /// turn's commands for the person's setting (`local_servers`). The returned guard keeps a
+    /// Linux turn network alive; hold it until the check ends.
+    #[cfg(unix)]
+    pub fn check_policy(
+        &self,
+        run_root: &Path,
+        scratch: &Path,
+        local_servers: bool,
+    ) -> Result<(Policy, CheckNetwork), Unavailable> {
+        let TurnLocalServers {
+            local_servers,
+            network,
+            ..
+        } = self.turn_local_servers(local_servers);
+        let (builder, _) = self
+            .policy_builder(run_root, scratch)
+            .map_err(|_| Unavailable::PolicyInvalid)?;
+        let builder = match local_servers {
+            LocalServers::Off => builder,
+            // Tamma's own listeners stay out of reach, as for a turn's commands.
+            LocalServers::HostLoopback => builder
+                .local_servers()
+                .tamma_ports(tamma_core::tamma_ports::registered_tamma_ports()),
+            #[cfg(target_os = "linux")]
+            LocalServers::RunNetwork(id) => builder.run_network(id),
+        };
+        let policy = builder.build().map_err(|_| Unavailable::PolicyInvalid)?;
+        Ok((policy, CheckNetwork { _network: network }))
+    }
+
+    /// One of Tamma's own runs of a confirmed project check (`npm run test`, `cargo test`),
+    /// confined as the agent's own shell commands are (TAM-110): [`Self::check_policy`] and the
+    /// environment a turn's shell command gets ([`confined_env`]), never the daemon's own
+    /// (no tokens, keys or session secrets). `program` must be absolute. The command starts
+    /// only after the sandbox's probe confirmed the confinement applied
+    /// ([`tamma_sandbox::SandboxedCommand::spawn`]); an error here or at that spawn means it
+    /// never ran.
+    #[cfg(unix)]
+    pub fn check_command(
+        &self,
+        policy: &Policy,
+        program: &Path,
+        args: &[String],
+    ) -> Result<tamma_sandbox::SandboxedCommand, Unavailable> {
+        let mut cmd = self.sandbox.command(policy, program, args.iter())?;
+        for (key, value) in confined_env(policy.home(), |k| std::env::var_os(k)) {
+            cmd.env(key, value);
+        }
+        Ok(cmd)
     }
 
     /// Verifies that `policy` compiles and confines a real command on this machine right now,
@@ -647,6 +712,24 @@ struct ControllerInner {
     seen_nonce: Option<String>,
 }
 
+/// Consistent point-in-time confinement classification returned from a single poll of
+/// [`TurnSandboxController::confinement`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnConfinement {
+    /// A verified sandbox wrapper is armed, this turn's live wrapper handshake succeeded, and
+    /// no failure has latched.
+    Verified,
+    /// A verified sandbox wrapper is armed and no failure has latched, but no command has
+    /// completed the live wrapper handshake in this attempt yet.
+    Pending,
+    /// Confinement failed or its markers were tampered with during this turn (permanently
+    /// latched for the remainder of the turn).
+    Failed,
+    /// No verified sandbox wrapper is active for this dispatch (unsupported host, failed
+    /// startup self-test, or a driver that does not wrap shell commands).
+    Unsandboxed,
+}
+
 /// Shared per-turn confinement state between `ProviderHub`, the running driver, and `LiveTurn`'s
 /// approval evaluator. Strictly fail-closed (`is_verified() == false`) unless a driver actively
 /// holds an [`ActiveSandboxGuard`] with a verified [`Confined`] receipt, the provider binary has
@@ -656,6 +739,7 @@ pub struct TurnSandboxController {
     active: AtomicBool,
     wrapper_seen: AtomicBool,
     latched_failed: AtomicBool,
+    handshake_retry_used: AtomicBool,
     inner: Mutex<ControllerInner>,
 }
 
@@ -675,6 +759,7 @@ impl TurnSandboxController {
         inner.attempt_gen = inner.attempt_gen.wrapping_add(1);
         self.active.store(false, Ordering::SeqCst);
         self.wrapper_seen.store(false, Ordering::SeqCst);
+        self.handshake_retry_used.store(false, Ordering::SeqCst);
         inner.prepared = None;
         inner.receipt = None;
         inner.failure_marker = None;
@@ -743,6 +828,7 @@ impl TurnSandboxController {
         let mut inner = self.lock();
         inner.attempt_gen = inner.attempt_gen.wrapping_add(1);
         self.wrapper_seen.store(false, Ordering::SeqCst);
+        self.handshake_retry_used.store(false, Ordering::SeqCst);
         if !self.latched_failed.load(Ordering::SeqCst) {
             if let (Some(fail_id), Some(seen_id)) = (verified_fail_id, verified_seen_id) {
                 inner.receipt = Some(receipt);
@@ -846,20 +932,45 @@ impl TurnSandboxController {
         }
     }
 
+    /// Claims the one-time pending-handshake retry nudge for this armed attempt. Returns `true`
+    /// only on the first call per armed attempt; subsequent calls return `false` so approval
+    /// falls back to asking the person.
+    pub fn take_pending_handshake_retry(&self) -> bool {
+        !self.handshake_retry_used.swap(true, Ordering::SeqCst)
+    }
+
+    /// Returns one consistent point-in-time confinement classification from a single poll of
+    /// failure and handshake state so callers never observe mismatched `latched_failed` vs
+    /// `verified` readings across separate calls.
+    pub fn confinement(&self) -> TurnConfinement {
+        self.poll_failure_marker();
+        if self.latched_failed.load(Ordering::SeqCst) {
+            return TurnConfinement::Failed;
+        }
+        if !self.active.load(Ordering::SeqCst) {
+            return TurnConfinement::Unsandboxed;
+        }
+        let verified = self.poll_seen_marker();
+        // Re-check `latched_failed` after polling so a concurrent failure never degrades into
+        // `Verified` or `Pending`.
+        if self.latched_failed.load(Ordering::SeqCst) {
+            TurnConfinement::Failed
+        } else if verified {
+            TurnConfinement::Verified
+        } else {
+            TurnConfinement::Pending
+        }
+    }
+
     /// `true` only while a verified `Confined` sandbox wrapper is actively armed for the current
     /// dispatch, the provider binary has completed the live wrapper handshake, and no failure
     /// has latched.
     pub fn is_verified(&self) -> bool {
-        self.poll_failure_marker();
-        if self.latched_failed.load(Ordering::SeqCst) || !self.active.load(Ordering::SeqCst) {
-            return false;
-        }
-        self.poll_seen_marker()
+        self.confinement() == TurnConfinement::Verified
     }
 
     pub fn is_latched_failed(&self) -> bool {
-        self.poll_failure_marker();
-        self.latched_failed.load(Ordering::SeqCst)
+        self.confinement() == TurnConfinement::Failed
     }
 
     #[cfg(test)]
@@ -1405,6 +1516,55 @@ fn single_command_shell(shell_env: Option<&std::ffi::OsStr>) -> PathBuf {
     PathBuf::from("/bin/sh")
 }
 
+/// The environment a confined command gets besides the policy's own (`TMPDIR`, caches): the
+/// sanitized `PATH`, the policy's `HOME`, Tamma's agent-session marker, a plain pager, and the
+/// [`CONFINED_ENV_ALLOWLIST`] variables read through `var`. Nothing else: no credentials,
+/// tokens (`NPM_TOKEN`, `GH_TOKEN` ...), loader variables or Tamma session secrets. The agent's
+/// shell commands ([`run_confined`]) and Tamma's own runs of the project checks
+/// ([`CommandSandbox::check_command`]) both get exactly this.
+///
+/// `HOME` is the user's real home folder, not a separate one: what protects it is the
+/// policy's deny list (`.ssh`, `.aws`, `.config`, `.npmrc`, Cargo credentials, `.tamma`,
+/// `.claude*`, `.env` files), not a different path.
+#[cfg(unix)]
+pub fn confined_env(
+    home: &Path,
+    var: impl Fn(&str) -> Option<OsString>,
+) -> Vec<(OsString, OsString)> {
+    let mut env: Vec<(OsString, OsString)> = Vec::new();
+    if let Some(raw_path) = var("PATH").and_then(|v| v.into_string().ok()) {
+        let clean = tamma_core::tool_path::sanitize(&raw_path);
+        if !clean.is_empty() {
+            env.push(("PATH".into(), clean.into()));
+        }
+    }
+    env.push(("HOME".into(), home.as_os_str().to_owned()));
+    env.push((tamma_core::AGENT_SESSION_ENV.into(), "1".into()));
+    env.push((crate::launch_env::AGENT_GIT_PAGER.into(), "cat".into()));
+    env.push(("PAGER".into(), "cat".into()));
+    for key in CONFINED_ENV_ALLOWLIST {
+        if let Some(val) = var(key) {
+            env.push(((*key).into(), val));
+        }
+    }
+    env
+}
+
+/// Keeps the network a check's local servers live in (Linux bwrap) until the check ends.
+#[cfg(unix)]
+pub struct CheckNetwork {
+    _network: Option<TurnNetwork>,
+}
+
+#[cfg(unix)]
+impl std::fmt::Debug for CheckNetwork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CheckNetwork")
+            .field("own_network", &self._network.is_some())
+            .finish()
+    }
+}
+
 fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unavailable> {
     #[cfg(not(unix))]
     {
@@ -1495,20 +1655,8 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         }
         cmd.stderr(Stdio::piped());
 
-        if let Some(raw_path) = std::env::var_os("PATH").and_then(|v| v.into_string().ok()) {
-            let clean = tamma_core::tool_path::sanitize(&raw_path);
-            if !clean.is_empty() {
-                cmd.env("PATH", clean);
-            }
-        }
-        cmd.env("HOME", policy.home());
-        cmd.env(tamma_core::AGENT_SESSION_ENV, "1");
-        cmd.env(crate::launch_env::AGENT_GIT_PAGER, "cat");
-        cmd.env("PAGER", "cat");
-        for key in CONFINED_ENV_ALLOWLIST {
-            if let Some(val) = std::env::var_os(key) {
-                cmd.env(key, val);
-            }
+        for (key, value) in confined_env(policy.home(), |k| std::env::var_os(k)) {
+            cmd.env(key, value);
         }
 
         // Put the launcher itself in its own dedicated process group and synchronously register
@@ -3090,9 +3238,15 @@ mod tests {
     #[test]
     fn controller_defaults_unverified_and_latches_failure() {
         let ctl = Arc::new(TurnSandboxController::new());
+        assert_eq!(ctl.confinement(), TurnConfinement::Unsandboxed);
         assert!(!ctl.is_verified());
         assert!(!ctl.is_latched_failed());
+        assert!(ctl.take_pending_handshake_retry());
+        assert!(!ctl.take_pending_handshake_retry());
+        ctl.reset_for_attempt();
+        assert!(ctl.take_pending_handshake_retry());
         ctl.latch_failed();
+        assert_eq!(ctl.confinement(), TurnConfinement::Failed);
         assert!(!ctl.is_verified());
         assert!(ctl.is_latched_failed());
     }

@@ -49,7 +49,15 @@ fn every_clarity_choice_produces_the_assessment_read_by_planning() {
         let h = common::Harness::new();
         let mut cfg = h.config();
         cfg.ports.decisions = Arc::new(Clarity(action));
-        let wf = common::open_after_tutorial(cfg, tamma_workflows::null_sink()).unwrap();
+        let events = h.events.clone();
+        let wf = common::open_after_tutorial(
+            cfg,
+            Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
+                events.lock().unwrap().push(e.clone());
+                Ok(())
+            }),
+        )
+        .unwrap();
         wf.set_kicker(Arc::new(|_| {}));
         wf.governance_dial_set(json!({"value":100}), "local:test")
             .unwrap();
@@ -106,7 +114,15 @@ fn the_requirements_driver_uses_the_clarity_receipt_to_collect_an_answer() {
         let mut cfg = h.config();
         cfg.ports.decisions = Arc::new(Clarity(choice));
         cfg.ports.requirements = Arc::new(Questions);
-        let wf = common::open_after_tutorial(cfg, tamma_workflows::null_sink()).unwrap();
+        let events = h.events.clone();
+        let wf = common::open_after_tutorial(
+            cfg,
+            Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
+                events.lock().unwrap().push(e.clone());
+                Ok(())
+            }),
+        )
+        .unwrap();
         wf.set_kicker(Arc::new(|_| {}));
         wf.workflow_start(json!({"definition_id":"adl.plan","project_id":"shop","brief":"Export invoice totals.","wait":false,"requirements":{"origin":"chat"}}),"local:test").unwrap();
         let list = wf.requirements_list(json!({"project_id":"shop"})).unwrap();
@@ -122,5 +138,23 @@ fn the_requirements_driver_uses_the_clarity_receipt_to_collect_an_answer() {
             saved["questions"][0]["id"],
             saved["wait"]["questions"][0]["id"]
         );
+        // `assess` was decided by Jev (no model turn), so it must not claim a model role;
+        // `ask` actually ran a model turn and carries its canonical owner role (`architect`).
+        let stepped = h.events_of("REQUIREMENTS.RUN.STEPPED");
+        let assess = stepped
+            .iter()
+            .find(|e| e["stage"] == "assess")
+            .expect("REQUIREMENTS.RUN.STEPPED for Jev assess");
+        assert_eq!(assess["executor"], "tamma", "{assess}");
+        assert_eq!(assess["decidedBy"], "jev", "{assess}");
+        assert!(
+            assess.get("role").is_none(),
+            "Jev-decided assess must not claim a model role: {assess}"
+        );
+        let ask = stepped
+            .iter()
+            .find(|e| e["stage"] == "ask")
+            .expect("REQUIREMENTS.RUN.STEPPED for ask");
+        assert_eq!(ask["role"], "architect", "{ask}");
     }
 }

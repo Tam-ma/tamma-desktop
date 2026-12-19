@@ -72,12 +72,14 @@ fn a_ranked_requirements_turn_is_live_only_for_its_workflow_and_yields_the_asses
     };
     let turn = stages::RequirementsTurn {
         op_id: "assess-1".into(),
+        live_turn_id: None,
         workflow_id: "work".into(),
         project_id: "shop".into(),
         cwd: None,
         approval_policy: Default::default(),
         stage: policy::ASSESS.into(),
         action: stages::prompt_action(policy::ASSESS).unwrap().into(),
+        brain_role: None,
         prompt: stages::prompt(policy::ASSESS, None, &inputs),
     };
     let receipt = stages::read_reply(policy::ASSESS, &inputs, model.turn(&turn)).receipt;

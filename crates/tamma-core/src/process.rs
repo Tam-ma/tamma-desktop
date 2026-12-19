@@ -223,6 +223,23 @@ impl Cmd {
     }
 }
 
+/// Whether `child` has exited, leaving it unreaped (`WNOWAIT`) so its pid and process-group id
+/// remain reserved until the caller explicitly signals the group and reaps it. Returns `None`
+/// when `waitid` cannot determine the state.
+#[cfg(unix)]
+pub fn exited_unreaped(child: &Child) -> Option<bool> {
+    use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+    let pid = Pid::from_raw(i32::try_from(child.id()).ok()?)?;
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    loop {
+        match waitid(WaitId::Pid(pid), options) {
+            Ok(status) => return Some(status.is_some()),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
 /// The `ACT.PROCESS.STARTED` act for a program run: shared by [`Cmd`] and the runners that
 /// start programs another way (a terminal's PTY).
 pub fn started(
