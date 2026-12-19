@@ -139,7 +139,7 @@ development_status:
 
   # ── Epic D13: Model-First Routing & Reliable Model Discovery ──
   epic-D13: in-planning
-  D13-1-canonical-model-identity: drafted                      # CanonicalModelId (exact-ID first, vendor/family/version, local/unknown namespacing) [P0]
+  D13-1-canonical-model-identity: done                         # CanonicalModelId (exact-ID first, vendor/family/version, local/unknown namespacing) [P0]
   D13-2-per-driver-model-discovery: drafted                    # Reliable verified discovery per driver (all drivers incl. Cursor/Gemini) + fixtures [P0]
   D13-3-scheduled-refresh-and-failure-visibility: drafted      # 5m scheduler, unified 6h TTL + 5m/15m/60m backoff, failure events & loud UI badges [P0]
   D13-4-model-routing-resolver-and-prefill: drafted            # 3-list ModelRoutingConfig (durable role_policies), bounded resolver (1-64), verified pre-fill [P0]
