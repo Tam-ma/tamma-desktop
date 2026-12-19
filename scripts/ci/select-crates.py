@@ -72,7 +72,7 @@ NO_RUST_FILES = {
 
 # Names in these files that look like repository paths but aren't reads of the repository:
 # folders made in a temporary test repo, and a list of project markers. Keyed by file, so the
-# same name in any other file still counts. test-select-crates.py checks each still appears.
+# same name in any other file still counts; an entry that no longer matches excludes nothing.
 NOT_REPO_READS = {
     # Makes `crates/` in a temporary repository.
     "crates/tamma-decide/tests/command_map_entries.rs": {"crates"},
@@ -91,8 +91,10 @@ NOT_REPO_READS = {
 # format placeholders.
 PATH_TAIL = r"""[^"'\s(){}\[\],;`<>|*?]*"""
 UP_PATH = re.compile(r"(?:\.\./)+" + PATH_TAIL)
-# How far before a path, within its statement, the word `include` marks it compiled in.
-INCLUDE_WINDOW = 80
+# `.join("..")` calls and the `.join("name")` calls after them.
+JOIN_UP = re.compile(r'((?:\.join\(\s*"\.\."\s*\)\s*)+)((?:\.join\(\s*"[^"]*"\s*\)\s*)*)')
+# A crate's folders that only its tests build.
+TEST_ONLY_DIRS = {"tests", "benches", "examples"}
 
 
 @dataclass
@@ -148,51 +150,55 @@ def reverse_closure(seeds: set[str], dependents: dict[str, set[str]]) -> set[str
     return found
 
 
-def literal_paths(
-    text: str, file_dir: str, crate_dir: str, tops: set[str]
-) -> dict[str, bool]:
+def literal_paths(text: str, file_dir: str, crate_dir: str, tops: set[str]) -> set[str]:
     """Repo-relative paths a source file names, read from its raw text (not parsed strings, so
     char literals, raw strings, `concat!` pieces and `format!` templates can't hide one):
 
-    * every run of `../` (or `..\\`) and what follows it, resolved from the file's folder and
-      from its crate's folder (`CARGO_MANIFEST_DIR`); a result that is only one of the crate's
-      own parents is a walk up to the repository root (`join("../..")`) and is dropped;
-    * every top-level folder name right after a quote or a slash and before a quote or a
-      slash, with what follows it: `"crates"`, `join("packages")`, `"{root}/docs/stories/x"`.
-      A bare folder name (a whole-tree scan like `ROOTS = ["crates", ...]`) is kept: it names
-      everything under it.
+    * every run of `../` (or `..\\`) and what follows it, and every chain of `.join("..")`
+      followed by `.join("name")` calls, resolved from the file's folder and from its crate's
+      folder (`CARGO_MANIFEST_DIR`); a result that is only one of the crate's own parents is a
+      walk up to the repository root (`join("../..")`) and is dropped;
+    * every top-level file or folder name right after a quote or a slash and before a quote or
+      a slash, with what follows it: `"crates"`, `join("packages")`, `"{root}/docs/stories/x"`,
+      `join("package.json")`. A bare folder name (a whole-tree scan like
+      `ROOTS = ["crates", ...]`) is kept: it names everything under it.
 
-    Each path maps to whether it is compiled in: named within an `include!`, `include_str!` or
-    `include_bytes!` (the word `include` shortly before it).
+    Not seen: paths built from `parent()` calls or from names held in variables.
     """
     text = text.replace("\\\\", "/").replace("\\", "/")
-    found: dict[str, bool] = {}
-
-    def add(path: str, start: int) -> None:
-        before = text[max(0, start - INCLUDE_WINDOW) : start].rsplit(";", 1)[-1]
-        compiled = "include" in before
-        found[path] = found.get(path, False) or compiled
-
-    for match in UP_PATH.finditer(text):
+    relative = [m.group(0) for m in UP_PATH.finditer(text)]
+    for m in JOIN_UP.finditer(text):
+        ups = m.group(1).count('".."')
+        names = re.findall(r'"([^"]*)"', m.group(2))
+        if names:
+            relative.append("/".join([".."] * ups + names))
+    found = set()
+    for rel in relative:
         for base in (file_dir, crate_dir):
-            p = os.path.normpath(os.path.join(base, match.group(0))).replace(os.sep, "/")
+            p = os.path.normpath(os.path.join(base, rel)).replace(os.sep, "/")
             if p == "." or p.startswith("../") or covers(p, crate_dir):
                 continue
-            add(p, match.start())
+            found.add(p)
     if tops:
         names = "|".join(re.escape(t) for t in sorted(tops))
-        for match in re.finditer(rf'(?<=["/])(?:{names})(?=["/]){PATH_TAIL}', text):
-            add(os.path.normpath(match.group(0)).replace(os.sep, "/"), match.start())
+        for m in re.finditer(rf'(?<=["/])(?:{names})(?=["/]){PATH_TAIL}', text):
+            found.add(os.path.normpath(m.group(0)).replace(os.sep, "/"))
     return found
+
+
+def compiled_in(rel_file: str, crate_dir: str) -> bool:
+    """Whether a path named in this file can be part of the crate's own code: anything but
+    its tests/, benches/ and examples/ (src/ and build.rs, whatever the macro or attribute:
+    include_str!, a fixture macro, #[path]). A path named in tests/ only reaches the crate's
+    test binaries, so the crates that depend on it are unchanged."""
+    inside = rel_file[len(crate_dir) + 1 :]
+    return inside.split("/", 1)[0] not in TEST_ONLY_DIRS
 
 
 def references(root: str, members: dict[str, str]) -> dict[str, dict[str, bool]]:
     """member -> paths outside its own folder that its Rust source names, each mapped to
-    whether it is compiled into the crate (see literal_paths)."""
-    tops = {e for e in os.listdir(root) if os.path.isdir(os.path.join(root, e))} - {
-        ".git",
-        "target",
-    }
+    whether it may be compiled into the crate (see compiled_in)."""
+    tops = set(os.listdir(root)) - {".git", "target"}
     refs: dict[str, dict[str, bool]] = {}
     for name, crate_dir in members.items():
         names: dict[str, bool] = {}
@@ -200,13 +206,15 @@ def references(root: str, members: dict[str, str]) -> dict[str, dict[str, bool]]
             dirnames[:] = [d for d in dirnames if d != "target"]
             rel_dir = os.path.relpath(dirpath, root).replace(os.sep, "/")
             for f in filenames:
-                if f.endswith(".rs"):
-                    with open(os.path.join(dirpath, f), encoding="utf-8", errors="replace") as fh:
-                        found = literal_paths(fh.read(), rel_dir, crate_dir, tops)
-                    skip = NOT_REPO_READS.get(f"{rel_dir}/{f}", set())
-                    for p, compiled in found.items():
-                        if p not in skip and not covers(crate_dir, p):
-                            names[p] = names.get(p, False) or compiled
+                if not f.endswith(".rs"):
+                    continue
+                rel_file = f"{rel_dir}/{f}"
+                with open(os.path.join(dirpath, f), encoding="utf-8", errors="replace") as fh:
+                    found = literal_paths(fh.read(), rel_dir, crate_dir, tops)
+                compiled = compiled_in(rel_file, crate_dir)
+                for p in found - NOT_REPO_READS.get(rel_file, set()):
+                    if not covers(crate_dir, p):
+                        names[p] = names.get(p, False) or compiled
         refs[name] = names
     return refs
 

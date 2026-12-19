@@ -68,14 +68,14 @@ jobs:
               - '.cargo/**'
               - '.config/nextest.toml'
               - '.github/workflows/ci-and-security.yml'
+      # Nothing from here on can fail this job (and so skip the jobs that need it): a failed
+      # checkout or selection gives no answer, and no answer means the whole workspace.
       - uses: actions/checkout@v4
+        continue-on-error: true
         with:
           # The selection diffs the PR's base and head, so a PR needs the history. (Quoted: a
           # bare 0 is falsy in an expression and would fall through to 1.)
           fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
-      - name: Crate selection tests
-        run: python3 -I scripts/ci/test-select-crates.py
-      # Fails closed: any error in the script, or in this step, means the whole workspace.
       - name: Select the crates a PR's Rust tests run for
         id: select
         continue-on-error: true
@@ -86,6 +86,16 @@ jobs:
       - name: Say when the selection gave no answer
         if: steps.select.outcome != 'success' || steps.select.outputs.scope == ''
         run: echo "::warning::The crate selection failed or gave no answer (step ${{ steps.select.outcome }}); every crate's tests run."
+
+  # The selection script's tests, apart from "Detect changed paths" so a failure here can't
+  # stop the selection (or skip the jobs that need it).
+  crate-selection-tests:
+    name: Crate selection tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -I scripts/ci/test-select-crates.py
 
   secret-and-instance-guard:
     name: No-Secret & No-Instance Guard
@@ -553,7 +563,9 @@ jobs:
       # A test build leaves the uniffi cdylib only in target/debug/deps; building the library
       # puts it at target/debug, where the archive (.config/nextest.toml) picks it up for
       # tamma-saqr-ffi's bindings tests.
+      # Built for every selection, so the archive always has it (the include must exist).
       - name: Build the saqr-ffi library
+        if: env.RUST_TESTS != 'none'
         run: cargo build --locked -p tamma-saqr-ffi --lib
       # The archive holds the test binaries, the workspace's own binaries and what
       # .config/nextest.toml adds for the ci profile; the shards extract it at the same path.

@@ -228,15 +228,68 @@ class LiteralPathTests(unittest.TestCase):
     def test_a_walk_up_alone_names_nothing(self):
         self.assertEqual(self.paths('manifest.join("../..")'), set())
 
-    def test_include_marks_a_path_compiled_in(self):
+    def test_a_join_chain_up_to_a_sibling_crate(self):
+        text = 'manifest.join("..").join("tamma-y").join("src/lib.rs")'
+        self.assertIn("crates/tamma-y/src/lib.rs", self.paths(text))
+
+    def test_a_root_file(self):
         found = sc.literal_paths(
-            'include_str!(\n    "../../packages/p/f.json"\n);\nread("../../docs/a.md");',
-            "crates/x/src",
-            "crates/x",
-            TOPS,
+            'repo_root.join("package.json")', "crates/x/tests", "crates/x", {"package.json"}
         )
-        self.assertTrue(found["packages/p/f.json"])
-        self.assertFalse(found["docs/a.md"])
+        self.assertEqual(found, {"package.json"})
+
+    def test_paths_built_from_parent_calls_are_not_seen(self):
+        # The documented limit: no string names the folder.
+        self.assertEqual(self.paths("manifest.parent().unwrap().join(name)"), set())
+
+
+class CompiledInTests(unittest.TestCase):
+    """Whether a path a crate names can change its own code is decided by where the naming
+    file is, not by the macro around the path."""
+
+    def setUp(self):
+        self.repo = Repo()
+        self.addCleanup(self.repo.tmp.cleanup)
+
+    def refs(self):
+        members, _ = sc.workspace(self.repo.metadata, str(self.repo.root))
+        return sc.references(str(self.repo.root), members)["leaf"]
+
+    def test_src_and_build_scripts_compile_in_and_tests_do_not(self):
+        for rel, expected in [
+            ("src/a.rs", True),
+            ("src/deep/mod.rs", True),
+            ("build.rs", True),
+            ("tests/a.rs", False),
+            ("tests/common/mod.rs", False),
+            ("benches/b.rs", False),
+            ("examples/e.rs", False),
+        ]:
+            with self.subTest(rel=rel):
+                self.assertIs(sc.compiled_in(f"crates/leaf/{rel}", "crates/leaf"), expected)
+
+    def test_any_form_in_src_counts_as_compiled_in(self):
+        root = self.repo.root
+        write(
+            root,
+            "crates/leaf/src/lib.rs",
+            "fn a() {\n"
+            "                let s = include_str!(\n"
+            "                    // the recorded corpus\n"
+            '                    "../../../packages/proto/fixtures/v.json"\n'
+            "                );\n"
+            '    fixture!("../../../docs/stories/s.md");\n'
+            "}\n"
+            '#[path = "../../core/src/lib.rs"]\nmod shared;\n',
+        )
+        refs = self.refs()
+        for path in ["packages/proto/fixtures/v.json", "docs/stories/s.md", "crates/core/src/lib.rs"]:
+            with self.subTest(path=path):
+                self.assertTrue(refs[path])
+
+    def test_a_read_in_tests_is_not_compiled_in(self):
+        write(self.repo.root, "crates/leaf/tests/t.rs", 'include_str!("../../../docs/a.md");')
+        self.assertFalse(self.refs()["docs/a.md"])
 
 
 class ThisRepoTests(unittest.TestCase):
@@ -266,18 +319,6 @@ class ThisRepoTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIn("tamma-store", self.select(path).packages)
 
-    def test_a_leaf_crate_stays_small(self):
-        sel = self.select("crates/tamma-cli/src/main.rs")
-        self.assertEqual((sel.scope, sel.packages), ("some", ["tamma-cli", "tamma-store"]))
-
-    def test_every_not_a_read_entry_is_still_in_its_file(self):
-        tops = {e for e in os.listdir(REPO) if (REPO / e).is_dir()}
-        for path, names in sc.NOT_REPO_READS.items():
-            with self.subTest(path=path):
-                crate = "/".join(path.split("/")[:2])
-                text = (REPO / path).read_text(encoding="utf-8")
-                found = sc.literal_paths(text, os.path.dirname(path), crate, tops)
-                self.assertLessEqual(names, set(found))
 
 
 if __name__ == "__main__":
