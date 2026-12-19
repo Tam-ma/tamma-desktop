@@ -495,6 +495,8 @@ export function buildOverviewModel({ state, approvals, lawhEnabled, subThreads, 
 
 /** One current task, with who holds it (a person, or Tamma's agents) and the role doing it. */
 interface AssignedTask {
+  /** Where the task came from; the tracker's own duplicates are dropped by this, never by id. */
+  source: "decision" | "approval" | "thread" | "run" | "tracker";
   task: OverviewUserTask;
   person: { id: string; label: string; kind: "person" | "agent" };
   role: { id: string; label: string; kind: "person" | "agent" };
@@ -531,6 +533,7 @@ function collectAssignedTasks(args: {
   // The person's waiting items first.
   for (const d of args.decisions.filter((x) => x.status === "pending")) {
     out.push({
+      source: "decision",
       person: you,
       role: approver,
       task: {
@@ -544,6 +547,7 @@ function collectAssignedTasks(args: {
   }
   for (const a of args.approvals) {
     out.push({
+      source: "approval",
       person: you,
       role: approver,
       task: {
@@ -569,6 +573,7 @@ function collectAssignedTasks(args: {
             ? "in_review"
             : "in_progress";
     out.push({
+      source: "thread",
       person: tamma,
       role: role(name),
       task: { id: `u-sub-${sub.id}`, title: sub.title, status, detail: sub.failure?.message, target: { kind: "thread", threadId: sub.id } },
@@ -584,6 +589,7 @@ function collectAssignedTasks(args: {
     const stage = run.currentStageId ? run.stages[run.currentStageId] : undefined;
     const isPerson = wStatus === "waiting_on_person";
     out.push({
+      source: "run",
       person: isPerson ? you : tamma,
       role: isPerson ? approver : role("chat"),
       task: {
@@ -619,8 +625,9 @@ function collectAssignedTasks(args: {
     }
     // The tracker may list one task twice (two boards): one row per holder. A thread or run of
     // the same title is other work and stays.
-    if (out.some((x) => x.task.id.startsWith("u-task-") && x.person.id === person.id && x.task.title === task.title)) continue;
+    if (out.some((x) => x.source === "tracker" && x.person.id === person.id && x.task.title === task.title)) continue;
     out.push({
+      source: "tracker",
       person,
       role: taskRole,
       task: {

@@ -31,8 +31,9 @@ describe("subway branch pills", () => {
       const width = Number(screen.getByTestId("subway-queue-map").querySelector("svg")!.getAttribute("width"));
       for (const pill of screen.getAllByTestId("subway-branch")) {
         const left = Number.parseFloat(pill.style.left);
-        const half = Number(pill.dataset["half"]);
-        expect(half).toBeGreaterThan(0);
+        // Half the pill's widest box (`max-w-[128px]`).
+        const half = 64;
+        expect(pill.className).toContain("max-w-[128px]");
         expect(left - half).toBeGreaterThanOrEqual(0);
         expect(left + half).toBeLessThanOrEqual(width);
         expect(pill.className).toContain("whitespace-normal");

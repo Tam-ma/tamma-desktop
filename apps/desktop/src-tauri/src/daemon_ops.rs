@@ -1892,6 +1892,7 @@ pub fn typed_folder(
     let fail = |code: &str, message: &str| CommandError {
         code: code.into(),
         message: message.into(),
+        details: None,
     };
     let mut p = raw.trim();
     for q in ['"', '\'', '`'] {
@@ -2144,6 +2145,7 @@ fn bad(message: impl Into<String>) -> CommandError {
     CommandError {
         code: "DAEMON_OP.INVALID".into(),
         message: message.into(),
+        details: None,
     }
 }
 
@@ -5060,6 +5062,7 @@ fn consent_error(e: ConsentError) -> CommandError {
     CommandError {
         code: e.code().to_owned(),
         message: e.message().to_owned(),
+        details: None,
     }
 }
 
@@ -5144,7 +5147,46 @@ fn client_error(e: ClientError) -> CommandError {
         }
         _ => e.to_string(),
     };
-    CommandError { code, message }
+    let details = error_details(&code, &e);
+    CommandError {
+        code,
+        message,
+        details,
+    }
+}
+
+/// The daemon's error `data` keys the webview may see, per surfaced code.
+/// Everything else in `data` stays on this side: it can carry paths,
+/// account names or other text the webview has no use for.
+fn error_details(code: &str, e: &ClientError) -> Option<Value> {
+    let ClientError::Rpc(rpc) = e else {
+        return None;
+    };
+    let data = rpc.data.as_ref()?.as_object()?;
+    if code != "STATUS_ANSWER.INCOMPLETE" {
+        return None;
+    }
+    let mut out = Map::new();
+    if let Some(id) = data.get("workflow_id").and_then(Value::as_str) {
+        if stable_id(id) {
+            out.insert("workflow_id".into(), Value::String(id.to_owned()));
+        }
+    }
+    if let Some(status) = data.get("status").and_then(Value::as_str) {
+        if status.len() <= 32 && status.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+            out.insert("status".into(), Value::String(status.to_owned()));
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+fn stable_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        && !id.contains("..")
 }
 
 fn scrub_op_error(op: &DaemonOp, mut err: CommandError) -> CommandError {
@@ -5270,6 +5312,7 @@ async fn pick_on_main_thread(
     .map_err(|e| CommandError {
         code: "DIALOG.OPEN".into(),
         message: e.to_string(),
+        details: None,
     })?;
     recv.await.map_err(|_| picker_closed())
 }
@@ -5278,6 +5321,7 @@ fn picker_closed() -> CommandError {
     CommandError {
         code: "DIALOG.CLOSED".into(),
         message: "Folder picker closed".into(),
+        details: None,
     }
 }
 
@@ -5307,6 +5351,7 @@ async fn picked_path(
             f.into_path().map_err(|e| CommandError {
                 code: "DIALOG.PATH".into(),
                 message: e.to_string(),
+                details: None,
             })
         })
         .transpose()
@@ -5371,6 +5416,7 @@ pub async fn daemon_call<R: tauri::Runtime>(
             let client = link.client().await.ok_or_else(|| CommandError {
                 code: "DAEMON.NOT_CONNECTED".into(),
                 message: "Tamma isn't connected".into(),
+                details: None,
             })?;
             // `call` waits as long as the method needs (a chat turn can take minutes).
             client.call(method, params).await.map_err(client_error)
@@ -6873,9 +6919,33 @@ mod tests {
         let err = client_error(ClientError::Rpc(RpcError {
             code: -32603,
             message: "the run is running".into(),
-            data: Some(json!({"code": "STATUS_ANSWER.INCOMPLETE", "workflow_id": "wf-1"})),
+            data: Some(
+                json!({"code": "STATUS_ANSWER.INCOMPLETE", "workflow_id": "wf-1", "status": "running", "other": "dropped"}),
+            ),
         }));
         assert_eq!(err.code, "STATUS_ANSWER.INCOMPLETE");
+        // Only the allow-listed keys reach the webview: the run to open and its state.
+        assert_eq!(
+            serde_json::to_value(&err).unwrap(),
+            json!({"code": "STATUS_ANSWER.INCOMPLETE", "message": err.message, "details": {"workflow_id": "wf-1", "status": "running"}})
+        );
+        // A workflow id that is not a stable id is dropped, not passed on.
+        let err = client_error(ClientError::Rpc(RpcError {
+            code: -32603,
+            message: "x".into(),
+            data: Some(
+                json!({"code": "STATUS_ANSWER.INCOMPLETE", "workflow_id": "../../etc", "status": "running"}),
+            ),
+        }));
+        assert_eq!(err.details, Some(json!({"status": "running"})));
+        // Any other error carries no details.
+        let err = client_error(ClientError::Rpc(RpcError {
+            code: -32009,
+            message: "x".into(),
+            data: Some(json!({"code": "STORAGE.ACTIVE", "workflow_id": "wf-1"})),
+        }));
+        assert_eq!(err.details, None);
+        assert!(serde_json::to_value(&err).unwrap().get("details").is_none());
     }
 
     #[test]
@@ -7133,6 +7203,7 @@ mod tests {
                 Err(CommandError {
                     code: "DIALOG.CLOSED".into(),
                     message: "Folder picker closed".into(),
+                    details: None,
                 })
             },
             |_method, _params| {
@@ -7509,6 +7580,7 @@ mod tests {
             CommandError {
                 code: "X".into(),
                 message: format!("bad {marker}"),
+                details: None,
             },
         );
         assert!(!err.message.contains(marker));
@@ -7572,6 +7644,7 @@ mod tests {
             CommandError {
                 code: "X".into(),
                 message: format!("refused {secret}"),
+                details: None,
             },
         );
         assert!(!scrubbed.message.contains(secret));
@@ -7610,6 +7683,7 @@ mod tests {
             CommandError {
                 code: "invalid".into(),
                 message: format!("bad code {code}"),
+                details: None,
             },
         );
         assert!(!err.message.contains(code), "{}", err.message);
@@ -7643,6 +7717,7 @@ mod tests {
             CommandError {
                 code: "CONNECTOR.JUICE.SIGN_IN".into(),
                 message: format!("rejected {secret}"),
+                details: None,
             },
         );
         assert_eq!(scrubbed.message, "rejected [redacted]");
@@ -7679,6 +7754,7 @@ mod tests {
             CommandError {
                 code: "MCP.INVALID".into(),
                 message: format!("x: bad value {value} or {token}"),
+                details: None,
             },
         );
         assert!(!scrubbed.message.contains(value), "{}", scrubbed.message);

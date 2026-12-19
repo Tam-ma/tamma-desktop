@@ -49,27 +49,25 @@
   const fingerprint = $derived(projectId ? overviewStatusFingerprint(daemon.state, daemon.approvals, projectId) : null);
   const statusEntry = $derived(statusAnswers.get(projectId));
   const lines = $derived(statusEntry?.answer ? statusLinesFromAnswer(statusEntry.answer, (k, p) => i18n.t(k, p)) : null);
-  /** Re-asks this long after the project's records stop changing (a run streams many events). */
-  const RECHECK_DELAY_MS = 1500;
-
   const connected = $derived(daemon.connection.phase === "connected");
 
+  // When to ask is the store's call (`nextAsk`): at once when nothing was asked or the answer went
+  // stale, after the debounce when the records changed, never sooner than the back-off after
+  // failures. Reading the entry here plans again when an ask settles, so records that changed
+  // while it was out are asked about too.
   $effect(() => {
     const pid = projectId;
     const fp = fingerprint;
     // Nothing to ask before Tamma answers; connecting runs this again.
     if (!pid || fp === null || !connected) return;
-    const call = (op: Parameters<typeof daemon.call>[0]) => daemon.call(op);
-    const entry = untrack(() => statusAnswers.get(pid));
-    // No good answer yet, a failed last ask, or one gone stale while the Overview was closed:
-    // ask at once.
-    if (!entry || entry.fingerprint === null || untrack(() => statusAnswers.isStale(pid))) {
-      if (!entry?.loading) untrack(() => void statusAnswers.refresh(pid, call, fp));
+    const delay = statusAnswers.nextAsk(pid, fp);
+    if (delay === null) return;
+    const ask = () => untrack(() => void statusAnswers.refresh(pid, (op) => daemon.call(op), fp));
+    if (delay === 0) {
+      ask();
       return;
     }
-    if (entry.fingerprint === fp) return;
-    // Later changes wait for the records to settle (a run streams many events).
-    const timer = setTimeout(() => untrack(() => void statusAnswers.refreshIfChanged(pid, fp, call)), RECHECK_DELAY_MS);
+    const timer = setTimeout(ask, delay);
     return () => clearTimeout(timer);
   });
 

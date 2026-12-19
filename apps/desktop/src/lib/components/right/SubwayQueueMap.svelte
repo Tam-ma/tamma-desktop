@@ -328,7 +328,6 @@
               dir={i18n.dir}
               class="absolute max-w-[128px] -translate-x-1/2 rounded border border-line bg-surface px-1.5 py-0.5 text-center text-[10px] leading-[14px] whitespace-normal text-fg shadow-sm hover:border-accent focus-visible:outline-2 focus-visible:outline-accent"
               style:left="{bx}px"
-              data-half={PILL_HALF}
               style:top="{by + 9}px"
               aria-label="{br.role}: {br.label} — {i18n.t(bMeta.labelKey)}{br.reason ? `: ${br.reason}` : ''}"
               aria-describedby={br.reason && hoveredId === br.id ? "subway-reason-tip" : undefined}

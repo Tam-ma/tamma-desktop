@@ -2776,3 +2776,32 @@ async fn the_overview_status_comes_from_a_status_answer_run_and_never_touches_th
     assert!(err.message.contains("project_id"), "{}", err.message);
     daemon.shutdown().await;
 }
+
+/// A status check that stops part-way is an error naming the run, so the
+/// Overview can offer to open it instead of showing an empty answer.
+#[tokio::test]
+async fn an_overview_status_check_that_stops_part_way_names_its_run() {
+    let fx = Fx::new();
+    fx.faults.arm("workflow.stage.after_commit", 1);
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    let err = call_err(
+        &mut c,
+        "workflow.status_answer",
+        json!({"project_id": "example"}),
+    )
+    .await;
+    assert_eq!(stable(&err), Some("STATUS_ANSWER.INCOMPLETE"));
+    let data = err.data.clone().unwrap_or_default();
+    let id = data["workflow_id"].as_str().unwrap_or_default().to_owned();
+    assert!(!id.is_empty(), "the error names no run");
+    assert!(data["status"].is_string(), "the error names no run state");
+    let run = call(&mut c, "workflow.status", json!({"workflow_id": id})).await;
+    assert_eq!(run["definition_id"], "status-answer");
+    let types = store_types(&mut c).await;
+    assert!(
+        !types.iter().any(|t| t == "ORC.MESSAGE.APPENDED"),
+        "{types:?}"
+    );
+    daemon.shutdown().await;
+}

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DaemonOp } from "../ipc/daemon-ops";
-import { STATUS_STALE_AFTER_MS, StatusAnswerStore } from "./status-answer.svelte";
+import { STATUS_BACKOFF_MAX_MS, STATUS_BACKOFF_MS, STATUS_RECHECK_DELAY_MS, STATUS_STALE_AFTER_MS, StatusAnswerStore } from "./status-answer.svelte";
 
 const answer = (projectId: string, workflowId: string, status = "completed") => ({
   project_id: projectId,
@@ -60,9 +60,9 @@ describe("StatusAnswerStore", () => {
     const entry = store.get("p1")!;
     expect(entry.answer?.workflowId).toBe("wf-good");
     expect(entry.error).toEqual({ kind: "incomplete", workflowId: "wf-bad" });
-    // A failed ask records no fingerprint: the same records are asked about again.
-    expect(entry.fingerprint).toBeNull();
-    expect(store.refreshIfChanged("p1", "fp-2", async () => answer("p1", "wf-retry"))).not.toBeNull();
+    // The good answer keeps its own records; the failed ask is remembered apart from it.
+    expect(entry.fingerprint).toBe("fp-1");
+    expect(entry.asked).toBe("fp-2");
   });
 
   it("tammad's own 'did not finish' error is the same unfinished state; any other failure keeps its text", async () => {
@@ -71,6 +71,11 @@ describe("StatusAnswerStore", () => {
       throw { code: "STATUS_ANSWER.INCOMPLETE", message: "The status check did not finish (the run is running)." };
     });
     expect(store.get("p1")!.error).toEqual({ kind: "incomplete", workflowId: null });
+    // Through the shell, tammad's error names the run (only its id and state cross over).
+    await store.refresh("p1", async () => {
+      throw { code: "STATUS_ANSWER.INCOMPLETE", message: "x", details: { workflow_id: "wf-stopped", status: "running" } };
+    });
+    expect(store.get("p1")!.error).toEqual({ kind: "incomplete", workflowId: "wf-stopped" });
     await store.refresh("p1", async () => {
       throw { code: "DAEMON.UNAVAILABLE", message: "Tamma isn't running" };
     });
@@ -83,5 +88,64 @@ describe("StatusAnswerStore", () => {
     expect(store.isStale("p1", 1_000 + STATUS_STALE_AFTER_MS - 1)).toBe(false);
     expect(store.isStale("p1", 1_000 + STATUS_STALE_AFTER_MS)).toBe(true);
     expect(store.isStale("p-unknown", 0)).toBe(true);
+  });
+
+  describe("when to ask (nextAsk)", () => {
+    const T0 = 1_000_000;
+
+    it("asks at once when nothing was ever asked, and waits while an ask is out", async () => {
+      const store = new StatusAnswerStore();
+      expect(store.nextAsk("p1", "fp-1", T0)).toBe(0);
+      const { call, pending } = deferredCalls();
+      void store.refresh("p1", call, "fp-1", T0);
+      expect(store.nextAsk("p1", "fp-1", T0)).toBeNull();
+      // Records that change during the ask are not lost: they are planned once it settles.
+      expect(store.nextAsk("p1", "fp-2", T0)).toBeNull();
+      pending[0]!.resolve(answer("p1", "wf-1"));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(store.nextAsk("p1", "fp-2", T0)).toBe(STATUS_RECHECK_DELAY_MS);
+      expect(store.nextAsk("p1", "fp-1", T0)).toBeNull();
+    });
+
+    it("asks at once when the answer has gone stale and nothing failed", async () => {
+      const store = new StatusAnswerStore();
+      await store.refresh("p1", async () => answer("p1", "wf-1"), "fp-1", T0);
+      expect(store.nextAsk("p1", "fp-1", T0 + STATUS_STALE_AFTER_MS)).toBe(0);
+    });
+
+    it("after a failure, keeps the debounce, backs off, and does not re-ask the same records on its own", async () => {
+      const store = new StatusAnswerStore();
+      const fail = async () => {
+        throw { code: "DAEMON.UNAVAILABLE", message: "down" };
+      };
+      await store.refresh("p1", fail, "fp-1", T0);
+      // Same records: no ask until the back-off has passed (then a reopen may ask again).
+      expect(store.nextAsk("p1", "fp-1", T0)).toBeNull();
+      expect(store.nextAsk("p1", "fp-1", T0 + STATUS_BACKOFF_MS)).toBe(0);
+      // Changed records: never sooner than the debounce, nor before the back-off ends.
+      expect(store.nextAsk("p1", "fp-2", T0)).toBe(STATUS_BACKOFF_MS);
+      expect(store.nextAsk("p1", "fp-2", T0 + STATUS_BACKOFF_MS - 100)).toBe(STATUS_RECHECK_DELAY_MS);
+    });
+
+    it("doubles the back-off with each failure up to a cap, and a good answer resets it", async () => {
+      const store = new StatusAnswerStore();
+      const fail = async () => {
+        throw { code: "DAEMON.UNAVAILABLE", message: "down" };
+      };
+      let now = T0;
+      const waits: number[] = [];
+      for (let i = 0; i < 8; i++) {
+        await store.refresh("p1", fail, `fp-${i}`, now);
+        waits.push(store.get("p1")!.retryAt! - now);
+        now += 1;
+      }
+      expect(waits.slice(0, 3)).toEqual([STATUS_BACKOFF_MS, 2 * STATUS_BACKOFF_MS, 4 * STATUS_BACKOFF_MS]);
+      expect(Math.max(...waits)).toBe(STATUS_BACKOFF_MAX_MS);
+      await store.refresh("p1", async () => answer("p1", "wf-1"), "fp-ok", now);
+      expect(store.get("p1")!.failures).toBe(0);
+      expect(store.get("p1")!.retryAt).toBeNull();
+      expect(store.nextAsk("p1", "fp-new", now)).toBe(STATUS_RECHECK_DELAY_MS);
+    });
   });
 });

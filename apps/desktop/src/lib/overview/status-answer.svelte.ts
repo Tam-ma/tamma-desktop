@@ -9,6 +9,11 @@ import { decodeStatusAnswer, type StatusAnswer } from "./status-answer";
 
 /** An answer older than this is asked again when the Overview opens. */
 export const STATUS_STALE_AFTER_MS = 5 * 60_000;
+/** Re-asks this long after the project's records stop changing (a run streams many events). */
+export const STATUS_RECHECK_DELAY_MS = 1500;
+/** After a failed ask, the next one waits at least this long, doubling with each failure in a row. */
+export const STATUS_BACKOFF_MS = 10_000;
+export const STATUS_BACKOFF_MAX_MS = 5 * 60_000;
 /** tammad's code for a status check whose run did not finish. */
 export const STATUS_INCOMPLETE_CODE = "STATUS_ANSWER.INCOMPLETE";
 
@@ -26,8 +31,14 @@ export interface ProjectStatusAnswer {
   receivedAt: number | null;
   loading: boolean;
   error: StatusAnswerError | null;
-  /** The project records the last good answer is for; null after a failed ask, so it is retried. */
+  /** The project records the last good answer is for. */
   fingerprint: string | null;
+  /** The project records the last ask (good or failed) was for. */
+  asked: string | null;
+  /** Failed asks in a row; reset by a good answer. */
+  failures: number;
+  /** No automatic ask before this time (this computer's clock), after failures. */
+  retryAt: number | null;
 }
 
 type Call = (op: DaemonOp) => Promise<unknown>;
@@ -52,30 +63,61 @@ export class StatusAnswerStore {
     const seq = (this.seq.get(projectId) ?? 0) + 1;
     this.seq.set(projectId, seq);
     const prev = this.byProject[projectId];
-    const kept = { answer: prev?.answer ?? null, receivedAt: prev?.receivedAt ?? null };
-    this.byProject[projectId] = { ...kept, loading: true, error: null, fingerprint: prev?.fingerprint ?? null };
+    const kept = {
+      answer: prev?.answer ?? null,
+      receivedAt: prev?.receivedAt ?? null,
+      fingerprint: prev?.fingerprint ?? null,
+      failures: prev?.failures ?? 0,
+      retryAt: prev?.retryAt ?? null,
+    };
+    this.byProject[projectId] = { ...kept, loading: true, error: null, asked: fingerprint };
     let error: StatusAnswerError;
     try {
       const answer = decodeStatusAnswer(await call({ op: "workflow_status_answer", project_id: projectId }));
       if (this.seq.get(projectId) !== seq) return;
       if (answer && answer.status === "completed") {
-        this.byProject[projectId] = { answer, receivedAt: clock(), loading: false, error: null, fingerprint };
+        this.byProject[projectId] = {
+          answer,
+          receivedAt: clock(),
+          loading: false,
+          error: null,
+          fingerprint,
+          asked: fingerprint,
+          failures: 0,
+          retryAt: null,
+        };
         return;
       }
       error = answer ? { kind: "incomplete", workflowId: answer.workflowId } : { kind: "invalid" };
     } catch (e) {
       if (this.seq.get(projectId) !== seq) return;
       const te = toTransportError(e);
-      error = te.code === STATUS_INCOMPLETE_CODE ? { kind: "incomplete", workflowId: null } : { kind: "failed", message: te.message };
+      if (te.code === STATUS_INCOMPLETE_CODE) {
+        const id = te.details?.["workflow_id"];
+        error = { kind: "incomplete", workflowId: typeof id === "string" && id ? id : null };
+      } else {
+        error = { kind: "failed", message: te.message };
+      }
     }
-    this.byProject[projectId] = { ...kept, loading: false, error, fingerprint: null };
+    const failures = kept.failures + 1;
+    const backoff = Math.min(STATUS_BACKOFF_MS * 2 ** (failures - 1), STATUS_BACKOFF_MAX_MS);
+    this.byProject[projectId] = { ...kept, loading: false, error, asked: fingerprint, failures, retryAt: clock() + backoff };
   }
 
-  /** Asks only when the project's records changed since the last good answer (or there is none). */
-  refreshIfChanged(projectId: string, fingerprint: string, call: Call): Promise<void> | null {
+  /**
+   * How long to wait before asking about these records on its own, or null not to ask.
+   * Never while an ask is out: its settling plans again, so changes made meanwhile are kept.
+   * Changed records wait for the debounce, and after failures for the back-off too; unchanged
+   * ones are asked again only when nothing has been asked yet or the answer went stale.
+   */
+  nextAsk(projectId: string, fingerprint: string, now: number = Date.now()): number | null {
     const cur = this.byProject[projectId];
-    if (cur && cur.fingerprint === fingerprint) return null;
-    return this.refresh(projectId, call, fingerprint);
+    if (!cur) return 0;
+    if (cur.loading) return null;
+    const wait = Math.max(0, (cur.retryAt ?? 0) - now);
+    if (fingerprint !== cur.asked) return Math.max(STATUS_RECHECK_DELAY_MS, wait);
+    if (wait === 0 && this.isStale(projectId, now)) return 0;
+    return null;
   }
 
   reset(): void {

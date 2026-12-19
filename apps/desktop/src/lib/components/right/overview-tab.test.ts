@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "../../i18n/i18n.svelte";
 import { lawhAccess } from "../../lawh/access.svelte";
 import { buildOverviewModel, classifyDocType, overviewStatusFingerprint, rollupStatuses } from "../../overview/model";
-import { STATUS_STALE_AFTER_MS, statusAnswers } from "../../overview/status-answer.svelte";
+import { STATUS_BACKOFF_MS, STATUS_RECHECK_DELAY_MS, STATUS_STALE_AFTER_MS, statusAnswers } from "../../overview/status-answer.svelte";
 import type { DaemonOp } from "../../ipc/daemon-ops";
 import { applyWorkflowRoute } from "../../shell/actions";
 import { daemon } from "../../stores/daemon.svelte";
@@ -786,7 +786,10 @@ describe("Overview status from status-answer, tasks by person and role (D15-26 g
 
       fail = false;
       daemon.state.workflowRuns = { ...daemon.state.workflowRuns, "wf-work": run("wf-work", "adl.feature", "completed") };
-      await vi.advanceTimersByTimeAsync(0);
+      // Not at once: a failed check backs off before it asks again.
+      await vi.advanceTimersByTimeAsync(STATUS_RECHECK_DELAY_MS);
+      expect(call).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(STATUS_BACKOFF_MS);
       expect(call).toHaveBeenCalledTimes(2);
       expect(screen.queryByTestId("overview-status-error")).toBeNull();
     } finally {
@@ -840,6 +843,79 @@ describe("Overview status from status-answer, tasks by person and role (D15-26 g
     await fireEvent.click(screen.getByTestId("overview-status-refresh"));
     await vi.waitFor(() => expect(screen.getByTestId("overview-status-error")).toHaveTextContent("The last status check didn't finish."));
     expect(screen.getByTestId("overview-status-waiting")).toBeTruthy();
+    // Without the run's id there is nothing to open.
+    expect(screen.queryByTestId("overview-status-failed-run")).toBeNull();
+  });
+
+  it("a real daemon's 'did not finish' error still offers to open the run it left", async () => {
+    project();
+    // tammad's error, as the shell's `client_error` passes it on: the stable code plus only the
+    // allow-listed run id and state (see `an_unfinished_status_check_keeps_its_code` in daemon_ops.rs).
+    const call = answerStatus(async () => {
+      throw { code: "STATUS_ANSWER.INCOMPLETE", message: "The status check did not finish (the run is running).", details: { workflow_id: "wf-stopped", status: "running" } };
+    });
+    render(RightPane);
+    await vi.waitFor(() => expect(screen.getByTestId("overview-status-error")).toHaveTextContent("The last status check didn't finish."));
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(statusAnswers.get("p1")!.error).toEqual({ kind: "incomplete", workflowId: "wf-stopped" });
+    expect(screen.getByTestId("overview-status-failed-run")).toBeTruthy();
+  });
+
+  it("records that change during the first check are asked about once it answers", async () => {
+    vi.useFakeTimers();
+    try {
+      project();
+      daemon.state.workflowRuns = { "wf-work": run("wf-work", "adl.feature") };
+      let release: (v: unknown) => void = () => {};
+      const call = answerStatus(() => new Promise((r) => (release = r)));
+      render(RightPane);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(call).toHaveBeenCalledTimes(1);
+
+      // The work moves on while the first (cold) check is still out.
+      daemon.state.workflowRuns = { ...daemon.state.workflowRuns, "wf-work": run("wf-work", "adl.feature", "completed") };
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(call).toHaveBeenCalledTimes(1);
+
+      release(statusAnswer("p1", []));
+      await vi.advanceTimersByTimeAsync(STATUS_RECHECK_DELAY_MS);
+      expect(call).toHaveBeenCalledTimes(2);
+      release(statusAnswer("p1", []));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(call).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("while the check keeps failing, changing records neither skip the debounce nor ask each time", async () => {
+    vi.useFakeTimers();
+    try {
+      project();
+      daemon.state.workflowRuns = { "wf-work": run("wf-work", "adl.feature") };
+      const call = answerStatus(async () => {
+        throw { code: "DAEMON.UNAVAILABLE", message: "down" };
+      });
+      render(RightPane);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(call).toHaveBeenCalledTimes(1);
+
+      // Five changes, each a second apart.
+      for (let i = 0; i < 5; i++) {
+        daemon.state.workflowRuns = { ...daemon.state.workflowRuns, [`wf-more-${i}`]: run(`wf-more-${i}`, "adl.feature") };
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      // No ask per change: the first failure's back-off still holds.
+      expect(call).toHaveBeenCalledTimes(1);
+      // One ask once it ends, for all five changes.
+      await vi.advanceTimersByTimeAsync(STATUS_BACKOFF_MS);
+      expect(call).toHaveBeenCalledTimes(2);
+      // The second failure doubles the wait; the records have not changed since, so no ask.
+      await vi.advanceTimersByTimeAsync(4 * STATUS_BACKOFF_MS);
+      expect(call).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("names the sources it checked in the reader's language", async () => {
