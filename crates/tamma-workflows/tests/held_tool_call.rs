@@ -631,10 +631,10 @@ fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
         // Mix short timeouts (timeout wins), mid-range race windows, and generous timeouts
         // (accept wins) so both outcomes and the race boundary are exercised deterministically.
         let (timeout_ms, accept_delay_ms) = match iter % 4 {
-            0 => (5, 40),                                    // timeout wins
+            0 => (5, 40),                                      // timeout wins
             1 => (if cfg!(windows) { 2_000 } else { 400 }, 0), // accept wins
-            2 => (25, 10),                                   // tight race window
-            _ => (45, 20),                                   // tight race window
+            2 => (25, 10),                                     // tight race window
+            _ => (45, 20),                                     // tight race window
         };
         let exec = tamma_providers::driver::TurnExecutionContext::default()
             .with_approval_timeout(std::time::Duration::from_millis(timeout_ms))
