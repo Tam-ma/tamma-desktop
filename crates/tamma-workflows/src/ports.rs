@@ -1630,6 +1630,8 @@ impl ImplementRequest {
             .and_then(|d| d.remove(PERSON_FEEDBACK))
             .and_then(|f| f.as_str().map(person_feedback));
         let mut prompt = format!("{} Edit files in the working directory. Leave committing to Tamma. Reply with JSON containing changed_files (relative paths) and summary.\n", self.instruction());
+        prompt.push_str(crate::role_prompts::KEEP_EXISTING_BEHAVIOUR);
+        prompt.push('\n');
         // What was asked comes first: the request, the person's answers and the approved
         // requirements, then the plan built from them.
         // Each line is fenced where it is made (the request, answers and requirements).
