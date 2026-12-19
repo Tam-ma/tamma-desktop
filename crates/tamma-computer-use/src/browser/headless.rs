@@ -385,7 +385,8 @@ struct RequestMethodTracker {
     icon_worlds_by_frame: HashMap<String, i64>,
     /// Chrome's own favicon requests (browser-initiated `GET`, resource type `Other`) for the
     /// current document that have started but not finished, by request id, with their URL and
-    /// when they were first seen.
+    /// when the backend first saw them start (when it drained `Network.requestWillBeSent`, which
+    /// can be a little after Chrome sent them).
     favicon_fetches_in_flight: HashMap<String, (String, Instant)>,
     /// True once one of Chrome's favicon requests for the current document has finished, with
     /// any status. See [`HeadlessChromiumBackend::wait_for_document_favicon`].
@@ -501,9 +502,9 @@ impl RequestMethodTracker {
         }
     }
 
-    /// Whether one of Chrome's favicon requests for the current document is in flight and was
-    /// sent less than [`FAVICON_FETCH_MAX_WAIT`] ago. One that has taken longer is not waited
-    /// for again, so no icon request holds up more than that in all.
+    /// Whether one of Chrome's favicon requests for the current document is in flight and the
+    /// backend saw it start less than [`FAVICON_FETCH_MAX_WAIT`] ago. One that has taken longer
+    /// is not waited for again, so a single hung icon is waited for once.
     fn favicon_fetch_pending(&self, now: Instant) -> bool {
         self.favicon_fetches_in_flight
             .values()
@@ -1374,16 +1375,19 @@ impl HeadlessChromiumBackend {
     /// Bounded settle wait after navigation or user interaction:
     /// 1. waits for in-flight HTTP/fetch requests to go quiet (bounded by `max_wait`), and past
     ///    that bound for Chrome's own favicon requests that are in flight, each until
-    ///    [`FAVICON_FETCH_MAX_WAIT`] after it was sent;
+    ///    [`FAVICON_FETCH_MAX_WAIT`] after the backend saw it start, and in all until `max_wait`
+    ///    plus [`FAVICON_FETCH_MAX_WAIT`];
     /// 2. waits for `document.readyState === 'complete'`, `document.fonts.ready`,
     ///    non-infinite CSS animations/transitions, and two animation frames.
     ///
     /// A page can change its icons at any time after `load`, and Chrome then requests the new
     /// icon. Its 404 is a finding only once it is in the console, so a favicon request Chrome
     /// has already sent is waited for even past `max_wait`. One that Chrome has not sent yet
-    /// when the settle ends is not: nothing says it is coming.
+    /// when the settle ends is not: nothing says it is coming. The total bound stops a page
+    /// that keeps pointing its icon at new URLs that never answer from holding the settle.
     fn wait_for_settle(t: &mut HeadlessTab, max_wait: Duration) {
         let deadline = Instant::now() + max_wait;
+        let hard_deadline = deadline + FAVICON_FETCH_MAX_WAIT;
         let mut quiet_since: Option<Instant> = None;
         loop {
             t.drain_cdp();
@@ -1396,7 +1400,9 @@ impl HeadlessChromiumBackend {
                 quiet_since = None;
             }
             let now = Instant::now();
-            if now >= deadline && !t.process.request_methods.favicon_fetch_pending(now) {
+            if now >= hard_deadline
+                || (now >= deadline && !t.process.request_methods.favicon_fetch_pending(now))
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
@@ -1558,9 +1564,10 @@ const FAVICON_FETCH_MAX_WAIT: Duration = Duration::from_secs(5);
 /// The longest a click waits for a navigation it started to commit after its first settle. A
 /// page whose subresource hangs never stops loading, so this must stay short.
 ///
-/// The cost: a click whose navigation takes longer to commit than the first settle (at most
-/// 1.5 s) plus this wait, about 4.5 s in all, returns without the new document's `load` and
-/// favicon wait. That document's icon 404 is logged only later, and the next call sees the
+/// The cost: a click whose navigation takes longer to commit than the first settle plus this
+/// wait returns without the new document's `load` and favicon wait. The first settle takes at
+/// most 1.5 s, or up to 6.5 s while one of Chrome's favicon requests is in flight, so that is
+/// a commit later than about 4.5 s, or up to 9.5 s. That document's icon 404 is logged only later, and the next call sees the
 /// committed page.
 const LATE_COMMIT_MAX_WAIT: Duration = Duration::from_secs(3);
 

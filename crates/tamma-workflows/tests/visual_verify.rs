@@ -3080,6 +3080,15 @@ fn headless_sync_head_base_mutation_blocks_and_prior_base_does_not_false_positiv
 /// same-turn removal or `replaceState` supersedes it, even under Windows CI CPU contention.
 /// The spin is network-quiet, so pages that use it run their scenario through
 /// [`icon_scenario_script`].
+///
+/// It is still a timing assumption. On a Mac with a load average of 70 to 80, spin cases
+/// failed twice in three runs of the icon tests: once Chrome sent no `/favicon.ico` at all
+/// (`headless_base_reorder_and_replace_state_same_turn_icon_checks`, replaceState case), and
+/// once the request reached the server but no 404 was collected
+/// (`headless_roundtrip_replace_state_and_frozen_base_icon_checks`, case 12). A synchronous
+/// `XMLHttpRequest` that waits for the server to answer the icon is not a fix: it made
+/// `headless_base_target_and_detached_base_icon_checks` report the automatic probe's 404 as a
+/// declared icon's (2/2 runs, against 2/2 passes with the spin).
 const SAME_TURN_ICON_SPIN_JS: &str =
     "(() => { const t0 = performance.now(); while (performance.now() - t0 < 80) {} })()";
 
@@ -3104,15 +3113,15 @@ const SAME_TURN_ICON_SPIN_JS: &str =
 ///   where the scenario changes its icons.
 ///
 /// The backend holds collection for the rest. It waits (up to 5 s) for Chrome's first favicon
-/// request after `load` to finish, which is `wait_for` here, and its settle waits (up to 5 s)
-/// for any favicon request Chrome has already sent, so the scenario's icon 404 is collected
-/// even when it is answered after the 1.5 s settle cap. What stays bounded by that cap is the
-/// scenario's request being *sent*.
+/// request after `load` to finish, which is `wait_for` here, and its settle waits (up to 5 s
+/// past its 1.5 s cap) for any favicon request Chrome has already sent, so the scenario's icon
+/// 404 is collected even when it is answered after that cap. What stays bounded by the 1.5 s
+/// cap is the scenario's request being *sent*.
 ///
 /// Neither wait is unbounded. On a slow enough runner the `wait_for` fetch can return after
-/// the backend's bound, so the check runs before the scenario has. A test that expects no findings would then pass without testing anything,
-/// so the script ends the scenario with a request for [`SCENARIO_DONE_PATH`], and such tests call
-/// [`assert_scenario_ran`].
+/// the backend's bound, so the check runs before the scenario has. A test that expects no
+/// findings would then pass without testing anything, so the script ends the scenario with a
+/// request for [`SCENARIO_DONE_PATH`], and such tests call [`assert_scenario_ran`].
 fn icon_scenario_script(wait_for: &str, scenario_js: &str, hold_until: &str) -> String {
     format!(
         "<script>window.addEventListener('load', () => {{ fetch('/__wait_path?p={hold_until}'); fetch('/__wait_path?p={wait_for}').then(() => {{ {scenario_js} fetch('{SCENARIO_DONE_PATH}'); fetch('/__wait_path?p={hold_until}'); }}); }});</script>"

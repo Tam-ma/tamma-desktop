@@ -487,8 +487,9 @@ fn a_page_that_never_finishes_loading_does_not_stall_later_clicks() {
 }
 
 /// A navigate to a page whose icon never answers waits for the icon request at most once:
-/// 5 s after `load`, then a 1.5 s settle. Waiting for it a second time would take 5 s more.
-const HUNG_ICON_STEP_LIMIT: Duration = Duration::from_millis(9000);
+/// 5 s after `load`, then a 1.5 s settle (about 7 s measured). Waiting for it again in the
+/// settle adds up to 5 s more (about 10.2 s measured), so the limit sits between the two.
+const HUNG_ICON_STEP_LIMIT: Duration = Duration::from_millis(9_500);
 
 #[test]
 fn an_icon_request_that_never_finishes_is_waited_for_only_once() {
@@ -508,6 +509,46 @@ fn an_icon_request_that_never_finishes_is_waited_for_only_once() {
     assert!(
         step < HUNG_ICON_STEP_LIMIT,
         "a navigate whose icon never answers took {step:?}"
+    );
+    backend.close_tab(&tab);
+}
+
+/// How often, and how many times, the page below points its icon at a new URL that never
+/// answers, starting at the click. The swaps go on for about 14 s, much longer than any
+/// settle may take.
+const ICON_SWAP_EVERY_MS: u32 = 700;
+const ICON_SWAPS: u32 = 20;
+
+/// A settle may wait 1.5 s, and then up to 5 s more for Chrome's icon requests, so a click
+/// whose page keeps sending new ones still returns after about 6.5 s. Without a total bound it
+/// would return 5 s after the last swap, about 19 s.
+const ICON_SWAP_STEP_LIMIT: Duration = Duration::from_secs(11);
+
+#[test]
+fn a_page_that_keeps_swapping_to_hung_icons_does_not_hold_a_click_past_the_bound() {
+    let Some((backend, tab, _dir)) = browser() else {
+        return;
+    };
+    let mut routes = vec![
+        icon("/ok.ico"),
+        page(
+            "/",
+            "<link id=\"ic\" rel=\"icon\" href=\"/ok.ico\">",
+            &format!(
+                "<h1>Swapping icons</h1><button onclick=\"let n = 0; const swap = () => {{ document.getElementById('ic').href = '/hung-' + n + '.png'; n += 1; }}; swap(); const t = setInterval(() => {{ swap(); if (n === {ICON_SWAPS}) clearInterval(t); }}, {ICON_SWAP_EVERY_MS});\">Swap icons</button>"
+            ),
+        ),
+    ];
+    for n in 0..ICON_SWAPS {
+        let path: &'static str = Box::leak(format!("/hung-{n}.png").into_boxed_str());
+        routes.push(not_found_after(path, Duration::from_secs(120)));
+    }
+    let site = Site::start(routes);
+    backend.navigate(&tab, &site.url("/")).unwrap();
+    let step = click_link(&backend, &tab, "Swap icons");
+    assert!(
+        step < ICON_SWAP_STEP_LIMIT,
+        "a click on a page that keeps swapping its icon took {step:?}"
     );
     backend.close_tab(&tab);
 }
