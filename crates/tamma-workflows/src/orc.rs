@@ -1285,6 +1285,25 @@ fn count_lines(content: &str) -> usize {
     }
 }
 
+fn remove_saved_chat_attachments(saved: &[SavedChatAttachment]) {
+    for att in saved {
+        let _ = std::fs::remove_file(&att.path);
+    }
+}
+
+fn write_private_attachment_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(content)
+}
+
 fn save_chat_attachments(
     state_dir: &Path,
     project: &str,
@@ -1307,9 +1326,12 @@ fn save_chat_attachments(
         let id = format!("{batch}-{ordinal}");
         let file_name = format!("{id}-{display_name}");
         let path = dir.join(file_name);
-        std::fs::write(&path, item.content.as_bytes()).map_err(|e| {
-            WorkflowError::internal(format!("could not write attachment file: {e}"))
-        })?;
+        if let Err(e) = write_private_attachment_file(&path, item.content.as_bytes()) {
+            remove_saved_chat_attachments(&saved);
+            return Err(WorkflowError::internal(format!(
+                "could not write attachment file: {e}"
+            )));
+        }
         let preview_raw = tamma_core::redact::strip_control_and_bidi(&item.content);
         let preview =
             tamma_core::redact::sanitize_history_text(&preview_raw, ATTACHMENT_PREVIEW_CHARS);
@@ -1323,6 +1345,25 @@ fn save_chat_attachments(
         });
     }
     Ok(saved)
+}
+
+fn requirements_chat_text_with_attachments(
+    text: &str,
+    attachments: &[SavedChatAttachment],
+) -> String {
+    if attachments.is_empty() {
+        return text.to_owned();
+    }
+    let names: Vec<String> = attachments
+        .iter()
+        .map(|a| format!("{} ({} lines, {} bytes)", a.name, a.line_count, a.size_bytes))
+        .collect();
+    let note = format!("[Attached pasted files: {}]", names.join(", "));
+    if text.trim().is_empty() {
+        note
+    } else {
+        format!("{text}\n\n{note}")
+    }
 }
 
 fn chat_prompt_with_attachments(text: &str, attachments: &[SavedChatAttachment]) -> String {
@@ -3424,7 +3465,8 @@ impl Workflows {
         let now = self.now();
         let person = person_verified && crate::done_gates::by_person(principal);
         let attachment_batch = new_id();
-        let (orc_id, message_id, saved_attachments, replay, repair) = self.tx(|tx| {
+        let written_attachments = std::cell::RefCell::new(Vec::<SavedChatAttachment>::new());
+        let tx_out = self.tx(|tx| {
             if let Some(cid) = &p.command_id {
                 if let (_, Some(previous)) = receipt_lookup(tx, "orc.chat", cid, &normalized)? {
                     return Ok((String::new(), String::new(), Vec::new(), Some(previous), None));
@@ -3443,6 +3485,7 @@ impl Workflows {
                 &attachment_batch,
                 &p.attachments,
             )?;
+            *written_attachments.borrow_mut() = saved.clone();
             let attachment_values: Vec<Value> = saved.iter().map(SavedChatAttachment::event_json).collect();
             let orc_id = ensure_orc(tx, &project, &now)?;
             let mut body = json!({"text": text, "author": principal, "person": person});
@@ -3529,8 +3572,16 @@ impl Workflows {
                 None
             };
             Ok((orc_id, id, saved, None, repair))
-        })?;
+        });
+        let (orc_id, message_id, saved_attachments, replay, repair) = match tx_out {
+            Ok(v) => v,
+            Err(e) => {
+                remove_saved_chat_attachments(&written_attachments.borrow());
+                return Err(e);
+            }
+        };
         if let Some(mut previous) = replay {
+            remove_saved_chat_attachments(&written_attachments.borrow());
             strip_chat_proposals(&mut previous);
             previous["replayed"] = json!(true);
             return Ok(previous);
@@ -3540,13 +3591,15 @@ impl Workflows {
             return Ok(response);
         }
         let turn_text = chat_prompt_with_attachments(&text, &saved_attachments);
+        let req_chat_text = requirements_chat_text_with_attachments(&text, &saved_attachments);
         // A thread that waits on its requirements questions takes the message as the answer,
         // or asks whether it is a new request: never a second flow, never a dropped answer.
+        // Never leak absolute host attachment paths into held requirements answers.
         if let Some(routed) = self.requirements_chat(
             &project,
             &orc_id,
             &message_id,
-            &turn_text,
+            &req_chat_text,
             crate::requirements::driver::ChatAuthor {
                 person,
                 device: self.device_of(principal),
@@ -3556,17 +3609,21 @@ impl Workflows {
         )? {
             return Ok(routed);
         }
-        if let Some(issue) = crate::intake::parse_work_request(&text) {
-            return self.orc_chat_work(ChatWork {
-                project: &project,
-                orc_id: &orc_id,
-                message_id: &message_id,
-                principal,
-                issue: &issue,
-                person_verified,
-                command_id: p.command_id.as_deref(),
-                normalized: &normalized,
-            });
+        // Only take the fast issue-work shortcut when there are no pasted attachments; if the
+        // person attached logs alongside "work on issue #N", let orc_turn read them.
+        if saved_attachments.is_empty() {
+            if let Some(issue) = crate::intake::parse_work_request(&text) {
+                return self.orc_chat_work(ChatWork {
+                    project: &project,
+                    orc_id: &orc_id,
+                    message_id: &message_id,
+                    principal,
+                    issue: &issue,
+                    person_verified,
+                    command_id: p.command_id.as_deref(),
+                    normalized: &normalized,
+                });
+            }
         }
         let out = self.orc_turn(OrcTurn {
             project: &project,

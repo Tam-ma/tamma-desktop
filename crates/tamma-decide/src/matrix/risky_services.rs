@@ -1129,20 +1129,29 @@ pub(crate) fn is_managed_scratch_root_under_state_root(
     })
 }
 
-/// Returns `true` only when `read_root` is a non-symlink-aliased per-run evidence folder
-/// strictly inside `state_root`: `<state_root>/workflows/runs/<run_id>/evidence`.
+/// Returns `true` only when `read_root` is a non-symlink-aliased managed read-only folder
+/// strictly inside `state_root`:
+/// - `<state_root>/workflows/runs/<run_id>/evidence`, or
+/// - `<state_root>/workflows/attachments/<project_id>`.
 /// Used exclusively for read-only command-map forms (`allow_read_roots == true`), never writes,
 /// deletes, or Unix sockets.
 pub(crate) fn is_managed_evidence_read_root_under_state_root(
     read_root: &Path,
     state_root: &Path,
 ) -> bool {
-    is_strict_managed_subdir_under_state_root(read_root, state_root, |segs| {
-        segs.len() == 4
-            && super::plat_path::part_is(segs[0], "workflows")
-            && super::plat_path::part_is(segs[1], "runs")
-            && is_plain_managed_segment(segs[2])
-            && super::plat_path::part_is(segs[3], "evidence")
+    is_strict_managed_subdir_under_state_root(read_root, state_root, |segs| match segs.len() {
+        3 => {
+            super::plat_path::part_is(segs[0], "workflows")
+                && super::plat_path::part_is(segs[1], "attachments")
+                && is_plain_managed_segment(segs[2])
+        }
+        4 => {
+            super::plat_path::part_is(segs[0], "workflows")
+                && super::plat_path::part_is(segs[1], "runs")
+                && is_plain_managed_segment(segs[2])
+                && super::plat_path::part_is(segs[3], "evidence")
+        }
+        _ => false,
     })
 }
 
