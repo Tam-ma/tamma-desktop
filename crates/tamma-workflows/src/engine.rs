@@ -33,6 +33,9 @@ use crate::tasks::{
 const REVIEWER_GATE: &str = "reviewer";
 /// A coding run asked for in a project folder without Git.
 pub const NO_GIT_CODE: &str = "PROJECT.NO_GIT";
+/// A run refused because `TAMMA_SANDBOX_WRITE_ROOTS` names a folder that is not absolute, not
+/// there or not a folder. The message names it.
+pub const WRITE_ROOTS_INVALID_CODE: &str = "SANDBOX.WRITE_ROOTS.INVALID";
 
 /// A turn the hub suspended only because of account limits (its `waiting_on` accounts) →
 /// `{resumes_at_ms, accounts: [{id, resets_at_ms}]}` (metadata only). Waits that need a person
@@ -2470,6 +2473,15 @@ impl Workflows {
                 return Ok(status);
             }
         }
+        // `TAMMA_SANDBOX_WRITE_ROOTS`: a value Tamma can't use refuses the run before anything
+        // starts; one it can use is recorded once, on the run's start event.
+        let write_roots = tamma_core::sandbox_write_roots::from_env().map_err(|e| {
+            WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidParams,
+                WRITE_ROOTS_INVALID_CODE,
+                e.to_string(),
+            )
+        })?;
         // Nothing starts on accounts nobody chose, whatever path started it. A dry run only
         // previews, so it never asks.
         if !p.dry_run.unwrap_or(false) && !def.local_only() {
@@ -2725,6 +2737,11 @@ impl Workflows {
             });
             if let Some(record) = &design_skip {
                 started["design_step"] = record.clone();
+            }
+            // The folders only: where the run's commands may write.
+            if let Some(roots) = &write_roots {
+                started["sandbox_write_roots"] =
+                    json!(roots.iter().map(|r| r.to_string_lossy()).collect::<Vec<_>>());
             }
             wf_event(tx, "WORKFLOW.RUN.STARTED", &wf, "running", started)?;
             if let Some(first) = stages.first().filter(|_| !wf.dry_run) {

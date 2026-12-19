@@ -195,6 +195,13 @@ pub trait Backend: Send + Sync + fmt::Debug {
         LocalServerReach::Unsupported
     }
 
+    /// Whether [`Self::wrap`] honours [`Policy::write_roots`] (the run folder read only, writes
+    /// only in the roots and the scratch folder). A backend that does not is never handed such a
+    /// policy: [`crate::Sandbox`] refuses it first ([`Unavailable::PolicyNotExpressible`]).
+    fn write_roots(&self) -> bool {
+        false
+    }
+
     /// Removes what the backend set up for `policy`'s run, once its commands have ended. The
     /// self-test calls it for its own throwaway run. Default: nothing to remove.
     fn release(&self, _policy: &Policy) {}

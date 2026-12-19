@@ -411,6 +411,11 @@ pub struct DriverContext {
     pub mcp_servers: Vec<McpServerSpec>,
     /// Registry tracking spawned provider child PIDs for this daemon instance.
     pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
+    /// `TAMMA_SANDBOX_WRITE_ROOTS` for this turn, resolved and checked by the hub
+    /// ([`tamma_core::sandbox_write_roots`]); empty when unset. A driver with a sandbox of its
+    /// own passes them on as the only extra folders it may write (Codex: its `workspace-write`
+    /// sandbox's writable roots).
+    pub sandbox_write_roots: Vec<PathBuf>,
 }
 
 /// A stdio MCP server Tamma injects into a harness session.
@@ -2705,6 +2710,7 @@ mod streaming_tests {
             cwd: None,
             mcp_servers: Vec::new(),
             agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            sandbox_write_roots: Vec::new(),
         };
         (tmp, ctx)
     }

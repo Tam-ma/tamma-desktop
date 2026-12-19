@@ -25,6 +25,7 @@
   import AgentMessageRow from "./AgentMessageRow.svelte";
   import InterventionCard from "./InterventionCard.svelte";
   import PeerMessageRow from "./PeerMessageRow.svelte";
+  import QuestionCard from "./QuestionCard.svelte";
   import RunCompletionCard from "./RunCompletionCard.svelte";
   import StartProposalCard from "./StartProposalCard.svelte";
 
@@ -130,6 +131,8 @@
   </div>
 {:else if item.kind === "message" && item.senderKind === "agent"}
   <div class="thread-col py-1.5"><div class="thread-measure"><AgentMessageBubble message={item} /></div></div>
+{:else if item.kind === "message" && item.role === "user" && item.replyToAskId}
+  <!-- Answer is rendered inside its paired QuestionCard so Q&A stays on one card. -->
 {:else if item.kind === "message" && item.role === "user"}
   <!-- Your message: a soft bubble on the end edge (visual system §5.2). -->
   <article class="group thread-col flex flex-col items-end pt-2" aria-label="{item.author} message" data-role={item.role}>
@@ -167,6 +170,8 @@
     {/if}
     <span class="mt-0.5 px-1 text-2xs text-faint opacity-0 transition-opacity duration-150 group-hover:opacity-100">{time(item.at)}</span>
   </article>
+{:else if item.kind === "message" && item.role === "orc" && item.asks && !item.failure}
+  <div class="thread-col py-1.5"><div class="thread-measure"><QuestionCard message={item} /></div></div>
 {:else if item.kind === "message"}
   <!-- The reply: plain prose, no bubble and no author gutter. -->
   <article class="group thread-col pt-2" aria-label="{item.author === "orc" ? i18n.t("chat.assistant") : item.author} message" data-role={item.role}>
