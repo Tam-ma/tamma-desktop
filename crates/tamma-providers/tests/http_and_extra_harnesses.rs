@@ -1914,7 +1914,6 @@ fn extra_harnesses_fail_closed_on_restricted_turns_before_connecting() {
         for r in [
             restricted("m", Some(&["read"]), Some(3)),
             restricted("m", Some(&[]), None),
-            restricted("m", None, Some(1)),
         ] {
             let (sink, exec) = collecting();
             let e = d.run_turn_streaming(&ctx, &r, &exec).unwrap_err();

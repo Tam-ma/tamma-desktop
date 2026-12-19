@@ -133,6 +133,9 @@ pub struct Classified {
     pub request: DecisionRequest,
     /// Why the rules ask, when they do.
     pub reason: Option<AskReason>,
+    /// Whether this request satisfied [`ReadPolicy::in_scope`] during the single classification
+    /// pass (including `shell_stays_in_folder` for shell commands without a second walk).
+    pub in_scope: bool,
 }
 
 #[cfg(test)]
@@ -211,6 +214,15 @@ pub struct ReadPolicy {
     /// backends that do not remap `/tmp` (such as macOS Seatbelt) keep literal `/tmp` outside.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private_tmp_mounted: bool,
+    /// Optional tighter walk cap for latency-bounded classification paths (such as held
+    /// out-of-allowlist rules checks that must complete within 100 ms). `None` uses the
+    /// matcher's default 150 ms budget.
+    #[serde(skip)]
+    pub walk_cap: Option<std::time::Duration>,
+    /// Optional absolute deadline shared across ALL filesystem walks and checkout/pin checks
+    /// inside a single gate evaluation so multiple sub-checks never add up past the budget.
+    #[serde(skip)]
+    pub walk_deadline: Option<std::time::Instant>,
     /// The turn is a workflow step's (research, plan, implement, a review, a coding or debug
     /// step, a requirements step), never the Orchestrator's chat or a person's own turn. An
     /// agent putting itself to sleep there is never right (supervisor's ruling): a wake-up or
@@ -400,8 +412,13 @@ impl ReadPolicy {
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> Classified {
-        let (request, reason) = self.classify_decision_inner(project_id, run_id, root, req);
-        Classified { request, reason }
+        let (request, reason, in_scope) =
+            self.classify_decision_inner(project_id, run_id, root, req);
+        Classified {
+            request,
+            reason,
+            in_scope,
+        }
     }
 
     /// Evaluates one tool approval through [`DecisionModule::decide`] using today's rules
@@ -470,7 +487,7 @@ impl ReadPolicy {
         run_id: &str,
         root: Option<&Path>,
         req: &ApprovalRequest,
-    ) -> (DecisionRequest, Option<AskReason>) {
+    ) -> (DecisionRequest, Option<AskReason>, bool) {
         #[cfg(test)]
         CLASSIFIER_RUNS.with(|n| n.set(n.get() + 1));
         // Every driver's tool names one of the shapes below, or an action of its own.
@@ -548,12 +565,16 @@ impl ReadPolicy {
         if let Some(sr) = &tamma_endpoints.state_root {
             match_ctx = match_ctx.with_state_root(sr);
         }
+        if let Some(cap) = self.effective_walk_cap() {
+            match_ctx = match_ctx.with_walk_cap(cap);
+        }
 
         let mut shape_parts: Vec<PartDecision> = Vec::new();
         let mut net_target: Option<tamma_decide::matrix::NetTargetEvent> = None;
         // The guard that puts the primary action out of scope or forces a person, set wherever
         // either flag is: what [`ask_reason_of`] names when the rules ask for that reason.
         let mut guard: Option<AskReason> = None;
+        let mut shell_stays_in = true;
         let (entry, abstract_view) = match (own, req.tool_name.as_str()) {
             // A tool that is one action whatever it is given.
             (Some(Own::Fixed(id)), _) => {
@@ -896,18 +917,43 @@ impl ReadPolicy {
                         false,
                     )
                 } else {
-                    let raw_path = eff_req.input["file_path"].as_str().unwrap_or("");
+                    let mut paths: Vec<&str> = Vec::new();
+                    if let Some(p) = eff_req.input["file_path"].as_str() {
+                        paths.push(p);
+                    }
+                    if let Some(edits) = eff_req.input["edits"].as_array() {
+                        for edit in edits {
+                            if let Some(p) =
+                                edit["file_path"].as_str().or_else(|| edit["path"].as_str())
+                            {
+                                if !paths.contains(&p) {
+                                    paths.push(p);
+                                }
+                            }
+                        }
+                    }
                     let protected_dep = canonical_root
                         .as_ref()
                         .zip(validated_cwd.as_ref())
-                        .is_some_and(|(r, cwd)| targets_protected_dep_path(r, cwd, raw_path));
-                    let cls = classify_call(
-                        matrix,
-                        &match_ctx,
-                        &ToolCall::Edit {
-                            path: raw_path.to_owned(),
-                        },
-                    );
+                        .is_some_and(|(r, cwd)| {
+                            paths.iter().any(|p| targets_protected_dep_path(r, cwd, p))
+                        });
+                    let cls = if paths.len() > 1 {
+                        let calls: Vec<ToolCall> = paths
+                            .into_iter()
+                            .map(|p| ToolCall::Edit { path: p.to_owned() })
+                            .collect();
+                        classify_step(matrix, &match_ctx, &calls)
+                    } else {
+                        let raw_path = paths.first().copied().unwrap_or("");
+                        classify_call(
+                            matrix,
+                            &match_ctx,
+                            &ToolCall::Edit {
+                                path: raw_path.to_owned(),
+                            },
+                        )
+                    };
                     (cls, protected_dep)
                 };
                 // Only raise level (never lower `fs.write.outside` 101 to 85!).
@@ -1102,6 +1148,7 @@ impl ReadPolicy {
                 // as the command it carries.
                 shape_parts = cls.part_decisions.clone();
                 net_target = cls.net_target.clone();
+                shell_stays_in = shell_stays_in_folder(&cls);
                 let mut abs = AbstractContext::from_classification(&cls);
                 // A read-only turn runs a shell part that changes or runs something in the
                 // folder only as Edit would: it asks. The confirmed test command still runs.
@@ -1323,6 +1370,15 @@ impl ReadPolicy {
             spend.as_ref(),
             self.dial,
         );
+        let request_in_scope =
+            if own.is_none() && matches!(req.tool_name.as_str(), "Bash" | "shell") {
+                !missing_mounted_scratch
+                    && !reads_secret_file(eff_req)
+                    && !entry.out_of_scope
+                    && shell_stays_in
+            } else {
+                in_scope()
+            };
         let request = DecisionRequest {
             project_id: project_id.to_owned(),
             run_id: run_id.to_owned(),
@@ -1352,7 +1408,7 @@ impl ReadPolicy {
             abstract_view,
             choices: ChoiceSet::tool_approval(),
         };
-        (request, ask_reason)
+        (request, ask_reason, request_in_scope)
     }
 
     /// True when the environment access floor denies this request: no person may allow it.
@@ -1903,7 +1959,7 @@ impl ReadPolicy {
     /// unread is all it asks about: the list names every path the call opens, and each is classed
     /// against the floor. Whatever else the floor asks about is ([`Self::floor_beyond_reading`]).
     pub(crate) fn held_beyond_reading(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        let (request, reason) = self.classify_decision_inner("", "", root, req);
+        let (request, reason, _) = self.classify_decision_inner("", "", root, req);
         let action = &request.action;
         let holds = |e: &ActionEntry| {
             !crate::env_access::is_unresolved(e)
@@ -1936,7 +1992,7 @@ impl ReadPolicy {
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> Option<AskReason> {
-        let (request, reason) = self.classify_decision_inner("", "", root, req);
+        let (request, reason, _) = self.classify_decision_inner("", "", root, req);
         let reason = reason?;
         let soft = reason.is_soft_scope_guard();
         let action = &request.action;
@@ -2113,6 +2169,9 @@ impl ReadPolicy {
         if let Some(raw) = run {
             ctx = ctx.with_scratch_root(raw);
         }
+        if let Some(cap) = self.effective_walk_cap() {
+            ctx = ctx.with_walk_cap(cap);
+        }
         let cls = self.classify_shell(&ctx, command);
         let writes = |id: &str| {
             shipped_matrix().action_by_id(id).is_none_or(|a| {
@@ -2173,6 +2232,9 @@ impl ReadPolicy {
             .with_net(self.net.policy());
         if let Some(raw) = run {
             ctx = ctx.with_scratch_root(raw);
+        }
+        if let Some(cap) = self.effective_walk_cap() {
+            ctx = ctx.with_walk_cap(cap);
         }
         let cls = self.classify_shell(&ctx, command);
         // A network request's level, which the rules already held within the dial, is not a
@@ -2366,10 +2428,13 @@ impl ReadPolicy {
         };
         let reviewed = checks.reviewed_checkout.as_deref();
         let baseline = checks.ignored_baseline.as_ref();
+        let deadline = self.effective_walk_deadline();
         self.checkout_memo
             .clean(root, base_oid, baseline, reviewed, || match reviewed {
-                Some(reviewed) => reviewed.matches(root),
-                None => crate::project_checks::worktree_clean_at_base(root, base_oid, baseline),
+                Some(reviewed) => reviewed.matches_until(root, deadline),
+                None => crate::project_checks::worktree_clean_at_base_until(
+                    root, base_oid, baseline, deadline,
+                ),
             })
     }
 
@@ -2640,7 +2705,9 @@ impl ReadPolicy {
             .with_net(self.net.policy());
         // What git in the run starts for a diff, read once from its settings, for the map's
         // patch-diff form. Not read, both stay off and that form does not match.
-        if command.contains("git") {
+        // Avoid spawning `git config` for non-git commands that merely mention `.git` / `.github`
+        // (such as `rg --files --hidden -g '!.git'`).
+        if mentions_git_command(command) {
             let programs = git_programs(cwd);
             ctx = ctx.with_git_programs_off(!programs.diff, !programs.other);
             // `git config --list` prints every setting: read them first, and the map's list
@@ -2664,6 +2731,9 @@ impl ReadPolicy {
         );
         if let Some(sr) = &tamma_endpoints.state_root {
             ctx = ctx.with_state_root(sr);
+        }
+        if let Some(cap) = self.effective_walk_cap() {
+            ctx = ctx.with_walk_cap(cap);
         }
         if crate::run_ports::mentions_loopback(command)
             || command.contains("curl")
@@ -3077,10 +3147,39 @@ impl ReadPolicy {
         })
     }
 
+    fn effective_walk_deadline(&self) -> Option<std::time::Instant> {
+        let from_cap = self.walk_cap.map(|cap| std::time::Instant::now() + cap);
+        match (self.walk_deadline, from_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn effective_walk_cap(&self) -> Option<std::time::Duration> {
+        let from_deadline = self
+            .walk_deadline
+            .map(|d| d.saturating_duration_since(std::time::Instant::now()));
+        match (self.walk_cap, from_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
     /// `Some(true)` when `argv` is a pinned project check whose script, hooks and files are
     /// all as pinned; `Some(false)` when it is one but something changed; `None` otherwise.
     fn pinned_check(&self, root: &Path, argv: &[String]) -> Option<bool> {
-        let verdict = self.project_checks.as_ref()?.verify(root, argv)?;
+        let pin = self.project_checks.as_ref()?;
+        let canon = tamma_core::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let deadline = self.effective_walk_deadline();
+        let verdict = self.checkout_memo.verify_pinned(&canon, argv, || {
+            let v = pin.verify_until(&canon, argv, deadline);
+            let timed_out = deadline.is_some_and(|d| std::time::Instant::now() >= d);
+            (v, !timed_out)
+        })?;
         Some(verdict == Verdict::Unchanged)
     }
 
@@ -3107,8 +3206,14 @@ impl ReadPolicy {
                 }
             }
         }
+        let deadline = self.effective_walk_deadline();
         for argv in argvs {
-            if let Some(Verdict::Changed { changes, confirmed }) = pin.verify(&root, &argv) {
+            let verdict = self.checkout_memo.verify_pinned(&root, &argv, || {
+                let v = pin.verify_until(&root, &argv, deadline);
+                let timed_out = deadline.is_some_and(|d| std::time::Instant::now() >= d);
+                (v, !timed_out)
+            });
+            if let Some(Verdict::Changed { changes, confirmed }) = verdict {
                 review.changes.extend(changes);
                 match confirmed {
                     Some(next) => pin = next,
@@ -5372,6 +5477,29 @@ fn rev_kind(cwd: &Path, rev: &str) -> RevKind {
 }
 
 /// The programs git would start in `cwd`. When git can't tell, both kinds count.
+/// True when `command` contains a word-like `git` token (e.g. `git status`, `/usr/bin/git diff`,
+/// `git.exe log`) rather than a dot-prefixed path/glob such as `.git`, `.gitignore`, or `.github`.
+fn mentions_git_command(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = command[start..].find("git") {
+        let idx = start + rel;
+        let prev_ok = idx == 0
+            || !matches!(
+                bytes[idx - 1],
+                b'.' | b'_' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9'
+            );
+        let next = idx + 3;
+        let next_ok = next == bytes.len()
+            || !matches!(bytes[next], b'_' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9');
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = idx + 3;
+    }
+    false
+}
+
 fn git_programs(cwd: &Path) -> GitPrograms {
     let unknown = GitPrograms {
         diff: true,

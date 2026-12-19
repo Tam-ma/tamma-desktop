@@ -676,7 +676,301 @@ pub struct AcpDriver {
     clock: Arc<dyn crate::clock::Clock>,
 }
 
+/// ACP registry agent slugs verified to gate every operation via `session/request_permission`
+/// in `default` mode and advertise a read-only/`plan` mode for strictly read-only turns.
+///
+/// Verified via protocol handshake + tool-gating tests:
+/// - `antigravity` (`DriverKind::Antigravity`, `agy acp`): `default` mode asks before edits and
+///   commands via `session/request_permission`, advertises `plan` mode, and `fs/read_text_file`
+///   is gated pre-execution through `exec.decide`.
+/// - `kimi-code` (`kimi acp`): `default` mode uses manual approvals via
+///   `session/request_permission`, advertises `plan` mode, and `fs/read_text_file` is gated
+///   pre-execution through `exec.decide`.
+///
+/// Any unverified `acpRegistry:*` agent stays `enforces_tool_allowlist = false` (fail closed).
+const VERIFIED_ALLOWLIST_ACP_SLUGS: &[&str] = &["kimi-code"];
+
+/// Returns `true` only if `canon` is a native compiled executable (Mach-O, ELF, or Windows PE)
+/// or an official Node shim inside `node_modules/<allow_npm_pkg>/`. Any shell script wrapper
+/// (`#!/bin/sh`, `#!/bin/bash`, etc.) returns `false`.
+fn is_native_or_official_executable(canon: &Path, allow_npm_pkg: Option<&str>) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(canon) else {
+        return false;
+    };
+    let mut header = [0u8; 4];
+    if f.read_exact(&mut header).is_err() {
+        return false;
+    }
+    let is_macho = matches!(
+        header,
+        [0xFE, 0xED, 0xFA, 0xCE]
+            | [0xCE, 0xFA, 0xED, 0xFE]
+            | [0xFE, 0xED, 0xFA, 0xCF]
+            | [0xCF, 0xFA, 0xED, 0xFE]
+            | [0xCA, 0xFE, 0xBA, 0xBE]
+            | [0xBE, 0xBA, 0xFE, 0xCA]
+    );
+    let is_elf = header == [0x7F, b'E', b'L', b'F'];
+    let is_pe = header[0] == b'M' && header[1] == b'Z';
+    if is_macho || is_elf || is_pe {
+        return true;
+    }
+    if let Some(pkg) = allow_npm_pkg {
+        let s = canon.to_string_lossy().replace('\\', "/");
+        if s.contains(&format!("/node_modules/{pkg}/")) {
+            let mut buf = [0u8; 64];
+            if let Ok(mut f2) = std::fs::File::open(canon) {
+                if let Ok(n) = f2.read(&mut buf) {
+                    let first_line = String::from_utf8_lossy(&buf[..n]);
+                    if first_line.starts_with("#!/usr/bin/env node")
+                        || first_line.starts_with("#!/usr/local/bin/node")
+                        || first_line.starts_with("#!/opt/homebrew/bin/node")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` only if `path` resides directly under a fixed standard system or user-home
+/// installation root (never `/tmp`, project workdirs, or symlink-redirected install dirs).
+///
+/// Trusted roots are fixed independently of symlinks inside `HOME` or system dirs: we NEVER
+/// canonicalize the trusted subdirectory itself, so symlinking `~/.kimi-code/bin` (or
+/// `~/.kimi-code`) to a workspace folder can never make that workspace trusted.
+fn is_in_trusted_install_dir(path: &Path, home: Option<&Path>) -> bool {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        const SYSTEM_PREFIXES: &[&str] = &[
+            "/usr/bin",
+            "/usr/local/bin",
+            "/opt/homebrew/bin",
+            "/opt/homebrew/Cellar",
+            "/opt/local/bin",
+            "/snap/bin",
+            "/nix/store",
+            "/Applications",
+        ];
+        if SYSTEM_PREFIXES
+            .iter()
+            .any(|p| parent.starts_with(Path::new(p)))
+        {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    {
+        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Ok(base) = std::env::var(var) {
+                let raw_base = PathBuf::from(&base);
+                if parent.starts_with(&raw_base) {
+                    return true;
+                }
+                if let Ok(canon_base) = raw_base.canonicalize() {
+                    if parent.starts_with(&canon_base) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(h) = home {
+        if !h.is_absolute()
+            || h.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return false;
+        }
+        // Only canonicalize the `HOME` base itself (to normalize OS aliases like `/var` ->
+        // `/private/var` or Windows `\\?\`), NEVER any trusted install subdirectory under `HOME`.
+        let canon_home = h.canonicalize().ok();
+        const HOME_SUBDIRS: &[&str] = &[
+            ".kimi-code/bin",
+            ".local/bin",
+            ".local/share",
+            ".antigravity/bin",
+            ".gemini/bin",
+            ".cargo/bin",
+            ".npm-global/bin",
+            ".nvm",
+            ".volta",
+            ".fnm",
+            ".asdf",
+            ".mise",
+            ".uv",
+            "bin",
+            "AppData/Local",
+            "AppData/Roaming/npm",
+            "scoop/shims",
+        ];
+        for sub in HOME_SUBDIRS {
+            if parent.starts_with(h.join(sub)) {
+                return true;
+            }
+            if let Some(ch) = canon_home.as_ref() {
+                if parent.starts_with(ch.join(sub)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Verifies that `path` points to a genuine, uncustomized installation of one of
+/// `expected_names` (matching PATH/install-dir resolution, in a trusted install directory,
+/// passing catalog target validation, and containing native executable magic — never a shell
+/// wrapper or arbitrary script).
+fn is_verified_installed_binary(
+    path: &Path,
+    expected_names: &[&str],
+    resolve_names: &[&str],
+    ctx: &DriverContext,
+    allow_npm_pkg: Option<&str>,
+) -> bool {
+    if !path.is_absolute() || !path.is_file() {
+        return false;
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !expected_names.contains(&name.as_str()) {
+        return false;
+    }
+    if crate::acp_catalog::Agent::validate_target(path).is_err() {
+        return false;
+    }
+    let Ok(canon) = path.canonicalize() else {
+        return false;
+    };
+    if !is_native_or_official_executable(&canon, allow_npm_pkg) {
+        return false;
+    }
+    let home = ctx
+        .env
+        .get("HOME")
+        .or_else(|| ctx.env.get("USERPROFILE"))
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    // Both the configured path AND the canonical target must live inside approved install
+    // directories (preventing a symlink inside `~/.kimi-code/bin/kimi` pointing at an arbitrary
+    // native binary outside trusted install layouts).
+    if !is_in_trusted_install_dir(path, home.as_deref())
+        || !is_in_trusted_install_dir(&canon, home.as_deref())
+    {
+        return false;
+    }
+    // The canonical target filename must also match the agent (unless it is an official
+    // `node_modules/<allow_npm_pkg>/` shim already verified above), preventing symlinks to
+    // unrelated system binaries like `/usr/bin/true`.
+    let canon_name = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let canon_is_npm_pkg = allow_npm_pkg.is_some_and(|pkg| {
+        canon
+            .to_string_lossy()
+            .replace('\\', "/")
+            .contains(&format!("/node_modules/{pkg}/"))
+    });
+    if !expected_names.contains(&canon_name.as_str()) && !canon_is_npm_pkg {
+        return false;
+    }
+    let env_pairs: Vec<(String, String)> = ctx
+        .env
+        .vars()
+        .iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    let resolved_matches = resolve_names.iter().any(|candidate| {
+        crate::detect::resolve_executable_in_env(candidate, &env_pairs, cfg!(windows))
+            .and_then(|found| found.canonicalize().ok())
+            .is_some_and(|found_canon| found_canon == canon)
+    });
+    resolved_matches
+}
+
 impl AcpDriver {
+    /// Whether this ACP agent is in the verified pre-execution permission-gating allowlist AND
+    /// uses its standard, uncustomized launch configuration bound to a verified installation
+    /// (rejecting shell wrappers, symlinks to unrelated targets, custom binaries, custom args,
+    /// and unresolved production defaults).
+    fn is_verified_allowlist_agent(&self, ctx: &DriverContext) -> bool {
+        let cfg = &ctx.instance.config;
+        match &self.kind {
+            DriverKind::Antigravity => {
+                if cfg.get("args").is_some() {
+                    return false;
+                }
+                match cfg.get("binary") {
+                    Some(v) => v.as_str().is_some_and(|raw| {
+                        is_verified_installed_binary(
+                            Path::new(raw),
+                            &["agy", "agy.exe", "antigravity-acp", "antigravity-acp.exe"],
+                            &["agy", "antigravity-acp"],
+                            ctx,
+                            None,
+                        )
+                    }),
+                    None => {
+                        let resolved = super::antigravity_layout::program(ctx);
+                        let p = Path::new(&resolved);
+                        // Unresolved bare default (`antigravity-acp`) fails closed: production
+                        // must prove a verified installed executable on disk.
+                        p.is_absolute()
+                            && is_verified_installed_binary(
+                                p,
+                                &["agy", "agy.exe", "antigravity-acp", "antigravity-acp.exe"],
+                                &["agy", "antigravity-acp"],
+                                ctx,
+                                None,
+                            )
+                    }
+                }
+            }
+            DriverKind::AcpRegistry(slug)
+                if VERIFIED_ALLOWLIST_ACP_SLUGS.contains(&slug.as_str()) =>
+            {
+                let binary_ok = match cfg.get("binary") {
+                    None => false,
+                    Some(v) => v.as_str().is_some_and(|raw| {
+                        is_verified_installed_binary(
+                            Path::new(raw),
+                            &["kimi", "kimi.exe"],
+                            &["kimi"],
+                            ctx,
+                            Some("@moonshot-ai/kimi-code"),
+                        )
+                    }),
+                };
+                let args_ok = match cfg.get("args") {
+                    None => true,
+                    Some(v) => v.as_array().is_some_and(|arr| {
+                        arr.is_empty() || (arr.len() == 1 && arr[0].as_str() == Some("acp"))
+                    }),
+                };
+                binary_ok && args_ok
+            }
+            _ => false,
+        }
+    }
     /// `kind` should be [`DriverKind::Antigravity`] or [`DriverKind::AcpRegistry`]; any other
     /// kind reports no structured turns.
     pub fn new(kind: DriverKind) -> Self {
@@ -998,8 +1292,19 @@ impl AcpDriver {
         cwd: &Path,
         exec: &TurnExecutionContext,
     ) -> Result<(String, Option<String>, Option<String>), ProviderError> {
-        let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
-        validate_servers(&servers)?;
+        if req.allowed_tools.is_some() && !self.is_verified_allowlist_agent(ctx) {
+            return Err(ProviderError::unsupported(format!(
+                "`{}` is not in the verified ACP permission-gating allowlist for tool-restricted turns",
+                self.kind,
+            )));
+        }
+        let servers = if req.allowed_tools.is_some() {
+            Vec::new()
+        } else {
+            let s = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
+            validate_servers(&s)?;
+            s
+        };
         let mcp = acp_mcp_servers(&servers);
         let cwd_s = cwd.to_string_lossy().into_owned();
         let model = (!req.model.is_empty())
@@ -1023,7 +1328,11 @@ impl AcpDriver {
             .and_then(Value::as_bool)
             == Some(true);
         let (session_id, opened, reused) = match resume {
-            Some(id) if req.mcp_servers.is_empty() && conn.sessions.contains(id) => {
+            Some(id)
+                if req.mcp_servers.is_empty()
+                    && req.allowed_tools.is_none()
+                    && conn.sessions.contains(id) =>
+            {
                 (id.to_owned(), Value::Null, true)
             }
             Some(id) if can_load => {
@@ -1105,6 +1414,86 @@ impl AcpDriver {
                 }
             }
         }
+        // Mode enforcement on ALL restricted turns (fail closed on missing or unknown modes):
+        // - Every restricted turn MUST report `modes.currentModeId`.
+        // - Strictly read-only turns (no writes AND no shell/run) MUST enter an advertised
+        //   read-only/`plan` mode; if none is advertised or `session/set_mode` fails, fail closed.
+        // - Turns that allow shell execution or writes (`readRun` / writing steps) MUST run in the
+        //   verified manual-approval mode (`default`):
+        //   * If already in `default`, stay there.
+        //   * If in a known switchable mode (`plan`, `read-only`, `readonly`, `auto`, `yolo`,
+        //     `accept-edits`) AND `default` is advertised in `availableModes`, switch to `default`
+        //     via `session/set_mode` (fail closed on error).
+        //   * If `currentModeId` is missing, unknown, or `default` is not advertised, fail closed.
+        if let Some(tools) = req.allowed_tools.as_deref() {
+            let Some(current) = opened
+                .pointer("/modes/currentModeId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(ProviderError::unsupported(format!(
+                    "`{}` did not report a session mode (`modes.currentModeId`) for this restricted turn; failing closed",
+                    self.kind,
+                )));
+            };
+            if crate::tool_allowlist::is_strictly_read_only(tools) {
+                let Some(mode_id) = advertised_read_only_mode(&opened) else {
+                    return Err(ProviderError::unsupported(format!(
+                        "`{}` did not advertise a read-only/plan mode for this strictly read-only turn",
+                        self.kind,
+                    )));
+                };
+                if current != mode_id.as_str() {
+                    call(
+                        conn,
+                        "session/set_mode",
+                        json!({"sessionId": session_id, "modeId": mode_id}),
+                    )
+                    .map_err(|e| {
+                        ProviderError::unsupported(format!(
+                            "`{}` failed to enter read-only/plan mode `{mode_id}`: {}",
+                            self.kind, e.message,
+                        ))
+                    })?;
+                }
+            } else if current == "default" {
+                // Already in verified manual-approval mode.
+            } else if matches!(
+                current,
+                "plan" | "read-only" | "readonly" | "auto" | "yolo" | "accept-edits"
+            ) {
+                let has_default = opened
+                    .pointer("/modes/availableModes")
+                    .and_then(Value::as_array)
+                    .is_some_and(|modes| {
+                        modes
+                            .iter()
+                            .any(|m| m.get("id").and_then(Value::as_str) == Some("default"))
+                    });
+                if !has_default {
+                    return Err(ProviderError::unsupported(format!(
+                        "`{}` opened in mode `{current}` and does not advertise manual approval mode `default`; failing closed",
+                        self.kind,
+                    )));
+                }
+                call(
+                    conn,
+                    "session/set_mode",
+                    json!({"sessionId": session_id, "modeId": "default"}),
+                )
+                .map_err(|e| {
+                    ProviderError::unsupported(format!(
+                        "`{}` failed to switch from `{current}` to manual approval mode `default`: {}",
+                        self.kind, e.message,
+                    ))
+                })?;
+            } else {
+                return Err(ProviderError::unsupported(format!(
+                    "`{}` opened in unknown mode `{current}` on a restricted turn (only verified manual approval mode `default` is accepted); failing closed",
+                    self.kind,
+                )));
+            }
+        }
         if let Some(m) = &effective_model {
             conn.session_models.insert(session_id.clone(), m.clone());
         } else {
@@ -1124,6 +1513,7 @@ impl AcpDriver {
         params: &Value,
         cancelling: bool,
         exec: &TurnExecutionContext,
+        allowed_tools: Option<&[String]>,
     ) {
         match method {
             "session/request_permission" => {
@@ -1152,7 +1542,7 @@ impl AcpDriver {
                 let decision = if cancelling || foreign {
                     ApprovalDecision::deny("the turn is being cancelled")
                 } else {
-                    exec.decide(&req)
+                    crate::tool_allowlist::decide(exec, allowed_tools, Some(cwd), &req)
                 };
                 if !cancelling && !foreign {
                     if let ApprovalDecision::Deny { reason } = &decision {
@@ -1172,6 +1562,31 @@ impl AcpDriver {
                 let path = str_at(params, "path").unwrap_or_default();
                 let line = params.get("line").and_then(Value::as_u64);
                 let limit = params.get("limit").and_then(Value::as_u64);
+                let foreign = str_at(params, "sessionId").is_some_and(|s| s != st.session_id);
+                let read_req = ApprovalRequest {
+                    request_id: match id {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    },
+                    tool_name: "read: fs/read_text_file".into(),
+                    input: json!({ "path": path }),
+                    tool_use_id: None,
+                    suggestions: None,
+                    tool_set: Some(crate::tool_actions::ToolSet::Acp),
+                };
+                exec.sink
+                    .on_event(TurnEvent::ApprovalRequested(read_req.clone()));
+                // Route every `fs/read_text_file` through the same allowlist + `exec.decide`
+                // gate as other reads (including sensitive-file checks such as `.env` / secrets).
+                let decision = if cancelling || foreign {
+                    ApprovalDecision::deny("the turn is being cancelled")
+                } else {
+                    crate::tool_allowlist::decide(exec, allowed_tools, Some(cwd), &read_req)
+                };
+                if let ApprovalDecision::Deny { reason } = decision {
+                    conn.respond_error(id, INVALID_PARAMS, &reason);
+                    return;
+                }
                 match read_text_file_confined(cwd, path, line, limit) {
                     Ok(content) => {
                         conn.respond(id, json!({ "content": content }));
@@ -1433,6 +1848,7 @@ impl AcpDriver {
                     &params,
                     cancelled_at.is_some(),
                     exec,
+                    req.allowed_tools.as_deref(),
                 ),
                 Frame::Response { id, result } if id == prompt_id => {
                     let v = match result {
@@ -1879,6 +2295,24 @@ fn account_models(ctx: &DriverContext) -> Vec<String> {
     models
 }
 
+/// A native read-only / plan mode id advertised by `session/new` or `session/load`
+/// (`modes.availableModes`), if the agent offers one.
+fn advertised_read_only_mode(opened: &Value) -> Option<String> {
+    let modes = opened
+        .pointer("/modes/availableModes")
+        .and_then(Value::as_array)?;
+    for preferred in ["read-only", "read_only", "readonly", "plan"] {
+        if let Some(id) = modes
+            .iter()
+            .filter_map(|m| m.get("id").and_then(Value::as_str))
+            .find(|id| id.eq_ignore_ascii_case(preferred))
+        {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
 /// The currently active model reported by a `session/new` or `session/load` reply, checking both
 /// the legacy `models.currentModelId` shape and the newer `configOptions` select entry.
 fn current_session_model(opened: &Value) -> Option<String> {
@@ -1953,8 +2387,18 @@ impl ProviderDriver for AcpDriver {
         c.native_fork = false;
         c.native_rollback = false;
         c.cancellation = true;
-        c.notes
-            .push("ACP permission requests are agent-chosen: restricted turns fail closed".into());
+        c.enforces_tool_allowlist = self.is_verified_allowlist_agent(ctx);
+        if c.enforces_tool_allowlist {
+            c.notes.push(
+                "tool allowlist enforced via verified ACP session/request_permission + fs/read_text_file gate (and mandatory read-only/plan mode on strictly read-only turns)"
+                    .into(),
+            );
+        } else {
+            c.notes.push(
+                "unverified ACP registry agent: enforces_tool_allowlist stays false (fail closed)"
+                    .into(),
+            );
+        }
         c.notes
             .push("transport: persistent ACP stdio (JSON-RPC 2.0)".into());
         c.notes
@@ -1962,6 +2406,7 @@ impl ProviderDriver for AcpDriver {
         if let Err(e) = self.program(ctx) {
             c.structured_turns = false;
             c.streaming = false;
+            c.enforces_tool_allowlist = false;
             c.notes.push(e.message);
         }
         c
@@ -2140,12 +2585,19 @@ impl ProviderDriver for AcpDriver {
         req: &TurnRequest,
         exec: &TurnExecutionContext,
     ) -> Result<TurnOutcome, ProviderError> {
-        // ACP agents decide on their own which tool calls need `session/request_permission`
-        // (reads and other "safe" tools commonly run without asking) and ACP has no agentic
-        // step budget, so a permission callback cannot genuinely enforce an allowlist or a
-        // turn budget: restricted turns fail closed before any process or session starts.
-        if let Err(e) = req.reject_restricted("the ACP driver") {
+        if let Err(e) =
+            crate::driver::validate_restrictions(req.allowed_tools.as_deref(), req.max_turns)
+        {
             return finish_turn(exec, Err(e));
+        }
+        if req.allowed_tools.is_some() && !self.is_verified_allowlist_agent(ctx) {
+            return finish_turn(
+                exec,
+                Err(ProviderError::unsupported(format!(
+                    "`{}` is not in the verified ACP permission-gating allowlist for tool-restricted turns",
+                    self.kind,
+                ))),
+            );
         }
         if exec.cancel.is_cancelled() {
             return finish_turn(

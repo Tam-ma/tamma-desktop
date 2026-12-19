@@ -566,6 +566,17 @@ pub fn everyday_fixture_spec() -> CommandMapSpec {
         f.allow_short_clusters = true;
         let mut opts = rg_common_options();
         opts.push(flag(&["--files"]));
+        opts.push(flag(&[
+            "-.",
+            "-u",
+            "--hidden",
+            "--no-ignore",
+            "--no-ignore-vcs",
+            "--no-ignore-dot",
+            "--no-ignore-global",
+            "--no-ignore-parent",
+            "--unrestricted",
+        ]));
         f.options = opts;
         f.required_any_option = s(&["--files"]);
         f.positionals.any = vec![slot(ArgKind::PathInProject, PositionalRepeat::ZeroOrMore)];

@@ -325,10 +325,11 @@ options = [
   { names = ["--type", "--type-not"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
   { names = ["-g", "--glob", "--iglob"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
   { names = ["--files"], arity = "flag" },
+  { names = ["-.", "-u", "--hidden", "--no-ignore", "--no-ignore-vcs", "--no-ignore-dot", "--no-ignore-global", "--no-ignore-parent", "--unrestricted"], arity = "flag" },
 ]
 positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
 guards = ["reject_recursive_secret_walk_rg_dotfiles"]
-examples = { match = ["rg --files", "rg --files -g '*.js'"] }
+examples = { match = ["rg --files", "rg --files -g '*.js'", "rg --files --hidden -g '!.git'", "rg --files -uu"] }
 
 [[form]]
 id = "grep.pattern"

@@ -45,6 +45,7 @@ pub mod git_commit_push;
 pub mod governance;
 pub mod governance_labels;
 pub mod handoff;
+pub(crate) mod held_record;
 pub mod hook_commands;
 pub mod inputs;
 pub mod intake;
