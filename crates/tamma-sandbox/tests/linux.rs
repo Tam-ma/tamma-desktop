@@ -1242,9 +1242,8 @@ fn write_roots_are_refused_rather_than_dropped() {
     .write_roots(vec![fx.outside.clone()])
     .build()
     .unwrap();
-    let err = sb
-        .command(&policy, Path::new("/bin/true"), std::iter::empty::<&str>())
-        .err()
-        .expect("refused");
+    let Err(err) = sb.command(&policy, Path::new("/bin/true"), std::iter::empty::<&str>()) else {
+        panic!("a write-roots policy must be refused on Linux");
+    };
     assert_eq!(err, Unavailable::PolicyNotExpressible);
 }
