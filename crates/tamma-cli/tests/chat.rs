@@ -451,7 +451,8 @@ async fn chat_word_messages_stdin_redaction_and_governance_boundaries() {
         .to_owned();
 
     // Words that match flag names (`status`, `history`) are sent as chat messages, never misparsed.
-    push_reply(&fx.chat, "All quiet.", vec![]);
+    // `status` is a status question, so the status-answer job answers it from records (no model
+    // turn).
     let status_msg = fx
         .run_cli(
             &["chat", "--project", &project_id, "status", "--json"],
@@ -466,7 +467,14 @@ async fn chat_word_messages_stdin_redaction_and_governance_boundaries() {
         String::from_utf8_lossy(&status_msg.stderr)
     );
     assert_eq!(stdout_json(&status_msg)["command"], "chat");
-    assert_eq!(stdout_json(&status_msg)["reply"], "All quiet.");
+    let status_reply = stdout_json(&status_msg)["reply"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        status_reply.starts_with("**Live status**"),
+        "`status` goes to the status-answer job: {status_reply}"
+    );
 
     push_reply(&fx.chat, "Here is a summary.", vec![]);
     let history_msg = fx
@@ -586,12 +594,12 @@ async fn chat_word_messages_stdin_redaction_and_governance_boundaries() {
         "{redacted_json}"
     );
 
-    // Verify all 5 unique messages actually reached the Orchestrator (the replayed one did not).
+    // Verify the 4 unique model-turn messages reached the Orchestrator's model (the replayed one
+    // did not; `status` was answered from records without a model turn).
     let seen: Vec<String> = fx.chat.calls().into_iter().map(|c| c.text).collect();
     assert_eq!(
         seen,
         vec![
-            "status",
             "history",
             "Message from stdin",
             "Piped without flag",
