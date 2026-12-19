@@ -1,0 +1,28 @@
+{
+  "description": "A story depends only on listed stories.",
+  "layer": "semantic",
+  "expect": {
+    "code": "STORIES.UNRESOLVED_DEPENDENCY",
+    "pointer": "/stories/0/dependsOn/0"
+  },
+  "input": {
+    "stories": [
+      {
+        "id": "S1",
+        "slug": "export-csv",
+        "title": "Export invoices as CSV",
+        "asA": "admin",
+        "iWant": "to export the invoices of a date range as CSV",
+        "soThat": "my accountant gets them without copying by hand",
+        "acceptanceCriteria": [
+          {
+            "id": "AC-1",
+            "statement": "An admin can export the invoices of a date range as CSV.",
+            "observableOutcome": "A CSV file with one row per invoice in the range downloads."
+          }
+        ],
+        "dependsOn": ["S9"]
+      }
+    ]
+  }
+}

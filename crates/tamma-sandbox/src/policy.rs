@@ -562,6 +562,9 @@ fn default_env(scratch: &Path, network: &Network) -> Vec<(String, String)> {
         ("TMPDIR".to_owned(), tmp.clone()),
         ("TMP".to_owned(), tmp.clone()),
         ("TEMP".to_owned(), tmp),
+        // zsh ignores `TMPDIR` for heredocs (`<<'EOF'`) and `=(...)` process substitution and
+        // defaults `TMPPREFIX` to `/tmp/zsh`, which the sandbox denies.
+        ("TMPPREFIX".to_owned(), s(scratch.join("zsh"))),
         // Tools that cache under home write to the run's scratch folder instead (home is not
         // writable). npm writes logs to its cache even for `npm run`.
         ("XDG_CACHE_HOME".to_owned(), s(scratch.join("cache"))),
@@ -640,6 +643,14 @@ mod tests {
         assert!(policy.deny_write().contains(&run.join(".git")));
         assert!(policy.deny_read().contains(&Deny::Path(state)));
         assert!(policy.deny_read().contains(&Deny::Name(".env".to_owned())));
+        assert!(
+            policy
+                .env()
+                .iter()
+                .any(|(k, v)| k == "TMPPREFIX" && v == &scratch.join("zsh").to_string_lossy()),
+            "default_env must set TMPPREFIX inside scratch so zsh heredocs stay confined: {:?}",
+            policy.env()
+        );
         #[cfg(all(unix, not(target_os = "macos")))]
         {
             for skipped in ["/opt", "/snap", "/usr", "/usr/share", "/usr/local"] {

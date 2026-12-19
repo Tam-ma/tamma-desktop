@@ -72,6 +72,8 @@ pub fn start_request(
         client_request_id: Some(client_request_id.to_owned()),
         protocol_version: Some(PROTOCOL_VERSION_V2.to_owned()),
         run_context: Some(context),
+        capabilities: crate::protocol::capabilities_for(Some(PROTOCOL_VERSION_V2)),
+        follow_up_of: None,
     }
 }
 
@@ -298,6 +300,14 @@ pub struct CodingReceipt {
     pub red_tests_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub red_change_reason: Option<String>,
+    /// How many tests the client's own run of the test command counted after the step (the
+    /// cell's progress check: a fix round must not lose tests).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests_total: Option<u32>,
+    /// The SHA-256 of the client's own diff against the run's base after the step (the cell's
+    /// progress check: a fix round must change something).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_sha256: Option<String>,
 }
 
 fn is_sha256(s: &str) -> bool {
@@ -327,6 +337,7 @@ impl CodingReceipt {
             &self.fail_reason,
             &["assertion", "missing_code", "test_error", "environment"],
         ) && self.red_tests_sha256.as_deref().is_none_or(is_sha256)
+            && self.change_sha256.as_deref().is_none_or(is_sha256)
             && self
                 .red_change_reason
                 .as_deref()
@@ -549,6 +560,18 @@ mod tests {
                 status: "done".into(),
                 evidence: "cargo test in /home/dev/shop: ok".into(),
             }]),
+            ..CodingReceipt::default()
+        };
+        assert!(!leaky.is_closed());
+        // The progress measures: a count and a hash, never a diff or a path.
+        let measured = CodingReceipt {
+            tests_total: Some(44),
+            change_sha256: Some("e".repeat(64)),
+            ..CodingReceipt::default()
+        };
+        assert!(measured.is_closed());
+        let leaky = CodingReceipt {
+            change_sha256: Some("diff --git a/src/sum.rs".into()),
             ..CodingReceipt::default()
         };
         assert!(!leaky.is_closed());

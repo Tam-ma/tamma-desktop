@@ -561,26 +561,40 @@ pub(crate) fn create_task(
             now
         ],
     )?;
-    ev(
-        "TASK.GATE.OPENED",
-        json!({
-            "task_id": task_id,
-            "status": "pending",
-            "kind": t.kind,
-            "workflow_id": t.workflow_id,
-            "issue_id": t.issue_id,
-            "project_id": t.project_id,
-            "bookmark_id": bookmark_id,
-            "action_key": t.action_key,
-            "severity": severity,
-            "revision": 1,
-            "title": t.title,
-        }),
-    )
-    .tag("workflowId", &t.workflow_id)
-    .tag("issueId", &t.issue_id)
-    .tag("projectId", &t.project_id)
-    .emit(conn)?;
+    let mut opened = json!({
+        "task_id": task_id,
+        "status": "pending",
+        "kind": t.kind,
+        "workflow_id": t.workflow_id,
+        "issue_id": t.issue_id,
+        "project_id": t.project_id,
+        "bookmark_id": bookmark_id,
+        "action_key": t.action_key,
+        "severity": severity,
+        "revision": 1,
+        "title": t.title,
+    });
+    if let Some(cmd) = t
+        .subject
+        .get("command")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        opened["command"] = json!(cmd);
+    }
+    if let Some(n) = t
+        .subject
+        .get("command_truncated")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+    {
+        opened["command_truncated"] = json!(n);
+    }
+    ev("TASK.GATE.OPENED", opened)
+        .tag("workflowId", &t.workflow_id)
+        .tag("issueId", &t.issue_id)
+        .tag("projectId", &t.project_id)
+        .emit(conn)?;
     // Desktop decision inbox (`LAWH.DECISION.PUBLISHED` in apps/desktop PROJECTED_TYPES).
     let document = if t.subject.get("kind").and_then(Value::as_str) == Some("document") {
         t.subject
@@ -631,10 +645,36 @@ pub(crate) fn create_task(
     require_task(conn, &task_id)
 }
 
+/// The subject key holding a card's text for this computer only (a command with its local
+/// paths shown). The task's `summary` is the copy that may leave the computer; this one is
+/// dropped from every event and from every inbox read except Desktop's local one.
+pub const LOCAL_SUMMARY: &str = "local_summary";
+
+/// The subject key holding a command card's command line for this computer only (secrets hidden,
+/// local paths shown). Dropped from every event and every non-local inbox read alongside
+/// [`LOCAL_SUMMARY`]; events and remote reads carry `subject.command` (fully redacted).
+pub const LOCAL_COMMAND: &str = "local_command";
+
+/// How many trailing characters were omitted from [`LOCAL_COMMAND`] (desktop-local only).
+pub const LOCAL_COMMAND_TRUNCATED: &str = "local_command_truncated";
+
+/// A task's subject without its local-only fields ([`LOCAL_SUMMARY`], [`LOCAL_COMMAND`],
+/// [`LOCAL_COMMAND_TRUNCATED`]).
+fn without_local_summary(subject: &Value) -> Value {
+    let mut out = subject.clone();
+    if let Some(o) = out.as_object_mut() {
+        o.remove(LOCAL_SUMMARY);
+        o.remove(LOCAL_COMMAND);
+        o.remove(LOCAL_COMMAND_TRUNCATED);
+    }
+    out
+}
+
 /// A task's subject as an event carries it. Requirements content, diff-settle free text
 /// (raw reviewer issues and model reasons) and a not-done run's open work stay on this computer: the card reads them from the
 /// local task inbox, while `LAWH.DECISION.PUBLISHED` carries closed-code metadata only.
 fn event_subject(subject: &Value) -> Value {
+    let subject = &without_local_summary(subject);
     if subject["kind"] == crate::git_commit_push::DEFINITION_ID {
         // The names of changed hook files, and the commands the hooks run, are on the card only.
         let mut out = subject.clone();
@@ -831,6 +871,10 @@ impl Workflows {
                     .map(|d| i64::try_from(d.unix_timestamp_nanos() / 1_000_000).unwrap_or(0))
                     .unwrap_or(now_ms);
                     let mut v = serde_json::to_value(&t).unwrap_or(Value::Null);
+                    if !local {
+                        // A card's local text is for the person at this computer only.
+                        v["subject"] = without_local_summary(&t.subject);
+                    }
                     if t.subject["kind"] == crate::git_commit_push::DEFINITION_ID
                         && (!local || t.state != "pending")
                     {
@@ -917,6 +961,7 @@ impl Workflows {
             crate::open_points::check_answer(tx, &task.bookmark_id, principal)?;
             crate::asked::check_answer(tx, &task.bookmark_id, principal)?;
             crate::deps::check_human_answer(tx, &task.bookmark_id, principal)?;
+            crate::deferred_issue::check_person_answer(tx, &task.bookmark_id, principal)?;
             let bookmark = get_bookmark(tx, &task.bookmark_id)?;
             let not_done = bookmark.as_ref().filter(|bm| {
                 bm.gate == "user_escalation" && bm.subject_id == crate::done_gates::NOT_DONE
@@ -1094,10 +1139,16 @@ impl Workflows {
                         obj.insert("escalation_reason".into(), json!(reason.trim()));
                     }
                 }
-                let esc_summary = match p.reason.as_deref().filter(|r| !r.trim().is_empty()) {
-                    Some(r) => format!("Escalated ({}): {}", r.trim(), task.summary),
-                    None => format!("Escalated for your decision. {}", task.summary),
+                let escalated = |text: &str| match p.reason.as_deref().filter(|r| !r.trim().is_empty()) {
+                    Some(r) => format!("Escalated ({}): {}", r.trim(), text),
+                    None => format!("Escalated for your decision. {}", text),
                 };
+                let esc_summary = escalated(&task.summary);
+                if let Some(local) = task.subject[LOCAL_SUMMARY].as_str() {
+                    if let Some(obj) = esc_subject.as_object_mut() {
+                        obj.insert(LOCAL_SUMMARY.into(), json!(escalated(local)));
+                    }
+                }
                 let esc_task = create_task(
                     tx,
                     &esc_bm.bookmark_id,

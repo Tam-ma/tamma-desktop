@@ -29,11 +29,13 @@ use serde_json::{json, Map, Value};
 use crate::driver::{
     ApprovalDecision, ApprovalRequest, Capabilities, CollectingSink, DriverContext, ErrorKind,
     HealthReport, ModelOption, ModelOptionChoice, ModelOptionKind, Protocol, ProviderDriver,
-    ProviderError, TurnEvent, TurnExecutionContext, TurnOutcome, TurnRequest, UserQuestionRequest,
+    ProviderError, TokenUsage, TurnEvent, TurnExecutionContext, TurnOutcome, TurnRequest,
+    UserQuestionRequest,
 };
 use crate::drivers::harness::{
-    classify_text, claude_limit_notice_error, claude_result_after, claude_usage,
-    is_claude_limit_notice, safe_token, HarnessDriver, HarnessSpec,
+    classify_text, claude_limit_notice_error, claude_result_after_with_models, claude_usage,
+    claude_usage_reported, is_claude_limit_notice, normalize_claude_model, safe_token,
+    HarnessDriver, HarnessSpec,
 };
 use crate::ids::DriverKind;
 use crate::mcp_config::{mcp_servers_json, merge_servers, validate_servers, McpConfigFile};
@@ -321,16 +323,226 @@ pub(crate) enum Inbound {
     Fatal(ProviderError),
 }
 
+/// Active Anthropic `stream_event` message state tracked per `parent_tool_use_id` (with `None`
+/// for the top-level stream) so interleaved subagent streams never clobber each other's dedupe key
+/// or model.
+#[derive(Debug, Default)]
+struct ActiveStreamMsg {
+    key: Option<String>,
+    model: Option<String>,
+    ignored: bool,
+}
+
 /// Per-session decoder state.
 #[derive(Debug, Default)]
 pub(crate) struct StreamState {
     session_id: Option<String>,
+    /// Model reported by the session `system/init` frame.
+    init_model: Option<String>,
+    /// Model reported by the primary (non-subagent) `assistant` message frame.
+    primary_model: Option<String>,
+    /// Distinct helper/subagent models observed on streamed `assistant` frames (e.g. frames with
+    /// non-null `parent_tool_use_id`), preserved even when the final result omits `modelUsage`.
+    aux_models: Vec<String>,
+    /// Per-message usage deduplicated by `messageId:requestId`, taking the max of each token
+    /// channel and reported `costUSD` as Claude Code repeats assistant blocks during streaming.
+    deduped_usage: std::collections::BTreeMap<
+        String,
+        (
+            String,
+            TokenUsage,
+            crate::driver::UsageReported,
+            Option<i64>,
+        ),
+    >,
+    /// Assistant message usages that carried neither `message.id` nor `requestId`.
+    unkeyed_usage: Vec<(
+        String,
+        TokenUsage,
+        crate::driver::UsageReported,
+        Option<i64>,
+    )>,
+    /// `dedupe_key`s already consumed by an earlier `Inbound::Result` frame in this session, so
+    /// repeated blocks or multi-result turns never double-count the same message.
+    consumed_usage_keys: HashSet<String>,
+    /// Active Anthropic `stream_event` message tracking keyed by `parent_tool_use_id` (`None` for
+    /// the top-level stream) so `message_start` + `message_delta` usage is preserved on early EOF,
+    /// interleaved subagent streams stay isolated, and keys dedupe cleanly with `assistant` frames.
+    active_streams: std::collections::HashMap<Option<String>, ActiveStreamMsg>,
+    stream_msg_seq: u64,
     saw_partial: bool,
     started_tools: HashSet<String>,
     completed_tools: HashSet<String>,
 }
 
 impl StreamState {
+    fn observe_model(&mut self, model: &str, is_primary: bool) {
+        if is_primary {
+            match &self.primary_model {
+                None => self.primary_model = Some(model.to_owned()),
+                Some(existing)
+                    if existing != model && !self.aux_models.iter().any(|a| a == model) =>
+                {
+                    self.aux_models.push(model.to_owned());
+                }
+                _ => {}
+            }
+        } else if self.primary_model.as_deref() != Some(model)
+            && !self.aux_models.iter().any(|a| a == model)
+        {
+            self.aux_models.push(model.to_owned());
+        }
+    }
+
+    fn record_usage_entry(
+        &mut self,
+        dedupe_key: Option<String>,
+        model: String,
+        usage: TokenUsage,
+        reported: crate::driver::UsageReported,
+        cost_micros: Option<i64>,
+    ) {
+        if !reported.any() && usage.total() == 0 && cost_micros.is_none() {
+            return;
+        }
+        match dedupe_key {
+            Some(key) => {
+                if self.consumed_usage_keys.contains(&key) {
+                    return;
+                }
+                self.deduped_usage
+                    .entry(key)
+                    .and_modify(|(_, existing, existing_rep, existing_cost)| {
+                        existing.input_tokens = existing.input_tokens.max(usage.input_tokens);
+                        existing.output_tokens = existing.output_tokens.max(usage.output_tokens);
+                        existing.cached_input_tokens =
+                            existing.cached_input_tokens.max(usage.cached_input_tokens);
+                        existing.reasoning_tokens =
+                            existing.reasoning_tokens.max(usage.reasoning_tokens);
+                        existing.cache_write_input_tokens = existing
+                            .cache_write_input_tokens
+                            .max(usage.cache_write_input_tokens);
+                        *existing_rep = existing_rep.union(reported);
+                        *existing_cost = match (*existing_cost, cost_micros) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (a, b) => a.or(b),
+                        };
+                    })
+                    .or_insert((model, usage, reported, cost_micros));
+            }
+            None => self
+                .unkeyed_usage
+                .push((model, usage, reported, cost_micros)),
+        }
+    }
+
+    fn record_assistant_usage(&mut self, frame: &Value, model: &str) {
+        let Some(usage_val) = frame.pointer("/message/usage") else {
+            return;
+        };
+        if !usage_val.is_object() {
+            return;
+        }
+        let message_id = frame.pointer("/message/id").and_then(Value::as_str);
+        let request_id = frame.get("requestId").and_then(Value::as_str);
+        let base_key = if message_id.is_some() || request_id.is_some() {
+            Some(format!(
+                "{}:{}",
+                message_id.unwrap_or(""),
+                request_id.unwrap_or("")
+            ))
+        } else {
+            None
+        };
+        // If `stream_event` (`message_start` / `message_delta`) already recorded usage under the
+        // `message_id:`-only key before `requestId` was known, promote both the dedupe entry and
+        // any active stream holding that key into `message_id:request_id` so subsequent
+        // `message_delta` frames land on the same entry instead of double-counting.
+        if let (Some(mid), Some(_), Some(full_key)) = (message_id, request_id, &base_key) {
+            let stream_key = format!("{mid}:");
+            if stream_key != *full_key {
+                if let Some((m, u, rep, cost)) = self.deduped_usage.remove(&stream_key) {
+                    self.record_usage_entry(Some(full_key.clone()), m, u, rep, cost);
+                }
+                for active in self.active_streams.values_mut() {
+                    if active.key.as_deref() == Some(stream_key.as_str()) {
+                        active.key = Some(full_key.clone());
+                    }
+                }
+            }
+        }
+        let msg_cost = frame
+            .get("costUSD")
+            .and_then(Value::as_f64)
+            .filter(|c| c.is_finite() && *c >= 0.0)
+            .map(|c| (c * 1_000_000.0).round() as i64);
+        self.record_usage_entry(
+            base_key.clone(),
+            model.to_owned(),
+            claude_usage(usage_val),
+            claude_usage_reported(usage_val),
+            msg_cost,
+        );
+        // Advisor calls inside `usage.iterations` run on another model at its own rates.
+        if let Some(iterations) = usage_val.get("iterations").and_then(Value::as_array) {
+            for (idx, iter_val) in iterations.iter().enumerate() {
+                if str_at(iter_val, "type") != Some("advisor_message") {
+                    continue;
+                }
+                let Some(adv_model) = str_at(iter_val, "model").and_then(normalize_claude_model)
+                else {
+                    continue;
+                };
+                if self.primary_model.as_deref() != Some(adv_model.as_str())
+                    && !self.aux_models.iter().any(|a| a == &adv_model)
+                {
+                    self.aux_models.push(adv_model.clone());
+                }
+                let adv_key = base_key.as_ref().map(|k| format!("{k}:advisor:{idx}"));
+                let adv_cost = iter_val
+                    .get("costUSD")
+                    .and_then(Value::as_f64)
+                    .filter(|c| c.is_finite() && *c >= 0.0)
+                    .map(|c| (c * 1_000_000.0).round() as i64);
+                self.record_usage_entry(
+                    adv_key,
+                    adv_model,
+                    claude_usage(iter_val),
+                    claude_usage_reported(iter_val),
+                    adv_cost,
+                );
+            }
+        }
+    }
+
+    /// Drains all streamed assistant message usages observed since the previous `result` frame,
+    /// marking keyed messages consumed so multi-result turns never double-count them.
+    fn take_per_model_usage(&mut self) -> Vec<crate::driver::ModelTokenUsage> {
+        let mut out: Vec<crate::driver::ModelTokenUsage> = Vec::new();
+        for (key, (model, usage, reported, cost_micros)) in std::mem::take(&mut self.deduped_usage)
+        {
+            self.consumed_usage_keys.insert(key);
+            crate::driver::merge_model_usage_with_cost(
+                &mut out,
+                &model,
+                usage,
+                Some(reported),
+                cost_micros,
+            );
+        }
+        for (model, usage, reported, cost_micros) in std::mem::take(&mut self.unkeyed_usage) {
+            crate::driver::merge_model_usage_with_cost(
+                &mut out,
+                &model,
+                usage,
+                Some(reported),
+                cost_micros,
+            );
+        }
+        out.sort_by(|a, b| a.model.cmp(&b.model));
+        out
+    }
+
     fn note_session(&mut self, v: &Value, out: &mut Vec<Inbound>) {
         if self.session_id.is_some() {
             return;
@@ -507,7 +719,14 @@ pub(crate) fn with_rejection(
         {
             e
         }
-        Ok(o) if is_claude_limit_notice(&o.output) => claude_limit_notice_error(&o.output),
+        Ok(o) if is_claude_limit_notice(&o.output) => {
+            let mut err = claude_limit_notice_error(&o.output);
+            if o.usage.total() > 0 || o.reported_cost_micros.is_some() || !o.model_usage.is_empty()
+            {
+                err = err.with_partial_outcome(o);
+            }
+            err
+        }
         other => return other,
     };
     e.kind = ErrorKind::QuotaExhausted;
@@ -600,6 +819,9 @@ impl Wire for StreamJsonWire {
             "system" => {
                 st.note_session(&v, &mut out);
                 if str_at(&v, "subtype") == Some("init") {
+                    if let Some(m) = str_at(&v, "model").and_then(normalize_claude_model) {
+                        st.init_model = Some(m);
+                    }
                     out.push(Inbound::Event(TurnEvent::SessionInventory(
                         claude_inventory(&v),
                     )));
@@ -607,30 +829,146 @@ impl Wire for StreamJsonWire {
             }
             "stream_event" => {
                 st.note_session(&v, &mut out);
+                let parent_key = v
+                    .get("parent_tool_use_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let is_primary = parent_key.is_none();
                 let ev = v.get("event").unwrap_or(&Value::Null);
-                if str_at(ev, "type") == Some("content_block_delta") {
-                    let delta = ev.get("delta").unwrap_or(&Value::Null);
-                    match str_at(delta, "type") {
-                        Some("text_delta") => {
-                            st.saw_partial = true;
-                            if let Some(t) = str_at(delta, "text") {
-                                out.push(Inbound::Event(TurnEvent::TextDelta { text: t.into() }));
+                let frame_cost = v
+                    .get("costUSD")
+                    .or_else(|| ev.get("costUSD"))
+                    .and_then(Value::as_f64)
+                    .filter(|c| c.is_finite() && *c >= 0.0)
+                    .map(|c| (c * 1_000_000.0).round() as i64);
+                match str_at(ev, "type") {
+                    Some("message_start") => {
+                        let msg = ev.get("message").unwrap_or(&Value::Null);
+                        let raw_model = str_at(msg, "model");
+                        let norm_model = raw_model.and_then(normalize_claude_model);
+                        if raw_model.is_some() && norm_model.is_none() {
+                            // Skip `<synthetic>` (or rejected placeholder) streamed messages just
+                            // like `"assistant"` frames do.
+                            st.active_streams.insert(
+                                parent_key,
+                                ActiveStreamMsg {
+                                    key: None,
+                                    model: None,
+                                    ignored: true,
+                                },
+                            );
+                        } else {
+                            let msg_id = str_at(msg, "id");
+                            let req_id = str_at(&v, "requestId");
+                            let key = if msg_id.is_some() || req_id.is_some() {
+                                format!("{}:{}", msg_id.unwrap_or(""), req_id.unwrap_or(""))
+                            } else {
+                                st.stream_msg_seq += 1;
+                                format!("stream:{}", st.stream_msg_seq)
+                            };
+                            if let Some(m) = norm_model.as_deref() {
+                                st.observe_model(m, is_primary);
+                            }
+                            let model = norm_model.or_else(|| {
+                                is_primary
+                                    .then(|| {
+                                        st.primary_model.clone().or_else(|| st.init_model.clone())
+                                    })
+                                    .flatten()
+                            });
+                            st.active_streams.insert(
+                                parent_key,
+                                ActiveStreamMsg {
+                                    key: Some(key.clone()),
+                                    model: model.clone(),
+                                    ignored: false,
+                                },
+                            );
+                            if let Some(u) = msg.get("usage").filter(|u| u.is_object()) {
+                                let usage = claude_usage(u);
+                                let rep = claude_usage_reported(u);
+                                let model_key = model.unwrap_or_else(|| "unknown".to_owned());
+                                st.record_usage_entry(Some(key), model_key, usage, rep, frame_cost);
                             }
                         }
-                        Some("thinking_delta") => {
-                            st.saw_partial = true;
-                            if let Some(t) = str_at(delta, "thinking") {
-                                out.push(Inbound::Event(TurnEvent::ThinkingDelta {
-                                    text: t.into(),
-                                }));
-                            }
-                        }
-                        _ => {}
                     }
+                    Some("message_delta") => {
+                        let ignored = st
+                            .active_streams
+                            .get(&parent_key)
+                            .is_some_and(|a| a.ignored);
+                        if !ignored {
+                            if let Some(u) = ev.get("usage").filter(|u| u.is_object()) {
+                                let usage = claude_usage(u);
+                                let rep = claude_usage_reported(u);
+                                let active_key = st
+                                    .active_streams
+                                    .get(&parent_key)
+                                    .and_then(|a| a.key.clone());
+                                let key = active_key.unwrap_or_else(|| {
+                                    st.stream_msg_seq += 1;
+                                    format!("stream:{}", st.stream_msg_seq)
+                                });
+                                let model_key = st
+                                    .active_streams
+                                    .get(&parent_key)
+                                    .and_then(|a| a.model.clone())
+                                    .or_else(|| {
+                                        is_primary
+                                            .then(|| {
+                                                st.primary_model
+                                                    .clone()
+                                                    .or_else(|| st.init_model.clone())
+                                            })
+                                            .flatten()
+                                    })
+                                    .unwrap_or_else(|| "unknown".to_owned());
+                                st.record_usage_entry(Some(key), model_key, usage, rep, frame_cost);
+                            }
+                        }
+                    }
+                    Some("message_stop") => {
+                        st.active_streams.remove(&parent_key);
+                    }
+                    Some("content_block_delta") => {
+                        let delta = ev.get("delta").unwrap_or(&Value::Null);
+                        match str_at(delta, "type") {
+                            Some("text_delta") => {
+                                st.saw_partial = true;
+                                if let Some(t) = str_at(delta, "text") {
+                                    out.push(Inbound::Event(TurnEvent::TextDelta {
+                                        text: t.into(),
+                                    }));
+                                }
+                            }
+                            Some("thinking_delta") => {
+                                st.saw_partial = true;
+                                if let Some(t) = str_at(delta, "thinking") {
+                                    out.push(Inbound::Event(TurnEvent::ThinkingDelta {
+                                        text: t.into(),
+                                    }));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
                 }
             }
             "assistant" => {
                 st.note_session(&v, &mut out);
+                // Top-level assistant messages (not belonging to a subagent tool call) carry the
+                // authoritative primary model for this turn; subagent assistant messages record
+                // helper models in `aux_models` so they are preserved even without `modelUsage`.
+                let is_primary = v.get("parent_tool_use_id").is_none_or(Value::is_null);
+                if let Some(m) = v
+                    .pointer("/message/model")
+                    .and_then(Value::as_str)
+                    .and_then(normalize_claude_model)
+                {
+                    st.observe_model(&m, is_primary);
+                    st.record_assistant_usage(&v, &m);
+                }
                 let blocks = v
                     .pointer("/message/content")
                     .and_then(Value::as_array)
@@ -900,6 +1238,8 @@ impl Default for SessionLimits {
 }
 
 /// Folds a follow-up result (from a steer queued before the first result) into the outcome.
+/// `reported_cost_is_incremental` distinguishes Claude's running session `total_cost_usd`
+/// (`false`, replace with latest) from incremental assistant/per-model `costUSD` (`true`, sum).
 fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
     let output = match (prev.output.is_empty(), next.output.is_empty()) {
         (_, true) => prev.output,
@@ -907,6 +1247,47 @@ fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
         (false, false) => format!("{}\n\n{}", prev.output, next.output),
     };
     let u = |a: u64, b: u64| a.saturating_add(b);
+    let mut models = crate::driver::TurnModelTracker::default();
+    models.merge(prev.model.as_deref(), &prev.aux_models);
+    models.merge(next.model.as_deref(), &next.aux_models);
+    let (primary_model, aux_models) = models.finish();
+    let mut model_usage = prev.model_usage;
+    for entry in next.model_usage {
+        crate::driver::merge_model_usage_with_cost(
+            &mut model_usage,
+            &entry.model,
+            entry.usage,
+            entry.reported,
+            entry.reported_cost_micros,
+        );
+    }
+    model_usage.sort_by(|a, b| a.model.cmp(&b.model));
+    let prev_cum = prev.reported_cost_micros.is_some() && !prev.reported_cost_is_incremental;
+    let next_cum = next.reported_cost_micros.is_some() && !next.reported_cost_is_incremental;
+    let (merged_cost, merged_is_incremental) = match (prev_cum, next_cum) {
+        (true, true) => (
+            next.reported_cost_micros.or(prev.reported_cost_micros),
+            false,
+        ),
+        (false, true) => (next.reported_cost_micros, false),
+        (true, false) => (
+            match (prev.reported_cost_micros, next.reported_cost_micros) {
+                (Some(p), Some(n)) => Some(p.saturating_add(n)),
+                (Some(p), None) if next.usage.total() == 0 => Some(p),
+                _ => None,
+            },
+            false,
+        ),
+        (false, false) => (
+            match (prev.reported_cost_micros, next.reported_cost_micros) {
+                (Some(p), Some(n)) => Some(p.saturating_add(n)),
+                (Some(p), None) if next.usage.total() == 0 => Some(p),
+                (None, Some(n)) if prev.usage.total() == 0 => Some(n),
+                _ => None,
+            },
+            true,
+        ),
+    };
     TurnOutcome {
         output,
         native_thread_id: next.native_thread_id.or(prev.native_thread_id),
@@ -923,12 +1304,16 @@ fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
                 next.usage.cache_write_input_tokens,
             ),
         },
-        // Each result carries its own usage, but the cost is the running session total.
-        // https://code.claude.com/docs/en/agent-sdk/cost-tracking#track-costs-in-streaming-input-mode
-        reported_cost_micros: next.reported_cost_micros,
+        // Cumulative `total_cost_usd` keeps the latest session total; incremental assistant
+        // costs sum across results so multi-result turns never drop earlier spend.
+        reported_cost_micros: merged_cost,
+        reported_cost_is_incremental: merged_cost.is_some() && merged_is_incremental,
         headers: next.headers,
         usage_id: next.usage_id.or(prev.usage_id),
-        model: next.model.or(prev.model),
+        model: primary_model,
+        launched_model: prev.launched_model.or(next.launched_model),
+        aux_models,
+        model_usage,
         usage_reported: match (prev.usage_reported, next.usage_reported) {
             (Some(a), Some(b)) => Some(a.union(b)),
             (a, b) => a.or(b),
@@ -948,7 +1333,7 @@ pub(crate) fn drive_session(
     exec: &TurnExecutionContext,
     limits: SessionLimits,
 ) -> Result<TurnOutcome, ProviderError> {
-    drive_session_restricted(peer, wire, opening, exec, limits, None)
+    drive_session_restricted(peer, wire, opening, exec, limits, None, None)
 }
 
 /// [`drive_session`] with a tool allowlist: approval requests for any tool outside
@@ -960,8 +1345,17 @@ pub(crate) fn drive_session_restricted(
     exec: &TurnExecutionContext,
     limits: SessionLimits,
     allowed_tools: Option<&[String]>,
+    launched_model: Option<&str>,
 ) -> Result<TurnOutcome, ProviderError> {
-    let mut result = drive_inner(&mut peer, wire, opening, exec, limits, allowed_tools);
+    let mut result = drive_inner(
+        &mut peer,
+        wire,
+        opening,
+        exec,
+        limits,
+        allowed_tools,
+        launched_model,
+    );
     let saw_tools = exec.saw_tool_activity();
     match &mut result {
         Ok(o) => {
@@ -977,6 +1371,114 @@ pub(crate) fn drive_session_restricted(
     result
 }
 
+fn enrich_claude_outcome(
+    o: &mut TurnOutcome,
+    streamed_usage: &[crate::driver::ModelTokenUsage],
+    st: &StreamState,
+) {
+    if !streamed_usage.is_empty() {
+        crate::driver::reconcile_model_usage(&mut o.model_usage, streamed_usage);
+    }
+    if !o.model_usage.is_empty() {
+        let mut sum = crate::driver::TokenUsage::default();
+        let mut sum_rep = crate::driver::UsageReported::default();
+        let mut all_have_cost = true;
+        let mut sum_cost: i64 = 0;
+        for entry in &o.model_usage {
+            sum = super::codex::add_usage(sum, entry.usage);
+            if let Some(r) = entry.reported {
+                sum_rep = sum_rep.union(r);
+            }
+            if let Some(c) = entry.reported_cost_micros {
+                sum_cost = sum_cost.saturating_add(c);
+            } else if entry.usage.total() > 0 {
+                all_have_cost = false;
+            }
+        }
+        let has_uncovered_top_usage = o.usage.input_tokens > sum.input_tokens
+            || o.usage.output_tokens > sum.output_tokens
+            || o.usage.cached_input_tokens > sum.cached_input_tokens
+            || o.usage.cache_write_input_tokens > sum.cache_write_input_tokens
+            || o.usage.reasoning_tokens > sum.reasoning_tokens;
+        o.usage.input_tokens = o.usage.input_tokens.max(sum.input_tokens);
+        o.usage.output_tokens = o.usage.output_tokens.max(sum.output_tokens);
+        o.usage.cached_input_tokens = o.usage.cached_input_tokens.max(sum.cached_input_tokens);
+        o.usage.cache_write_input_tokens = o
+            .usage
+            .cache_write_input_tokens
+            .max(sum.cache_write_input_tokens);
+        o.usage_reported = Some(o.usage_reported.unwrap_or_default().union(sum_rep));
+        if o.reported_cost_micros.is_none()
+            && all_have_cost
+            && !has_uncovered_top_usage
+            && o.model_usage
+                .iter()
+                .any(|e| e.reported_cost_micros.is_some())
+        {
+            o.reported_cost_micros = Some(sum_cost);
+            o.reported_cost_is_incremental = true;
+        }
+    }
+    if !st.aux_models.is_empty() {
+        let mut tracker = crate::driver::TurnModelTracker::default();
+        tracker.merge(o.model.as_deref(), &o.aux_models);
+        for m in &st.aux_models {
+            tracker.observe_aux(Some(m.as_str()));
+        }
+        let (primary, aux) = tracker.finish();
+        o.model = primary;
+        o.aux_models = aux;
+    }
+}
+
+fn partial_from_stream_state(
+    st: &mut StreamState,
+    launched_model: Option<&str>,
+) -> Option<TurnOutcome> {
+    let streamed = st.take_per_model_usage();
+    if streamed.is_empty() {
+        return None;
+    }
+    let mut o = TurnOutcome {
+        native_thread_id: st.session_id.clone(),
+        model: st.primary_model.clone().or_else(|| st.init_model.clone()),
+        launched_model: launched_model.map(str::to_owned),
+        ..TurnOutcome::default()
+    };
+    enrich_claude_outcome(&mut o, &streamed, st);
+    (o.usage.total() > 0 || o.reported_cost_micros.is_some() || !o.model_usage.is_empty())
+        .then_some(o)
+}
+
+fn attach_claude_partial(
+    mut err: ProviderError,
+    prev_outcome: Option<Result<TurnOutcome, ProviderError>>,
+    st: &mut StreamState,
+    launched_model: Option<&str>,
+) -> ProviderError {
+    let prev_partial = match prev_outcome {
+        Some(Ok(o)) => Some(o),
+        Some(Err(mut pe)) => pe.partial_outcome.take().map(|b| *b),
+        None => None,
+    };
+    let err_partial = err.partial_outcome.take().map(|b| *b);
+    let stream_partial = partial_from_stream_state(st, launched_model);
+    let mut combined = match (prev_partial, err_partial) {
+        (Some(a), Some(b)) => Some(merge_outcome(a, b)),
+        (a, b) => a.or(b),
+    };
+    combined = match (combined, stream_partial) {
+        (Some(a), Some(b)) => Some(merge_outcome(a, b)),
+        (a, b) => a.or(b),
+    };
+    if let Some(p) = combined {
+        if p.usage.total() > 0 || p.reported_cost_micros.is_some() || !p.model_usage.is_empty() {
+            err = err.with_partial_outcome(p);
+        }
+    }
+    err
+}
+
 fn drive_inner(
     peer: &mut Peer,
     wire: &dyn Wire,
@@ -984,6 +1486,7 @@ fn drive_inner(
     exec: &TurnExecutionContext,
     limits: SessionLimits,
     allowed_tools: Option<&[String]>,
+    launched_model: Option<&str>,
 ) -> Result<TurnOutcome, ProviderError> {
     let started = Instant::now();
     for frame in opening {
@@ -1022,12 +1525,22 @@ fn drive_inner(
         if let Some(at) = interrupted_at {
             if now.duration_since(at) >= limits.cancel_grace {
                 peer.process.kill();
-                return Err(cancelled());
+                return Err(attach_claude_partial(
+                    cancelled(),
+                    outcome.take(),
+                    &mut st,
+                    launched_model,
+                ));
             }
         }
         if exec.working_time(now, started) >= limits.turn_timeout {
             peer.process.kill();
-            return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
+            return Err(attach_claude_partial(
+                ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),
+                outcome.take(),
+                &mut st,
+                launched_model,
+            ));
         }
         if outcome.is_none() && interrupted_at.is_none() && peer.stdin_open() {
             while let Some(text) = exec.try_steer() {
@@ -1072,13 +1585,51 @@ fn drive_inner(
                     }
                 }
                 Inbound::Result(v) => {
-                    let parsed = with_rejection(
-                        claude_result_after(&v, rejection.is_some()),
-                        rejection.as_ref(),
+                    // Drain streamed assistant usage at each result boundary so partial
+                    // `modelUsage` merges with streamed splits and subsequent results never
+                    // double-count earlier messages.
+                    let streamed_usage = st.take_per_model_usage();
+                    let streamed_primary = st.primary_model.as_deref().or(st.init_model.as_deref());
+                    let raw = claude_result_after_with_models(
+                        &v,
+                        rejection.is_some(),
+                        streamed_primary,
+                        launched_model,
                     );
+                    let enriched = match raw {
+                        Ok(mut o) => {
+                            enrich_claude_outcome(&mut o, &streamed_usage, &st);
+                            Ok(o)
+                        }
+                        Err(mut e) => {
+                            if let Some(partial) = e.partial_outcome.as_deref_mut() {
+                                enrich_claude_outcome(partial, &streamed_usage, &st);
+                            } else if !streamed_usage.is_empty() {
+                                let mut p = TurnOutcome {
+                                    native_thread_id: st.session_id.clone(),
+                                    model: streamed_primary.map(str::to_owned),
+                                    launched_model: launched_model.map(str::to_owned),
+                                    ..TurnOutcome::default()
+                                };
+                                enrich_claude_outcome(&mut p, &streamed_usage, &st);
+                                if p.usage.total() > 0
+                                    || p.reported_cost_micros.is_some()
+                                    || !p.model_usage.is_empty()
+                                {
+                                    e = e.with_partial_outcome(p);
+                                }
+                            }
+                            Err(e)
+                        }
+                    };
+                    let parsed = with_rejection(enriched, rejection.as_ref());
                     let used = match &parsed {
                         Ok(o) => Some(o.usage),
-                        Err(_) => v.get("usage").map(claude_usage),
+                        Err(e) => e
+                            .partial_outcome
+                            .as_deref()
+                            .map(|p| p.usage)
+                            .or_else(|| v.get("usage").map(claude_usage)),
                     };
                     if let Some(used) = used {
                         spent = super::codex::add_usage(spent, used);
@@ -1086,8 +1637,34 @@ fn drive_inner(
                     }
                     outcome = Some(match (outcome.take(), parsed) {
                         (Some(Ok(prev)), Ok(next)) => Ok(merge_outcome(prev, next)),
-                        (Some(Err(e)), _) | (_, Err(e)) => Err(e),
-                        (None, Ok(next)) => Ok(next),
+                        (Some(Ok(prev)), Err(mut e)) => {
+                            let combined = match e.partial_outcome.take() {
+                                Some(p) => merge_outcome(prev, *p),
+                                None => prev,
+                            };
+                            Err(e.with_partial_outcome(combined))
+                        }
+                        (Some(Err(mut prev_e)), Ok(next)) => {
+                            let combined = match prev_e.partial_outcome.take() {
+                                Some(p) => merge_outcome(*p, next),
+                                None => next,
+                            };
+                            Err(prev_e.with_partial_outcome(combined))
+                        }
+                        (Some(Err(mut prev_e)), Err(mut next_e)) => {
+                            let combined = match (
+                                prev_e.partial_outcome.take(),
+                                next_e.partial_outcome.take(),
+                            ) {
+                                (Some(a), Some(b)) => Some(merge_outcome(*a, *b)),
+                                (a, b) => a.or(b).map(|b| *b),
+                            };
+                            if let Some(p) = combined {
+                                prev_e = prev_e.with_partial_outcome(p);
+                            }
+                            Err(prev_e)
+                        }
+                        (None, res) => res,
                     });
                     // Ending input lets the harness finish any queued input and exit.
                     peer.close_stdin();
@@ -1097,7 +1674,12 @@ fn drive_inner(
                     // Stop reading: a later frame (a v1 bridge's own `error` after an
                     // incompatible `ready`, or an `approval_request`) must neither replace this
                     // error nor be acted on. Teardown below is bounded by `exit_grace`.
-                    outcome = Some(Err(e));
+                    outcome = Some(Err(attach_claude_partial(
+                        e,
+                        outcome.take(),
+                        &mut st,
+                        launched_model,
+                    )));
                     peer.close_stdin();
                     break 'frames;
                 }
@@ -1111,15 +1693,46 @@ fn drive_inner(
     }
     let stderr = peer.take_stderr();
     if interrupted_at.is_some() {
-        return Err(cancelled());
+        return Err(attach_claude_partial(
+            cancelled(),
+            outcome.take(),
+            &mut st,
+            launched_model,
+        ));
     }
     match (outcome, legacy) {
-        (Some(r), _) => r,
+        (Some(Ok(mut o)), _) => {
+            // Reconcile any pending streamed follow-up messages observed after the last `result`
+            // frame before EOF so follow-up tokens and reported cost are never lost.
+            if let Some(pending) = partial_from_stream_state(&mut st, launched_model) {
+                o = merge_outcome(o, pending);
+                exec.sink.on_event(TurnEvent::UsageUpdated(o.usage));
+            }
+            Ok(o)
+        }
+        (Some(Err(e)), _) => Err(attach_claude_partial(e, None, &mut st, launched_model)),
         (None, Some(v)) => {
-            let r = with_rejection(
-                claude_result_after(&v, rejection.is_some()),
-                rejection.as_ref(),
+            let streamed_usage = st.take_per_model_usage();
+            let streamed_primary = st.primary_model.as_deref().or(st.init_model.as_deref());
+            let raw = claude_result_after_with_models(
+                &v,
+                rejection.is_some(),
+                streamed_primary,
+                launched_model,
             );
+            let enriched = match raw {
+                Ok(mut o) => {
+                    enrich_claude_outcome(&mut o, &streamed_usage, &st);
+                    Ok(o)
+                }
+                Err(mut e) => {
+                    if let Some(partial) = e.partial_outcome.as_deref_mut() {
+                        enrich_claude_outcome(partial, &streamed_usage, &st);
+                    }
+                    Err(e)
+                }
+            };
+            let r = with_rejection(enriched, rejection.as_ref());
             if let Ok(o) = &r {
                 exec.sink.on_event(TurnEvent::UsageUpdated(o.usage));
             }
@@ -1128,13 +1741,18 @@ fn drive_inner(
         (None, None) if !stderr.trim().is_empty() => {
             let mut e = classify_text(&stderr);
             e.outcome_uncertain = e.kind == ErrorKind::Unknown;
-            Err(e)
+            Err(attach_claude_partial(e, None, &mut st, launched_model))
         }
-        (None, None) => Err(ProviderError::new(
-            ErrorKind::Unknown,
-            "the Claude session ended without a result",
-        )
-        .uncertain()),
+        (None, None) => Err(attach_claude_partial(
+            ProviderError::new(
+                ErrorKind::Unknown,
+                "the Claude session ended without a result",
+            )
+            .uncertain(),
+            None,
+            &mut st,
+            launched_model,
+        )),
     }
 }
 
@@ -1381,7 +1999,9 @@ impl ClaudeDriver {
                         args.push(read_only.join(","));
                     }
                     // Only Tamma's per-session MCP config, never project/user MCP servers.
-                    args.push("--strict-mcp-config".into());
+                    if !req.own_mcp_only {
+                        args.push("--strict-mcp-config".into());
+                    }
                     // Keep host permission rules out of restricted turns while retaining CLI login.
                     let sources = if ctx.cwd.is_some()
                         && read_only.len() == tools.len()
@@ -1392,6 +2012,11 @@ impl ClaudeDriver {
                         "--setting-sources="
                     };
                     args.push(sources.into());
+                }
+                if req.own_mcp_only {
+                    // A stage turn: the person's MCP servers and claude.ai connectors are not
+                    // loaded (Claude Code waits for each to connect, up to 30 s, before the turn).
+                    args.push("--strict-mcp-config".into());
                 }
                 if req.allowed_tools.is_some() || shared_folder {
                     // A person's own `defaultMode` (e.g. `bypassPermissions`) must not skip
@@ -1900,6 +2525,7 @@ impl ProviderDriver for ClaudeDriver {
             )),
             _ => None,
         };
+        let launched_model = (!req.model.is_empty()).then_some(req.model.as_str());
         let result = drive_session_restricted(
             peer,
             Self::wire(launch.transport),
@@ -1907,6 +2533,7 @@ impl ProviderDriver for ClaudeDriver {
             exec,
             self.limits,
             req.allowed_tools.as_deref(),
+            launched_model,
         );
         if let Some(guard) = &launcher_guard {
             guard.terminate_active_pgids();

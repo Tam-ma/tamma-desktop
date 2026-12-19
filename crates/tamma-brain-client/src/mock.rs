@@ -48,7 +48,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::device::{access_hash, b64d, now_ms, DpopClaims};
 use crate::protocol::{
-    limits, AwaitHumanDirective, ChildOutcome, ChildRunSummary, Decision, ErrorCode,
+    limits, ActionOutcome, AwaitHumanDirective, ChildOutcome, ChildRunSummary, Decision, ErrorCode,
     EscalationDirective, ExactCall, HumanWaitKind, ModelTier, NextStepRequest, ReceiptStatus,
     RespondRequest, Role, RunSummary, SpawnSubWorkflows, StepDirective, SubWorkflowSpawn,
     WaitOption, DPOP_HEADER, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
@@ -106,6 +106,13 @@ struct RunState {
     scenario_full: bool,
     repeat_turn: bool,
     steps: VecDeque<StepDirective>,
+    /// The installed playbook as the run started (see [`MockBrain::set_playbook`]).
+    playbook: Vec<StepDirective>,
+    /// How the playbook leaves its straight path (see [`MockBrain::set_playbook_routes`]).
+    routes: PlaybookRoutes,
+    /// Backward jumps so far, as the cell counts them (`loop_count`): bounds the repair rounds
+    /// a delivery whose done checks failed gets.
+    loop_count: u32,
     last_verify: Option<StepDirective>,
     last_sync: Option<StepDirective>,
     sync_loops: u8,
@@ -121,6 +128,8 @@ struct RunState {
     child_human: u8,
     /// `coding-child.v1`: the fan-out is one `desktop-coding` child with these labels.
     coding_child: Option<Vec<String>>,
+    /// Run a `review` (`Role::Reviewer`) step after `fan-in` completes before finishing.
+    review_after_fan_in: bool,
     /// The run's terminal decision once it ended (completed, cancelled, or escalated). A
     /// later cancel answers with it.
     ended: Option<Value>,
@@ -151,6 +160,7 @@ struct State {
     request_bodies: Vec<Value>,
     request_paths: Vec<String>,
     playbooks: HashMap<String, VecDeque<StepDirective>>,
+    routes: HashMap<String, PlaybookRoutes>,
     v1_only: bool,
     gh: GhMock,
     /// `desktop-requirements` runs (see [`requirements_next`]).
@@ -160,6 +170,19 @@ struct State {
     /// The policy behind `desktop-debug` and `desktop-coding` (see [`DevPolicy`]).
     dev_policy: Option<Arc<dyn DevPolicy>>,
     dev_runs: HashMap<String, DevRun>,
+    /// Workflows configured to spawn a `desktop-coding` child after `plan` and run `review`
+    /// (`Role::Reviewer`) after `fan-in`.
+    coding_child_workflows: HashSet<String>,
+}
+
+/// How the cell's compiled workflow leaves the playbook's straight path, as far as the mock
+/// follows it (see [`MockBrain::set_playbook_routes`]).
+#[derive(Debug, Clone, Default)]
+struct PlaybookRoutes {
+    /// Each verify stage that sends a failed verification back by `goto`, and where to.
+    on_fail: Vec<(String, String)>,
+    /// The workflow's `limits.max_loops`.
+    max_loops: u32,
 }
 
 /// The GitHub App routes' state (see [`MockBrain::github_ticket`] and friends).
@@ -270,6 +293,35 @@ impl MockBrain {
             .expect("mock state")
             .playbooks
             .insert(id.into(), steps);
+    }
+
+    /// Install where a playbook's verify stages send a failure (`verify` → `repair` in
+    /// `issue-to-pr`, `check` → `fix` in `bugfix-fast`) and its `max_loops`. A delivery whose
+    /// done checks failed is routed by these, as the cell routes it; a playbook without them
+    /// treats that failure as any other failed delivery.
+    pub fn set_playbook_routes(&self, id: &str, on_fail: &[(&str, &str)], max_loops: u32) {
+        let routes = PlaybookRoutes {
+            on_fail: on_fail
+                .iter()
+                .map(|(v, t)| ((*v).to_owned(), (*t).to_owned()))
+                .collect(),
+            max_loops,
+        };
+        self.state
+            .lock()
+            .expect("mock state")
+            .routes
+            .insert(id.into(), routes);
+    }
+
+    /// Mark a workflow id (such as `"issue-to-pr"`) as spawning a `desktop-coding` child after
+    /// its initial `plan` step, then running a `review` (`Role::Reviewer`) step after fan-in.
+    pub fn enable_coding_child_with_review(&self, workflow_id: &str) {
+        self.state
+            .lock()
+            .expect("mock state")
+            .coding_child_workflows
+            .insert(workflow_id.into());
     }
 
     pub fn request_count(&self) -> usize {
@@ -934,6 +986,50 @@ fn directive(
     }
 }
 
+/// Where the cell sends a deliver stage whose done checks failed (tamma-brain #42:
+/// `checks_failed_target` and the `max_loops` bound in `crates/tamma-brain-core/src/engine.rs`):
+/// to where the last verify stage before it sends a failed verification, then through that
+/// verify stage again. `None` when no earlier verify stage routes a failure back: the failure is
+/// then an ordinary failed delivery. Comes with the loops the round costs, as the cell counts
+/// backward jumps: one back from delivery, and one more when the target sits after its verify
+/// stage (a target off the straight path, like `repair`, does), whose pass jumps back to it.
+fn checks_failed_route(
+    marker: &str,
+    r: &RunState,
+    deliver_stage: &str,
+) -> Option<(VecDeque<StepDirective>, u32)> {
+    let end = r
+        .playbook
+        .iter()
+        .position(|s| s.stage_id == deliver_stage)
+        .unwrap_or(r.playbook.len());
+    let (verify_at, target) = r.playbook[..end]
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, s)| {
+            r.routes
+                .on_fail
+                .iter()
+                .find(|(verify, _)| *verify == s.stage_id)
+                .map(|(_, target)| (i, target.clone()))
+        })?;
+    let target_at = r.playbook.iter().position(|s| s.stage_id == target);
+    let first = target_at.map_or_else(
+        || directive(marker, 0, &target, Role::Repairer, vec![]),
+        |i| r.playbook[i].clone(),
+    );
+    let loops = if target_at.is_none_or(|i| i > verify_at) {
+        2
+    } else {
+        1
+    };
+    let steps = std::iter::once(first)
+        .chain(r.playbook[verify_at..].iter().cloned())
+        .collect();
+    Some((steps, loops))
+}
+
 fn mint(st: &mut State, run_id: &str) -> String {
     if let Some(r) = st.runs.get_mut(run_id) {
         if !r.token.is_empty() {
@@ -958,6 +1054,8 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             "client_request_id",
             "protocol_version",
             "run_context",
+            "capabilities",
+            "follow_up_of",
         ]
     };
     if body
@@ -988,7 +1086,8 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
         "await-human-child-expire.v1" => 2,
         _ => 0,
     };
-    let coding_child = (workflow == "coding-child.v1").then(|| {
+    let coding_child_with_review = st.coding_child_workflows.contains(workflow);
+    let coding_child = (workflow == "coding-child.v1" || coding_child_with_review).then(|| {
         body["issue"]["labels"]
             .as_array()
             .into_iter()
@@ -1000,6 +1099,8 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
         || child_human != 0
         || coding_child.is_some();
     let mut steps = st.playbooks.get(workflow).cloned().unwrap_or_default();
+    let playbook: Vec<StepDirective> = steps.iter().cloned().collect();
+    let routes = st.routes.get(workflow).cloned().unwrap_or_default();
     let first = steps.pop_front();
     let last_verify = first.as_ref().filter(|s| s.stage_id == "verify").cloned();
     let last_sync = first.as_ref().filter(|s| s.stage_id == "sync").cloned();
@@ -1013,6 +1114,8 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             phase: 0,
             scenario_full: full,
             steps,
+            playbook,
+            routes,
             repeat_turn: workflow == "repeat-provider.v1",
             last_verify,
             last_sync,
@@ -1024,6 +1127,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             },
             child_human,
             coding_child: coding_child.clone(),
+            review_after_fan_in: coding_child_with_review,
             ..Default::default()
         },
     );
@@ -1119,6 +1223,132 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                            "action_key": key, "action_outcome": out.as_str()});
             r.event(e);
         }
+        // Delivery stages route as the cell routes them: `needs_approval` holds the run for
+        // the person, `denied` takes the stage's fallback (a push or pull request falls back
+        // to the local merge; a denied merge ends the run not delivered).
+        // A failed delivery step escalates to the person, as the cell does once the stage's
+        // retries are spent (`on_exhausted`).
+        if r.protocol_v2 && matches!(req.stage_id.as_str(), "push" | "open_pr" | "merge_local") {
+            let mut failed = req.receipt.status == ReceiptStatus::Failed;
+            // A change that failed its done checks goes back to where its verify stage sends a
+            // failure, then on through verify to delivery again, while the run's loops are
+            // under `max_loops`; after that it asks the person (`done_checks_failed`). With no
+            // such verify stage it is an ordinary failed delivery. As the cell: see
+            // [`checks_failed_route`].
+            let route = (failed
+                && req.receipt.notes.as_deref() == Some("git_action.premerge_failed"))
+            .then(|| checks_failed_route(&ctx.marker, r, &req.stage_id))
+            .flatten();
+            let checks_failed = route.is_some();
+            if let Some((mut again, loops)) = route {
+                // Not modelled: the cell's `loop_count` decrement when the person answers
+                // "retry" to a `loop_budget_exhausted` wait.
+                if r.loop_count < r.routes.max_loops {
+                    r.loop_count += loops;
+                    for (i, d) in again.iter_mut().enumerate() {
+                        d.step_seq = req.step_seq + 1 + i as u32;
+                    }
+                    r.steps = again;
+                    failed = false;
+                }
+            }
+            match req.receipt.action_outcome {
+                _ if checks_failed && failed => {
+                    let wait_id = format!("wait-checks-{}", req.step_seq);
+                    let expires_at_ms = now_ms() + 600_000;
+                    r.waiting = Some((wait_id.clone(), expires_at_ms));
+                    r.event(
+                        json!({"kind": "run.awaiting_human", "stage_id": req.stage_id,
+                                   "wait_id": wait_id}),
+                    );
+                    let token = mint(st, &run_id);
+                    let d = Decision::AwaitHuman(AwaitHumanDirective {
+                        wait_id,
+                        step_seq: req.step_seq + 1,
+                        stage_id: req.stage_id.clone(),
+                        kind: HumanWaitKind::Escalation,
+                        reason_code: Some("done_checks_failed".into()),
+                        question: format!(
+                            "The change still fails Tamma's done checks after the repair rounds this run allows. Allow one more repair round? {}",
+                            ctx.marker
+                        ),
+                        options: vec![
+                            WaitOption {
+                                id: "repair".into(),
+                                label: "Allow one more repair round".into(),
+                            },
+                            WaitOption {
+                                id: "abort".into(),
+                                label: "Cancel request".into(),
+                            },
+                        ],
+                        action_key: None,
+                        expires_at_ms,
+                        questions: Vec::new(),
+                    });
+                    return (
+                        200,
+                        json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
+                    );
+                }
+                _ if failed || req.receipt.action_outcome == Some(ActionOutcome::NeedsApproval) => {
+                    let (kind, reason, question) = if failed {
+                        (
+                            HumanWaitKind::Escalation,
+                            "stage_exhausted",
+                            "This delivery step failed. What now?",
+                        )
+                    } else {
+                        (
+                            HumanWaitKind::ActionApproval,
+                            "action_needs_approval",
+                            "Approve this delivery action?",
+                        )
+                    };
+                    let wait_id = format!("wait-approve-{}", req.step_seq);
+                    let expires_at_ms = now_ms() + 600_000;
+                    r.waiting = Some((wait_id.clone(), expires_at_ms));
+                    r.event(
+                        json!({"kind": "run.awaiting_human", "stage_id": req.stage_id,
+                                   "wait_id": wait_id}),
+                    );
+                    let token = mint(st, &run_id);
+                    let d = Decision::AwaitHuman(AwaitHumanDirective {
+                        wait_id,
+                        step_seq: req.step_seq + 1,
+                        stage_id: req.stage_id.clone(),
+                        kind,
+                        reason_code: Some(reason.into()),
+                        question: format!("{question} {}", ctx.marker),
+                        options: vec![
+                            WaitOption {
+                                id: "approve".into(),
+                                label: "Approve and run it".into(),
+                            },
+                            WaitOption {
+                                id: "reject".into(),
+                                label: "Deny (use the fallback)".into(),
+                            },
+                        ],
+                        action_key: req.receipt.action_key.clone(),
+                        expires_at_ms,
+                        questions: Vec::new(),
+                    });
+                    return (
+                        200,
+                        json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
+                    );
+                }
+                Some(ActionOutcome::Denied) if req.stage_id == "merge_local" => r.steps.clear(),
+                Some(ActionOutcome::Denied) => {
+                    while r.steps.front().is_some_and(|s| s.stage_id != "merge_local") {
+                        r.steps.pop_front();
+                    }
+                }
+                Some(ActionOutcome::Done) if req.stage_id != "push" => r.steps.clear(),
+                _ => {}
+            }
+        }
         if r.human_scenario != 0 && r.protocol_v2 && !r.human_asked && req.stage_id == "plan" {
             r.human_asked = true;
             let expires_at_ms = if r.human_scenario == 2 {
@@ -1164,6 +1394,8 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             r.event(json!({"kind": "run.finished", "outcome": "succeeded"}));
         }
         let d = Decision::Complete(RunSummary {
+            child_deferrals: Vec::new(),
+            deferral: None,
             run_id: run_id.to_owned(),
             parent_run_id: parent,
             steps_executed: 2,
@@ -1190,6 +1422,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             if r.repair_loops < 1 {
                 if let Some(mut verify) = r.last_verify.clone() {
                     r.repair_loops += 1;
+                    r.loop_count += 1;
                     let base_seq = req.step_seq;
                     let repair = directive(
                         &ctx.marker,
@@ -1243,6 +1476,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         (r.last_verify.clone(), r.last_sync.clone())
                     {
                         r.sync_loops += 1;
+                        r.loop_count += 1;
                         let base_seq = req.step_seq;
                         verify.step_seq = base_seq + 1;
                         sync.step_seq = base_seq + 2;
@@ -1471,8 +1705,34 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 return err(400, ErrorCode::BadRequest, "invalid completion proof");
             }
             st.fan_in_verified = true;
+            let review_after = st.runs.get(&run_id).is_some_and(|r| r.review_after_fan_in);
             if let Some(r) = st.runs.get_mut(&run_id) {
                 r.phase = 2;
+            }
+            if review_after {
+                let token = mint(st, &run_id);
+                let d = Decision::Execute(directive(
+                    &ctx.marker,
+                    3,
+                    "review",
+                    Role::Reviewer,
+                    vec![ExactCall::ProviderTurn {
+                        role: Role::Reviewer,
+                        tier: ModelTier::Balanced,
+                        allowed_tools: vec!["read".into()],
+                        max_turns: 2,
+                    }],
+                ));
+                return (
+                    200,
+                    json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
+                );
+            }
+            complete(st, &run_id)
+        }
+        2 if st.runs.get(&run_id).is_some_and(|r| r.review_after_fan_in) => {
+            if let Some(r) = st.runs.get_mut(&run_id) {
+                r.phase = 3;
             }
             complete(st, &run_id)
         }
@@ -1839,6 +2099,8 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
             r.finished = true;
             let token = req_mint(r, &run_id);
             let d = Decision::Complete(RunSummary {
+                child_deferrals: Vec::new(),
+                deferral: None,
                 run_id: run_id.clone(),
                 parent_run_id: None,
                 steps_executed: r.step_seq,
@@ -2076,7 +2338,20 @@ fn dev_wire(ctx: &Ctx, r: &mut DevRun, run_id: &str, d: Value) -> Value {
                 .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or(1);
             let stage = d["stage_id"].as_str().unwrap_or_default();
-            let mut dir = directive(&ctx.marker, seq, stage, Role::Implementer, vec![]);
+            let role = match d["role"].as_str() {
+                Some("planner") => Role::Planner,
+                Some("tester") => Role::Tester,
+                Some("repairer") => Role::Repairer,
+                Some("reviewer") => Role::Reviewer,
+                Some("orchestrator") => Role::Orchestrator,
+                Some("implementer") => Role::Implementer,
+                _ => match stage {
+                    "design" | "red_review" | "self_review" | "verify" => Role::Planner,
+                    "red" => Role::Tester,
+                    _ => Role::Implementer,
+                },
+            };
+            let mut dir = directive(&ctx.marker, seq, stage, role, vec![]);
             dir.compiled_brief = format!(
                 "{}\n(brief {})",
                 d["brief"].as_str().unwrap_or_default(),

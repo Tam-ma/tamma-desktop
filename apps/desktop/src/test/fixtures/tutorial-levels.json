@@ -1915,6 +1915,12 @@
       "locked": false
     },
     {
+      "about": "The orchestrator answers the requirements questions (open product questions about what was asked for; applies only to requirements) on the user's behalf.",
+      "id": "orc.resolve.ambiguity",
+      "level": 101,
+      "locked": false
+    },
+    {
       "about": "Change the orchestrator's own model, provider or budget.",
       "id": "orchestrator.config.change",
       "level": 101,
@@ -2071,5 +2077,5 @@
     "min": 0,
     "never": 101
   },
-  "matrix_version": 2
+  "matrix_version": 3
 }
