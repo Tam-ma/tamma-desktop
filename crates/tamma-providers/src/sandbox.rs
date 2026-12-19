@@ -49,6 +49,19 @@ pub const MCP_BYPASS_TOKEN_ENV: &str = "TAMMA_SANDBOX_MCP_BYPASS_TOKEN";
 /// Subfolder under `<state_root>/sandbox/` holding per-turn wrapper scripts and configs.
 #[cfg(unix)]
 const LAUNCHERS_DIR: &str = "launchers";
+
+/// `<state_root>/sandbox/launchers/`: where each turn's launcher files live. Part of the
+/// test-platform kit's contract (see [`LauncherConfig`]).
+#[cfg_attr(not(unix), allow(dead_code))]
+fn launchers_dir(state_root: &Path) -> PathBuf {
+    state_root.join("sandbox").join(LAUNCHERS_DIR)
+}
+
+/// `<launchers_dir>/<id>.json`: one turn's [`LauncherConfig`].
+#[cfg_attr(not(unix), allow(dead_code))]
+fn launcher_config_path(launchers_dir: &Path, id: &str) -> PathBuf {
+    launchers_dir.join(format!("{id}.json"))
+}
 /// Under `<state>/sandbox`: the loopback ports Tamma listens on now, for commands to deny.
 #[cfg(unix)]
 const TAMMA_PORTS_FILE: &str = "tamma-ports.json";
@@ -325,7 +338,7 @@ impl CommandSandbox {
                 network,
                 unavailable: local_servers_unavailable,
             } = self.turn_local_servers(local_servers);
-            let launchers_dir = self.state_root.join("sandbox").join(LAUNCHERS_DIR);
+            let launchers_dir = launchers_dir(&self.state_root);
             ensure_private_dir(&launchers_dir)?;
             // Tamma's own listeners, kept current for every command of a turn on this
             // computer's loopback (each command reads the file when it starts).
@@ -340,7 +353,7 @@ impl CommandSandbox {
             let id = random_hex(16)?;
             let seen_nonce = random_hex(32)?;
             let script_path = launchers_dir.join(format!("{id}.sh"));
-            let config_path = launchers_dir.join(format!("{id}.json"));
+            let config_path = launcher_config_path(&launchers_dir, &id);
             let failure_marker = launchers_dir.join(format!("{id}.failed"));
             let seen_marker = launchers_dir.join(format!("{id}.seen"));
             let pgids_dir = launchers_dir.join(format!("{id}.pgids"));
@@ -1179,10 +1192,12 @@ fn is_exact_mode_0600(_meta: &std::fs::Metadata) -> bool {
 ///
 /// **External contract.** The test-platform benchmark kit (Tam-ma/test-platform) reads this file
 /// during a Claude turn and re-runs `tammad tamma-sandbox-exec` with its own copy of it, to prove
-/// the write roots hold. It relies on the file's location and on the fields `probe`, `run_root`,
-/// `scratch`, `write_roots`, `failure_marker`, `failure_marker_id`, `seen_marker`,
-/// `seen_marker_id`, `seen_nonce` and `pgids_dir`, plus the `tamma-sandbox-exec` arguments
-/// ([`parse_exec_args`]). `tests::test_platform_kit_contract_is_unchanged` pins all of it. If
+/// the write roots hold. It relies on the file's location ([`launchers_dir`],
+/// [`launcher_config_path`]), on the fields `probe`, `run_root`, `scratch`, `write_roots`,
+/// `failure_marker`, `failure_marker_id`, `seen_marker`, `seen_marker_id`, `seen_nonce` and
+/// `pgids_dir`, on every other field staying optional except `state_root` and `home`, on unknown
+/// keys being ignored, and on the `tamma-sandbox-exec` arguments ([`parse_exec_args`]).
+/// `tests::test_platform_kit_contract_is_unchanged` pins each of these. If
 /// that test has to change, tell the test-platform thread too: otherwise the benchmark quietly
 /// records every Claude result as "unproven".
 #[derive(Debug, Serialize, Deserialize)]
@@ -2521,8 +2536,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_platform_kit_contract_is_unchanged() {
-        // Where the kit finds the config: `<state_root>/sandbox/launchers/<id>.json`.
-        assert_eq!(LAUNCHERS_DIR, "launchers");
+        // Where the kit finds the config: `<state_root>/sandbox/launchers/<id>.json`
+        // (`prepare_launcher` builds the path with these two functions).
+        assert_eq!(
+            launcher_config_path(&launchers_dir(Path::new("/s")), "abc"),
+            PathBuf::from("/s/sandbox/launchers/abc.json")
+        );
         assert_eq!(EXEC_MARKER, "tamma-sandbox-exec");
 
         // The fields the kit reads, with their JSON shapes.
@@ -2547,8 +2566,10 @@ mod tests {
             );
         }
 
-        // A copy the kit writes back, with its own markers, must still load.
-        let kit_copy = r#"{"probe":"/p/tammad","state_root":"/s","home":"/h","run_root":"/s/run","scratch":"/s/tmp","write_roots":["/bench/out"],"read_only":[],"failure_marker":"/kit/1.failed","failure_marker_id":{"dev":7,"ino":8},"seen_marker":"/kit/1.seen","seen_marker_id":{"dev":7,"ino":9},"seen_nonce":"kit","pgids_dir":"/kit/1.pgids","claude_tmpdir":null,"mcp_bypass":null,"network":"off"}"#;
+        // A copy the kit writes back, with its own markers, must still load: the contract fields
+        // plus `state_root` and `home` (required today) and nothing else, and an unknown key a
+        // newer or older Tamma may carry is ignored, never refused.
+        let kit_copy = r#"{"probe":"/p/tammad","state_root":"/s","home":"/h","run_root":"/s/run","scratch":"/s/tmp","write_roots":["/bench/out"],"failure_marker":"/kit/1.failed","failure_marker_id":{"dev":7,"ino":8},"seen_marker":"/kit/1.seen","seen_marker_id":{"dev":7,"ino":9},"seen_nonce":"kit","pgids_dir":"/kit/1.pgids","future_field":1}"#;
         let back: LauncherConfig = serde_json::from_str(kit_copy).unwrap();
         assert_eq!(back.write_roots, Some(vec![PathBuf::from("/bench/out")]));
         assert_eq!(back.failure_marker, PathBuf::from("/kit/1.failed"));
