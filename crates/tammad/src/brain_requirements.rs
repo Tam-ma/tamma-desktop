@@ -8,9 +8,9 @@ use std::future::Future;
 use std::sync::Arc;
 
 use tamma_brain_client::protocol::{
-    ActiveRun as WireActiveRun, ActiveRunsRequest, ActiveWait, AwaitHumanDirective, Decision,
-    DocumentKind, DocumentSummary, ErrorCode, HumanWaitKind, NextStepRequest, NextStepResponse,
-    ReceiptStatus as WireStatus, RequirementsReceipt, RequirementsVerdict,
+    ActiveRun as WireActiveRun, ActiveRunsRequest, ActiveWait, AnsweredBy, AwaitHumanDirective,
+    Decision, DocumentKind, DocumentSummary, ErrorCode, HumanWaitKind, NextStepRequest,
+    NextStepResponse, ReceiptStatus as WireStatus, RequirementsReceipt, RequirementsVerdict,
     RunContext as WireContext, RunOrigin, StepReceipt, WaitQuestion, WaitingFor,
 };
 use tamma_brain_client::requirements::DESKTOP_REQUIREMENTS_WORKFLOW_ID;
@@ -231,6 +231,9 @@ pub(crate) fn wait(a: &AwaitHumanDirective) -> ReqWait {
             .map(|o| WaitChoice::new(&o.id, &o.label))
             .collect(),
         questions: questions(&a.questions),
+        action_key: a.action_key.clone(),
+        assumed: a.assumed == Some(true),
+        assumption_reason: a.assumption_reason.clone(),
         expires_at_ms: (a.expires_at_ms > 0)
             .then(|| i64::try_from(a.expires_at_ms).ok())
             .flatten(),
@@ -250,6 +253,9 @@ fn active_wait(a: &ActiveWait) -> ReqWait {
             .map(|o| WaitChoice::new(&o.id, &o.label))
             .collect(),
         questions: questions(&a.questions),
+        action_key: a.action_key.clone(),
+        assumed: a.assumed == Some(true),
+        assumption_reason: a.assumption_reason.clone(),
         expires_at_ms: a
             .expires_at_ms
             .filter(|v| *v > 0)
@@ -287,6 +293,15 @@ pub(crate) fn decision(d: Decision) -> ReqDecision {
             code: "unsupported_decision".into(),
             message: "Tamma AI asked for sub-workflows in the requirements stage.".into(),
         },
+    }
+}
+
+/// Maps the runtime's local `answered_by` marker onto Brain's wire enum so automated /
+/// orchestrator approvals are recorded as `auto` on the server rather than defaulting to `user`.
+pub(crate) fn wire_answered_by(by: Option<&str>) -> AnsweredBy {
+    match by {
+        Some("orchestrator" | "automation" | "late_answer") => AnsweredBy::Auto,
+        _ => AnsweredBy::User,
     }
 }
 
@@ -371,8 +386,20 @@ impl RequirementsBackend for BrainRequirements {
         }
     }
 
-    fn respond(&self, token: &str, wait_id: &str, choice: &str, _: i64) -> Result<Advance> {
-        match self.block(self.service.requirements_respond(token, wait_id, choice)) {
+    fn respond(
+        &self,
+        run_id: &str,
+        token: &str,
+        wait_id: &str,
+        choice: &str,
+        answered_by: Option<&str>,
+        _: i64,
+    ) -> Result<Advance> {
+        let by = Some(wire_answered_by(answered_by));
+        match self.block(
+            self.service
+                .requirements_respond(run_id, token, wait_id, choice, by),
+        ) {
             Ok(r) => Ok(advance(r)),
             Err(e) if e.code() == Some(ErrorCode::UnknownInstance) => Ok(Advance {
                 token: token.to_owned(),
@@ -510,8 +537,29 @@ mod tests {
             panic!("await")
         };
         assert_eq!(w.kind, "question");
+        assert_eq!(w.action_key, None);
         assert_eq!(w.questions[0].id, "r1q1");
         assert_eq!(w.expires_at_ms, Some(9));
+        let d: Decision = serde_json::from_value(json!({"kind": "await_human", "body": {
+            "wait_id": "w2", "step_seq": 4, "stage_id": "approve", "kind": "plan_decision",
+            "question": "Approve?", "options": [{"id": "approve", "label": "Approve"}],
+            "action_key": "doc.accept.acceptance_criteria",
+            "assumed": true, "assumption_reason": "round_cap",
+            "expires_at_ms": 0}}))
+        .unwrap();
+        let ReqDecision::Await(w) = decision(d) else {
+            panic!("await")
+        };
+        assert_eq!(
+            w.action_key.as_deref(),
+            Some("doc.accept.acceptance_criteria")
+        );
+        assert!(w.assumed);
+        assert_eq!(w.assumption_reason.as_deref(), Some("round_cap"));
+        assert_eq!(wire_answered_by(Some("orchestrator")), AnsweredBy::Auto);
+        assert_eq!(wire_answered_by(Some("late_answer")), AnsweredBy::Auto);
+        assert_eq!(wire_answered_by(Some("person")), AnsweredBy::User);
+        assert_eq!(wire_answered_by(None), AnsweredBy::User);
         let d: Decision = serde_json::from_value(json!({"kind": "complete", "body": {
             "run_id": "run-1", "steps_executed": 5, "receipt_chain_hash": "c",
             "document": {"kind": "other", "sha256": "b", "byte_len": 2}, "assumed": true,

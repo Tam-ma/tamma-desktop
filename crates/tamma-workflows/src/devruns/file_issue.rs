@@ -161,6 +161,9 @@ mod tests {
             question: "q".into(),
             options: ids.iter().map(|i| WaitChoice::new(i, "x")).collect(),
             questions: Vec::new(),
+            action_key: None,
+            assumed: false,
+            assumption_reason: None,
             expires_at_ms: None,
         };
         assert!(is_approval_wait(&wait(

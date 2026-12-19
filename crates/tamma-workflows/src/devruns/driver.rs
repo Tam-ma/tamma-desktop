@@ -498,12 +498,21 @@ fn contain_symlink_target(
             dst_path.display()
         )));
     }
-    let dst_parent = dst_path.parent().unwrap_or(canon_scratch);
+    // Compare canonical paths: the link's folder may be reached through a symlink (on macOS
+    // the temp folder `/var` is `/private/var`), while `canon_scratch` is canonical.
+    let dst_parent = dst_path
+        .parent()
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+        .unwrap_or_else(|| canon_scratch.to_path_buf());
+    let canon_dst = match dst_path.file_name() {
+        Some(name) => dst_parent.join(name),
+        None => dst_path.to_path_buf(),
+    };
     let resolved_in_scratch = lexical_normalize_path(&dst_parent.join(raw_target));
     if resolved_in_scratch.starts_with(canon_scratch) {
         return Ok(raw_target.to_path_buf());
     }
-    if let Ok(rel_from_scratch) = dst_path.strip_prefix(canon_scratch) {
+    if let Ok(rel_from_scratch) = canon_dst.strip_prefix(canon_scratch) {
         let orig_path = canon_root.join(rel_from_scratch);
         let orig_parent = orig_path.parent().unwrap_or(canon_root);
         let resolved_in_root = lexical_normalize_path(&orig_parent.join(raw_target));
@@ -3937,6 +3946,9 @@ impl Workflows {
                     crate::requirements::WaitChoice::new(coding::CHOICE_ABORT, "Stop"),
                 ],
                 questions: Vec::new(),
+                action_key: None,
+                assumed: false,
+                assumption_reason: None,
                 expires_at_ms: None,
             });
             r.updated_at_ms = now_ms;
@@ -3994,6 +4006,9 @@ impl Workflows {
                     crate::requirements::WaitChoice::new(coding::CHOICE_ABORT, "Stop"),
                 ],
                 questions: Vec::new(),
+                action_key: None,
+                assumed: false,
+                assumption_reason: None,
                 expires_at_ms: None,
             });
             r.updated_at_ms = now_ms;
@@ -9432,6 +9447,9 @@ mod tests {
                 WaitChoice::new("/home/dev/shop", "Leak"),
             ],
             questions: vec![],
+            action_key: None,
+            assumed: false,
+            assumption_reason: None,
             expires_at_ms: None,
         }
     }
