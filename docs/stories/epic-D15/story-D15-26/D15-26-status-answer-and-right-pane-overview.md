@@ -24,7 +24,7 @@ An orchestrator previously answered *"the plans are waiting on your answers"* fr
       - When sources disagree, the **live source wins** over docs and PR bodies; the **newest event wins** over older ones.
       - List every stale doc, PR body, or label found.
    4. **`answer`** (`orchestrator`): reply in the main chat with what is **done**, what is **waiting and on whom**, and what **comes next**. Every claim names its source with a full link. Unknown means *"not found in X, Y"*—never a guess.
-   5. **`fix-stale`** (`orchestrator` bookkeeping): update or flag each stale PR body or doc label, or open a follow-up for it.
+   5. **`fix-stale`** (`orchestrator` bookkeeping): update or flag each stale PR body or doc label, or open a follow-up for it. A line of the description of a PR Tamma opened is updated as `forge.pr.edit`, a PR label (when the live label is known) as `forge.pr.label`, each through the normal action gate: under the dial it runs at once, above it the person is asked by the gate's inbox card, and a denied or declined edit is flagged. Docs in the repository, other authors' PR descriptions, and items with no safe edit are flagged only. Each edit records `STATUS.STALE.UPDATED` and each flag `STATUS.STALE.FLAGGED` (with a closed `reason`).
 4. **Computed Done Check (not model-judged):**
    - Every state claim in the answer is backed by a source actually read in this run.
    - Any claim without a read-in-this-run source fails the computed check and loops back to `gather`.
@@ -66,6 +66,7 @@ An orchestrator previously answered *"the plans are waiting on your answers"* fr
 | `status-answer` flow-selection rule | Any status-shaped question routes to `status-answer` across Local, Lite, Full, and SaaS WebSocket chat | Orchestrator answers status directly from memory or stale PR body |
 | Computed claim-source check | Every state claim in `answer` matches a source read in `gather`; unsourced claim triggers retry loop to `gather` | Claim without a read source passes or guesses instead of saying "not found in X, Y" |
 | Reconcile precedence | Live decision board (`decided`) beats stale PR body (`awaiting approval`) and flags PR body for `fix-stale` | Stale PR body or older event overrides newer live source |
+| `fix-stale` edits | A stale PR description line or label is edited at its own level: at once under the dial, through the inbox above it, flagged when denied or declined; a second run changes nothing | An edit that skips the action gate, asks the person directly, is made twice, or rewrites a doc or another author's PR |
 | Right-pane Overview & Diff/PR toggle | Overview is default tab; Diff/PR hidden until Settings toggle enabled; Decisions tab auto-opens on pending cards; live tree + subway map update from events without polling; works without Tamma account | Blank pane on empty state, polling timer, colour-only status indicators, broken RTL/narrow layout, or Diff/PR shown by default |
 | Whole-window visual review | Full-window screenshots verified in light, dark, Arabic RTL, narrow, and wide layouts | Clipped tree/subway map, low contrast, or missing RTL directionality |
 

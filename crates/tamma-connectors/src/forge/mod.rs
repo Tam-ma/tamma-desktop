@@ -231,6 +231,20 @@ pub trait ForgeConnector: Send + Sync + std::fmt::Debug {
     fn checks(&self, api: &Api<'_>, repo: &str, sha: &str) -> Result<Vec<CheckRun>>;
     fn job_log(&self, api: &Api<'_>, repo: &str, job_id: &str) -> Result<String>;
     fn rerun_job(&self, api: &Api<'_>, repo: &str, job_id: &str) -> Result<()>;
+    /// The labels on a pull request.
+    fn pr_labels(&self, _api: &Api<'_>, _repo: &str, _number: u64) -> Result<Vec<String>> {
+        Err(unsupported(self.kind(), "pull request labels"))
+    }
+    /// Sets a pull request's labels to exactly `labels`; returns them as the provider has them.
+    fn set_pr_labels(
+        &self,
+        _api: &Api<'_>,
+        _repo: &str,
+        _number: u64,
+        _labels: &[String],
+    ) -> Result<Vec<String>> {
+        Err(unsupported(self.kind(), "pull request labels"))
+    }
 }
 
 /// The adapter for a forge kind.

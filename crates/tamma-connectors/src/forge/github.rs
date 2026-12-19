@@ -148,6 +148,27 @@ impl ForgeConnector for GitHub {
         )?))
     }
 
+    fn pr_labels(&self, api: &Api<'_>, repo: &str, number: u64) -> Result<Vec<String>> {
+        // A pull request's labels are its issue's.
+        let v = api.json("GET", &format!("/repos/{repo}/issues/{number}"), None)?;
+        Ok(label_names(&v))
+    }
+
+    fn set_pr_labels(
+        &self,
+        api: &Api<'_>,
+        repo: &str,
+        number: u64,
+        labels: &[String],
+    ) -> Result<Vec<String>> {
+        let v = api.json(
+            "PATCH",
+            &format!("/repos/{repo}/issues/{number}"),
+            Some(&json!({"labels": labels})),
+        )?;
+        Ok(label_names(&v))
+    }
+
     fn review(
         &self,
         api: &Api<'_>,
@@ -267,4 +288,14 @@ impl ForgeConnector for GitHub {
         )?;
         Ok(())
     }
+}
+
+/// The label names of a GitHub issue or pull request object.
+fn label_names(v: &Value) -> Vec<String> {
+    v["labels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l["name"].as_str().map(str::to_owned))
+        .collect()
 }

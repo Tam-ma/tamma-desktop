@@ -2819,6 +2819,51 @@ pub struct EffectRequest {
     pub merge_allowed: bool,
 }
 
+/// One small edit to a stale pull request, made by `status-answer`'s fix-stale step after the
+/// edit's action gate allowed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StaleEdit {
+    /// Replace one line of the description (`from`, found exactly once) with `to`.
+    PrBody {
+        repo: String,
+        number: u64,
+        from: String,
+        to: String,
+    },
+    /// Take the label `remove` off the pull request, and put `add` on it when given.
+    PrLabel {
+        repo: String,
+        number: u64,
+        remove: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        add: Option<String>,
+    },
+}
+
+impl StaleEdit {
+    /// The repository (`owner/name`) and pull request number the edit changes.
+    pub fn pull_request(&self) -> (&str, u64) {
+        match self {
+            Self::PrBody { repo, number, .. } | Self::PrLabel { repo, number, .. } => {
+                (repo, *number)
+            }
+        }
+    }
+}
+
+/// A [`StaleEdit`] with what the forge needs to make it once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleEditRequest {
+    /// Stable idempotency key: the same edit in the same run always has the same key.
+    pub effect_key: String,
+    pub project_id: String,
+    pub workflow_id: String,
+    #[serde(default)]
+    pub repo_path: Option<PathBuf>,
+    pub edit: StaleEdit,
+}
+
 /// Remote forge (Git push, pull requests, merges).
 pub trait Forge: Send + Sync + Debug {
     fn skip(&self, _req: &EffectRequest) -> Result<Option<Value>, PortError> {
@@ -2832,6 +2877,13 @@ pub trait Forge: Send + Sync + Debug {
     /// the fetched remote default branch.
     fn lands_remotely(&self, _project_id: &str, _repo: &std::path::Path) -> bool {
         false
+    }
+    /// Makes one stale-item edit, reading the pull request first: `{"changed": false}` when
+    /// it already says what the edit would make it say (an edit is never made twice).
+    fn edit_stale(&self, _req: &StaleEditRequest) -> Result<Value, PortError> {
+        Err(PortError::fatal(
+            "no forge connector here can edit a pull request",
+        ))
     }
 }
 
@@ -2852,11 +2904,18 @@ impl Forge for NoForge {
     }
 }
 
+/// A [`RecordingForge`] pull request: its description and labels.
+type FakePr = (String, Vec<String>);
+
 /// Idempotent in-memory forge that records every effect.
 #[derive(Debug, Default)]
 pub struct RecordingForge {
     done: Mutex<Vec<(EffectRequest, Value)>>,
     remote: std::sync::atomic::AtomicBool,
+    /// Pull requests a stale edit may change.
+    prs: Mutex<std::collections::BTreeMap<(String, u64), FakePr>>,
+    /// Stale edits by effect key, with their results.
+    stale_edits: Mutex<Vec<(StaleEditRequest, Value)>>,
 }
 
 impl RecordingForge {
@@ -2873,6 +2932,27 @@ impl RecordingForge {
     /// Distinct effects performed, in order.
     pub fn performed(&self) -> Vec<(EffectRequest, Value)> {
         lock(&self.done).clone()
+    }
+
+    /// Adds a pull request that stale edits may change.
+    pub fn seed_pr(&self, repo: &str, number: u64, body: &str, labels: &[&str]) {
+        lock(&self.prs).insert(
+            (repo.to_owned(), number),
+            (
+                body.to_owned(),
+                labels.iter().map(|l| (*l).to_owned()).collect(),
+            ),
+        );
+    }
+
+    /// A seeded pull request's description and labels as they are now.
+    pub fn pr(&self, repo: &str, number: u64) -> Option<(String, Vec<String>)> {
+        lock(&self.prs).get(&(repo.to_owned(), number)).cloned()
+    }
+
+    /// Distinct stale edits asked for (one per effect key), in order.
+    pub fn stale_edits(&self) -> Vec<(StaleEditRequest, Value)> {
+        lock(&self.stale_edits).clone()
     }
 }
 
@@ -2902,6 +2982,45 @@ impl Forge for RecordingForge {
 
     fn lands_remotely(&self, _project_id: &str, _repo: &std::path::Path) -> bool {
         self.remote.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn edit_stale(&self, req: &StaleEditRequest) -> Result<Value, PortError> {
+        let mut edits = lock(&self.stale_edits);
+        if let Some((_, v)) = edits.iter().find(|(r, _)| r.effect_key == req.effect_key) {
+            return Ok(v.clone());
+        }
+        let (repo, number) = req.edit.pull_request();
+        let mut prs = lock(&self.prs);
+        let Some((body, labels)) = prs.get_mut(&(repo.to_owned(), number)) else {
+            return Err(PortError::fatal("no such pull request"));
+        };
+        let changed = match &req.edit {
+            StaleEdit::PrBody { from, to, .. } => match body.matches(from.as_str()).count() {
+                0 => false,
+                1 => {
+                    *body = body.replacen(from.as_str(), to, 1);
+                    true
+                }
+                _ => {
+                    return Err(PortError::fatal(
+                        "the line is in the description more than once",
+                    ))
+                }
+            },
+            StaleEdit::PrLabel { remove, add, .. } => {
+                let had = labels.len();
+                labels.retain(|l| l != remove);
+                let mut changed = labels.len() != had;
+                if let Some(add) = add.as_ref().filter(|a| !labels.contains(a)) {
+                    labels.push(add.clone());
+                    changed = true;
+                }
+                changed
+            }
+        };
+        let result = json!({"changed": changed});
+        edits.push((req.clone(), result.clone()));
+        Ok(result)
     }
 }
 

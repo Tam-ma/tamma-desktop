@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use serde_json::{json, Value};
 use tamma_connectors::Connectors;
 use tamma_git::{repo_lock::RepoIdentity, GitError, Landing, RootUpdate, Workspace};
-use tamma_workflows::ports::{EffectRequest, Forge, PortError};
+use tamma_workflows::ports::{EffectRequest, Forge, PortError, StaleEdit, StaleEditRequest};
 
 #[derive(Debug)]
 pub(crate) struct WorkflowForge {
@@ -103,6 +103,49 @@ impl Forge for WorkflowForge {
     fn lands_remotely(&self, project_id: &str, repo: &std::path::Path) -> bool {
         self.github_binding(repo, project_id)
             .is_ok_and(|b| b.is_some())
+    }
+
+    /// One stale-item edit through the project's GitHub connector: only on the project's own
+    /// `origin` repository, with the project-bound account. The connector reads the pull
+    /// request first and writes only when it still needs the change; its receipt for the
+    /// effect key makes a repeated call a replay. Never a push: nothing in the history moves.
+    fn edit_stale(&self, req: &StaleEditRequest) -> Result<Value, PortError> {
+        let repo = req
+            .repo_path
+            .as_ref()
+            .ok_or_else(|| PortError::fatal("missing project folder"))?;
+        let Some((svc, slug, account)) = self.github_binding(repo, &req.project_id)? else {
+            return Err(PortError::fatal(
+                "no GitHub origin with a project-bound GitHub account",
+            ));
+        };
+        let (target, number) = req.edit.pull_request();
+        if !target.eq_ignore_ascii_case(&slug) {
+            return Err(PortError::fatal(
+                "the pull request is not in this project's GitHub repository",
+            ));
+        }
+        let (method, params) = match &req.edit {
+            StaleEdit::PrBody { from, to, .. } => (
+                "forge.pr.edit",
+                json!({"replace": {"from": from, "to": to}}),
+            ),
+            StaleEdit::PrLabel { remove, add, .. } => (
+                "forge.pr.labels",
+                json!({"remove": [remove], "add": add.iter().collect::<Vec<_>>()}),
+            ),
+        };
+        let mut params = params;
+        params["account_id"] = json!(account);
+        params["repo"] = json!(slug);
+        params["number"] = json!(number);
+        params["command_id"] = json!(req.effect_key);
+        // The workflow's action gate allowed this edit (its level, or the person's answer).
+        params["confirmed"] = json!(true);
+        let out = svc
+            .call(method, "workflow", params)
+            .map_err(connector_error)?;
+        Ok(json!({"mode": "github", "changed": out["changed"].as_bool().unwrap_or(true)}))
     }
 
     fn skip(&self, req: &EffectRequest) -> Result<Option<Value>, PortError> {
@@ -653,6 +696,77 @@ mod tests {
             head_oid,
             pr_reads_fail_after_merge,
         }
+    }
+
+    fn stale_edit(edit: StaleEdit, key: &str, repo: &std::path::Path) -> StaleEditRequest {
+        StaleEditRequest {
+            effect_key: key.into(),
+            project_id: "proj-1".into(),
+            workflow_id: "wf-status".into(),
+            repo_path: Some(repo.to_path_buf()),
+            edit,
+        }
+    }
+
+    /// Status-answer's fix-stale edits go through the project's GitHub connector, change only
+    /// the named line or label, and change nothing a second time.
+    #[test]
+    fn stale_edits_change_the_pull_request_once_and_only_in_the_projects_repo() {
+        let fx = setup_pr_mode();
+        fx.fake.gh_set_pr_text(
+            "acme/app",
+            7,
+            "Summary\n- [ ] D15-26: pending\n",
+            &["status: in progress"],
+        );
+        let body = StaleEdit::PrBody {
+            repo: "acme/app".into(),
+            number: 7,
+            from: "- [ ] D15-26: pending".into(),
+            to: "- [x] D15-26: done".into(),
+        };
+        let first = fx
+            .forge
+            .edit_stale(&stale_edit(body.clone(), "wf-status:fix-stale:a", &fx.repo))
+            .unwrap();
+        assert_eq!(first["changed"], true);
+        let again = fx
+            .forge
+            .edit_stale(&stale_edit(body, "wf-status:fix-stale:b", &fx.repo))
+            .unwrap();
+        assert_eq!(again["changed"], false);
+        let label = StaleEdit::PrLabel {
+            repo: "acme/app".into(),
+            number: 7,
+            remove: "status: in progress".into(),
+            add: Some("status: done".into()),
+        };
+        let out = fx
+            .forge
+            .edit_stale(&stale_edit(label, "wf-status:fix-stale:c", &fx.repo))
+            .unwrap();
+        assert_eq!(out["changed"], true);
+        let pr = fx.fake.gh_pr("acme/app", 7).unwrap();
+        assert_eq!(pr.body, "Summary\n- [x] D15-26: done\n");
+        assert_eq!(pr.labels, ["status: done"]);
+
+        // Another repository is never edited, even with the same account.
+        fx.fake
+            .gh_set_pr_text("acme/other", 7, "- [ ] D15-26: pending", &[]);
+        let elsewhere = StaleEdit::PrBody {
+            repo: "acme/other".into(),
+            number: 7,
+            from: "- [ ] D15-26: pending".into(),
+            to: "- [x] D15-26: done".into(),
+        };
+        assert!(fx
+            .forge
+            .edit_stale(&stale_edit(elsewhere, "wf-status:fix-stale:d", &fx.repo))
+            .is_err());
+        assert_eq!(
+            fx.fake.gh_pr("acme/other", 7).unwrap().body,
+            "- [ ] D15-26: pending"
+        );
     }
 
     fn outside_commit(dir: &std::path::Path, msg: &str) {
