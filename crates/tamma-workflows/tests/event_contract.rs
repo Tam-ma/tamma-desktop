@@ -301,8 +301,16 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         provider_instance_id: None,
         output_tokens: 3,
     });
+    // Not status-shaped, so the queued reply (and its tool calls) answers this turn.
     wf.orc_chat(
-        json!({"text": "status?", "project_id": "proj"}),
+        json!({"text": "Tell me about the tools.", "project_id": "proj"}),
+        "local:test",
+    )
+    .unwrap();
+    // A status question goes to the status-answer flow (no model reply consumed): its events
+    // reach the real store below too.
+    wf.orc_chat(
+        json!({"text": "What's waiting on me?", "project_id": "proj"}),
         "local:test",
     )
     .unwrap();
@@ -1075,6 +1083,7 @@ fn every_emitted_event_appends_to_a_real_store() {
                     "SCHEDULE.OCCURRENCE",
                     "SCHEDULE.DEFINITION",
                     "REPO.",
+                    "STATUS.",
                 ]
                 .iter()
                 .any(|p| ty.starts_with(p))
@@ -1102,6 +1111,15 @@ fn every_emitted_event_appends_to_a_real_store() {
                         // (a_secret_named_file_in_the_worktree_stops_the_docs_commit) and the
                         // repo_files unit tests.
                         "WORKFLOW.DOCS.ROLLED_BACK",
+                        // Recorded only when the status-answer done check finds a claim with no
+                        // source and sends the run back to gather; the public API gives no way to
+                        // make a claim unsourced. Produced by the status_answer unit test
+                        // workflow_loops_back_to_gather_on_unsourced_claim_and_flags_stale_docs.
+                        "WORKFLOW.STAGE.RETRIED",
+                        // Recorded only when status-answer finds a stale document to flag; the
+                        // public API gives no way to seed one. Produced by the same status_answer
+                        // unit test.
+                        "STATUS.STALE.FLAGGED",
                     ]
                     .contains(&ty.as_str())
                 {
