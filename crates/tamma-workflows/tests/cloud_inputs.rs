@@ -77,6 +77,7 @@ fn step<'a>(role: &'a str, stage: &'a str, seq: u32) -> CloudStep<'a> {
         stage_id: stage,
         step_seq: seq,
         run_id: "cell-run-1",
+        live_turn_id: None,
         diff: None,
         checks: None,
     }
@@ -110,7 +111,11 @@ fn the_planner_gets_the_request() {
         .cloud_turn_inputs(&row, &step("planner", "plan", 1))
         .unwrap();
     assert!(text.contains("Add a greeting."));
-    has(&kinds_of(&h, "planner")[0], &["request"]);
+    has(&kinds_of(&h, "architect")[0], &["request"]);
+    assert_eq!(
+        h.events_of(tamma_workflows::inputs::EVENT)[0]["brainRole"],
+        "planner"
+    );
 }
 
 #[test]
@@ -156,8 +161,12 @@ fn the_implementer_gets_the_plan_the_test_spec_and_the_review_it_answers() {
         text.contains("the plan") && text.contains("the spec") && text.contains("request_changes")
     );
     has(
-        &kinds_of(&h, "implementer")[0],
+        &kinds_of(&h, "developer")[0],
         &["request", "plan", "test_spec", "review_history"],
+    );
+    assert_eq!(
+        h.events_of(tamma_workflows::inputs::EVENT)[0]["brainRole"],
+        "implementer"
     );
 }
 
@@ -170,7 +179,7 @@ fn an_implementer_after_its_own_change_does_not_answer_an_older_review() {
         .unwrap();
     wf.cloud_turn_inputs(&row, &step("implementer", "build", 3))
         .unwrap();
-    assert!(!kinds_of(&h, "implementer")[0]
+    assert!(!kinds_of(&h, "developer")[0]
         .iter()
         .any(|k| k == "review_history"));
 }
@@ -186,8 +195,12 @@ fn the_repairer_gets_the_change_and_the_check_output() {
     let text = wf.cloud_turn_inputs(&row, &s).unwrap();
     assert!(text.contains("+fn x() {}") && text.contains("test x ... FAILED"));
     has(
-        &kinds_of(&h, "repairer")[0],
+        &kinds_of(&h, "developer")[0],
         &["request", "plan", "diff", "checks"],
+    );
+    assert_eq!(
+        h.events_of(tamma_workflows::inputs::EVENT)[0]["brainRole"],
+        "repairer"
     );
 }
 
@@ -247,7 +260,33 @@ fn cloud_steps_get_local_supplied_context_and_read_updates_after_cloud_start() {
         .cloud_turn_inputs(&row, &step("planner", "plan", 2))
         .unwrap();
     assert!(updated.contains("Updated context on this computer."));
-    for kinds in kinds_of(&h, "planner") {
+    for kinds in kinds_of(&h, "architect") {
         has(&kinds, &["request", "supplied_context"]);
     }
+}
+
+#[test]
+fn cloud_input_events_record_actual_stage_id_separately_from_policy_key_and_role() {
+    let (h, wf, row) = cycle();
+    wf.cloud_turn_inputs(&row, &step("planner", "plan", 1))
+        .unwrap();
+    wf.cloud_turn_inputs(&row, &step("reviewer", "review", 2))
+        .unwrap();
+
+    let events = h.events_of(tamma_workflows::inputs::EVENT);
+    let plan = events
+        .iter()
+        .find(|e| e["stage_id"] == "plan")
+        .unwrap_or_else(|| panic!("expected stage_id == \"plan\": {events:#?}"));
+    assert_eq!(plan["stage_key"], "planner", "{plan}");
+    assert_eq!(plan["role"], "architect", "{plan}");
+    assert_eq!(plan["brainRole"], "planner", "{plan}");
+
+    let review = events
+        .iter()
+        .find(|e| e["stage_id"] == "review")
+        .unwrap_or_else(|| panic!("expected stage_id == \"review\": {events:#?}"));
+    assert_eq!(review["stage_key"], "reviewer", "{review}");
+    assert_eq!(review["role"], "reviewer", "{review}");
+    assert_eq!(review["brainRole"], "reviewer", "{review}");
 }

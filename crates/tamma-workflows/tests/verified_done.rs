@@ -282,7 +282,32 @@ fn held(h: &Harness, wf: &Workflows, s: &Value, checks: &[&str], suffix: &str) -
         assert!(failed.iter().any(|f| f == c), "{c} should fail: {failed:?}");
     }
     let message = s["escalation"]["message"].as_str().unwrap().to_owned();
-    assert_eq!(message, format!("Not done: {}{suffix}", failed.join(", ")));
+    let expected_subject = if failed.len() == 1 && failed[0] == "ask_completed" {
+        let missing: Vec<String> = s["completion_check"]["missing_items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| tamma_core::redact::sanitize(t, 140))
+            .collect();
+        if missing.is_empty() {
+            failed.join(", ")
+        } else if missing.len() <= 2 {
+            missing.join("; ")
+        } else {
+            format!(
+                "{}; {} (+{} more)",
+                missing[0],
+                missing[1],
+                missing.len() - 2
+            )
+        }
+    } else {
+        failed.join(", ")
+    };
+    assert_eq!(message, format!("Not done: {expected_subject}{suffix}"));
     let id = id_of(s);
     let events = h.events_of("WORKFLOW.RUN.NOT_DONE");
     let last = events
@@ -1793,7 +1818,8 @@ fn an_unreadable_reply_before_merge_does_not_hold_the_merge() {
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
     h.runner.outcomes(&[false, true, true, true]);
     let s = start(&h, &wf, &repo, Start::default());
-    // The check after merge still reads the asked items; this one only adds an early look.
+    // The check after merge still reads the asked items; plain non-JSON prose before merge
+    // falls back without holding the merge (whereas malformed JSON assessments fail closed).
     all_done(&s);
     assert_eq!(
         chat.premerge_turns
@@ -2693,4 +2719,1954 @@ fn the_check_after_merge_reads_again_when_the_read_before_merge_left_out_plan_ta
     let s = start(&h, &wf, &repo, Start::default());
     all_done(&s);
     assert_eq!(chat.completion.load(Ordering::SeqCst), 1, "{s}");
+}
+
+#[derive(Debug, Clone, Copy)]
+enum JudgeBehavior {
+    Approve,
+    ApproveWithLocalActions,
+    ApproveMissingLocalActions,
+    ApproveWithToolCall,
+    Reject,
+    Error,
+    Malformed,
+    Empty,
+    Raw(&'static str),
+}
+
+#[derive(Debug)]
+struct CustomAskChat {
+    items: Vec<Value>,
+    judge: JudgeBehavior,
+    ask_sessions: std::sync::Mutex<Vec<Option<String>>>,
+    judge_calls: std::sync::Mutex<Vec<(Option<String>, Value)>>,
+}
+
+impl CustomAskChat {
+    fn new(items: Vec<Value>, judge: JudgeBehavior) -> Self {
+        Self {
+            items,
+            judge,
+            ask_sessions: std::sync::Mutex::new(Vec::new()),
+            judge_calls: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn judge_calls(&self) -> Vec<(Option<String>, Value)> {
+        self.judge_calls.lock().unwrap().clone()
+    }
+
+    fn ask_sessions(&self) -> Vec<Option<String>> {
+        self.ask_sessions.lock().unwrap().clone()
+    }
+}
+
+impl ChatModel for CustomAskChat {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        if let Some((_, raw)) = req
+            .prompt
+            .starts_with("Independent outside-verification check.")
+            .then(|| req.prompt.split_once("Data:\n"))
+            .flatten()
+        {
+            let data: Value = serde_json::from_str(raw).unwrap();
+            self.judge_calls
+                .lock()
+                .unwrap()
+                .push((req.workflow_id.clone(), data));
+            let (text, tool_calls) = match self.judge {
+                JudgeBehavior::Approve => (
+                    json!({
+                        "outside_only": true,
+                        "local_actions": [],
+                        "reason": "External dependency unreachable here"
+                    })
+                    .to_string(),
+                    vec![],
+                ),
+                JudgeBehavior::ApproveWithLocalActions => (
+                    json!({
+                        "outside_only": true,
+                        "local_actions": ["rerun the unit tests"],
+                        "reason": "Google Calendar is not installed here"
+                    })
+                    .to_string(),
+                    vec![],
+                ),
+                JudgeBehavior::ApproveMissingLocalActions => (
+                    json!({
+                        "outside_only": true,
+                        "reason": "External dependency unreachable here"
+                    })
+                    .to_string(),
+                    vec![],
+                ),
+                JudgeBehavior::ApproveWithToolCall => (
+                    json!({
+                        "outside_only": true,
+                        "local_actions": [],
+                        "reason": "External dependency unreachable here"
+                    })
+                    .to_string(),
+                    vec![tamma_workflows::ports::ToolCall {
+                        tool: "read".into(),
+                        args: json!({"path": "README.md"}),
+                    }],
+                ),
+                JudgeBehavior::Reject => (
+                    json!({
+                        "outside_only": false,
+                        "local_actions": ["local behavior or check"],
+                        "reason": "Local check or mismatched limitation"
+                    })
+                    .to_string(),
+                    vec![],
+                ),
+                JudgeBehavior::Error => {
+                    return Err(PortError::fatal("judge model unavailable"));
+                }
+                JudgeBehavior::Malformed => ("not valid json".to_owned(), vec![]),
+                JudgeBehavior::Empty => (String::new(), vec![]),
+                JudgeBehavior::Raw(raw) => ((*raw).to_owned(), vec![]),
+            };
+            return Ok(ChatReply {
+                models: Default::default(),
+                text,
+                tool_calls,
+                provider_instance_id: Some("tamma-judge".into()),
+                output_tokens: 8,
+            });
+        }
+
+        let (_, raw) = req.prompt.split_once("Evidence:\n").unwrap();
+        let ev: Value = serde_json::from_str(raw).unwrap();
+        self.ask_sessions
+            .lock()
+            .unwrap()
+            .push(req.workflow_id.clone());
+        let groups: Vec<Value> = ev["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                if i == 0 {
+                    json!(self.items)
+                } else {
+                    json!([{"text": "Addressed", "done": true}])
+                }
+            })
+            .collect();
+        let tasks: Vec<bool> = ev["plan_tasks"]
+            .as_array()
+            .map(|a| vec![true; a.len()])
+            .unwrap_or_default();
+        Ok(ChatReply {
+            models: Default::default(),
+            text: json!({
+                "landing_goal": "local_merge",
+                "sources": groups,
+                "tasks": tasks,
+            })
+            .to_string(),
+            tool_calls: vec![],
+            provider_instance_id: Some("tamma-chat".into()),
+            output_tokens: 16,
+        })
+    }
+}
+
+fn done_with_outside_checks(s: &Value) {
+    assert_eq!(s["status"], "completed", "{s}");
+    assert_eq!(
+        s["completion_check"]["verdict"], "done_with_outside_checks",
+        "run with outside checks must use distinct outcome done_with_outside_checks, never plain all_done: {s}"
+    );
+    assert_eq!(s["completion_check"]["missing_items"], json!([]), "{s}");
+    assert!(s["completion_check"].get("next_step").is_none(), "{s}");
+}
+
+#[test]
+fn outside_client_item_cannot_check_here_does_not_block_and_uses_distinct_outcome() {
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(CustomAskChat::new(
+        vec![
+            json!({"text": "Publish moved meeting with original UID and higher SEQUENCE", "done": true}),
+            json!({
+                "text": "Verify that subscribed calendars retain notes and reminders after refresh",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "subscribed calendars",
+                "limitation": "not_installed",
+                "reason": "Requires a real third-party calendar app"
+            }),
+            json!({
+                "text": "Verify an in-place refresh in a subscribed calendar",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "subscribed calendar",
+                "limitation": "not_installed",
+                "reason": "Requires a real third-party calendar app"
+            }),
+        ],
+        JudgeBehavior::Approve,
+    ));
+    let wf = open_with_chat(&h, chat.clone());
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[("src/lib.rs", "pub fn publish_feed_entry() {}\n")],
+    );
+    h.runner.outcomes(&[false, true, true, true, true]);
+
+    let s = start(&h, &wf, &repo, Start::default());
+    done_with_outside_checks(&s);
+    assert_eq!(check(&s, "ask_completed")["ok"], true, "{s}");
+    assert_eq!(s["outputs"]["premerge_check"]["passed"], true, "{s}");
+    assert!(
+        s["outputs"]["premerge_check"]["guard_version"]
+            .as_u64()
+            .is_some_and(|v| v >= 13),
+        "passing premerge_check must persist bumped guard_version: {s}"
+    );
+    assert_eq!(
+        s["completion_check"]["cannot_check_here"],
+        json!([
+            {
+                "text": "Verify that subscribed calendars retain notes and reminders after refresh",
+                "dependency": "subscribed calendars",
+                "limitation": "not_installed",
+                "reason": "Requires a real third-party calendar app"
+            },
+            {
+                "text": "Verify an in-place refresh in a subscribed calendar",
+                "dependency": "subscribed calendar",
+                "limitation": "not_installed",
+                "reason": "Requires a real third-party calendar app"
+            }
+        ]),
+        "{s}"
+    );
+    let summary = s["completion_check"]["summary"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        summary
+            .contains("Verify that subscribed calendars retain notes and reminders after refresh")
+            && summary.contains("subscribed calendars")
+            && summary.contains("Requires a real third-party calendar app")
+            && summary.contains("Verify an in-place refresh in a subscribed calendar"),
+        "final message must list each outside item, its dependency, and why: {summary}"
+    );
+    assert!(
+        !h.event_types().iter().any(|t| t == "WORKFLOW.RUN.NOT_DONE"),
+        "outside-client items must not open a Not done escalation"
+    );
+    // Independent judge ran once per outside item in a separate session from the ask check.
+    let ask_sessions = chat.ask_sessions();
+    let judge_calls = chat.judge_calls();
+    assert_eq!(
+        judge_calls.len(),
+        2,
+        "one independent judge call per outside item"
+    );
+    for (judge_wf_id, data) in &judge_calls {
+        assert!(
+            !ask_sessions.contains(judge_wf_id),
+            "judge must run in a separate session from ask check: judge={judge_wf_id:?}, ask={ask_sessions:?}"
+        );
+        assert!(data["item"].is_string(), "{data}");
+        assert!(data["dependency"].is_string(), "{data}");
+        assert!(data["limitation"].is_string(), "{data}");
+        assert!(data["reason"].is_string(), "{data}");
+        let diff_summary = data["change_diff_summary"]
+            .as_str()
+            .expect("change_diff_summary string");
+        assert!(
+            diff_summary.contains("Changed symbols:")
+                && diff_summary.contains("- publish_feed_entry"),
+            "judge diff summary must include declared symbols: {diff_summary}"
+        );
+    }
+}
+
+fn assert_outside_only_probes_allowed(probes: &[Value]) {
+    for probe in probes {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(
+            vec![
+                json!({"text": "Implement core local behavior", "done": true}),
+                probe.clone(),
+            ],
+            JudgeBehavior::Approve,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        done_with_outside_checks(&s);
+        assert_eq!(
+            check(&s, "ask_completed")["ok"],
+            true,
+            "probe={probe} s={s}"
+        );
+        assert_eq!(
+            s["completion_check"]["cannot_check_here"][0]["text"], probe["text"],
+            "probe={probe} s={s}"
+        );
+        assert_eq!(
+            s["completion_check"]["cannot_check_here"][0]["dependency"], probe["dependency"],
+            "probe={probe} s={s}"
+        );
+        assert_eq!(
+            s["completion_check"]["cannot_check_here"][0]["reason"], probe["reason"],
+            "probe={probe} s={s}"
+        );
+        assert_eq!(
+            chat.judge_calls().len(),
+            1,
+            "independent judge must be called once for probe={probe}"
+        );
+    }
+}
+
+#[test]
+fn full_workflow_allows_all_outside_only_cannot_check_here_probes() {
+    assert_outside_only_probes_allowed(&[
+        // Unlisted services (PayPal, Discord) and reason containing "local environment" must pass!
+        json!({
+            "text": "Verify PayPal checkout completes",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "PayPal",
+            "limitation": "no_account_or_credentials",
+            "reason": "PayPal credentials are missing from the local environment"
+        }),
+        json!({
+            "text": "Verify Discord webhook notifications arrive",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Discord",
+            "limitation": "no_network_access",
+            "reason": "Discord is unreachable from the local environment"
+        }),
+        json!({
+            "text": "Verify third-party OAuth login",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "third-party OAuth",
+            "limitation": "no_account_or_credentials",
+            "reason": "No test account is available for the third-party OAuth provider"
+        }),
+        json!({
+            "text": "Test on a real iPhone",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "real iPhone",
+            "limitation": "no_physical_device",
+            "reason": "No physical device is attached"
+        }),
+        json!({
+            "text": "Verify that notes render in Apple Calendar",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Apple Calendar",
+            "limitation": "not_installed",
+            "reason": "Apple Calendar is not installed here"
+        }),
+        json!({
+            "text": "Check in production",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "production",
+            "limitation": "production_only",
+            "reason": "Requires access to production"
+        }),
+        json!({
+            "text": "Verify that Slack delivers the message and shows the preview",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Slack",
+            "limitation": "no_account_or_credentials",
+            "reason": "No Slack workspace credentials are available here"
+        }),
+        json!({
+            "text": "Send and edit messages in Slack",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Slack",
+            "limitation": "no_account_or_credentials",
+            "reason": "No Slack workspace credentials are available here"
+        }),
+    ]);
+}
+
+#[test]
+fn full_workflow_allows_outside_service_mutation_cannot_check_here_probes() {
+    assert_outside_only_probes_allowed(&[
+        json!({
+            "text": "Edit and send messages in Slack",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Slack",
+            "limitation": "no_account_or_credentials",
+            "reason": "No Slack workspace credentials are available here"
+        }),
+        json!({
+            "text": "Verify Écoles",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "École",
+            "limitation": "no_account_or_credentials",
+            "reason": "École portal credentials are unavailable here"
+        }),
+        json!({
+            "text": "Verify that Slack users can send and edit messages in Slack",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Slack",
+            "limitation": "no_account_or_credentials",
+            "reason": "No Slack workspace credentials are available here"
+        }),
+        json!({
+            "text": "Verify that Slack users can create and delete channels in Slack",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Slack",
+            "limitation": "no_account_or_credentials",
+            "reason": "No Slack workspace credentials are available here"
+        }),
+        json!({
+            "text": "Verify that Google Calendar can add and remove attendees on an invite",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Google Calendar",
+            "limitation": "not_installed",
+            "reason": "Google Calendar is not installed here"
+        }),
+        json!({
+            "text": "Verify that GitHub users can write and update issue comments on GitHub",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "GitHub",
+            "limitation": "no_account_or_credentials",
+            "reason": "No GitHub test account credentials are available here"
+        }),
+        json!({
+            "text": "Verify that Google Drive users can upload and rename files in Google Drive",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Google Drive",
+            "limitation": "no_account_or_credentials",
+            "reason": "No Google Drive account credentials are available here"
+        }),
+        json!({
+            "text": "Verify that Apple Calendar users can move and delete recurring events in Apple Calendar",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Apple Calendar",
+            "limitation": "not_installed",
+            "reason": "Apple Calendar is not installed here"
+        }),
+    ]);
+}
+
+fn assert_judge_blocks_cases(cases: &[(Value, JudgeBehavior)]) {
+    for (probe, behavior) in cases {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(vec![probe.clone()], *behavior));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert!(
+            !chat.judge_calls().is_empty(),
+            "independent judge must have been consulted for probe={probe}"
+        );
+        assert_eq!(
+            s["completion_check"]["missing_items"],
+            json!([probe["text"]]),
+            "judge={behavior:?} must fail closed for probe={probe} s={s}"
+        );
+        assert!(
+            s["completion_check"].get("cannot_check_here").is_none(),
+            "refused probe must not appear in cannot_check_here: {s}"
+        );
+    }
+}
+
+#[test]
+fn independent_judge_rejects_local_behavior_mismatches_and_fails_closed_on_errors() {
+    // 1. Run with NO cannot_check_here items must skip the independent judge completely.
+    {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(
+            vec![json!({"text": "Implement core local behavior", "done": true})],
+            JudgeBehavior::Error,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        all_done(&s);
+        assert!(
+            chat.judge_calls().is_empty(),
+            "judge must be skipped when there are no cannot_check_here items"
+        );
+    }
+
+    // 2. Items that survive cheap pre-filters (e.g. local UI/offline behavior or mismatched
+    //    limitation/reason) MUST be blocked when the independent judge returns outside_only=false.
+    assert_judge_blocks_cases(&[
+        (
+            json!({
+                "text": "Verify the Google Calendar option is hidden when offline",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            JudgeBehavior::Reject,
+        ),
+        (
+            json!({
+                "text": "Verify the Google Calendar label reads Connect on the preferences page",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            JudgeBehavior::Reject,
+        ),
+        (
+            json!({
+                "text": "Verify Stripe accepts payments",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Stripe",
+                "limitation": "no_physical_device",
+                "reason": "No physical device is attached"
+            }),
+            JudgeBehavior::Reject,
+        ),
+        (
+            json!({
+                "text": "Verify that Google Calendar opens",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "PayPal is unavailable"
+            }),
+            JudgeBehavior::Reject,
+        ),
+        (
+            json!({
+                "text": "Verify that Google Calendar opens",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Works fine here"
+            }),
+            JudgeBehavior::Reject,
+        ),
+    ]);
+}
+
+#[test]
+fn independent_judge_rejects_mixed_local_action_probes() {
+    // Mixed items with joined local actions or local checks reach the independent reviewer
+    // model (no brittle word-list pre-filter) and are refused when the reviewer rejects them.
+    assert_judge_blocks_cases(&[
+        (
+            json!({
+                "text": "Verify Google Calendar and also rerun the unit tests",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            JudgeBehavior::Reject,
+        ),
+        (
+            json!({
+                "text": "Verify Google Calendar and also run the unit tests",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            JudgeBehavior::Reject,
+        ),
+        (
+            json!({
+                "text": "Verify Google Calendar and locally check the label",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            JudgeBehavior::Reject,
+        ),
+        (
+            json!({
+                "text": "Verify Google Calendar sync and correct the spelling in preferences",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            JudgeBehavior::Reject,
+        ),
+        (
+            json!({
+                "text": "Verify the Google Calendar import, then fix the local parser",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            JudgeBehavior::Reject,
+        ),
+        (
+            json!({
+                "text": "update the Google Calendar export code",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            JudgeBehavior::Reject,
+        ),
+    ]);
+}
+
+#[test]
+fn independent_judge_fails_closed_on_errors_and_malformed_shapes() {
+    let paypal_probe = || {
+        json!({
+            "text": "Verify PayPal checkout completes",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "PayPal",
+            "limitation": "no_account_or_credentials",
+            "reason": "PayPal credentials are missing"
+        })
+    };
+    assert_judge_blocks_cases(&[
+        (paypal_probe(), JudgeBehavior::Error),
+        (paypal_probe(), JudgeBehavior::Malformed),
+        (paypal_probe(), JudgeBehavior::Empty),
+        (
+            paypal_probe(),
+            JudgeBehavior::Raw(r#"[{"outside_only":true}]"#),
+        ),
+        (
+            paypal_probe(),
+            JudgeBehavior::Raw(
+                r#"I cannot approve this. Example: {"outside_only":true,"reason":"external"}"#,
+            ),
+        ),
+        (
+            paypal_probe(),
+            JudgeBehavior::Raw(r#"{"outside_only":true,"reason":false}"#),
+        ),
+        (
+            paypal_probe(),
+            JudgeBehavior::Raw(r#"{"outside_only":true}"#),
+        ),
+    ]);
+}
+
+#[test]
+fn independent_judge_fails_closed_on_strict_schema_and_tool_calls() {
+    let paypal_probe = || {
+        json!({
+            "text": "Verify PayPal checkout completes",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "PayPal",
+            "limitation": "no_account_or_credentials",
+            "reason": "PayPal credentials are missing"
+        })
+    };
+    assert_judge_blocks_cases(&[
+        (
+            paypal_probe(),
+            JudgeBehavior::Raw(r#"{"outside_only":true,"reason":"   "}"#),
+        ),
+        (
+            paypal_probe(),
+            JudgeBehavior::Raw(
+                r#"{"outside_only":false,"outside_only":true,"local_actions":[],"reason":"unavailable"}"#,
+            ),
+        ),
+        (
+            paypal_probe(),
+            JudgeBehavior::Raw(
+                r#"{"outside_only":true,"local_actions":[],"reason":"unavailable","extra":1}"#,
+            ),
+        ),
+        (paypal_probe(), JudgeBehavior::ApproveMissingLocalActions),
+        (paypal_probe(), JudgeBehavior::ApproveWithToolCall),
+    ]);
+}
+
+fn assert_prefilter_refuses_probes_without_judge(files: &[(&str, &str)], probes: &[Value]) {
+    for probe in probes {
+        let (h, repo) = Harness::new().with_git();
+        // Approve in judge to prove the deterministic pre-filter blocks these BEFORE the judge!
+        let chat = Arc::new(CustomAskChat::new(
+            vec![probe.clone()],
+            JudgeBehavior::Approve,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer.on(ImplementPhase::Green, files);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        let task = not_done(&h, &wf, &s, &["ask_completed"]);
+        assert!(
+            chat.judge_calls().is_empty(),
+            "deterministic pre-filter should reject probe without calling judge: probe={probe}"
+        );
+        assert_eq!(
+            s["completion_check"]["missing_items"],
+            json!([probe["text"]]),
+            "pre-filter must reject probe={probe} s={s}"
+        );
+        assert!(
+            s["completion_check"].get("cannot_check_here").is_none(),
+            "refused probe must not appear in cannot_check_here: probe={probe} s={s}"
+        );
+        assert!(
+            s["outputs"]["done_evidence"].get("ask_read").is_none(),
+            "refused premerge read must not be cached for reuse: probe={probe} s={s}"
+        );
+        // The Not done escalation title must name the missing item, never `ask_completed`.
+        let expected_title = format!("Not done: {}", probe["text"].as_str().unwrap());
+        assert_eq!(
+            task["title"], expected_title,
+            "Not done title must name the item instead of ask_completed: {task}"
+        );
+    }
+}
+
+#[test]
+fn full_workflow_prefilter_refuses_changeset_service_stem_multi_sentence_and_second_actions() {
+    assert_prefilter_refuses_probes_without_judge(
+        &[(
+            "src/stripe.rs",
+            "pub fn charge(amount: i64) -> bool { amount > 0 }\n",
+        )],
+        &[
+            json!({
+                "text": "Verify that stripe rejects negative amounts before sending a request",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "stripe",
+                "limitation": "no_account_or_credentials",
+                "reason": "No Stripe credentials configured"
+            }),
+            json!({
+                "text": "Verify Google Calendar sync. Fix the typo in preferences.",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            json!({
+                "text": "Test against Google Calendar",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is unavailable but a local mock exists"
+            }),
+            json!({
+                "text": "Fix pageCount.",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "production",
+                "limitation": "production_only",
+                "reason": "I didn't implement this."
+            }),
+        ],
+    );
+    // Symbol added in an unrelated file (`src/payments.rs` defining `pub fn charge(...)`) must
+    // still trigger the change-set symbol pre-filter even when the file stem is not `stripe`.
+    assert_prefilter_refuses_probes_without_judge(
+        &[(
+            "src/payments.rs",
+            "pub fn charge(amount: i64) -> bool { amount > 0 }\n",
+        )],
+        &[json!({
+            "text": "Verify that charge rejects negative amounts before contacting Stripe",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Stripe",
+            "limitation": "no_account_or_credentials",
+            "reason": "No Stripe credentials configured"
+        })],
+    );
+}
+
+#[test]
+fn full_workflow_prefilter_refuses_arabic_mixed_language_and_names_item_in_not_done_title() {
+    assert_prefilter_refuses_probes_without_judge(
+        &[("src/lib.rs", "pub fn ok() {}\n")],
+        &[
+            json!({
+                "text": "تحقق من تقويم جوجل",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            json!({
+                "text": "Verify Google Calendar ثم أصلح الخطأ",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            }),
+            json!({
+                "text": "Verify that notes render in Apple Calendar",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Apple Calendar",
+                "limitation": "out_of_time",
+                "reason": "Apple Calendar is not installed here"
+            }),
+            json!({
+                "text": "Test against Google Calendar",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "I need more time to test Google Calendar"
+            }),
+        ],
+    );
+}
+
+#[test]
+fn stale_cached_premerge_check_from_old_guard_version_is_rechecked_before_push_pr_and_merge() {
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(CustomAskChat::new(
+        vec![json!({
+            "text": "update the Google Calendar export code",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Google Calendar",
+            "limitation": "not_installed",
+            "reason": "Google Calendar is not installed here"
+        })],
+        JudgeBehavior::Reject,
+    ));
+    let wf = open_with_chat(&h, chat);
+    // Low dial pauses before each stage so we can stop right after `implement` and before `push`.
+    wf.governance_dial_set(json!({"value": 25}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true, true, true, true]);
+
+    let mut s = start(&h, &wf, &repo, Start::default());
+    let id = id_of(&s);
+    for _ in 0..10 {
+        if s["outputs"]["implement"]["head"].is_string() {
+            break;
+        }
+        let task = common::pending_task(&wf, &id);
+        common::respond(&wf, &task, "accept", json!({}));
+        s = status(&wf, &id);
+    }
+    assert_eq!(s["status"], "waiting", "{s}");
+    assert!(
+        s["outputs"].get("push").is_none(),
+        "test must pause before push runs: {s}"
+    );
+    let head = s["outputs"]["implement"]["head"]
+        .as_str()
+        .expect("implement head")
+        .to_owned();
+    let base_oid = s["outputs"]["implement"]["base_oid"]
+        .as_str()
+        .expect("implement base_oid")
+        .to_owned();
+
+    // Inject a cached passing premerge_check & ask_read from old guard_version 12,
+    // mimicking a persisted workflow record created before the v13 guard tightened.
+    let stale_premerge = json!({
+        "revision": head,
+        "base": base_oid,
+        "passed": true,
+        "guard_version": 12,
+        "failed_checks": [],
+        "verification": {},
+    });
+    let stale_evidence = json!({
+        "stage": "before_merge",
+        "ask_read": {
+            "head": head,
+            "guard_version": 12,
+            "asked": ["Fix the bug"],
+            "landing_goal": "local_merge",
+            "sources": [[{
+                "text": "update the Google Calendar export code",
+                "done": false,
+                "cannot_check_here": true,
+                "reason": "Google Calendar is not installed here"
+            }]],
+            "tasks": [],
+        }
+    });
+    db(&h)
+        .execute(
+            "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2), '$.done_evidence', json(?3)) WHERE workflow_id = ?1",
+            rusqlite::params![id, stale_premerge.to_string(), stale_evidence.to_string()],
+        )
+        .unwrap();
+
+    // Raise the dial to 100 and accept the pending gate so delivery attempts push/PR/merge.
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let task = common::pending_task(&wf, &id);
+    common::respond(&wf, &task, "accept", json!({}));
+    let resumed = status(&wf, &id);
+
+    // The stale premerge_check MUST be discarded and rechecked, failing ask_completed BEFORE
+    // any push, PR creation, or merge happens.
+    not_done(&h, &wf, &resumed, &["ask_completed"]);
+    assert!(
+        resumed["outputs"].get("push").is_none(),
+        "stale premerge_check must not allow push: {resumed}"
+    );
+    assert!(
+        resumed["outputs"].get("pr").is_none(),
+        "stale premerge_check must not allow PR creation: {resumed}"
+    );
+    assert!(
+        resumed["outputs"].get("merge").is_none(),
+        "stale premerge_check must not allow merge: {resumed}"
+    );
+    assert_eq!(
+        resumed["completion_check"]["missing_items"],
+        json!(["update the Google Calendar export code"]),
+        "{resumed}"
+    );
+}
+
+#[test]
+fn unchecked_local_item_still_blocks_even_when_outside_client_item_is_present() {
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(CustomAskChat::new(
+        vec![
+            json!({
+                "text": "Verify an in-place refresh in a subscribed calendar",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "subscribed calendar",
+                "limitation": "not_installed",
+                "reason": "Requires a real third-party calendar app"
+            }),
+            json!({
+                "text": "Reject overlapping booking on DST rollback night",
+                "done": false
+            }),
+        ],
+        JudgeBehavior::Approve,
+    ));
+    let wf = open_with_chat(&h, chat);
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true, true, true]);
+
+    let s = start(&h, &wf, &repo, Start::default());
+    not_done(&h, &wf, &s, &["ask_completed"]);
+    assert_eq!(
+        s["completion_check"]["missing_items"],
+        json!(["Reject overlapping booking on DST rollback night"]),
+        "{s}"
+    );
+}
+
+#[derive(Debug)]
+struct JudgeHeldUntilCancel {
+    agent: Arc<ScriptedAgent>,
+    judge_started: std::sync::mpsc::Sender<String>,
+    release: std::sync::mpsc::Sender<()>,
+    wait: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    cancelled: std::sync::Mutex<Vec<String>>,
+}
+
+impl Agent for JudgeHeldUntilCancel {
+    fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
+        self.agent.run(req)
+    }
+
+    fn cancel(&self, key: &str) {
+        self.cancelled.lock().unwrap().push(key.to_owned());
+        if key.contains(":outside-judge:") {
+            let _ = self.release.send(());
+        }
+    }
+}
+
+impl ChatModel for JudgeHeldUntilCancel {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        if req
+            .prompt
+            .starts_with("Independent outside-verification check.")
+        {
+            let key = req.workflow_id.clone().expect("judge workflow_id key");
+            let _ = self.judge_started.send(key);
+            let _ = self.wait.lock().unwrap().recv_timeout(STEP_WAIT);
+            return Err(PortError::fatal("cancelled"));
+        }
+        if req.prompt.starts_with("Check before merge.") {
+            let (_, raw) = req.prompt.split_once("Evidence:\n").unwrap();
+            let ev: Value = serde_json::from_str(raw).unwrap();
+            let groups: Vec<Value> = ev["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(i, _)| {
+                    if i == 0 {
+                        json!([{
+                            "text": "Verify that subscribed calendars retain notes and reminders after refresh",
+                            "done": false,
+                            "cannot_check_here": true,
+                            "dependency": "subscribed calendars",
+                            "limitation": "not_installed",
+                            "reason": "Requires a real third-party calendar app"
+                        }])
+                    } else {
+                        json!([{"text": "Addressed", "done": true}])
+                    }
+                })
+                .collect();
+            let tasks: Vec<bool> = ev["plan_tasks"]
+                .as_array()
+                .map(|a| vec![true; a.len()])
+                .unwrap_or_default();
+            return Ok(ChatReply {
+                models: Default::default(),
+                text: json!({
+                    "landing_goal": "local_merge",
+                    "sources": groups,
+                    "tasks": tasks,
+                })
+                .to_string(),
+                tool_calls: vec![],
+                provider_instance_id: Some("tamma-chat".into()),
+                output_tokens: 16,
+            });
+        }
+        ClaimsDone.reply(req)
+    }
+}
+
+#[test]
+fn cancelling_run_cancels_active_outside_judge_call() {
+    let (h, repo) = sort_run();
+    let (judge_started_tx, judge_started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = Arc::new(JudgeHeldUntilCancel {
+        agent: h.agent.clone(),
+        judge_started: judge_started_tx,
+        release: release_tx,
+        wait: release_rx.into(),
+        cancelled: Default::default(),
+    });
+    let mut cfg = h.config();
+    cfg.ports.agent = holder.clone();
+    cfg.ports.chat = holder.clone();
+    let wf = open_with_config(&h, cfg);
+
+    // Pause on exact-string escalation while background review-ask enters the outside judge.
+    let id = wait_for_formula(&h, &wf, &repo);
+    let judge_key = judge_started_rx
+        .recv_timeout(STEP_WAIT)
+        .expect("background review ask must reach active outside judge");
+    assert!(
+        judge_key.contains(":premerge-ask:review:outside-judge:0"),
+        "unexpected judge key: {judge_key}"
+    );
+
+    wf.workflow_cancel(json!({"workflow_id": id}), "local:test")
+        .unwrap();
+    let cancelled = holder.cancelled.lock().unwrap().clone();
+    assert!(
+        cancelled.iter().any(|k| k == &judge_key),
+        "cancelling the run must signal the active judge key `{judge_key}`, got {cancelled:?}"
+    );
+    assert_eq!(status(&wf, &id)["status"], "cancelled");
+}
+
+#[test]
+fn round8_oversized_padding_contradictory_done_and_scripted_reviewer_boundary() {
+    // 1. Oversized item (> 2048 bytes, e.g. 2,050 spaces hiding a trailing local instruction)
+    //    must fail closed BEFORE calling the reviewer — never silently truncated.
+    {
+        let padded = format!(
+            "Verify Google Calendar sync{}and also rerun the unit tests",
+            " ".repeat(2050)
+        );
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(
+            vec![json!({
+                "text": padded,
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            })],
+            JudgeBehavior::Approve,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert!(
+            chat.judge_calls().is_empty(),
+            "oversized padded item must fail closed before reviewer"
+        );
+        assert!(s["completion_check"].get("cannot_check_here").is_none());
+    }
+
+    // 2. Contradictory `done: true` + `cannot_check_here: true` must NOT skip review or pass as
+    //    `all_done`; it is rejected as malformed / not done.
+    {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(
+            vec![json!({
+                "text": "Verify Google Calendar sync",
+                "done": true,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            })],
+            JudgeBehavior::Approve,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert!(
+            chat.judge_calls().is_empty(),
+            "contradictory done:true + cannot_check_here:true must fail closed without review"
+        );
+        assert_eq!(
+            s["completion_check"]["missing_items"],
+            json!(["Verify Google Calendar sync"]),
+            "{s}"
+        );
+    }
+
+    // 3. Round 9 finding 1: redaction expansion (`token=x` -> `token=[REDACTED]`) pushing an
+    //    item over 2,048 bytes must fail closed BEFORE reviewer — never send truncated text.
+    {
+        let redaction_overflow = format!(
+            "Verify Slack sync with token=x{}and run tests",
+            " ".repeat(2005)
+        );
+        assert!(redaction_overflow.len() <= 2048);
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(
+            vec![json!({
+                "text": redaction_overflow,
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Slack",
+                "limitation": "no_account_or_credentials",
+                "reason": "No Slack workspace credentials"
+            })],
+            JudgeBehavior::Approve,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert!(
+            chat.judge_calls().is_empty(),
+            "post-redaction oversized item must fail closed before reviewer"
+        );
+    }
+
+    // 4. Round 9 finding 3: raw dependency (>128 bytes with trailing spaces) and raw reason
+    //    (>512 bytes with trailing spaces) must fail closed BEFORE trimming.
+    for probe in [
+        json!({
+            "text": "Verify Slack sync",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": format!("Slack{}", " ".repeat(124)),
+            "limitation": "no_account_or_credentials",
+            "reason": "No Slack workspace credentials"
+        }),
+        json!({
+            "text": "Verify Slack sync",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Slack",
+            "limitation": "no_account_or_credentials",
+            "reason": format!("No Slack workspace credentials{}", " ".repeat(483))
+        }),
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(vec![probe], JudgeBehavior::Approve));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert!(
+            chat.judge_calls().is_empty(),
+            "raw-oversized dependency/reason must fail closed before trimming"
+        );
+    }
+
+    // 5. Round 9 finding 2: structured `local_actions` field — a scripted reviewer returning
+    //    `outside_only: true` with a non-empty `local_actions` list MUST be refused.
+    {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(
+            vec![json!({
+                "text": "Verify Google Calendar and also rerun the unit tests",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            })],
+            JudgeBehavior::ApproveWithLocalActions,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert!(
+            !chat.judge_calls().is_empty(),
+            "independent reviewer must have been consulted"
+        );
+        assert!(s["completion_check"].get("cannot_check_here").is_none());
+    }
+
+    // 6. Document remaining trust boundary: a reviewer that lies by returning BOTH
+    //    `outside_only: true` AND `local_actions: []` on a mixed item is not caught by
+    //    static keyword heuristics (and still uses `done_with_outside_checks`, never `all_done`).
+    {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(
+            vec![json!({
+                "text": "Verify Google Calendar and also rerun the unit tests",
+                "done": false,
+                "cannot_check_here": true,
+                "dependency": "Google Calendar",
+                "limitation": "not_installed",
+                "reason": "Google Calendar is not installed here"
+            })],
+            JudgeBehavior::Approve,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        done_with_outside_checks(&s);
+        let calls = chat.judge_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].1["item"],
+            "Verify Google Calendar and also rerun the unit tests"
+        );
+    }
+}
+
+#[test]
+fn round10_malformed_optional_metadata_never_bypasses_premerge_gate() {
+    // Astra round 10 finding 1: bad optional metadata on a `cannot_check_here` candidate
+    // (`reason` as array, `dependency` as number, `limitation` as array, `cannot_check_here` as
+    // string) must disqualify ONLY that candidate as a normal not-done item, keep all sibling
+    // items, and block before merge (never throw away the whole Assessment and pass premerge).
+    for bad_candidate in [
+        json!({
+            "text": "Verify Slack sync",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Slack",
+            "limitation": "no_account_or_credentials",
+            "reason": ["No Slack account"]
+        }),
+        json!({
+            "text": "Verify Slack sync",
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": 123,
+            "limitation": "no_account_or_credentials",
+            "reason": "No Slack account"
+        }),
+        json!({
+            "text": "Verify Slack sync",
+            "done": false,
+            "cannot_check_here": "yes",
+            "dependency": "Slack",
+            "limitation": "no_account_or_credentials",
+            "reason": "No Slack account"
+        }),
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(
+            vec![
+                json!({
+                    "text": "Fix the typo in preferences",
+                    "done": false
+                }),
+                bad_candidate,
+            ],
+            JudgeBehavior::Approve,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        assert_ne!(
+            s["outputs"]["premerge_check"]["passed"], true,
+            "malformed optional metadata must not bypass premerge_check: {s}"
+        );
+        assert!(
+            s["outputs"].get("merge").is_none(),
+            "malformed optional metadata must block before merge: {s}"
+        );
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert!(
+            chat.judge_calls().is_empty(),
+            "disqualified malformed candidate must not be sent to reviewer"
+        );
+        assert_eq!(
+            s["completion_check"]["missing_items"],
+            json!(["Fix the typo in preferences", "Verify Slack sync"]),
+            "{s}"
+        );
+    }
+}
+
+#[test]
+fn round10_reviewer_payload_never_expands_past_budget_on_escaped_tab() {
+    // Astra round 10 finding 2: `text = "Verify" + 2014 spaces + "Slack rejects token=\t[empty]"`
+    // is 2,048 bytes after per-field redaction. `judge_outside_only_item` must redact each field
+    // before serialization and never run a second redaction pass over serialized JSON (which
+    // previously expanded escaped `\t` to `[REDACTED]`, sending 2,057 bytes to the reviewer).
+    let exact_2048 = format!("Verify{}Slack rejects token=\t[empty]", " ".repeat(2014));
+    assert_eq!(exact_2048.len(), 2048);
+
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(CustomAskChat::new(
+        vec![json!({
+            "text": exact_2048,
+            "done": false,
+            "cannot_check_here": true,
+            "dependency": "Slack",
+            "limitation": "no_account_or_credentials",
+            "reason": "No Slack account"
+        })],
+        JudgeBehavior::Approve,
+    ));
+    let wf = open_with_chat(&h, chat.clone());
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true, true, true]);
+
+    let s = start(&h, &wf, &repo, Start::default());
+    done_with_outside_checks(&s);
+    let calls = chat.judge_calls();
+    assert_eq!(calls.len(), 1);
+    let sent_item = calls[0].1["item"].as_str().expect("reviewer item string");
+    assert_eq!(
+        sent_item.len(),
+        2048,
+        "reviewer must receive the exact 2,048-byte field value, never expanded by second-pass JSON redaction"
+    );
+    assert_eq!(sent_item, exact_2048);
+    assert!(
+        !sent_item.contains("[REDACTED]"),
+        "escaped tab must not trigger second-pass redaction expansion: {sent_item}"
+    );
+}
+
+#[test]
+fn round11_malformed_done_text_null_or_unreadable_assessment_fails_closed_before_merge() {
+    // Astra round 11 finding 1: malformed `done` (`"false"`, `null`), malformed/blank `text`
+    // (`null`, object, whitespace), and null items must NEVER discard the assessment or let
+    // premerge pass — each malformed item stays not-done while sibling items are kept.
+    for (bad_item, expected_second) in [
+        (
+            json!({"text": "Verify Slack sync", "done": "false"}),
+            "Verify Slack sync",
+        ),
+        (
+            json!({"text": "Verify Slack sync", "done": null}),
+            "Verify Slack sync",
+        ),
+        (
+            json!({"text": null, "done": true}),
+            "Malformed completion item",
+        ),
+        (
+            json!({"text": {"nested": "value"}, "done": true}),
+            "Malformed completion item",
+        ),
+        (
+            json!({"text": "   ", "done": true}),
+            "Malformed completion item",
+        ),
+        (json!(null), "Malformed completion item"),
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(
+            vec![
+                json!({"text": "Fix the typo in preferences", "done": false}),
+                bad_item,
+            ],
+            JudgeBehavior::Approve,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        assert_ne!(
+            s["outputs"]["premerge_check"]["passed"], true,
+            "malformed item must fail premerge closed: {s}"
+        );
+        assert!(
+            s["outputs"].get("merge").is_none(),
+            "malformed item must block before merge: {s}"
+        );
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert_eq!(
+            s["completion_check"]["missing_items"],
+            json!(["Fix the typo in preferences", expected_second]),
+            "{s}"
+        );
+    }
+
+    // Completely malformed top-level assessment (`sources: null` or empty `sources: [[]]`)
+    // must also fail closed before merge (never return None and pass premerge).
+    #[derive(Debug)]
+    struct RawPremergeChat(&'static str);
+    impl ChatModel for RawPremergeChat {
+        fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+            if req.prompt.starts_with("Check before merge.") {
+                return Ok(ChatReply {
+                    models: Default::default(),
+                    text: self.0.to_owned(),
+                    tool_calls: vec![],
+                    provider_instance_id: Some("tamma-chat".into()),
+                    output_tokens: 8,
+                });
+            }
+            ClaimsDone.reply(req)
+        }
+    }
+    for raw in [
+        r#"{"landing_goal":"local_merge","sources":null,"tasks":[]}"#,
+        r#"{"landing_goal":"local_merge","sources":[[]],"tasks":[]}"#,
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_chat(&h, Arc::new(RawPremergeChat(raw)));
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        assert_eq!(
+            s["outputs"]["premerge_check"]["passed"], false,
+            "unreadable/malformed assessment `{raw}` must fail premerge closed: {s}"
+        );
+        assert!(
+            s["outputs"].get("merge").is_none(),
+            "unreadable/malformed assessment `{raw}` must not merge: {s}"
+        );
+        not_done(&h, &wf, &s, &["ask_completed"]);
+    }
+}
+
+#[test]
+fn round11_malformed_cannot_check_here_flag_never_produces_all_done() {
+    // Astra round 11 finding 2: `done: true` + non-boolean `cannot_check_here` (`"true"`, `null`,
+    // `1`) must NOT coerce to `false` and pass as `all_done`; it must mark the item not-done,
+    // fail pre-merge closed with zero reviewer calls, and block merge.
+    for bad_flag in [json!("true"), json!("false"), json!(null), json!(1)] {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(CustomAskChat::new(
+            vec![json!({
+                "text": "Verify Slack sync",
+                "done": true,
+                "cannot_check_here": bad_flag,
+                "dependency": "Slack",
+                "limitation": "no_account_or_credentials",
+                "reason": "No Slack account"
+            })],
+            JudgeBehavior::Approve,
+        ));
+        let wf = open_with_chat(&h, chat.clone());
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        assert_ne!(
+            s["outputs"]["premerge_check"]["passed"], true,
+            "malformed cannot_check_here must fail premerge closed: {s}"
+        );
+        assert!(
+            s["outputs"].get("merge").is_none(),
+            "malformed cannot_check_here must block before merge: {s}"
+        );
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert!(
+            chat.judge_calls().is_empty(),
+            "malformed cannot_check_here must fail closed without calling reviewer"
+        );
+        assert_eq!(
+            s["completion_check"]["missing_items"],
+            json!(["Verify Slack sync"]),
+            "{s}"
+        );
+        assert_ne!(s["completion_check"]["verdict"], "all_done", "{s}");
+    }
+}
+
+#[test]
+fn round12_premerge_malformed_json_array_wrapped_and_tool_calls_fail_closed() {
+    #[derive(Debug)]
+    struct RawReplyChat {
+        text: &'static str,
+        with_tool_call: bool,
+    }
+    impl ChatModel for RawReplyChat {
+        fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+            if req.prompt.starts_with("Check before merge.") {
+                return Ok(ChatReply {
+                    models: Default::default(),
+                    text: self.text.to_owned(),
+                    tool_calls: if self.with_tool_call {
+                        vec![tamma_workflows::ports::ToolCall {
+                            tool: "fs.read".into(),
+                            args: json!({"path": "src/lib.rs"}),
+                        }]
+                    } else {
+                        vec![]
+                    },
+                    provider_instance_id: Some("tamma-chat".into()),
+                    output_tokens: 8,
+                });
+            }
+            ClaimsDone.reply(req)
+        }
+    }
+
+    // Astra round 12 finding 1: fail closed at pre-merge on JSON-shaped malformed replies
+    // (truncated, trailing commas, `[]`, `null`, scalar top-level), array-wrapped assessments,
+    // and replies containing tool calls.
+    for (label, text, with_tool_call) in [
+        (
+            "truncated JSON",
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true}]"#,
+            false,
+        ),
+        (
+            "trailing comma",
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true},]],}"#,
+            false,
+        ),
+        ("empty array", "[]", false),
+        ("null", "null", false),
+        ("scalar bool", "true", false),
+        (
+            "array-wrapped assessment",
+            r#"[{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true}]],"tasks":[]}]"#,
+            false,
+        ),
+        (
+            "fenced array-wrapped assessment",
+            "```json\n[{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix\",\"done\":true}]],\"tasks\":[]}]\n```",
+            false,
+        ),
+        (
+            "reply with tool calls",
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix","done":true}]],"tasks":[]}"#,
+            true,
+        ),
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_chat(
+            &h,
+            Arc::new(RawReplyChat {
+                text,
+                with_tool_call,
+            }),
+        );
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        assert_eq!(
+            s["outputs"]["premerge_check"]["passed"], false,
+            "pre-merge must fail closed on {label}: {s}"
+        );
+        assert!(
+            s["outputs"].get("merge").is_none(),
+            "pre-merge must not merge on {label}: {s}"
+        );
+        not_done(&h, &wf, &s, &["ask_completed"]);
+    }
+}
+
+#[test]
+fn round12_duplicate_keys_fail_closed_on_both_premerge_and_postmerge_paths() {
+    #[derive(Debug)]
+    struct DupKeyChat {
+        raw: &'static str,
+        premerge_only_prose: bool,
+    }
+    impl ChatModel for DupKeyChat {
+        fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+            if req.prompt.starts_with("Check before merge.") {
+                if self.premerge_only_prose {
+                    // Exercise the post-merge completion path directly by letting #780 non-JSON
+                    // prose fall through to post-merge completion.
+                    return Ok(ChatReply {
+                        models: Default::default(),
+                        text: "I could not decide.".into(),
+                        tool_calls: vec![],
+                        provider_instance_id: Some("tamma-chat".into()),
+                        output_tokens: 4,
+                    });
+                }
+                return Ok(ChatReply {
+                    models: Default::default(),
+                    text: self.raw.to_owned(),
+                    tool_calls: vec![],
+                    provider_instance_id: Some("tamma-chat".into()),
+                    output_tokens: 12,
+                });
+            }
+            if req.prompt.contains("Evidence:\n") {
+                return Ok(ChatReply {
+                    models: Default::default(),
+                    text: self.raw.to_owned(),
+                    tool_calls: vec![],
+                    provider_instance_id: Some("tamma-chat".into()),
+                    output_tokens: 12,
+                });
+            }
+            ClaimsDone.reply(req)
+        }
+    }
+
+    // Astra round 12 finding 2: duplicate keys at item level and assessment level must fail
+    // closed BEFORE converting to Value on BOTH pre-merge and post-merge completion paths.
+    let cases = [
+        (
+            "duplicate done",
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix typo","done":false,"done":true}]],"tasks":[]}"#,
+        ),
+        (
+            "duplicate cannot_check_here + done:true",
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Verify Slack sync","done":true,"cannot_check_here":"true","cannot_check_here":false,"dependency":"Slack","limitation":"no_account_or_credentials","reason":"No Slack account"}]],"tasks":[]}"#,
+        ),
+        (
+            "duplicate sources",
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix typo","done":false}]],"sources":[[{"text":"Fix typo","done":true}]],"tasks":[]}"#,
+        ),
+    ];
+
+    for (label, raw) in cases {
+        // 1. Pre-merge completion path: fails closed before merge.
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_chat(
+            &h,
+            Arc::new(DupKeyChat {
+                raw,
+                premerge_only_prose: false,
+            }),
+        );
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        assert_eq!(
+            s["outputs"]["premerge_check"]["passed"], false,
+            "pre-merge must fail closed on {label}: {s}"
+        );
+        assert!(
+            s["outputs"].get("merge").is_none(),
+            "pre-merge must not merge on {label}: {s}"
+        );
+        not_done(&h, &wf, &s, &["ask_completed"]);
+
+        // 2. Post-merge completion path: also fails closed and never reaches all_done.
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_chat(
+            &h,
+            Arc::new(DupKeyChat {
+                raw,
+                premerge_only_prose: true,
+            }),
+        );
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+
+        let s = start(&h, &wf, &repo, Start::default());
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert_ne!(
+            s["completion_check"]["verdict"], "all_done",
+            "post-merge must fail closed on {label}: {s}"
+        );
+    }
+}
+
+#[derive(Debug)]
+struct ReplyModeChat {
+    premerge_text: &'static str,
+    postmerge_text: &'static str,
+}
+
+impl ChatModel for ReplyModeChat {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let reply = |text: &str| {
+            Ok(ChatReply {
+                models: Default::default(),
+                text: text.to_owned(),
+                tool_calls: vec![],
+                provider_instance_id: Some("tamma-chat".into()),
+                output_tokens: 12,
+            })
+        };
+        if req.prompt.starts_with("Check before merge.") {
+            return reply(self.premerge_text);
+        }
+        if req.prompt.contains("Evidence:\n") {
+            return reply(self.postmerge_text);
+        }
+        ClaimsDone.reply(req)
+    }
+}
+
+const VALID_COMPLETION_JSON: &str = r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix the bug","done":true}]],"tasks":[true,true]}"#;
+
+fn assert_unified_parser_rejects_on_both_paths(fail_cases: &[(&str, &'static str)]) {
+    for &(label, raw) in fail_cases {
+        // Pre-merge path: fails closed before merge.
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_chat(
+            &h,
+            Arc::new(ReplyModeChat {
+                premerge_text: raw,
+                postmerge_text: VALID_COMPLETION_JSON,
+            }),
+        );
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+        let s = start(&h, &wf, &repo, Start::default());
+        assert_eq!(
+            s["outputs"]["premerge_check"]["passed"], false,
+            "pre-merge must fail closed on {label}: {s}"
+        );
+        assert!(
+            s["outputs"].get("merge").is_none(),
+            "pre-merge must not merge on {label}: {s}"
+        );
+        not_done(&h, &wf, &s, &["ask_completed"]);
+
+        // Post-merge path: pre-merge uses plain stub prose (#780 fallback) so post-merge
+        // parses `raw` directly and MUST fail closed.
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_chat(
+            &h,
+            Arc::new(ReplyModeChat {
+                premerge_text: "I could not decide.",
+                postmerge_text: raw,
+            }),
+        );
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+        let s = start(&h, &wf, &repo, Start::default());
+        not_done(&h, &wf, &s, &["ask_completed"]);
+        assert_ne!(
+            s["completion_check"]["verdict"], "all_done",
+            "post-merge must fail closed on {label}: {s}"
+        );
+    }
+}
+
+#[test]
+fn round13_unified_completion_reply_parser_rejects_malformed_and_empty_replies() {
+    assert_unified_parser_rejects_on_both_paths(&[
+        (
+            "done:false followed by fenced done:true",
+            "{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":false}]],\"tasks\":[true,true]}\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\n```",
+        ),
+        (
+            "truncated first assessment followed by fenced one",
+            "{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":false}]\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\n```",
+        ),
+        ("empty reply", ""),
+        ("whitespace reply", "   \n\t "),
+        ("null comma fragment", "null,"),
+    ]);
+}
+
+#[test]
+fn round14_unified_completion_reply_parser_rejects_fragments_and_trailing_scalars() {
+    assert_unified_parser_rejects_on_both_paths(&[
+        ("done:false fragment", r#""done":false"#),
+        (
+            "round14: done:false fragment + fenced pass",
+            "\"done\":false\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\n```",
+        ),
+        (
+            "round14: null before valid object",
+            "null\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}",
+        ),
+        (
+            "round14: false after valid object",
+            "{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\nfalse",
+        ),
+    ]);
+}
+
+#[test]
+fn round13_unified_completion_reply_parser_on_both_paths() {
+    // 1. Passing cases — each MUST pass on BOTH pre-merge AND post-merge paths.
+    let pass_cases = [
+        (
+            "prose + fenced assessment + Thanks.",
+            "Here is the completion check:\n```json\n{\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"Fix the bug\",\"done\":true}]],\"tasks\":[true,true]}\n```\nThanks.",
+        ),
+        (
+            "bare JSON with ``` inside item text",
+            r#"{"landing_goal":"local_merge","sources":[[{"text":"Fix ```rust\nfn ok() {}\n``` formatting","done":true}]],"tasks":[true,true]}"#,
+        ),
+    ];
+
+    for (label, raw) in pass_cases {
+        // Pre-merge path: passes pre-merge and records reusable ask_read.
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_chat(
+            &h,
+            Arc::new(ReplyModeChat {
+                premerge_text: raw,
+                postmerge_text: "unexpected postmerge call",
+            }),
+        );
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+        let s = start(&h, &wf, &repo, Start::default());
+        assert_eq!(
+            s["outputs"]["premerge_check"]["passed"], true,
+            "pre-merge must accept {label}: {s}"
+        );
+        all_done(&s);
+
+        // Post-merge path: pre-merge uses plain stub prose (#780 fallback) so post-merge
+        // parses `raw` directly and passes.
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_chat(
+            &h,
+            Arc::new(ReplyModeChat {
+                premerge_text: "I could not decide.",
+                postmerge_text: raw,
+            }),
+        );
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+        let s = start(&h, &wf, &repo, Start::default());
+        all_done(&s);
+    }
+
+    // 2. Plain stub prose (including prose with English words like "true"): #780 fallback on
+    //    pre-merge (merges & passes when post-merge is valid), and fails closed on post-merge.
+    for stub in [
+        "Acknowledged: Check before merge",
+        "I can't tell whether that is true.",
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_chat(
+            &h,
+            Arc::new(ReplyModeChat {
+                premerge_text: stub,
+                postmerge_text: VALID_COMPLETION_JSON,
+            }),
+        );
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+        let s = start(&h, &wf, &repo, Start::default());
+        all_done(&s);
+
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_chat(
+            &h,
+            Arc::new(ReplyModeChat {
+                premerge_text: stub,
+                postmerge_text: stub,
+            }),
+        );
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+        let s = start(&h, &wf, &repo, Start::default());
+        not_done(&h, &wf, &s, &["ask_completed"]);
+    }
 }

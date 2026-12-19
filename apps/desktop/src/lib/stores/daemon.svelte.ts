@@ -42,9 +42,10 @@ import { appendChatTurnEvents, settleCommittedTurn, type ChatStream } from "./ch
 import { approvalRecords } from "./approval-records.svelte";
 import { asStudioConfig, decisionOptions, plainDecisionSummary, plainDecisionTitle, pushThread, subThreadWaitsOnApproval } from "./projection";
 import { readEscalation } from "../lawh/escalation";
-import { readNotDoneOpenWork } from "../workflows/not-done";
+import { readFailedChecks, readNotDoneOpenWork } from "../workflows/not-done";
 import { i18n } from "../i18n/i18n.svelte";
 import { builtInLevels } from "../policy/custom-levels";
+import { parseActionOverrides, type ActionOverrideEntry } from "../policy/action-overrides";
 import { normalizeValidation } from "../config/layers";
 import { modelChoices, type ModelChoice } from "../config/settings-routing";
 import { TASK_KINDS, parseToml, validateConfig } from "../config/studio";
@@ -65,6 +66,7 @@ import {
   type LawhDecision,
   type PolicySurface,
   type Receipt,
+  type ReviewKind,
   type SubThread,
 } from "../ipc/types";
 import { EventBatcher, type BatcherOptions } from "./batcher";
@@ -140,6 +142,8 @@ export class DaemonStore {
   customLevelsRemovedAt = $state<string | null>(null);
   /** Every action's built-in level (`built_in_levels` on `governance.dial.get`). */
   builtInLevels = $state<ActionClassThreshold[]>([]);
+  /** Active per-account action level settings (`action_overrides` on `governance.dial.get`). */
+  actionOverrides = $state<Record<string, ActionOverrideEntry>>({});
   /** Private "Needs you" secret cards (metadata only; values never come back). */
   secretRequests = $state<SecretRequestItem[]>([]);
   /** Cards whose save failed, kept with the message until the person dismisses them. */
@@ -205,6 +209,14 @@ export class DaemonStore {
   pendingPairingCount = $derived(this.state.pendingPairings.length);
 
   chatProjectId = $derived(this.state.activeProjectId ?? (this.isLive ? "default" : null));
+
+  /** Preview the same history revision as the corresponding review in the conversation. */
+  reviewVersion(projectId: string, workflowId: string, kind: ReviewKind): string {
+    const row = this.state.threads[projectId]?.find((item) =>
+      item.kind === "review" && item.workflowId === workflowId && item.reviewKind === kind,
+    );
+    return row?.kind === "review" ? row.version : "";
+  }
 
   private transport: Transport | null = null;
   private unsubscribe: Unsubscribe | null = null;
@@ -1282,6 +1294,9 @@ export class DaemonStore {
     // short `dial_summary` list above).
     const builtIn = builtInLevels(raw["built_in_levels"]);
     if (builtIn.length > 0) this.builtInLevels = builtIn;
+    if ("action_overrides" in raw) {
+      this.actionOverrides = parseActionOverrides(raw["action_overrides"]);
+    }
     const removedAt = raw["custom_levels_removed_at"];
     this.customLevelsRemovedAt = typeof removedAt === "string" && removedAt ? removedAt : null;
     return value;
@@ -1290,6 +1305,16 @@ export class DaemonStore {
   async setAutonomy(value: number, surface: PolicySurface = "desktop"): Promise<number> {
     await this.call({op: "governance_dial_set", value, surface});
     return this.readAutonomy();
+  }
+
+  async setActionOverride(actionId: string, level: number | null, acknowledged?: string): Promise<void> {
+    await this.call({
+      op: "governance_action_override_set",
+      action_id: actionId,
+      level,
+      ...(acknowledged ? { acknowledged } : {}),
+    });
+    await this.readAutonomy();
   }
 
   setProjectCompleted(projectId: string, completed: boolean): Promise<Receipt> {
@@ -1398,7 +1423,15 @@ export class DaemonStore {
       state !== "pending" && response["system_note"] !== true ? (sOrNull(response["feedback"]) ?? sOrNull(response["reason"])) : null;
     const subject = obj(o["subject"]);
     const subjectKind = sOrNull(subject["kind"]) ?? existing?.subjectKind;
-    const notDone = subjectKind === "not_done" || existing?.notDone === true;
+    const notDone = subjectKind === "not_done" || (!subjectKind && existing?.notDone === true);
+    const checks = notDone
+      ? { notDoneChecks: Array.isArray(subject["failed_checks"]) ? readFailedChecks(subject) : existing?.notDoneChecks ?? [] }
+      : {};
+    const display = {
+      documentType: existing?.documentType ?? null,
+      documentBody: existing?.documentBody ?? null,
+      ...checks,
+    };
     const notDoneAcceptAsIs =
       (subjectKind === "not_done" && subject["accept_as_is"] === true) || existing?.notDoneAcceptAsIs === true;
     const docId = subject["kind"] === "document" ? sOrNull(subject["id"]) : sOrNull(subject["document_id"]);
@@ -1513,12 +1546,13 @@ export class DaemonStore {
     return {
       id,
       projectId: sOrNull(o["project_id"]) ?? existing?.projectId ?? "default",
-      title: plainDecisionTitle(rawTitle, existing),
+      title: plainDecisionTitle(rawTitle, display),
+      ...checks,
       // A command card's local text (its paths shown) is only in Desktop's own inbox read; the
       // task's `summary` is the copy that may leave this computer.
       summary: plainDecisionSummary(
         sOrNull(subject["local_summary"]) ?? sOrNull(o["summary"]) ?? existing?.summary ?? "",
-        existing,
+        display,
       ),
       ...(command ? { command } : {}),
       ...(commandTruncated ? { commandTruncated } : {}),

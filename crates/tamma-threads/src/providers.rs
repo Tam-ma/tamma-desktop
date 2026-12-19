@@ -39,7 +39,12 @@ pub struct TurnResult {
     pub status: String,
     pub output: String,
     pub instance_id: Option<String>,
+    /// The authoritative provider-reported model that ran (`None` when unreported).
     pub model: Option<String>,
+    /// The model routing requested/selected for the turn, kept separate from `reported_model`.
+    pub requested_model: Option<String>,
+    /// The authoritative provider-reported model that ran (mirrors `model`).
+    pub reported_model: Option<String>,
     /// The `ContextHandoff` injected into this attempt (D3-5), when any.
     pub handoff: Option<Value>,
     /// Per-candidate attempts (more than one means the hub failed over mid-turn).
@@ -266,10 +271,21 @@ impl ProviderPort for HubProviders {
                 "exclusions": exclusion_tags(&v["suspension"]["decisions"]),
             })
         });
+        let requested_model = v["model_requested"]
+            .as_str()
+            .or_else(|| v["selected"]["model"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let reported_model = v["model_reported"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         Ok(TurnResult {
             output: v["output"].as_str().unwrap_or_default().to_owned(),
             instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
-            model: v["selected"]["model"].as_str().map(str::to_owned),
+            model: reported_model.clone(),
+            requested_model,
+            reported_model,
             handoff: v.get("handoff").filter(|h| !h.is_null()).map(handoff_view),
             attempts: v["attempts"].as_array().cloned().unwrap_or_default(),
             output_tokens: v["usage"]["output_tokens"].as_u64().unwrap_or(0),

@@ -516,7 +516,7 @@ fn commit_a_with_tests_and_stub_file_prefers_commit_a_over_overlay() {
 
 #[test]
 fn verify_makes_zero_agent_turns() {
-    let (_h, repo, agent, runner, wf, base_oid) = setup(false);
+    let (h, repo, agent, runner, wf, base_oid) = setup(false);
 
     // Script ONLY a single SESSION turn; any VERIFY turn would panic/error in ActionAgent.
     agent.push(|turn| {
@@ -557,6 +557,18 @@ fn verify_makes_zero_agent_turns() {
         !turns.iter().any(|t| t.stage == coding::VERIFY),
         "VERIFY must make zero agent turns"
     );
+
+    let verify_step = h
+        .events_of("DEVRUN.RUN.STEPPED")
+        .into_iter()
+        .find(|e| e["stage"] == coding::VERIFY)
+        .expect("DEVRUN.RUN.STEPPED for deterministic verify");
+    assert_eq!(verify_step["executor"], "tamma", "{verify_step}");
+    assert!(
+        verify_step.get("role").is_none(),
+        "deterministic verify with zero agent turns must not claim a model role: {verify_step}"
+    );
+    assert!(verify_step.get("brainRole").is_none(), "{verify_step}");
 
     let run = wf.devruns_get(json!({"run_id": id})).unwrap();
     assert_eq!(run["summary"]["tests_passed"], true, "{run}");

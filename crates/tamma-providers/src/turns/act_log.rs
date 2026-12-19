@@ -443,8 +443,19 @@ impl LiveTurn {
             "harnessSessionId".into(),
             json!(act::name_of(native_session_id)),
         );
-        if let Some(role) = &self.role {
-            body.insert("role".into(), json!(act::name_of(role)));
+        if let Some(role) = act::name_of(&self.recorded_role()) {
+            body.insert("role".into(), json!(role));
+        }
+        if let Some(brain_role) = self.brain_role.as_deref().and_then(act::name_of) {
+            body.insert("brainRole".into(), json!(brain_role));
+        }
+        if let Some(stage) = self
+            .stage
+            .as_deref()
+            .or(self.stage_id.as_deref())
+            .and_then(act::name_of)
+        {
+            body.insert("stage".into(), json!(stage));
         }
         let cli = self.cli.lock().unwrap_or_else(|p| p.into_inner()).clone();
         if let Some(cli) = cli {

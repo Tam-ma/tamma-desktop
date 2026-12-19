@@ -43,6 +43,10 @@ pub const ROUTING_SUSPENDED: &str = "PROVIDER_FAILOVER.CHAIN.EXHAUSTED";
 /// (`mode`: `automatic`, or `accepted` when the person took Tamma's offer). Account ids,
 /// window and reset time only: never an account label or email.
 pub const QUOTA_FELL_BACK: &str = "PROVIDER_FAILOVER.QUOTA.FELL_BACK";
+/// A higher-ranked account/model in a role chain was skipped because its driver cannot enforce
+/// the turn's required tool allowlist or turn budget (`restrictions_unenforced`), so work ran
+/// on a fallback account instead. Metadata only: account ids, models, role, chain id/revision.
+pub const RESTRICTIONS_SKIPPED: &str = "PROVIDER_FAILOVER.RESTRICTIONS.SKIPPED";
 /// Tamma's chat ran out of usage: it offered the next ranked account instead of switching.
 /// Account ids, window and reset time only.
 pub const QUOTA_SWITCH_OFFERED: &str = "PROVIDER_FAILOVER.QUOTA.SWITCH_OFFERED";

@@ -55,6 +55,11 @@ impl Investigation {
         let Some(store) = self.store.upgrade() else {
             return Ok(());
         };
+        let mut req = req.clone();
+        let live_turn_id = req
+            .live_turn_id
+            .get_or_insert_with(|| uuid::Uuid::now_v7().to_string())
+            .clone();
         let open = store.tx(|tx| {
             let current = load_workflow(tx, &wf.workflow_id)?;
             // Approval can finish during the Git check and leave work waiting at a later gate.
@@ -69,6 +74,7 @@ impl Investigation {
                     project_id: &req.project_id,
                     turn_id: &req.op_id,
                     run_id: None,
+                    live_turn_id: Some(&live_turn_id),
                 },
                 set,
             )?;
@@ -78,7 +84,7 @@ impl Investigation {
         if !open {
             return Ok(());
         }
-        let Some(text) = self.findings(req) else {
+        let Some(text) = self.findings(&req) else {
             return Ok(());
         };
         if clean_head(&self.workspace, &self.repo).as_deref() != Some(&oid) {
@@ -170,6 +176,7 @@ impl Workflows {
             attempt: 1,
             round: 0,
             exclude_accounts: vec![],
+            live_turn_id: None,
         };
         std::thread::Builder::new()
             .name("tamma-investigation".into())

@@ -3,7 +3,7 @@
   on top. Pure inline SVG (no chart library), scales to its container.
 -->
 <script lang="ts">
-  import { fmtTokens, fmtUsd, type TrendPoint } from "../../usage/model";
+  import { fmtCost, fmtTokens, type TrendPoint } from "../../usage/model";
 
   let { points, label = "Usage trend", height = 120 }: { points: TrendPoint[]; label?: string; height?: number } = $props();
   const W = 600;
@@ -23,7 +23,7 @@
     <span class="flex items-center gap-1"><span class="inline-block size-2 rounded-sm bg-accent/60"></span>Tokens</span>
     <span class="flex items-center gap-1"><span class="inline-block h-0.5 w-3 bg-steer"></span>Est. cost</span>
     <span class="ml-auto tabular-nums">
-      {#if hovered}{hovered.label} · {fmtTokens(hovered.tokens)} tokens · {fmtUsd(hovered.cost)}{:else}{fmtTokens(totalTokens)} tokens in range{/if}
+      {#if hovered}{hovered.label} · {fmtTokens(hovered.tokens)} tokens · {fmtCost(hovered.cost, { hasKnownCost: hovered.hasKnownCost, incompletePricing: hovered.incompletePricing, hasRecords: hovered.tokens > 0 || hovered.hasKnownCost === false })}{:else}{fmtTokens(totalTokens)} tokens in range{/if}
     </span>
   </figcaption>
   <svg viewBox="0 0 {W} {height}" preserveAspectRatio="none" class="block h-[120px] w-full" role="img" aria-label="{label}: {points.length} buckets">
