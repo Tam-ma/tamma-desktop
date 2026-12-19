@@ -1134,9 +1134,11 @@ impl Project {
             .unwrap_or(false);
         let has_indexed: bool = self
             .conn
-            .query_row("SELECT EXISTS(SELECT 1 FROM search_meta LIMIT 1)", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM search_meta LIMIT 1)",
+                [],
+                |r| r.get(0),
+            )
             .unwrap_or(false);
         if has_records && !has_indexed {
             let mut cache = None;

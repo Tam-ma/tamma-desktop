@@ -138,10 +138,7 @@ fn execute_readonly_search(context_dir: &Path, query: &SearchQuery) -> Result<Ve
     }
     // Preserve FTS5 bm25 relevance across projects (lower/more negative bm25 is more relevant),
     // tie-breaking by most recent timestamp.
-    ranked_hits.sort_by(|a, b| {
-        a.0.total_cmp(&b.0)
-            .then_with(|| b.1.at_ms.cmp(&a.1.at_ms))
-    });
+    ranked_hits.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.at_ms.cmp(&a.1.at_ms)));
     ranked_hits.truncate(limit);
     Ok(ranked_hits.into_iter().map(|(_, hit)| hit).collect())
 }
