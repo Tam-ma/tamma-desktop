@@ -485,3 +485,29 @@ fn a_page_that_never_finishes_loading_does_not_stall_later_clicks() {
     );
     backend.close_tab(&tab);
 }
+
+/// A navigate to a page whose icon never answers waits for the icon request at most once:
+/// 5 s after `load`, then a 1.5 s settle. Waiting for it a second time would take 5 s more.
+const HUNG_ICON_STEP_LIMIT: Duration = Duration::from_millis(9000);
+
+#[test]
+fn an_icon_request_that_never_finishes_is_waited_for_only_once() {
+    let Some((backend, tab, _dir)) = browser() else {
+        return;
+    };
+    let site = Site::start(vec![
+        page(
+            "/",
+            "<link rel=\"icon\" href=\"/hung-icon.png\">",
+            "<h1>Hung icon</h1>",
+        ),
+        not_found_after("/hung-icon.png", Duration::from_secs(120)),
+    ]);
+    let (res, step) = timed(|| backend.navigate(&tab, &site.url("/")));
+    res.unwrap();
+    assert!(
+        step < HUNG_ICON_STEP_LIMIT,
+        "a navigate whose icon never answers took {step:?}"
+    );
+    backend.close_tab(&tab);
+}

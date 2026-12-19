@@ -384,8 +384,9 @@ struct RequestMethodTracker {
     /// Active isolated-world `executionContextId` for [`DECLARED_ICONS_WORLD_NAME`] per `frameId`.
     icon_worlds_by_frame: HashMap<String, i64>,
     /// Chrome's own favicon requests (browser-initiated `GET`, resource type `Other`) for the
-    /// current document that have started but not finished, by request id, with their URL.
-    favicon_fetches_in_flight: HashMap<String, String>,
+    /// current document that have started but not finished, by request id, with their URL and
+    /// when they were first seen.
+    favicon_fetches_in_flight: HashMap<String, (String, Instant)>,
     /// True once one of Chrome's favicon requests for the current document has finished, with
     /// any status. See [`HeadlessChromiumBackend::wait_for_document_favicon`].
     favicon_fetch_finished: bool,
@@ -476,14 +477,19 @@ impl RequestMethodTracker {
             // keep the URL Chrome first asked for, which is the one it will not ask for again.
             self.favicon_fetches_in_flight
                 .entry(request_id.to_owned())
-                .or_insert_with(|| strip_fragment(url.unwrap_or_default()).to_owned());
+                .or_insert_with(|| {
+                    (
+                        strip_fragment(url.unwrap_or_default()).to_owned(),
+                        Instant::now(),
+                    )
+                });
         }
     }
 
     /// Notes that a request finished or failed. A cancelled favicon request has no result, so
     /// Chrome will request that icon again: it neither ends the wait nor counts as fetched.
     fn note_request_done(&mut self, request_id: &str, canceled: bool) {
-        if let Some(url) = self.favicon_fetches_in_flight.remove(request_id) {
+        if let Some((url, _)) = self.favicon_fetches_in_flight.remove(request_id) {
             if canceled {
                 return;
             }
@@ -493,6 +499,15 @@ impl RequestMethodTracker {
             }
             self.fetched_icon_urls.insert(url);
         }
+    }
+
+    /// Whether one of Chrome's favicon requests for the current document is in flight and was
+    /// sent less than [`FAVICON_FETCH_MAX_WAIT`] ago. One that has taken longer is not waited
+    /// for again, so no icon request holds up more than that in all.
+    fn favicon_fetch_pending(&self, now: Instant) -> bool {
+        self.favicon_fetches_in_flight
+            .values()
+            .any(|(_, started)| now.saturating_duration_since(*started) < FAVICON_FETCH_MAX_WAIT)
     }
 
     #[cfg(test)]
@@ -1357,9 +1372,16 @@ impl HeadlessChromiumBackend {
     }
 
     /// Bounded settle wait after navigation or user interaction:
-    /// 1. waits for in-flight HTTP/fetch requests to go quiet (bounded);
+    /// 1. waits for in-flight HTTP/fetch requests to go quiet (bounded by `max_wait`), and past
+    ///    that bound for Chrome's own favicon requests that are in flight, each until
+    ///    [`FAVICON_FETCH_MAX_WAIT`] after it was sent;
     /// 2. waits for `document.readyState === 'complete'`, `document.fonts.ready`,
     ///    non-infinite CSS animations/transitions, and two animation frames.
+    ///
+    /// A page can change its icons at any time after `load`, and Chrome then requests the new
+    /// icon. Its 404 is a finding only once it is in the console, so a favicon request Chrome
+    /// has already sent is waited for even past `max_wait`. One that Chrome has not sent yet
+    /// when the settle ends is not: nothing says it is coming.
     fn wait_for_settle(t: &mut HeadlessTab, max_wait: Duration) {
         let deadline = Instant::now() + max_wait;
         let mut quiet_since: Option<Instant> = None;
@@ -1373,7 +1395,8 @@ impl HeadlessChromiumBackend {
             } else {
                 quiet_since = None;
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline && !t.process.request_methods.favicon_fetch_pending(now) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
@@ -2548,6 +2571,42 @@ mod tests {
             )],
         );
         assert!(!tracker.top_frame_loading);
+    }
+
+    #[test]
+    fn a_favicon_request_is_pending_only_while_in_flight_and_younger_than_the_cap() {
+        let mut tracker = RequestMethodTracker {
+            current_loader_id: Some("doc".to_owned()),
+            ..RequestMethodTracker::default()
+        };
+        let now = Instant::now();
+        assert!(!tracker.favicon_fetch_pending(now), "nothing was sent");
+        tracker.note_request_started(
+            "icon",
+            Some("GET"),
+            Some("https://fixture.invalid/icon.png"),
+            Some("Other"),
+            Some("other"),
+            Some("doc"),
+        );
+        assert!(tracker.favicon_fetch_pending(Instant::now()));
+        // A request that has been in flight for the whole cap is not waited for again.
+        assert!(!tracker.favicon_fetch_pending(Instant::now() + FAVICON_FETCH_MAX_WAIT));
+        tracker.note_request_done("icon", false);
+        assert!(
+            !tracker.favicon_fetch_pending(Instant::now()),
+            "it finished"
+        );
+        // A page's own request is not one of Chrome's favicon requests.
+        tracker.note_request_started(
+            "app",
+            Some("GET"),
+            Some("https://fixture.invalid/data.json"),
+            Some("Fetch"),
+            Some("script"),
+            Some("doc"),
+        );
+        assert!(!tracker.favicon_fetch_pending(Instant::now()));
     }
 
     #[test]
