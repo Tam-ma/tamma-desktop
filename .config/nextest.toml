@@ -22,3 +22,12 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 filter = 'package(tamma-store) & binary(perf_gates)'
 threads-required = "num-test-threads"
 success-output = "final"
+
+# The Windows full-workspace job builds once into an archive and runs it in shards. Besides the
+# test and workspace binaries the archive needs the uniffi cdylib, which
+# crates/tamma-saqr-ffi/tests/bindings.rs looks for under the build root marked by CACHEDIR.TAG.
+[profile.ci.archive]
+include = [
+    { path = "debug/tamma_saqr_ffi.dll", relative-to = "target", on-missing = "error" },
+    { path = "CACHEDIR.TAG", relative-to = "target", on-missing = "warn" },
+]
