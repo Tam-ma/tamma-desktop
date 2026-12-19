@@ -3802,7 +3802,7 @@ fn headless_icon_a_script_adds_after_load_answered_after_the_settle_cap_still_bl
             "/late-missing-icon.png",
         ),
     );
-    let (vv, paths, _, _) = run_headless_site_fixture_with_delay(
+    let (vv, paths, _, arrivals) = run_headless_site_fixture_with_delay(
         "/",
         vec![("/", html)],
         "UI-LATE-SLOW-BROKEN-ICON",
@@ -3818,9 +3818,23 @@ fn headless_icon_a_script_adds_after_load_answered_after_the_settle_cap_still_bl
         paths.iter().any(|p| p == "/late-missing-icon.png"),
         "Chrome should request the icon the script added; seen={paths:?}, vv={vv}"
     );
+    // This test needs Chrome to send the added icon's request inside the 1.5 s settle that
+    // starts once the first icon is fetched: the settle waits only for a request Chrome has
+    // sent. Every `icon_scenario_script` test needs the same. The gap is reported, not
+    // asserted, so a failure caused by that bound is told apart from one in the wait.
+    let arrived = |path: &str| {
+        arrivals
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, at)| *at)
+            .unwrap_or_else(|| panic!("no request for {path}: {arrivals:?}"))
+    };
+    let sent_after = arrived("/late-missing-icon.png") - arrived("/ok.ico");
     assert_eq!(
         vv["passed"], false,
-        "an added icon's 404 answered after the settle cap must still block: {vv}"
+        "an added icon's 404 answered after the settle cap must still block. Chrome requested \
+         the added icon {sent_after:?} after the first one; if that is more than about 1.5 s, \
+         the settle had ended before the request was sent: {vv}"
     );
     assert_eq!(vv["blocks_completion"], true, "{vv}");
     assert!(

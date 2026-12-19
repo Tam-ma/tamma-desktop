@@ -503,12 +503,12 @@ impl RequestMethodTracker {
     }
 
     /// Whether one of Chrome's favicon requests for the current document is in flight and the
-    /// backend saw it start less than [`FAVICON_FETCH_MAX_WAIT`] ago. One that has taken longer
-    /// is not waited for again, so a single hung icon is waited for once.
-    fn favicon_fetch_pending(&self, now: Instant) -> bool {
+    /// backend saw it start less than `max_age` ago. One that has taken longer is not waited for
+    /// again, so a single hung icon is waited for once.
+    fn favicon_fetch_pending(&self, now: Instant, max_age: Duration) -> bool {
         self.favicon_fetches_in_flight
             .values()
-            .any(|(_, started)| now.saturating_duration_since(*started) < FAVICON_FETCH_MAX_WAIT)
+            .any(|(_, started)| now.saturating_duration_since(*started) < max_age)
     }
 
     #[cfg(test)]
@@ -1121,6 +1121,7 @@ struct HeadlessTab {
     /// True when `Page.addScriptToEvaluateOnNewDocument` installed [`DECLARED_ICONS_OBSERVER_JS`]
     /// in [`DECLARED_ICONS_WORLD_NAME`] (always true in production `open_tab`).
     observer_installed: bool,
+    favicon_wait: FaviconWaitLimits,
 }
 
 impl HeadlessTab {
@@ -1287,11 +1288,31 @@ struct HeadlessState {
     tabs: HashMap<String, HeadlessTab>,
 }
 
+/// How long the backend waits for Chrome's favicon requests. Production always uses
+/// [`FaviconWaitLimits::DEFAULT`].
+#[derive(Debug, Clone, Copy)]
+struct FaviconWaitLimits {
+    /// The longest a new document's first favicon request is waited for, and the longest one
+    /// favicon request is waited for, counted from when the backend saw it start.
+    per_request: Duration,
+    /// The longest a settle waits past its own cap for favicon requests, however many the page
+    /// starts.
+    past_settle_cap: Duration,
+}
+
+impl FaviconWaitLimits {
+    const DEFAULT: Self = Self {
+        per_request: FAVICON_FETCH_MAX_WAIT,
+        past_settle_cap: FAVICON_FETCH_MAX_WAIT,
+    };
+}
+
 /// Headless Chromium backend implementing [`BrowserBackend`].
 #[derive(Debug, Clone)]
 pub struct HeadlessChromiumBackend {
     binary: Option<PathBuf>,
     state: Arc<Mutex<HeadlessState>>,
+    favicon_wait: FaviconWaitLimits,
 }
 
 impl HeadlessChromiumBackend {
@@ -1305,7 +1326,27 @@ impl HeadlessChromiumBackend {
         HeadlessChromiumBackend {
             binary,
             state: Arc::new(Mutex::new(HeadlessState::default())),
+            favicon_wait: FaviconWaitLimits::DEFAULT,
         }
+    }
+
+    /// Replaces the favicon waits of tabs opened from now on (both 5 s in production), so a
+    /// test can put the times at which it passes and fails far apart.
+    /// - `per_request`: how long one of Chrome's favicon requests is waited for, from when the
+    ///   backend saw it start, and how long a new document's first one is waited for.
+    /// - `past_settle_cap`: how long a settle waits in all, past its own cap, for them.
+    #[cfg(feature = "test-fixtures")]
+    #[must_use]
+    pub fn with_favicon_wait_limits(
+        mut self,
+        per_request: Duration,
+        past_settle_cap: Duration,
+    ) -> Self {
+        self.favicon_wait = FaviconWaitLimits {
+            per_request,
+            past_settle_cap,
+        };
+        self
     }
 
     /// The resolved Chromium/Chrome executable path, if present on this host.
@@ -1376,7 +1417,7 @@ impl HeadlessChromiumBackend {
     /// 1. waits for in-flight HTTP/fetch requests to go quiet (bounded by `max_wait`), and past
     ///    that bound for Chrome's own favicon requests that are in flight, each until
     ///    [`FAVICON_FETCH_MAX_WAIT`] after the backend saw it start, and in all until `max_wait`
-    ///    plus [`FAVICON_FETCH_MAX_WAIT`];
+    ///    plus [`FAVICON_FETCH_MAX_WAIT`] (both from the tab's [`FaviconWaitLimits`]);
     /// 2. waits for `document.readyState === 'complete'`, `document.fonts.ready`,
     ///    non-infinite CSS animations/transitions, and two animation frames.
     ///
@@ -1387,7 +1428,8 @@ impl HeadlessChromiumBackend {
     /// that keeps pointing its icon at new URLs that never answer from holding the settle.
     fn wait_for_settle(t: &mut HeadlessTab, max_wait: Duration) {
         let deadline = Instant::now() + max_wait;
-        let hard_deadline = deadline + FAVICON_FETCH_MAX_WAIT;
+        let limits = t.favicon_wait;
+        let hard_deadline = deadline + limits.past_settle_cap;
         let mut quiet_since: Option<Instant> = None;
         loop {
             t.drain_cdp();
@@ -1401,7 +1443,11 @@ impl HeadlessChromiumBackend {
             }
             let now = Instant::now();
             if now >= hard_deadline
-                || (now >= deadline && !t.process.request_methods.favicon_fetch_pending(now))
+                || (now >= deadline
+                    && !t
+                        .process
+                        .request_methods
+                        .favicon_fetch_pending(now, limits.per_request))
             {
                 break;
             }
@@ -1567,8 +1613,8 @@ const FAVICON_FETCH_MAX_WAIT: Duration = Duration::from_secs(5);
 /// The cost: a click whose navigation takes longer to commit than the first settle plus this
 /// wait returns without the new document's `load` and favicon wait. The first settle takes at
 /// most 1.5 s, or up to 6.5 s while one of Chrome's favicon requests is in flight, so that is
-/// a commit later than about 4.5 s, or up to 9.5 s. That document's icon 404 is logged only later, and the next call sees the
-/// committed page.
+/// a commit later than about 4.5 s, or up to 9.5 s. That document's icon 404 is logged only
+/// later, and the next call sees the committed page.
 const LATE_COMMIT_MAX_WAIT: Duration = Duration::from_secs(3);
 
 /// Icon URLs remembered per tab before the set starts over.
@@ -1780,6 +1826,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
                 network: Vec::new(),
                 in_flight: HashSet::new(),
                 observer_installed: true,
+                favicon_wait: self.favicon_wait,
             },
         );
         Ok(tab_id)
@@ -1867,7 +1914,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
                 if t.observer_installed && !t.process.request_methods.has_snapshotted_loader(lid) {
                     t.snapshot_declared_icons_now();
                 }
-                Self::wait_for_document_favicon(t, FAVICON_FETCH_MAX_WAIT);
+                Self::wait_for_document_favicon(t, t.favicon_wait.per_request);
             }
             Self::wait_for_settle(t, Duration::from_millis(1500));
             let current_url = Self::eval_in_tab(t, "window.location.href", false)?
@@ -1939,7 +1986,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
             // A click that loaded a new document gets the same wait as `navigate` for that
             // document's `load` and favicon request, then settles again.
             if t.process.request_methods.document_commits != commits_before {
-                Self::wait_for_document_favicon(t, FAVICON_FETCH_MAX_WAIT);
+                Self::wait_for_document_favicon(t, t.favicon_wait.per_request);
                 Self::wait_for_settle(t, Duration::from_millis(1500));
             }
             if let Ok(href_val) = Self::eval_in_tab(t, "window.location.href", false) {
@@ -2587,7 +2634,8 @@ mod tests {
             ..RequestMethodTracker::default()
         };
         let now = Instant::now();
-        assert!(!tracker.favicon_fetch_pending(now), "nothing was sent");
+        let cap = FAVICON_FETCH_MAX_WAIT;
+        assert!(!tracker.favicon_fetch_pending(now, cap), "nothing was sent");
         tracker.note_request_started(
             "icon",
             Some("GET"),
@@ -2596,12 +2644,12 @@ mod tests {
             Some("other"),
             Some("doc"),
         );
-        assert!(tracker.favicon_fetch_pending(Instant::now()));
+        assert!(tracker.favicon_fetch_pending(Instant::now(), cap));
         // A request that has been in flight for the whole cap is not waited for again.
-        assert!(!tracker.favicon_fetch_pending(Instant::now() + FAVICON_FETCH_MAX_WAIT));
+        assert!(!tracker.favicon_fetch_pending(Instant::now() + cap, cap));
         tracker.note_request_done("icon", false);
         assert!(
-            !tracker.favicon_fetch_pending(Instant::now()),
+            !tracker.favicon_fetch_pending(Instant::now(), cap),
             "it finished"
         );
         // A page's own request is not one of Chrome's favicon requests.
@@ -2613,7 +2661,7 @@ mod tests {
             Some("script"),
             Some("doc"),
         );
-        assert!(!tracker.favicon_fetch_pending(Instant::now()));
+        assert!(!tracker.favicon_fetch_pending(Instant::now(), cap));
     }
 
     #[test]
@@ -2782,6 +2830,7 @@ mod tests {
             network: Vec::new(),
             in_flight: HashSet::new(),
             observer_installed: false,
+            favicon_wait: FaviconWaitLimits::DEFAULT,
         };
         tab.ingest(vec![CdpEvent {
             session_id: Some("session".to_owned()),

@@ -69,10 +69,13 @@ fn icon(path: &'static str) -> Route {
     }
 }
 
-/// A local HTTP server that answers `routes` (anything else is a 404) and logs every path it
-/// answered.
+/// A local HTTP server that answers `routes` (anything else is a 404). It logs every path it
+/// received, and every path it answered. A path goes in the answered log just before the
+/// server writes the answer, so a step that returned only after Chrome had the answer always
+/// finds it there, and one that returned before the server answered never does.
 struct Site {
     addr: SocketAddr,
+    received: Arc<Mutex<Vec<String>>>,
     answered: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -83,21 +86,25 @@ impl Site {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let routes = Arc::new(routes);
+        let received = Arc::new(Mutex::new(Vec::new()));
         let answered = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        let (answered_srv, stop_srv) = (answered.clone(), stop.clone());
+        let (received_srv, answered_srv, stop_srv) =
+            (received.clone(), answered.clone(), stop.clone());
         let handle = std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if stop_srv.load(Ordering::SeqCst) {
                     break;
                 }
                 let Ok(stream) = stream else { break };
-                let (routes, answered) = (routes.clone(), answered_srv.clone());
-                std::thread::spawn(move || serve(stream, &routes, &answered));
+                let (routes, received, answered) =
+                    (routes.clone(), received_srv.clone(), answered_srv.clone());
+                std::thread::spawn(move || serve(stream, &routes, &received, &answered));
             }
         });
         Self {
             addr,
+            received,
             answered,
             stop,
             handle: Some(handle),
@@ -108,14 +115,21 @@ impl Site {
         format!("http://{}{path}", self.addr)
     }
 
-    fn answered(&self, path: &str) -> usize {
-        self.answered
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|p| *p == path)
-            .count()
+    fn received(&self, path: &str) -> usize {
+        count(&self.received, |p| p == path)
     }
+
+    fn answered(&self, path: &str) -> usize {
+        count(&self.answered, |p| p == path)
+    }
+
+    fn received_starting_with(&self, prefix: &str) -> usize {
+        count(&self.received, |p| p.starts_with(prefix))
+    }
+}
+
+fn count(log: &Mutex<Vec<String>>, matches: impl Fn(&str) -> bool) -> usize {
+    log.lock().unwrap().iter().filter(|p| matches(p)).count()
 }
 
 impl Drop for Site {
@@ -128,7 +142,12 @@ impl Drop for Site {
     }
 }
 
-fn serve(mut stream: TcpStream, routes: &[Route], answered: &Mutex<Vec<String>>) {
+fn serve(
+    mut stream: TcpStream,
+    routes: &[Route],
+    received: &Mutex<Vec<String>>,
+    answered: &Mutex<Vec<String>>,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut buf = [0u8; 4096];
     let n = stream.read(&mut buf).unwrap_or(0);
@@ -142,6 +161,7 @@ fn serve(mut stream: TcpStream, routes: &[Route], answered: &Mutex<Vec<String>>)
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or("/")
         .to_owned();
+    received.lock().unwrap().push(path.clone());
     let (status, content_type, body, delay, location) = match routes.iter().find(|r| r.path == path)
     {
         Some(r) => (
@@ -160,6 +180,7 @@ fn serve(mut stream: TcpStream, routes: &[Route], answered: &Mutex<Vec<String>>)
         ),
     };
     std::thread::sleep(delay);
+    answered.lock().unwrap().push(path);
     let location = location
         .map(|to| format!("Location: {to}\r\n"))
         .unwrap_or_default();
@@ -170,11 +191,17 @@ fn serve(mut stream: TcpStream, routes: &[Route], answered: &Mutex<Vec<String>>)
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
-    answered.lock().unwrap().push(path);
 }
 
 /// A headless browser with one open tab, or `None` (skip) without a Chromium-based browser.
 fn browser() -> Option<(HeadlessChromiumBackend, String, tempfile::TempDir)> {
+    browser_with(|backend| backend)
+}
+
+/// [`browser`], with `configure` applied to the backend before it opens the tab.
+fn browser_with(
+    configure: impl FnOnce(HeadlessChromiumBackend) -> HeadlessChromiumBackend,
+) -> Option<(HeadlessChromiumBackend, String, tempfile::TempDir)> {
     let Some(bin) = find_chromium_binary() else {
         assert!(
             std::env::var("TAMMA_REQUIRE_HEADLESS_CHROME").as_deref() != Ok("1"),
@@ -191,7 +218,7 @@ fn browser() -> Option<(HeadlessChromiumBackend, String, tempfile::TempDir)> {
         open_id: "favicon-wait".into(),
     };
     std::fs::create_dir_all(&profile.dir).unwrap();
-    let backend = HeadlessChromiumBackend::with_binary(Some(bin));
+    let backend = configure(HeadlessChromiumBackend::with_binary(Some(bin)));
     let tab = backend.open_tab(TabTarget::Profile(&profile)).unwrap();
     Some((backend, tab, dir))
 }
@@ -486,14 +513,19 @@ fn a_page_that_never_finishes_loading_does_not_stall_later_clicks() {
     backend.close_tab(&tab);
 }
 
-/// A navigate to a page whose icon never answers waits for the icon request at most once:
-/// 5 s after `load`, then a 1.5 s settle (about 7 s measured). Waiting for it again in the
-/// settle adds up to 5 s more (about 10.2 s measured), so the limit sits between the two.
-const HUNG_ICON_STEP_LIMIT: Duration = Duration::from_millis(9_500);
+/// How long the two tests below hold an icon's answer. Each shrinks one of the backend's favicon
+/// waits and stretches the other far past this, so a step that is bounded only by the stretched
+/// wait returns after the server answers, and a correct step returns long before.
+const ICON_HOLD: Duration = Duration::from_secs(30);
 
 #[test]
 fn an_icon_request_that_never_finishes_is_waited_for_only_once() {
-    let Some((backend, tab, _dir)) = browser() else {
+    // One request is waited for at most 2 s; a settle may wait 60 s past its cap in all. A
+    // navigate therefore waits for the hung icon 2 s after `load` and then settles for 1.5 s.
+    // A settle that waited for the same request again would wait until the server answers.
+    let Some((backend, tab, _dir)) = browser_with(|backend| {
+        backend.with_favicon_wait_limits(Duration::from_secs(2), Duration::from_secs(60))
+    }) else {
         return;
     };
     let site = Site::start(vec![
@@ -502,31 +534,79 @@ fn an_icon_request_that_never_finishes_is_waited_for_only_once() {
             "<link rel=\"icon\" href=\"/hung-icon.png\">",
             "<h1>Hung icon</h1>",
         ),
-        not_found_after("/hung-icon.png", Duration::from_secs(120)),
+        not_found_after("/hung-icon.png", ICON_HOLD),
     ]);
-    let (res, step) = timed(|| backend.navigate(&tab, &site.url("/")));
-    res.unwrap();
-    assert!(
-        step < HUNG_ICON_STEP_LIMIT,
-        "a navigate whose icon never answers took {step:?}"
+    backend.navigate(&tab, &site.url("/")).unwrap();
+    assert_eq!(
+        site.received("/hung-icon.png"),
+        1,
+        "Chrome must have requested the icon once while navigate waited for it"
+    );
+    assert_eq!(
+        site.answered("/hung-icon.png"),
+        0,
+        "navigate waited for the icon request again after its 2 s and returned only once the \
+         server answered it, {ICON_HOLD:?} after the request"
     );
     backend.close_tab(&tab);
 }
 
+/// Longer than the 1.5 s settle that follows a click, and well inside the 5 s that the settle
+/// then waits for one of Chrome's favicon requests.
+const CLICK_ICON_DELAY: Duration = Duration::from_millis(3000);
+
+#[test]
+fn a_click_that_points_the_icon_at_a_slow_url_returns_only_after_the_server_answered_it() {
+    let Some((backend, tab, _dir)) = browser() else {
+        return;
+    };
+    let site = Site::start(vec![
+        icon("/ok.ico"),
+        page(
+            "/",
+            "<link id=\"ic\" rel=\"icon\" href=\"/ok.ico\">",
+            "<h1>Slow icon</h1><button onclick=\"document.getElementById('ic').href = '/slow-click-icon.png'\">Swap icon</button>",
+        ),
+        not_found_after("/slow-click-icon.png", CLICK_ICON_DELAY),
+    ]);
+    backend.navigate(&tab, &site.url("/")).unwrap();
+    assert_eq!(
+        site.answered("/ok.ico"),
+        1,
+        "navigate must wait for the first icon"
+    );
+    click_link(&backend, &tab, "Swap icon");
+    // Chrome sends the request during the click's 1.5 s settle. Only one that it has sent by
+    // then is waited for, so without it this test checks nothing.
+    assert_eq!(
+        site.received("/slow-click-icon.png"),
+        1,
+        "Chrome did not request the new icon before the click returned"
+    );
+    assert_eq!(
+        site.answered("/slow-click-icon.png"),
+        1,
+        "the click returned before the server answered the icon it pointed the page at, so its \
+         404 was not in the log yet: {:?}",
+        backend.network(&tab).unwrap()
+    );
+    assert!(icon_404_logged(&backend, &tab, "/slow-click-icon.png"));
+    backend.close_tab(&tab);
+}
+
 /// How often, and how many times, the page below points its icon at a new URL that never
-/// answers, starting at the click. The swaps go on for about 14 s, much longer than any
-/// settle may take.
+/// answers, starting at the click. The swaps go on for about 13 s.
 const ICON_SWAP_EVERY_MS: u32 = 700;
 const ICON_SWAPS: u32 = 20;
 
-/// A settle may wait 1.5 s, and then up to 5 s more for Chrome's icon requests, so a click
-/// whose page keeps sending new ones still returns after about 6.5 s. Without a total bound it
-/// would return 5 s after the last swap, about 19 s.
-const ICON_SWAP_STEP_LIMIT: Duration = Duration::from_secs(11);
-
 #[test]
 fn a_page_that_keeps_swapping_to_hung_icons_does_not_hold_a_click_past_the_bound() {
-    let Some((backend, tab, _dir)) = browser() else {
+    // Each request is waited for up to 60 s, but a settle waits at most 2 s past its cap in
+    // all, so the click returns after about 3.5 s, while the page is still swapping. Without
+    // the total bound the click would wait for every swap, and then 60 s for the last one.
+    let Some((backend, tab, _dir)) = browser_with(|backend| {
+        backend.with_favicon_wait_limits(Duration::from_secs(60), Duration::from_secs(2))
+    }) else {
         return;
     };
     let mut routes = vec![
@@ -535,20 +615,28 @@ fn a_page_that_keeps_swapping_to_hung_icons_does_not_hold_a_click_past_the_bound
             "/",
             "<link id=\"ic\" rel=\"icon\" href=\"/ok.ico\">",
             &format!(
-                "<h1>Swapping icons</h1><button onclick=\"let n = 0; const swap = () => {{ document.getElementById('ic').href = '/hung-' + n + '.png'; n += 1; }}; swap(); const t = setInterval(() => {{ swap(); if (n === {ICON_SWAPS}) clearInterval(t); }}, {ICON_SWAP_EVERY_MS});\">Swap icons</button>"
+                "<h1>Swapping icons</h1><button onclick=\"window.swaps = 0; const swap = () => {{ document.getElementById('ic').href = '/hung-' + swaps + '.png'; swaps += 1; }}; swap(); const t = setInterval(() => {{ swap(); if (swaps === {ICON_SWAPS}) clearInterval(t); }}, {ICON_SWAP_EVERY_MS});\">Swap icons</button>"
             ),
         ),
     ];
     for n in 0..ICON_SWAPS {
         let path: &'static str = Box::leak(format!("/hung-{n}.png").into_boxed_str());
-        routes.push(not_found_after(path, Duration::from_secs(120)));
+        routes.push(not_found_after(path, ICON_HOLD));
     }
     let site = Site::start(routes);
     backend.navigate(&tab, &site.url("/")).unwrap();
-    let step = click_link(&backend, &tab, "Swap icons");
+    click_link(&backend, &tab, "Swap icons");
+    // The page's own count, not the server's: Chrome opens at most 6 connections to a host, so
+    // the hung icons hold back its later icon requests.
+    let swaps = backend.evaluate_json(&tab, "window.swaps").unwrap();
     assert!(
-        step < ICON_SWAP_STEP_LIMIT,
-        "a click on a page that keeps swapping its icon took {step:?}"
+        site.received_starting_with("/hung-") >= 1,
+        "Chrome never requested a swapped icon during the click"
+    );
+    assert!(
+        swaps.as_u64().unwrap() < u64::from(ICON_SWAPS),
+        "the click returned only after the page had made all {ICON_SWAPS} swaps ({swaps}), so \
+         the settle kept waiting for new icon requests past its total bound"
     );
     backend.close_tab(&tab);
 }
