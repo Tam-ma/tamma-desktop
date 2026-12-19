@@ -1062,7 +1062,11 @@ mod tests {
                 ),
                 "{key:?}"
             );
-            assert!(prompt.contains("plan a test in `testIntent`"), "{key:?}");
+            assert!(
+                prompt.contains("preserve that behaviour without changing the code or spec"),
+                "{key:?}"
+            );
+            assert!(!prompt.contains("plan a test in `testIntent`"), "{key:?}");
             assert!(
                 prompt.contains("do not plan a separate passing test for it"),
                 "{key:?}"
