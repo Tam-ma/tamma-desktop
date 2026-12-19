@@ -33,9 +33,9 @@ use crate::driver::{
     UserQuestionRequest,
 };
 use crate::drivers::harness::{
-    classify_text, claude_limit_notice_error, claude_result_after_with_models, claude_usage,
-    claude_usage_reported, is_claude_limit_notice, normalize_claude_model, safe_token,
-    HarnessDriver, HarnessSpec,
+    classify_stderr, classify_text, claude_limit_notice_error, claude_result_after_with_models,
+    claude_usage, claude_usage_reported, is_claude_limit_notice, normalize_claude_model,
+    safe_token, HarnessDriver, HarnessSpec,
 };
 use crate::ids::DriverKind;
 use crate::mcp_config::{mcp_servers_json, merge_servers, validate_servers, McpConfigFile};
@@ -1496,7 +1496,7 @@ fn drive_inner(
             let mut e = if stderr.trim().is_empty() {
                 ProviderError::new(ErrorKind::Unavailable, "the Claude peer exited at startup")
             } else {
-                classify_text(&stderr)
+                classify_stderr(&stderr)
             };
             if e.kind == ErrorKind::Unknown {
                 e.kind = ErrorKind::Unavailable;
@@ -1737,7 +1737,7 @@ fn drive_inner(
             r
         }
         (None, None) if !stderr.trim().is_empty() => {
-            let mut e = classify_text(&stderr);
+            let mut e = classify_stderr(&stderr);
             e.outcome_uncertain = e.kind == ErrorKind::Unknown;
             Err(attach_claude_partial(e, None, &mut st, launched_model))
         }

@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 19;
+pub const SCHEMA_VERSION: i64 = 20;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -720,10 +720,29 @@ fn migrate_18(tx: &rusqlite::Transaction<'_>, now: &str) -> Result<()> {
     Ok(())
 }
 
-/// Schema 19: indexed durable state table for held out-of-allowlist tool decisions so bounded
+/// Schema 19: a requirements run's trouble with its current step, kept across restarts and
+/// resumes ([`crate::requirements::store::StageTrouble`]): replies in a row that did not
+/// succeed, the failed ones among them, pauses in a row, and until when it is paused.
+fn migrate_19(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    for (column, kind) in [
+        ("trouble_in_a_row", "INTEGER NOT NULL DEFAULT 0"),
+        ("failed_in_a_row", "INTEGER NOT NULL DEFAULT 0"),
+        ("pauses_in_a_row", "INTEGER NOT NULL DEFAULT 0"),
+        ("paused_until_ms", "INTEGER"),
+    ] {
+        if !has_column(tx, "requirements_runs", column)? {
+            tx.execute_batch(&format!(
+                "ALTER TABLE requirements_runs ADD COLUMN {column} {kind}"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+/// Schema 20: indexed durable state table for held out-of-allowlist tool decisions so bounded
 /// recovery reads O(1) by `decision_key` on a separate read connection and never confuses an
 /// uncommitted or expired provisional decision with `proceed`.
-fn migrate_19(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+fn migrate_20(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS held_tool_decisions (
              decision_key TEXT PRIMARY KEY,
@@ -758,6 +777,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (17, migrate_17),
     (18, migrate_18),
     (19, migrate_19),
+    (20, migrate_20),
 ];
 
 /// Opens (creating if needed) and migrates the database.

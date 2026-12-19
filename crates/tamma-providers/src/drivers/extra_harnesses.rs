@@ -38,7 +38,9 @@ use crate::driver::{
     TurnExecutionContext, TurnOutcome, TurnRequest,
 };
 use crate::drivers::claude::SessionLimits;
-use crate::drivers::harness::{classify_text, safe_token, HarnessDriver, HarnessSpec};
+use crate::drivers::harness::{
+    classify_stderr, classify_text, safe_token, HarnessDriver, HarnessSpec,
+};
 use crate::ids::DriverKind;
 use crate::mcp_config::{merge_servers, validate_servers, McpConfigFile};
 
@@ -1725,7 +1727,7 @@ fn drive(
             let mut e = if stderr.trim().is_empty() {
                 ProviderError::new(ErrorKind::Unavailable, "the harness exited at startup")
             } else {
-                classify_text(&stderr)
+                classify_stderr(&stderr)
             };
             if e.kind == ErrorKind::Unknown {
                 e.kind = ErrorKind::Unavailable;
@@ -1939,7 +1941,7 @@ fn drive(
         }
         Some(Err(e)) => Err(attach_partial(e, codec, last_usage, native.as_deref())),
         None if !stderr.trim().is_empty() => {
-            let mut e = classify_text(&stderr);
+            let mut e = classify_stderr(&stderr);
             e.outcome_uncertain = e.kind == ErrorKind::Unknown;
             Err(attach_partial(e, codec, last_usage, native.as_deref()))
         }

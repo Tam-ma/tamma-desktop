@@ -84,6 +84,18 @@ pub enum ReasonCode {
     /// On Windows, a message with a line break can't go through the tool's `.cmd` file
     /// ([`crate::detect::MULTILINE_THROUGH_BATCH`]).
     MultilineThroughBatchShim,
+    /// The account's tool refused the turn because a payment is past due ("Claude Code can't
+    /// use your Claude subscription, usually because a payment is past due"). The account is
+    /// set aside ([`ErrorKind::CannotRun`]) and the next one takes the work.
+    BillingPastDue,
+    /// The account's tool refused the turn because its subscription or plan can't be used
+    /// (expired, cancelled, a deactivated workspace or organization). Set aside like
+    /// [`Self::BillingPastDue`].
+    SubscriptionUnusable,
+    /// The account's tool is not signed in ([`ErrorKind::AuthExpired`]).
+    NotSignedIn,
+    /// The account's sign-in expired or was revoked ([`ErrorKind::AuthExpired`]).
+    SignInExpired,
     /// A code from a newer build.
     #[serde(other)]
     Other,
@@ -94,9 +106,21 @@ impl ReasonCode {
         match self {
             ReasonCode::AgySignInUnconfirmed => "agy_sign_in_unconfirmed",
             ReasonCode::MultilineThroughBatchShim => "multiline_through_batch_shim",
+            ReasonCode::BillingPastDue => "billing_past_due",
+            ReasonCode::SubscriptionUnusable => "subscription_unusable",
+            ReasonCode::NotSignedIn => "not_signed_in",
+            ReasonCode::SignInExpired => "sign_in_expired",
             ReasonCode::Other => "other",
         }
     }
+}
+
+/// Whether a set-aside code (`UsageState::cannot_run`) is the account's own billing refusal.
+/// A quiet usage check or a setup check that finds the tool installed does not lift it: the
+/// tool would refuse the next turn the same way. A sign-in, a changed account or a restart
+/// does.
+pub fn is_billing_refusal(code: &str) -> bool {
+    code == ReasonCode::BillingPastDue.as_str() || code == ReasonCode::SubscriptionUnusable.as_str()
 }
 
 /// A normalized driver failure.
@@ -169,6 +193,17 @@ impl ProviderError {
     pub fn with_partial_outcome(mut self, outcome: TurnOutcome) -> Self {
         self.partial_outcome = Some(Box::new(outcome));
         self
+    }
+
+    /// The account's own tool refused the turn for its billing or sign-in
+    /// ([`crate::drivers::harness::account_refusal`]): billing → [`ErrorKind::CannotRun`],
+    /// sign-in → [`ErrorKind::AuthExpired`], with the code saying which.
+    pub fn refused(code: ReasonCode, message: impl AsRef<str>) -> Self {
+        let kind = match code {
+            ReasonCode::NotSignedIn | ReasonCode::SignInExpired => ErrorKind::AuthExpired,
+            _ => ErrorKind::CannotRun,
+        };
+        Self::new(kind, message).with_code(code)
     }
 
     /// Adds a stable reason code the app translates.

@@ -80,6 +80,10 @@ export function cannotRunReason(code: string | null | undefined): string {
       return i18n.t("provider.cannotRun.agy_sign_in_unconfirmed");
     case "multiline_through_batch_shim":
       return i18n.t("provider.cannotRun.multiline_through_batch_shim");
+    case "billing_past_due":
+      return i18n.t("provider.cannotRun.billing_past_due");
+    case "subscription_unusable":
+      return i18n.t("provider.cannotRun.subscription_unusable");
     default:
       return i18n.t("provider.cannotRun.other");
   }

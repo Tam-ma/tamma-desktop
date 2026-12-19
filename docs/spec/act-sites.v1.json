@@ -6406,7 +6406,7 @@
       "file": "crates/tamma-workflows/src/db.rs",
       "function": "migrate_19",
       "kind": "durable_state",
-      "site": "tx.execute_batch("
+      "site": "tx.execute_batch(&format!("
     },
     {
       "count": 1,
@@ -6423,6 +6423,14 @@
       "function": "migrate_2",
       "kind": "durable_state",
       "site": "tx.execute_batch(MIGRATION_2_MAILBOX_INDEXES)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/db.rs",
+      "function": "migrate_20",
+      "kind": "durable_state",
+      "site": "tx.execute_batch("
     },
     {
       "count": 1,
@@ -7252,6 +7260,17 @@
       "site": "let changed = tx.execute("
     },
     {
+      "count": 1,
+      "events": [
+        "SUBTHREAD.STATUS.CHANGED",
+        "WORKFLOW.RUN.WAITING"
+      ],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "pause_for_retry",
+      "kind": "durable_state",
+      "site": "let changed = tx.execute("
+    },
+    {
       "count": 3,
       "events": [
         "SUBTHREAD.STATUS.CHANGED",
@@ -7426,6 +7445,19 @@
       "function": "workflow_cancel",
       "kind": "durable_state",
       "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "WORKFLOW.RUN.ESCALATED",
+        "WORKFLOW.RUN.FAILED",
+        "WORKFLOW.RUN.RESUMED",
+        "WORKFLOW.STATE.TERMINAL"
+      ],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "workflow_resume",
+      "kind": "durable_state",
+      "site": "let changed = tx.execute("
     },
     {
       "count": 4,
@@ -8555,6 +8587,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/requirements/store.rs",
+      "function": "release_trouble",
+      "kind": "durable_state",
+      "site": "Ok(conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/requirements/store.rs",
       "function": "save",
       "kind": "durable_state",
       "site": "conn.execute("
@@ -8564,6 +8604,14 @@
       "events": [],
       "file": "crates/tamma-workflows/src/requirements/store.rs",
       "function": "save_data",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/requirements/store.rs",
+      "function": "set_trouble",
       "kind": "durable_state",
       "site": "conn.execute("
     },

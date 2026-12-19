@@ -40,8 +40,8 @@ use crate::driver::{
     TurnOptions, TurnOutcome, TurnRequest, UserQuestionRequest,
 };
 use crate::drivers::harness::{
-    assemble_codex_messages, classify_text, parse_codex_events, safe_token, HarnessDriver,
-    HarnessSpec,
+    assemble_codex_messages, classify_stderr, classify_text, parse_codex_events, safe_token,
+    HarnessDriver, HarnessSpec,
 };
 use crate::ids::DriverKind;
 use crate::mcp_config::{merge_servers, validate_servers};
@@ -700,7 +700,7 @@ pub(crate) fn call_error(what: &str, e: CallError, conn: &mut RpcConn) -> Provid
                     format!("the harness exited during {what}"),
                 )
             } else {
-                classify_text(&stderr)
+                classify_stderr(&stderr)
             };
             if pe.kind == ErrorKind::Unknown {
                 pe.kind = ErrorKind::Unavailable;
@@ -2215,7 +2215,7 @@ impl CodexDriver {
                             "the Codex app-server exited mid-turn",
                         )
                     } else {
-                        classify_text(&stderr)
+                        classify_stderr(&stderr)
                     };
                     if e.kind == ErrorKind::Unknown {
                         e.kind = ErrorKind::Unavailable;
@@ -2690,7 +2690,7 @@ impl CodexDriver {
                 Ok(o)
             }
             Err(e) if e.kind == ErrorKind::Unknown && !stderr.trim().is_empty() => {
-                let mut c = classify_text(&stderr);
+                let mut c = classify_stderr(&stderr);
                 c.outcome_uncertain = c.kind == ErrorKind::Unknown;
                 Err(attach_exec_partial(
                     c,

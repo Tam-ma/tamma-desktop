@@ -7,6 +7,7 @@
   import { escalationSummary } from "../../lawh/escalation";
   import ReviewThread from "../review/ReviewThread.svelte";
   import Icon from "../primitives/Icon.svelte";
+  import ProviderStatusList from "./ProviderStatusList.svelte";
   import MarkdownText from "../primitives/MarkdownText.svelte";
   import type { OrcItem } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
@@ -175,7 +176,10 @@
 {:else if item.kind === "message"}
   <!-- The reply: plain prose, no bubble and no author gutter. -->
   <article class="group thread-col pt-2" aria-label="{item.author === "orc" ? i18n.t("chat.assistant") : item.author} message" data-role={item.role}>
-    {#if item.failure === "quota_exhausted"}
+    {#if item.failure && item.accounts && item.accounts.length > 0}
+      <!-- No account could answer: every account per provider, why, and when it resets. -->
+      <ProviderStatusList accounts={item.accounts} hint={item.accountsHint ?? null} />
+    {:else if item.failure === "quota_exhausted"}
       <!-- Out of usage with no other account left: the real reason and reset time. The chat
            moves to another ranked account on its own when one has usage, so nothing is offered. -->
       <p class="thread-measure text-prose break-words whitespace-pre-wrap text-warn" data-testid="quota-reason">{item.text}</p>
