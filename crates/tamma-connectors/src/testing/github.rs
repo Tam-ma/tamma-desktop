@@ -45,6 +45,8 @@ pub struct GhIssue {
     pub body: String,
     pub open: bool,
     pub labels: Vec<String>,
+    /// The login that opened it.
+    pub author: String,
     /// `(author, body)` in posting order.
     pub comments: Vec<(String, String)>,
     /// Pull request numbers (same repository) that cross-reference the issue.
@@ -100,6 +102,7 @@ fn issue_json(repo: &str, i: &GhIssue) -> Value {
         "number": i.number, "title": i.title, "body": i.body,
         "state": if i.open { "open" } else { "closed" },
         "labels": i.labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
+        "user": {"login": i.author},
         "html_url": format!("https://github.com/{repo}/issues/{}", i.number),
         "updated_at": i.updated_at,
     })
@@ -198,10 +201,12 @@ impl GitHub {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn add_issue(
         &mut self,
         repo: &str,
         number: u64,
+        author: &str,
         title: &str,
         body: &str,
         labels: &[&str],
@@ -219,6 +224,7 @@ impl GitHub {
                     body: body.to_owned(),
                     open: true,
                     labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+                    author: author.to_owned(),
                     comments: Vec::new(),
                     linked_prs: Vec::new(),
                     updated_at: now.to_owned(),
@@ -461,8 +467,44 @@ pub(super) fn handle_rest(
                                    "comment_ids": (1..=n_comments).map(|i| base + i).collect::<Vec<_>>()}),
             )
         }
+        ("POST", ["issues"]) => {
+            let Some(title) = body["title"].as_str().filter(|t| !t.is_empty()) else {
+                return err_resp(422, "title is required");
+            };
+            let r = gh.repos.entry(repo.clone()).or_default();
+            let number = r
+                .issues
+                .keys()
+                .chain(r.prs.keys())
+                .max()
+                .copied()
+                .unwrap_or(0)
+                + 1;
+            let labels: Vec<String> = body["labels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|l| l.as_str().map(str::to_owned))
+                .collect();
+            let issue = GhIssue {
+                number,
+                title: title.to_owned(),
+                body: body["body"].as_str().unwrap_or_default().to_owned(),
+                open: true,
+                labels,
+                author: user.login.clone(),
+                comments: Vec::new(),
+                linked_prs: Vec::new(),
+                updated_at: String::new(),
+                patches: 0,
+            };
+            let v = issue_json(&repo, &issue);
+            r.issues.insert(number, issue);
+            json_resp(201, &v)
+        }
         ("GET", ["issues"]) => {
             let state = query_param(query, "state").unwrap_or_else(|| "open".into());
+            let creator = query_param(query, "creator").map(|c| percent_decode(&c));
             let want: Vec<String> = query_param(query, "labels")
                 .map(|l| l.split(',').map(percent_decode).collect())
                 .unwrap_or_default();
@@ -478,13 +520,32 @@ pub(super) fn handle_rest(
                     _ => true,
                 })
                 .filter(|i| want.iter().all(|w| i.labels.iter().any(|l| l == w)))
+                .filter(|i| {
+                    creator
+                        .as_ref()
+                        .is_none_or(|c| i.author.eq_ignore_ascii_case(c))
+                })
                 .map(|i| issue_json(&repo, i))
                 .collect();
             // GitHub lists pull requests as issues too; callers must skip them.
-            items.extend(r.prs.values().filter(|p| p.open).map(|p| {
-                json!({"number": p.number, "title": p.title, "state": "open", "labels": [],
-                       "pull_request": {"url": "pr"}, "updated_at": p.updated_at})
-            }));
+            if creator.is_none() {
+                items.extend(r.prs.values().filter(|p| p.open).map(|p| {
+                    json!({"number": p.number, "title": p.title, "state": "open", "labels": [],
+                           "pull_request": {"url": "pr"}, "updated_at": p.updated_at})
+                }));
+            }
+            // Pages, when the caller asks for one: `per_page` (at most 100) from `page` 1.
+            if let Some(page) = query_param(query, "page").and_then(|p| p.parse::<usize>().ok()) {
+                let per_page = query_param(query, "per_page")
+                    .and_then(|p| p.parse::<usize>().ok())
+                    .unwrap_or(30)
+                    .clamp(1, 100);
+                items = items
+                    .into_iter()
+                    .skip(page.saturating_sub(1) * per_page)
+                    .take(per_page)
+                    .collect();
+            }
             json_resp(200, &Value::Array(items))
         }
         (m, ["issues", n]) => {

@@ -95,23 +95,36 @@ pub const IMPLEMENT_TDD_PROMPT: &str = "\
 Implement the task test-first in a single session.\n\
 \n\
 1. Design: read the surrounding code and repository conventions, then decide error handling \
-(no swallowed errors), structured logging without secrets or personal data, observability, \
-and data safety (state changes only after writes succeed).\n\
-2. Red: write failing tests covering every acceptance criterion (named with its \
-criterion id, e.g. AC-1 -> `ac1_...`), edge cases, invalid input, failure paths, and logs \
-or traces where the project tests them. Tests must not read git history (such as \
-`git show`), the network, or files outside the project; verify existing behaviour by \
-running it. Run the project's test command to confirm every \
-new test fails because the behaviour is missing. Do not commit: the run's git folder is \
-read-only to you. Tamma measures red on the base code plus your new test files and makes \
-the commits itself.\n\
+(no swallowed errors), structured logging without secrets or personal data (when the project has \
+structured logging or request-id helpers, echo the request-id header on HTTP responses and \
+include entity IDs and failure reasons/error codes in 4xx/5xx error logs), observability, \
+and data safety (state changes only after writes succeed). Treat query parameters on list/GET \
+endpoints as optional filters unless explicitly required, and accept optional metadata fields on \
+document/file formats as absent or default rather than rejecting valid inputs.\n\
+2. Red: write lean, fast, in-process failing tests matching the project's existing test style \
+covering every acceptance criterion (named with its criterion id, e.g. AC-1 -> `ac1_...`), edge \
+cases, invalid input, failure paths, and logs or traces where the project tests them, honoring \
+any minimum new-test count explicitly requested in the ticket (keep distinct behaviors as \
+separate test cases rather than merging below the requested count). Test \
+modules, HTTP handlers, Worker fetch/Durable Objects, and UI logic directly via in-process calls \
+or lightweight stubs instead of writing custom headless-browser/CDP harnesses or spawning dev \
+servers (`wrangler dev`, `vite`, etc.) inside unit tests. Tests must not read git history (such \
+as `git show`), the network, or files outside the project; verify existing behaviour by running \
+it. Run the project's test command to confirm every new test fails because the behaviour is \
+missing. Do not commit: the run's git folder is read-only to you. Tamma measures red on the base \
+code plus your new test files and makes the commits itself.\n\
 3. Green: implement the change against your design decisions so every test passes. Do not \
 edit the red tests; if a red test is genuinely wrong, explain why in \
 `red_change_reason` so a reviewer can decide.\n\
 4. Refactor: clean up the implementation for clarity without changing behaviour, keeping \
 every test green and leaving the red tests untouched.\n\
 5. Self-review (docs and config): update docs and comments where behaviour or usage changed, \
-and verify config or environment changes are documented with safe defaults.\n\
+and verify config or environment changes are documented with safe defaults. Once the project's \
+full test suite and linter pass once cleanly and docs/config are updated, finish promptly — do not \
+run repeated multi-iteration test soak loops, launch dev servers (such as `npm start` or `wrangler dev`) \
+for manual loopback smoke checks, or reorganize already-passing test helpers. Keep your final \
+`document` summary compact (~1–2 KiB bullet summary of design choices and changed files; Tamma reads \
+the git diff and test output directly).\n\
 \n\
 Verify via the project's test suite, linter, and fast in-process checks. Do not leave background \
 servers running or spend turns probing external/browser MCP tools — Tamma runs automated visual \
@@ -320,6 +333,7 @@ mod tests {
     fn implement_step(phase: ImplementPhase, role_prompt: &str) -> String {
         ImplementRequest {
             stage_id: None,
+            live_turn_id: None,
             approval_policy: Default::default(),
             project_id: "p".into(),
             workflow_id: "wf".into(),
@@ -1035,7 +1049,12 @@ mod tests {
         assert!(!prompt.contains("commit A"));
         assert!(prompt.contains("Refactor"));
         assert!(prompt.contains("docs and config"));
+        assert!(prompt.contains("optional filters"));
+        assert!(prompt.contains("echo the request-id header"));
+        assert!(prompt.contains("minimum new-test count"));
         assert!(prompt.contains("automated visual browser verification"));
+        assert!(prompt.contains("lean, fast, in-process failing tests"));
+        assert!(prompt.contains("finish promptly"));
         assert_eq!(reply_block_problem(prompt), None);
 
         let composed = devrun_step(Kind::Coding, coding::SESSION, prompt);

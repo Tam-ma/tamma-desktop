@@ -380,8 +380,23 @@ impl SecretRequests {
         if let Ok(entries) = std::fs::read_dir(&self.files_dir) {
             for e in entries.flatten() {
                 let p = e.path();
-                if p.is_dir() {
+                // Never followed: a link (to a folder or anything else) is removed as a link.
+                let is_real_dir = std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir());
+                if is_real_dir {
+                    // A command still waiting on a pipe from the last run gets end-of-file,
+                    // `fifo::LINGER` after the folder is cleared.
+                    #[cfg(unix)]
+                    let held: Vec<_> = std::fs::read_dir(&p)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter_map(|e| fifo::hold_open(&e.path()))
+                        .collect();
                     let _ = std::fs::remove_dir_all(&p);
+                    #[cfg(unix)]
+                    if !held.is_empty() {
+                        fifo::release_later(held);
+                    }
                 } else {
                     let _ = std::fs::remove_file(&p);
                 }
@@ -1125,15 +1140,18 @@ impl SecretRequests {
             .into_iter()
             .partition(|f| f.request_id == request_id);
         inner.files = kept;
+        // A delivery whose writer already committed to its one reader can't be taken back:
+        // say so, so it is never recorded as revoked.
+        let mut already_delivered = false;
         for f in gone {
-            remove(&f.path);
+            already_delivered |= remove(&f.path) == Removal::AlreadyDelivered;
         }
-        Ok(json!({"released": true}))
+        Ok(json!({"released": true, "already_delivered": already_delivered}))
     }
 
     /// Deletes expired refs and files (safety net).
     pub fn sweep(&self) {
-        retry_stuck();
+        retry_stuck(&self.files_dir);
         let now = Instant::now();
         let mut inner = self.lock();
         inner.refs.retain(|_, r| r.expires > now);
@@ -1253,7 +1271,8 @@ fn input_mentions_path(input: &Value, path: &Path) -> bool {
     any(input, &|s| path_key(s).contains(&wanted))
 }
 
-/// Deliveries whose deletion failed; retried by every sweep (and cleared at start-up).
+/// Deliveries whose deletion failed; each is retried by the sweep of the service whose delivery
+/// folder holds it (and cleared at start-up).
 fn stuck() -> &'static Mutex<Vec<PathBuf>> {
     static STUCK: std::sync::OnceLock<Mutex<Vec<PathBuf>>> = std::sync::OnceLock::new();
     STUCK.get_or_init(Mutex::default)
@@ -1280,7 +1299,32 @@ fn delete_once(path: &Path) -> std::io::Result<()> {
 /// Deletes a delivery and its private folder, retrying briefly (a just-finished command may
 /// still be closing it). A delivery that still can't be deleted is recorded (metadata only) and
 /// retried by every sweep; the start-up sweep is the final backstop.
-fn remove(path: &Path) {
+///
+/// A command may already be blocked opening the pipe (it opens before the writer does). The
+/// delivery is first marked withdrawn, so its writer never writes it from then on; the pipe is
+/// then held open across the delete and for `fifo::LINGER` after it, so that command, and any
+/// that opens it before the name is gone, gets end-of-file instead of waiting forever. Nothing
+/// is written. A delivery already committed is not held: its writer closes its own end once its
+/// reader has the value.
+///
+/// Known limit: when the delete fails, the hold ends (`LINGER` later) while the pipe still
+/// exists; a command that opens it after that waits until the next sweep retries the delete
+/// (and holds it again).
+fn remove(path: &Path) -> Removal {
+    #[cfg(unix)]
+    let (removal, hold) = {
+        let removal = match fifo::withdraw(path) {
+            fifo::Withdrawal::AlreadyDelivered => Removal::AlreadyDelivered,
+            fifo::Withdrawal::Stopped | fifo::Withdrawal::NoWriter => Removal::Withdrawn,
+        };
+        let hold = match removal {
+            Removal::Withdrawn => fifo::hold_open(path),
+            Removal::AlreadyDelivered => None,
+        };
+        (removal, hold)
+    };
+    #[cfg(not(unix))]
+    let removal = Removal::Withdrawn;
     let mut result = delete_once(path);
     for attempt in 1..=4u32 {
         if result.is_ok() {
@@ -1314,12 +1358,35 @@ fn remove(path: &Path) {
             }
         }
     }
+    #[cfg(unix)]
+    if let Some(hold) = hold {
+        fifo::release_later(hold);
+    }
+    removal
 }
 
-/// Retries deliveries whose deletion failed earlier.
-fn retry_stuck() {
-    let pending: Vec<PathBuf> =
-        std::mem::take(&mut *stuck().lock().unwrap_or_else(|p| p.into_inner()));
+/// What deleting a delivery did to its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Windows deliveries are files with no writer thread: never already delivered.
+#[cfg_attr(not(unix), allow(dead_code))]
+enum Removal {
+    /// Not handed out: nothing will be written to it.
+    Withdrawn,
+    /// Its writer had already committed to its one reader, which gets the value.
+    AlreadyDelivered,
+}
+
+/// Retries the deliveries under `root` whose deletion failed earlier. Those of another delivery
+/// folder stay listed for that folder's own service.
+fn retry_stuck(root: &Path) {
+    let pending: Vec<PathBuf> = {
+        let mut list = stuck().lock().unwrap_or_else(|p| p.into_inner());
+        let (mine, others) = std::mem::take(&mut *list)
+            .into_iter()
+            .partition(|p| p.starts_with(root));
+        *list = others;
+        mine
+    };
     for path in pending {
         remove(&path);
     }
@@ -1328,62 +1395,329 @@ fn retry_stuck() {
 /// Read-once named pipes for file delivery.
 #[cfg(unix)]
 mod fifo {
+    use std::collections::HashMap;
+    use std::os::fd::OwnedFd;
     use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, MutexGuard, OnceLock};
     use std::time::{Duration, Instant};
 
-    use rustix::fs::{Mode, OFlags};
+    use rustix::fs::{FileType, Mode, OFlags};
     use tamma_secrets::SecretValue;
 
+    /// Creates the pipe owner-only (`0600`) whatever the umask: the mode is set explicitly after
+    /// `mkfifo`, which applies the umask.
     pub(super) fn create(path: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
         nix::unistd::mkfifo(
             path,
             nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
         )?;
-        Ok(())
+        // By path, not through a descriptor: the pipe was made an instant ago in this
+        // delivery's own `0700` folder, which no other user can enter, so the name can't have
+        // been swapped for something else in between.
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
     }
 
-    /// Waits (off the async runtime) for the one reader, writes the value, then deletes the
-    /// pipe. Ends early when the pipe is removed (release, turn end, sweep) or at `deadline`.
+    /// Opens `path` without blocking or following a link, and keeps it only if the opened
+    /// descriptor itself is a pipe (the name may have been swapped since it was looked at).
+    fn open_pipe(path: &Path, access: OFlags) -> Option<OwnedFd> {
+        let flags = access | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let fd = rustix::fs::open(path, flags, Mode::empty()).ok()?;
+        let st = rustix::fs::fstat(&fd).ok()?;
+        (FileType::from_raw_mode(st.st_mode) == FileType::Fifo).then_some(fd)
+    }
+
+    /// Opens both ends of the pipe at `path` without blocking, reading or writing. While they
+    /// are held, a command blocked opening the pipe is let through; once they are dropped (after
+    /// the name is deleted) and no writer has the pipe, that command reads end-of-file. `None`
+    /// when `path` is not a pipe, is a link, or is already gone.
+    pub(super) fn hold_open(path: &Path) -> Option<(OwnedFd, OwnedFd)> {
+        // The read end first: with a reader present the write end opens without `ENXIO`.
+        let read = open_pipe(path, OFlags::RDONLY)?;
+        let write = open_pipe(path, OFlags::WRONLY)?;
+        Some((read, write))
+    }
+
+    /// Whether two descriptors are the same pipe.
+    fn same_pipe(a: &OwnedFd, b: &OwnedFd) -> bool {
+        match (rustix::fs::fstat(a), rustix::fs::fstat(b)) {
+            (Ok(x), Ok(y)) => x.st_dev == y.st_dev && x.st_ino == y.st_ino,
+            _ => false,
+        }
+    }
+
+    /// How long the last write end of a pipe stays open after the event its reader is woken by:
+    /// the delete of a withdrawn delivery, or the reader having taken the whole value.
+    ///
+    /// On macOS a reader loses end-of-file for good when the last write end closes while it is
+    /// still on its way out of `open` or into `read`: it then waits forever with no writer
+    /// left. Measured on a loaded machine (load average about 45), 2000 runs each: closing at
+    /// once left the reader blocked in 69 runs with nothing written, and in 3 runs right after
+    /// it had taken a written byte; holding the end 100 µs or longer left none in 8,600 runs,
+    /// with wake-ups taking up to 14 ms. Nothing outside the reader can tell when it has
+    /// settled in `read`, so the end is kept this long past that event: 1000 times the shortest
+    /// hold that showed no loss. Linux pipes do not lose end-of-file this way; there this is
+    /// only a delay before it.
+    pub(super) const LINGER: Duration = Duration::from_millis(100);
+
+    /// How long a writer keeps its end after writing when it has no read end to watch the
+    /// value being taken: ten times `LINGER`, for a reader that is slow to start reading.
+    pub(super) const UNWATCHED_HOLD: Duration = Duration::from_secs(1);
+
+    /// Keeps `held` (pipe ends) open for `LINGER`, then closes it, without blocking the caller.
+    /// If no thread can be started it is closed at once.
+    pub(super) fn release_later<T: Send + 'static>(held: T) {
+        let _ = std::thread::Builder::new()
+            .name("secret-pipe-close".into())
+            .spawn(move || {
+                std::thread::sleep(LINGER);
+                drop(held);
+            });
+    }
+
+    /// The state of a delivery whose writer thread is running. Its field is private to this
+    /// module, so `try_commit` and `withdraw` are the only ways it changes, and each is one step
+    /// on a `&mut` that only the `writers()` lock hands out.
+    mod delivery {
+        use super::Withdrawal;
+
+        #[derive(Debug)]
+        pub(in crate::secrets) struct Delivery(Stage);
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Stage {
+            /// Waiting for its one reader.
+            Waiting,
+            /// Withdrawn before it was committed: never written.
+            Withdrawn,
+            /// Committed to the reader that opened it: written whatever happens next.
+            Committed,
+        }
+
+        impl Delivery {
+            pub(in crate::secrets) fn waiting() -> Self {
+                Self(Stage::Waiting)
+            }
+
+            /// The one transition from waiting to committed: `false` when the delivery was
+            /// withdrawn first, and then it is never written. The check and the set must stay
+            /// in this one critical section: split into a check, an unlock and a set, a
+            /// withdrawal could land in between and the withdrawn value would still be written.
+            pub(in crate::secrets) fn try_commit(&mut self) -> bool {
+                let committed = self.0 == Stage::Waiting;
+                if committed {
+                    self.0 = Stage::Committed;
+                }
+                committed
+            }
+
+            /// Withdraws it unless it is already committed.
+            pub(in crate::secrets) fn withdraw(&mut self) -> Withdrawal {
+                match self.0 {
+                    Stage::Committed => Withdrawal::AlreadyDelivered,
+                    Stage::Waiting | Stage::Withdrawn => {
+                        self.0 = Stage::Withdrawn;
+                        Withdrawal::Stopped
+                    }
+                }
+            }
+        }
+    }
+    use delivery::Delivery;
+
+    fn writers() -> MutexGuard<'static, HashMap<PathBuf, Delivery>> {
+        static WRITERS: OnceLock<Mutex<HashMap<PathBuf, Delivery>>> = OnceLock::new();
+        WRITERS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// What withdrawing a delivery did.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Withdrawal {
+        /// Its writer will not write it.
+        Stopped,
+        /// Its writer had already committed: the value goes to the reader that opened it.
+        AlreadyDelivered,
+        /// No writer is running for it.
+        NoWriter,
+    }
+
+    /// Withdraws the delivery at `path`, before anything opens its pipe to delete it.
+    pub(super) fn withdraw(path: &Path) -> Withdrawal {
+        writers()
+            .get_mut(path)
+            .map_or(Withdrawal::NoWriter, Delivery::withdraw)
+    }
+
+    /// Commits the delivery at `path` to the reader that opened it, under the one lock
+    /// `withdraw` takes (`Delivery::try_commit`).
+    fn commit(path: &Path) -> bool {
+        writers().get_mut(path).is_some_and(Delivery::try_commit)
+    }
+
     /// How long the one reader has to take the value once it opened the pipe.
     const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
+    /// Open errors that can pass (descriptor or memory pressure): the writer keeps trying until
+    /// it opens, the pipe is removed or `deadline`, rather than giving up on a reader that may
+    /// already be waiting.
+    pub(super) fn is_transient(e: rustix::io::Errno) -> bool {
+        use rustix::io::Errno;
+        [
+            Errno::NXIO,
+            Errno::INTR,
+            Errno::AGAIN,
+            Errno::MFILE,
+            Errno::NFILE,
+            Errno::NOMEM,
+        ]
+        .contains(&e)
+    }
+
+    /// Waits (off the async runtime) for the one reader, writes the value, then deletes the
+    /// pipe. Ends early when the pipe is removed (release, turn end, sweep) or at `deadline`;
+    /// every way it ends goes through `remove`, which lets a reader already waiting go with
+    /// end-of-file. A delivery withdrawn before its writer committed is never written.
     pub(super) fn serve(path: PathBuf, value: SecretValue, deadline: Instant) {
+        writers().insert(path.clone(), Delivery::waiting());
         std::thread::spawn(move || {
-            let fd = loop {
-                if Instant::now() >= deadline || std::fs::symlink_metadata(&path).is_err() {
-                    super::remove(&path);
+            write_once(&path, &value, deadline);
+            writers().remove(&path);
+        });
+    }
+
+    fn write_once(path: &Path, value: &SecretValue, deadline: Instant) {
+        let fd = loop {
+            if Instant::now() >= deadline || std::fs::symlink_metadata(path).is_err() {
+                super::remove(path);
+                return;
+            }
+            match rustix::fs::open(
+                path,
+                OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            ) {
+                Ok(fd) => break fd,
+                Err(e) if is_transient(e) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => {
+                    super::remove(path);
                     return;
                 }
-                match rustix::fs::open(
-                    &path,
-                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-                    Mode::empty(),
-                ) {
-                    Ok(fd) => break fd,
-                    Err(rustix::io::Errno::NXIO) | Err(rustix::io::Errno::INTR) => {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    Err(_) => {
-                        super::remove(&path);
-                        return;
-                    }
-                }
-            };
-            // One reader has it open: no one else can get the value after this.
-            super::remove(&path);
-            // The reader must take the value promptly; a stalled reader gets nothing more.
-            let write_deadline = Instant::now() + WRITE_TIMEOUT;
-            let mut rest = value.expose().as_bytes();
-            while !rest.is_empty() && Instant::now() < write_deadline {
-                match rustix::io::write(&fd, rest) {
-                    Ok(n) => rest = &rest[n..],
-                    Err(rustix::io::Errno::AGAIN) | Err(rustix::io::Errno::INTR) => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
             }
-        });
+        };
+        #[cfg(test)]
+        hooks::run_before(path);
+        // A read end of our own, never read, to see when the reader has taken the value: only
+        // the very pipe this writer opened. Opened before the commit, so a name deleted before
+        // it means a withdrawal; once committed it is missing only if the name was swapped or
+        // no descriptor was free.
+        let watch = open_pipe(path, OFlags::RDONLY).filter(|r| same_pipe(r, &fd));
+        // Withdrawn before this point (its deletion's hold may be what let the open succeed):
+        // close it unwritten, so a reader already waiting gets end-of-file.
+        if !commit(path) {
+            // `remove` takes its hold while this end is still open, so the pipe never has no
+            // writer while that reader may be on its way out of `open` (see `LINGER`).
+            super::remove(path);
+            drop(fd);
+            return;
+        }
+        #[cfg(test)]
+        hooks::run_after(path);
+        // From here the delivery counts as delivered even if the write below fails or runs out
+        // of time: its reader had the pipe open and may hold part of the value, so `remove`
+        // reports it already delivered; calling it withdrawn would claim more than is true.
+        //
+        // One reader has it open: no one else can get the value after this.
+        super::remove(path);
+        // The reader must take the value promptly; a stalled reader gets nothing more.
+        let write_deadline = Instant::now() + WRITE_TIMEOUT;
+        let mut rest = value.expose().as_bytes();
+        while !rest.is_empty() && Instant::now() < write_deadline {
+            match rustix::io::write(&fd, rest) {
+                Ok(n) => rest = &rest[n..],
+                Err(rustix::io::Errno::AGAIN) | Err(rustix::io::Errno::INTR) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        // Close only once the reader has taken every byte (so it is out of `open`), and
+        // `LINGER` after that, so this close never races its next `read`. A reader that stops
+        // reading costs this thread `WRITE_TIMEOUT` at most. Without a read end to watch, there
+        // is no telling when the value was taken: the end is kept `UNWATCHED_HOLD` instead.
+        match &watch {
+            Some(watch) => {
+                while Instant::now() < write_deadline
+                    && rustix::io::ioctl_fionread(watch).is_ok_and(|n| n > 0)
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(LINGER);
+            }
+            None => {
+                // Metadata only: the folder name is random and carries nothing about the secret.
+                let folder = path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                tracing::warn!(
+                    delivery = %folder,
+                    "a secret delivery pipe could not be watched; closing it after a longer fixed hold"
+                );
+                std::thread::sleep(UNWATCHED_HOLD);
+            }
+        }
+    }
+
+    /// Test hooks, run on the writer thread right before and right after the commit.
+    #[cfg(test)]
+    pub(super) mod hooks {
+        use std::collections::HashMap;
+        use std::path::{Path, PathBuf};
+        use std::sync::{Mutex, OnceLock};
+
+        pub(in crate::secrets) type Hook = Box<dyn FnOnce() + Send>;
+
+        #[derive(Default)]
+        struct Hooks {
+            before: HashMap<PathBuf, Hook>,
+            after: HashMap<PathBuf, Hook>,
+        }
+
+        fn hooks() -> std::sync::MutexGuard<'static, Hooks> {
+            static HOOKS: OnceLock<Mutex<Hooks>> = OnceLock::new();
+            HOOKS
+                .get_or_init(Mutex::default)
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+        }
+
+        pub(in crate::secrets) fn before_commit(path: &Path, hook: Hook) {
+            hooks().before.insert(path.to_path_buf(), hook);
+        }
+
+        pub(in crate::secrets) fn after_commit(path: &Path, hook: Hook) {
+            hooks().after.insert(path.to_path_buf(), hook);
+        }
+
+        pub(super) fn run_before(path: &Path) {
+            let hook = hooks().before.remove(path);
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+
+        pub(super) fn run_after(path: &Path) {
+            let hook = hooks().after.remove(path);
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
     }
 }
 

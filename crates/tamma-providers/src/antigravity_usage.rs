@@ -45,24 +45,44 @@ pub fn session_turn_usage(
         usage: TokenUsage::default(),
         reported: UsageReported::all(),
         model: None,
+        aux_models: Vec::new(),
+        model_usage: Vec::new(),
         records: 0,
     };
+    let mut models = crate::driver::TurnModelTracker::default();
     // Each call appears once already, even when both of `agy`'s tables record it.
     for c in calls
         .into_iter()
         .filter(|c| !c.ids.iter().any(|id| before.0.contains(id)))
     {
+        let call_usage = TokenUsage {
+            input_tokens: c.input,
+            output_tokens: c.output,
+            reasoning_tokens: c.reasoning,
+            cached_input_tokens: c.cache_read,
+            cache_write_input_tokens: c.cache_write,
+        };
         let u = &mut out.usage;
         u.input_tokens = u.input_tokens.saturating_add(c.input);
         u.output_tokens = u.output_tokens.saturating_add(c.output);
         u.reasoning_tokens = u.reasoning_tokens.saturating_add(c.reasoning);
         u.cached_input_tokens = u.cached_input_tokens.saturating_add(c.cache_read);
         u.cache_write_input_tokens = u.cache_write_input_tokens.saturating_add(c.cache_write);
-        if c.model.is_some() {
-            out.model = c.model;
+        models.observe(c.model.as_deref());
+        if let Some(m) = c.model.as_deref() {
+            crate::driver::merge_model_usage(
+                &mut out.model_usage,
+                m,
+                call_usage,
+                Some(UsageReported::all()),
+            );
         }
         out.records += 1;
     }
+    out.model_usage.sort_by(|a, b| a.model.cmp(&b.model));
+    let (primary, aux) = models.finish();
+    out.model = primary;
+    out.aux_models = aux;
     (out.records > 0).then_some(out)
 }
 
@@ -204,5 +224,43 @@ mod tests {
             std::os::unix::fs::symlink(&target, dir.join("linked.db")).unwrap();
             assert_eq!(session_baseline(&dir, "linked"), None);
         }
+    }
+
+    #[test]
+    fn mixed_models_keep_primary_and_collect_aux_models_and_missing_stays_none() {
+        let log = Log::new();
+        let before = log.baseline();
+        log.put(
+            "steps",
+            "metadata",
+            1,
+            step(1016, "Gemini 3.1 Pro", T, usage(1016, 100, 20, 0, 0, "c1")),
+        );
+        log.put(
+            "steps",
+            "metadata",
+            2,
+            step(
+                1017,
+                "Gemini 3 Flash",
+                T,
+                usage(1017, 5000, 1000, 0, 0, "c2"),
+            ),
+        );
+        let got = log.turn(&before).unwrap();
+        assert_eq!(got.model.as_deref(), Some("gemini-3.1-pro"));
+        assert_eq!(got.aux_models, vec!["gemini-3-flash".to_owned()]);
+
+        let log_missing = Log::new();
+        let before_missing = log_missing.baseline();
+        log_missing.put(
+            "steps",
+            "metadata",
+            1,
+            step(0, "", T, usage(0, 10, 2, 0, 0, "m1")),
+        );
+        let got = log_missing.turn(&before_missing).unwrap();
+        assert_eq!(got.model, None);
+        assert!(got.aux_models.is_empty());
     }
 }

@@ -1,0 +1,13 @@
+{
+  "description": "An epic with scope, measures and a UI flag.",
+  "input": {
+    "slug": "invoice-export",
+    "title": "Invoice export",
+    "goal": "Admins can export invoices for their accountant.",
+    "context": "Accountants ask for invoices every month; today admins copy them by hand.",
+    "inScope": ["Export the invoices of a date range as CSV", "Only admins can export"],
+    "outOfScope": ["Importing invoices"],
+    "successMeasures": ["An admin exports a month of invoices in one step"],
+    "touchesUi": true
+  }
+}

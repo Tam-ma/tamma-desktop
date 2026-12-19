@@ -8,12 +8,16 @@ mod common;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::*;
 use serde_json::{json, Value};
 use tamma_workflows::issues::{Issue, RecordingIssues, Tracker};
-use tamma_workflows::ports::{ChatReply, PortError, ToolCall};
+use tamma_workflows::ports::{
+    Agent, AgentOutput, AgentRequest, ChatReply, PortError, ScriptedAgent, ToolCall,
+};
 use tamma_workflows::requirements::stages::{RequirementsModel, RequirementsTurn};
 use tamma_workflows::requirements::{
     policy, ActiveRun, Advance, ReqDecision, ReqReceipt, RequirementsBackend, RunContext,
@@ -291,7 +295,18 @@ fn open(
     brain: Option<&Arc<FakeBrain>>,
     max_rounds: u32,
 ) -> Workflows {
+    open_with_agent(h, model, brain, max_rounds, h.agent.clone())
+}
+
+fn open_with_agent(
+    h: &Harness,
+    model: &Arc<Model>,
+    brain: Option<&Arc<FakeBrain>>,
+    max_rounds: u32,
+    agent: Arc<dyn Agent>,
+) -> Workflows {
     let mut cfg = h.config();
+    cfg.ports.agent = agent;
     cfg.ports.requirements = model.clone();
     cfg.requirements.gate_work = true;
     cfg.requirements.max_rounds = max_rounds;
@@ -525,6 +540,631 @@ fn a_vague_request_asks_then_writes_the_document_and_planning_reads_it() {
             assert_eq!(b.state(id).stage, "complete");
         }
     }
+}
+
+/// Hold just the speculative reply. The real requirements driver and brief can keep going,
+/// even when the provider takes time to react to cancellation.
+#[derive(Debug)]
+struct HeldPlanner {
+    inner: Arc<ScriptedAgent>,
+    on_begin: Arc<Hook>,
+    reply: Mutex<mpsc::Receiver<()>>,
+    events: mpsc::Sender<(&'static str, String)>,
+}
+
+impl Agent for HeldPlanner {
+    fn begin_drive(&self, key: &str) {
+        if key.starts_with("investigation-") {
+            self.on_begin.run();
+        }
+    }
+
+    fn run(&self, req: &AgentRequest) -> std::result::Result<AgentOutput, PortError> {
+        let output = self.inner.run(req);
+        if req.stage_id.as_deref() == Some("investigation") {
+            self.events
+                .send(("started", req.workflow_id.clone()))
+                .unwrap();
+            self.reply
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+        }
+        output
+    }
+
+    fn cancel(&self, key: &str) {
+        let _ = self.events.send(("cancelled", key.into()));
+    }
+
+    fn end_drive(&self, key: &str) {
+        let _ = self.events.send(("finished", key.into()));
+    }
+}
+
+struct Investigation {
+    on_begin: Arc<Hook>,
+    reply: mpsc::Sender<()>,
+    events: mpsc::Receiver<(&'static str, String)>,
+}
+
+impl Investigation {
+    fn held_agent(h: &Harness) -> (Arc<HeldPlanner>, Self) {
+        let (reply, hold) = mpsc::channel();
+        let (send, events) = mpsc::channel();
+        let on_begin = Arc::<Hook>::default();
+        let agent = Arc::new(HeldPlanner {
+            inner: h.agent.clone(),
+            on_begin: on_begin.clone(),
+            reply: Mutex::new(hold),
+            events: send,
+        });
+        (
+            agent,
+            Self {
+                on_begin,
+                reply,
+                events,
+            },
+        )
+    }
+
+    fn open(h: &Harness, model: &Arc<Model>) -> (Workflows, Self) {
+        let (agent, investigation) = Self::held_agent(h);
+        let wf = open_with_agent(h, model, None, 3, agent);
+        set_dial(&wf, 0);
+        // Stop after the brief is accepted, before implementation.
+        h.faults.arm("workflow.stage.after_commit", 1);
+        (wf, investigation)
+    }
+
+    fn started(&self) -> String {
+        let (event, key) = self.events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(event, "started");
+        key
+    }
+
+    fn wait(&self, expected: &str, key: &str) {
+        loop {
+            let (event, id) = self.events.recv_timeout(Duration::from_secs(10)).unwrap();
+            if id == key {
+                assert_eq!(event, expected);
+                return;
+            }
+        }
+    }
+
+    fn finish(&self, key: &str) {
+        self.reply.send(()).unwrap();
+        self.wait("finished", key);
+    }
+}
+
+fn export_request(repo: &std::path::Path) -> Value {
+    json!({
+        "definition_id": "adl.issue-to-pr", "project_id": "proj", "repo_path": repo,
+        "input": {"size": "small", "original_request": "Let people export invoices"},
+        "requirements": {"origin": "chat"}, "command_id": "start-export",
+        "test_command": ["cargo", "test"],
+    })
+}
+
+fn assert_no_investigation_inputs(h: &Harness) {
+    assert!(!h
+        .events_of(tamma_workflows::inputs::EVENT)
+        .iter()
+        .any(|e| e["stage_key"] == "investigation"));
+}
+
+#[test]
+fn the_brief_reuses_code_findings_gathered_while_requirements_are_open() {
+    use tamma_workflows::documents::{examples, DocumentTypeKey as K};
+    use tamma_workflows::inputs::EVENT;
+
+    let (h, repo) = Harness::new().with_git();
+    let model = Model::new();
+    model.push("assess", vague());
+    let (wf, investigation) = Investigation::open(&h, &model);
+    let mut findings = examples::valid_example(K::Findings);
+    findings["summary"] = json!("Invoice rows already have a CSV serializer in export.rs.");
+    h.agent.push_body(K::Findings, findings.clone());
+    let start = export_request(&repo);
+    let started = wf.workflow_start(start.clone(), "local:test").unwrap();
+    let work = started["workflow_id"].as_str().unwrap();
+    let run = started["requirements"]["run_id"].as_str().unwrap();
+    assert_eq!(started["requirements"]["stage"], "ask");
+    let key = investigation.started();
+    assert_eq!(
+        wf.workflow_start(start, "local:test").unwrap()["replayed"],
+        true
+    );
+
+    let turns = h.events_of(EVENT);
+    let readings: Vec<_> = turns
+        .iter()
+        .filter(|e| e["stage_key"] == "investigation")
+        .collect();
+    assert_eq!(readings.len(), 1, "investigate once before any answers");
+    assert_eq!(readings[0]["workflow_id"], work);
+    assert_eq!(readings[0]["counts"], json!({"request": 1}));
+    assert!(h.events_of("WORKFLOW.INVESTIGATION.SAVED").is_empty());
+    investigation.finish(&key);
+    let saved = events(&h, "WORKFLOW.INVESTIGATION.SAVED");
+    assert_eq!(saved.len(), 1);
+    assert_eq!(wf.outbox_pending().unwrap(), 0);
+    let event = &saved[0];
+    assert_eq!(event.payload["workflow_id"], work);
+    assert_eq!(event.payload["turn_id"], readings[0]["turn_id"]);
+    assert_eq!(event.payload["status"], "waiting");
+    assert_eq!(event.payload["output_bytes"], findings.to_string().len());
+    let wire = serde_json::to_string(event).unwrap();
+    assert!(!wire.contains("export.rs"));
+    assert!(!wire.contains("Let people export invoices"));
+    let store = tamma_store::Store::open_at(
+        &h.base.join("events.db"),
+        &h.base.join("blobs"),
+        tamma_store::StoreConfig::default(),
+    )
+    .unwrap();
+    let append = || {
+        store
+            .append(tamma_workflows::events::store_request(event).unwrap())
+            .unwrap()
+    };
+    assert!(!append().replayed);
+    assert!(append().replayed);
+    assert_eq!(status(&wf, work)["outputs"]["investigation"], findings);
+    assert_eq!(
+        status(&wf, work)["outputs"]["investigation_oid"],
+        git(&repo, &["rev-parse", "HEAD"]).trim()
+    );
+    let calls = h.agent.calls();
+    assert_eq!(calls.len(), 1, "the brief still waits for approval");
+    let probe = &calls[0];
+    assert_eq!(probe.workflow_id, key);
+    assert_eq!(probe.role, "planner");
+    assert_eq!(probe.document_type, K::Findings);
+    assert_ne!(
+        probe.workflow_id,
+        model.turns.lock().unwrap()[0].workflow_id
+    );
+    assert_eq!(probe.cwd.as_ref(), Some(&repo));
+    assert!(!probe.approval_policy.worktree_edits);
+    assert!(!probe.approval_policy.declared_checks);
+    assert!(probe.approval_policy.commands.is_empty());
+    assert!(!probe.approval_policy.scratch_dir.as_ref().unwrap().exists());
+    assert!(!probe.may_ask_person);
+    assert!(probe.inputs.is_empty());
+    assert!(probe.render_prompt().contains("Let people export invoices"));
+
+    // The findings survive a restart while the workflow is waiting on the person.
+    drop(wf);
+    let wf = open(&h, &model, None, 3);
+    answer_all(&wf, run, "Admins only, CSV");
+    set_dial(&wf, 100);
+    respond(&wf, run, "approve");
+    let calls = h.agent.calls();
+    let brief = calls
+        .iter()
+        .find(|c| c.document_type == K::WorkBrief)
+        .expect("the brief ran");
+    let prompt = brief.render_prompt();
+    assert!(prompt.contains("<tamma-investigation untrusted=\"true\">"));
+    assert!(prompt.contains(findings["summary"].as_str().unwrap()));
+    assert!(prompt.contains("Admins only, CSV"));
+    assert!(prompt.contains("## Acceptance criteria"));
+    assert!(prompt.contains("Reuse"));
+    let events = h.events_of(EVENT);
+    let inputs = events.iter().find(|e| e["stage_key"] == "brief").unwrap();
+    assert_eq!(inputs["counts"]["investigation"], 1);
+    assert!(!events.iter().any(|e| e.to_string().contains("export.rs")));
+    assert!(status(&wf, work)["accepted"]["brief"].is_string());
+}
+
+#[test]
+fn saved_investigation_is_withheld_when_reopened_without_a_workspace() {
+    let (mut h, repo) = Harness::new().with_git();
+    let model = Model::new();
+    let (wf, investigation) = Investigation::open(&h, &model);
+    let started = wf
+        .workflow_start(export_request(&repo), "local:test")
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap();
+    let run = started["requirements"]["run_id"].as_str().unwrap();
+    investigation.finish(&investigation.started());
+    drop(wf);
+
+    // The daemon can reopen the workflow database even if the workspace registry fails to open.
+    h.workspace = None;
+    let wf = open(&h, &model, None, 3);
+    let outputs = &status(&wf, work)["outputs"];
+    assert!(outputs["investigation"].is_object());
+    assert_eq!(
+        outputs["investigation_oid"],
+        git(&repo, &["rev-parse", "HEAD"]).trim()
+    );
+    set_dial(&wf, 100);
+    respond(&wf, run, "approve");
+
+    let calls = h.agent.calls();
+    let brief = calls
+        .iter()
+        .find(|c| c.document_type == tamma_workflows::documents::DocumentTypeKey::WorkBrief)
+        .expect("the brief ran");
+    assert_eq!(brief.cwd.as_ref(), Some(&repo));
+    assert!(!brief.render_prompt().contains("tamma-investigation"));
+    let inputs = h.events_of(tamma_workflows::inputs::EVENT);
+    let brief = inputs.iter().find(|e| e["stage_key"] == "brief").unwrap();
+    assert!(brief["counts"]["investigation"].is_null());
+    assert!(status(&wf, work)["accepted"]["brief"].is_string());
+}
+
+#[test]
+fn an_outbox_error_rolls_back_the_findings_without_blocking_the_brief() {
+    let (h, repo) = Harness::new().with_git();
+    let (wf, investigation) = Investigation::open(&h, &Model::new());
+    let started = wf
+        .workflow_start(export_request(&repo), "local:test")
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap();
+    let run = started["requirements"]["run_id"].as_str().unwrap();
+    let key = investigation.started();
+    rusqlite::Connection::open(h.config().dir.join("workflows.sqlite"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_findings_event BEFORE INSERT ON outbox
+             WHEN NEW.event_type = 'WORKFLOW.INVESTIGATION.SAVED'
+             BEGIN SELECT RAISE(ABORT, 'outbox write failed'); END;",
+        )
+        .unwrap();
+    investigation.finish(&key);
+    assert!(status(&wf, work)["outputs"]["investigation"].is_null());
+    assert!(h.events_of("WORKFLOW.INVESTIGATION.SAVED").is_empty());
+    set_dial(&wf, 100);
+    respond(&wf, run, "approve");
+    assert!(status(&wf, work)["accepted"]["brief"].is_string());
+}
+
+#[test]
+fn failed_invalid_or_late_investigations_leave_the_normal_brief_intact() {
+    use tamma_workflows::documents::{
+        examples, validate_body, DocumentTypeKey as K, ReferenceSets,
+    };
+    use tamma_workflows::ports::Scripted;
+
+    let mut oversized = examples::valid_example(K::Findings);
+    oversized["summary"] = json!("a".repeat(6000));
+    for finding in oversized["findings"].as_array_mut().unwrap() {
+        finding["detail"] = json!("b".repeat(6000));
+    }
+    assert!(validate_body(K::Findings, &oversized, &ReferenceSets::default()).ok);
+    assert!(oversized.to_string().len() > 16 * 1024);
+    for reply in [
+        Some(Scripted::Fail(PortError::fatal("offline"))),
+        Some(Scripted::Body(json!({"findings": "malformed"}))),
+        Some(Scripted::Body(oversized)),
+        None, // A valid reply that only arrives after the brief.
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let (wf, investigation) = Investigation::open(&h, &Model::new());
+        let late = reply.is_none();
+        if let Some(reply) = reply {
+            h.agent.push(K::Findings, reply);
+        }
+        let started = wf
+            .workflow_start(export_request(&repo), "local:test")
+            .unwrap();
+        let work = started["workflow_id"].as_str().unwrap();
+        let run = started["requirements"]["run_id"].as_str().unwrap();
+        let key = investigation.started();
+        if !late {
+            investigation.finish(&key);
+        }
+
+        set_dial(&wf, 100);
+        respond(&wf, run, "approve");
+        assert!(status(&wf, work)["accepted"]["brief"].is_string());
+        if late {
+            investigation.wait("cancelled", &key);
+            investigation.finish(&key);
+        }
+        assert!(status(&wf, work)["outputs"]["investigation"].is_null());
+        assert!(h.events_of("WORKFLOW.INVESTIGATION.SAVED").is_empty());
+        let calls = h.agent.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].document_type, K::WorkBrief);
+        assert!(calls[1].render_prompt().contains("## Acceptance criteria"));
+        assert!(!calls[1].brief.contains("preliminary code findings"));
+        assert!(!calls[1].brief.contains("tamma-investigation"));
+    }
+}
+
+#[test]
+fn an_investigation_requires_a_finished_tutorial_and_a_workspace() {
+    for tutorial_finished in [false, true] {
+        let (h, repo) = Harness::new().with_git();
+        let (agent, investigation) = Investigation::held_agent(&h);
+        // Registration is synchronous, even though the Git and provider calls are not.
+        investigation
+            .on_begin
+            .set(|| panic!("unexpected investigation"));
+        let mut cfg = h.config();
+        cfg.ports.agent = agent;
+        cfg.ports.requirements = Model::new();
+        if tutorial_finished {
+            cfg.ports.workspace = None;
+        }
+        let wf = Workflows::open(cfg, tamma_workflows::events::null_sink()).unwrap();
+        wf.confirm_caller_test_commands_for_tests();
+        if tutorial_finished {
+            h.seed_finished_tutorial();
+        }
+        let started = wf
+            .workflow_start(export_request(&repo), "local:test")
+            .unwrap();
+        assert!(started["requirements"]["run_id"].is_string());
+    }
+}
+
+#[test]
+fn workflow_cancellation_at_registration_stops_the_investigation_even_if_the_gate_cannot_cancel() {
+    let (h, repo) = Harness::new().with_git();
+    let (wf, investigation) = Investigation::open(&h, &Model::new());
+    let wf = Arc::new(wf);
+    // Simulate a failure of the separate requirements cancellation transaction.
+    rusqlite::Connection::open(h.config().dir.join("workflows.sqlite"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_gate_cancel BEFORE INSERT ON outbox
+             WHEN NEW.event_type = 'REQUIREMENTS.RUN.CANCELLED'
+             BEGIN SELECT RAISE(ABORT, 'cannot cancel requirements'); END;",
+        )
+        .unwrap();
+    let events = h.events.clone();
+    let weak = Arc::downgrade(&wf);
+    investigation.on_begin.set(move || {
+        let work = events
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| e.event_type == "WORKFLOW.RUN.STARTED")
+            .unwrap()
+            .payload["workflow_id"]
+            .clone();
+        weak.upgrade()
+            .unwrap()
+            .workflow_cancel(json!({"workflow_id": work}), "local:test")
+            .unwrap();
+    });
+    let started = wf
+        .workflow_start(export_request(&repo), "local:test")
+        .unwrap();
+    assert_eq!(started["status"], "cancelled");
+    let key = format!("investigation-{}", started["workflow_id"].as_str().unwrap());
+    investigation.wait("cancelled", &key);
+    investigation.wait("finished", &key);
+    assert_no_investigation_inputs(&h);
+    assert!(h.agent.calls().is_empty());
+}
+
+#[test]
+fn an_investigation_cannot_publish_into_a_reopened_workflow() {
+    let (h, repo) = Harness::new().with_git();
+    let model = Model::new();
+    let (wf, investigation) = Investigation::open(&h, &model);
+    let started = wf
+        .workflow_start(export_request(&repo), "local:test")
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap();
+    let key = investigation.started();
+    let scratch = h.config().dir.join("runs").join(&key).join("tmp");
+    drop(wf);
+    let wf = open(&h, &model, None, 3);
+    assert!(scratch.is_dir(), "startup preserves active scratch folders");
+    investigation.finish(&key);
+    assert!(!scratch.exists());
+    assert!(status(&wf, work)["outputs"]["investigation"].is_null());
+    assert!(h.events_of("WORKFLOW.INVESTIGATION.SAVED").is_empty());
+}
+
+#[test]
+fn changing_the_live_folder_during_the_investigation_discards_the_reply() {
+    for commit in [false, true] {
+        let (h, repo) = Harness::new().with_git();
+        let (wf, investigation) = Investigation::open(&h, &Model::new());
+        let started = wf
+            .workflow_start(export_request(&repo), "local:test")
+            .unwrap();
+        let work = started["workflow_id"].as_str().unwrap();
+        let key = investigation.started();
+        std::fs::write(repo.join("README.md"), "new state").unwrap();
+        if commit {
+            git(&repo, &["commit", "-qam", "updated", "--no-verify"]);
+        }
+        investigation.finish(&key);
+        assert!(status(&wf, work)["outputs"]["investigation"].is_null());
+        assert!(h.events_of("WORKFLOW.INVESTIGATION.SAVED").is_empty());
+    }
+}
+
+#[test]
+fn a_repeated_brief_drops_the_investigation_if_its_checkout_has_changed() {
+    use tamma_workflows::documents::{examples, DocumentTypeKey as K};
+    let (h, repo) = Harness::new().with_git();
+    let (wf, investigation) = Investigation::open(&h, &Model::new());
+    let started = wf
+        .workflow_start(export_request(&repo), "local:test")
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap();
+    investigation.finish(&investigation.started());
+    let mut brief = examples::valid_example(K::WorkBrief);
+    brief["plan"]["acceptanceTests"] = json!([{"criterion": "AC-1", "test": "ac1_is_met"}]);
+    brief["ambiguity"] = json!({
+        "score": 0.75, "threshold": 0.5, "recommendation": "clarify",
+        "ambiguities": [{"id": "amb-q1", "kind": "requirement", "impact": "high",
+            "description": "Which columns should be included?"}]
+    });
+    h.agent.push_body(K::WorkBrief, brief);
+    set_dial(&wf, 100);
+    respond(
+        &wf,
+        started["requirements"]["run_id"].as_str().unwrap(),
+        "approve",
+    );
+    let task = pending_task(&wf, work);
+    assert_eq!(task["kind"], "clarification");
+    let first = &h.agent.calls()[1];
+    assert!(first.brief.contains("tamma-investigation"));
+    std::fs::write(first.cwd.as_ref().unwrap().join("README.md"), "changed").unwrap();
+    let stopped = wf
+        .task_respond(
+            json!({
+                "task_id": task["task_id"], "expected_revision": task["revision"],
+                "command_id": "include-columns", "response": "accept",
+                "answers": [{"questionId": "amb-q1", "answer": "Include every column."}]
+            }),
+            "local:test",
+        )
+        .unwrap_err();
+    assert_eq!(stopped.stable_code(), Some("FAULT.INJECTED"));
+    assert!(status(&wf, work)["accepted"]["brief"].is_string());
+    let calls = h.agent.calls();
+    assert_eq!(calls[2].document_type, K::WorkBrief);
+    assert!(!calls[2].render_prompt().contains("tamma-investigation"));
+    let turns = h.events_of(tamma_workflows::inputs::EVENT);
+    let last = turns.iter().rfind(|e| e["stage_key"] == "brief").unwrap();
+    assert!(last["counts"]["investigation"].is_null());
+}
+
+#[test]
+fn an_investigation_checks_git_settings_before_running_status_in_the_live_folder() {
+    for setting in ["filter.test.clean", "filter.test.smudge", "core.fsmonitor"] {
+        let (mut h, repo) = Harness::new().with_git();
+        let ws = h.workspace.as_ref().unwrap();
+        // The runner disables the repository's fsmonitor. Supply our own marker only to
+        // the workspace's Git commands and prove that its status probe trips it.
+        // In clean_head, status is the only workspace Git command before head().
+        let marker = repo.join(".git/status-called");
+        let probe = ws.git().with_defaults([
+            "-c",
+            "core.fsmonitor=echo checked >.git/status-called; exit 1",
+        ]);
+        let workspace = tamma_git::Workspace::open_with(probe, ws.config().clone()).unwrap();
+        assert!(!workspace.is_dirty(&repo).unwrap());
+        std::fs::remove_file(&marker).expect("the control git status should create the marker");
+        h.workspace = Some(Arc::new(workspace));
+        git(&repo, &["config", setting, "cat"]);
+
+        let (wf, investigation) = Investigation::open(&h, &Model::new());
+        let started = wf
+            .workflow_start(export_request(&repo), "local:test")
+            .unwrap();
+        let work = started["workflow_id"].as_str().unwrap();
+        investigation.wait("finished", &format!("investigation-{work}"));
+        assert!(!marker.exists(), "ran git status with {setting}");
+        assert!(h.agent.calls().is_empty(), "started a turn with {setting}");
+        assert_no_investigation_inputs(&h);
+    }
+}
+
+#[test]
+fn an_investigation_starting_after_approval_skips_the_turn_and_its_input_record() {
+    let (h, repo) = Harness::new().with_git();
+    let (wf, investigation) = Investigation::open(&h, &Model::new());
+    let wf = Arc::new(wf);
+    // By the time the worker can dispatch, the run is waiting again at a later gate.
+    let weak = Arc::downgrade(&wf);
+    investigation.on_begin.set(move || {
+        let wf = weak.upgrade().unwrap();
+        let runs = wf.requirements_list(json!({})).unwrap();
+        let run = runs["runs"][0]["run_id"].as_str().unwrap();
+        wf.requirements_drive(run).unwrap();
+        respond(&wf, run, "approve");
+        assert_eq!(get(&wf, run)["status"], "completed");
+    });
+    let started = wf
+        .workflow_start(export_request(&repo), "local:test")
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap();
+    assert_eq!(started["status"], "waiting");
+    let key = format!("investigation-{work}");
+    investigation.wait("cancelled", &key);
+    investigation.wait("finished", &key);
+    assert!(!h
+        .agent
+        .calls()
+        .iter()
+        .any(|req| req.stage_id.as_deref() == Some("investigation")));
+    assert_no_investigation_inputs(&h);
+}
+
+#[test]
+fn a_dirty_project_skips_the_investigation_and_keeps_the_normal_brief() {
+    let (h, repo) = Harness::new().with_git();
+    std::fs::write(repo.join("export.rs"), "untracked").unwrap();
+    let (wf, investigation) = Investigation::open(&h, &Model::new());
+    let started = wf
+        .workflow_start(export_request(&repo), "local:test")
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap();
+    investigation.wait("finished", &format!("investigation-{work}"));
+    assert!(h.agent.calls().is_empty());
+    assert_no_investigation_inputs(&h);
+    set_dial(&wf, 100);
+    respond(
+        &wf,
+        started["requirements"]["run_id"].as_str().unwrap(),
+        "approve",
+    );
+    assert!(status(&wf, work)["accepted"]["brief"].is_string());
+    assert!(!h.agent.calls()[0].brief.contains("tamma-investigation"));
+}
+
+#[test]
+fn cancelling_requirements_stops_the_investigation_and_discards_its_late_reply() {
+    let (h, repo) = Harness::new().with_git();
+    let (wf, investigation) = Investigation::open(&h, &Model::new());
+    let started = wf
+        .workflow_start(export_request(&repo), "local:test")
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap();
+    let key = investigation.started();
+    wf.requirements_cancel(
+        json!({"run_id": started["requirements"]["run_id"]}),
+        "local:test",
+    )
+    .unwrap();
+    investigation.wait("cancelled", &key);
+    investigation.finish(&key);
+    let run = status(&wf, work);
+    assert_eq!(run["status"], "cancelled");
+    assert!(run["outputs"]["investigation"].is_null());
+    assert!(h.events_of("WORKFLOW.INVESTIGATION.SAVED").is_empty());
+    assert_eq!(h.agent.calls().len(), 1);
+}
+
+#[test]
+fn the_fast_path_without_a_requirements_gate_starts_with_the_normal_brief() {
+    use tamma_workflows::documents::DocumentTypeKey as K;
+
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    let mut start = export_request(&repo);
+    start.as_object_mut().unwrap().remove("requirements");
+    start["wait"] = json!(false);
+    let started = wf.workflow_start(start, "local:test").unwrap();
+    h.faults.arm("workflow.stage.after_commit", 1);
+    let work = started["workflow_id"].as_str().unwrap();
+    assert_eq!(
+        wf.drive(work).unwrap_err().stable_code(),
+        Some("FAULT.INJECTED")
+    );
+    let calls = h.agent.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].document_type, K::WorkBrief);
+    assert!(!calls[0].brief.contains("tamma-investigation"));
+    assert_no_investigation_inputs(&h);
 }
 
 /// The plan reviewer reads what the plan was made from: the approved requirements and
@@ -3180,8 +3820,8 @@ fn requirements_turns_record_the_product_owner_who_does_them() {
     let steps: Vec<&str> = recorded.iter().map(|(_, s)| s.as_str()).collect();
     assert_eq!(steps, ["assess-1", "write-2"], "{recorded:?}");
     assert!(
-        recorded.iter().all(|(r, _)| r == "product_owner"),
-        "not the planner routing role: {recorded:?}"
+        recorded.iter().all(|(r, _)| r == "architect"),
+        "the owner role whose model list ran it: {recorded:?}"
     );
 }
 
@@ -4023,6 +4663,18 @@ fn ask_wakes(h: &Harness) -> Vec<(String, Value)> {
     .unwrap()
 }
 
+fn allow_resolve_ambiguity(wf: &Workflows) {
+    wf.governance_action_override_set(
+        json!({
+            "action_id": "orc.resolve.ambiguity",
+            "level": 100,
+            "acknowledged": "always-ask-warning/1",
+        }),
+        "local:test",
+    )
+    .unwrap();
+}
+
 #[test]
 fn the_orchestrator_answers_the_requirements_questions_and_approves_them() {
     let h = Harness::new();
@@ -4034,6 +4686,7 @@ fn the_orchestrator_answers_the_requirements_questions_and_approves_them() {
         sink.lock().unwrap().push(message);
     }));
     set_dial(&wf, 100);
+    allow_resolve_ambiguity(&wf);
     model.push("assess", vague());
     model.push(
         "ask",
@@ -4292,6 +4945,7 @@ fn a_question_the_orchestrator_asks_in_chat_stays_held_until_it_passes_the_answe
     let model = Model::new();
     let wf = open(&h, &model, None, 3);
     set_dial(&wf, 100);
+    allow_resolve_ambiguity(&wf);
     model.push("assess", vague());
     model.push(
         "ask",
@@ -4418,4 +5072,456 @@ fn cross_project_orchestrator_cannot_read_another_projects_requirements_draft_vi
         own_status["requirements"]["wait"].is_object(),
         "same-project Orchestrator must read requirements.wait: {own_status}"
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// Review of #784: failing reproductions.
+
+/// The investigation reads the person's own folder, but the brief (and the build) read a
+/// managed checkout made from the run's base. When the two differ, the findings describe code
+/// the run will not have, yet the brief is told to reuse them and read only to "verify changes
+/// since this inspection" — and nothing records which revision was inspected. The brief must
+/// either leave such findings out or name the revision they came from.
+#[test]
+fn findings_read_from_another_revision_than_the_run_builds_on_are_not_presented_as_current() {
+    use tamma_workflows::documents::{examples, DocumentTypeKey as K};
+
+    let (h, repo) = Harness::new().with_git();
+    let model = Model::new();
+    model.push("assess", vague());
+    let (wf, investigation) = Investigation::open(&h, &model);
+    let mut findings = examples::valid_example(K::Findings);
+    findings["summary"] = json!("Invoice rows already have a CSV serializer in export.rs.");
+    h.agent.push_body(K::Findings, findings.clone());
+
+    // The run builds on `base-a`; the person's folder has moved on to a newer commit.
+    git(&repo, &["branch", "base-a"]);
+    std::fs::write(repo.join("export.rs"), "pub fn csv() {}\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "newer"]);
+    let read_at = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    let mut start = export_request(&repo);
+    start["base_ref"] = json!("refs/heads/base-a");
+
+    let started = wf.workflow_start(start, "local:test").unwrap();
+    let work = started["workflow_id"].as_str().unwrap();
+    let run = started["requirements"]["run_id"].as_str().unwrap();
+    let key = investigation.started();
+    investigation.finish(&key);
+    assert_eq!(status(&wf, work)["outputs"]["investigation"], findings);
+
+    answer_all(&wf, run, "Admins only, CSV");
+    set_dial(&wf, 100);
+    respond(&wf, run, "approve");
+    let calls = h.agent.calls();
+    let brief = calls
+        .iter()
+        .find(|c| c.document_type == K::WorkBrief)
+        .expect("the brief ran");
+    let probe = &calls[0];
+    assert_eq!(
+        probe.cwd.as_ref(),
+        Some(&repo),
+        "the read ran in the person's folder"
+    );
+    assert_ne!(
+        brief.cwd.as_ref(),
+        Some(&repo),
+        "the brief runs in the run's own checkout"
+    );
+    let prompt = brief.render_prompt();
+    let reused = prompt.contains(findings["summary"].as_str().unwrap());
+    assert!(
+        !reused || prompt.contains(&read_at),
+        "the brief reuses findings from {read_at}, which the run does not build on, without saying so:\n{prompt}"
+    );
+}
+
+/// An investigation's private scratch folder is named for its turn key, not for its work run,
+/// so the startup sweep (which removes the folders of finished runs by run id) never matches it.
+/// An app quit or crash during the read leaves `runs/investigation-<work>/tmp` behind for good.
+#[test]
+fn the_startup_sweep_removes_an_investigations_scratch_folder_left_by_a_quit() {
+    let (h, repo) = Harness::new().with_git();
+    let model = Model::new();
+    model.push("assess", vague());
+    let (wf, investigation) = Investigation::open(&h, &model);
+    let started = wf
+        .workflow_start(export_request(&repo), "local:test")
+        .unwrap();
+    let run = started["requirements"]["run_id"].as_str().unwrap();
+    let key = investigation.started();
+    wf.requirements_cancel(json!({"run_id": run}), "local:test")
+        .unwrap();
+    investigation.wait("cancelled", &key);
+    investigation.finish(&key);
+
+    // What a quit in the middle of the read leaves: the turn's folder, with its work finished.
+    let dir = h.config().dir;
+    tamma_core::private_dir::ensure_private_dir(&dir, &["runs", &key, "tmp"]).unwrap();
+    let left = dir.join("runs").join(&key).join("tmp");
+    assert!(left.exists());
+    drop(wf);
+    let _wf = open(&h, &model, None, 3);
+    assert!(!left.exists(), "{} is never swept", left.display());
+}
+
+#[test]
+fn chat_ask_and_direct_requirements_wait_flip_stage_subthread_to_waiting_on_person() {
+    // 1. Orchestrator-mediated chat.ask flips stage subthread to waiting/person, then back to running.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    allow_resolve_ambiguity(&wf);
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "Who can export invoices?", "options": ["Admins", "Everyone"]}]}),
+    );
+    let woken: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = woken.clone();
+    wf.set_waker(Arc::new(move |_project: String, message: String| {
+        sink.lock().unwrap().push(message);
+    }));
+    let (work, _run) = start(&wf, "Let people export invoices");
+    // While held for the Orchestrator (before chat.ask), the stage is not yet waiting on the person.
+    assert!(
+        h.events_of("SUBTHREAD.STATUS.CHANGED")
+            .iter()
+            .all(|e| e["status"] != "waiting"),
+        "held ask must not mark stage waiting on person before chat.ask"
+    );
+    let wakes = ask_wakes(&h);
+    let (wake, body) = &wakes[0];
+    let question = body["ask"]["questions"][0].clone();
+
+    tamma_says(
+        &h,
+        "One question for you.",
+        vec![ask("Who should be able to export invoices?")],
+    );
+    wf.orc_wake("proj", wake).unwrap();
+    let changed = h.events_of("SUBTHREAD.STATUS.CHANGED");
+    let wait_ev = changed
+        .iter()
+        .find(|e| e["workflowId"] == work && e["status"] == "waiting")
+        .expect("chat.ask must emit SUBTHREAD.STATUS.CHANGED waiting");
+    assert_eq!(wait_ev["waitingOn"], "person", "{wait_ev}");
+
+    let sub_id = wait_ev["subThreadId"].clone();
+    tamma_says(
+        &h,
+        "Passing it on.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "answer",
+                "answers": [{"question_id": question["id"], "answer": "Admins only"}]}),
+        }],
+    );
+    tamma_says(&h, "Got it: admins only.", vec![]);
+    person_says(&wf, "Admins only");
+    let changed_after = h.events_of("SUBTHREAD.STATUS.CHANGED");
+    let resumed_ev = changed_after
+        .iter()
+        .find(|e| e["subThreadId"] == sub_id && e["status"] == "running")
+        .expect("answering chat.ask must flip stage subthread back to running");
+    assert_eq!(resumed_ev["waitingOn"], "requirements", "{resumed_ev}");
+
+    // 2. Without a waker (direct card to the person), the stage flips to waiting/person right away.
+    let h2 = Harness::new();
+    let model2 = Model::new();
+    let wf2 = open(&h2, &model2, None, 3);
+    set_dial(&wf2, 100);
+    model2.push("assess", vague());
+    model2.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "Who can export invoices?", "options": ["Admins", "Everyone"]}]}),
+    );
+    let (work2, run2) = start(&wf2, "Let people export invoices");
+    let changed2 = h2.events_of("SUBTHREAD.STATUS.CHANGED");
+    let wait_ev2 = changed2
+        .iter()
+        .find(|e| e["workflowId"] == work2 && e["status"] == "waiting")
+        .expect("direct requirements question must emit SUBTHREAD.STATUS.CHANGED waiting");
+    assert_eq!(wait_ev2["waitingOn"], "person", "{wait_ev2}");
+
+    let sub_id2 = wait_ev2["subThreadId"].clone();
+    answer_all(&wf2, &run2, "Admins only");
+    let changed2_after = h2.events_of("SUBTHREAD.STATUS.CHANGED");
+    let resumed_ev2 = changed2_after
+        .iter()
+        .find(|e| e["subThreadId"] == sub_id2 && e["status"] == "running")
+        .expect("answering direct requirements wait must flip stage subthread back to running");
+    assert_eq!(resumed_ev2["waitingOn"], "requirements", "{resumed_ev2}");
+}
+
+#[test]
+fn orc_resolve_ambiguity_asks_person_by_default_at_dial_75_and_dial_100() {
+    for dial in [75_u8, 100_u8] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        let woken: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = woken.clone();
+        wf.set_waker(Arc::new(move |_project: String, message: String| {
+            sink.lock().unwrap().push(message);
+        }));
+        set_dial(&wf, dial);
+        model.push("assess", vague());
+        model.push(
+            "ask",
+            json!({"phase": "questions", "questions": [
+                {"text": "Who can export invoices?", "options": ["Admins", "Everyone"]},
+                {"text": "Which format?", "options": ["CSV", "PDF"]},
+            ]}),
+        );
+        let (work, run) = start(&wf, "Let people export invoices");
+
+        // Shipped level is 101 (always ask): goes straight to the person, never held for
+        // the Orchestrator, even at dial 100.
+        let r = get(&wf, &run);
+        assert_eq!(r["stage"], "ask", "dial={dial}: {r}");
+        assert_eq!(r["waiting_for_you"], true, "dial={dial}: {r}");
+        assert!(r["held_for"].is_null(), "dial={dial}: {r}");
+        assert!(ask_wakes(&h).is_empty(), "dial={dial}: must not wake orc");
+        assert!(
+            h.events_of("ORC.MESSAGE.APPENDED").iter().any(|e| e["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("questions before planning")),
+            "dial={dial}: person must receive thread note"
+        );
+        let waiting = events(&h, "REQUIREMENTS.RUN.WAITING");
+        let ask_ev = waiting
+            .iter()
+            .find(|e| e.payload["kind"] == "question")
+            .expect("REQUIREMENTS.RUN.WAITING recorded for ask stage");
+        assert_eq!(ask_ev.payload["actionKey"], "orc.resolve.ambiguity");
+        assert_eq!(ask_ev.payload["decision"], "human");
+        assert!(ask_ev.payload.get("heldFor").is_none());
+
+        // The Orchestrator attempting workflow.answer (choice=answer or choice=proceed) is refused.
+        let qid = r["wait"]["questions"][0]["id"].as_str().unwrap().to_owned();
+        for (choice, extra) in [
+            (
+                "answer",
+                json!({"answers": [{"question_id": qid, "answer": "Admins"}]}),
+            ),
+            ("proceed", json!({})),
+        ] {
+            let mut args = json!({"workflow_id": work, "choice": choice});
+            if let Some(obj) = extra.as_object() {
+                for (k, v) in obj {
+                    args[k] = v.clone();
+                }
+            }
+            // Send a separate work request that is held, then route it as a new request so the
+            // Orchestrator runs a turn while the ask-stage wait is open.
+            let held = person_says(&wf, "Work on issue #99");
+            let msg_id = held["message_id"].as_str().unwrap().to_owned();
+            tamma_says(
+                &h,
+                "Trying to answer.",
+                vec![ToolCall {
+                    tool: "workflow.answer".into(),
+                    args,
+                }],
+            );
+            tamma_says(&h, "Only you can answer these.", vec![]);
+            let out = wf
+                .requirements_route(
+                    json!({"run_id": run, "message_id": msg_id, "route": "new_request"}),
+                    "local:test",
+                )
+                .unwrap();
+            let res = &out["turn"]["tool_results"][0];
+            assert_eq!(
+                res["tool"], "workflow.answer",
+                "dial={dial} choice={choice}: {out}"
+            );
+            assert_ne!(
+                res["status"], "completed",
+                "dial={dial} choice={choice}: {out}"
+            );
+        }
+        assert!(
+            h.events_of("REQUIREMENTS.RUN.ANSWERED")
+                .iter()
+                .all(|e| e["answeredBy"] != "orchestrator"),
+            "dial={dial}: orchestrator must not answer ask-stage questions"
+        );
+    }
+}
+
+#[test]
+fn orc_resolve_ambiguity_override_floor_and_stale_hold_enforcement() {
+    // 1. Override floor validation: 99 and 50 refused; 100 without ack refused; 100 with ack accepted.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    for bad in [50, 99] {
+        let err = wf
+            .governance_action_override_set(
+                json!({
+                    "action_id": "orc.resolve.ambiguity",
+                    "level": bad,
+                    "acknowledged": "always-ask-warning/1",
+                }),
+                "local:test",
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some("POLICY.OVERRIDE.BELOW_MIN_LEVEL"),
+            "level={bad}: {err:?}"
+        );
+    }
+    let no_ack = wf
+        .governance_action_override_set(
+            json!({"action_id": "orc.resolve.ambiguity", "level": 100}),
+            "local:test",
+        )
+        .unwrap_err();
+    assert_eq!(
+        no_ack.data.as_ref().and_then(|d| d["code"].as_str()),
+        Some("POLICY.OVERRIDE.ACK_REQUIRED"),
+        "{no_ack:?}"
+    );
+
+    // 2. Stored raw override of 50 in SQLite is clamped up to 100 when read/decided:
+    //    asks at dial 75, automated at dial 100.
+    {
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        db.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![
+                tamma_workflows::policy::ACTION_OVERRIDES_META_KEY,
+                json!({"orc.resolve.ambiguity": {"level": 50, "acknowledged": "always-ask-warning/1"}}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    let listed = wf.governance_action_override_list().unwrap();
+    assert_eq!(
+        listed["overrides"]["orc.resolve.ambiguity"]["level"], 100,
+        "{listed}"
+    );
+    set_dial(&wf, 75);
+    let check_75 = wf
+        .governance_policy_check(json!({"action_key": "orc.resolve.ambiguity"}))
+        .unwrap();
+    assert_eq!(check_75["min_autonomy"], 100, "{check_75}");
+    assert_eq!(check_75["decision"], "human", "{check_75}");
+    assert_eq!(check_75["automated"], false, "{check_75}");
+
+    set_dial(&wf, 100);
+    let check_100 = wf
+        .governance_policy_check(json!({"action_key": "orc.resolve.ambiguity"}))
+        .unwrap();
+    assert_eq!(check_100["min_autonomy"], 100, "{check_100}");
+    assert_eq!(check_100["decision"], "automated", "{check_100}");
+    assert_eq!(check_100["automated"], true, "{check_100}");
+
+    // 3. Override to 100 + dial 75 → asks the person, not held, orchestrator refused.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    wf.set_waker(Arc::new(|_, _| {}));
+    allow_resolve_ambiguity(&wf);
+    set_dial(&wf, 75);
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "Which format?", "options": ["CSV", "PDF"]}]}),
+    );
+    let (_work, run) = start(&wf, "Let people export invoices");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert!(r["held_for"].is_null(), "{r}");
+    assert!(ask_wakes(&h).is_empty());
+
+    // 4. Override to 100 + dial 100 → held for orchestrator, REQUIREMENTS.RUN.WAITING records
+    //    actionKey=orc.resolve.ambiguity & decision=automated; if dial later drops to 75,
+    //    a stale hold cannot be answered by the orchestrator, but workflow.ask_person still relays.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    wf.set_waker(Arc::new(|_, _| {}));
+    allow_resolve_ambiguity(&wf);
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "Which format?", "options": ["CSV", "PDF"]}]}),
+    );
+    let (work, run) = start(&wf, "Let people export invoices");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["waiting_for_you"], false, "{r}");
+    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    let waiting = events(&h, "REQUIREMENTS.RUN.WAITING");
+    let ask_ev = waiting
+        .iter()
+        .find(|e| e.payload["kind"] == "question")
+        .expect("ask waiting event");
+    assert_eq!(ask_ev.payload["actionKey"], "orc.resolve.ambiguity");
+    assert_eq!(ask_ev.payload["decision"], "automated");
+    assert_eq!(ask_ev.payload["heldFor"], "orchestrator");
+
+    let qid = r["wait"]["questions"][0]["id"].as_str().unwrap().to_owned();
+    // Lower dial to 75 after the hold was created (stale hold): orchestrator answer refused.
+    set_dial(&wf, 75);
+    tamma_says(
+        &h,
+        "Answering stale hold.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "answer", "answers": [{"question_id": qid, "answer": "CSV"}]}),
+        }],
+    );
+    tamma_says(&h, "Relaying to you.", vec![]);
+    let out = person_says(&wf, "Go ahead");
+    assert_ne!(out["tool_results"][0]["status"], "completed", "{out}");
+
+    // Orchestrator may still relay the held question to the person via workflow.ask_person.
+    tamma_says(
+        &h,
+        "Passing to you.",
+        vec![ToolCall {
+            tool: "workflow.ask_person".into(),
+            args: json!({"workflow_id": work}),
+        }],
+    );
+    tamma_says(&h, "It is waiting for you now.", vec![]);
+    let out = person_says(&wf, "Let me answer");
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    let r = get(&wf, &run);
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert!(r["held_for"].is_null(), "{r}");
+
+    // 5. Approve stage is unchanged: still governed by doc.accept.acceptance_criteria (55).
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 75);
+    // Clear request with no questions and no assumptions → approve stage auto-accepts at dial 75
+    // even though orc.resolve.ambiguity is at 101.
+    let (_work, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    let r = get(&wf, &run);
+    assert_eq!(r["status"], "completed", "{r}");
+    let approve_ev = events(&h, "REQUIREMENTS.RUN.WAITING")
+        .into_iter()
+        .find(|e| e.payload["kind"] == "plan_decision")
+        .expect("approve waiting event");
+    assert_eq!(
+        approve_ev.payload["actionKey"],
+        "doc.accept.acceptance_criteria"
+    );
+    assert_eq!(approve_ev.payload["decision"], "automated");
 }

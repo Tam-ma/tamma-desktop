@@ -240,7 +240,7 @@ pub(crate) fn reading(conn: &Connection, project: &str, budget: usize) -> Result
         "SELECT workflow_id, definition_id,
            CASE WHEN json_extract(escalation, '$.code') = 'not_done'
                   OR (status = 'completed'
-                      AND json_extract(outputs, '$.completion_check.verdict') != 'all_done')
+                      AND json_extract(outputs, '$.completion_check.verdict') NOT IN ('all_done', 'done_with_outside_checks'))
                 THEN 'not_done'
                 WHEN status = 'completed'
                   AND json_extract(outputs, '$.completion_check.verdict') IS NULL

@@ -291,6 +291,7 @@ fn fixture_at(
 fn limits() -> RpcLimits {
     RpcLimits {
         turn_timeout: Duration::from_secs(30),
+        first_activity_timeout: Duration::from_secs(30),
         cancel_grace: Duration::from_millis(300),
         request_timeout: Duration::from_secs(5),
         exit_grace: Duration::from_secs(5),
@@ -3192,4 +3193,717 @@ fn recorded_agy_acp_denial_continuation_is_strictly_bounded() {
 
     assert_eq!(prompt_count.load(Ordering::SeqCst), 3);
     assert!(outcome.output.is_empty());
+}
+
+#[test]
+fn codex_stalled_before_first_activity_kills_process_and_retries_once_on_fresh_server() {
+    let f = fixture("codex", json!({}));
+    let launcher = MockLauncher::with(vec![
+        // Peer 1: echoes userMessage then hangs silently forever until killed.
+        script(|a| {
+            codex_handshake(&a);
+            codex_open(&a, "thread/start", "th-stall", "tu-stall");
+            a.notify(
+                "item/completed",
+                json!({
+                    "threadId": "th-stall",
+                    "turnId": "tu-stall",
+                    "item": {"type": "userMessage", "id": "u-1"}
+                }),
+            );
+            a.wait_eof();
+        }),
+        // Peer 2: fresh app-server responds normally.
+        script(|a| {
+            codex_handshake(&a);
+            codex_open(&a, "thread/start", "th-ok", "tu-ok");
+            a.notify(
+                "item/agentMessage/delta",
+                json!({"threadId": "th-ok", "turnId": "tu-ok", "itemId": "m-1", "delta": "recovered"}),
+            );
+            a.notify(
+                "turn/completed",
+                json!({"threadId": "th-ok", "turn": {"id": "tu-ok", "status": "completed"}}),
+            );
+            a.wait_eof();
+        }),
+    ]);
+
+    let driver = CodexDriver::new()
+        .with_launcher(launcher.clone())
+        .with_limits(RpcLimits {
+            first_activity_timeout: Duration::from_millis(120),
+            ..limits()
+        });
+    let (_sink, exec) = collecting();
+    let outcome = driver
+        .run_turn_streaming(&f.ctx, &turn("gpt-6.2-astra", "ask questions"), &exec)
+        .expect("fresh retry should recover after zero-activity stall");
+    assert_eq!(outcome.output, "recovered");
+    assert_eq!(outcome.native_thread_id.as_deref(), Some("th-ok"));
+    assert_eq!(launcher.launches().len(), 2);
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn codex_active_turn_past_first_activity_timeout_keeps_running_until_completion() {
+    let f = fixture("codex", json!({}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        codex_open(&a, "thread/start", "th-active", "tu-active");
+        a.notify(
+            "item/reasoning/summaryTextDelta",
+            json!({"threadId": "th-active", "turnId": "tu-active", "delta": "thinking..."}),
+        );
+        std::thread::sleep(Duration::from_millis(220));
+        a.notify(
+            "item/agentMessage/delta",
+            json!({"threadId": "th-active", "turnId": "tu-active", "itemId": "m-1", "delta": "finished"}),
+        );
+        a.notify(
+            "turn/completed",
+            json!({"threadId": "th-active", "turn": {"id": "tu-active", "status": "completed"}}),
+        );
+        a.wait_eof();
+    })]);
+
+    let driver = CodexDriver::new()
+        .with_launcher(launcher.clone())
+        .with_limits(RpcLimits {
+            first_activity_timeout: Duration::from_millis(120),
+            ..limits()
+        });
+    let (_sink, exec) = collecting();
+    let outcome = driver
+        .run_turn_streaming(&f.ctx, &turn("gpt-6.2-astra", "think then reply"), &exec)
+        .expect("active turn must not be killed by first_activity_timeout");
+    assert_eq!(outcome.output, "finished");
+    assert_eq!(launcher.launches().len(), 1);
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn acp_preserves_current_model_id_across_turns_and_collects_aux_models() {
+    let f = fixture("acpRegistry:kimi-code", json!({}));
+    let bin = f.root.join("kimi-bin");
+    std::fs::write(&bin, "").unwrap();
+    let mut ctx = f.ctx.clone();
+    ctx.instance.config = json!({"binary": bin.to_string_lossy()});
+    let launcher = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({}));
+        // Turn 1: agent reports currentModelId on session/new and a helper model on usage_update.
+        let new = a.expect("session/new");
+        a.reply(
+            &new,
+            json!({"sessionId": "s-m1", "models": {"currentModelId": "kimi-code/k3.1-pro"}}),
+        );
+        let p1 = a.expect("session/prompt");
+        a.notify(
+            "session/update",
+            update(
+                "s-m1",
+                json!({"sessionUpdate": "usage_update", "model": "kimi-code/k3-helper", "usage": {"inputTokens": 500, "outputTokens": 100}}),
+            ),
+        );
+        a.notify(
+            "session/update",
+            update(
+                "s-m1",
+                json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "one"}}),
+            ),
+        );
+        a.reply(&p1, json!({"stopReason": "end_turn"}));
+
+        // Turn 2 on the same live session: no session/new, must still report currentModelId.
+        let p2 = a.expect("session/prompt");
+        a.notify(
+            "session/update",
+            update(
+                "s-m1",
+                json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "two"}}),
+            ),
+        );
+        a.reply(&p2, json!({"stopReason": "end_turn"}));
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::AcpRegistry("kimi-code".into()), &launcher);
+    let out1 = driver.run_turn(&ctx, &turn("", "first")).unwrap();
+    assert_eq!(out1.model.as_deref(), Some("kimi-code/k3.1-pro"));
+    assert_eq!(out1.aux_models, vec!["kimi-code/k3-helper".to_owned()]);
+    let mut req2 = turn("", "second");
+    req2.native_thread_id = out1.native_thread_id.clone();
+    let out2 = driver.run_turn(&ctx, &req2).unwrap();
+    assert_eq!(out2.model.as_deref(), Some("kimi-code/k3.1-pro"));
+    assert!(out2.aux_models.is_empty());
+    drop(driver);
+    launcher.join();
+
+    // Missing currentModelId stays None (never fabricated).
+    let launcher_missing = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-m2"}));
+        let p = a.expect("session/prompt");
+        a.reply(&p, json!({"stopReason": "end_turn", "text": "ok"}));
+        a.wait_eof();
+    })]);
+    let driver_missing = acp(
+        DriverKind::AcpRegistry("kimi-code".into()),
+        &launcher_missing,
+    );
+    let out_missing = driver_missing.run_turn(&ctx, &turn("", "hi")).unwrap();
+    assert_eq!(out_missing.model, None);
+    assert!(out_missing.aux_models.is_empty());
+    drop(driver_missing);
+    launcher_missing.join();
+}
+
+#[test]
+fn acp_empty_set_model_ack_and_config_update_refresh_reported_model() {
+    let f = fixture("acpRegistry:kimi-code", json!({}));
+    let bin = f.root.join("kimi-bin");
+    std::fs::write(&bin, "").unwrap();
+    let mut ctx = f.ctx.clone();
+    ctx.instance.config = json!({"binary": bin.to_string_lossy()});
+    let launcher = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({}));
+        // Turn 1: `session/new` has no currentModelId, `session/set_model` returns empty ack `{}`
+        // (must NOT record requested model as primary), and `session/prompt` reports `"provider-actual"`.
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-ack"}));
+        let set = a.expect("session/set_model");
+        a.reply(&set, json!({}));
+        let p1 = a.expect("session/prompt");
+        a.notify(
+            "session/update",
+            update(
+                "s-ack",
+                json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "one"}}),
+            ),
+        );
+        a.reply(
+            &p1,
+            json!({"stopReason": "end_turn", "models": {"currentModelId": "provider-actual"}}),
+        );
+
+        // Turn 2 on the reused session: a `config_option_update` changes model to `"second-actual"`,
+        // and the prompt result omits `currentModelId` — reused cache must reflect `"second-actual"`,
+        // not stale `"provider-actual"`.
+        let p2 = a.expect("session/prompt");
+        a.notify(
+            "session/update",
+            update(
+                "s-ack",
+                json!({
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [{"id": "model", "category": "model", "currentValue": "second-actual"}]
+                }),
+            ),
+        );
+        a.notify(
+            "session/update",
+            update(
+                "s-ack",
+                json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "two"}}),
+            ),
+        );
+        a.reply(&p2, json!({"stopReason": "end_turn"}));
+
+        // Turn 3 on the same session without any new updates: must still use refreshed `"second-actual"`.
+        let p3 = a.expect("session/prompt");
+        a.notify(
+            "session/update",
+            update(
+                "s-ack",
+                json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "three"}}),
+            ),
+        );
+        a.reply(&p3, json!({"stopReason": "end_turn"}));
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::AcpRegistry("kimi-code".into()), &launcher);
+    let out1 = driver
+        .run_turn(&ctx, &turn("requested-model", "first"))
+        .unwrap();
+    assert_eq!(out1.model.as_deref(), Some("provider-actual"));
+    assert_eq!(out1.launched_model.as_deref(), Some("requested-model"));
+    assert!(out1.aux_models.is_empty(), "{:?}", out1.aux_models);
+
+    let mut req2 = turn("", "second");
+    req2.native_thread_id = out1.native_thread_id.clone();
+    let out2 = driver.run_turn(&ctx, &req2).unwrap();
+    assert_eq!(out2.model.as_deref(), Some("second-actual"));
+
+    let mut req3 = turn("", "third");
+    req3.native_thread_id = out1.native_thread_id.clone();
+    let out3 = driver.run_turn(&ctx, &req3).unwrap();
+    assert_eq!(out3.model.as_deref(), Some("second-actual"));
+    assert!(out3.aux_models.is_empty(), "{:?}", out3.aux_models);
+
+    drop(driver);
+    launcher.join();
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_jsonl_and_app_server_preserve_primary_and_track_aux_models() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Codex JSONL exec fallback: `turn.started` reports `"gpt-5-primary"` while a later
+    //    assistant item reports `"gpt-5-helper"`. `turn.started` must NOT be dropped before
+    //    model tracking, so primary stays `"gpt-5-primary"` and helper is in `aux_models`.
+    let f = fixture("codex", json!({}));
+    let fake_codex = f.root.join("fake-codex");
+    std::fs::write(
+        &fake_codex,
+        r#"#!/bin/sh
+echo '{"type":"thread.started","thread_id":"th-jsonl"}'
+echo '{"type":"turn.started","model":"gpt-5-primary"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","model":"gpt-5-helper","text":"helper note"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut ctx = f.ctx.clone();
+    ctx.instance.config = json!({
+        "transport": "exec",
+        "binary": fake_codex.to_string_lossy(),
+    });
+    let driver = CodexDriver::new();
+    let (_sink, exec) = collecting();
+    let jsonl_out = driver
+        .run_turn_streaming(&ctx, &turn("gpt-5-primary", "go"), &exec)
+        .unwrap();
+    assert_eq!(jsonl_out.model.as_deref(), Some("gpt-5-primary"));
+    assert_eq!(jsonl_out.aux_models, vec!["gpt-5-helper".to_owned()]);
+
+    // 2. Codex app-server RPC: `thread/start` reports `"gpt-5-primary"` and an RPC notification
+    //    names helper `"gpt-5-helper"` — `aux_models` must contain `"gpt-5-helper"`.
+    let f_rpc = fixture("codex", json!({}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        let st = a.expect("thread/start");
+        a.reply(
+            &st,
+            json!({"thread": {"id": "th-rpc"}, "model": "gpt-5-primary"}),
+        );
+        let tu = a.expect("turn/start");
+        a.reply(&tu, json!({"turn": {"id": "tu-rpc"}}));
+        a.notify(
+            "item/completed",
+            json!({"threadId": "th-rpc", "turnId": "tu-rpc", "item": {"type": "agentMessage", "model": "gpt-5-helper", "text": "done"}}),
+        );
+        a.notify(
+            "item/agentMessage/delta",
+            json!({"threadId": "th-rpc", "turnId": "tu-rpc", "itemId": "m-1", "delta": "ok"}),
+        );
+        a.notify(
+            "turn/completed",
+            json!({"threadId": "th-rpc", "turnId": "tu-rpc", "turn": {"id": "tu-rpc", "status": "completed"}}),
+        );
+        a.wait_eof();
+    })]);
+    let rpc_driver = CodexDriver::new()
+        .with_launcher(launcher.clone())
+        .with_limits(limits());
+    let (_sink, exec) = collecting();
+    let rpc_out = rpc_driver
+        .run_turn_streaming(&f_rpc.ctx, &turn("gpt-5-primary", "go"), &exec)
+        .unwrap();
+    assert_eq!(rpc_out.model.as_deref(), Some("gpt-5-primary"));
+    assert_eq!(rpc_out.aux_models, vec!["gpt-5-helper".to_owned()]);
+    drop(rpc_driver);
+    launcher.join();
+}
+
+#[test]
+fn acp_current_turn_prompt_model_beats_cached_session_config() {
+    let f = fixture("acpRegistry:kimi-code", json!({}));
+    let bin = f.root.join("kimi-bin");
+    std::fs::write(&bin, "").unwrap();
+    let mut ctx = f.ctx.clone();
+    ctx.instance.config = json!({"binary": bin.to_string_lossy()});
+    let launcher = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-direct"}));
+        for model in ["first", "second", "third"] {
+            let p = a.expect("session/prompt");
+            a.reply(
+                &p,
+                json!({"stopReason": "end_turn", "model": model, "text": model}),
+            );
+        }
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::AcpRegistry("kimi-code".into()), &launcher);
+    let mut native: Option<String> = None;
+    for expected in ["first", "second", "third"] {
+        let mut req = turn("", expected);
+        req.native_thread_id = native.clone();
+        let out = driver.run_turn(&ctx, &req).unwrap();
+        assert_eq!(out.model.as_deref(), Some(expected));
+        assert!(
+            out.aux_models.is_empty(),
+            "{expected}: {:?}",
+            out.aux_models
+        );
+        native = out.native_thread_id;
+    }
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn acp_session_cache_prefers_newer_prompt_model_over_earlier_config_update() {
+    let f = fixture("acpRegistry:kimi-code", json!({}));
+    let bin = f.root.join("kimi-bin");
+    std::fs::write(&bin, "").unwrap();
+    let mut ctx = f.ctx.clone();
+    ctx.instance.config = json!({"binary": bin.to_string_lossy()});
+    let launcher = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-cache-prec"}));
+        // Turn 1: earlier config_option_update names stale-config, then session/prompt replies
+        // with newer-prompt.
+        let p1 = a.expect("session/prompt");
+        a.notify(
+            "session/update",
+            json!({
+                "sessionId": "s-cache-prec",
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [{"id": "model", "category": "model", "currentValue": "stale-config"}]
+                }
+            }),
+        );
+        a.reply(
+            &p1,
+            json!({"stopReason": "end_turn", "model": "newer-prompt", "text": "one"}),
+        );
+        // Turn 2: silent prompt reply (no model field, no config update) on the same session
+        // must inherit `newer-prompt`, NOT `stale-config`.
+        let p2 = a.expect("session/prompt");
+        a.reply(&p2, json!({"stopReason": "end_turn", "text": "two"}));
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::AcpRegistry("kimi-code".into()), &launcher);
+    let out1 = driver.run_turn(&ctx, &turn("", "first")).unwrap();
+    assert_eq!(out1.model.as_deref(), Some("newer-prompt"));
+
+    let mut req2 = turn("", "second");
+    req2.native_thread_id = out1.native_thread_id.clone();
+    let out2 = driver.run_turn(&ctx, &req2).unwrap();
+    assert_eq!(
+        out2.model.as_deref(),
+        Some("newer-prompt"),
+        "session cache must use the same precedence as the turn outcome"
+    );
+    drop(driver);
+    launcher.join();
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_failed_exec_normalizes_inclusive_usage_identically_to_success() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = fixture("codex", json!({}));
+    let fake_codex = f.root.join("fake-codex-fail");
+    // Inclusive usage: 100 input (80 cached => 20 uncached) + 30 output (10 reasoning => 20 non-reasoning) = 130 total.
+    std::fs::write(
+        &fake_codex,
+        r#"#!/bin/sh
+echo '{"type":"thread.started","thread_id":"th-inc"}'
+echo '{"type":"turn.started","model":"gpt-5-primary"}'
+echo '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":30,"reasoning_output_tokens":10}}'
+echo '{"type":"turn.failed","error":{"message":"rate limit reached"}}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut ctx = f.ctx.clone();
+    ctx.instance.config = json!({
+        "transport": "exec",
+        "binary": fake_codex.to_string_lossy(),
+    });
+    let driver = CodexDriver::new();
+    let (_sink, exec) = collecting();
+    let err = driver
+        .run_turn_streaming(&ctx, &turn("gpt-5-primary", "go"), &exec)
+        .unwrap_err();
+    let partial = err
+        .partial_outcome
+        .as_deref()
+        .expect("failed codex exec with usage must attach partial_outcome");
+    assert_eq!(partial.usage.input_tokens, 20);
+    assert_eq!(partial.usage.cached_input_tokens, 80);
+    assert_eq!(partial.usage.output_tokens, 20);
+    assert_eq!(partial.usage.reasoning_tokens, 10);
+    assert_eq!(partial.usage.total(), 130);
+}
+
+#[cfg(unix)]
+#[test]
+fn antigravity_cancelled_turn_reads_session_log_delta_into_partial_outcome() {
+    use tamma_agy_usage::fixture::{step, usage, SCHEMA};
+    use tamma_providers::drivers::antigravity_errors::gemini_home;
+
+    let f = fixture("antigravity", json!({}));
+    fake_agy(&f, Some("1.5.21"));
+    let conversations = gemini_home(&f.ctx)
+        .unwrap()
+        .join("antigravity-acp/conversations");
+    std::fs::create_dir_all(&conversations).unwrap();
+    let second_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        * 1000;
+    let db_path = conversations.join("s-cancel.db");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(SCHEMA).unwrap();
+    drop(db);
+
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-cancel"}));
+        let p = a.expect("session/prompt");
+        // Write 550 logged tokens (120 in + 30 out + 400 cached) under "Gemini 3.1 Pro" before cancel.
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute(
+            "INSERT INTO steps (idx, step_type, metadata) VALUES (1, 15, ?1)",
+            [step(
+                1016,
+                "Gemini 3.1 Pro",
+                second_ms,
+                usage(1016, 120, 30, 400, 5, "resp-cancel"),
+            )],
+        )
+        .unwrap();
+        a.reply(&p, json!({"stopReason": "cancelled"}));
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::Antigravity, &launcher);
+    let err = driver.run_turn(&f.ctx, &turn("", "hi")).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Cancelled);
+    let partial = err
+        .partial_outcome
+        .as_deref()
+        .expect("cancelled Antigravity turn must read session-log delta");
+    assert!(partial.usage_from_session_log);
+    assert_eq!(partial.model.as_deref(), Some("gemini-3.1-pro"));
+    assert_eq!(partial.usage.total(), 550);
+    assert_eq!(partial.usage.input_tokens, 120);
+    assert_eq!(partial.usage.output_tokens, 25);
+    assert_eq!(partial.usage.reasoning_tokens, 5);
+    assert_eq!(partial.usage.cached_input_tokens, 400);
+    assert_eq!(partial.model_usage.len(), 1);
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn codex_and_acp_preserve_explicit_per_model_usage_alongside_aggregate() {
+    // 1. Codex app-server: model-tagged `thread/tokenUsage/updated` fills `model_usage`.
+    let f_codex = fixture("codex", json!({}));
+    let c_launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        let st = a.expect("thread/start");
+        a.reply(
+            &st,
+            json!({"thread": {"id": "th-mu"}, "model": "gpt-5-primary"}),
+        );
+        let tu = a.expect("turn/start");
+        a.reply(&tu, json!({"turn": {"id": "tu-mu"}}));
+        a.notify(
+            "thread/tokenUsage/updated",
+            json!({
+                "threadId": "th-mu", "turnId": "tu-mu",
+                "tokenUsage": {"last": {"model": "gpt-5-primary", "inputTokens": 100, "outputTokens": 20}}
+            }),
+        );
+        a.notify(
+            "thread/tokenUsage/updated",
+            json!({
+                "threadId": "th-mu", "turnId": "tu-mu",
+                "tokenUsage": {"last": {"model": "gpt-5-helper", "inputTokens": 50, "outputTokens": 10}}
+            }),
+        );
+        a.notify(
+            "turn/completed",
+            json!({"threadId": "th-mu", "turnId": "tu-mu", "turn": {"id": "tu-mu", "status": "completed"}}),
+        );
+        a.wait_eof();
+    })]);
+    let c_driver = CodexDriver::new()
+        .with_launcher(c_launcher.clone())
+        .with_limits(limits());
+    let (_s, exec) = collecting();
+    let c_out = c_driver
+        .run_turn_streaming(&f_codex.ctx, &turn("gpt-5-primary", "go"), &exec)
+        .unwrap();
+    assert_eq!(c_out.usage.input_tokens, 150);
+    assert_eq!(c_out.usage.output_tokens, 30);
+    assert_eq!(c_out.model_usage.len(), 2, "{:?}", c_out.model_usage);
+    assert_eq!(
+        c_out
+            .model_usage
+            .iter()
+            .find(|e| e.model == "gpt-5-primary")
+            .unwrap()
+            .usage
+            .input_tokens,
+        100
+    );
+    assert_eq!(
+        c_out
+            .model_usage
+            .iter()
+            .find(|e| e.model == "gpt-5-helper")
+            .unwrap()
+            .usage
+            .input_tokens,
+        50
+    );
+    drop(c_driver);
+    c_launcher.join();
+
+    // 2. ACP: model-tagged `usage_update` notifications fill `model_usage` alongside aggregate.
+    let f_acp = fixture("acpRegistry:kimi-code", json!({}));
+    let bin = f_acp.root.join("kimi-bin");
+    std::fs::write(&bin, "").unwrap();
+    let mut ctx = f_acp.ctx.clone();
+    ctx.instance.config = json!({"binary": bin.to_string_lossy()});
+    let a_launcher = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-mu"}));
+        let p = a.expect("session/prompt");
+        a.notify(
+            "session/update",
+            json!({
+                "sessionId": "s-mu",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "model": "kimi-primary",
+                    "usage": {"inputTokens": 80, "outputTokens": 15}
+                }
+            }),
+        );
+        a.notify(
+            "session/update",
+            json!({
+                "sessionId": "s-mu",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "model": "kimi-helper",
+                    "usage": {"inputTokens": 40, "outputTokens": 5}
+                }
+            }),
+        );
+        a.reply(&p, json!({"stopReason": "end_turn", "text": "done"}));
+        a.wait_eof();
+    })]);
+    let a_driver = acp(DriverKind::AcpRegistry("kimi-code".into()), &a_launcher);
+    let a_out = a_driver.run_turn(&ctx, &turn("", "hi")).unwrap();
+    assert_eq!(a_out.usage.input_tokens, 120);
+    assert_eq!(a_out.usage.output_tokens, 20);
+    assert_eq!(a_out.model_usage.len(), 2, "{:?}", a_out.model_usage);
+    assert_eq!(
+        a_out
+            .model_usage
+            .iter()
+            .find(|e| e.model == "kimi-primary")
+            .unwrap()
+            .usage
+            .input_tokens,
+        80
+    );
+    assert_eq!(
+        a_out
+            .model_usage
+            .iter()
+            .find(|e| e.model == "kimi-helper")
+            .unwrap()
+            .usage
+            .input_tokens,
+        40
+    );
+    drop(a_driver);
+    a_launcher.join();
+}
+
+#[test]
+fn acp_final_aggregate_prompt_usage_keeps_matching_streamed_model_splits() {
+    let f = fixture("acpRegistry:kimi-code", json!({}));
+    let bin = f.root.join("kimi-bin");
+    std::fs::write(&bin, "").unwrap();
+    let mut ctx = f.ctx.clone();
+    ctx.instance.config = json!({"binary": bin.to_string_lossy()});
+    let launcher = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-reconcile"}));
+        let p = a.expect("session/prompt");
+        a.notify(
+            "session/update",
+            json!({
+                "sessionId": "s-reconcile",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "model": "kimi-primary",
+                    "usage": {"inputTokens": 80, "outputTokens": 15}
+                }
+            }),
+        );
+        a.notify(
+            "session/update",
+            json!({
+                "sessionId": "s-reconcile",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "model": "kimi-helper",
+                    "usage": {"inputTokens": 40, "outputTokens": 5}
+                }
+            }),
+        );
+        a.reply(
+            &p,
+            json!({
+                "stopReason": "end_turn",
+                "text": "done",
+                "model": "kimi-primary",
+                "usage": {"inputTokens": 120, "outputTokens": 20}
+            }),
+        );
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::AcpRegistry("kimi-code".into()), &launcher);
+    let out = driver.run_turn(&ctx, &turn("", "hi")).unwrap();
+    assert_eq!(out.usage.input_tokens, 120);
+    assert_eq!(out.usage.output_tokens, 20);
+    assert_eq!(out.usage.total(), 140);
+    assert_eq!(out.model_usage.len(), 2, "{:?}", out.model_usage);
+    let primary = out
+        .model_usage
+        .iter()
+        .find(|e| e.model == "kimi-primary")
+        .expect("kimi-primary split preserved");
+    let helper = out
+        .model_usage
+        .iter()
+        .find(|e| e.model == "kimi-helper")
+        .expect("kimi-helper split preserved");
+    assert_eq!(primary.usage.input_tokens, 80);
+    assert_eq!(primary.usage.output_tokens, 15);
+    assert_eq!(helper.usage.input_tokens, 40);
+    assert_eq!(helper.usage.output_tokens, 5);
+    drop(driver);
+    launcher.join();
 }

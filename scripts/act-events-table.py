@@ -61,6 +61,7 @@ OWN = [
     ("design.generation.", "CONNECTOR.MUTATION.*"),
     ("orc.ask", "THREAD.AGENT_WAIT.STARTED/FINISHED"),
     ("orc.answer", "ORC.MESSAGE.APPENDED"),
+    ("orc.resolve.ambiguity", "REQUIREMENTS.RUN.WAITING / REQUIREMENTS.RUN.ANSWERED"),
     ("orc.unblock", "WORKFLOW.LIFECYCLE.RESUMED"),
     ("model.turn", "PROVIDER_RUN.FINISH.* + COST.TURN.RECORDED"),
     ("spend.over_limit", "BUDGET.RESERVE.DENIED"),

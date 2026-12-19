@@ -298,15 +298,38 @@ impl DecisionService {
             event.correlation_id = Some(correlation);
             event
         };
+        let usage_record = (e.input_tokens > 0)
+            .then(|| decision_usage_record(&self.pricing, correlation, e, usage));
+        let record_cost_usd = usage_record
+            .as_ref()
+            .and_then(|r| r.equivalent_cost_micros)
+            .map(|m| m as f64 / 1_000_000.0);
         let mut payload = json!(e);
         payload["mode"] = json!(point.mode);
         payload["kind"] = json!(DECISION_EVALUATED);
+        if let Some(c) = record_cost_usd {
+            payload["cost_usd"] = json!(c);
+        }
         let mut events = vec![event(tamma_decide::DECISION_EVENT_TYPE, payload)];
-        if e.input_tokens > 0 {
-            events.push(event(tamma_providers::events::TURN_COMPLETED,json!({"accountId":"TypeSafe/Jev","model":e.model,"usage":{"input_tokens":e.input_tokens,"output_tokens":e.output_tokens.unwrap_or(0),"cost_usd":e.cost_usd}})));
+        if let Some(record) = usage_record {
+            let mut finish = json!({
+                "accountId": record.account_id,
+                "role": record.role,
+                "model": e.model,
+                "usage": {
+                    "input_tokens": e.input_tokens,
+                    "output_tokens": e.output_tokens.unwrap_or(0),
+                    "cost_usd": record_cost_usd,
+                },
+            });
+            if let Some(run_id) = &record.run_id {
+                finish["workflowId"] = json!(run_id);
+            }
+            record.apply_to_finish_payload(&mut finish);
+            events.push(event(tamma_providers::events::TURN_COMPLETED, finish));
             events.push(event(
                 tamma_providers::events::TURN_USAGE_RECORDED,
-                json!(decision_usage_record(&self.pricing, correlation, e, usage)),
+                json!(record),
             ));
         }
         if let Some(call) = call.filter(|_| reached_jev(e)) {
@@ -326,7 +349,7 @@ impl DecisionService {
                     "model": e.model,
                     "input_tokens": e.input_tokens,
                     "output_tokens": e.output_tokens,
-                    "cost_usd": e.cost_usd,
+                    "cost_usd": record_cost_usd.unwrap_or(e.cost_usd),
                     "latency_ms": e.latency_ms,
                 }),
             ));
@@ -453,10 +476,15 @@ pub(crate) fn decision_usage_record(
     use tamma_providers::turn_usage::{
         price_turn, ModelSource, TokenCount, TurnFacts, TurnTokens, UsageSource,
     };
-    let (model, model_source) = match e.model.as_deref().filter(|m| !m.trim().is_empty()) {
-        Some(m) => (m.to_owned(), ModelSource::Reported),
-        None => ("jev-default".to_owned(), ModelSource::Unresolved),
-    };
+    let (model, model_source, pricing_model) =
+        match e.model.as_deref().filter(|m| !m.trim().is_empty()) {
+            Some(m) => (m.to_owned(), ModelSource::Reported, None),
+            None => (
+                "unknown".to_owned(),
+                ModelSource::Unresolved,
+                Some("jev-default".to_owned()),
+            ),
+        };
     let now = i64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -478,6 +506,9 @@ pub(crate) fn decision_usage_record(
             billing: "api".into(),
             model,
             model_source,
+            pricing_model,
+            model_usage: Vec::new(),
+            multi_model_single_total: false,
             tokens: TurnTokens {
                 input: TokenCount::reported(e.input_tokens),
                 output: TokenCount(e.output_tokens),
@@ -1075,6 +1106,9 @@ mod tests {
                 billing: "subscription".into(),
                 model: "claude-sonnet-4-5".into(),
                 model_source: ModelSource::Reported,
+                pricing_model: None,
+                model_usage: Vec::new(),
+                multi_model_single_total: false,
                 tokens: TurnTokens {
                     input: TokenCount::reported(1_000),
                     output: TokenCount::reported(100),
@@ -1095,9 +1129,12 @@ mod tests {
             .iter()
             .map(|g| (g.key.as_str(), g.turns))
             .collect();
-        assert_eq!(roles, vec![("jev", 1), ("orchestrator", 1)]);
+        assert_eq!(roles, vec![("chat", 1), ("jev", 1)]);
         assert_eq!(totals.total.turns, 2);
-        let jev = &totals.groups[&GroupBy::Role][0];
+        let jev = totals.groups[&GroupBy::Role]
+            .iter()
+            .find(|g| g.key == "jev")
+            .unwrap();
         assert!(jev.equivalent_cost_micros > 0);
 
         // An empty run id is no run.
@@ -2199,6 +2236,102 @@ retry_budget = 1
             Some("consent_required")
         );
         assert!(f.wire.requests().is_empty(), "nothing was sent");
+    }
+
+    #[test]
+    fn jev_finish_event_carries_role_reported_model_and_cost_from_usage_record() {
+        let f = fixture(false);
+        let mut point = DecisionPoint::new("P4");
+        point.mode = DecisionMode::Observe;
+        point.questions.insert(
+            "gap".into(),
+            Question::Noul {
+                instructions: "Gap?".into(),
+            },
+        );
+        let state = DecisionState::Notification(tamma_decide::NotificationState {
+            event_class: tamma_decide::NotificationClass::Finished,
+        });
+        f.wire.on(
+            "POST",
+            "/systemone",
+            HttpResponse::json(
+                200,
+                &json!({"answers": {"gap": {"type": "noul", "noul": 0.75}}, "model": "jev-1.14.0", "usage": {"input_tokens": 250, "output_tokens": 10}}),
+            ),
+        );
+        let _ = f.service.evaluate(&point, &state);
+        let events = f
+            .service
+            .store
+            .read_page(&tamma_store::EventQuery::after(Seq::ZERO))
+            .unwrap()
+            .events;
+        let finish = events
+            .iter()
+            .rev()
+            .find(|ev| ev.event_type.as_str() == tamma_providers::events::TURN_COMPLETED)
+            .expect("Jev must emit PROVIDER_RUN.FINISH.SUCCEEDED");
+        let usage = events
+            .iter()
+            .rev()
+            .find(|ev| ev.event_type.as_str() == tamma_providers::events::TURN_USAGE_RECORDED)
+            .expect("Jev must emit COST.TURN.RECORDED");
+        assert_eq!(finish.payload["role"], "decisions");
+        assert_eq!(finish.payload["role"], usage.payload["role"]);
+        assert_eq!(finish.payload["modelSource"], "reported");
+        assert_eq!(finish.payload["actualModel"], "jev-1.14.0");
+        assert_eq!(
+            finish.payload["costMicros"],
+            usage.payload["equivalent_cost_micros"]
+        );
+        assert_eq!(finish.payload["costSource"], usage.payload["costSource"]);
+        assert_eq!(finish.payload["costSource"], "model_priced");
+        assert_eq!(finish.payload["costBasis"], usage.payload["cost_basis"]);
+        // P2-7: nested usage.cost_usd and top-level costUsd share the exact same record rounding.
+        assert_eq!(finish.payload["costMicros"], 11);
+        assert_eq!(finish.payload["costUsd"], "0.000011");
+        let nested_usd = finish.payload["usage"]["cost_usd"]
+            .as_f64()
+            .expect("nested usage.cost_usd must be populated");
+        assert!(
+            (nested_usd - 0.000011).abs() < 1e-12,
+            "nested usage.cost_usd ({nested_usd}) must match rounded costUsd (0.000011)"
+        );
+
+        // When an evaluation omits its model, the usage record and finish event stay
+        // unresolved/unknown instead of claiming a fake model id.
+        let f2 = fixture(false);
+        let eval_no_model = Evaluation {
+            engine: "jev".into(),
+            model: None,
+            input_tokens: 100,
+            output_tokens: Some(4),
+            ..RulesEngine.evaluate(&point, &state)
+        };
+        assert!(f2
+            .service
+            .record(&point, &eval_no_model, &FAST_DECISIONS, None));
+        let events2 = f2
+            .service
+            .store
+            .read_page(&tamma_store::EventQuery::after(Seq::ZERO))
+            .unwrap()
+            .events;
+        let finish2 = events2
+            .iter()
+            .rev()
+            .find(|ev| ev.event_type.as_str() == tamma_providers::events::TURN_COMPLETED)
+            .expect("model-less Jev call must emit PROVIDER_RUN.FINISH.SUCCEEDED");
+        let usage2 = events2
+            .iter()
+            .rev()
+            .find(|ev| ev.event_type.as_str() == tamma_providers::events::TURN_USAGE_RECORDED)
+            .expect("model-less Jev call must emit COST.TURN.RECORDED");
+        assert_eq!(finish2.payload["role"], "decisions");
+        assert_eq!(finish2.payload["modelSource"], "unresolved");
+        assert!(finish2.payload.get("actualModel").is_none());
+        assert_eq!(usage2.payload["model"], "unknown");
     }
 }
 

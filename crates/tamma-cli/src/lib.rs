@@ -233,8 +233,16 @@ fn mcp_serve(root: StateRoot, tools: Option<&str>) -> Result<(), CliError> {
 
 /// `tamma daemon run`: the embedded tammad entry mode, in the foreground.
 fn daemon_run(root: StateRoot, log_stderr: bool, user_session_stdin: bool) -> Result<(), CliError> {
+    // Before any worker thread starts (it sets this process's own TMPDIR): share `tammad`'s macOS
+    // TCC-protected `TMPDIR` sanitization on the CLI cold-start daemon path.
+    #[cfg(target_os = "macos")]
+    let replaced_tmpdir_source = tammad::macos_tmpdir::sanitize_process_tmpdir();
     if let Err(e) = tammad::logging::init(&root, log_stderr) {
         eprintln!("warning: logging disabled: {e}");
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(source) = replaced_tmpdir_source {
+        tammad::macos_tmpdir::log_replacement(source);
     }
     let user_session_secret = if user_session_stdin {
         use std::io::Read as _;

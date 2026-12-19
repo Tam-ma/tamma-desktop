@@ -95,6 +95,8 @@ pub(super) fn call(
         "governance.dial.get" => wf.governance_dial_get(),
         "governance.dial.set" => wf.governance_dial_set(raw, principal),
         "governance.dial.request" => wf.governance_dial_request(raw, principal, false),
+        "governance.action_override.list" => wf.governance_action_override_list(),
+        "governance.action_override.set" => wf.governance_action_override_set(raw, principal),
         "governance.policy.check" => wf.governance_policy_check(raw),
         "governance.tutorial.status" => wf.governance_tutorial_status(),
         "governance.tutorial.levels" => wf.governance_tutorial_levels(),
