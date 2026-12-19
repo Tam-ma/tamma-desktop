@@ -183,3 +183,108 @@ async fn store_a_rows_are_unchanged_across_b_open_write_seal_and_recovery() {
     assert_eq!(a_rows(&home.root), before);
     drop(store_a);
 }
+
+#[tokio::test]
+async fn context_ipc_methods_round_trip_through_daemon() {
+    let home = Home::new();
+    let ctx_dir = home.root.context_dir();
+    {
+        let b = ContextStore::open(&ctx_dir).unwrap();
+        let mut turn = TurnOutput::new(
+            Some("proj-ipc"),
+            ThreadKey::thread("sub-ipc-1"),
+            json!({
+                "prompt": "Investigate zephyr router dispatch",
+                "output": "Wired context.* methods through router.rs",
+                "files_changed": ["crates/tammad/src/ipc/router.rs"]
+            }),
+        );
+        turn.provider_instance_id = Some("claude".into());
+        turn.model = Some("claude-opus".into());
+        b.submit_turn_output(turn).await.unwrap();
+    }
+
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+
+    // Missing project_id without all_projects=true must be rejected instead of searching every project.
+    let err = c
+        .call(
+            "context.search",
+            json!({"query": "zephyr", "all_projects": false}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("project_id") || err.to_string().contains("Invalid"),
+        "expected InvalidParams error, got: {err}"
+    );
+
+    // Scoped search finds the seeded turn through the daemon router.
+    let scoped = c
+        .call(
+            "context.search",
+            json!({"project_id": "proj-ipc", "query": "zephyr", "all_projects": false, "limit": 10}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scoped["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(scoped["hits"][0]["project_id"], "proj-ipc");
+
+    // Global all_projects search works too.
+    let global = c
+        .call(
+            "context.search",
+            json!({"query": "zephyr", "all_projects": true, "limit": 10}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(global["hits"].as_array().unwrap().len(), 1);
+
+    // context.threads, context.project, context.recall, and context.reindex all route cleanly.
+    let threads = c
+        .call("context.threads", json!({"project_id": "proj-ipc"}))
+        .await
+        .unwrap();
+    assert_eq!(threads["threads"].as_array().unwrap().len(), 1);
+
+    let snap = c
+        .call(
+            "context.project",
+            json!({
+                "project_id": "proj-ipc",
+                "thread_key": "t:sub-ipc-1",
+                "kind": "context-snapshot",
+                "rebuild": false
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap["project_id"], "proj-ipc");
+
+    let recall = c
+        .call(
+            "context.recall",
+            json!({
+                "project_id": "proj-ipc",
+                "thread_key": "t:sub-ipc-1",
+                "include_parent": true,
+                "format": "markdown"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(recall["markdown"]
+        .as_str()
+        .unwrap()
+        .contains("crates/tammad/src/ipc/router.rs"));
+
+    let reindex = c
+        .call("context.reindex", json!({"project_id": "proj-ipc"}))
+        .await
+        .unwrap();
+    assert_eq!(reindex["projects"], 1);
+    assert_eq!(reindex["records_indexed"], 1);
+
+    daemon.shutdown().await;
+}
