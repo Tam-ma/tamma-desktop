@@ -347,6 +347,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
         settings: [
           { key: "window.keep-running", label: en["app.keepOnClose"], keywords: "background quit close" },
           { key: "window.auto-open", label: "Open the side panel by itself", keywords: "auto open right pane side panel" },
+          { key: "window.diff-pr-tab", label: en["prefs.showDiffPrTab"], keywords: "diff pr tab right pane overview checkpoints ci" },
         ],
       },
     ],

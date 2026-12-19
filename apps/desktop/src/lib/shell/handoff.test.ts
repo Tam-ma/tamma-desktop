@@ -35,7 +35,9 @@ describe("inbound workflow handoff", () => {
     daemon.state.projects = [project("wf-1", "Fix retry loop"), project("wf-2")];
     daemon.state.activeProjectId = "wf-2";
     daemon.state.threads = { "wf-1": [{ kind: "message", id: "m1", role: "orc", author: "orc", text: "hi", at: 1, streaming: false }] };
-    return { daemon, ui: new UiStore(null) };
+    const ui = new UiStore(null);
+    ui.setShowDiffPrTab(true);
+    return { daemon, ui };
   }
 
   it("focuses the exact workflow, cursor and mode without touching the stream", () => {

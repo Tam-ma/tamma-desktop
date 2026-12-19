@@ -186,9 +186,29 @@ pub(crate) fn reading(conn: &Connection, project: &str, budget: usize) -> Result
         .into_iter()
         .map(|(channel, kind, body, state)| {
             let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-            let line = body["text"]
+            let mut line = body["text"]
                 .as_str()
                 .map_or_else(|| body.to_string(), str::to_owned);
+            if let Some(atts) = body["attachments"].as_array().filter(|a| !a.is_empty()) {
+                let names: Vec<String> = atts
+                    .iter()
+                    .filter_map(|a| {
+                        let name = a["name"].as_str()?;
+                        let lines = a["lineCount"].as_u64().unwrap_or(0);
+                        let bytes = a["sizeBytes"].as_u64().unwrap_or(0);
+                        Some(format!("{name} ({lines} lines, {bytes} bytes)"))
+                    })
+                    .collect();
+                if !names.is_empty() {
+                    let note = format!("[attached: {}]", names.join(", "));
+                    if line.trim().is_empty() {
+                        line = note;
+                    } else {
+                        line.push(' ');
+                        line.push_str(&note);
+                    }
+                }
+            }
             // Intake messages quote issue titles, which anyone filing an issue chose.
             let line = if kind == "intake" {
                 crate::issues::fence_untrusted(&line)

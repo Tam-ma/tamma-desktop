@@ -12,6 +12,7 @@ it("shows all four file statuses and resets the file filter when a newer turn om
   Object.assign(daemon.state, initialDaemonState());
   daemon.state.activeProjectId = "project";
   daemon.connection.phase = "idle";
+  ui.setShowDiffPrTab(true);
   ui.setRightTab("diff");
   const lineKind = { added: "add", deleted: "del", modified: "ctx", renamed: "hunk" } satisfies Record<
     DiffFile["status"],

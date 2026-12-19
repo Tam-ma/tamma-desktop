@@ -55,7 +55,8 @@ it("routes layout actions through the same visible panes used by the app", async
   expect(ui.showDock).toBe(false);
   await choose("zen");
   expect(ui.zen).toBe(true);
-  for (const [action, tab] of [["lawh", "lawh"], ["diff", "diff"], ["browser", "browser"], ["sim", "simulator"]] as const) {
+  ui.setShowDiffPrTab(true);
+  for (const [action, tab] of [["overview", "overview"], ["lawh", "lawh"], ["diff", "diff"], ["browser", "browser"], ["sim", "simulator"]] as const) {
     await choose(action);
     expect([ui.rightTab, ui.showRight, ui.zen]).toEqual([tab, true, false]);
   }
