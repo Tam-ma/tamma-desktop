@@ -1223,8 +1223,8 @@ mod tests {
         // Observed live releases (Codex 0.179.0 / Antigravity 1.6.1):
         // - agy Windows x64 `.exe`: ~310 MiB compressed download
         // - Codex Windows x64 `.tar.gz`: ~198 MiB compressed, ~567 MiB unpacked
-        assert!(MAX_ARCHIVE_BYTES >= 512 * MIB);
-        assert!(MAX_EXTRACTED_BYTES >= 1536 * MIB);
-        assert!(MAX_EXTRACTED_BYTES.saturating_add(TAR_HEADER_SLACK) > MAX_EXTRACTED_BYTES);
+        const { assert!(MAX_ARCHIVE_BYTES >= 512 * MIB) };
+        const { assert!(MAX_EXTRACTED_BYTES >= 1536 * MIB) };
+        const { assert!(MAX_EXTRACTED_BYTES.saturating_add(TAR_HEADER_SLACK) > MAX_EXTRACTED_BYTES) };
     }
 }
