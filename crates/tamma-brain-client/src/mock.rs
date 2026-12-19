@@ -1749,7 +1749,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         role: Role::Reviewer,
                         tier: ModelTier::Balanced,
                         allowed_tools: vec!["read".into()],
-                        max_turns: 2,
+                        max_turns: Some(2),
                     }],
                 ));
                 return (

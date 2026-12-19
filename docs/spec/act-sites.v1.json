@@ -3874,7 +3874,7 @@
       "file": "crates/tamma-providers/src/drivers/http_api.rs",
       "function": "read_error_body",
       "kind": "network",
-      "site": "async fn read_error_body(resp: reqwest::Response, control: &TurnControl) -> String {"
+      "site": "resp: reqwest::Response,"
     },
     {
       "count": 1,
@@ -6124,6 +6124,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/db.rs",
+      "function": "migrate_19",
+      "kind": "durable_state",
+      "site": "tx.execute_batch("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/db.rs",
       "function": "migrate_2",
       "kind": "durable_state",
       "site": "tx.execute_batch(&format!("
@@ -6199,6 +6207,14 @@
       "function": "open",
       "kind": "durable_state",
       "site": "let mut conn = Connection::open_with_flags("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/db.rs",
+      "function": "open_readonly",
+      "kind": "durable_state",
+      "site": "let conn = Connection::open_with_flags("
     },
     {
       "count": 1,
@@ -7094,6 +7110,22 @@
     },
     {
       "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "update_outbox_decision_ms",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "upsert_held_tool_decision",
+      "kind": "durable_state",
+      "site": ".execute(params!["
+    },
+    {
+      "count": 1,
       "events": [
         "SUBTHREAD.STATUS.CHANGED",
         "WORKFLOW.RUN.WAITING"
@@ -7158,6 +7190,14 @@
       "function": "mark_delivered",
       "kind": "durable_state",
       "site": ".execute(params![id, tamma_core::now_rfc3339()])?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/events.rs",
+      "function": "mark_delivered_batch",
+      "kind": "durable_state",
+      "site": "stmt.execute(params![id, &now])?;"
     },
     {
       "count": 1,
