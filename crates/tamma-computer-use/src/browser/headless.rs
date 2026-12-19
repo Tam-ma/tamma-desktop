@@ -1534,6 +1534,11 @@ const FAVICON_FETCH_MAX_WAIT: Duration = Duration::from_secs(5);
 
 /// The longest a click waits for a navigation it started to commit after its first settle. A
 /// page whose subresource hangs never stops loading, so this must stay short.
+///
+/// The cost: a click whose navigation takes longer to commit than the first settle (at most
+/// 1.5 s) plus this wait, about 4.5 s in all, returns without the new document's `load` and
+/// favicon wait. That document's icon 404 is logged only later, and the next call sees the
+/// committed page.
 const LATE_COMMIT_MAX_WAIT: Duration = Duration::from_secs(3);
 
 /// Icon URLs remembered per tab before the set starts over.
@@ -2543,6 +2548,19 @@ mod tests {
             )],
         );
         assert!(!tracker.top_frame_loading);
+    }
+
+    #[test]
+    fn a_document_with_both_a_data_icon_and_an_http_icon_still_expects_a_request() {
+        let mut tracker = RequestMethodTracker {
+            current_loader_id: Some("doc".to_owned()),
+            ..RequestMethodTracker::default()
+        };
+        // The read lists the http(s) icon and reports that it also saw a `data:` one. Chrome may
+        // still fetch the http(s) icon, so its request is expected until it was fetched.
+        tracker.record_declared_icons("doc", ["https://fixture.invalid/icon.png".to_owned()]);
+        tracker.non_http_icon_loader = Some("doc".to_owned());
+        assert!(tracker.favicon_fetch_expected("https://fixture.invalid/"));
     }
 
     #[test]
