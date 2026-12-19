@@ -3078,8 +3078,41 @@ fn headless_sync_head_base_mutation_blocks_and_prior_base_does_not_false_positiv
 /// Brief synchronous spin inside the same JS turn (no microtask / MutationObserver checkpoint)
 /// so Chromium's browser process receives `UpdateFaviconURL` and queues `DownloadImage` before the
 /// same-turn removal or `replaceState` supersedes it, even under Windows CI CPU contention.
+/// The spin is network-quiet, so pages that use it run their scenario through
+/// [`icon_scenario_script`].
 const SAME_TURN_ICON_SPIN_JS: &str =
     "(() => { const t0 = performance.now(); while (performance.now() - t0 < 80) {} })()";
+
+/// The `<script>` a site-fixture page uses to change its icons, `<base>` or URL only once Chrome
+/// has fetched what the scenario depends on, instead of after a fixed timer.
+///
+/// Two races made the icon tests flaky on loaded Windows runners, and this script closes both:
+///
+/// - **The page against Chrome's favicon request.** Chrome sends its automatic `/favicon.ico`
+///   probe only while the document declares no icon, and only some time after `load`. A page that
+///   adds an icon on a `setTimeout` can beat the probe, and then Chrome never sends it. In the same
+///   way, a page that removes or replaces a declared icon can act before Chrome fetches it. So
+///   `scenario_js` runs only after the test server has answered `wait_for`: `/favicon.ico` for the
+///   automatic probe, or the page's first declared icon.
+/// - **visual_verify's settle against the scenario.** The backend treats a page as settled after
+///   80 ms with no request in flight, and then it collects console errors once. Chrome's own
+///   favicon handling and [`SAME_TURN_ICON_SPIN_JS`] are network-quiet, so without an open request
+///   the check can collect before the scenario's icon request has happened. The script opens
+///   `/__wait_path?p=<hold_until>` on `load`, and the server holds it until it has answered
+///   `hold_until`. It then fetches `hold_until` once more after the scenario. That request
+///   returns at once when the path was already answered, so the page is not quiet in the turn
+///   where the scenario changes its icons.
+fn icon_scenario_script(wait_for: &str, scenario_js: &str, hold_until: &str) -> String {
+    format!(
+        "<script>window.addEventListener('load', () => {{ fetch('/__wait_path?p={hold_until}'); fetch('/__wait_path?p={wait_for}').then(() => {{ {scenario_js} fetch('/__wait_path?p={hold_until}'); }}); }});</script>"
+    )
+}
+
+/// Inserts `script` just before the page's `</body>`.
+fn with_script(page: &str, script: &str) -> String {
+    assert!(page.contains("</body>"), "fixture page has no </body>");
+    page.replacen("</body>", &format!("{script}</body>"), 1)
+}
 
 #[derive(Default)]
 struct SiteFixtureState {
@@ -3338,7 +3371,10 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
     // Case 1: Start with valid `/ok.ico`. After load, append `<link rel="icon" href="/favicon.ico">`,
     // then synchronously mutate BOTH `rel="alternate"` AND `href="/other.ico"` in the same turn.
     // Reverse playback must reconstruct `(rel="icon", href="/favicon.ico")` and block.
-    let same_turn_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Same Turn Rel+Href</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Same Turn Rel+Href</h1><p>Appends icon then mutates rel and href synchronously.</p><script>window.addEventListener('load', () => { setTimeout(() => { const el = document.createElement('link'); el.rel = 'icon'; el.href = '/favicon.ico'; document.head.append(el); el.rel = 'alternate'; el.href = '/other.ico'; }, 50); });</script></body></html>".to_owned();
+    let same_turn_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Same Turn Rel+Href</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Same Turn Rel+Href</h1><p>Appends icon then mutates rel and href synchronously.</p></body></html>",
+        &icon_scenario_script("/ok.ico", "const el = document.createElement('link'); el.rel = 'icon'; el.href = '/favicon.ico'; document.head.append(el); el.rel = 'alternate'; el.href = '/other.ico';", "/favicon.ico"),
+    );
     let (vv_same, paths_same) = run_headless_custom(
         same_turn_html,
         "UI-SAME-TURN-REL-HREF",
@@ -3355,10 +3391,13 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
     assert_eq!(vv_same["blocks_completion"], true, "{vv_same}");
 
     // Case 2: Start with `<base href="/">` and no icon so Chrome auto-probes `/favicon.ico` (404).
-    // Then synchronously change `<base href="/app/">` and append `<link rel="icon" href="favicon.ico">`
+    // Once the server has answered that probe, synchronously change `<base href="/app/">` and append `<link rel="icon" href="favicon.ico">`
     // (`/app/favicon.ico` returns 200 OK). Reverse playback must NOT attribute `/favicon.ico` to
     // the later link, so the automatic `/favicon.ico` 404 is suppressed and visual_verify passes.
-    let base_before_link_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Base Then Icon</title><base id=\"b\" href=\"/\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Base Then Icon</h1><p>Changes base to /app/ before appending icon.</p><script>window.addEventListener('load', () => { setTimeout(() => { document.getElementById('b').setAttribute('href', '/app/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); }, 150); });</script></body></html>".to_owned();
+    let base_before_link_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Base Then Icon</title><base id=\"b\" href=\"/\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Base Then Icon</h1><p>Changes base to /app/ before appending icon.</p></body></html>",
+        &icon_scenario_script("/favicon.ico", "document.getElementById('b').setAttribute('href', '/app/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el);", "/app/favicon.ico"),
+    );
     let (vv_base, paths_base) = run_headless_custom(
         base_before_link_html,
         "UI-BASE-BEFORE-LINK",
@@ -3380,10 +3419,14 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
     );
 
     // Case 3: Large (>20 KiB) valid inline `data:` icon injected after Chrome's automatic
-    // `/favicon.ico` 404 probe must not overflow the http(s) cap or cause a false positive;
+    // `/favicon.ico` 404 probe (the page waits for the server to have answered that probe, since
+    // Chrome never probes once a `<link rel=icon>` exists) must not overflow the http(s) cap or cause a false positive;
     // meanwhile >128 distinct `http://` icon URLs must overflow the observer cap and fail closed
     // on a `/favicon.ico` 404.
-    let large_data_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Large Data Icon</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Large Data Icon</h1><p>Inline SVG data icon.</p><script>window.addEventListener('load', () => { setTimeout(() => { const el = document.createElement('link'); el.rel = 'icon'; el.href = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent('<svg xmlns=\"http://www.w3.org/2000/svg\"><!--' + 'x'.repeat(21000) + '--></svg>'); document.head.append(el); }, 150); });</script></body></html>".to_owned();
+    let large_data_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Large Data Icon</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Large Data Icon</h1><p>Inline SVG data icon.</p></body></html>",
+        &icon_scenario_script("/favicon.ico", "const el = document.createElement('link'); el.rel = 'icon'; el.href = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent('<svg xmlns=\"http://www.w3.org/2000/svg\"><!--' + 'x'.repeat(21000) + '--></svg>'); document.head.append(el);", "/favicon.ico"),
+    );
     let (vv_data, paths_data) = run_headless_custom(large_data_html, "UI-LARGE-DATA-ICON", &[]);
     assert!(
         paths_data.iter().any(|p| p == "/favicon.ico"),
@@ -3422,7 +3465,10 @@ fn headless_base_reorder_and_replace_state_same_turn_icon_checks() {
     // Case 4: Reordering multiple `<base>` elements in the same turn after appending a relative
     // icon link (`<base id="b" href="/"><base href="/app/">` -> append `favicon.ico` -> move `b`
     // to end) must fail closed and block the declared `/favicon.ico` 404.
-    let reorder_base_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Reorder Base</title><link rel=\"icon\" href=\"/ok.ico\"><base id=\"b\" href=\"/\"><base href=\"/app/\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Reorder Base</h1><p>Appends relative icon then reorders base elements.</p><script>window.addEventListener('load', () => { fetch('/__wait_path?p=/ok.ico').then(() => { const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); document.head.append(document.getElementById('b')); fetch('/__wait_path?p=/favicon.ico'); }); });</script></body></html>".to_owned();
+    let reorder_base_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Reorder Base</title><link rel=\"icon\" href=\"/ok.ico\"><base id=\"b\" href=\"/\"><base href=\"/app/\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Reorder Base</h1><p>Appends relative icon then reorders base elements.</p></body></html>",
+        &icon_scenario_script("/ok.ico", "const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); document.head.append(document.getElementById('b'));", "/favicon.ico"),
+    );
     let (vv_reorder, paths_reorder) = run_headless_custom(
         reorder_base_html,
         "UI-REORDER-BASE",
@@ -3444,7 +3490,10 @@ fn headless_base_reorder_and_replace_state_same_turn_icon_checks() {
     // keeps both calls in the same JS turn (no MutationObserver microtask between them) while
     // giving Chrome's browser process time to dispatch the `/favicon.ico` fetch before the
     // post-replaceState update cancels it.
-    let replace_state_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>ReplaceState Icon</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>ReplaceState Icon</h1><p>Appends relative icon then calls history.replaceState.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; history.replaceState(null, '', '/app/'); fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
+    let replace_state_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>ReplaceState Icon</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>ReplaceState Icon</h1><p>Appends relative icon then calls history.replaceState.</p></body></html>",
+        &icon_scenario_script("/ok.ico", &format!("const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; history.replaceState(null, '', '/app/');"), "/favicon.ico"),
+    );
     let (vv_hist, paths_hist) = run_headless_custom(
         replace_state_html,
         "UI-REPLACESTATE-ICON",
@@ -3470,7 +3519,10 @@ fn headless_detached_container_and_cloned_head_icon_checks() {
     // Case 6: Removing a container element and then appending `<link rel="icon" href="/favicon.ico">`
     // into that already-detached container (`box.remove(); box.append(icon)`) must NOT falsely
     // attribute `/favicon.ico` as declared; Chrome's automatic `/favicon.ico` 404 stays suppressed.
-    let detached_append_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Detached Append</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Detached Append</h1><div id=\"box\"></div><p>Appends icon to removed container.</p><script>window.addEventListener('load', () => { setTimeout(() => { const box = document.getElementById('box'); box.remove(); const el = document.createElement('link'); el.rel = 'icon'; el.href = '/favicon.ico'; box.append(el); }, 150); });</script></body></html>".to_owned();
+    let detached_append_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Detached Append</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Detached Append</h1><div id=\"box\"></div><p>Appends icon to removed container.</p></body></html>",
+        &icon_scenario_script("/favicon.ico", "const box = document.getElementById('box'); box.remove(); const el = document.createElement('link'); el.rel = 'icon'; el.href = '/favicon.ico'; box.append(el);", "/favicon.ico"),
+    );
     let (vv_detached, paths_detached) =
         run_headless_custom(detached_append_html, "UI-DETACHED-APPEND", &[]);
     assert!(
@@ -3490,7 +3542,10 @@ fn headless_detached_container_and_cloned_head_icon_checks() {
     // Case 7: Cloning `<head>`, appending `<link rel="icon" href="/favicon.ico">` to the clone,
     // replacing `<head>` with the clone, and immediately removing the icon in the same turn must
     // reconstruct the icon's connected state via `parentOf` reverse-playback and block.
-    let clone_head_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Clone Head Icon</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Clone Head Icon</h1><p>Clones head with icon, replaces head, removes icon.</p><script>window.addEventListener('load', () => { setTimeout(() => { const clone = document.head.cloneNode(true); const el = document.createElement('link'); el.rel = 'icon'; el.href = '/favicon.ico'; clone.append(el); document.head.replaceWith(clone); el.remove(); }, 50); });</script></body></html>".to_owned();
+    let clone_head_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Clone Head Icon</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Clone Head Icon</h1><p>Clones head with icon, replaces head, removes icon.</p></body></html>",
+        &icon_scenario_script("/ok.ico", "const clone = document.head.cloneNode(true); const el = document.createElement('link'); el.rel = 'icon'; el.href = '/favicon.ico'; clone.append(el); document.head.replaceWith(clone); el.remove();", "/favicon.ico"),
+    );
     let (vv_clone, paths_clone) =
         run_headless_custom(clone_head_html, "UI-CLONE-HEAD-ICON", &["/ok.ico"]);
     assert!(
@@ -3514,7 +3569,10 @@ fn headless_replace_state_before_transient_detached_and_late_icon_checks() {
     // `<link rel="icon" href="favicon.ico">` (`/app/favicon.ico` returns 200 OK) after Chrome's
     // automatic `/favicon.ico` probe MUST NOT attribute the automatic `/favicon.ico` 404 probe to
     // the new icon (`window.navigation` advances `lastDocUrl` synchronously before `append(el)`).
-    let replace_state_before_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>ReplaceState Before Icon</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>ReplaceState Before Icon</h1><p>Calls replaceState before appending relative icon.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/app/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); }, 150); });</script></body></html>".to_owned();
+    let replace_state_before_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>ReplaceState Before Icon</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>ReplaceState Before Icon</h1><p>Calls replaceState before appending relative icon.</p></body></html>",
+        &icon_scenario_script("/favicon.ico", "history.replaceState(null, '', '/app/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el);", "/app/favicon.ico"),
+    );
     let (vv_rs_before, paths_rs_before) = run_headless_custom(
         replace_state_before_html,
         "UI-REPLACESTATE-BEFORE-ICON",
@@ -3538,7 +3596,10 @@ fn headless_replace_state_before_transient_detached_and_late_icon_checks() {
     // Case 9: Transient-observer mutations on detached containers (`body.append(box); box.remove();
     // box.append(icon)` and `box2.remove(); box2.append(icon2); icon2.remove()`) must NOT falsely
     // attribute `/favicon.ico` as declared.
-    let transient_detached_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Transient Detached</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Transient Detached</h1><div id=\"box2\"></div><p>Transient mutations on detached boxes.</p><script>window.addEventListener('load', () => { setTimeout(() => { const box = document.createElement('div'); document.body.append(box); box.remove(); const el1 = document.createElement('link'); el1.rel = 'icon'; el1.href = '/favicon.ico'; box.append(el1); const box2 = document.getElementById('box2'); box2.remove(); const el2 = document.createElement('link'); el2.rel = 'icon'; el2.href = '/favicon.ico'; box2.append(el2); el2.remove(); }, 150); });</script></body></html>".to_owned();
+    let transient_detached_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Transient Detached</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Transient Detached</h1><div id=\"box2\"></div><p>Transient mutations on detached boxes.</p></body></html>",
+        &icon_scenario_script("/favicon.ico", "const box = document.createElement('div'); document.body.append(box); box.remove(); const el1 = document.createElement('link'); el1.rel = 'icon'; el1.href = '/favicon.ico'; box.append(el1); const box2 = document.getElementById('box2'); box2.remove(); const el2 = document.createElement('link'); el2.rel = 'icon'; el2.href = '/favicon.ico'; box2.append(el2); el2.remove();", "/favicon.ico"),
+    );
     let (vv_trans, paths_trans) =
         run_headless_custom(transient_detached_html, "UI-TRANSIENT-DETACHED", &[]);
     assert!(
@@ -3557,7 +3618,10 @@ fn headless_replace_state_before_transient_detached_and_late_icon_checks() {
 
     // Case 10: Removing a non-icon `<link rel="alternate">` during a multiple-`<base>` reorder
     // with no icon links present must NOT fail closed on Chrome's automatic `/favicon.ico` 404.
-    let non_icon_reorder_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Non-Icon Base Reorder</title><base id=\"b1\" href=\"/\"><base href=\"/app/\"><link id=\"alt\" rel=\"alternate\" href=\"/feed.xml\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Non-Icon Base Reorder</h1><p>Reorders bases and removes rel=alternate.</p><script>window.addEventListener('load', () => { setTimeout(() => { document.head.append(document.getElementById('b1')); document.getElementById('alt').remove(); }, 150); });</script></body></html>".to_owned();
+    let non_icon_reorder_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Non-Icon Base Reorder</title><base id=\"b1\" href=\"/\"><base href=\"/app/\"><link id=\"alt\" rel=\"alternate\" href=\"/feed.xml\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Non-Icon Base Reorder</h1><p>Reorders bases and removes rel=alternate.</p></body></html>",
+        &icon_scenario_script("/favicon.ico", "document.head.append(document.getElementById('b1')); document.getElementById('alt').remove();", "/favicon.ico"),
+    );
     let (vv_non_icon, paths_non_icon) =
         run_headless_custom(non_icon_reorder_html, "UI-NON-ICON-BASE-REORDER", &[]);
     assert!(
@@ -3576,7 +3640,10 @@ fn headless_replace_state_before_transient_detached_and_late_icon_checks() {
 
     // Case 11: Late explicit `<link rel="icon" href="/favicon.ico">` appended 150 ms after load
     // (after Chrome's initial `/favicon.ico` 404, with no retry by Chrome) MUST still block.
-    let late_explicit_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Late Explicit Icon</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Late Explicit Icon</h1><p>Appends explicit /favicon.ico 150 ms after load.</p><script>window.addEventListener('load', () => { setTimeout(() => { const el = document.createElement('link'); el.rel = 'icon'; el.href = '/favicon.ico'; document.head.append(el); }, 150); });</script></body></html>".to_owned();
+    let late_explicit_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Late Explicit Icon</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Late Explicit Icon</h1><p>Appends explicit /favicon.ico 150 ms after load.</p></body></html>",
+        &icon_scenario_script("/favicon.ico", "const el = document.createElement('link'); el.rel = 'icon'; el.href = '/favicon.ico'; document.head.append(el);", "/favicon.ico"),
+    );
     let (vv_late, paths_late) =
         run_headless_custom(late_explicit_html, "UI-LATE-EXPLICIT-ICON", &[]);
     assert!(
@@ -3600,7 +3667,10 @@ fn headless_roundtrip_replace_state_and_frozen_base_icon_checks() {
     // `/app/` with valid `/ok.ico`, switching to `/`, appending relative `favicon.ico`, spinning
     // synchronously, then returning to `/app/` in one turn must record `/favicon.ico` via
     // `window.navigation`'s synchronous `navigate` flush and block.
-    let roundtrip_hist_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Roundtrip ReplaceState</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Roundtrip ReplaceState</h1><p>Round-trips replaceState /app/ -> / -> /app/ in one turn.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ history.replaceState(null, '', '/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; history.replaceState(null, '', '/app/'); fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
+    let roundtrip_hist_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Roundtrip ReplaceState</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Roundtrip ReplaceState</h1><p>Round-trips replaceState /app/ -> / -> /app/ in one turn.</p></body></html>",
+        &icon_scenario_script("/ok.ico", &format!("history.replaceState(null, '', '/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; history.replaceState(null, '', '/app/');"), "/favicon.ico"),
+    );
     let (vv_rt, paths_rt) = run_headless_custom_at(
         "/app/",
         roundtrip_hist_html,
@@ -3620,7 +3690,10 @@ fn headless_roundtrip_replace_state_and_frozen_base_icon_checks() {
     // Case 13a: Relative `<base href="./">` frozen at `/` stays frozen across
     // `history.replaceState(null, '', '/app/')`. Appending and removing `favicon.ico` in one
     // turn requests `/favicon.ico` (404) and MUST block.
-    let frozen_base_fwd_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Frozen Base Forward</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Frozen Base Forward</h1><p>Relative base frozen at / across replaceState /app/.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ history.replaceState(null, '', '/app/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
+    let frozen_base_fwd_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Frozen Base Forward</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Frozen Base Forward</h1><p>Relative base frozen at / across replaceState /app/.</p></body></html>",
+        &icon_scenario_script("/ok.ico", &format!("history.replaceState(null, '', '/app/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove();"), "/favicon.ico"),
+    );
     let (vv_fb_fwd, paths_fb_fwd) = run_headless_custom(
         frozen_base_fwd_html,
         "UI-FROZEN-BASE-FWD",
@@ -3643,7 +3716,10 @@ fn headless_roundtrip_replace_state_and_frozen_base_icon_checks() {
     // where a frozen relative `<base>` differs from `docUrl` fail closed by resolving against both
     // `prevKnownBase` (`/app/`) and `docUrl` (`/`). This narrow false positive is intentionally
     // accepted so shadow-root `<base>` recomputations never fail open.
-    let frozen_base_rev_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Frozen Base Reverse</title><base href=\"./\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Frozen Base Reverse</h1><p>Relative base frozen at /app/ across replaceState /.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/favicon.ico').then(() => setTimeout(() => {{ history.replaceState(null, '', '/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); fetch('/__wait_path?p=/app/favicon.ico'); }}, 50)); }});</script></body></html>");
+    let frozen_base_rev_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Frozen Base Reverse</title><base href=\"./\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Frozen Base Reverse</h1><p>Relative base frozen at /app/ across replaceState /.</p></body></html>",
+        &icon_scenario_script("/favicon.ico", &format!("setTimeout(() => {{ history.replaceState(null, '', '/'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); }}, 50);"), "/app/favicon.ico"),
+    );
     let (vv_fb_rev, paths_fb_rev) = run_headless_custom_at(
         "/app/",
         frozen_base_rev_html,
@@ -3676,8 +3752,13 @@ fn headless_navigate_listener_and_click_icon_checks() {
         ("UI-NAV-LISTENER-PUSH", "pushState"),
         ("UI-NAV-LISTENER-REPLACE", "replaceState"),
     ] {
-        let nav_listener_html = format!(
-            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Navigate Listener Icon</title><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Navigate Listener Icon</h1><p>Mutates relative icon inside navigate listener.</p><script>if (window.navigation) {{ window.navigation.addEventListener('navigate', () => {{ const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); el.remove(); }}); }} window.addEventListener('load', () => {{ setTimeout(() => {{ history.{method}(null, '', '/'); }}, 150); }});</script></body></html>"
+        let nav_listener_html = with_script(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Navigate Listener Icon</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Navigate Listener Icon</h1><p>Mutates relative icon inside navigate listener.</p><script>if (window.navigation) { window.navigation.addEventListener('navigate', () => { const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); el.remove(); }); } </script></body></html>",
+            &icon_scenario_script(
+                "/favicon.ico",
+                &format!("history.{method}(null, '', '/');"),
+                "/favicon.ico",
+            ),
         );
         let (vv_nav_l, paths_nav_l) =
             run_headless_custom_at("/app/", nav_listener_html, issue_id, &["/app/favicon.ico"]);
@@ -3737,7 +3818,10 @@ fn headless_base_target_and_detached_base_icon_checks() {
     // against the new `document.URL`.
     // 16a: `/app/` -> `replaceState('/')` -> `base.target = '_self'` -> append & remove `favicon.ico`
     // requests `/favicon.ico` (404) and MUST block.
-    let base_target_block_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Base Target Recompute Block</title><base id=\"b\" href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Base Target Recompute</h1><p>Mutates base.target after replaceState to /.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ history.replaceState(null, '', '/'); document.getElementById('b').target = '_self'; const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
+    let base_target_block_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Base Target Recompute Block</title><base id=\"b\" href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Base Target Recompute</h1><p>Mutates base.target after replaceState to /.</p></body></html>",
+        &icon_scenario_script("/ok.ico", &format!("history.replaceState(null, '', '/'); document.getElementById('b').target = '_self'; const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove();"), "/favicon.ico"),
+    );
     let (vv_bt_block, paths_bt_block) = run_headless_custom_at(
         "/app/",
         base_target_block_html,
@@ -3756,7 +3840,10 @@ fn headless_base_target_and_detached_base_icon_checks() {
 
     // 16b: `/` -> `replaceState('/app/')` -> `base.target = '_self'` -> append & remove `favicon.ico`
     // resolves solely to `/app/favicon.ico` (200 OK) and MUST NOT false-positive on automatic `/favicon.ico` 404.
-    let base_target_pass_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Base Target Recompute Pass</title><base id=\"b\" href=\"./\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Base Target Recompute Pass</h1><p>Mutates base.target after replaceState to /app/.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/favicon.ico').then(() => setTimeout(() => {{ history.replaceState(null, '', '/app/'); document.getElementById('b').target = '_self'; const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); fetch('/__wait_path?p=/app/favicon.ico'); }}, 50)); }});</script></body></html>");
+    let base_target_pass_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Base Target Recompute Pass</title><base id=\"b\" href=\"./\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Base Target Recompute Pass</h1><p>Mutates base.target after replaceState to /app/.</p></body></html>",
+        &icon_scenario_script("/favicon.ico", &format!("setTimeout(() => {{ history.replaceState(null, '', '/app/'); document.getElementById('b').target = '_self'; const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); }}, 50);"), "/app/favicon.ico"),
+    );
     let (vv_bt_pass, paths_bt_pass) = run_headless_custom(
         base_target_pass_html,
         "UI-BASE-TARGET-PASS",
@@ -3782,7 +3869,10 @@ fn headless_base_target_and_detached_base_icon_checks() {
     // invalidate the connected `<base href="./">`'s frozen base URL in either direction.
     // 17a: `/` -> `replaceState('/app/')` -> detached base append -> append & remove `favicon.ico`
     // still resolves to frozen `/` (`/favicon.ico` 404) and MUST block.
-    let detached_base_block_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Detached Base Block</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Detached Base Block</h1><div id=\"box\"></div><p>Appends base to removed container.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ history.replaceState(null, '', '/app/'); const box = document.getElementById('box'); box.remove(); box.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
+    let detached_base_block_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Detached Base Block</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Detached Base Block</h1><div id=\"box\"></div><p>Appends base to removed container.</p></body></html>",
+        &icon_scenario_script("/ok.ico", &format!("history.replaceState(null, '', '/app/'); const box = document.getElementById('box'); box.remove(); box.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove();"), "/favicon.ico"),
+    );
     let (vv_db_block, paths_db_block) = run_headless_custom(
         detached_base_block_html,
         "UI-DETACHED-BASE-BLOCK",
@@ -3801,7 +3891,10 @@ fn headless_base_target_and_detached_base_icon_checks() {
     // 17b: `/app/` -> `replaceState('/')` -> detached base append -> append persistent `favicon.ico`
     // still resolves via live frozen `/app/` (`liveBase`, `/app/favicon.ico` 200 OK) and MUST NOT
     // false-positive (detached `<base>` must not trigger a light-DOM base recomputation).
-    let detached_base_pass_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Detached Base Pass</title><base href=\"./\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Detached Base Pass</h1><div id=\"box\"></div><p>Appends base to removed container.</p><script>window.addEventListener('load', () => { setTimeout(() => { history.replaceState(null, '', '/'); const box = document.getElementById('box'); box.remove(); box.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); }, 150); });</script></body></html>".to_owned();
+    let detached_base_pass_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Detached Base Pass</title><base href=\"./\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Detached Base Pass</h1><div id=\"box\"></div><p>Appends base to removed container.</p></body></html>",
+        &icon_scenario_script("/favicon.ico", "history.replaceState(null, '', '/'); const box = document.getElementById('box'); box.remove(); box.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el);", "/app/favicon.ico"),
+    );
     let (vv_db_pass, paths_db_pass) = run_headless_custom_at(
         "/app/",
         detached_base_pass_html,
@@ -3834,7 +3927,10 @@ fn headless_cross_doc_nav_svg_base_and_prefixed_link_regressions() {
     // to `/page2` (valid `/ok.ico`, zero `/favicon.ico` 404s, but its icon observer fails due to
     // ambiguous multi-`<base>` reordering) MUST drop `/`'s suppressed probe once `broker.navigate`
     // returns `/page2`'s new `loader_id`, so `/page2` passes with zero findings.
-    let page1_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Page 1</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Page 1</h1><p>Initial clean page.</p></body></html>".to_owned();
+    let page1_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Page 1</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Page 1</h1><p>Initial clean page.</p></body></html>",
+        &icon_scenario_script("/favicon.ico", "", "/favicon.ico"),
+    );
     let page2_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Page 2</title><link rel=\"icon\" href=\"/ok.ico\"><base id=\"b1\" href=\"/\"><base href=\"/app/\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Page 2 Loaded</h1><p>Reorders bases with valid icon.</p><script>window.addEventListener('load', () => { setTimeout(() => { const el = document.createElement('link'); el.rel = 'icon'; el.href = '/ok.ico'; document.head.append(el); document.head.append(document.getElementById('b1')); }, 20); });</script></body></html>".to_owned();
     let (vv_xdoc, paths_xdoc) = run_headless_site_fixture(
         "/",
@@ -3862,7 +3958,10 @@ fn headless_cross_doc_nav_svg_base_and_prefixed_link_regressions() {
     // Regression 2: Mutating `target` on a non-HTML `<svg><base></base></svg>` element after
     // `replaceState('/app/')` does NOT recompute Chromium's frozen HTML `<base href="./">` at `/`.
     // A subsequent transient relative `favicon.ico` requests `/favicon.ico` (404) and MUST block.
-    let svg_base_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>SVG Base</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>SVG Base</h1><svg><base id=\"sb\"></base></svg><p>Mutates target on SVG base.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ history.replaceState(null, '', '/app/'); document.getElementById('sb').setAttribute('target', '_self'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
+    let svg_base_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>SVG Base</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>SVG Base</h1><svg><base id=\"sb\"></base></svg><p>Mutates target on SVG base.</p></body></html>",
+        &icon_scenario_script("/ok.ico", &format!("history.replaceState(null, '', '/app/'); document.getElementById('sb').setAttribute('target', '_self'); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove();"), "/favicon.ico"),
+    );
     let (vv_svg, paths_svg) = run_headless_site_fixture(
         "/",
         vec![("/", svg_base_html)],
@@ -3883,7 +3982,10 @@ fn headless_cross_doc_nav_svg_base_and_prefixed_link_regressions() {
     // Regression 4: Prefixed HTML-namespace `<p:link rel="icon" href="/favicon.ico">` created
     // via `document.createElementNS('http://www.w3.org/1999/xhtml', 'p:link')` has `localName === 'link'`
     // (while `tagName === 'P:LINK'`), requests `/favicon.ico` (404), and MUST block.
-    let prefixed_link_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Prefixed HTML Link</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Prefixed HTML Link</h1><p>Inserts prefixed HTML p:link icon.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ const el = document.createElementNS('http://www.w3.org/1999/xhtml', 'p:link'); el.setAttribute('rel', 'icon'); el.setAttribute('href', '/favicon.ico'); document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
+    let prefixed_link_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Prefixed HTML Link</title><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Prefixed HTML Link</h1><p>Inserts prefixed HTML p:link icon.</p></body></html>",
+        &icon_scenario_script("/ok.ico", &format!("const el = document.createElementNS('http://www.w3.org/1999/xhtml', 'p:link'); el.setAttribute('rel', 'icon'); el.setAttribute('href', '/favicon.ico'); document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove();"), "/favicon.ico"),
+    );
     let (vv_prefixed, paths_prefixed) = run_headless_site_fixture(
         "/",
         vec![("/", prefixed_link_html)],
@@ -3905,7 +4007,10 @@ fn headless_cross_doc_nav_svg_base_and_prefixed_link_regressions() {
     // from `/` (automatic `/favicon.ico` 404 suppressed) to `/page2` (valid `/ok.ico` + ambiguous
     // multi-`<base>` reorder) MUST prune page 1's suppressed probe via `broker.current_loader_id`
     // and pass with zero findings.
-    let click_nav_p1_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Click Nav Page 1</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}a{color:#0044cc}</style></head><body><h1>Click Nav Page 1</h1><a href=\"/page2\">Go Page 2</a></body></html>".to_owned();
+    let click_nav_p1_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Click Nav Page 1</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}a{color:#0044cc}</style></head><body><h1>Click Nav Page 1</h1><a href=\"/page2\">Go Page 2</a></body></html>",
+        &icon_scenario_script("/favicon.ico", "", "/favicon.ico"),
+    );
     let click_nav_p2_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Click Nav Page 2</title><link rel=\"icon\" href=\"/ok.ico\"><base id=\"b1\" href=\"/\"><base href=\"/app/\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Click Page 2 Loaded</h1><p>Reorders bases with valid icon.</p><script>window.addEventListener('load', () => { setTimeout(() => { const el = document.createElement('link'); el.rel = 'icon'; el.href = '/ok.ico'; document.head.append(el); document.head.append(document.getElementById('b1')); }, 20); });</script></body></html>".to_owned();
     let (vv_cnav, paths_cnav) = run_headless_site_fixture(
         "/",
@@ -3941,7 +4046,10 @@ fn headless_shadow_base_option_a_regressions() {
     // `replaceState('/')` recomputes Chromium's frozen `<base href="./">` without notifying the
     // document-tree MutationObserver. Option A fail-closed resolution must still catch the
     // transient relative `/favicon.ico` 404 and block.
-    let shadow_base_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shadow Base</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Shadow Base</h1><div id=\"host\"></div><p>Inserts base into shadow root.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ history.replaceState(null, '', '/'); const sr = document.getElementById('host').attachShadow({{ mode: 'open' }}); sr.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
+    let shadow_base_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shadow Base</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Shadow Base</h1><div id=\"host\"></div><p>Inserts base into shadow root.</p></body></html>",
+        &icon_scenario_script("/ok.ico", &format!("history.replaceState(null, '', '/'); const sr = document.getElementById('host').attachShadow({{ mode: 'open' }}); sr.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove();"), "/favicon.ico"),
+    );
     let (vv_shadow, paths_shadow) = run_headless_site_fixture(
         "/app/",
         vec![("/app/", shadow_base_html)],
@@ -3961,7 +4069,10 @@ fn headless_shadow_base_option_a_regressions() {
 
     // Regression 5a: Shadow-root `<base>` recomputation in a mixed batch with a LATER
     // `base.target = '_self'` after removing the transient icon MUST still block.
-    let shadow_mixed_target_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shadow Mixed Target</title><base id=\"b\" href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Shadow Mixed Target</h1><div id=\"host\"></div><p>Shadow base + transient icon + later base.target.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ history.replaceState(null, '', '/'); const sr = document.getElementById('host').attachShadow({{ mode: 'open' }}); sr.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); document.getElementById('b').target = '_self'; fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
+    let shadow_mixed_target_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shadow Mixed Target</title><base id=\"b\" href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Shadow Mixed Target</h1><div id=\"host\"></div><p>Shadow base + transient icon + later base.target.</p></body></html>",
+        &icon_scenario_script("/ok.ico", &format!("history.replaceState(null, '', '/'); const sr = document.getElementById('host').attachShadow({{ mode: 'open' }}); sr.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); document.getElementById('b').target = '_self';"), "/favicon.ico"),
+    );
     let (vv_sm_target, paths_sm_target) = run_headless_site_fixture(
         "/app/",
         vec![("/app/", shadow_mixed_target_html)],
@@ -3981,7 +4092,10 @@ fn headless_shadow_base_option_a_regressions() {
 
     // Regression 5b: Shadow-root `<base>` recomputation inside a page `navigate` listener
     // followed by a transient relative icon MUST still block.
-    let shadow_in_nav_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shadow In Navigate</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Shadow In Navigate</h1><div id=\"host\"></div><p>Shadow base inside navigate listener.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ history.replaceState(null, '', '/'); if (window.navigation) {{ window.navigation.addEventListener('navigate', () => {{ const host = document.getElementById('host'); const sr = host.shadowRoot || host.attachShadow({{ mode: 'open' }}); sr.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); }}, {{ once: true }}); }} history.replaceState(null, '', '/other/'); fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
+    let shadow_in_nav_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shadow In Navigate</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Shadow In Navigate</h1><div id=\"host\"></div><p>Shadow base inside navigate listener.</p></body></html>",
+        &icon_scenario_script("/ok.ico", &format!("history.replaceState(null, '', '/'); if (window.navigation) {{ window.navigation.addEventListener('navigate', () => {{ const host = document.getElementById('host'); const sr = host.shadowRoot || host.attachShadow({{ mode: 'open' }}); sr.append(document.createElement('base')); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); }}, {{ once: true }}); }} history.replaceState(null, '', '/other/');"), "/favicon.ico"),
+    );
     let (vv_sm_nav, paths_sm_nav) = run_headless_site_fixture(
         "/app/",
         vec![("/app/", shadow_in_nav_html)],
@@ -4002,7 +4116,10 @@ fn headless_shadow_base_option_a_regressions() {
     // Regression 6a: Closed shadow-root `<base>` recomputation (even when removed before
     // observation and followed by a later `base.target = '_self'`) MUST still fail closed and
     // block the real `/favicon.ico` 404.
-    let closed_shadow_base_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Closed Shadow Base</title><base id=\"b\" href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Closed Shadow Base</h1><div id=\"host\"></div><p>Closed shadow base + remove + later base.target.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ history.replaceState(null, '', '/'); const sr = document.getElementById('host').attachShadow({{ mode: 'closed' }}); const sb = document.createElement('base'); sr.append(sb); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); sb.remove(); document.getElementById('b').target = '_self'; fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
+    let closed_shadow_base_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Closed Shadow Base</title><base id=\"b\" href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Closed Shadow Base</h1><div id=\"host\"></div><p>Closed shadow base + remove + later base.target.</p></body></html>",
+        &icon_scenario_script("/ok.ico", &format!("history.replaceState(null, '', '/'); const sr = document.getElementById('host').attachShadow({{ mode: 'closed' }}); const sb = document.createElement('base'); sr.append(sb); const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); sb.remove(); document.getElementById('b').target = '_self';"), "/favicon.ico"),
+    );
     let (vv_cshadow, paths_cshadow) = run_headless_site_fixture(
         "/app/",
         vec![("/app/", closed_shadow_base_html)],
@@ -4023,7 +4140,10 @@ fn headless_shadow_base_option_a_regressions() {
     // Regression 6b: Mutating `target` on a shadow-root `<base>` does NOT recompute Chromium's
     // frozen `/` base across `replaceState('/app/')`. Dropping shadow-root `<base>` heuristics
     // ensures a subsequent transient relative `favicon.ico` (real `/favicon.ico` 404) still blocks.
-    let shadow_target_noop_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shadow Base Target</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Shadow Base Target</h1><div id=\"host\"></div><p>Mutates target on shadow base.</p><script>const sr = document.getElementById('host').attachShadow({{ mode: 'open' }}); const sb = document.createElement('base'); sr.append(sb); window.addEventListener('load', () => {{ fetch('/__wait_path?p=/ok.ico').then(() => {{ history.replaceState(null, '', '/app/'); sb.target = '_self'; const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); fetch('/__wait_path?p=/favicon.ico'); }}); }});</script></body></html>");
+    let shadow_target_noop_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shadow Base Target</title><base href=\"./\"><link rel=\"icon\" href=\"/ok.ico\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Shadow Base Target</h1><div id=\"host\"></div><p>Mutates target on shadow base.</p><script>const sr = document.getElementById('host').attachShadow({ mode: 'open' }); const sb = document.createElement('base'); sr.append(sb);</script></body></html>",
+        &icon_scenario_script("/ok.ico", &format!("history.replaceState(null, '', '/app/'); sb.target = '_self'; const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove();"), "/favicon.ico"),
+    );
     let (vv_starget, paths_starget) = run_headless_site_fixture(
         "/",
         vec![("/", shadow_target_noop_html)],
@@ -4101,7 +4221,10 @@ fn headless_uppercase_ns_link_large_attr_and_later_base_href_regressions() {
     // against `/app/` -> `/app/favicon.ico` 200 OK), then `b.href = '/'` in the same turn MUST
     // NOT apply the later `liveBase` (`/`) to the earlier transient icon when `recomp === prevKnownBase`,
     // so Chrome's automatic `/favicon.ico` 404 passes with zero findings.
-    let later_base_href_html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Later Base Href Change</title><base id=\"b\" href=\"/app/\"><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}</style></head><body><h1>Later Base Href</h1><p>Transient relative icon before base.href = /.</p><script>window.addEventListener('load', () => {{ fetch('/__wait_path?p=/favicon.ico').then(() => setTimeout(() => {{ const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); document.getElementById('b').setAttribute('href', '/'); fetch('/__wait_path?p=/app/favicon.ico'); }}, 50)); }});</script></body></html>");
+    let later_base_href_html = with_script(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Later Base Href Change</title><base id=\"b\" href=\"/app/\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Later Base Href</h1><p>Transient relative icon before base.href = /.</p></body></html>",
+        &icon_scenario_script("/favicon.ico", &format!("setTimeout(() => {{ const el = document.createElement('link'); el.rel = 'icon'; el.href = 'favicon.ico'; document.head.append(el); {SAME_TURN_ICON_SPIN_JS}; el.remove(); document.getElementById('b').setAttribute('href', '/'); }}, 50);"), "/app/favicon.ico"),
+    );
     let (vv_later_base, paths_later_base) = run_headless_site_fixture(
         "/",
         vec![("/", later_base_href_html)],
