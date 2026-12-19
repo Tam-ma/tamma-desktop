@@ -70,7 +70,29 @@ NO_RUST_FILES = {
     ".trail.toml",
 }
 
-STRING_LITERAL = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
+# Names in these files that look like repository paths but aren't reads of the repository:
+# folders made in a temporary test repo, and a list of project markers. Keyed by file, so the
+# same name in any other file still counts. test-select-crates.py checks each still appears.
+NOT_REPO_READS = {
+    # Makes `crates/` in a temporary repository.
+    "crates/tamma-decide/tests/command_map_entries.rs": {"crates"},
+    "crates/tamma-decide/tests/review_pr155_round9.rs": {"crates"},
+    "crates/tamma-decide/tests/review_pr155_round10.rs": {"crates"},
+    "crates/tamma-decide/tests/review_pr155_round15.rs": {"crates"},
+    # Reads every crate's Cargo.toml, and any Cargo.toml change tests the whole workspace.
+    "crates/tamma-decide/tests/command_map_signing.rs": {"crates"},
+    # Names of folders that mark a project's backend, matched in the person's project.
+    "crates/tamma-workflows/src/ux_design.rs": {"crates"},
+    # Path prefixes that mark a check as touching code, matched in a check's text.
+    "crates/tamma-workflows/src/completion.rs": {"crates", "apps"},
+}
+
+# What may follow a path's start: anything but quotes, whitespace, brackets, separators and
+# format placeholders.
+PATH_TAIL = r"""[^"'\s(){}\[\],;`<>|*?]*"""
+UP_PATH = re.compile(r"(?:\.\./)+" + PATH_TAIL)
+# How far before a path, within its statement, the word `include` marks it compiled in.
+INCLUDE_WINDOW = 80
 
 
 @dataclass
@@ -126,48 +148,66 @@ def reverse_closure(seeds: set[str], dependents: dict[str, set[str]]) -> set[str
     return found
 
 
-def literal_paths(text: str, file_dir: str, crate_dir: str, tops: set[str]) -> set[str]:
-    """Repo-relative paths a source file names: `../` paths resolved from its folder and from
-    its crate's folder (`CARGO_MANIFEST_DIR`), and paths that start with a top-level folder."""
-    found = set()
-    for match in STRING_LITERAL.finditer(text):
-        lit = match.group(1).replace("\\\\", "/")
-        if "../" in lit:
-            rel = lit.lstrip("/")
-            for base in (file_dir, crate_dir):
-                p = os.path.normpath(os.path.join(base, rel)).replace(os.sep, "/")
-                if p != "." and not p.startswith("../"):
-                    found.add(p)
-        else:
-            head = lit.split("/", 1)[0]
-            if head in tops and "/" in lit.strip("/"):
-                found.add(os.path.normpath(lit).replace(os.sep, "/"))
+def literal_paths(
+    text: str, file_dir: str, crate_dir: str, tops: set[str]
+) -> dict[str, bool]:
+    """Repo-relative paths a source file names, read from its raw text (not parsed strings, so
+    char literals, raw strings, `concat!` pieces and `format!` templates can't hide one):
+
+    * every run of `../` (or `..\\`) and what follows it, resolved from the file's folder and
+      from its crate's folder (`CARGO_MANIFEST_DIR`); a result that is only one of the crate's
+      own parents is a walk up to the repository root (`join("../..")`) and is dropped;
+    * every top-level folder name right after a quote or a slash and before a quote or a
+      slash, with what follows it: `"crates"`, `join("packages")`, `"{root}/docs/stories/x"`.
+      A bare folder name (a whole-tree scan like `ROOTS = ["crates", ...]`) is kept: it names
+      everything under it.
+
+    Each path maps to whether it is compiled in: named within an `include!`, `include_str!` or
+    `include_bytes!` (the word `include` shortly before it).
+    """
+    text = text.replace("\\\\", "/").replace("\\", "/")
+    found: dict[str, bool] = {}
+
+    def add(path: str, start: int) -> None:
+        before = text[max(0, start - INCLUDE_WINDOW) : start].rsplit(";", 1)[-1]
+        compiled = "include" in before
+        found[path] = found.get(path, False) or compiled
+
+    for match in UP_PATH.finditer(text):
+        for base in (file_dir, crate_dir):
+            p = os.path.normpath(os.path.join(base, match.group(0))).replace(os.sep, "/")
+            if p == "." or p.startswith("../") or covers(p, crate_dir):
+                continue
+            add(p, match.start())
+    if tops:
+        names = "|".join(re.escape(t) for t in sorted(tops))
+        for match in re.finditer(rf'(?<=["/])(?:{names})(?=["/]){PATH_TAIL}', text):
+            add(os.path.normpath(match.group(0)).replace(os.sep, "/"), match.start())
     return found
 
 
-def references(root: str, members: dict[str, str]) -> dict[str, set[str]]:
-    """member -> paths outside its own folder that its Rust source names."""
+def references(root: str, members: dict[str, str]) -> dict[str, dict[str, bool]]:
+    """member -> paths outside its own folder that its Rust source names, each mapped to
+    whether it is compiled into the crate (see literal_paths)."""
     tops = {e for e in os.listdir(root) if os.path.isdir(os.path.join(root, e))} - {
         ".git",
         "target",
     }
-    refs: dict[str, set[str]] = {}
+    refs: dict[str, dict[str, bool]] = {}
     for name, crate_dir in members.items():
-        names: set[str] = set()
+        names: dict[str, bool] = {}
         for dirpath, dirnames, filenames in os.walk(os.path.join(root, crate_dir)):
             dirnames[:] = [d for d in dirnames if d != "target"]
             rel_dir = os.path.relpath(dirpath, root).replace(os.sep, "/")
             for f in filenames:
                 if f.endswith(".rs"):
                     with open(os.path.join(dirpath, f), encoding="utf-8", errors="replace") as fh:
-                        names |= literal_paths(fh.read(), rel_dir, crate_dir, tops)
-        # A bare top-level folder or one of the crate's own parents is a walk up to the
-        # repository root (`join("../..")`), not a file the tests read.
-        refs[name] = {
-            p
-            for p in names
-            if "/" in p and not covers(crate_dir, p) and not covers(p, crate_dir)
-        }
+                        found = literal_paths(fh.read(), rel_dir, crate_dir, tops)
+                    skip = NOT_REPO_READS.get(f"{rel_dir}/{f}", set())
+                    for p, compiled in found.items():
+                        if p not in skip and not covers(crate_dir, p):
+                            names[p] = names.get(p, False) or compiled
+        refs[name] = names
     return refs
 
 
@@ -175,31 +215,48 @@ def select(
     changed: list[str],
     members: dict[str, str],
     dependents: dict[str, set[str]],
-    refs: dict[str, set[str]],
+    refs: dict[str, dict[str, bool]],
 ) -> Selection:
-    seeds: set[str] = set()
+    """A crate whose code changed (a file in it, or a file it compiles in) selects itself and
+    every crate that depends on it. A crate that only reads a changed file when its tests run
+    selects itself: its code, and so its dependents, did not change."""
+    if not changed:
+        return Selection("all", reasons=["no changed files listed, whole workspace"])
+    changed_code: set[str] = set()
+    readers_only: set[str] = set()
     reasons: list[str] = []
     for path in changed:
         if full_trigger(path):
             return Selection("all", reasons=[f"{path}: shared Rust input, whole workspace"])
         owner = [m for m, d in members.items() if covers(d, path)]
-        readers = sorted(m for m, names in refs.items() if any(covers(n, path) for n in names))
-        if owner or readers:
-            seeds.update(owner, readers)
+        compiled = sorted(
+            m for m, names in refs.items() if any(c and covers(n, path) for n, c in names.items())
+        )
+        readers = sorted(
+            m
+            for m, names in refs.items()
+            if m not in compiled and any(covers(n, path) for n in names)
+        )
+        if owner or compiled or readers:
+            changed_code.update(owner, compiled)
+            readers_only.update(readers)
             parts = [f"in {owner[0]}"] if owner else []
+            if compiled:
+                parts.append("compiled into " + ", ".join(compiled))
             if readers:
-                parts.append("named by " + ", ".join(readers))
+                parts.append("read by the tests of " + ", ".join(readers))
             reasons.append(f"{path}: " + "; ".join(parts))
         elif no_rust_area(path):
             reasons.append(f"{path}: no crate reads it")
         else:
             return Selection("all", reasons=[f"{path}: not attributed to a crate, whole workspace"])
-    if not seeds:
+    closure = reverse_closure(changed_code, dependents)
+    chosen = closure | readers_only
+    if not chosen:
         return Selection("none", reasons=reasons)
-    chosen = reverse_closure(seeds, dependents)
     if chosen >= set(members):
         return Selection("all", sorted(chosen), reasons + ["every crate is affected"])
-    added = sorted(chosen - seeds)
+    added = sorted(closure - changed_code)
     if added:
         reasons.append("depend on those: " + ", ".join(added))
     return Selection("some", sorted(chosen), reasons)
@@ -260,6 +317,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         sel = decide(args)
     except Exception as err:  # fail closed: any error tests everything
+        print(f"::warning::The crate selection failed ({err!r}); every crate's tests run.")
         sel = Selection("all", reasons=[f"selection failed ({err!r}), whole workspace"])
     report(sel)
     return 0

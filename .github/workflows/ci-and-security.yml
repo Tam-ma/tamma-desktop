@@ -70,7 +70,9 @@ jobs:
               - '.github/workflows/ci-and-security.yml'
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          # The selection diffs the PR's base and head, so a PR needs the history. (Quoted: a
+          # bare 0 is falsy in an expression and would fall through to 1.)
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
       - name: Crate selection tests
         run: python3 -I scripts/ci/test-select-crates.py
       # Fails closed: any error in the script, or in this step, means the whole workspace.
@@ -81,6 +83,9 @@ jobs:
           python3 -I scripts/ci/select-crates.py --event "${{ github.event_name }}"
           --base "${{ github.event.pull_request.base.sha }}"
           --head "${{ github.event.pull_request.head.sha }}"
+      - name: Say when the selection gave no answer
+        if: steps.select.outcome != 'success' || steps.select.outputs.scope == ''
+        run: echo "::warning::The crate selection failed or gave no answer (step ${{ steps.select.outcome }}); every crate's tests run."
 
   secret-and-instance-guard:
     name: No-Secret & No-Instance Guard

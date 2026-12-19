@@ -4,6 +4,7 @@
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,10 +12,13 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
 spec = importlib.util.spec_from_file_location("select_crates", HERE / "select-crates.py")
 sc = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = sc  # @dataclass looks its module up there
 spec.loader.exec_module(sc)
+
+TOPS = {"crates", "apps", "packages", "docs"}
 
 
 def write(root: Path, rel: str, text: str = "") -> None:
@@ -25,8 +29,9 @@ def write(root: Path, rel: str, text: str = "") -> None:
 
 class Repo:
     """A small workspace: core <- providers <- daemon (providers is a dev-dependency of
-    daemon), and leaf, which nothing uses. providers' tests read a fixture in core and a
-    file in packages/; daemon walks up to the repository root."""
+    daemon), leaf, which nothing uses, and scanner, whose tests read every crate's source.
+    providers compiles in a fixture of core's and reads a file in packages/ when its tests
+    run; daemon walks up to the repository root."""
 
     def __init__(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -45,8 +50,14 @@ class Repo:
         )
         write(self.root, "crates/daemon/src/lib.rs", 'fn r() { manifest.join("../.."); }')
         write(self.root, "crates/leaf/src/lib.rs", "")
+        write(
+            self.root,
+            "crates/scanner/tests/scan.rs",
+            'const ROOTS: &[&str] = &["crates", "apps/web/src"];',
+        )
         write(self.root, "packages/proto/fixtures/v.json", "{}")
         write(self.root, "apps/web/src/App.tsx", "")
+        write(self.root, "apps/mobile/App.swift", "")
 
         def pkg(name, deps):
             return {
@@ -56,13 +67,15 @@ class Repo:
                 "dependencies": [{"name": d, "kind": k, "path": "x"} for d, k in deps],
             }
 
+        names = ("core", "providers", "daemon", "leaf", "scanner")
         self.metadata = {
-            "workspace_members": [f"{n} 0.1.0" for n in ("core", "providers", "daemon", "leaf")],
+            "workspace_members": [f"{n} 0.1.0" for n in names],
             "packages": [
                 pkg("core", [("serde", None)]),
                 pkg("providers", [("core", None)]),
                 pkg("daemon", [("providers", "dev")]),
                 pkg("leaf", []),
+                pkg("scanner", [("leaf", None)]),
             ],
         }
 
@@ -71,9 +84,12 @@ class Repo:
         refs = sc.references(str(self.root), members)
         return sc.select(list(changed), members, dependents, refs)
 
-    def main(self, event: str, changed: list[str], metadata=None) -> str:
-        files = self.root / "changed.txt"
-        files.write_text("\n".join(changed))
+    def main(self, event: str, changed, metadata=None, extra=()) -> str:
+        args = ["--event", event, "--root", str(self.root)]
+        if changed is not None:
+            files = self.root / "changed.txt"
+            files.write_text("\n".join(changed))
+            args += ["--changed-files", str(files)]
         meta = self.root / "meta.json"
         meta.write_text(json.dumps(self.metadata if metadata is None else metadata))
         out = self.root / "out.txt"
@@ -81,10 +97,7 @@ class Repo:
         os.environ["GITHUB_OUTPUT"] = str(out)
         os.environ.pop("GITHUB_STEP_SUMMARY", None)
         try:
-            sc.main(
-                ["--event", event, "--root", str(self.root), "--changed-files", str(files),
-                 "--metadata", str(meta)]
-            )
+            sc.main(args + ["--metadata", str(meta), *extra])
         finally:
             del os.environ["GITHUB_OUTPUT"]
         return out.read_text()
@@ -95,32 +108,41 @@ class SelectTests(unittest.TestCase):
         self.repo = Repo()
         self.addCleanup(self.repo.tmp.cleanup)
 
-    def test_a_leaf_crate_selects_only_itself(self):
-        sel = self.repo.select("crates/leaf/src/lib.rs")
-        self.assertEqual((sel.scope, sel.packages), ("some", ["leaf"]))
+    def test_a_crate_selects_itself_and_whole_tree_readers(self):
+        sel = self.repo.select("crates/daemon/src/lib.rs")
+        self.assertEqual((sel.scope, sel.packages), ("some", ["daemon", "scanner"]))
 
     def test_reverse_dependencies_close_over_dev_dependencies(self):
         sel = self.repo.select("crates/providers/src/lib.rs")
-        self.assertEqual((sel.scope, sel.packages), ("some", ["daemon", "providers"]))
+        self.assertEqual(sel.packages, ["daemon", "providers", "scanner"])
 
     def test_every_crate_affected_is_the_whole_workspace(self):
         sel = self.repo.select("crates/core/src/lib.rs", "crates/leaf/src/lib.rs")
         self.assertEqual(sel.scope, "all")
 
-    def test_a_file_another_crate_reads_selects_that_crate(self):
-        sel = self.repo.select("crates/core/tests/fixtures/data.json", "crates/leaf/src/lib.rs")
-        # core owns it, providers reads it, daemon depends on providers: with leaf that is all.
-        self.assertEqual(sel.scope, "all")
+    def test_a_compiled_in_file_changes_the_compiling_crate_and_its_dependents(self):
+        sel = self.repo.select("crates/core/tests/fixtures/data.json")
+        self.assertEqual(sel.packages, ["core", "daemon", "providers", "scanner"])
+        self.assertIn("compiled into providers", sel.reasons[0])
+
+    def test_a_file_read_at_test_time_selects_the_reader_but_not_its_dependents(self):
         sel = self.repo.select("packages/proto/fixtures/v.json")
-        self.assertEqual((sel.scope, sel.packages), ("some", ["daemon", "providers"]))
-        self.assertIn("named by providers", sel.reasons[0])
+        self.assertEqual((sel.scope, sel.packages), ("some", ["providers"]))
+        self.assertIn("read by the tests of providers", sel.reasons[0])
+
+    def test_a_whole_tree_reader_is_selected_for_any_change_under_it(self):
+        # Like tamma-store's source scans (ROOTS = ["crates", ...]): a change in any crate
+        # selects the scanner, and its dependents only if its own code changed.
+        sel = self.repo.select("crates/leaf/src/lib.rs")
+        self.assertEqual(sel.packages, ["leaf", "scanner"])
+        sel = self.repo.select("apps/web/src/App.tsx")
+        self.assertEqual(sel.packages, ["scanner"])
 
     def test_a_walk_up_to_the_root_is_not_a_read_of_everything(self):
-        sel = self.repo.select("crates/leaf/src/lib.rs")
-        self.assertNotIn("daemon", sel.packages)
+        self.assertNotIn("daemon", self.repo.select("crates/leaf/src/lib.rs").packages)
 
     def test_a_file_without_rust_tests_selects_nothing(self):
-        sel = self.repo.select("apps/web/src/App.tsx", "README.md", "docs/guide/x.md")
+        sel = self.repo.select("apps/mobile/App.swift", "README.md", "docs/guide/x.md")
         self.assertEqual((sel.scope, sel.packages), ("none", []))
 
     def test_shared_rust_inputs_test_the_whole_workspace(self):
@@ -132,6 +154,7 @@ class SelectTests(unittest.TestCase):
             "rust-toolchain.toml",
             ".config/nextest.toml",
             ".github/workflows/ci-and-security.yml",
+            ".gitattributes",
             "docs/spec/secret-paths.v1.json",
             "build-support/windows_resources.rs",
             "scripts/ci/select-crates.py",
@@ -140,15 +163,19 @@ class SelectTests(unittest.TestCase):
                 self.assertEqual(self.repo.select("crates/leaf/src/lib.rs", path).scope, "all")
 
     def test_an_unattributed_file_tests_the_whole_workspace(self):
-        for path in ["Makefile", "crates/README.txt", "tools/gen.rs"]:
+        for path in ["Makefile", "tools/gen.rs", "bin/run"]:
             with self.subTest(path=path):
                 sel = self.repo.select(path)
                 self.assertEqual(sel.scope, "all")
                 self.assertIn("not attributed", sel.reasons[0])
 
+    def test_no_changed_files_tests_the_whole_workspace(self):
+        self.assertEqual(self.repo.select().scope, "all")
+        self.assertEqual(self.repo.main("pull_request", []), "scope=all\npackages=\n")
+
     def test_main_writes_the_outputs(self):
         out = self.repo.main("pull_request", ["crates/providers/src/lib.rs"])
-        self.assertEqual(out, "scope=some\npackages=daemon providers\n")
+        self.assertEqual(out, "scope=some\npackages=daemon providers scanner\n")
 
     def test_pushes_and_manual_runs_test_the_whole_workspace(self):
         for event in ["push", "workflow_dispatch"]:
@@ -162,6 +189,95 @@ class SelectTests(unittest.TestCase):
         empty = {"workspace_members": [], "packages": []}
         out = self.repo.main("pull_request", ["crates/leaf/src/lib.rs"], metadata=empty)
         self.assertEqual(out, "scope=all\npackages=\n")
+        # A diff git can't make (here: no repository, as with a shallow checkout).
+        out = self.repo.main("pull_request", None, extra=["--base", "a", "--head", "b"])
+        self.assertEqual(out, "scope=all\npackages=\n")
+
+
+class LiteralPathTests(unittest.TestCase):
+    """Paths are read from raw text, so string parsing can't lose them."""
+
+    def paths(self, text: str, file_dir="crates/x/src") -> set:
+        return set(sc.literal_paths(text, file_dir, "crates/x", TOPS))
+
+    def test_a_quote_char_literal_earlier_on_the_line(self):
+        self.assertIn(
+            "packages/p/f.json", self.paths("""let q = '"'; read("../../packages/p/f.json");""")
+        )
+
+    def test_a_multi_line_string_ending_earlier_on_the_line(self):
+        text = 'let s = "a\nb"; read("../../packages/p/f.json");'
+        self.assertIn("packages/p/f.json", self.paths(text))
+
+    def test_a_format_template(self):
+        self.assertIn("packages/p", self.paths('format!("{}/packages/p/{name}.json", root)'))
+
+    def test_joined_pieces(self):
+        self.assertIn("packages", self.paths('root.join("packages").join("p")'))
+
+    def test_a_raw_string_with_backslashes(self):
+        self.assertIn("packages/p/f.json", self.paths(r'read(r"..\..\packages\p\f.json")'))
+
+    def test_escaped_backslashes(self):
+        self.assertIn("packages/p/f.json", self.paths(r'read("..\\..\\packages\\p\\f.json")'))
+
+    def test_split_concat(self):
+        text = 'concat!(env!("CARGO_MANIFEST_DIR"), "/../../", "docs/stories/a.md")'
+        self.assertIn("docs/stories/a.md", self.paths(text))
+
+    def test_a_walk_up_alone_names_nothing(self):
+        self.assertEqual(self.paths('manifest.join("../..")'), set())
+
+    def test_include_marks_a_path_compiled_in(self):
+        found = sc.literal_paths(
+            'include_str!(\n    "../../packages/p/f.json"\n);\nread("../../docs/a.md");',
+            "crates/x/src",
+            "crates/x",
+            TOPS,
+        )
+        self.assertTrue(found["packages/p/f.json"])
+        self.assertFalse(found["docs/a.md"])
+
+
+class ThisRepoTests(unittest.TestCase):
+    """The rules against this repository's own crates."""
+
+    @classmethod
+    def setUpClass(cls):
+        metadata = json.loads(
+            subprocess.run(
+                ["cargo", "metadata", "--format-version", "1", "--no-deps", "--offline"],
+                cwd=REPO,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        )
+        cls.members, cls.dependents = sc.workspace(metadata, str(REPO))
+        cls.refs = sc.references(str(REPO), cls.members)
+
+    def select(self, *changed):
+        return sc.select(list(changed), self.members, self.dependents, self.refs)
+
+    def test_tamma_store_scans_every_crate(self):
+        # tamma-store/tests/source_scan: act_sites and event_store_forever read every crate's
+        # production source, so an emit site added anywhere must run them.
+        for path in ["crates/tamma-providers/src/hub.rs", "crates/tamma-cli/src/main.rs"]:
+            with self.subTest(path=path):
+                self.assertIn("tamma-store", self.select(path).packages)
+
+    def test_a_leaf_crate_stays_small(self):
+        sel = self.select("crates/tamma-cli/src/main.rs")
+        self.assertEqual((sel.scope, sel.packages), ("some", ["tamma-cli", "tamma-store"]))
+
+    def test_every_not_a_read_entry_is_still_in_its_file(self):
+        tops = {e for e in os.listdir(REPO) if (REPO / e).is_dir()}
+        for path, names in sc.NOT_REPO_READS.items():
+            with self.subTest(path=path):
+                crate = "/".join(path.split("/")[:2])
+                text = (REPO / path).read_text(encoding="utf-8")
+                found = sc.literal_paths(text, os.path.dirname(path), crate, tops)
+                self.assertLessEqual(names, set(found))
 
 
 if __name__ == "__main__":

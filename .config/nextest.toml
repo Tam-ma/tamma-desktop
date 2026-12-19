@@ -27,8 +27,10 @@ success-output = "final"
 # test and workspace binaries the archive needs the uniffi cdylib (the job builds it, since a
 # test build leaves it only in debug/deps), which
 # crates/tamma-saqr-ffi/tests/bindings.rs looks for under the build root marked by CACHEDIR.TAG.
+# A PR that doesn't select tamma-saqr-ffi doesn't build it; when it is selected and missing,
+# that test fails on its own.
 [profile.ci.archive]
 include = [
-    { path = "debug/tamma_saqr_ffi.dll", relative-to = "target", on-missing = "error" },
+    { path = "debug/tamma_saqr_ffi.dll", relative-to = "target", on-missing = "ignore" },
     { path = "CACHEDIR.TAG", relative-to = "target", on-missing = "warn" },
 ]
