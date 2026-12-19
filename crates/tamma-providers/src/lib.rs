@@ -38,6 +38,7 @@ pub mod account_history;
 mod acp_catalog;
 pub mod antigravity_usage;
 pub mod approvals;
+pub mod canonical_model;
 pub mod chains;
 pub mod cli_install;
 pub mod clock;
