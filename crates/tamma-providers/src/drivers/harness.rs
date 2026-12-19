@@ -708,21 +708,28 @@ pub fn account_refusal(text: &str) -> Option<ReasonCode> {
 }
 
 /// "Authentication required", "Login required", "Sign-in required": the account is not
-/// signed in. Not when the sign-in is required to do one thing or for one resource
-/// ("authentication required to push", "Authentication required for registry ..."): that is
-/// a tool's, and no CLI words its own sign-in failure that way.
+/// signed in. Not when the sign-in is required for one action on one thing or for one
+/// resource: to push, pull, clone, fetch, publish, view, access, download or install, or for a
+/// registry, a URL or a host ("authentication required to push", "Authentication required
+/// for registry ..."). Those are a tool's. Required to go on, to use the CLI, or for the CLI
+/// or its service ("Login required to continue", "Sign-in required for Claude") is the CLI's.
 fn sign_in_required(t: &str) -> bool {
     static REQUIRED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static ONE_THING: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let one_thing = ONE_THING.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"^ (?:to (?:push|pull|clone|fetch|publish|view|access|download|install)\b",
+            r"|for (?:(?:the )?registry\b|https?://|[\w-]+(?:\.[\w-]+)+))",
+        ))
+        .expect("valid pattern")
+    });
     REQUIRED
         .get_or_init(|| {
             regex::Regex::new(r"\b(?:login|sign-in|sign in|authentication) (?:is )?required\b")
                 .expect("valid pattern")
         })
         .find_iter(t)
-        .any(|m| {
-            let after = &t[m.end()..];
-            !(after.starts_with(" to ") || after.starts_with(" for "))
-        })
+        .any(|m| !one_thing.is_match(&t[m.end()..]))
 }
 
 /// Normalizes vendor failure text at the integration boundary. Only this function looks at
@@ -954,24 +961,73 @@ pub fn classify_cli_stderr(cli: StderrCli, stderr: &str) -> ProviderError {
     e
 }
 
-/// A `429` or `529` as an HTTP status, in lowercase text: after "http", "status", "error" or
-/// "code" ("HTTP 429", "unexpected status 429", "API Error: 529", `"code":429`), in
-/// parentheses ("Rate limit exceeded (429)"), or before the providers' own rate-limit words
-/// ("429 Too Many Requests", "429 rate limit reached"). Never any number that holds those
-/// digits: a timing ("0.429s"), a port, an id, a count or a line number.
+/// A `429` or `529` as an HTTP status, in lowercase text:
+/// - after a status word: `http`, `http_status`, `status`, `status code`/`status_code`/
+///   `statuscode`, `error`, `error_code`, `code`, `returned`, `received (a)`, `got (a)`,
+///   `responded with (a)`, `with (a)` ("HTTP 429.", `{"statusCode":429}`, "Error: 429: slow
+///   down", "Received a 429 error", "Server returned 529");
+/// - in parentheses or brackets ("Rate limit exceeded (429)", "[429]");
+/// - before the providers' own rate-limit words ("429 Too Many Requests", "429 rate limit
+///   reached");
+/// - alone on its line.
+///
+/// Never a number that only holds those digits (a timing "0.429s", a port, an id, a line
+/// `file.rs:429:5`), a count after a status word ("Error: 429 tests passed", "status 529
+/// items"), an exit code, or a name ("Error: 429 ratelimiter.rs").
 fn rate_limit_status(t: &str) -> bool {
-    static STATUS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    STATUS
-        .get_or_init(|| {
-            regex::Regex::new(concat!(
-                r#"\b(?:http(?:/[\d.]+)?|status(?: code)?|error|code)["']?\s*[:=]?\s*["']?(?:429|529)\b(?:[^.:\w]|$)"#,
-                r"|\((?:429|529)\)",
-                r"|(?:^|[^\w.:/-])(?:429|529)\s*[:,-]?\s*",
-                r"(?:too many requests|rate[ _-]?limit|overloaded|quota|resource_exhausted|throttl)",
-            ))
-            .expect("valid pattern")
-        })
-        .is_match(t)
+    static AFTER_WORD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static OTHER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static COUNT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let after_word = AFTER_WORD.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r#"(?:^|[^a-z0-9_])(?P<word>http[_ ]?status(?:[_ ]?code)?|http(?:/[\d.]+)?"#,
+            r#"|status(?:[_ ]?code)?|error[_ ]?code|error|code|returned"#,
+            r#"|responded with(?: an?)?|received(?: an?)?|got(?: an?)?|with(?: an?)?)"#,
+            r#"["']?\s*[:=]?\s*["']?(?:429|529)"#,
+        ))
+        .expect("valid pattern")
+    });
+    let other = OTHER.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"[(\[](?:429|529)[)\]]",
+            r"|(?m:^\s*(?:429|529)\s*$)",
+            r"|(?:^|[^\w.:/-])(?:429|529)\s*[:,-]?\s*",
+            r"(?:too many requests|rate[ _-]?limit(?:s|ed|ing)?\b|overloaded|quota|resource_exhausted|throttl)",
+        ))
+        .expect("valid pattern")
+    });
+    // A count right after the number: "429 tests passed", "529 files changed".
+    let count = COUNT.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"^\s+(?:tests?|files?|items?|rows?|lines?|records?|entries|bytes?|changes?",
+            r"|passed|failed|skipped|warnings?|issues?|results?|users?|times?|ms|seconds?",
+            r"|of|out of)\b",
+        ))
+        .expect("valid pattern")
+    });
+    // What follows the number: the end, or a separator that is not part of a name, a path
+    // or a decimal ("429.", "429: slow down", but not "429.rs" or ":429:5").
+    let status_tail = |after: &str| {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        match after.chars().next() {
+            None => true,
+            Some(c) if word(c) => false,
+            Some('.' | ':') => !after[1..].starts_with(word),
+            Some(_) => {
+                !count.is_match(after)
+                    && !after
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|w| w.contains("ratelimit") || w.contains('.') && w.len() > 1)
+            }
+        }
+    };
+    after_word.captures_iter(t).any(|c| {
+        let (Some(all), Some(word)) = (c.get(0), c.name("word")) else {
+            return false;
+        };
+        !t[..word.start()].trim_end().ends_with("exit") && status_tail(&t[all.end()..])
+    }) || other.is_match(t)
 }
 
 /// [`classify_text`] without the account refusals.
@@ -3466,6 +3522,45 @@ mod r12_status_codes {
         "{\"error\":{\"code\":429,\"message\":\"slow down\"}}",
         "Error 429, Message: slow down",
         "Request failed with status code 429",
+        // Review of #911: key names, a trailing `.` or `:`, other phrasings, a bare status.
+        "{\"statusCode\":429}",
+        "statusCode: 429",
+        "status_code=429",
+        "http_status: 429",
+        "error_code: 429",
+        "{\"statusCode\":529}",
+        "status_code=529",
+        "Request failed with status code 429.",
+        "API Error: 429.",
+        "HTTP 429.",
+        "Error: 429: slow down",
+        "API Error: 529.",
+        "Error: 529: overloaded, try again",
+        "Server returned 429",
+        "Received a 429 error",
+        "got 429 from upstream",
+        "StatusCode=429 (TooManyRequests)",
+        "[429]",
+        "Server returned 529",
+        "Received a 529 error",
+        "[529]",
+        "429",
+        "Error:\n529\n",
+    ];
+
+    /// Review of #911: counts, an exit code and a file named like a limiter, after a status
+    /// word, are no status. "error code 429" stays one (see
+    /// `numbers_that_still_read_as_a_status`).
+    const COUNTS_AFTER_A_STATUS_WORD: &[&str] = &[
+        "Error: 429 tests passed",
+        "Error: 529 files changed",
+        "status 529 items",
+        "exit code 429",
+        "Process exited with exit code 529",
+        "Error: 429 ratelimiter.rs",
+        "got 429 rows from the fixture",
+        "API Error: 429.rs not found",
+        "Error: assertion at src/limits.rs:429:5",
     ];
 
     #[test]
@@ -3476,6 +3571,25 @@ mod r12_status_codes {
                 let e = classify_cli_stderr(cli, text);
                 assert_ne!(e.kind, ErrorKind::RateLimited, "{cli:?}: {text}");
             }
+        }
+    }
+
+    #[test]
+    fn counts_after_a_status_word_are_no_rate_limit() {
+        for text in COUNTS_AFTER_A_STATUS_WORD {
+            assert_ne!(classify_plain(text).kind, ErrorKind::RateLimited, "{text}");
+        }
+    }
+
+    /// The limit, pinned: a status word right before the number reads as a status, whatever
+    /// follows that is not a count ("in parser" is not).
+    #[test]
+    fn numbers_that_still_read_as_a_status() {
+        for text in [
+            "error code 429 in parser",
+            "Error: 429 in the parser module",
+        ] {
+            assert_eq!(classify_plain(text).kind, ErrorKind::RateLimited, "{text}");
         }
     }
 
@@ -3502,6 +3616,9 @@ mod r12_shared_error_lead {
             "Error: Authentication required for registry https://registry.npmjs.org/",
             "Error: login required to view this repository",
             "Error: sign-in required for https://ghcr.io",
+            "Error: authentication required to clone https://github.com/acme/shop.git",
+            "Error: login required to access this page",
+            "Error: Authentication required for registry.npmjs.org",
         ] {
             let e = classify_stderr(text);
             assert_eq!(e.code, None, "{text}");
@@ -3513,6 +3630,12 @@ mod r12_shared_error_lead {
             "Error: Authentication required",
             "Error: authentication required. Please sign in.",
             "Error: Login required. Please sign in to continue.",
+            // Review of #911: required to go on, or for the CLI or its service, is the
+            // sign-in Tamma's account lacks.
+            "Error: Login required to continue",
+            "Error: Authentication required to use Kimi Code",
+            "Error: Sign-in required for Claude",
+            "Error: authentication required for this request",
         ] {
             assert_eq!(
                 classify_stderr(text).code,
