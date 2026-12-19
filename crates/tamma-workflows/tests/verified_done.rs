@@ -1333,6 +1333,11 @@ fn the_plan_maps_every_acceptance_criterion_to_a_test_named_with_its_id() {
         .render_prompt();
     assert!(green.contains("Acceptance tests:"), "{green}");
     assert!(green.contains("AC-1 → ac1_"), "{green}");
+    // Nested subtests leave a failing test the run cannot name: red would refuse it.
+    assert!(
+        green.contains("not as subtests inside another test"),
+        "{green}"
+    );
     // Every stage, the diff review included, hears the rule.
     let review = h
         .agent
