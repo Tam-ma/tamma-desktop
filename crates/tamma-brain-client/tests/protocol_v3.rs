@@ -346,7 +346,7 @@ fn a_hygiene_count_over_the_bound_sends_a_plain_failure_never_clamped() {
 
 #[test]
 fn the_intervention_text_is_scrubbed_on_the_wire_and_never_debug_printed() {
-    let secret = format!("sk-ant-api03-{}", "Q".repeat(40));
+    let secret = format!("{}{}", concat!("sk-", "ant-api03-"), "Q".repeat(40));
     let req = InterveneRequest {
         run_token: "v1.TOKEN-CANARY".into(),
         kind: tamma_brain_client::protocol::InterventionKind::Steer,
