@@ -13,7 +13,12 @@ const SHARED: [&str; 6] = [
 ];
 
 /// Account-private files that must never be symlinked or hard-linked across Codex accounts.
-const PRIVATE_FILES: [&str; 4] = ["auth.json", "auth.lock", "auth.json.lock", "models_cache.json"];
+const PRIVATE_FILES: [&str; 4] = [
+    "auth.json",
+    "auth.lock",
+    "auth.json.lock",
+    "models_cache.json",
+];
 
 /// Shared runtime lock directories: if an isolated Codex home created an empty local directory
 /// here before overlay setup ran, replace it with the shared link so accounts coordinate locks
@@ -373,7 +378,10 @@ mod tests {
             let other = tmp.path().join(format!("other-{private}"));
             fs::create_dir(&other).unwrap();
             link_directory(&shared, &other.join(private)).unwrap();
-            assert!(prepare(&shared, &other).is_err(), "{private} must be rejected");
+            assert!(
+                prepare(&shared, &other).is_err(),
+                "{private} must be rejected"
+            );
         }
     }
 }
