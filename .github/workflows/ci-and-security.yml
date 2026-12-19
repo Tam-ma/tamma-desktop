@@ -22,7 +22,9 @@ jobs:
   changes:
     name: Detect changed paths
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # The checkout and selection steps have their own, shorter limits: a step that runs out
+    # fails by itself (and means the whole workspace) rather than failing this job.
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -31,9 +33,10 @@ jobs:
       code: ${{ steps.code.outputs.code == 'true' || steps.rust.outputs.rust == 'true' }}
       rust: ${{ steps.rust.outputs.rust }}
       # Which crates' tests a PR runs (scripts/ci/select-crates.py): all, some (the crates in
-      # rust_packages) or none. A missing answer is all.
-      rust_tests: ${{ steps.select.outputs.scope || 'all' }}
-      rust_packages: ${{ steps.select.outputs.packages }}
+      # rust_packages) or none. Only a selection step that succeeded answers; anything else
+      # is all.
+      rust_tests: ${{ steps.select.outcome == 'success' && steps.select.outputs.scope || 'all' }}
+      rust_packages: ${{ steps.select.outcome == 'success' && steps.select.outputs.packages || '' }}
     steps:
       # code: anything except docs, Markdown and the mobile apps (they have their own workflows).
       - uses: dorny/paths-filter@v3
@@ -71,14 +74,22 @@ jobs:
       # Nothing from here on can fail this job (and so skip the jobs that need it): a failed
       # checkout or selection gives no answer, and no answer means the whole workspace.
       - uses: actions/checkout@v4
+        id: checkout
         continue-on-error: true
+        timeout-minutes: 4
         with:
-          # The selection diffs the PR's base and head, so a PR needs the history. (Quoted: a
+          # The selection diffs the PR's base and head, so a PR needs the history: commits and
+          # trees only (blob:none); the checked-out files are fetched as needed. (Quoted: a
           # bare 0 is falsy in an expression and would fall through to 1.)
           fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          filter: blob:none
+          # The selection runs the PR's own Python.
+          persist-credentials: false
       - name: Select the crates a PR's Rust tests run for
         id: select
+        if: steps.checkout.outcome == 'success'
         continue-on-error: true
+        timeout-minutes: 3
         run: >-
           python3 -I scripts/ci/select-crates.py --event "${{ github.event_name }}"
           --base "${{ github.event.pull_request.base.sha }}"

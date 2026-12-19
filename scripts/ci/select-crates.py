@@ -93,6 +93,11 @@ PATH_TAIL = r"""[^"'\s(){}\[\],;`<>|*?]*"""
 UP_PATH = re.compile(r"(?:\.\./)+" + PATH_TAIL)
 # `.join("..")` calls and the `.join("name")` calls after them.
 JOIN_UP = re.compile(r'((?:\.join\(\s*"\.\."\s*\)\s*)+)((?:\.join\(\s*"[^"]*"\s*\)\s*)*)')
+# Signs that a file can reach the repository root (besides a `../` walk out of its crate).
+REACHES_ROOT = re.compile(
+    r'\.join\(\s*"\.\."\s*\)|\brepo_root\s*\(|CARGO_MANIFEST_DIR[\s\S]*\b(?:parent|ancestors)\b'
+    r'|\b(?:parent|ancestors)\b[\s\S]*CARGO_MANIFEST_DIR'
+)
 # A crate's folders that only its tests build.
 TEST_ONLY_DIRS = {"tests", "benches", "examples"}
 
@@ -163,7 +168,13 @@ def literal_paths(text: str, file_dir: str, crate_dir: str, tops: set[str]) -> s
       `join("package.json")`. A bare folder name (a whole-tree scan like
       `ROOTS = ["crates", ...]`) is kept: it names everything under it.
 
-    Not seen: paths built from `parent()` calls or from names held in variables.
+    Top-level names count only in a file that can reach the repository root: one with a `../`
+    walk out of its crate, a `.join("..")` chain, `CARGO_MANIFEST_DIR` with `parent` or
+    `ancestors`, or a `repo_root()` call. Elsewhere they name a test's temporary project.
+
+    Not seen: paths built from `parent()` calls or from names held in variables, and a
+    top-level name in a file that gets the repository root from another file's helper by
+    any name but `repo_root`.
     """
     text = text.replace("\\\\", "/").replace("\\", "/")
     relative = [m.group(0) for m in UP_PATH.finditer(text)]
@@ -173,13 +184,17 @@ def literal_paths(text: str, file_dir: str, crate_dir: str, tops: set[str]) -> s
         if names:
             relative.append("/".join([".."] * ups + names))
     found = set()
+    reaches_root = bool(REACHES_ROOT.search(text))
     for rel in relative:
         for base in (file_dir, crate_dir):
             p = os.path.normpath(os.path.join(base, rel)).replace(os.sep, "/")
             if p == "." or p.startswith("../") or covers(p, crate_dir):
+                reaches_root = reaches_root or not p.startswith("../")
                 continue
             found.add(p)
-    if tops:
+    # A top-level name with no walk to the repository root in its file is a path in a test's
+    # own temporary project ("package.json", "docs/epics", "apps/web"), not this repository.
+    if tops and reaches_root:
         names = "|".join(re.escape(t) for t in sorted(tops))
         for m in re.finditer(rf'(?<=["/])(?:{names})(?=["/]){PATH_TAIL}', text):
             found.add(os.path.normpath(m.group(0)).replace(os.sep, "/"))
@@ -302,15 +317,17 @@ def report(sel: Selection) -> None:
     print("packages: " + (" ".join(sel.packages) or "(none)"))
     for r in sel.reasons:
         print(f"  {r}")
-    if out := os.environ.get("GITHUB_OUTPUT"):
-        with open(out, "a", encoding="utf-8") as fh:
-            fh.write(f"scope={sel.scope}\npackages={' '.join(sel.packages)}\n")
+    # The summary first: the outputs, written last, are the answer, and nothing after them
+    # can fail the step.
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as fh:
             fh.write(f"### Rust tests: {sel.scope}\n\n")
             if sel.scope == "some":
                 fh.write("Crates: " + ", ".join(f"`{p}`" for p in sel.packages) + "\n\n")
             fh.write("".join(f"- {r}\n" for r in sel.reasons) + "\n")
+    if out := os.environ.get("GITHUB_OUTPUT"):
+        with open(out, "a", encoding="utf-8") as fh:
+            fh.write(f"scope={sel.scope}\npackages={' '.join(sel.packages)}\n")
 
 
 def main(argv: list[str] | None = None) -> int:

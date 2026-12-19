@@ -53,6 +53,7 @@ class Repo:
         write(
             self.root,
             "crates/scanner/tests/scan.rs",
+            'fn repo_root() -> PathBuf { manifest.join("../..") }\n'
             'const ROOTS: &[&str] = &["crates", "apps/web/src"];',
         )
         write(self.root, "packages/proto/fixtures/v.json", "{}")
@@ -197,6 +198,9 @@ class SelectTests(unittest.TestCase):
 class LiteralPathTests(unittest.TestCase):
     """Paths are read from raw text, so string parsing can't lose them."""
 
+    # A walk to the repository root, so top-level names in the same file count.
+    ROOT = 'let root = manifest.join("../..");\n'
+
     def paths(self, text: str, file_dir="crates/x/src") -> set:
         return set(sc.literal_paths(text, file_dir, "crates/x", TOPS))
 
@@ -210,10 +214,10 @@ class LiteralPathTests(unittest.TestCase):
         self.assertIn("packages/p/f.json", self.paths(text))
 
     def test_a_format_template(self):
-        self.assertIn("packages/p", self.paths('format!("{}/packages/p/{name}.json", root)'))
+        self.assertIn("packages/p", self.paths(self.ROOT + 'format!("{}/packages/p/{name}.json", root)'))
 
     def test_joined_pieces(self):
-        self.assertIn("packages", self.paths('root.join("packages").join("p")'))
+        self.assertIn("packages", self.paths(self.ROOT + 'root.join("packages").join("p")'))
 
     def test_a_raw_string_with_backslashes(self):
         self.assertIn("packages/p/f.json", self.paths(r'read(r"..\..\packages\p\f.json")'))
@@ -234,9 +238,24 @@ class LiteralPathTests(unittest.TestCase):
 
     def test_a_root_file(self):
         found = sc.literal_paths(
-            'repo_root.join("package.json")', "crates/x/tests", "crates/x", {"package.json"}
+            'repo_root().join("package.json")', "crates/x/tests", "crates/x", {"package.json"}
         )
         self.assertEqual(found, {"package.json"})
+
+    def test_top_level_names_without_a_walk_to_the_root_are_a_temporary_project(self):
+        # `repo.join("package.json")` in a test's own repository, as in tammad's sec816_gap.
+        text = 'let repo = tempdir(); write(repo.join("package.json"), "{}"); repo.join("docs/epics");'
+        self.assertEqual(self.paths(text), set())
+
+    def test_each_walk_to_the_root_makes_top_level_names_count(self):
+        for walk in [
+            'manifest.join("../..");',
+            'manifest.join("..").join("..");',
+            'Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent();',
+            'source_scan::repo_root();',
+        ]:
+            with self.subTest(walk=walk):
+                self.assertIn("docs/epics", self.paths(walk + ' x.join("docs/epics");'))
 
     def test_paths_built_from_parent_calls_are_not_seen(self):
         # The documented limit: no string names the folder.
