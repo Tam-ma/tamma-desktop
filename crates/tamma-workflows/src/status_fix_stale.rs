@@ -1054,6 +1054,62 @@ mod tests {
     }
 
     #[test]
+    fn a_label_swap_refused_again_on_the_retry_is_flagged_for_good_after_two_passes() {
+        let f = fx(100);
+        let labels = || f.forge.pr(REPO, 894).unwrap().1;
+        let before = labels();
+        // Pass 1: the connector added the live label, then its removal of the stale one was
+        // refused (half done). Pass 2: refused again, now a plain refusal.
+        f.forge.fail_next_stale_edit(PortError {
+            reason: Some("CONNECTOR.UNCERTAIN".into()),
+            ..PortError::fatal("half done")
+        });
+        f.forge.fail_next_stale_edit(PortError {
+            reason: Some("CONNECTOR.REMOTE_ERROR".into()),
+            ..PortError::fatal("refused")
+        });
+        let (id, status) = run(&f, vec![live(), stale("pr-894-label", label_target())]);
+        assert_eq!(status, "completed");
+        let first = events(&f, &id, STALE_FLAGGED_EVENT);
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            (&first[0]["reason"], &first[0]["final"]),
+            (&json!("edit_uncertain"), &json!(false))
+        );
+
+        let wf = row(&f, &id);
+        assert!(matches!(
+            f.wfs.status_fix_stale(&wf).unwrap(),
+            Step::Done { .. }
+        ));
+        let flagged = events(&f, &id, STALE_FLAGGED_EVENT);
+        assert_eq!(flagged.len(), 2);
+        assert_eq!(
+            (&flagged[1]["reason"], &flagged[1]["final"]),
+            (&json!("edit_failed"), &json!(true))
+        );
+
+        // No third pass: the forge would now accept the edit, and it is never asked.
+        let wf = row(&f, &id);
+        assert!(matches!(
+            f.wfs.status_fix_stale(&wf).unwrap(),
+            Step::Done { .. }
+        ));
+        assert!(f.forge.stale_edits().is_empty());
+        assert_eq!(labels(), before);
+        assert_eq!(events(&f, &id, STALE_FLAGGED_EVENT).len(), 2);
+        assert!(events(&f, &id, STALE_UPDATED_EVENT).is_empty());
+        let items = row(&f, &id).outputs[STAGE_ID]["items"].clone();
+        let items = items.as_object().unwrap();
+        assert_eq!(items.len(), 1);
+        let item = items.values().next().unwrap();
+        assert_eq!(
+            (&item["outcome"], &item["reason"], &item["attempt"]),
+            (&json!("flagged"), &json!("edit_failed"), &json!(1))
+        );
+    }
+
+    #[test]
     fn forge_refusals_map_to_closed_reasons() {
         let refusal = |code: &str| PortError {
             reason: Some(code.into()),

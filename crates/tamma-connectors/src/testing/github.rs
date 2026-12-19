@@ -30,8 +30,8 @@ pub struct GhPr {
     pub edited_after_reads: Option<u32>,
     /// The login that opened it.
     pub author: String,
-    /// Taking this label off is refused (`422`) once.
-    pub label_removal_refused: Option<String>,
+    /// Taking this label off is refused (`422`) this many more times.
+    pub label_removal_refused: Option<(String, u32)>,
 }
 
 /// A fake check run (a GitHub Actions job when `actions`).
@@ -267,13 +267,19 @@ impl GitHub {
         }
     }
 
-    pub(super) fn refuse_label_removal(&mut self, repo: &str, number: u64, label: &str) {
+    pub(super) fn refuse_label_removal(
+        &mut self,
+        repo: &str,
+        number: u64,
+        label: &str,
+        times: u32,
+    ) {
         if let Some(p) = self
             .repos
             .get_mut(repo)
             .and_then(|r| r.prs.get_mut(&number))
         {
-            p.label_removal_refused = Some(label.to_owned());
+            p.label_removal_refused = Some((label.to_owned(), times));
         }
     }
 
@@ -684,12 +690,13 @@ pub(super) fn handle_rest(
             };
             let labels = match (r.prs.get_mut(&n), r.issues.get_mut(&n)) {
                 (Some(p), _) => {
-                    if m == "DELETE"
-                        && matches!(rest, [name] if p.label_removal_refused.as_deref()
-                            .is_some_and(|l| l.eq_ignore_ascii_case(&percent_decode(name))))
+                    if let (true, [name], Some((l, times))) =
+                        (m == "DELETE", rest, p.label_removal_refused.as_mut())
                     {
-                        p.label_removal_refused = None;
-                        return err_resp(422, "Validation Failed");
+                        if *times > 0 && l.eq_ignore_ascii_case(&percent_decode(name)) {
+                            *times -= 1;
+                            return err_resp(422, "Validation Failed");
+                        }
                     }
                     p.patches += 1;
                     &mut p.labels

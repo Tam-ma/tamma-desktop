@@ -974,10 +974,13 @@ impl Connectors {
                 let pr = read()?;
                 // The number alone is not enough: the live pull request must still be the
                 // one Tamma opened, on the same branches and by the bound account.
-                let by_account = pr
-                    .author
-                    .as_deref()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(&account.principal_login));
+                // The sign-in name as issues.rs reads it; a blank one matches no author.
+                let own = account.principal_login.trim();
+                let by_account = !own.is_empty()
+                    && pr
+                        .author
+                        .as_deref()
+                        .is_some_and(|a| a.trim().eq_ignore_ascii_case(own));
                 if !by_account || pr.head_ref != head || pr.base_ref != base {
                     return Err(not_own());
                 }

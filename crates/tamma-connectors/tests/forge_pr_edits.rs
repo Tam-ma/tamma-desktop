@@ -18,8 +18,22 @@ const FIXED: &str = "- [x] D15-26: done";
 /// A connector with a pull request it opened itself, whose description and labels are then
 /// set as the test needs.
 fn fx_with_own_pr(decision: Decision) -> (common::Fx, u64) {
+    fx_with_own_pr_as(decision, None)
+}
+
+/// [`fx_with_own_pr`], signed in as `login` (spelled as the provider gives it) when named.
+fn fx_with_own_pr_as(decision: Decision, login: Option<&str>) -> (common::Fx, u64) {
     let fx = common::Fx::with(decision);
-    fx.bind_github("gh", common::GH_TOKEN_A);
+    match login {
+        Some(login) => {
+            let token = format!("fake-gh-token-{}", "signin-0099");
+            fx.fake.add_token(&token, "199", login);
+            fx.bind_github("gh", &token);
+        }
+        None => {
+            fx.bind_github("gh", common::GH_TOKEN_A);
+        }
+    }
     fx.fake.gh_set_branch(REPO, "main", &"0".repeat(40));
     fx.fake.gh_set_branch(REPO, "fix", &"1".repeat(40));
     let pr = fx
@@ -316,6 +330,29 @@ fn a_pull_request_now_opened_by_someone_else_is_never_edited() {
     );
     assert_eq!(e.stable_code(), Some("FORGE.NOT_OWN_PR"));
     assert_eq!(fx.fake.gh_pr(REPO, number).unwrap().patches, 0);
+
+    // A sign-in name with spaces around it is still the author's login ...
+    let (fx, number) = fx_with_own_pr_as(Decision::Automated, Some(" alice\n"));
+    fx.fake.gh_replace_pr(REPO, number, "fix", "main", "alice");
+    fx.fake
+        .gh_set_pr_text(REPO, number, &format!("{LINE}\n"), &[]);
+    let out = fx
+        .svc
+        .workflow_pr_edit(json!({"repo": REPO, "number": number, "replace": {"from": LINE, "to": FIXED}, "confirmed": true}))
+        .unwrap();
+    assert_eq!(out["changed"], true);
+
+    // ... and a blank one matches no author, not even a blank one.
+    let (fx, number) = fx_with_own_pr_as(Decision::Automated, Some(" "));
+    fx.fake.gh_replace_pr(REPO, number, "fix", "main", "");
+    fx.fake
+        .gh_set_pr_text(REPO, number, &format!("{LINE}\n"), &[]);
+    let e = edit(
+        &fx,
+        json!({"repo": REPO, "number": number, "replace": {"from": LINE, "to": FIXED}, "confirmed": true}),
+    );
+    assert_eq!(e.stable_code(), Some("FORGE.NOT_OWN_PR"));
+    assert_eq!(fx.fake.gh_pr(REPO, number).unwrap().patches, 0);
 }
 
 #[test]
@@ -344,7 +381,7 @@ fn a_pull_request_with_the_same_number_on_other_branches_is_never_edited() {
 fn a_refused_label_removal_after_the_add_is_retried_and_converges() {
     let (fx, number) = fx_with_own_pr(Decision::Automated);
     fx.fake
-        .gh_refuse_label_removal(REPO, number, "status: in progress");
+        .gh_refuse_label_removal(REPO, number, "status: in progress", 1);
     let swap = |id: &str| {
         fx.svc.workflow_pr_labels(json!({"repo": REPO, "number": number, "remove": ["status: in progress"], "add": ["status: done"], "command_id": id}))
     };
@@ -365,9 +402,30 @@ fn a_refused_label_removal_after_the_add_is_retried_and_converges() {
 }
 
 #[test]
+fn a_label_removal_refused_again_on_the_retry_is_final() {
+    let (fx, number) = fx_with_own_pr(Decision::Automated);
+    fx.fake
+        .gh_refuse_label_removal(REPO, number, "status: in progress", 2);
+    let swap = |id: &str| {
+        fx.svc.workflow_pr_labels(json!({"repo": REPO, "number": number, "remove": ["status: in progress"], "add": ["status: done"], "command_id": id}))
+    };
+    // First pass: added, then the removal refused: half done, retried.
+    assert!(swap("swap-1").unwrap_err().is_uncertain());
+    // Second pass: the add is already there, nothing is written, and the removal is
+    // refused again: a plain refusal, so fix-stale flags it (`edit_failed`) for good.
+    let e = swap("swap-2").unwrap_err();
+    assert!(!e.is_uncertain());
+    assert_eq!(e.stable_code(), Some("CONNECTOR.REMOTE_ERROR"));
+    assert_eq!(
+        fx.fake.gh_pr(REPO, number).unwrap().labels,
+        ["status: in progress", "area: ui", "status: done"]
+    );
+}
+
+#[test]
 fn a_refused_second_label_removal_is_retried_and_converges() {
     let (fx, number) = fx_with_own_pr(Decision::Automated);
-    fx.fake.gh_refuse_label_removal(REPO, number, "area: ui");
+    fx.fake.gh_refuse_label_removal(REPO, number, "area: ui", 1);
     let remove = |id: &str| {
         fx.svc.workflow_pr_labels(json!({"repo": REPO, "number": number, "remove": ["status: in progress", "area: ui"], "command_id": id}))
     };
@@ -382,7 +440,7 @@ fn a_refused_second_label_removal_is_retried_and_converges() {
 #[test]
 fn a_refused_label_removal_with_nothing_changed_is_final() {
     let (fx, number) = fx_with_own_pr(Decision::Automated);
-    fx.fake.gh_refuse_label_removal(REPO, number, "area: ui");
+    fx.fake.gh_refuse_label_removal(REPO, number, "area: ui", 1);
     let e = fx
         .svc
         .workflow_pr_labels(json!({"repo": REPO, "number": number, "remove": ["area: ui"]}))

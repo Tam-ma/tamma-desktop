@@ -250,9 +250,11 @@ impl FakeProviders {
         self.lock().gh.replace_pr(repo, number, head, base, author);
     }
 
-    /// The next removal of `label` from pull request `number` is refused (`422`).
-    pub fn gh_refuse_label_removal(&self, repo: &str, number: u64, label: &str) {
-        self.lock().gh.refuse_label_removal(repo, number, label);
+    /// The next `times` removals of `label` from pull request `number` are refused (`422`).
+    pub fn gh_refuse_label_removal(&self, repo: &str, number: u64, label: &str, times: u32) {
+        self.lock()
+            .gh
+            .refuse_label_removal(repo, number, label, times);
     }
 
     /// A snapshot of one pull request.
