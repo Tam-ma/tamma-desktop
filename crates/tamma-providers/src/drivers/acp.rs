@@ -457,6 +457,17 @@ struct AcpTurn {
     streamed_usage: Option<TokenUsage>,
     prompt_reported: crate::driver::UsageReported,
     streamed_reported: crate::driver::UsageReported,
+    /// Per-model usage accumulated from model-tagged `session/prompt` responses.
+    prompt_model_usage: Vec<crate::driver::ModelTokenUsage>,
+    /// Latest per-model usage snapshot from model-tagged `usage_update` notifications.
+    streamed_model_usage:
+        std::collections::BTreeMap<String, (TokenUsage, crate::driver::UsageReported)>,
+    models: crate::driver::TurnModelTracker,
+    /// Authoritative model reported directly by this turn's `session/prompt` response.
+    prompt_model: Option<String>,
+    /// Latest active model advertised by `config_option_update`, persisted back to
+    /// `conn.session_models` so subsequent turns reusing the live session don't see a stale model.
+    last_config_model: Option<String>,
 }
 
 /// What a permission request's tool call is given: its raw input, plus every file the call
@@ -576,11 +587,28 @@ impl AcpTurn {
             }
             Some("usage_update") => {
                 let u = update.get("usage").unwrap_or(update);
+                let tagged_model = str_at(update, "model")
+                    .or_else(|| str_at(update, "modelId"))
+                    .or_else(|| str_at(u, "model"))
+                    .or_else(|| str_at(u, "modelId"));
+                if let Some(m) = tagged_model {
+                    self.models.observe(Some(m));
+                }
                 if has_token_counts(u) {
                     let usage = acp_usage(u);
+                    let rep = acp_usage_reported(u);
                     self.streamed_usage = Some(usage);
-                    self.streamed_reported = acp_usage_reported(u);
-                    exec.sink.on_event(TurnEvent::UsageUpdated(usage));
+                    self.streamed_reported = self.streamed_reported.union(rep);
+                    if let Some(m) = tagged_model {
+                        self.streamed_model_usage.insert(m.to_owned(), (usage, rep));
+                    }
+                    exec.sink.on_event(TurnEvent::UsageUpdated(self.usage()));
+                }
+            }
+            Some("config_option_update") => {
+                if let Some(m) = current_session_model(update) {
+                    self.last_config_model = Some(m.clone());
+                    self.models.observe(Some(&m));
                 }
             }
             _ => {}
@@ -589,7 +617,21 @@ impl AcpTurn {
 
     fn usage(&self) -> TokenUsage {
         if self.prompt_usage == TokenUsage::default() {
-            self.streamed_usage.unwrap_or_default()
+            let mut base = self.streamed_usage.unwrap_or_default();
+            if self.streamed_model_usage.len() > 1 {
+                let mut sum = TokenUsage::default();
+                for (u, _) in self.streamed_model_usage.values() {
+                    sum = add_usage(sum, *u);
+                }
+                base.input_tokens = base.input_tokens.max(sum.input_tokens);
+                base.output_tokens = base.output_tokens.max(sum.output_tokens);
+                base.cached_input_tokens = base.cached_input_tokens.max(sum.cached_input_tokens);
+                base.reasoning_tokens = base.reasoning_tokens.max(sum.reasoning_tokens);
+                base.cache_write_input_tokens = base
+                    .cache_write_input_tokens
+                    .max(sum.cache_write_input_tokens);
+            }
+            base
         } else {
             self.prompt_usage
         }
@@ -601,6 +643,24 @@ impl AcpTurn {
         } else {
             self.prompt_reported
         }
+    }
+
+    fn model_usage(&self) -> Vec<crate::driver::ModelTokenUsage> {
+        let mut out = if self.prompt_usage != TokenUsage::default() {
+            self.prompt_model_usage.clone()
+        } else {
+            self.streamed_model_usage
+                .iter()
+                .map(|(model, (usage, rep))| crate::driver::ModelTokenUsage {
+                    model: model.clone(),
+                    usage: *usage,
+                    reported: rep.any().then_some(*rep),
+                    reported_cost_micros: None,
+                })
+                .collect()
+        };
+        out.sort_by(|a, b| a.model.cmp(&b.model));
+        out
     }
 }
 
@@ -937,7 +997,7 @@ impl AcpDriver {
         req: &TurnRequest,
         cwd: &Path,
         exec: &TurnExecutionContext,
-    ) -> Result<(String, Option<String>), ProviderError> {
+    ) -> Result<(String, Option<String>, Option<String>), ProviderError> {
         let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
         validate_servers(&servers)?;
         let mcp = acp_mcp_servers(&servers);
@@ -962,9 +1022,9 @@ impl AcpDriver {
             .pointer("/agentCapabilities/loadSession")
             .and_then(Value::as_bool)
             == Some(true);
-        let (session_id, opened) = match resume {
+        let (session_id, opened, reused) = match resume {
             Some(id) if req.mcp_servers.is_empty() && conn.sessions.contains(id) => {
-                (id.to_owned(), Value::Null)
+                (id.to_owned(), Value::Null, true)
             }
             Some(id) if can_load => {
                 let v = call(
@@ -977,7 +1037,7 @@ impl AcpDriver {
                     matches!(f, Frame::Notification { method, params }
                         if method == "session/update" && str_at(params, "sessionId") == Some(id))
                 });
-                (id.to_owned(), v)
+                (id.to_owned(), v, false)
             }
             // Without `loadSession` the portable handoff carries the context.
             _ => {
@@ -993,18 +1053,24 @@ impl AcpDriver {
                             .uncertain()
                     })?
                     .to_owned();
-                (id, v)
+                (id, v, false)
             }
         };
         // A separate account's new process: its own log must say the sign-in came from the
         // account's file before anything is sent.
         Self::confirm_sign_in(conn)?;
         conn.sessions.insert(session_id.clone());
-        let mut effective_model = None;
+        let current = if reused {
+            conn.session_models.get(&session_id).cloned()
+        } else {
+            conn.session_models.remove(&session_id);
+            current_session_model(&opened)
+        };
+        let mut effective_model = current.clone();
+        let mut launched_model = model.map(str::to_owned);
         if let Some(model) = model {
-            let current = current_session_model(&opened);
             if current.as_deref() != Some(model) {
-                call(
+                let set_reply = call(
                     conn,
                     "session/set_model",
                     json!({"sessionId": session_id, "modelId": model}),
@@ -1016,6 +1082,10 @@ impl AcpDriver {
                         e
                     }
                 })?;
+                // Keep `launched_model` separate from provider-reported `effective_model`: an
+                // empty `session/set_model` ack never promotes the requested name to reported.
+                effective_model = current_session_model(&set_reply)
+                    .or_else(|| str_at(&set_reply, "modelId").map(str::to_owned));
             }
         } else if self.kind == DriverKind::Antigravity {
             // When no model was pinned (e.g. reviewer failover with an empty model slot), avoid
@@ -1024,18 +1094,23 @@ impl AcpDriver {
             // Best-effort so an explicit pin or an older agy build without `session/set_model`
             // is never broken.
             if let Some(lighter) = antigravity_default_lighter_tier(&opened, &ctx.instance.models) {
-                if call(
+                if let Ok(set_reply) = call(
                     conn,
                     "session/set_model",
                     json!({"sessionId": session_id, "modelId": lighter}),
-                )
-                .is_ok()
-                {
-                    effective_model = Some(lighter);
+                ) {
+                    launched_model = Some(lighter);
+                    effective_model = current_session_model(&set_reply)
+                        .or_else(|| str_at(&set_reply, "modelId").map(str::to_owned));
                 }
             }
         }
-        Ok((session_id, effective_model))
+        if let Some(m) = &effective_model {
+            conn.session_models.insert(session_id.clone(), m.clone());
+        } else {
+            conn.session_models.remove(&session_id);
+        }
+        Ok((session_id, effective_model, launched_model))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1130,9 +1205,13 @@ impl AcpDriver {
             if let Some(logged) = logged {
                 outcome.usage = logged.usage;
                 outcome.usage_reported = Some(logged.reported);
-                if logged.model.is_some() {
-                    outcome.model = logged.model;
-                }
+                let mut tracker = crate::driver::TurnModelTracker::default();
+                tracker.merge(outcome.model.as_deref(), &outcome.aux_models);
+                tracker.merge(logged.model.as_deref(), &logged.aux_models);
+                let (primary, aux) = tracker.finish();
+                outcome.model = primary;
+                outcome.aux_models = aux;
+                outcome.model_usage = logged.model_usage;
                 outcome.usage_from_session_log = true;
             }
             return;
@@ -1153,7 +1232,13 @@ impl AcpDriver {
         if let Some(logged) = crate::session_usage::kimi_turn_usage(&home, session_id, since_ms) {
             outcome.usage = logged.usage;
             outcome.usage_reported = Some(logged.reported);
-            outcome.model = logged.model;
+            let mut tracker = crate::driver::TurnModelTracker::default();
+            tracker.merge(outcome.model.as_deref(), &outcome.aux_models);
+            tracker.merge(logged.model.as_deref(), &logged.aux_models);
+            let (primary, aux) = tracker.finish();
+            outcome.model = primary;
+            outcome.aux_models = aux;
+            outcome.model_usage = logged.model_usage;
             outcome.usage_from_session_log = true;
         }
     }
@@ -1177,13 +1262,14 @@ impl AcpDriver {
                 true,
             );
         }
-        let (session_id, effective_model) = match self.open_session(conn, ctx, req, &cwd, exec) {
-            Ok(pair) => pair,
-            Err(e) => {
-                let reusable = conn.alive();
-                return (Err(e), reusable);
-            }
-        };
+        let (session_id, effective_model, launched_model) =
+            match self.open_session(conn, ctx, req, &cwd, exec) {
+                Ok(triple) => triple,
+                Err(e) => {
+                    let reusable = conn.alive();
+                    return (Err(e), reusable);
+                }
+            };
         exec.sink.on_event(TurnEvent::SessionStarted {
             native_thread_id: session_id.clone(),
         });
@@ -1225,6 +1311,62 @@ impl AcpDriver {
         let mut queued_steer: Vec<String> = Vec::new();
         let mut cancelled_at: Option<Instant> = None;
 
+        // Shared outcome builder used for BOTH completed turns and failed/cancelled turns so
+        // Antigravity/Kimi session-log deltas and per-model counts are always collected once.
+        let build_acp_outcome = |st: &AcpTurn| -> TurnOutcome {
+            // Current-turn prompt evidence beats session config updates, which beat the
+            // cached session model from an earlier turn.
+            let authoritative = st
+                .prompt_model
+                .as_deref()
+                .or(st.last_config_model.as_deref())
+                .or(effective_model.as_deref());
+            let mut tracker = crate::driver::TurnModelTracker::default();
+            tracker.observe(authoritative);
+            tracker.merge(st.models.primary.as_deref(), &st.models.aux);
+            let (model, aux_models) = tracker.finish();
+            let mut outcome = TurnOutcome {
+                output: st.output.clone(),
+                native_thread_id: Some(st.session_id.clone()),
+                usage: st.usage(),
+                reported_cost_micros: None,
+                reported_cost_is_incremental: false,
+                headers: Vec::new(),
+                usage_id: None,
+                model,
+                launched_model: launched_model.clone(),
+                aux_models,
+                model_usage: st.model_usage(),
+                usage_reported: st.reported().any().then(|| st.reported()),
+                usage_from_session_log: false,
+                single_request: false,
+                tool_activity: false,
+            };
+            if !st.reported().any() {
+                self.fill_from_session_log(
+                    ctx,
+                    &st.session_id,
+                    started_wall_ms,
+                    usage_baseline.as_ref(),
+                    &mut outcome,
+                );
+            }
+            outcome
+        };
+        let attach_acp_partial = |mut e: ProviderError, st: &AcpTurn| -> ProviderError {
+            if e.partial_outcome.is_some() {
+                return e;
+            }
+            let partial = build_acp_outcome(st);
+            if partial.usage.total() > 0
+                || partial.reported_cost_micros.is_some()
+                || !partial.model_usage.is_empty()
+            {
+                e = e.with_partial_outcome(partial);
+            }
+            e
+        };
+
         let result = loop {
             let now = Instant::now();
             if exec.cancel.is_cancelled() && cancelled_at.is_none() {
@@ -1234,13 +1376,16 @@ impl AcpDriver {
             if let Some(at) = cancelled_at {
                 if now.duration_since(at) >= self.limits.cancel_grace {
                     conn.kill();
-                    return (Err(cancelled()), false);
+                    return (Err(attach_acp_partial(cancelled(), &st)), false);
                 }
             }
             if exec.working_time(now, started) >= self.limits.turn_timeout {
                 conn.kill();
                 return (
-                    Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()),
+                    Err(attach_acp_partial(
+                        ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain(),
+                        &st,
+                    )),
                     false,
                 );
             }
@@ -1255,7 +1400,7 @@ impl AcpDriver {
                 Err(ReadErr::Closed) => {
                     let stderr = conn.kill_and_stderr();
                     if cancelled_at.is_some() {
-                        return (Err(cancelled()), false);
+                        return (Err(attach_acp_partial(cancelled(), &st)), false);
                     }
                     let limit = (self.kind == DriverKind::Antigravity)
                         .then(|| antigravity_errors::limit_error(&stderr, wall_now()))
@@ -1270,7 +1415,7 @@ impl AcpDriver {
                     if e.kind == ErrorKind::Unknown {
                         e.kind = ErrorKind::Unavailable;
                     }
-                    return (Err(e.uncertain()), false);
+                    return (Err(attach_acp_partial(e.uncertain(), &st)), false);
                 }
             };
             match frame {
@@ -1305,9 +1450,64 @@ impl AcpDriver {
                             exec.sink.on_event(TurnEvent::TextDelta { text });
                         }
                     }
+                    let resp_model = if let Some(m) = current_session_model(&v) {
+                        st.prompt_model = Some(m.clone());
+                        st.last_config_model = Some(m.clone());
+                        st.models.observe(Some(&m));
+                        Some(m)
+                    } else if let Some(m) = str_at(&v, "model")
+                        .or_else(|| str_at(&v, "modelId"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        st.prompt_model = Some(m.to_owned());
+                        st.models.observe(Some(m));
+                        Some(m.to_owned())
+                    } else {
+                        None
+                    };
                     if let Some(u) = v.get("usage").filter(|u| has_token_counts(u)) {
-                        st.prompt_usage = add_usage(st.prompt_usage, acp_usage(u));
-                        st.prompt_reported = st.prompt_reported.union(acp_usage_reported(u));
+                        let u_val = acp_usage(u);
+                        let u_rep = acp_usage_reported(u);
+                        st.prompt_usage = add_usage(st.prompt_usage, u_val);
+                        st.prompt_reported = st.prompt_reported.union(u_rep);
+                        let prompt_model = resp_model
+                            .as_deref()
+                            .or_else(|| str_at(u, "model"))
+                            .or_else(|| str_at(u, "modelId"));
+                        // Reconcile streamed per-model splits with the final `session/prompt`
+                        // aggregate: when multiple model-tagged `usage_update` snapshots match
+                        // (do not exceed) the aggregate, keep those per-model splits instead of
+                        // collapsing the whole aggregate onto `prompt_model` or double-counting.
+                        let streamed = std::mem::take(&mut st.streamed_model_usage);
+                        let streamed_sum = streamed
+                            .values()
+                            .fold(TokenUsage::default(), |acc, (su, _)| add_usage(acc, *su));
+                        let streamed_fits_aggregate = streamed_sum.total() > 0
+                            && streamed_sum.input_tokens <= u_val.input_tokens
+                            && streamed_sum.output_tokens <= u_val.output_tokens
+                            && streamed_sum.cached_input_tokens <= u_val.cached_input_tokens
+                            && streamed_sum.reasoning_tokens <= u_val.reasoning_tokens
+                            && streamed_sum.cache_write_input_tokens
+                                <= u_val.cache_write_input_tokens;
+                        if (streamed.len() > 1 || prompt_model.is_none()) && streamed_fits_aggregate
+                        {
+                            for (model, (su, srep)) in streamed {
+                                crate::driver::merge_model_usage(
+                                    &mut st.prompt_model_usage,
+                                    &model,
+                                    su,
+                                    srep.any().then_some(srep),
+                                );
+                            }
+                        } else if let Some(m) = prompt_model {
+                            crate::driver::merge_model_usage(
+                                &mut st.prompt_model_usage,
+                                m,
+                                u_val,
+                                u_rep.any().then_some(u_rep),
+                            );
+                        }
                     }
                     exec.sink.on_event(TurnEvent::UsageUpdated(st.usage()));
                     let stop = str_at(&v, "stopReason");
@@ -1407,31 +1607,24 @@ impl AcpDriver {
                 Frame::Response { .. } => {}
             }
         };
-        let outcome = result.map(|()| {
-            let mut outcome = TurnOutcome {
-                output: st.output.clone(),
-                native_thread_id: Some(st.session_id.clone()),
-                usage: st.usage(),
-                reported_cost_micros: None,
-                headers: Vec::new(),
-                usage_id: None,
-                model: effective_model,
-                usage_reported: Some(st.reported()),
-                usage_from_session_log: false,
-                single_request: false,
-                tool_activity: false,
-            };
-            if !st.reported().any() {
-                self.fill_from_session_log(
-                    ctx,
-                    &st.session_id,
-                    started_wall_ms,
-                    usage_baseline.as_ref(),
-                    &mut outcome,
-                );
-            }
-            outcome
-        });
+        let outcome = result
+            .map(|()| {
+                let mut outcome = build_acp_outcome(&st);
+                if outcome.usage_reported.is_none() {
+                    outcome.usage_reported = Some(st.reported());
+                }
+                if let Some(latest) = st
+                    .prompt_model
+                    .as_ref()
+                    .or(st.last_config_model.as_ref())
+                    .or(outcome.model.as_ref())
+                {
+                    conn.session_models
+                        .insert(st.session_id.clone(), latest.clone());
+                }
+                outcome
+            })
+            .map_err(|e| attach_acp_partial(e, &st));
         let reusable = conn.alive();
         (outcome, reusable)
     }
@@ -1702,7 +1895,10 @@ fn current_session_model(opened: &Value) -> Option<String> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .find(|opt| opt["category"] == "model" && opt["type"] == "select")
+        .find(|opt| {
+            (opt["category"] == "model" || opt["id"] == "model")
+                && opt.get("type").is_none_or(|t| t == "select")
+        })
         .and_then(|opt| opt.get("currentValue").and_then(Value::as_str))
         .map(str::trim)
         .filter(|s| !s.is_empty())

@@ -647,11 +647,15 @@ impl BrowserBroker {
         )?;
         // An external grant is scoped to one origin.
         self.check_grant_scope(thread_id, session_id, &doc.origin)?;
-        Ok(json!({
+        let mut out = json!({
             "url": strip_url_credentials(&doc.url),
             "origin": doc.origin,
             "ref_generation": self.session(thread_id, session_id)?.ref_generation,
-        }))
+        });
+        if let Some(loader_id) = doc.loader_id {
+            out["loader_id"] = json!(loader_id);
+        }
+        Ok(out)
     }
 
     fn check_grant_scope(&self, thread_id: &str, session_id: &str, origin: &str) -> Result<()> {
@@ -872,6 +876,51 @@ impl BrowserBroker {
         super::visual_audit::parse_page_audit(val)
     }
 
+    /// Returns the current top-level document's CDP `loader_id` (if available) after draining
+    /// pending backend events, without evaluating JavaScript in the page.
+    pub fn current_loader_id(&self, thread_id: &str, session_id: &str) -> Result<Option<String>> {
+        self.run(
+            thread_id,
+            session_id,
+            PreviewOp::Snapshot,
+            json!({}),
+            |b, s| Ok(b.document(&s.tab)?.loader_id),
+        )
+    }
+
+    /// Reads all `<link rel="...icon...">` `href` values declared in the current document (plus
+    /// any declarations observed when an icon response arrived or before `<link>` removal / `<base>`
+    /// mutation), tied to the current document's loader identity.
+    pub fn declared_icon_urls(
+        &self,
+        thread_id: &str,
+        session_id: &str,
+    ) -> Result<DeclaredIconsSnapshot> {
+        self.run(
+            thread_id,
+            session_id,
+            PreviewOp::Snapshot,
+            json!({}),
+            |b, s| {
+                if !s.backend.is_headless() {
+                    return Err(CuError::forbidden(
+                        codes::CONSENT_REQUIRED,
+                        "headless page evaluation is only permitted on headless browser sessions",
+                    ));
+                }
+                let mut snap = b.declared_icon_urls(&s.tab)?;
+                snap.urls = snap
+                    .urls
+                    .into_iter()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| strip_url_credentials(s.split('#').next().unwrap_or(&s)))
+                    .collect();
+                Ok(snap)
+            },
+        )
+    }
+
     /// Evaluates a read-only inspection expression inside a headless browser session.
     pub fn evaluate_headless_json(
         &self,
@@ -935,6 +984,14 @@ impl BrowserBroker {
                         {
                             row["url"] = json!(strip_url_credentials(url));
                         }
+                        if let Some(req_id) = e
+                            .request_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                        {
+                            row["request_id"] = json!(req_id);
+                        }
                         row
                     })
                     .collect();
@@ -975,13 +1032,41 @@ impl BrowserBroker {
                     .skip(filter.offset.unwrap_or(0))
                     .take(limit)
                     .map(|e| {
-                        json!({
+                        let mut row = json!({
                             "method": e.method,
                             "url": strip_url_credentials(&e.url),
                             "status": e.status,
                             "resource_type": e.resource_type,
                             "request_headers": redact_headers(&e.request_headers),
-                        })
+                        });
+                        if let Some(status_text) = e.status_text.as_deref() {
+                            row["status_text"] = json!(scrub_text(status_text));
+                        }
+                        if let Some(req_id) = e
+                            .request_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                        {
+                            row["request_id"] = json!(req_id);
+                        }
+                        if let Some(init) = e
+                            .initiator_type
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                        {
+                            row["initiator_type"] = json!(init);
+                        }
+                        if let Some(loader_id) = e
+                            .loader_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                        {
+                            row["loader_id"] = json!(loader_id);
+                        }
+                        row
                     })
                     .collect();
                 Ok(json!({"entries": entries}))

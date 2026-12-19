@@ -22,6 +22,7 @@ import {
   effectiveModel,
   environmentsOf,
   filterRecords,
+  fmtCost,
   fmtPct,
   fmtTokens,
   fmtUsd,
@@ -124,6 +125,175 @@ describe("aggregation", () => {
     expect(s.turns).toBe(2);
     expect(s.unpricedModels).toEqual(["mystery"]);
     expect(summarize([]).cacheHitRate).toBeNull();
+  });
+
+  it("keeps stored provider-reported costs under custom overrides and formats unknown/incomplete costs", () => {
+    // P1-2: custom rates on BOTH the primary model AND an unpriced helper must NEVER alter
+    // a turn covered by a provider-reported cost ($0.42 stays $0.42, never $0.43).
+    const customRates = sanitizeOverrides({
+      "claude-sonnet-4-5": { inputPerM: 99, outputPerM: 999 },
+      "custom-helper": { inputPerM: 100, outputPerM: 10_000 },
+    });
+    const reported = rec({
+      id: "rep-1",
+      turnId: "t1",
+      model: "claude-sonnet-4-5",
+      input: 0,
+      output: 10,
+      cacheRead: 0,
+      storedCostUsd: 0.3,
+      costSource: "provider_reported",
+      turnCostUsd: 0.42,
+      turnCostSource: "provider_reported",
+      turnSplitMismatch: true,
+    });
+    const helperUnpriced = rec({
+      id: "helper-u",
+      turnId: "t1",
+      model: "custom-helper",
+      input: 0,
+      output: 1000,
+      cacheRead: 0,
+      storedCostUsd: null,
+      costSource: "unpriced",
+      incompletePricing: true,
+      turnCostUsd: 0.42,
+      turnCostSource: "provider_reported",
+      turnSplitMismatch: true,
+    });
+    const sumReported = summarize([reported, helperUnpriced], customRates, prices);
+    expect(sumReported.turns).toBe(1);
+    expect(sumReported.cost.total).toBeCloseTo(0.42, 6);
+    expect(sumReported.cost.other).toBeCloseTo(0.42, 6);
+    expect(sumReported.cost.standard).toBe(0);
+    expect(sumReported.hasKnownCost).toBe(true);
+    expect(sumReported.incompletePricing).toBe(false);
+    expect(sumReported.splitMismatch).toBe(true);
+    const trendReported = trend([reported, helperUnpriced], "24h", NOW, customRates, prices);
+    expect(trendReported.find((p) => p.tokens > 0)!.cost).toBeCloseTo(0.42, 6);
+    expect(trendReported.reduce((acc, p) => acc + p.cost, 0)).toBeCloseTo(0.42, 6);
+    const rowsReported = modelBreakdown([reported, helperUnpriced], customRates, prices);
+    expect(rowsReported.find((r) => r.model === "claude-sonnet-4-5")?.cost).toBeCloseTo(0.3, 6);
+    expect(rowsReported.find((r) => r.model === "custom-helper")?.hasKnownCost).toBe(false);
+
+    // Unpriced entries in a non-reported turn are never suppressed from incompletePricing.
+    const unpricedOnly = rec({
+      id: "unk-1",
+      model: "mystery-new",
+      input: 100,
+      output: 50,
+      cacheRead: 0,
+      storedCostUsd: null,
+      costSource: "unpriced",
+      incompletePricing: true,
+    });
+    const sumUnpriced = summarize([unpricedOnly], {}, prices);
+    expect(sumUnpriced.hasKnownCost).toBe(false);
+    expect(sumUnpriced.incompletePricing).toBe(true);
+    expect(fmtCost(sumUnpriced.cost.total, { hasKnownCost: sumUnpriced.hasKnownCost, incompletePricing: sumUnpriced.incompletePricing })).toBe("unknown");
+
+    const singleReported = rec({
+      id: "rep-only",
+      turnId: "t-rep-only",
+      model: "claude-sonnet-4-5",
+      input: 0,
+      output: 10,
+      cacheRead: 0,
+      storedCostUsd: 0.3,
+      costSource: "provider_reported",
+    });
+    const sumMixed = summarize([singleReported, unpricedOnly], {}, prices);
+    expect(sumMixed.hasKnownCost).toBe(true);
+    expect(sumMixed.incompletePricing).toBe(true);
+    expect(fmtCost(sumMixed.cost.total, { hasKnownCost: sumMixed.hasKnownCost, incompletePricing: sumMixed.incompletePricing })).toBe("≥ $0.30, some unknown");
+  });
+
+  it("keeps stored daemon turn totals immutable under custom pricing and keeps no-token turns unknown", () => {
+    const customRates = sanitizeOverrides({
+      "claude-sonnet-4-5": { inputPerM: 100, outputPerM: 100_000 },
+      "custom-unpriced": { inputPerM: 10, outputPerM: 10 },
+    });
+    // P1-3a: stored $0.015 turn (model_priced) stays $0.015 under custom pricing (never $0.10).
+    const storedTurn = rec({
+      id: "stored-1",
+      turnId: "stored-1",
+      model: "claude-sonnet-4-5",
+      input: 0,
+      output: 1000,
+      cacheRead: 0,
+      storedCostUsd: 0.015,
+      costSource: "model_priced",
+      turnCostUsd: 0.015,
+      turnCostSource: "model_priced",
+    });
+    const sumStored = summarize([storedTurn], customRates, prices);
+    expect(sumStored.cost.total).toBeCloseTo(0.015, 6);
+    expect(trend([storedTurn], "24h", NOW, customRates, prices).reduce((a, p) => a + p.cost, 0)).toBeCloseTo(0.015, 6);
+    expect(modelBreakdown([storedTurn], customRates, prices)[0]!.cost).toBeCloseTo(0.015, 6);
+
+    // P1-3b: no-token turn stays "unknown" under custom pricing (never turns into $0.00).
+    const noTokens = rec({
+      id: "no-tok-1",
+      turnId: "no-tok-1",
+      model: "claude-sonnet-4-5",
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      storedCostUsd: null,
+      costSource: "unpriced",
+      incompletePricing: true,
+      turnCostUsd: null,
+      turnCostSource: "unpriced",
+      turnIncompletePricing: true,
+    });
+    const sumNoTok = summarize([noTokens], customRates, prices);
+    expect(sumNoTok.hasKnownCost).toBe(false);
+    expect(fmtCost(sumNoTok.cost.total, { hasKnownCost: sumNoTok.hasKnownCost, incompletePricing: sumNoTok.incompletePricing })).toBe("unknown");
+    const ptNoTok = trend([noTokens], "24h", NOW, customRates, prices).find((p) => p.hasKnownCost === false);
+    expect(ptNoTok).toBeDefined();
+    expect(modelBreakdown([noTokens], customRates, prices)[0]!.hasKnownCost).toBe(false);
+
+    // Custom pricing STILL applies when a turn has no stored cost AND has reported tokens.
+    const unpricedWithTokens = rec({
+      id: "unp-tok-1",
+      turnId: "unp-tok-1",
+      model: "custom-unpriced",
+      input: 0,
+      output: 1000,
+      cacheRead: 0,
+      cacheWrite: 0,
+      storedCostUsd: null,
+      costSource: "unpriced",
+      incompletePricing: true,
+      turnCostUsd: null,
+      turnCostSource: "unpriced",
+      turnIncompletePricing: true,
+    });
+    const sumCustom = summarize([unpricedWithTokens], customRates, prices);
+    expect(sumCustom.hasKnownCost).toBe(true);
+    expect(sumCustom.cost.total).toBeCloseTo(0.01, 6);
+
+    // P2-9: legacy Jev event carrying only `usage.cost_usd` (`reportedUsd: 0.42`) is protected
+    // from custom pricing overrides (stays $0.42, never overwritten to $0.01).
+    const legacyJev = rec({
+      id: "jev-legacy",
+      turnId: "jev-legacy",
+      provider: "TypeSafe",
+      account: "TypeSafe/Jev",
+      model: "unknown",
+      input: 1000,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      reportedUsd: 0.42,
+    });
+    const jevOverride = sanitizeOverrides({ unknown: { inputPerM: 10, outputPerM: 10 } });
+    const sumLegacyJev = summarize([legacyJev], jevOverride, prices);
+    expect(sumLegacyJev.cost.total).toBeCloseTo(0.42, 6);
+    expect(sumLegacyJev.cost.other).toBeCloseTo(0.42, 6);
+    expect(trend([legacyJev], "24h", NOW, jevOverride, prices).reduce((a, p) => a + p.cost, 0)).toBeCloseTo(0.42, 6);
+    expect(modelBreakdown([legacyJev], jevOverride, prices)[0]!.cost).toBeCloseTo(0.42, 6);
   });
 
   it("filters by range and environment", () => {

@@ -148,3 +148,99 @@ async fn thread_read_reply_matches_the_mobile_fixture() {
         "thread.read changed shape; if intended, rerun with TAMMA_BLESS_FIXTURES=1 and update the mobile decoders"
     );
 }
+
+#[tokio::test]
+async fn thread_read_reply_keeps_reported_and_requested_models_separate() {
+    use super::super::{ServerState, StoreExecutor};
+    use std::sync::{Arc, OnceLock};
+    use tamma_saqr::{CommandExecutor, Origin, RemoteCommand};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+    let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+    let mut state = ServerState::new(
+        store.clone(),
+        root.clone(),
+        tokio_util::sync::CancellationToken::new(),
+        std::time::Duration::from_secs(1),
+    );
+    let mut config = crate::DaemonConfig::new(root.clone()).providers;
+    let factory = tamma_providers::drivers::ScriptedFactory::new();
+    config.factory = factory.clone();
+    config.ambient = tamma_providers::AmbientEnv::Fixed(Vec::new());
+    config.env_secrets = Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default());
+    config.sign_in_keychain = Arc::new(tamma_providers::sign_ins::NoKeychainItems);
+    let hub = Arc::new(
+        tamma_providers::ProviderHub::open(
+            config,
+            tamma_providers::events::null_sink(),
+            state.agent_pids.clone(),
+        )
+        .unwrap(),
+    );
+    hub.register(
+        serde_json::from_value(json!({"instance_id":"fixture","driver":"claude","account_home":"isolated","models":["opus"]}))
+            .unwrap(),
+    )
+    .unwrap();
+    hub.set_roles(
+        serde_json::from_value(
+            json!({"roles":[{"role":"chat","entries":[{"instance_id":"fixture","model":"opus"}]}]}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut threads_config = tamma_threads::ThreadsConfig::for_state_root(&root);
+    threads_config.providers = Arc::new(tamma_threads::HubProviders::new(hub));
+    threads_config.auto_drive = false;
+    let threads =
+        Arc::new(tamma_threads::Threads::open(threads_config, tamma_threads::null_sink()).unwrap());
+    state.threads = Some(threads.clone());
+    let state = Arc::new(state);
+    let cell = Arc::new(OnceLock::new());
+    cell.set(Arc::downgrade(&state)).unwrap();
+    let executor = StoreExecutor(store, cell);
+
+    let thread_id = threads
+        .call(
+            "thread.create",
+            "desktop",
+            json!({"title":"Reported model"}),
+        )
+        .unwrap()["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    threads
+        .call(
+            "thread.send",
+            "desktop",
+            json!({"thread_id":thread_id, "text":"Check model"}),
+        )
+        .unwrap();
+    factory.account("fixture").next_turn(
+        serde_json::from_value(json!({
+            "output": "Done",
+            "model": "claude-sonnet-4-6",
+            "usage": {"input_tokens": 12, "output_tokens": 34}
+        }))
+        .unwrap(),
+    );
+    threads.drive(&thread_id).unwrap();
+
+    let reply = executor
+        .execute(&RemoteCommand {
+            device_id: "fixture-device".into(),
+            device_label: "Fixture phone".into(),
+            command_id: tamma_core::CommandId::generate().to_string(),
+            method: "thread.read".into(),
+            params: json!({"thread_id":thread_id}),
+            origin: Origin::Held,
+            generation: 1,
+        })
+        .unwrap();
+    let attempt = &reply["attempts"][0];
+    assert_eq!(attempt["model_id"], "claude-sonnet-4-6", "{reply}");
+    assert_eq!(attempt["requested_model"], "opus", "{reply}");
+    assert_eq!(reply["thread"]["model_id"], "claude-sonnet-4-6", "{reply}");
+}

@@ -136,6 +136,7 @@ pub(crate) fn handoff_context(service: &BrainService, ctx: &RunContext) -> Optio
 /// A stage's receipt on the wire: the fixed fields only (the questions are fingerprints by now).
 pub(crate) fn wire_receipt(r: &ReqReceipt) -> StepReceipt {
     StepReceipt {
+        filed_issue: None,
         status: match r.status {
             ReceiptStatus::Succeeded => WireStatus::Succeeded,
             ReceiptStatus::Failed => WireStatus::Failed,
@@ -262,6 +263,7 @@ pub(crate) fn decision(d: Decision) -> ReqDecision {
         Decision::Execute(step) => ReqDecision::Execute {
             stage_id: step.stage_id.clone(),
             step_seq: step.step_seq,
+            brain_role: Some(step.role.as_str().to_owned()),
         },
         Decision::AwaitHuman(a) => ReqDecision::Await(wait(&a)),
         Decision::Complete(s) => ReqDecision::Complete {
@@ -334,6 +336,7 @@ impl RequirementsBackend for BrainRequirements {
             decision: ReqDecision::Execute {
                 stage_id: started.directive.stage_id.clone(),
                 step_seq: started.directive.step_seq,
+                brain_role: Some(started.directive.role.as_str().to_owned()),
             },
             remote_run_id: Some(started.run_id),
         })

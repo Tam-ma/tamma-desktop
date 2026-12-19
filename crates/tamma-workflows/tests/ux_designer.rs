@@ -574,9 +574,13 @@ fn scripted_turn(output: String) -> TurnOutcome {
         native_thread_id: Some("native-non-claude".into()),
         usage: TokenUsage::default(),
         reported_cost_micros: None,
+        reported_cost_is_incremental: false,
         headers: Vec::new(),
         usage_id: None,
         model: Some("fixture-model".into()),
+        launched_model: None,
+        aux_models: Vec::new(),
+        model_usage: Vec::new(),
         usage_reported: None,
         usage_from_session_log: false,
         single_request: true,
@@ -628,6 +632,7 @@ fn hub_agent_runs_design_role_on_a_non_claude_account() {
     let agent = HubAgent::new(hub, turns);
     let request = AgentRequest {
         stage_id: None,
+        live_turn_id: None,
         approval_policy: Default::default(),
         cwd: None,
         review_authors: Vec::new(),

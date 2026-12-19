@@ -332,12 +332,20 @@ pub(crate) fn set_state(tx: &Transaction<'_>, row: &mut ThreadRow, to: &str) -> 
     .tag_opt("workflowId", row.root_workflow_id.as_deref())
     .emit(tx)?;
     if row.is_child() {
+        let agent = row
+            .options
+            .get("effective_role")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| tamma_providers::roles::recorded_role(Some(&row.role_id)));
         ev(
             "SUBTHREAD.STATUS.CHANGED",
             json!({
                 "subThreadId": row.thread_id,
                 "projectId": row.project_id,
-                "agent": row.role_id,
+                "agent": agent,
+                "persona": row.role_id,
                 "title": row.title,
                 "status": desktop_status(to),
                 "workState": to,
@@ -795,6 +803,8 @@ impl Threads {
             Some(b) if ws_mode == "worktree" => Some(b.to_owned()),
             _ => None,
         };
+        let effective_role = crate::delegation::effective_role_of(&resolved, &role);
+        let init_options = json!({"effective_role": effective_role}).to_string();
         let out = self.tx(|tx| {
             let receipt = match &p.command_id {
                 Some(cid) => Some((cid.clone(), receipt_lookup(tx, "thread.create", cid, &normalized)?)),
@@ -805,8 +815,8 @@ impl Threads {
             }
             let ts = now();
             tx.execute(
-                &format!("INSERT INTO threads ({THREAD_COLS}) VALUES (?1, NULL, ?1, NULL, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, '{{}}', ?7, ?11, ?8, ?12, NULL, NULL, NULL, 'idle', ?9, 0, 1, 0, 0, 0, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, ?10, ?10, NULL)"),
-                params![id, project, kind, role, title, task, ws_mode, repo, i64::from(autonomy), ts, ws_state, base_ref],
+                &format!("INSERT INTO threads ({THREAD_COLS}) VALUES (?1, NULL, ?1, NULL, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, ?13, ?7, ?11, ?8, ?12, NULL, NULL, NULL, 'idle', ?9, 0, 1, 0, 0, 0, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, ?10, ?10, NULL)"),
+                params![id, project, kind, role, title, task, ws_mode, repo, i64::from(autonomy), ts, ws_state, base_ref, init_options],
             )?;
             ev(
                 "THREAD.CREATE.COMMITTED",
@@ -815,7 +825,8 @@ impl Threads {
                     "rootThreadId": id,
                     "projectId": project,
                     "kind": kind,
-                    "role": role,
+                    "role": effective_role,
+                    "persona": role,
                     "title": title,
                     "workspaceMode": ws_mode,
                     "autonomy": autonomy,
@@ -1912,10 +1923,12 @@ impl Threads {
                 [&row.thread_id],
                 |r| r.get(0),
             )?;
+            // Start each attempt with an empty `model_id` so a failed/suspended attempt with no
+            // provider evidence never inherits an earlier attempt's reported model.
             tx.execute(
                 "INSERT INTO thread_attempts (attempt_id, thread_id, ordinal, generation, message_id, state, provider_instance_id, model_id, started_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?7, ?8)",
-                params![attempt_id, row.thread_id, ordinal, row.generation, message_id, row.provider_instance_id, row.model_id, now()],
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, NULL, ?7)",
+                params![attempt_id, row.thread_id, ordinal, row.generation, message_id, row.provider_instance_id, now()],
             )?;
             tx.execute(
                 "UPDATE thread_messages SET state = 'active', attempt_id = ?2 WHERE message_id = ?1",
@@ -1941,6 +1954,64 @@ impl Threads {
                     [&row.thread_id],
                 )?;
             }
+            let routing_role = crate::delegation::routing_role_of(&resolved, &row.role_id);
+            let effective_role = crate::delegation::effective_role_of(&resolved, &row.role_id);
+            let prev_effective = row
+                .options
+                .get("effective_role")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if prev_effective.as_deref() != Some(effective_role.as_str()) {
+                if !row.options.is_object() {
+                    row.options = json!({});
+                }
+                if let Some(o) = row.options.as_object_mut() {
+                    o.insert("effective_role".into(), json!(effective_role));
+                }
+                tx.execute(
+                    "UPDATE threads SET options = ?2 WHERE thread_id = ?1",
+                    params![row.thread_id, row.options.to_string()],
+                )?;
+                if let Some(previous_role) = prev_effective {
+                    ev(
+                        "THREAD.ROLE.UPDATED",
+                        json!({
+                            "threadId": row.thread_id,
+                            "parentThreadId": row.parent_thread_id,
+                            "projectId": row.project_id,
+                            "persona": row.role_id,
+                            "previousRole": previous_role,
+                            "role": effective_role,
+                            "routingRole": routing_role,
+                        }),
+                    )
+                    .tag("threadId", &row.thread_id)
+                    .tag_opt("parentThreadId", row.parent_thread_id.as_deref())
+                    .tag("projectId", &row.project_id)
+                    .emit(tx)?;
+                    // When the child was already in `working`, `set_state(tx, &mut row, "working")`
+                    // below is a no-op; emit a status projection update immediately so live
+                    // sub-thread consumers don't keep showing the stale admission role while it runs.
+                    if row.is_child() && row.work_state == "working" {
+                        ev(
+                            "SUBTHREAD.STATUS.CHANGED",
+                            json!({
+                                "subThreadId": row.thread_id,
+                                "projectId": row.project_id,
+                                "agent": effective_role,
+                                "persona": row.role_id,
+                                "title": row.title,
+                                "status": desktop_status(&row.work_state),
+                                "workState": row.work_state,
+                            }),
+                        )
+                        .tag("threadId", &row.thread_id)
+                        .tag("projectId", &row.project_id)
+                        .emit(tx)?;
+                    }
+                }
+            }
             set_state(tx, &mut row, "working")?;
             ev(
                 "THREAD.ATTEMPT.STARTED",
@@ -1951,15 +2022,13 @@ impl Threads {
                     "generation": row.generation,
                     "steers": steers.len(),
                     "launch": "local",
+                    "role": effective_role,
+                    "persona": row.role_id,
                 }),
             )
             .tag("threadId", &row.thread_id)
             .tag("projectId", &row.project_id)
             .emit(tx)?;
-            let routing_role = resolved
-                .role(&row.role_id)
-                .and_then(|r| r["routing_role"].as_str().map(str::to_owned))
-                .unwrap_or_else(|| row.role_id.clone());
             let agent_token = if resolved.value["agents"]["messaging"]["enabled"] == true { Some(crate::messaging::AgentToken::mint(tx,&row,&attempt_id)?) } else { None };
             let execution=self.steer_execution(&row.thread_id,&attempt_id);
             // Where this one turn starts in the role's ranking: a person's live switch (used
@@ -2161,12 +2230,15 @@ impl Threads {
             None => clip(&r.output, 2000),
         };
         let previous = row.provider_instance_id.clone();
+        let reported_model = r.reported_model.clone().or_else(|| r.model.clone());
+        let requested_model = r.requested_model.clone();
         tx.execute(
-            "UPDATE thread_attempts SET state = 'completed', provider_instance_id = ?2, model_id = ?3, output = ?4, handoff = ?5, switched_from = ?6, tokens = ?7, finished_at = ?8 WHERE attempt_id = ?1",
+            "UPDATE thread_attempts SET state = 'completed', provider_instance_id = ?2, model_id = ?3, requested_model = ?4, output = ?5, handoff = ?6, switched_from = ?7, tokens = ?8, finished_at = ?9 WHERE attempt_id = ?1",
             params![
                 intent.attempt_id,
                 r.instance_id,
-                r.model,
+                reported_model,
+                requested_model,
                 output,
                 r.handoff.as_ref().map(Value::to_string),
                 previous.as_ref().filter(|p| r.instance_id.as_ref() != Some(*p)),
@@ -2185,7 +2257,9 @@ impl Threads {
         row.last_error_code = None;
         if r.instance_id.is_some() {
             row.provider_instance_id = r.instance_id.clone();
-            row.model_id = r.model.clone();
+            if reported_model.is_some() || row.panel_id.is_none() {
+                row.model_id = reported_model.clone();
+            }
         }
         tx.execute(
             "UPDATE threads SET turns = ?2, tokens = ?3, summary = ?4, provider_instance_id = ?5, model_id = ?6, last_error = NULL, last_error_code = NULL, updated_at = ?7 WHERE thread_id = ?1",
@@ -2199,7 +2273,9 @@ impl Threads {
                 "attemptId": intent.attempt_id,
                 "ordinal": intent.ordinal,
                 "providerInstanceId": r.instance_id,
-                "model": r.model,
+                "model": reported_model,
+                "reportedModel": reported_model,
+                "requestedModel": requested_model,
                 "outputTokens": r.output_tokens,
                 "failoverAttempts": r.attempts.len(),
                 "launch": "local",
@@ -2223,7 +2299,8 @@ impl Threads {
                     row,
                     from,
                     to,
-                    r.model.as_deref(),
+                    reported_model.as_deref(),
+                    requested_model.as_deref(),
                     reason,
                     r.handoff.as_ref(),
                 )?;
@@ -2259,11 +2336,14 @@ impl Threads {
         row: &ThreadRow,
         from: &str,
         to: &str,
-        model: Option<&str>,
+        reported_model: Option<&str>,
+        requested_model: Option<&str>,
         reason: &str,
         handoff: Option<&Value>,
     ) -> Result<()> {
-        let family = model.map(|m| model_family(m, None));
+        let family = reported_model
+            .or(requested_model)
+            .map(|m| model_family(m, None));
         ev(
             "THREAD.PROVIDER.SWITCHED",
             json!({
@@ -2271,7 +2351,9 @@ impl Threads {
                 "parentThreadId": row.parent_thread_id,
                 "from": from,
                 "to": to,
-                "model": model,
+                "model": reported_model,
+                "reportedModel": reported_model,
+                "requestedModel": requested_model,
                 "reason": reason,
                 "handoffStrategy": handoff.and_then(|h| h["strategy"].as_str()),
                 "coveredRuns": handoff.and_then(|h| h["covered_runs"].as_array()).map(Vec::len),
@@ -2836,7 +2918,7 @@ pub(crate) fn thread_detail(c: &Connection, id: &str) -> Result<Value> {
         "thread": row.view(),
         "children": kids.iter().map(|k| json!({"thread_id": k.thread_id, "role_id": k.role_id, "work_state": k.work_state})).collect::<Vec<_>>(),
         "messages": q("SELECT message_id, thread_id, ordinal, mode, state, generation, attempt_id, created_at, sender_kind, sender_thread_id, sender_attempt_id, hop,(SELECT title FROM threads WHERE thread_id=sender_thread_id) AS sender_thread_title FROM thread_messages WHERE thread_id = ?1 ORDER BY ordinal")?,
-        "attempts": q("SELECT attempt_id, ordinal, generation, state, provider_instance_id, model_id, switched_from, handoff, tokens, started_at, finished_at FROM thread_attempts WHERE thread_id = ?1 ORDER BY ordinal")?,
+        "attempts": q("SELECT attempt_id, ordinal, generation, state, provider_instance_id, model_id, requested_model, switched_from, handoff, tokens, started_at, finished_at FROM thread_attempts WHERE thread_id = ?1 ORDER BY ordinal")?,
         "notices": q("SELECT notice_id, child_thread_id, kind, payload, created_at, consumed_at FROM child_notices WHERE parent_thread_id = ?1 ORDER BY notice_id")?,
         "context": q("SELECT entry_id, kind, source_thread_id, payload, created_at FROM thread_context WHERE thread_id = ?1 ORDER BY entry_id")?,
         "outputs": q("SELECT output_id, attempt_id, kind, payload, created_at FROM thread_outputs WHERE thread_id = ?1 ORDER BY output_id")?,

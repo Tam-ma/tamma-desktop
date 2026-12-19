@@ -19,9 +19,16 @@ missing_after = 842   # pull requests up to this number are never listed as Miss
 
 [snapshots]
 tag_prefix = "v"     # a snapshot per <prefix>X.Y.Z tag
+after_tag = "v0.1.65"    # tags up to this one (e.g. "v0.1.65") never need a snapshot
 budget = 40000       # characters in the newest snapshot's four lesson sections (about 10k
                      # tokens, read by every session); over it, `trail check` fails until a
                      # session compresses them. 0: no limit
+
+[hooks]
+digest_chars = 3000    # characters of recent & most-cited lessons injected at SessionStart; 0: off
+reminder_chars = 1000  # max characters for the SessionStart missing-event reminder; 0: off
+require_recall = true  # block file-changing tools until the session has run `trail recall`
+timeout = 5            # overall hook time budget in seconds
 
 [checks]
 default_secrets = true   # refuse tokens, keys, passwords and URLs with passwords

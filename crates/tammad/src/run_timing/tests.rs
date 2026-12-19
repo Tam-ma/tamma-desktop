@@ -2347,3 +2347,431 @@ fn a_requirements_write_sent_back_is_a_repair_with_its_code() {
     let delay = t.delays.iter().find(|d| d.kind == "repair").unwrap();
     assert_eq!(delay.cause, "requirements sent back: asked_items");
 }
+
+#[test]
+fn retries_join_by_live_turn_id_and_never_steal_the_next_steps_inputs() {
+    let ts = |ms_offset: i64| -> (i64, String) {
+        let base_ms = parse_ms("2026-12-06T10:00:00.000Z").unwrap();
+        let secs = ms_offset / 1000;
+        let rem = ms_offset % 1000;
+        (
+            base_ms + ms_offset,
+            format!("2026-12-06T10:00:{secs:02}.{rem:03}Z"),
+        )
+    };
+    let cost_ev = |seq,
+                   offset_ms: i64,
+                   dur_ms: i64,
+                   tid: &str,
+                   role: &str,
+                   stage: &str,
+                   ltid: Option<&str>| {
+        let (at_ms, recorded_at) = ts(offset_ms);
+        let mut p = json!({
+            "turn_id": tid,
+            "agent_id": "wf-x",
+            "run_id": "wf-x",
+            "role": role,
+            "stage": stage,
+            "step_id": format!("{stage}-{seq}"),
+            "at_ms": at_ms,
+            "duration_ms": dur_ms,
+            "account_id": "acct",
+            "provider": "claude",
+            "model": "claude-opus-4-6",
+            "model_source": "reported",
+            "tokens": {"input": 100, "output": 50},
+        });
+        if let Some(id) = ltid {
+            p["live_turn_id"] = json!(id);
+        }
+        let mut e = ev(seq, "COST.TURN.RECORDED", 0, p);
+        e.recorded_at = recorded_at;
+        e
+    };
+    let inp_ev = |seq, offset_ms: i64, role: &str, stage: &str, ltid: Option<&str>| {
+        let (_, recorded_at) = ts(offset_ms);
+        let mut p = json!({
+            "workflow_id": "wf-x",
+            "run_id": "cod-1",
+            "definition_id": "desktop-coding",
+            "stage_id": stage,
+            "role": role,
+            "turn_id": format!("cod-1-{stage}-{seq}"),
+            "status": "recorded",
+        });
+        if let Some(id) = ltid {
+            p["live_turn_id"] = json!(id);
+        }
+        let mut e = ev(seq, "WORKFLOW.INPUTS.RECORDED", 0, p);
+        e.recorded_at = recorded_at;
+        e
+    };
+
+    // 1. With `live_turn_id`: two design attempts share `"L-design"`, followed quickly by `red`
+    //    with `"L-red"` (within the 2000ms skew window). Both design attempts join `"L-design"`,
+    //    `red` joins `"L-red"`, and no false `contradicts_inputs` flag is raised.
+    let events_with_live = vec![
+        ev(1, "WORKFLOW.RUN.STARTED", 0, json!({"workflow_id": "wf-x"})),
+        inp_ev(2, 100, "architect", "design", Some("L-design")),
+        cost_ev(3, 200, 50, "d-1", "architect", "design", Some("L-design")),
+        cost_ev(4, 300, 50, "d-2", "architect", "design", Some("L-design")),
+        inp_ev(5, 400, "developer", "red", Some("L-red")),
+        cost_ev(6, 500, 50, "r-1", "developer", "red", Some("L-red")),
+        ev(
+            7,
+            "WORKFLOW.RUN.COMPLETED",
+            2,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+        ),
+    ];
+    let t = build("wf-x", &events_with_live).unwrap();
+    assert_eq!(t.turns.len(), 3, "{:#?}", t.turns);
+    assert_eq!(t.turns[0].inputs_role.as_deref(), Some("architect"));
+    assert_eq!(t.turns[0].role_flag, None);
+    assert_eq!(t.turns[1].inputs_role.as_deref(), Some("architect"));
+    assert_eq!(t.turns[1].role_flag, None);
+    assert_eq!(t.turns[2].inputs_role.as_deref(), Some("developer"));
+    assert_eq!(t.turns[2].role_flag, None);
+
+    // 2. Without `live_turn_id` (legacy records): two design attempts then red within 2000ms.
+    //    Design attempt 2 must NEVER steal red's later input event (`seq=5`), so red keeps its
+    //    own `developer` inputs and neither turn gets a false `contradicts_inputs`.
+    let events_legacy = vec![
+        ev(1, "WORKFLOW.RUN.STARTED", 0, json!({"workflow_id": "wf-x"})),
+        inp_ev(2, 100, "architect", "design", None),
+        cost_ev(3, 200, 50, "d-1", "architect", "design", None),
+        cost_ev(4, 300, 50, "d-2", "architect", "design", None),
+        inp_ev(5, 400, "developer", "red", None),
+        cost_ev(6, 500, 50, "r-1", "developer", "red", None),
+        ev(
+            7,
+            "WORKFLOW.RUN.COMPLETED",
+            2,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+        ),
+    ];
+    let t = build("wf-x", &events_legacy).unwrap();
+    assert_eq!(t.turns.len(), 3, "{:#?}", t.turns);
+    assert_eq!(t.turns[0].inputs_role.as_deref(), Some("architect"));
+    assert_eq!(t.turns[0].role_flag, None);
+    assert_eq!(
+        t.turns[1].inputs_role, None,
+        "must not steal red's later inputs"
+    );
+    assert_eq!(t.turns[1].role_flag, None);
+    assert_eq!(t.turns[2].inputs_role.as_deref(), Some("developer"));
+    assert_eq!(t.turns[2].role_flag, None);
+}
+
+#[test]
+fn session_metadata_joins_by_live_turn_id_with_legacy_fallback_and_no_retry_double_count() {
+    let base_ms = parse_ms("2026-12-06T10:00:00.000Z").unwrap();
+    let cost_ev = |seq, offset_ms: i64, dur_ms: Option<i64>, tid: &str, ltid: Option<&str>| {
+        let mut p = json!({
+            "turn_id": tid,
+            "agent_id": "wf-s",
+            "run_id": "wf-s",
+            "role": "architect",
+            "at_ms": base_ms + offset_ms,
+            "account_id": "acct",
+            "provider": "claude",
+            "model": "claude-opus-4-6",
+            "model_source": "reported",
+            "tokens": {"input": 100, "output": 50},
+        });
+        if let Some(d) = dur_ms {
+            p["duration_ms"] = json!(d);
+        }
+        if let Some(id) = ltid {
+            p["live_turn_id"] = json!(id);
+        }
+        ev(seq, "COST.TURN.RECORDED", (offset_ms / 1000) as u32, p)
+    };
+
+    // 1. Live turn with two retry attempts (attempt-1, attempt-2) sharing `live_turn_id="live-1"`,
+    //    session events keyed by `"live-1"` with 4500ms duration, plus a legacy turn keyed by
+    //    `turn_id="legacy-1"` with 2000ms duration.
+    let events = vec![
+        ev(1, "WORKFLOW.RUN.STARTED", 0, json!({"workflow_id": "wf-s"})),
+        ev(
+            2,
+            "ACT.SESSION.STARTED",
+            1,
+            json!({
+                "turnId": "live-1",
+                "cli": {"kind": "program", "name": "claude", "version": "2.1.0", "path": "/bin/claude"}
+            }),
+        ),
+        cost_ev(3, 3_000, None, "attempt-1", Some("live-1")),
+        cost_ev(4, 5_500, None, "attempt-2", Some("live-1")),
+        ev(
+            5,
+            "ACT.SESSION.ENDED",
+            6,
+            json!({"turnId": "live-1", "durationMs": 4_500}),
+        ),
+        // Legacy turn with no `live_turn_id`: falls back to `turn_id="legacy-1"`.
+        ev(
+            6,
+            "ACT.SESSION.STARTED",
+            7,
+            json!({
+                "turnId": "legacy-1",
+                "cli": {"kind": "program", "name": "codex", "version": "1.0.0", "path": "/bin/codex"}
+            }),
+        ),
+        cost_ev(7, 9_000, None, "legacy-1", None),
+        ev(
+            8,
+            "ACT.SESSION.ENDED",
+            9,
+            json!({"turnId": "legacy-1", "durationMs": 2_000}),
+        ),
+        ev(
+            9,
+            "WORKFLOW.RUN.COMPLETED",
+            10,
+            json!({"workflow_id": "wf-s", "status": "completed"}),
+        ),
+    ];
+    let t = build("wf-s", &events).unwrap();
+    assert_eq!(t.turns.len(), 3, "{:#?}", t.turns);
+
+    // Both retries find the CLI via `live_turn_id="live-1"`.
+    let a1 = t.turns.iter().find(|x| x.turn_id == "attempt-1").unwrap();
+    let a2 = t.turns.iter().find(|x| x.turn_id == "attempt-2").unwrap();
+    assert_eq!(
+        a1.cli.as_ref().and_then(|c| c.name.as_deref()),
+        Some("claude")
+    );
+    assert_eq!(
+        a2.cli.as_ref().and_then(|c| c.name.as_deref()),
+        Some("claude")
+    );
+    // Whole-session duration (4500ms) is counted ONCE across retries, never doubled to 9000ms.
+    assert_eq!(a1.ms + a2.ms, 4_500, "a1={}, a2={}", a1.ms, a2.ms);
+
+    // Legacy turn falls back to `turn_id` for both CLI and duration.
+    let legacy = t.turns.iter().find(|x| x.turn_id == "legacy-1").unwrap();
+    assert_eq!(
+        legacy.cli.as_ref().and_then(|c| c.name.as_deref()),
+        Some("codex")
+    );
+    assert_eq!(legacy.ms, 2_000);
+
+    // 2. When retry 1 has explicit `duration_ms=1500` and retry 2 omits it under the same 4500ms
+    //    session, retry 2 receives only the 3000ms remainder (total still 4500ms).
+    let events_partial = vec![
+        ev(1, "WORKFLOW.RUN.STARTED", 0, json!({"workflow_id": "wf-s"})),
+        ev(
+            2,
+            "ACT.SESSION.STARTED",
+            1,
+            json!({"turnId": "live-2", "cli": {"kind": "program", "name": "claude"}}),
+        ),
+        cost_ev(3, 2_500, Some(1_500), "attempt-a", Some("live-2")),
+        cost_ev(4, 5_500, None, "attempt-b", Some("live-2")),
+        ev(
+            5,
+            "ACT.SESSION.ENDED",
+            6,
+            json!({"turnId": "live-2", "durationMs": 4_500}),
+        ),
+        ev(
+            6,
+            "WORKFLOW.RUN.COMPLETED",
+            7,
+            json!({"workflow_id": "wf-s", "status": "completed"}),
+        ),
+    ];
+    let t2 = build("wf-s", &events_partial).unwrap();
+    let aa = t2.turns.iter().find(|x| x.turn_id == "attempt-a").unwrap();
+    let ab = t2.turns.iter().find(|x| x.turn_id == "attempt-b").unwrap();
+    assert_eq!(aa.ms, 1_500);
+    assert_eq!(ab.ms, 3_000);
+    assert_eq!(aa.ms + ab.ms, 4_500);
+}
+
+#[test]
+fn retry_switching_cli_joins_sessions_per_attempt_and_bounds_inferred_intervals() {
+    let base_ms = parse_ms("2026-12-06T10:00:00.000Z").unwrap();
+    let cost_ev =
+        |seq: u64, at_ms_offset: i64, turn_id: &str, live_turn_id: &str, provider: &str| {
+            ev(
+                seq,
+                "COST.TURN.RECORDED",
+                (at_ms_offset / 1_000) as u32,
+                json!({
+                    "turn_id": turn_id,
+                    "live_turn_id": live_turn_id,
+                    "run_id": "wf-retry-cli",
+                    "agent_id": "wf-retry-cli:implement",
+                    "role": "developer",
+                    "provider": provider,
+                    "model": "claude-sonnet-4-6",
+                    "model_source": "reported",
+                    "at_ms": base_ms + at_ms_offset,
+                    "tokens": {"input": 100, "output": 20},
+                    "equivalent_cost_micros": 100,
+                    "cost_basis": "list_price",
+                    "stage_id": "implement",
+                }),
+            )
+        };
+    // Workflow starts at t=10s. A 5s live turn retries from Claude (11s–13s, 2s) to Codex
+    // (13s–16s, 3s), with one shared ACT.SESSION.ENDED(durationMs=5000) and no explicit
+    // per-attempt `duration_ms`.
+    let events = vec![
+        ev(
+            1,
+            "WORKFLOW.RUN.STARTED",
+            10,
+            json!({"workflow_id": "wf-retry-cli"}),
+        ),
+        ev(
+            2,
+            "ACT.SESSION.STARTED",
+            11,
+            json!({"turnId": "live-cc", "cli": {"kind": "program", "name": "claude"}}),
+        ),
+        cost_ev(3, 13_000, "att-claude", "live-cc", "claude"),
+        ev(
+            4,
+            "ACT.SESSION.STARTED",
+            13,
+            json!({"turnId": "live-cc", "cli": {"kind": "program", "name": "codex"}}),
+        ),
+        cost_ev(5, 16_000, "att-codex", "live-cc", "codex"),
+        ev(
+            6,
+            "ACT.SESSION.ENDED",
+            16,
+            json!({"turnId": "live-cc", "durationMs": 5_000}),
+        ),
+        ev(
+            7,
+            "WORKFLOW.RUN.COMPLETED",
+            17,
+            json!({"workflow_id": "wf-retry-cli", "status": "completed"}),
+        ),
+    ];
+    let t = build("wf-retry-cli", &events).unwrap();
+    assert_eq!(t.turns.len(), 2, "{:#?}", t.turns);
+    let first = t.turns.iter().find(|x| x.turn_id == "att-claude").unwrap();
+    let second = t.turns.iter().find(|x| x.turn_id == "att-codex").unwrap();
+    assert_eq!(
+        first.cli.as_ref().and_then(|c| c.name.as_deref()),
+        Some("claude")
+    );
+    assert_eq!(
+        second.cli.as_ref().and_then(|c| c.name.as_deref()),
+        Some("codex")
+    );
+    assert_eq!(
+        first.ms, 2_000,
+        "bounded by session start, not 5000ms: {first:#?}"
+    );
+    assert_eq!(
+        second.ms, 3_000,
+        "gets remaining 3000ms, not 0ms: {second:#?}"
+    );
+    assert_eq!(first.ms + second.ms, 5_000);
+    // Inferred start must never precede workflow start (t=10s -> base_ms + 10_000).
+    assert!(
+        first.started_at_ms >= base_ms + 10_000,
+        "first turn must start at/after workflow start: {first:#?}"
+    );
+}
+
+#[test]
+fn unmatched_earlier_attempt_does_not_steal_later_cli_and_cost_reflects_reported_and_incomplete() {
+    let base_ms = parse_ms("2026-12-06T10:00:00.000Z").unwrap();
+    // Attempt 1 (Claude) has NO preceding ACT.SESSION.STARTED, while attempt 2 (Codex) starts
+    // later under the same `live_turn_id`. Attempt 1 MUST stay `cli = None`, never stealing Codex.
+    // Attempt 1 carries provider-reported $0.42 (wins over equivalent_cost_usd $0.005150).
+    // Attempt 2 has incomplete_pricing note.
+    let events = vec![
+        ev(
+            1,
+            "WORKFLOW.RUN.STARTED",
+            0,
+            json!({"workflow_id": "wf-no-steal"}),
+        ),
+        ev(
+            2,
+            "COST.TURN.RECORDED",
+            2,
+            json!({
+                "turn_id": "att-1",
+                "live_turn_id": "live-x",
+                "run_id": "wf-no-steal",
+                "agent_id": "wf-no-steal:implement",
+                "role": "developer",
+                "provider": "claude",
+                "model": "claude-sonnet-4-5",
+                "model_source": "reported",
+                "at_ms": base_ms + 2_000,
+                "duration_ms": 1_000,
+                "tokens": {"input": 0, "output": 10},
+                "equivalent_cost_usd": "0.005150",
+                "provider_reported_cost_usd": "0.420000",
+                "cost_basis": "list_price",
+                "costSource": "provider_reported",
+                "stage_id": "implement",
+            }),
+        ),
+        ev(
+            3,
+            "ACT.SESSION.STARTED",
+            3,
+            json!({"turnId": "live-x", "cli": {"kind": "program", "name": "codex"}}),
+        ),
+        ev(
+            4,
+            "COST.TURN.RECORDED",
+            5,
+            json!({
+                "turn_id": "att-2",
+                "live_turn_id": "live-x",
+                "run_id": "wf-no-steal",
+                "agent_id": "wf-no-steal:implement",
+                "role": "developer",
+                "provider": "codex",
+                "model": "claude-sonnet-4-5",
+                "model_source": "reported",
+                "at_ms": base_ms + 5_000,
+                "duration_ms": 2_000,
+                "tokens": {"input": 0, "output": 1010},
+                "equivalent_cost_usd": "0.000150",
+                "cost_basis": "estimated",
+                "costSource": "model_priced",
+                "cost_notes": ["price_unknown", "incomplete_pricing"],
+                "stage_id": "implement",
+            }),
+        ),
+        ev(
+            5,
+            "WORKFLOW.RUN.COMPLETED",
+            6,
+            json!({"workflow_id": "wf-no-steal", "status": "completed"}),
+        ),
+    ];
+    let t = build("wf-no-steal", &events).unwrap();
+    let a1 = t.turns.iter().find(|x| x.turn_id == "att-1").unwrap();
+    let a2 = t.turns.iter().find(|x| x.turn_id == "att-2").unwrap();
+    assert_eq!(a1.cli, None, "must not steal later Codex CLI: {a1:#?}");
+    assert_eq!(a1.cost_usd.as_deref(), Some("0.420000"));
+    assert!(!a1.incomplete_pricing);
+    assert_eq!(
+        a2.cli.as_ref().and_then(|c| c.name.as_deref()),
+        Some("codex")
+    );
+    assert!(a2.incomplete_pricing);
+    assert_eq!(a2.cost_basis.as_deref(), Some("estimated"));
+    assert!(
+        t.notes.iter().any(|n| n.code == "incomplete_pricing"),
+        "{:#?}",
+        t.notes
+    );
+}

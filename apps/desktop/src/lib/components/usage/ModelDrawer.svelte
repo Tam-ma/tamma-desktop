@@ -8,7 +8,7 @@
   import { plainText } from "../../text-entry";
   import { Dialog } from "bits-ui";
   import { usage } from "../../stores/usage.svelte";
-  import { fmtPct, fmtTokens, fmtUsd, recordsForModel, resolvePrice, trend, type ModelRow, type UsageRange, type UsageRecord } from "../../usage/model";
+  import { fmtPct, fmtTokens, fmtUsd, modelTrend, recordsForModel, resolvePrice, type ModelRow, type UsageRange, type UsageRecord } from "../../usage/model";
   import Icon from "../primitives/Icon.svelte";
   import TrendChart from "./TrendChart.svelte";
 
@@ -20,7 +20,7 @@
     onClose,
   }: { row: ModelRow | null; records: UsageRecord[]; range: UsageRange; now: number; onClose: () => void } = $props();
 
-  const points = $derived(row ? trend(recordsForModel(records, row.model, usage.overrides), range, now, usage.overrides) : []);
+  const points = $derived(row ? modelTrend(recordsForModel(records, row.model, usage.overrides), range, now, usage.overrides) : []);
   const current = $derived(row ? resolvePrice(row.model, usage.overrides) : null);
 
   let input = $state("");

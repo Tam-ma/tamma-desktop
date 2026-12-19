@@ -1511,6 +1511,12 @@ impl BrainService {
                 .as_ref()
                 .map(|_| crate::protocol::PROTOCOL_VERSION_V2.to_owned()),
             run_context: context,
+            capabilities: None,
+            follow_up_of: None,
+        };
+        let req = StartRunRequest {
+            capabilities: crate::protocol::capabilities_for(req.protocol_version.as_deref()),
+            ..req
         };
         crate::client::validate_start(&req)?;
         let cancel = self.shutdown.child_token();

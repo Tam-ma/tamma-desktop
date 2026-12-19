@@ -5378,6 +5378,14 @@
       "file": "crates/tamma-threads/src/db.rs",
       "function": "open",
       "kind": "durable_state",
+      "site": "tx.execute_batch("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-threads/src/db.rs",
+      "function": "open",
+      "kind": "durable_state",
       "site": "tx.execute_batch(\""
     },
     {
@@ -5768,10 +5776,12 @@
       "site": "tx.execute("
     },
     {
-      "count": 4,
+      "count": 5,
       "events": [
+        "SUBTHREAD.STATUS.CHANGED",
         "THREAD.ATTEMPT.STARTED",
-        "THREAD.MESSAGE.DELIVERED"
+        "THREAD.MESSAGE.DELIVERED",
+        "THREAD.ROLE.UPDATED"
       ],
       "file": "crates/tamma-threads/src/tree.rs",
       "function": "begin_attempt",
@@ -5781,8 +5791,10 @@
     {
       "count": 1,
       "events": [
+        "SUBTHREAD.STATUS.CHANGED",
         "THREAD.ATTEMPT.STARTED",
-        "THREAD.MESSAGE.DELIVERED"
+        "THREAD.MESSAGE.DELIVERED",
+        "THREAD.ROLE.UPDATED"
       ],
       "file": "crates/tamma-threads/src/tree.rs",
       "function": "begin_attempt",
@@ -6438,7 +6450,8 @@
     {
       "count": 1,
       "events": [
-        "DEVRUN.RUN.ANSWERED"
+        "DEVRUN.RUN.ANSWERED",
+        "REVIEW.LOOP.RESOLVED"
       ],
       "file": "crates/tamma-workflows/src/devruns/driver.rs",
       "function": "devruns_answer",
@@ -7911,12 +7924,28 @@
       "site": "tx.execute("
     },
     {
-      "count": 1,
+      "count": 2,
       "events": [
         "POLICY.CUSTOM_LEVELS.DROPPED"
       ],
       "file": "crates/tamma-workflows/src/policy.rs",
       "function": "drop_custom_levels",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "POLICY.ACTION_OVERRIDE.CHANGED",
+        "POLICY.OVERRIDE.ACK_REQUIRED",
+        "POLICY.OVERRIDE.BELOW_MIN_LEVEL",
+        "POLICY.OVERRIDE.LOCKED",
+        "POLICY.OVERRIDE.NOT_ALLOWED",
+        "POLICY.OVERRIDE.OUT_OF_RANGE",
+        "POLICY.OVERRIDE.UNKNOWN_ACTION"
+      ],
+      "file": "crates/tamma-workflows/src/policy.rs",
+      "function": "governance_action_override_set",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -8580,6 +8609,14 @@
       "function": "probe_loopback_ready",
       "kind": "network",
       "site": "TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/visual_verify.rs",
+      "function": "start_preview_command_with_probe",
+      "kind": "network",
+      "site": "std::net::TcpListener::bind(\"127.0.0.1:0\")"
     },
     {
       "count": 1,
