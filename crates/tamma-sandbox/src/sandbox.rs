@@ -209,6 +209,10 @@ impl Sandbox {
         if policy.network().local_server && reach == LocalServerReach::Unsupported {
             return Err(Unavailable::PolicyNotExpressible);
         }
+        // Write roots narrow what the command may write; a backend that would drop them refuses.
+        if policy.write_roots().is_some() && !self.backend.write_roots() {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
         let nonce = nonce()?;
         let write_canary = self.dir.join(format!("write-{nonce}"));
         // The checks prove nothing unless, from out here, the canary is readable and the

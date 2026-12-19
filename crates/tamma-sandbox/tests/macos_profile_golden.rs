@@ -156,3 +156,50 @@ fn local_server_profile_without_write_roots_is_unchanged() {
         &normalized(&profile, &f.root, &policy),
     );
 }
+
+/// With write roots the profile reads the run folder but writes only the roots and the scratch
+/// folder; everything else in it is as without them.
+#[test]
+fn write_roots_profile_writes_only_roots_and_scratch() {
+    let f = fixture();
+    let out = f.root.join("bench-out");
+    std::fs::create_dir_all(&out).unwrap();
+    let plain = builder(&f).build().unwrap();
+    let policy = builder(&f).write_roots(vec![out.clone()]).build().unwrap();
+    let profile = tamma_sandbox::macos::render(&policy, Path::new(PROBE)).unwrap();
+    let q = |p: &Path| format!("(subpath \"{}\")", p.display());
+
+    let rw: Vec<&str> = profile
+        .lines()
+        .filter(|l| l.starts_with("(allow file-read* file-write*"))
+        .collect();
+    assert_eq!(
+        rw,
+        vec![format!(
+            "(allow file-read* file-write* {} {})",
+            q(&out),
+            q(&f.tmp)
+        )]
+    );
+    assert!(profile.contains(&format!("(allow file-read* {})\n", q(&f.run))));
+    // No other rule writes anywhere but the device files.
+    for line in profile.lines().filter(|l| l.contains("file-write")) {
+        assert!(
+            line.starts_with("(allow file-read* file-write* ")
+                || line
+                    .starts_with("(allow file-read* file-write-data file-ioctl (literal \"/dev/")
+                || line.starts_with("(deny file-write*"),
+            "{line}"
+        );
+    }
+    // The run's `.git` stays denied. Every other line is in the plain profile, but for three:
+    // the lookups of the folders above the writable ones, the run folder read only, and the
+    // writable folders. (The folders above this root are already looked up for the run.)
+    assert!(profile.contains(&format!("(deny file-write* {})", q(&f.run.join(".git")))));
+    let plain = tamma_sandbox::macos::render(&plain, Path::new(PROBE)).unwrap();
+    let differ: Vec<_> = profile
+        .lines()
+        .filter(|l| !plain.lines().any(|p| p == *l))
+        .collect();
+    assert_eq!(differ.len(), 3, "{differ:#?}");
+}
