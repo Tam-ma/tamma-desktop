@@ -2436,7 +2436,7 @@ impl TurnExecutionContext {
     }
 
     /// Live read policy and scope root from the attached handler (used by `tool_allowlist::decide`
-    /// to classify once and reuse under one shared 100 ms deadline).
+    /// to classify once and reuse under one shared 100 ms rules target).
     pub fn allowlist_read_policy(
         &self,
         req: &ApprovalRequest,

@@ -7409,22 +7409,6 @@
     },
     {
       "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "update_outbox_decision_ms",
-      "kind": "durable_state",
-      "site": "tx.execute("
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "upsert_held_tool_decision",
-      "kind": "durable_state",
-      "site": ".execute(params!["
-    },
-    {
-      "count": 1,
       "events": [
         "SUBTHREAD.STATUS.CHANGED",
         "WORKFLOW.RUN.WAITING"
@@ -7692,6 +7676,54 @@
       "function": "thread_send_tool",
       "kind": "durable_state",
       "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/held_record.rs",
+      "function": "append",
+      "kind": "fs_write",
+      "site": "let mut f = std::fs::OpenOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/held_record.rs",
+      "function": "probe",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/held_record.rs",
+      "function": "rewrite_journal",
+      "kind": "fs_write",
+      "site": "let mut f = std::fs::File::create(&tmp)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/held_record.rs",
+      "function": "rewrite_journal",
+      "kind": "fs_write",
+      "site": "std::fs::rename(&tmp, &self.journal_path)"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/held_record.rs",
+      "function": "upsert_held_tool_decision",
+      "kind": "durable_state",
+      "site": ".execute(rusqlite::params!["
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/held_record.rs",
+      "function": "written",
+      "kind": "fs_write",
+      "site": "} else if let Err(e) = std::fs::File::create(&self.journal_path) {"
     },
     {
       "count": 1,

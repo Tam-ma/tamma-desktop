@@ -565,7 +565,13 @@ Memory answers only an ask the rules escalated for being above the dial (or a re
 
 The key holds the action's level, each part's level, and the working folder relative to the run's folder, so an action whose level rises, or `npm test` run in `sub/`, no longer matches an entry made before.
 
-Every automated answer's `DECISION.AUDIT.MADE` carries `delayMs`, the time from the request reaching the gate to the decision. A per-turn read-only summary carries its slowest `delayMs`. An answer over the 100 ms budget also carries `delayReason: "slow_auto_approval"`. A person's answer carries neither field.
+Every automated answer's `DECISION.AUDIT.MADE` carries `delayMs`, the time from the request reaching the gate to the decision. A per-turn read-only summary carries its slowest `delayMs`. An answer over the 10 ms budget (`AUTO_APPROVAL_BUDGET_MS`) also carries `delayReason: "slow_auto_approval"`. A person's answer carries neither field.
+
+A held tool call (one outside the step's allowlist) records its rules decision time as `decisionMs` on its `DECISION.AUDIT.MADE`; an automated answer's `delayMs` is the same value. The rules have a 100 ms target, measured from gate entry. It is a measurement, never a switch: a decision over it keeps its outcome, its audit carries `overTarget: true`, and a `DECISION.TARGET.MISSED` WARN event (`step`, `toolCall`, `actionKey`, `outcome`, `decisionMs`, `targetMs`) is written with it.
+
+A held call the rules allow (under the dial, remembered, or a managed rule) is answered before its record is written. The record is appended to a journal under the workflows folder before the answer, with no fsync, and a writer commits `DECISION.AUDIT.MADE` after it. On the next start, any journaled record that was not committed is rebuilt from the journal, with its decider and reason. Only a machine crash or power loss before that commit can lose the record; the call itself was allowed. A refusal and a question for the person are written durably before they are returned.
+
+When that writer gets a storage error, Tamma stops approving held calls by itself: later calls are refused (`Refused: Tamma cannot save its approval records…`), without asking the person about each one. The Orchestrator's chat gets one `ORC.MESSAGE.APPENDED` note (`kind: "approvals.storage_failed"`) per run. Storage has recovered at the writer's next successful commit: a retry of the failed record, or a probe write when none is waiting, every 250 ms. Automatic approvals then resume, and each noted run gets `kind: "approvals.storage_recovered"`.
 
 The shape and the request id stay in the table. They never go into the events. A tool call that
 a remembered entry answered still records its `DECISION.AUDIT.MADE`, with reason code

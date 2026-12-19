@@ -280,7 +280,8 @@ fn held_tool_call_rules_decision_p99_is_under_100ms() {
         .unwrap();
     let row = start_running_workflow(&h, &wf);
 
-    const N: usize = 100;
+    // 100 allows and 100 refusals, so each p99 is a percentile and not the single worst sample.
+    const N: usize = 200;
     let mut latencies_ms = Vec::with_capacity(N);
     for i in 0..N {
         let call = if i % 2 == 0 {
@@ -317,8 +318,9 @@ fn held_tool_call_rules_decision_p99_is_under_100ms() {
             .authorize_held_tool_call(Some(&row), &call, || false)
             .unwrap();
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        latencies_ms.push(elapsed_ms);
         if i % 2 == 0 {
+            // An allow answers when the rules decide: its wall time has no write in it.
+            latencies_ms.push(elapsed_ms);
             assert!(matches!(
                 res,
                 HeldToolDecision::Allow {
@@ -337,19 +339,19 @@ fn held_tool_call_rules_decision_p99_is_under_100ms() {
         }
     }
 
-    latencies_ms.sort_by(|a, b| a.total_cmp(b));
-    let p99_idx = ((N as f64 * 0.99).ceil() as usize)
-        .saturating_sub(1)
-        .min(N - 1);
-    let p99 = latencies_ms[p99_idx];
-    // On Windows CI, PRAGMA synchronous = FULL NTFS FlushFileBuffers under parallel nextest load
-    // takes ~30-60 ms p50 and up to ~250 ms p99 per SQLite commit; keep strict 100 ms on Unix.
-    let budget_ms: f64 = if cfg!(windows) { 500.0 } else { 100.0 };
-    let budget_u64: u64 = if cfg!(windows) { 500 } else { 100 };
+    // The 100 ms is the rules decision's own target, on every OS: an allow waits on no disk,
+    // and `decisionMs` (allow or refusal) is the rules' time, never a commit's.
+    let p99_of = |mut v: Vec<f64>| {
+        v.sort_by(|a, b| a.total_cmp(b));
+        let i = ((v.len() as f64 * 0.99).ceil() as usize)
+            .saturating_sub(1)
+            .min(v.len() - 1);
+        (v[i], v[v.len() - 1])
+    };
+    let (p99, max) = p99_of(latencies_ms);
     assert!(
-        p99 < budget_ms,
-        "rules decision p99 exceeded {budget_ms:.0} ms budget: p99={p99:.2} ms (max={:.2} ms)",
-        latencies_ms[N - 1]
+        p99 < 100.0,
+        "allow wall-time p99 exceeded 100 ms: p99={p99:.2} ms (max={max:.2} ms)"
     );
 
     wf.flush();
@@ -359,113 +361,275 @@ fn held_tool_call_rules_decision_p99_is_under_100ms() {
         .filter(|e| e["outsideAllowlist"] == true)
         .collect();
     assert_eq!(audits.len(), N);
-    for a in &audits {
-        let recorded_ms = a["decisionMs"].as_u64().expect("decisionMs recorded");
-        assert!(
-            recorded_ms < budget_u64,
-            "recorded decisionMs={recorded_ms} >= {budget_u64}"
-        );
+    let recorded: Vec<f64> = audits
+        .iter()
+        .map(|a| a["decisionMs"].as_u64().expect("decisionMs recorded") as f64)
+        .collect();
+    let (p99, max) = p99_of(recorded);
+    assert!(
+        p99 < 100.0,
+        "recorded rules decision p99 exceeded 100 ms: p99={p99:.0} ms (max={max:.0} ms)"
+    );
+}
+
+fn read_under_dial(key: &str) -> HeldToolCall<'_> {
+    let started = Instant::now();
+    HeldToolCall {
+        step: "plan",
+        tool_call: "Read",
+        action_key: "fs.read",
+        level: Some(0),
+        hard_refusal: None,
+        role_denied: None,
+        title: "Read file?",
+        card: None,
+        started_at: Some(started),
+        deadline: Some(started + std::time::Duration::from_millis(100)),
+        decision_key: Some(key),
     }
 }
 
-/// A held call the rules settle automatically under the 100 ms deadline waits for the disk
-/// ONCE. Under `PRAGMA synchronous = FULL` every durable commit is an fsync (`FlushFileBuffers`
-/// on Windows, tens of milliseconds on CI), and a second one, for the non-terminal
-/// `'provisional'` marker, pushed Windows decisions past the 100 ms deadline. Decisions that
-/// refuse stay durable (decided again durably after the not-durable attempt rolls back, with
-/// no audit row left behind), and the writer connection is back at FULL afterwards.
+/// Owner's rule: a known under-dial action is answered as soon as the rules decide. The clear
+/// allow makes NO durable commit (no fsync) on the caller's path; its record is committed once,
+/// afterwards, by the writer. A refusal is still committed before it is answered.
 #[test]
-fn held_tool_call_automated_deadline_decision_commits_durably_once() {
+fn held_tool_call_clear_allow_waits_on_no_disk_and_refusals_stay_durable() {
     let h = Harness::new();
     let wf = h.open();
     wf.governance_dial_set(json!({"value": 75}), "local:test")
         .unwrap();
     let row = start_running_workflow(&h, &wf);
-    // Counted, not timed: a generous deadline keeps this deterministic on any machine.
-    let generous = std::time::Duration::from_secs(30);
 
-    // 1) Automated (`tool:file_write` at 25 <= dial 75): one durable commit, durable `proceed`.
-    let key = "durable-once-auto".to_owned();
+    // 1) Clear allow: answered with no commit; recorded once after.
+    wf.pause_held_records_for_tests(true);
     let before = wf.durable_commits_for_tests();
-    let started = Instant::now();
+    let res = wf
+        .authorize_held_tool_call(Some(&row), &read_under_dial("clear-allow"), || false)
+        .unwrap();
+    assert!(
+        matches!(
+            res,
+            HeldToolDecision::Allow {
+                decider: "rules",
+                ..
+            }
+        ),
+        "{res:?}"
+    );
+    assert_eq!(
+        wf.durable_commits_for_tests() - before,
+        0,
+        "a clear allow must not wait on any durable commit"
+    );
+    // The answer stands for bounded recovery while its record is queued.
+    assert!(matches!(
+        wf.lookup_held_tool_decision("clear-allow").unwrap(),
+        Some(HeldToolDecision::Allow { .. })
+    ));
+    wf.pause_held_records_for_tests(false);
+    wf.flush();
+    assert_eq!(
+        wf.durable_commits_for_tests() - before,
+        1,
+        "the writer commits the record once"
+    );
+    let audits: Vec<_> = h
+        .events_of(DECISION_MADE_EVENT)
+        .into_iter()
+        .filter(|e| e["decisionKey"] == "clear-allow")
+        .collect();
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    assert_eq!(audits[0]["outcome"], "proceed");
+    assert!(audits[0]["delayMs"].is_u64(), "{:?}", audits[0]);
+
+    // 2) A hard refusal: committed (once) BEFORE it is answered.
+    let before = wf.durable_commits_for_tests();
     let res = wf
         .authorize_held_tool_call(
             Some(&row),
             &HeldToolCall {
-                step: "plan",
-                tool_call: "Edit",
-                action_key: "tool:file_write",
-                level: None,
-                hard_refusal: None,
-                role_denied: None,
-                title: "Edit file?",
-                card: None,
-                started_at: Some(started),
-                deadline: Some(started + generous),
-                decision_key: Some(&key),
-            },
-            || false,
-        )
-        .unwrap();
-    assert!(matches!(res, HeldToolDecision::Allow { .. }), "{res:?}");
-    assert_eq!(
-        wf.durable_commits_for_tests() - before,
-        1,
-        "an automated deadline-bounded decision must fsync exactly once"
-    );
-    assert_eq!(
-        wf.writer_synchronous_for_tests(),
-        2,
-        "writer must be back at FULL"
-    );
-    assert!(matches!(
-        wf.lookup_held_tool_decision(&key).unwrap(),
-        Some(HeldToolDecision::Allow { .. })
-    ));
-
-    // 2) Level above the dial with no inbox: the not-durable attempt rolls back and the
-    //    denial is committed durably, once, with exactly one (escalate) audit row.
-    let key = "durable-once-refuse".to_owned();
-    let before = wf.durable_commits_for_tests();
-    let started = Instant::now();
-    let res = wf
-        .authorize_held_tool_call(
-            None,
-            &HeldToolCall {
-                step: "plan",
-                tool_call: "Bash",
-                action_key: "shell.run.local",
-                level: Some(85),
-                hard_refusal: None,
-                role_denied: None,
-                title: "Run this project command?",
-                card: None,
-                started_at: Some(started),
-                deadline: Some(started + generous),
-                decision_key: Some(&key),
+                hard_refusal: Some("Refused: secret file"),
+                action_key: "fs.read.secrets",
+                level: Some(101),
+                ..read_under_dial("hard-refusal")
             },
             || false,
         )
         .unwrap();
     assert!(matches!(res, HeldToolDecision::Deny { .. }), "{res:?}");
-    assert_eq!(wf.durable_commits_for_tests() - before, 1);
     assert_eq!(
-        wf.writer_synchronous_for_tests(),
-        2,
-        "writer must be back at FULL"
+        wf.durable_commits_for_tests() - before,
+        1,
+        "a refusal is committed before it is answered"
     );
     assert!(matches!(
-        wf.lookup_held_tool_decision(&key).unwrap(),
+        wf.lookup_held_tool_decision("hard-refusal").unwrap(),
         Some(HeldToolDecision::Deny { .. })
     ));
+}
+
+/// A stop after the answer and before the writer committed the record loses nothing: at the
+/// next start the journaled request is queued again and its record rebuilt, with its decider
+/// and reason, once.
+#[test]
+fn held_tool_call_allow_cut_off_before_its_record_is_rebuilt_at_restart() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let row = start_running_workflow(&h, &wf);
+    wf.pause_held_records_for_tests(true);
+    let res = wf
+        .authorize_held_tool_call(Some(&row), &read_under_dial("cut-off"), || false)
+        .unwrap();
+    assert!(
+        matches!(
+            res,
+            HeldToolDecision::Allow {
+                decider: "rules",
+                ..
+            }
+        ),
+        "{res:?}"
+    );
+    // The stop: the writer never ran, nothing reached the store.
+    drop(wf);
+    assert!(
+        h.events_of(DECISION_MADE_EVENT)
+            .iter()
+            .all(|e| e["decisionKey"] != "cut-off"),
+        "the record was not written before the stop"
+    );
+
+    let wf = h.open();
     wf.flush();
     let audits: Vec<_> = h
         .events_of(DECISION_MADE_EVENT)
         .into_iter()
-        .filter(|e| e["outsideAllowlist"] == true && e["actionKey"] == "shell.run.local")
+        .filter(|e| e["decisionKey"] == "cut-off")
         .collect();
-    assert_eq!(audits.len(), 1, "{audits:?}");
-    assert_eq!(audits[0]["outcome"], "escalate");
+    assert_eq!(audits.len(), 1, "rebuilt once at restart: {audits:?}");
+    assert_eq!(audits[0]["outcome"], "proceed");
+    assert_eq!(audits[0]["decider"], "rules");
+    assert_eq!(audits[0]["actionKey"], "fs.read");
+    assert_eq!(audits[0]["step"], "plan");
+    assert_eq!(audits[0]["reasonCode"], "within_dial", "{:?}", audits[0]);
+    assert!(
+        audits[0]["reason"].as_str().is_some_and(|r| !r.is_empty()),
+        "the rebuilt record keeps its reason: {:?}",
+        audits[0]
+    );
+    assert!(matches!(
+        wf.lookup_held_tool_decision("cut-off").unwrap(),
+        Some(HeldToolDecision::Allow {
+            decider: "rules",
+            ..
+        })
+    ));
+
+    // A second restart rebuilds nothing more.
+    drop(wf);
+    let wf = h.open();
+    wf.flush();
+    assert_eq!(
+        h.events_of(DECISION_MADE_EVENT)
+            .iter()
+            .filter(|e| e["decisionKey"] == "cut-off")
+            .count(),
+        1
+    );
+}
+
+/// A storage error (a failing write, not a slow one) stops automatic approvals: later held calls
+/// fail closed without asking the person about each one, the run's thread is told once, and a
+/// later successful write (the failed record tried again) resumes them, telling the thread.
+#[test]
+fn held_tool_call_storage_error_stops_automatic_approvals_until_a_write_succeeds() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let row = start_running_workflow(&h, &wf);
+    let notes = |kind: &str| {
+        h.events_of("ORC.MESSAGE.APPENDED")
+            .into_iter()
+            .filter(|e| e["kind"] == kind)
+            .count()
+    };
+
+    wf.fail_held_records_for_tests(true);
+    // The allow the rules already gave stands; its record's write fails afterwards.
+    let res = wf
+        .authorize_held_tool_call(Some(&row), &read_under_dial("before-failure"), || false)
+        .unwrap();
+    assert!(matches!(res, HeldToolDecision::Allow { .. }), "{res:?}");
+    let until = Instant::now() + std::time::Duration::from_secs(5);
+    while !wf.held_storage_trouble_for_tests() {
+        assert!(
+            Instant::now() < until,
+            "the failed write never put the store in trouble"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    // Later calls fail closed: denied, no task for the person, the thread told once.
+    for key in ["refused-1", "refused-2", "refused-3"] {
+        let res = wf
+            .authorize_held_tool_call(Some(&row), &read_under_dial(key), || false)
+            .unwrap();
+        match res {
+            HeldToolDecision::Deny {
+                decider: "rules",
+                reason,
+                ..
+            } => assert!(
+                reason.contains("cannot save its approval records"),
+                "{reason}"
+            ),
+            other => panic!("a storage error must fail closed: {other:?}"),
+        }
+    }
+    let inbox = wf
+        .task_inbox(json!({"workflow_id": row.workflow_id}))
+        .unwrap();
+    assert!(
+        inbox["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["action_key"] != "fs.read"),
+        "the person is never asked about each call: {inbox}"
+    );
+    wf.flush();
+    assert_eq!(notes("approvals.storage_failed"), 1, "told once");
+
+    // Recovery: the failed record's next try succeeds.
+    wf.fail_held_records_for_tests(false);
+    let until = Instant::now() + std::time::Duration::from_secs(5);
+    while wf.held_storage_trouble_for_tests() {
+        assert!(
+            Instant::now() < until,
+            "a successful write never ended the trouble"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let res = wf
+        .authorize_held_tool_call(Some(&row), &read_under_dial("after-recovery"), || false)
+        .unwrap();
+    assert!(matches!(res, HeldToolDecision::Allow { .. }), "{res:?}");
+    wf.flush();
+    assert_eq!(notes("approvals.storage_recovered"), 1);
+    assert_eq!(notes("approvals.storage_failed"), 1);
+    let kept: Vec<_> = h
+        .events_of(DECISION_MADE_EVENT)
+        .into_iter()
+        .filter(|e| e["decisionKey"] == "before-failure" || e["decisionKey"] == "after-recovery")
+        .collect();
+    assert_eq!(
+        kept.len(),
+        2,
+        "the failed record is written once it can be: {kept:?}"
+    );
 }
 
 struct EscalatingHeldHandler {
@@ -1063,33 +1227,45 @@ fn held_tool_call_worker_win_waits_past_2s_and_automated_approval_respects_timeo
     }
 }
 
+/// The 100 ms is a measured target for the rules decision, never a switch (owner's rule: "after
+/// you know it's an action under the threshold it should never be delayed"). A decision past it
+/// is still the rules' own: an allow stays an allow, with or without an inbox, no person is
+/// asked, and a `DECISION.TARGET.MISSED` WARN records it. A hard refusal still wins.
 #[test]
-fn held_tool_call_expired_deadline_never_auto_approves() {
+fn held_tool_call_past_target_keeps_the_rules_outcome_and_warns() {
     let past_deadline = Instant::now() - std::time::Duration::from_millis(50);
+    let over_target = |key: &'static str| HeldToolCall {
+        step: "plan",
+        tool_call: "Read",
+        action_key: "fs.read",
+        level: Some(0), // under the dial: the rules allow it
+        hard_refusal: None,
+        role_denied: None,
+        title: "Read file?",
+        card: None,
+        started_at: Some(past_deadline - std::time::Duration::from_millis(100)),
+        deadline: Some(past_deadline),
+        decision_key: Some(key),
+    };
 
-    // 1) Expired deadline with NO workflow inbox -> denies fail-closed (never auto-approves).
+    // 1) Past the target with NO workflow inbox -> still allowed (never turned into a denial).
     {
         let h = Harness::new();
         let wf = h.open();
         wf.governance_dial_set(json!({"value": 75}), "local:test")
             .unwrap();
-        let call = HeldToolCall {
-            step: "plan",
-            tool_call: "Read",
-            action_key: "fs.read",
-            level: Some(0), // normally auto-approved!
-            hard_refusal: None,
-            role_denied: None,
-            title: "Read file?",
-            card: None,
-            started_at: Some(past_deadline - std::time::Duration::from_millis(100)),
-            deadline: Some(past_deadline),
-            decision_key: None,
-        };
-        let res = wf.authorize_held_tool_call(None, &call, || false).unwrap();
+        let res = wf
+            .authorize_held_tool_call(None, &over_target("over-target-standalone"), || false)
+            .unwrap();
         assert!(
-            matches!(res, HeldToolDecision::Deny { .. }),
-            "expired deadline with no inbox must deny instead of auto-approving: {res:?}"
+            matches!(
+                res,
+                HeldToolDecision::Allow {
+                    decider: "rules",
+                    ..
+                }
+            ),
+            "past the target, an allow stays an allow: {res:?}"
         );
         wf.flush();
         let audits: Vec<_> = h
@@ -1097,68 +1273,54 @@ fn held_tool_call_expired_deadline_never_auto_approves() {
             .into_iter()
             .filter(|e| e["outsideAllowlist"] == true)
             .collect();
-        assert_eq!(audits.len(), 1);
-        assert_eq!(audits[0]["outcome"], "escalate");
-        assert_eq!(audits[0]["deadlineExceeded"], true);
+        assert_eq!(audits.len(), 1, "{audits:?}");
+        assert_eq!(audits[0]["outcome"], "proceed");
+        assert_eq!(audits[0]["overTarget"], true);
+        let ms = audits[0]["decisionMs"].as_u64().unwrap();
+        assert!(ms >= 100, "decisionMs is the rules' own time: {ms}");
+        assert_eq!(audits[0]["delayMs"].as_u64(), Some(ms));
+        let slow = h.events_of("DECISION.TARGET.MISSED");
+        assert_eq!(slow.len(), 1, "{slow:?}");
+        assert_eq!(slow[0]["outcome"], "proceed");
+        assert_eq!(slow[0]["actionKey"], "fs.read");
+        assert_eq!(slow[0]["targetMs"].as_u64(), Some(100));
+        assert!(slow[0]["decisionMs"].as_u64().unwrap() >= 100);
     }
 
-    // 2) Expired deadline WITH workflow inbox -> escalates to person (opens task, never auto-approves).
+    // 2) Past the target WITH a workflow inbox -> still allowed, and the person is never asked.
     {
         let h = Harness::new();
-        let wf = Arc::new(h.open());
+        let wf = h.open();
         wf.governance_dial_set(json!({"value": 75}), "local:test")
             .unwrap();
         let row = start_running_workflow(&h, &wf);
-        let wf_w = Arc::clone(&wf);
-        let row_w = row.clone();
-        let worker = std::thread::spawn(move || {
-            let call = HeldToolCall {
-                step: "plan",
-                tool_call: "Read",
-                action_key: "fs.read",
-                level: Some(0), // normally auto-approved!
-                hard_refusal: None,
-                role_denied: None,
-                title: "Read file?",
-                card: None,
-                started_at: Some(past_deadline - std::time::Duration::from_millis(100)),
-                deadline: Some(past_deadline),
-                decision_key: None,
-            };
-            wf_w.authorize_held_tool_call(Some(&row_w), &call, || false)
-                .unwrap()
-        });
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        let task = loop {
-            let inbox = wf
-                .task_inbox(json!({"workflow_id": row.workflow_id}))
-                .unwrap();
-            if let Some(t) = inbox["tasks"]
+        let res = wf
+            .authorize_held_tool_call(Some(&row), &over_target("over-target-run"), || false)
+            .unwrap();
+        assert!(
+            matches!(
+                res,
+                HeldToolDecision::Allow {
+                    decider: "rules",
+                    ..
+                }
+            ),
+            "past the target, an allow never becomes an ask: {res:?}"
+        );
+        let inbox = wf
+            .task_inbox(json!({"workflow_id": row.workflow_id}))
+            .unwrap();
+        assert!(
+            inbox["tasks"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|t| t["action_key"] == "fs.read")
-            {
-                break t.clone();
-            }
-            assert!(
-                Instant::now() < deadline,
-                "expired-deadline escalation task never opened"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        };
-        respond(&wf, &task, "reject", json!({}));
-        let res = worker.join().unwrap();
-        assert!(matches!(
-            res,
-            HeldToolDecision::Deny {
-                decider: "user",
-                ..
-            }
-        ));
+                .all(|t| t["action_key"] != "fs.read"),
+            "no person is asked about an allow past its target: {inbox}"
+        );
     }
 
-    // 3) Hard refusal STILL wins even when the deadline is expired!
+    // 3) A hard refusal STILL wins past the target.
     {
         let h = Harness::new();
         let wf = h.open();
@@ -1187,7 +1349,7 @@ fn held_tool_call_expired_deadline_never_auto_approves() {
                 reason,
                 ..
             } => assert!(reason.contains("secret")),
-            other => panic!("hard refusal must still win after deadline expiry: {other:?}"),
+            other => panic!("hard refusal must still win past the target: {other:?}"),
         }
     }
 }
@@ -1487,13 +1649,11 @@ fn held_tool_call_worker_send_failure_recovers_durable_decision_in_bounded_time(
     }
 }
 
-/// R5-P1: A slow SQLite COMMIT (e.g. commit hook / fsync stall) past the 100 ms rules deadline
-/// MUST NEVER return an automatic `AllowOnce`, MUST record post-commit `decisionMs` and
-/// `deadlineExceeded: true`, MUST mark the indexed `held_tool_decisions` record `'expired'` so
-/// durable recovery never turns it into `Proceed`, and MUST bound the caller's wait when
-/// `approval_timeout` is short.
+/// Owner's rule: a known under-dial action is never delayed. A slow SQLite COMMIT (a commit hook
+/// or an fsync stall) is the record's writer's, after the answer: the allow returns at once, even
+/// with a short `approval_timeout`, and the record lands later with the rules' own time.
 #[test]
-fn held_tool_call_slow_commit_past_deadline_never_auto_approves_and_bounds_caller() {
+fn held_tool_call_slow_commit_never_delays_or_changes_an_automatic_allow() {
     struct DeadlineAutoHandler {
         wf: Arc<tamma_workflows::service::Workflows>,
         row: Option<WorkflowRow>,
@@ -1583,55 +1743,16 @@ fn held_tool_call_slow_commit_past_deadline_never_auto_approves_and_bounds_calle
         allowed_tools: vec![],
     };
 
-    // Case A: Phase 1 provisional commit stalls 225 ms with generous 5 s approval timeout.
-    // Must NEVER return AllowOnce; zero Proceed audit rows; decisionMs >= 225; deadlineExceeded=true.
-    {
+    // Case A: the store's next commit stalls 225 ms, with a generous 5 s approval timeout.
+    // Case B: it stalls 1,250 ms, with a 75 ms approval timeout and 50 ms grace.
+    for (stall_ms, timeout_ms) in [(225u64, 5_000u64), (1_250, 75)] {
         let h = Harness::new();
         let wf = Arc::new(h.open());
         wf.governance_dial_set(json!({"value": 75}), "local:test")
             .unwrap();
-        wf.push_commit_delay_for_tests(std::time::Duration::from_millis(225));
+        wf.push_commit_delay_for_tests(std::time::Duration::from_millis(stall_ms));
         let exec = tamma_providers::driver::TurnExecutionContext::default()
-            .with_approval_timeout(std::time::Duration::from_secs(5))
-            .with_approvals(Arc::new(DeadlineAutoHandler {
-                wf: Arc::clone(&wf),
-                row: None,
-            }));
-        let decision = exec.decide_outside_allowlist(&req, &violation);
-        assert!(
-            !decision.is_allow(),
-            "225 ms slow commit past 100 ms deadline MUST NOT auto-approve: {decision:?}"
-        );
-        wf.flush();
-        let audits: Vec<_> = h
-            .events_of(DECISION_MADE_EVENT)
-            .into_iter()
-            .filter(|e| e["outsideAllowlist"] == true)
-            .collect();
-        assert!(
-            audits.iter().all(|a| a["outcome"] != "proceed"),
-            "no Proceed row may be committed when Phase 1 commit crossed 100 ms: {audits:?}"
-        );
-        assert_eq!(audits.len(), 1, "{audits:?}");
-        assert_eq!(audits[0]["outcome"], "escalate");
-        assert_eq!(audits[0]["deadlineExceeded"], true);
-        let ms = audits[0]["decisionMs"].as_u64().unwrap();
-        assert!(
-            ms >= 200,
-            "post-commit decisionMs must reflect the 225 ms commit delay, got {ms}"
-        );
-    }
-
-    // Case B: Phase 1 provisional commit stalls 1,250 ms with 75 ms approval timeout + 50 ms grace.
-    // Caller must return Deny promptly (bounded, well under 1,250 ms) without blocking on writer.
-    {
-        let h = Harness::new();
-        let wf = Arc::new(h.open());
-        wf.governance_dial_set(json!({"value": 75}), "local:test")
-            .unwrap();
-        wf.push_commit_delay_for_tests(std::time::Duration::from_millis(1250));
-        let exec = tamma_providers::driver::TurnExecutionContext::default()
-            .with_approval_timeout(std::time::Duration::from_millis(75))
+            .with_approval_timeout(std::time::Duration::from_millis(timeout_ms))
             .with_worker_commit_grace(std::time::Duration::from_millis(50))
             .with_approvals(Arc::new(DeadlineAutoHandler {
                 wf: Arc::clone(&wf),
@@ -1641,34 +1762,12 @@ fn held_tool_call_slow_commit_past_deadline_never_auto_approves_and_bounds_calle
         let decision = exec.decide_outside_allowlist(&req, &violation);
         let wall = t0.elapsed();
         assert!(
-            !decision.is_allow(),
-            "1,250 ms stalled commit with 75 ms timeout MUST deny: {decision:?}"
+            decision.is_allow(),
+            "a {stall_ms} ms commit stall must never deny an automatic allow: {decision:?}"
         );
         assert!(
-            wall < std::time::Duration::from_millis(450),
-            "caller must return in bounded time, not wait 1,250 ms for stalled commit (took {wall:?})"
-        );
-    }
-
-    // Case C: Phase 1 fast (0 ms), Phase 2 finalization commit stalls 225 ms.
-    // Must STILL NEVER return AllowOnce; durable state must be marked expired (never Proceed).
-    {
-        let h = Harness::new();
-        let wf = Arc::new(h.open());
-        wf.governance_dial_set(json!({"value": 75}), "local:test")
-            .unwrap();
-        wf.push_commit_delay_for_tests(std::time::Duration::ZERO);
-        wf.push_commit_delay_for_tests(std::time::Duration::from_millis(225));
-        let exec = tamma_providers::driver::TurnExecutionContext::default()
-            .with_approval_timeout(std::time::Duration::from_secs(5))
-            .with_approvals(Arc::new(DeadlineAutoHandler {
-                wf: Arc::clone(&wf),
-                row: None,
-            }));
-        let decision = exec.decide_outside_allowlist(&req, &violation);
-        assert!(
-            !decision.is_allow(),
-            "225 ms slow Phase 2 commit past 100 ms deadline MUST NOT auto-approve: {decision:?}"
+            wall < std::time::Duration::from_millis(stall_ms),
+            "the allow must not wait for the {stall_ms} ms commit (took {wall:?})"
         );
         wf.flush();
         let audits: Vec<_> = h
@@ -1676,12 +1775,17 @@ fn held_tool_call_slow_commit_past_deadline_never_auto_approves_and_bounds_calle
             .into_iter()
             .filter(|e| e["outsideAllowlist"] == true)
             .collect();
-        let last = audits.last().expect("escalated audit event");
-        assert_eq!(last["outcome"], "escalate");
-        assert_eq!(last["deadlineExceeded"], true);
+        assert_eq!(
+            audits.len(),
+            1,
+            "the record lands after the answer: {audits:?}"
+        );
+        assert_eq!(audits[0]["outcome"], "proceed");
+        assert_eq!(audits[0]["decider"], "rules");
+        let ms = audits[0]["decisionMs"].as_u64().unwrap();
         assert!(
-            last["decisionMs"].as_u64().unwrap() >= 200,
-            "post-commit decisionMs must reflect Phase 2 commit stall: {last:?}"
+            ms < stall_ms,
+            "decisionMs is the rules' own time, not the commit's: {ms}"
         );
     }
 }
@@ -1796,9 +1900,9 @@ fn held_tool_call_bounded_recovery_never_blocks_on_writer_lock_or_turns_provisio
     );
 }
 
-/// R5-P2: When an automated decision rolls back / expires past 100 ms AFTER the caller already
-/// timed out, the forced escalation retry MUST check cancellation on entry and before publishing
-/// so ZERO late tasks or open bookmarks are created.
+/// A slow store never turns an automatic allow into a late escalation: the under-dial call is
+/// answered at once (before the caller's 80 ms timeout, however long the commit stalls), and
+/// ZERO tasks or open bookmarks are ever published for it.
 #[test]
 fn held_tool_call_rollback_escalation_does_not_publish_task_after_timeout() {
     struct InboxRollbackHandler {
@@ -1859,7 +1963,7 @@ fn held_tool_call_rollback_escalation_does_not_publish_task_after_timeout() {
     wf.governance_dial_set(json!({"value": 75}), "local:test")
         .unwrap();
     let row = start_running_workflow(&h, &wf);
-    // Delay Phase 1 commit 350 ms (> 100 ms rules deadline AND > 80 ms caller approval timeout).
+    // Stall the store's next commit 350 ms (> 100 ms target AND > 80 ms caller approval timeout).
     wf.push_commit_delay_for_tests(std::time::Duration::from_millis(350));
 
     let exec = tamma_providers::driver::TurnExecutionContext::default()
@@ -1884,8 +1988,8 @@ fn held_tool_call_rollback_escalation_does_not_publish_task_after_timeout() {
 
     let decision = exec.decide_outside_allowlist(&req, &violation);
     assert!(
-        !decision.is_allow(),
-        "timed-out rollback must return Deny: {decision:?}"
+        decision.is_allow(),
+        "an under-dial call is answered before any commit stall: {decision:?}"
     );
     // Wait until the background worker finishes after the 350 ms commit delay, then verify ZERO
     // escalation tasks or action bookmarks were published behind the timed-out caller.
@@ -1902,7 +2006,7 @@ fn held_tool_call_rollback_escalation_does_not_publish_task_after_timeout() {
         .collect();
     assert!(
         tasks.is_empty(),
-        "rollback escalation after timeout must NOT publish any task: {tasks:?}"
+        "an automatic allow must NOT publish any task: {tasks:?}"
     );
     let bms = wf
         .workflow_bookmarks(json!({"workflow_id": row.workflow_id}))

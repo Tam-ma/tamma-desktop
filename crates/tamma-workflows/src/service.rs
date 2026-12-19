@@ -306,34 +306,15 @@ pub(crate) struct WorkflowStore {
     /// [`WorkflowStore::tx_commit_or_rollback_no_flush`] waited for the disk (`durable`).
     #[cfg(feature = "test-fixtures")]
     durable_commits_for_tests: std::sync::atomic::AtomicU64,
+    /// Held tool calls the rules allowed: answered first, recorded after (`held_record`).
+    pub(crate) held: crate::held_record::HeldRecorder,
 }
 
 /// Outcome of a transaction body that can explicitly roll back without treating rollback as a
-/// database error (e.g. rolling back an automated `Proceed` audit row if the 100 ms deadline
-/// expired during audit write).
+/// database error (e.g. a held call claimed elsewhere while its rules transaction ran).
 pub(crate) enum TxOutcome<T, R> {
     Commit(T),
     Rollback(R),
-}
-
-/// Puts the writer connection back at `PRAGMA synchronous = FULL` after a not-durable
-/// transaction ([`WorkflowStore::tx_commit_or_rollback_no_flush`]), on every exit path.
-struct RestoreSynchronousFull<'a>(&'a mut Connection);
-
-impl RestoreSynchronousFull<'_> {
-    fn restore(self) -> rusqlite::Result<()> {
-        let out = self.0.pragma_update(None, "synchronous", "FULL");
-        std::mem::forget(self);
-        out
-    }
-}
-
-impl Drop for RestoreSynchronousFull<'_> {
-    fn drop(&mut self) {
-        if let Err(e) = self.0.pragma_update(None, "synchronous", "FULL") {
-            tracing::error!(error = %e, "restoring synchronous = FULL on the workflow store failed");
-        }
-    }
 }
 
 /// A checkout removal that must wait for the last reader to exit.
@@ -489,6 +470,7 @@ impl Workflows {
                 commit_delay_for_tests: Mutex::new(std::collections::VecDeque::new()),
                 #[cfg(feature = "test-fixtures")]
                 durable_commits_for_tests: std::sync::atomic::AtomicU64::new(0),
+                held: crate::held_record::HeldRecorder::new(&cfg.dir),
             }),
             cfg,
             driving: Mutex::new(HashMap::new()),
@@ -542,6 +524,11 @@ impl Workflows {
             deferred_cleanups: Mutex::new(HashMap::new()),
         }));
         svc.reconcile_terminal_temp_dirs();
+        // Records of held calls the rules allowed that a stop cut off before the store held
+        // them: queued again, and written by the held-record writer (skipped when held).
+        if svc.store.held.load() > 0 {
+            crate::held_record::HeldRecorder::ensure_writer(&svc.store);
+        }
         Ok(svc)
     }
 
@@ -953,6 +940,10 @@ impl Workflows {
 
     /// A background investigation can publish its result while the runtime is alive, without
     /// holding the database open across a provider call or reopening it after shutdown.
+    pub(crate) fn store_arc(&self) -> Arc<WorkflowStore> {
+        Arc::clone(&self.store)
+    }
+
     pub(crate) fn weak_store(&self) -> std::sync::Weak<WorkflowStore> {
         Arc::downgrade(&self.store)
     }
@@ -964,32 +955,11 @@ impl Workflows {
         &self,
         f: impl FnOnce(&Transaction<'_>) -> Result<TxOutcome<T, R>>,
     ) -> Result<TxOutcome<T, R>> {
-        let outcome = self.store.tx_commit_or_rollback_no_flush(true, f)?;
+        let outcome = self.store.tx_commit_or_rollback_no_flush(f)?;
         if matches!(outcome, TxOutcome::Commit(_)) {
             WorkflowStore::schedule_flush(&self.store);
         }
         Ok(outcome)
-    }
-
-    /// [`Self::tx_commit_or_rollback_deferred_flush`] committed WITHOUT waiting for the disk:
-    /// the transaction runs under `PRAGMA synchronous = NORMAL` (restored to `FULL` before the
-    /// write mutex is released). In WAL mode that commit is still atomic and survives a crash of
-    /// this process; only an OS crash or power loss can drop it, and the next `FULL` commit on
-    /// this connection syncs its frames to disk too.
-    ///
-    /// Only for a write whose loss is harmless: a non-terminal marker that recovery already
-    /// reads as "no decision" (the held tool call's `'provisional'` row). It saves one
-    /// fsync, which on Windows (`FlushFileBuffers`) alone can cost tens of milliseconds, inside
-    /// the held tool call's 100 ms rules deadline.
-    ///
-    /// The body must write no outbox row: nothing is scheduled for delivery, so no background
-    /// flush takes the writer mutex (and its own fsync) just before the durable commit that
-    /// follows.
-    pub(crate) fn tx_commit_or_rollback_not_durable<T, R>(
-        &self,
-        f: impl FnOnce(&Transaction<'_>) -> Result<TxOutcome<T, R>>,
-    ) -> Result<TxOutcome<T, R>> {
-        self.store.tx_commit_or_rollback_no_flush(false, f)
     }
 
     /// Runs a read-only query on the dedicated WAL `read_conn` (never contending with the writer
@@ -1019,14 +989,6 @@ impl Workflows {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Test-only: the writer connection's `PRAGMA synchronous` (2 = FULL).
-    #[cfg(feature = "test-fixtures")]
-    pub fn writer_synchronous_for_tests(&self) -> i64 {
-        lock(&self.store.conn)
-            .pragma_query_value(None, "synchronous", |r| r.get(0))
-            .unwrap_or(-1)
-    }
-
     /// Test-only: queues a synthetic delay applied during the next `tx_commit_or_rollback_no_flush`
     /// commit (while holding the write connection mutex) to simulate slow SQLite commits.
     #[cfg(feature = "test-fixtures")]
@@ -1037,7 +999,28 @@ impl Workflows {
     /// Delivers committed outbox events to the sink in commit order. Returns how many were
     /// delivered; stops at the first sink failure (retried on the next flush).
     pub fn flush(&self) -> usize {
+        // Records of held calls the rules allowed are written first (bounded), so their
+        // events go out with the rest.
+        self.store.held.drain(crate::held_record::DRAIN_DEADLINE);
         self.store.flush()
+    }
+
+    /// Test-only: holds the held-record writer (a stop before the record is written).
+    #[cfg(feature = "test-fixtures")]
+    pub fn pause_held_records_for_tests(&self, paused: bool) {
+        self.store.held.set_paused_for_tests(paused);
+    }
+
+    /// Test-only: makes every held-record write (and probe) fail, as a broken store would.
+    #[cfg(feature = "test-fixtures")]
+    pub fn fail_held_records_for_tests(&self, fail: bool) {
+        self.store.held.set_fail_writes_for_tests(fail);
+    }
+
+    /// Test-only: whether a failed held-record write has stopped automatic approvals.
+    #[cfg(feature = "test-fixtures")]
+    pub fn held_storage_trouble_for_tests(&self) -> bool {
+        self.store.held.in_trouble()
     }
 }
 
@@ -1054,35 +1037,18 @@ impl WorkflowStore {
         Ok(out)
     }
 
-    /// Runs one IMMEDIATE transaction on the writer connection. With `durable == false` the
-    /// commit does not fsync (see [`Workflows::tx_commit_or_rollback_not_durable`]); the
-    /// connection is back at `synchronous = FULL` before the writer mutex is released, whatever
-    /// the outcome.
+    /// Runs one IMMEDIATE transaction on the writer connection (a durable commit).
     pub(crate) fn tx_commit_or_rollback_no_flush<T, R>(
         &self,
-        durable: bool,
         f: impl FnOnce(&Transaction<'_>) -> Result<TxOutcome<T, R>>,
     ) -> Result<TxOutcome<T, R>> {
         let mut conn = lock(&self.conn);
-        if durable {
-            let out = Self::run_tx_commit_or_rollback(|| self.commit_hook(), &mut conn, f)?;
-            #[cfg(feature = "test-fixtures")]
-            if matches!(out, TxOutcome::Commit(_)) {
-                self.durable_commits_for_tests
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            return Ok(out);
+        let out = Self::run_tx_commit_or_rollback(|| self.commit_hook(), &mut conn, f)?;
+        #[cfg(feature = "test-fixtures")]
+        if matches!(out, TxOutcome::Commit(_)) {
+            self.durable_commits_for_tests
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        // `synchronous` cannot change inside a transaction: set it around one.
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        let guard = RestoreSynchronousFull(&mut conn);
-        let out = Self::run_tx_commit_or_rollback(|| self.commit_hook(), &mut *guard.0, f);
-        // Restore FULL even when the body failed (and, through the guard's `Drop`, when it
-        // panicked); a connection left at NORMAL would quietly weaken every later commit, so a
-        // failed restore is an error too.
-        let restored = guard.restore();
-        let out = out?;
-        restored?;
         Ok(out)
     }
 

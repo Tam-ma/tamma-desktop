@@ -304,7 +304,9 @@ fn classify_by_tool(set: Option<ToolSet>, name: &str, input: &serde_json::Value)
     }
 }
 
-/// Total end-to-end rules-decision budget from allowlist gate entry (owner rule: <= 0.1 s).
+/// Target for the rules decision from allowlist gate entry (owner rule: <= 0.1 s). It bounds
+/// classification (walks, checkout checks) and is measured on every held call; it never turns
+/// an automatic allow into an ask or a denial.
 pub const GATE_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Maximum recursive-walk budget allowed on a single allowlist gate pass so classification,
@@ -313,7 +315,7 @@ pub const GATE_BUDGET: std::time::Duration = std::time::Duration::from_millis(10
 pub const GATE_WALK_CAP: std::time::Duration = std::time::Duration::from_millis(15);
 
 /// Shared timing and pre-classification state threaded from [`decide`] entry into the approval
-/// handler so classification runs at most once under a single 100 ms deadline.
+/// handler so classification runs at most once under the single 100 ms rules target.
 #[derive(Debug, Clone)]
 pub struct AllowlistGateContext {
     pub started_at: std::time::Instant,
@@ -461,7 +463,7 @@ pub(crate) fn safe_tool_label(req: &ApprovalRequest) -> String {
 
 /// Shared pre-execution allowlist gate called by every driver's approval handler.
 ///
-/// Captures one end-to-end 100 ms deadline at gate entry, classifies at most once under the
+/// Captures one 100 ms rules target at gate entry, classifies at most once under the
 /// live policy (when attached), and threads both the remaining budget and the cached
 /// classification into the approval handler so no redundant filesystem walks occur.
 ///
