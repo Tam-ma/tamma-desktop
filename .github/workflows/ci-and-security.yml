@@ -503,9 +503,24 @@ jobs:
       # Every target that does not build on Windows, in one pass.
       - name: Build all tests
         run: cargo check --locked --workspace --all-targets --keep-going
-      - uses: taiki-e/install-action@v2
+      # The runner image's bash sometimes fails to start the install (partner-runner-images#169);
+      # a second try gets past it.
+      - name: Install cargo-nextest
+        id: nextest
+        continue-on-error: true
+        uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.154
+      - name: Install cargo-nextest (second try)
+        if: steps.nextest.outcome == 'failure'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.154
+      # A test build leaves the uniffi cdylib only in target/debug/deps; building the library
+      # puts it at target/debug, where the archive (.config/nextest.toml) picks it up for
+      # tamma-saqr-ffi's bindings tests.
+      - name: Build the saqr-ffi library
+        run: cargo build --locked -p tamma-saqr-ffi --lib
       # The archive holds the test binaries, the workspace's own binaries and what
       # .config/nextest.toml adds for the ci profile; the shards extract it at the same path.
       - name: Archive tests
@@ -570,7 +585,17 @@ jobs:
             Copy-Item $from $to -Recurse
             $to >> $env:GITHUB_PATH
           }
-      - uses: taiki-e/install-action@v2
+      # The runner image's bash sometimes fails to start the install (partner-runner-images#169);
+      # a second try gets past it.
+      - name: Install cargo-nextest
+        id: nextest
+        continue-on-error: true
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.154
+      - name: Install cargo-nextest (second try)
+        if: steps.nextest.outcome == 'failure'
+        uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.154
       - uses: actions/download-artifact@v4

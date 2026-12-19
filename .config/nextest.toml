@@ -24,7 +24,8 @@ threads-required = "num-test-threads"
 success-output = "final"
 
 # The Windows full-workspace job builds once into an archive and runs it in shards. Besides the
-# test and workspace binaries the archive needs the uniffi cdylib, which
+# test and workspace binaries the archive needs the uniffi cdylib (the job builds it, since a
+# test build leaves it only in debug/deps), which
 # crates/tamma-saqr-ffi/tests/bindings.rs looks for under the build root marked by CACHEDIR.TAG.
 [profile.ci.archive]
 include = [
