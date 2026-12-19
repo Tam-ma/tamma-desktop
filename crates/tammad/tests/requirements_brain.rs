@@ -288,6 +288,18 @@ async fn a_chat_request_gathers_requirements_on_tamma_ai_then_starts_the_issue_c
             args: json!({"definition_id": "adl.triage", "test_command": ["cargo", "test"]}),
         }],
     });
+    // At dial 0 (below 55), the orchestrator replies after proposing the start and wakes on
+    // the ask and approve waits, leaving them for the person instead of echoing the wake prompt
+    // (which carries the draft).
+    for _ in 0..4 {
+        chat.push(ChatReply {
+            models: Default::default(),
+            text: "Please review and answer.".into(),
+            provider_instance_id: None,
+            output_tokens: 1,
+            tool_calls: Vec::new(),
+        });
+    }
     let proposed = c
         .call("orc.chat", json!({"project_id": "shop", "text": REQUEST}))
         .await
@@ -390,8 +402,8 @@ async fn a_restart_at_each_wait_resumes_the_same_step_and_the_person_finishes_it
     assert_eq!(listed["runs"][0]["waiting_for_you"], true, "{listed}");
     answer(&mut c, &after).await;
 
-    // Full automation still leaves a Tamma AI approval to the person.
-    c.call("governance.dial.set", json!({"value": 100}))
+    // Below the acceptance-criteria level (55), a Tamma AI approval still waits for the person.
+    c.call("governance.dial.set", json!({"value": 50}))
         .await
         .unwrap();
     let approve = waiting_at(&mut c, "approve").await;
@@ -506,6 +518,95 @@ async fn cancel_ends_the_run_there_and_a_cancel_that_failed_is_sent_again() {
         2,
         "confirmed once, then left alone: {}",
         requests_seen(&mock)
+    );
+    assert_private(&mock);
+    d.shutdown().await;
+}
+
+/// A Brain run paused at `approve` below level 55 keeps its `action_key` across `/active`
+/// restart recovery: raising the dial above 55 and restarting auto-approves the run, sending
+/// `answered_by: "auto"` on `POST /v1/workflows/respond`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_above_threshold_keeps_active_action_key_and_auto_approves_with_answered_by_auto() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    let home = Home::new();
+    home.seed_finished_tutorial();
+    let chat = ScriptedChat::new();
+    let model = Arc::new(Model::default());
+    let d = daemon(&home, &mock, &chat, &model).await;
+    let mut c = client(&d).await;
+    sign_in(&mut c, &home).await;
+    let _work = start_issue_work(&mut c).await;
+
+    let asked = waiting_at(&mut c, "ask").await;
+    // Below level 55: pauses at `approve` for the person.
+    c.call("governance.dial.set", json!({"value": 50}))
+        .await
+        .unwrap();
+    answer(&mut c, &asked).await;
+    let approve = waiting_at(&mut c, "approve").await;
+    assert_eq!(
+        approve["wait"]["action_key"], "doc.accept.acceptance_criteria",
+        "{approve}"
+    );
+    let run_id = approve["run_id"].as_str().unwrap().to_owned();
+
+    // Strip the local cached `action_key` to prove `/active` supplies and preserves it on
+    // restart recovery, then raise the dial to 75 (>= 55) and restart.
+    {
+        let db = rusqlite::Connection::open(home.config().workflows.dir.join("workflows.sqlite"))
+            .unwrap();
+        db.execute(
+            "UPDATE requirements_runs SET wait = json_remove(wait, '$.action_key') WHERE run_id = ?1",
+            [&run_id],
+        )
+        .unwrap();
+    }
+    c.call("governance.dial.set", json!({"value": 75}))
+        .await
+        .unwrap();
+
+    let (d, mut c) = restart(d, &home, &mock, &chat, &model, true).await;
+    let done = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(r) = runs(&mut c).await.into_iter().next() {
+                if r["status"] == "completed" {
+                    return r;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "expected auto-approval after restart: {}",
+            requests_seen(&mock)
+        )
+    });
+    assert_eq!(done["status"], "completed", "{done}");
+
+    let approve_respond = mock
+        .requests()
+        .into_iter()
+        .filter(|(p, _)| p == "/v1/workflows/respond")
+        .map(|(_, b)| b)
+        .find(|b| b["choice"] == "approve")
+        .expect("Brain received approve respond");
+    assert_eq!(
+        approve_respond["answered_by"], "auto",
+        "automated approval must send answered_by=auto: {approve_respond}"
+    );
+    let user_respond = mock
+        .requests()
+        .into_iter()
+        .filter(|(p, _)| p == "/v1/workflows/respond")
+        .map(|(_, b)| b)
+        .find(|b| b["choice"] == "answer")
+        .expect("Brain received person answer respond");
+    assert_eq!(
+        user_respond["answered_by"], "user",
+        "person answer must send answered_by=user: {user_respond}"
     );
     assert_private(&mock);
     d.shutdown().await;

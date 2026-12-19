@@ -1630,6 +1630,8 @@ impl ImplementRequest {
             .and_then(|d| d.remove(PERSON_FEEDBACK))
             .and_then(|f| f.as_str().map(person_feedback));
         let mut prompt = format!("{} Edit files in the working directory. Leave committing to Tamma. Reply with JSON containing changed_files (relative paths) and summary.\n", self.instruction());
+        prompt.push_str(crate::role_prompts::KEEP_EXISTING_BEHAVIOUR);
+        prompt.push('\n');
         // What was asked comes first: the request, the person's answers and the approved
         // requirements, then the plan built from them.
         // Each line is fenced where it is made (the request, answers and requirements).
@@ -1703,7 +1705,7 @@ impl ImplementRequest {
         if !named.is_empty() && self.phase != ImplementPhase::Fix {
             // The criteria and test names are the planner's text: fenced, on this one line.
             prompt.push_str(&format!(
-                "\nAcceptance tests: write one test for each acceptance criterion and keep its criterion's id in the test's name, as planned (given as data): {}.",
+                "\nAcceptance tests: write one test for each acceptance criterion and keep its criterion's id in the test's name, as planned (given as data): {}. Write each as its own test case, not as subtests inside another test (such as `t.test`), so the test run names every failing test; grouping tests in a `describe` block is fine.",
                 crate::inputs::fenced_inline("tamma-acceptance-tests", &named.join("; "), usize::MAX)
             ));
         }
@@ -4590,7 +4592,13 @@ mod tests {
             line.contains("AC-1 → ac1_ok; AC-2 → ACCEPTANCE-TEST"),
             "{line}"
         );
-        assert!(line.ends_with("</tamma-acceptance-tests>."), "{line}");
+        // Only Tamma's own rule follows the fence.
+        assert!(
+            line.ends_with(
+                "</tamma-acceptance-tests>. Write each as its own test case, not as subtests inside another test (such as `t.test`), so the test run names every failing test; grouping tests in a `describe` block is fine."
+            ),
+            "{line}"
+        );
     }
 
     #[test]

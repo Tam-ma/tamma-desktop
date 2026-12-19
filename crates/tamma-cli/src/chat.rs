@@ -118,7 +118,10 @@ fn resolve_message_text(args: &ChatArgs) -> Result<String, CliError> {
 
 /// Resolves `--project` or picks the sole registered project, a unique project matching the
 /// current working directory's folder name, or `default` when no projects are registered.
-async fn resolve_project(s: &mut Session, explicit: Option<&str>) -> Result<String, CliError> {
+pub(crate) async fn resolve_project(
+    s: &mut Session,
+    explicit: Option<&str>,
+) -> Result<String, CliError> {
     if let Some(p) = explicit {
         return Ok(clean_id(p, "--project")?.to_owned());
     }

@@ -733,6 +733,21 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             .turns
             .set_agent_channel(tamma_workflows::orc::agent::AgentChannelBridge::start(wf));
     }
+    if let Some(ctx) = &server_state.context {
+        let rt = tokio::runtime::Handle::current();
+        server_state
+            .turns
+            .set_on_turn_finished(crate::ipc::context::turn_finished_hook(
+                ctx.clone(),
+                rt.clone(),
+            ));
+        if let Some(wf) = &server_state.workflows {
+            wf.set_context_source(Arc::new(crate::ipc::context::DaemonContextSource::new(
+                ctx.clone(),
+                rt,
+            )));
+        }
+    }
     server_state.connectors = open_connectors(
         &store,
         &config,

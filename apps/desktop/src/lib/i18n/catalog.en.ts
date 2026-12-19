@@ -2448,6 +2448,7 @@ export const en = {
   "decision.reviewRequestChangesSummary": "The reviewer requested changes. Request a revision to send this back for fixes, or accept anyway to proceed.",
   "decision.title.clarifyRequirements": "Clarify requirements",
   "reading.approvalsHeading": "Tool approvals waiting for you",
+  "reading.replyInChat": "Reply in chat",
   "stream.jumpToLatest": "Jump to latest",
   "devruns.notConfigured": "Not configured",
   "devruns.didNotRun": "Did not run",
