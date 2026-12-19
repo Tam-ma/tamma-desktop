@@ -404,7 +404,8 @@ export function buildOverviewModel({ state, approvals, lawhEnabled, subThreads, 
   const projectId = project?.id ?? null;
   const projectRuns = Object.values(state.workflowRuns)
     .filter((r) => !projectId || r.projectId === projectId)
-    .sort((a, b) => b.updatedAt - a.updatedAt);
+    // Newest first; ties break on the workflow id, the same order `newestRunFor` uses.
+    .sort((a, b) => b.updatedAt - a.updatedAt || (b.workflowId > a.workflowId ? 1 : b.workflowId < a.workflowId ? -1 : 0));
 
   const projectTasks = state.tasks.filter((t) => !projectId || !t.projectId || t.projectId === projectId);
   const projectMilestones = state.milestones.filter((m) => !projectId || !m.projectId || m.projectId === projectId);

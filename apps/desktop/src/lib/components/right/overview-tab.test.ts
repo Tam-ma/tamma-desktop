@@ -519,13 +519,74 @@ describe("Overview review fixes (D15-26 round 2)", () => {
     resolvers[0]!({ envelope: { documentId: "doc-spec", documentType: "spec", revision: 1, body: { summary: "The spec says hello." } } });
     await vi.waitFor(() => expect(screen.getByTestId("overview-inline-doc")).toHaveTextContent("The spec says hello."));
 
-    // A second open whose answer arrives after the preview closed changes nothing.
+    // Opening a second document while the first is still loading: the first answer arrives late
+    // and must not replace the second document's text.
     await fireEvent.click(screen.getByTestId("overview-inline-doc-close"));
     await fireEvent.click(screen.getAllByTestId("overview-doc-card")[0]!);
-    expect(resolvers.length).toBe(2);
-    await fireEvent.click(screen.getByTestId("overview-inline-doc-close"));
+    await fireEvent.click(screen.getAllByTestId("overview-doc-card")[0]!);
+    expect(resolvers.length).toBe(3);
+    resolvers[2]!({ envelope: { body: { summary: "The newest answer." } } });
+    await vi.waitFor(() => expect(screen.getByTestId("overview-inline-doc")).toHaveTextContent("The newest answer."));
     resolvers[1]!({ envelope: { body: { summary: "Too late." } } });
-    await Promise.resolve();
-    expect(screen.queryByTestId("overview-inline-doc")).toBeNull();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByTestId("overview-inline-doc")).toHaveTextContent("The newest answer.");
+    expect(screen.getByTestId("overview-inline-doc")).not.toHaveTextContent("Too late.");
+  });
+
+  it("a story the tracker marks done stays done when its newest run failed", () => {
+    project();
+    daemon.state.milestones = [{ id: "m1", name: "Epic", projectId: "p1", targetDate: null, progress: 0 }];
+    daemon.state.tasks = [
+      { id: "S-1", title: "Story", status: "done", priority: "medium", milestoneId: "m1", projectId: "p1", source: "linear", url: "", assignee: null, labels: [] },
+    ];
+    daemon.state.workflowRuns = {
+      "wf-f": {
+        workflowId: "wf-f", projectId: "p1", definitionId: "adl.feature", issueId: "S-1", source: "local",
+        status: "failed", currentStageId: "implement",
+        stages: { implement: { stageId: "implement", title: "Implement", status: "failed" } },
+        updatedAt: Date.now(),
+      },
+    } as unknown as typeof daemon.state.workflowRuns;
+    const model = buildOverviewModel({ state: daemon.state, approvals: [], lawhEnabled: false });
+    const story = model.tree!.children.flatMap((e) => e.children).find((n) => n.id === "story:S-1")!;
+    expect(story.status).toBe("done");
+  });
+
+  it("a completed run whose last stage still says running shows that stage done", () => {
+    project();
+    daemon.state.milestones = [{ id: "m1", name: "Epic", projectId: "p1", targetDate: null, progress: 0 }];
+    daemon.state.tasks = [
+      { id: "S-2", title: "Story", status: "in_progress", priority: "medium", milestoneId: "m1", projectId: "p1", source: "linear", url: "", assignee: null, labels: [] },
+    ];
+    daemon.state.workflowRuns = {
+      "wf-c": {
+        workflowId: "wf-c", projectId: "p1", definitionId: "adl.feature", issueId: "S-2", source: "local",
+        status: "completed", currentStageId: "ship",
+        stages: {
+          plan: { stageId: "plan", title: "Plan", status: "done" },
+          ship: { stageId: "ship", title: "Ship", status: "running" },
+        },
+        updatedAt: Date.now(),
+      },
+    } as unknown as typeof daemon.state.workflowRuns;
+    const model = buildOverviewModel({ state: daemon.state, approvals: [], lawhEnabled: false });
+    const story = model.tree!.children.flatMap((e) => e.children).find((n) => n.id === "story:S-2")!;
+    expect(story.status).toBe("done");
+    expect(story.children.find((c) => c.title === "Ship")!.status).toBe("done");
+  });
+
+  it("two failed runs of one issue updated at the same moment: exactly one stands for the issue", () => {
+    project();
+    const at = Date.now();
+    const failed = (id: string) => ({
+      workflowId: id, projectId: "p1", definitionId: "adl.feature", issueId: "S-3", source: "local",
+      status: "failed", currentStageId: "implement", failure: { message: `failed in ${id}` },
+      stages: { implement: { stageId: "implement", title: "Implement", status: "failed" } },
+      updatedAt: at,
+    });
+    daemon.state.workflowRuns = { "wf-a": failed("wf-a"), "wf-b": failed("wf-b") } as unknown as typeof daemon.state.workflowRuns;
+    const model = buildOverviewModel({ state: daemon.state, approvals: [], lawhEnabled: false });
+    const runWaits = model.status.waiting.filter((w) => w.id.startsWith("wait-run-"));
+    expect(runWaits.map((w) => w.id)).toEqual(["wait-run-wf-b"]);
   });
 });
