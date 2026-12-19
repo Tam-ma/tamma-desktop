@@ -292,24 +292,34 @@ pub fn select_provider_variant(
             let supported: Vec<ReasoningEffort> =
                 effort_candidates.iter().map(|(_, lvl)| *lvl).collect();
             if let Some((chosen, fallback)) = resolve_effort_level(req, &supported) {
-                if fallback == EffortFallback::LowestSupported {
+                if fallback.is_fallback() {
                     tracing::debug!(
                         requested = req.as_str(),
                         chosen = chosen.as_str(),
+                        fallback = ?fallback,
                         slug = %candidates[0].canonical.slug,
-                        "no provider variant at or below requested effort; falling back to lowest supported level"
+                        "provider effort fallback selected"
                     );
                 }
                 return effort_candidates
                     .into_iter()
-                    .filter(|(_, lvl)| *lvl == chosen)
-                    .min_by_key(|(c, _)| {
+                    .enumerate()
+                    .filter(|(_, (_, lvl))| *lvl == chosen)
+                    .min_by(|(idx_a, (a, _)), (idx_b, (b, _))| {
                         (
-                            c.variant.release_date.is_some(),
-                            c.variant.context_tag.is_some(),
+                            a.variant.release_date.is_some(),
+                            a.variant.context_tag.is_some(),
+                            std::cmp::Reverse(date_sort_key(a.variant.release_date.as_deref())),
+                            *idx_a,
                         )
+                            .cmp(&(
+                                b.variant.release_date.is_some(),
+                                b.variant.context_tag.is_some(),
+                                std::cmp::Reverse(date_sort_key(b.variant.release_date.as_deref())),
+                                *idx_b,
+                            ))
                     })
-                    .map(|(c, _)| c);
+                    .map(|(_, (c, _))| c);
             }
         }
     }
@@ -441,33 +451,41 @@ fn split_provider_prefix(s: &str) -> (Option<String>, &str) {
     };
     let mut vendor_hint = None;
     for seg in prefix_chain.split('/').rev() {
-        if let Some(v) = normalize_vendor_segment(seg) {
-            vendor_hint = Some(v.to_owned());
-            break;
+        let seg = seg.trim();
+        if seg.is_empty() || is_router_prefix(seg) {
+            continue;
         }
+        vendor_hint = Some(normalize_vendor_segment(seg).to_owned());
+        break;
     }
     (vendor_hint, base)
 }
 
-fn normalize_vendor_segment(seg: &str) -> Option<&'static str> {
+/// Pure routing / aggregator prefixes that do not own a model vendor.
+fn is_router_prefix(seg: &str) -> bool {
+    matches!(
+        seg,
+        "openrouter" | "opencode" | "azure" | "amazon-bedrock" | "vertex" | "github-copilot"
+    )
+}
+
+fn normalize_vendor_segment(seg: &str) -> &str {
     match seg {
-        // Pure routing / aggregator prefixes do not own a model vendor.
-        "openrouter" | "opencode" | "azure" | "amazon-bedrock" | "vertex" | "github-copilot" => {
-            None
-        }
-        "anthropic" => Some("anthropic"),
-        "openai" => Some("openai"),
-        "google" | "gemini" => Some("google"),
-        "moonshot" | "moonshotai" | "kimi" | "kimi-code" => Some("moonshot"),
-        "zhipu" | "zai" | "z-ai" => Some("zhipu"),
-        "deepseek" => Some("deepseek"),
-        "mistral" | "mistralai" => Some("mistral"),
-        "xai" | "x-ai" => Some("xai"),
-        "qwen" | "alibaba" => Some("alibaba"),
-        "meta" | "meta-llama" => Some("meta"),
-        "groq" => Some("groq"),
-        "cohere" => Some("cohere"),
-        _ => None,
+        "anthropic" => "anthropic",
+        "openai" => "openai",
+        "google" | "gemini" => "google",
+        "moonshot" | "moonshotai" | "kimi" | "kimi-code" => "moonshot",
+        "zhipu" | "zai" | "z-ai" => "zhipu",
+        "deepseek" => "deepseek",
+        "mistral" | "mistralai" => "mistral",
+        "xai" | "x-ai" => "xai",
+        "qwen" | "alibaba" => "alibaba",
+        "meta" | "meta-llama" => "meta",
+        "groq" => "groq",
+        "cohere" => "cohere",
+        // Unknown non-router vendor prefixes (e.g. `acme`, `perplexity`) keep their own
+        // namespace so distinct unknown vendors on aggregators never collide.
+        other => other,
     }
 }
 
@@ -787,8 +805,40 @@ mod tests {
         let openrouter = account(DriverKind::OpenRouter);
         let foo = parse_model("acme/foo", &openrouter, &pricing);
         let foo_max = parse_model("acme/foo-max", &openrouter, &pricing);
+        assert_eq!(foo.canonical.vendor, "acme");
+        assert_eq!(foo.canonical.slug, "acme:foo");
+        assert_eq!(foo_max.canonical.vendor, "acme");
+        assert_eq!(foo_max.canonical.slug, "acme:foo-max");
         assert_ne!(foo.canonical.slug, foo_max.canonical.slug);
         assert_eq!(foo_max.variant.effort, None);
+
+        // Distinct unknown vendors on an aggregator must NEVER collide.
+        let other_foo = parse_model("other/foo", &openrouter, &pricing);
+        let nested_acme = parse_model("openrouter/acme/foo", &openrouter, &pricing);
+        let nested_other = parse_model("openrouter/other/foo", &openrouter, &pricing);
+        assert_eq!(other_foo.canonical.vendor, "other");
+        assert_eq!(other_foo.canonical.slug, "other:foo");
+        assert_eq!(nested_acme.canonical.slug, "acme:foo");
+        assert_eq!(nested_other.canonical.slug, "other:foo");
+        assert_ne!(foo.canonical.slug, other_foo.canonical.slug);
+        assert_ne!(nested_acme.canonical.slug, nested_other.canonical.slug);
+
+        // Multi-segment known vendor prefix (`openrouter/anthropic/claude-opus-5-5`).
+        let nested_opus = parse_model("openrouter/anthropic/claude-opus-5-5", &openrouter, &pricing);
+        assert_eq!(nested_opus.canonical.slug, "claude-opus-5-5");
+        assert_eq!(nested_opus.canonical.vendor, "anthropic");
+
+        // Hyphenated ISO date (`-YYYY-MM-DD`) and `-latest` stripping when exact lookup misses.
+        let api = account(DriverKind::AnthropicApi);
+        let hyphen_date = parse_model("claude-opus-5-5-2026-08-01", &api, &pricing);
+        assert_eq!(hyphen_date.canonical.slug, "claude-opus-5-5");
+        assert_eq!(
+            hyphen_date.variant.release_date.as_deref(),
+            Some("2026-08-01")
+        );
+        let opus_latest = parse_model("claude-opus-5-5-latest", &api, &pricing);
+        assert_eq!(opus_latest.canonical.slug, "claude-opus-5-5");
+        assert_eq!(opus_latest.variant.release_date.as_deref(), Some("latest"));
 
         // Known model with `-max` suffix (not in table as `-max`) extracts effort `max`.
         let agy = account(DriverKind::Antigravity);
@@ -808,9 +858,19 @@ mod tests {
         assert_eq!(qwen.canonical.version, None);
         assert_eq!(qwen.canonical.slug, "local:qwen2.5:7b");
 
+        let lmstudio = account(DriverKind::LmStudio);
+        let lm_opus = parse_model("claude-opus-5-5", &lmstudio, &pricing);
+        assert_eq!(lm_opus.canonical.vendor, "local");
+        assert_eq!(lm_opus.canonical.slug, "local:claude-opus-5-5");
+
         let local_opus = parse_model("claude-opus-5-5", &ollama, &pricing);
         assert_eq!(local_opus.canonical.vendor, "local");
         assert_eq!(local_opus.canonical.slug, "local:claude-opus-5-5");
+
+        // Empty/whitespace input produces an empty normalized base without panicking.
+        let blank = parse_model("   ", &ollama, &pricing);
+        assert_eq!(blank.provider_id, "");
+        assert_eq!(blank.canonical.slug, "local:");
 
         // OpenAI-compatible API pointing to loopback base_url is isolated as local.
         let mut local_api = account(DriverKind::OpenAiApi);
@@ -940,6 +1000,20 @@ mod tests {
         assert_eq!(
             select_provider_variant(&dated, None).map(|m| m.provider_id.as_str()),
             Some("claude-opus-5-5-20260901")
+        );
+
+        // Same-effort dated tie-break: newest date wins.
+        let dated_effort: Vec<ParsedModel> = [
+            "claude-opus-5-5-20260115-high",
+            "claude-opus-5-5-20260901-high",
+        ]
+        .iter()
+        .map(|id| parse_model(id, &agy, &pricing))
+        .collect();
+        assert_eq!(
+            select_provider_variant(&dated_effort, Some(ReasoningEffort::High))
+                .map(|m| m.provider_id.as_str()),
+            Some("claude-opus-5-5-20260901-high")
         );
 
         // Empty slice returns None.
