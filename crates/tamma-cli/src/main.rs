@@ -1,5 +1,6 @@
 //! `tamma` binary entry point. Argument parsing happens before any runtime, socket or state
 //! root work so `--version` / `--help` stay well under the 15 ms cold-start budget.
+//! (Measurement-only comment: a leaf-crate change for the CI selection timing.)
 #![cfg_attr(test, allow(clippy::disallowed_types))]
 
 use std::process::ExitCode;

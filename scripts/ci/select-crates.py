@@ -299,6 +299,11 @@ def decide(args: argparse.Namespace) -> Selection:
         changed = run(
             ["git", "diff", "--name-only", "--no-renames", f"{args.base}...{args.head}"], args.root
         ).splitlines()
+    # MEASUREMENT ONLY (draft PR, never merged): ignore the CI files the stacked PRs change,
+    # so this PR's selection is that of its leaf-crate change alone.
+    skip = {".github/workflows/ci-and-security.yml", ".config/nextest.toml",
+            "scripts/ci/select-crates.py", "scripts/ci/test-select-crates.py"}
+    changed = [c for c in changed if c not in skip]
     if args.metadata:
         with open(args.metadata, encoding="utf-8") as fh:
             metadata = json.load(fh)
