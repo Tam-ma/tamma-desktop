@@ -69,7 +69,7 @@ export const MAX_CHECKPOINTS = 500;
 export const MAX_POLICY_HISTORY = 200;
 export const MAX_DECISION_EVALUATIONS = 100;
 
-export type RightTab = "lawh" | "browser" | "simulator" | "diff";
+export type RightTab = "overview" | "lawh" | "browser" | "simulator" | "diff";
 
 export type Effect =
   | { type: "limits.read" }

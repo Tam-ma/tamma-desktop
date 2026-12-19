@@ -80,8 +80,11 @@
     </label>
   {/if}
   {#if page === "window"}
-    <section class="card px-4 py-2.5" data-testid="prefs-panels">
+    <section class="card flex flex-col gap-2 px-4 py-2.5" data-testid="prefs-panels">
       <Toggle testId="toggle-auto-open" label="Open the side panel by itself" hint={autoOpenHint} checked={ui.autoOpen} onchange={(v) => ui.setAutoOpen(v)} />
+      <div class="border-t border-line pt-2">
+        <Toggle testId="toggle-show-diff-pr-tab" label={i18n.t("prefs.showDiffPrTab")} hint={i18n.t("prefs.showDiffPrTabHint")} checked={ui.showDiffPrTab} onchange={(v) => ui.setShowDiffPrTab(v)} />
+      </div>
     </section>
     <section class="card flex items-center justify-between gap-4 p-4">
       <span class="text-[13px]">Go through the first-run setup again</span>

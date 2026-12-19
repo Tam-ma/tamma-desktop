@@ -55,6 +55,7 @@
       { id: "dock", group: "Layout", label: "Show or hide the sub-agent panel", hint: key("toggleDock"), run: () => ui.toggleDock() },
       { id: "right", group: "Layout", label: "Show or hide the side panel", hint: key("toggleRight"), run: () => ui.toggleRight() },
       { id: "zen", group: "Layout", label: "Focus mode", hint: key("toggleZen"), run: () => ui.toggleZen() },
+      { id: "overview", group: "Panes", label: "Open overview", run: () => ui.openRight("overview") },
       { id: "lawh", group: "Panes", label: "Open decisions", run: () => ui.openRight("lawh") },
       ...(i18n.browserEnabled
         ? [{ id: "browser", group: "Panes", label: "Open browser preview", run: () => ui.openRight("browser") }]
@@ -62,7 +63,9 @@
       ...(i18n.simulatorEnabled
         ? [{ id: "sim", group: "Panes", label: "Open simulator", run: () => ui.openRight("simulator") }]
         : []),
-      { id: "diff", group: "Panes", label: "Open diff / PR", run: () => ui.openRight("diff") },
+      ...(ui.showDiffPrTab
+        ? [{ id: "diff", group: "Panes", label: "Open diff / PR", run: () => ui.openRight("diff") }]
+        : []),
       { id: "providers", group: "Views", label: "Usage & Limits", hint: key("openUsage"), run: () => ui.openUsage("usage") },
       { id: "usage-card", group: "Views", label: "Show usage limits in the chat", run: () => (ui.usageCard = true) },
       { id: "limits", group: "Views", label: "Usage & Limits · Limits tab", run: () => ui.openUsage("limits") },
