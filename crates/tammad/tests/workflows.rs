@@ -1599,7 +1599,7 @@ async fn chat_context_reflects_live_run_status_after_completion() {
     call(
         &mut c,
         "orc.chat",
-        json!({"text": "How is run 1 going?", "project_id": "shop"}),
+        json!({"text": "Look up run 1 for me.", "project_id": "shop"}),
     )
     .await;
     let during = &fx.chat.calls()[0].prompt;

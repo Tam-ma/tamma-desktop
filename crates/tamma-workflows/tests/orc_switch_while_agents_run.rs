@@ -631,7 +631,7 @@ fn after_a_switch_the_orchestrator_reads_history_events_sub_agents_and_their_tas
     // Not a switch: the same model answered.
     assert!(stored(&h, "ORC.CONTEXT.READ").is_empty());
     wf.orc_project_chat(
-        json!({"project_id": "proj", "text": "How is the greeting going?",
+        json!({"project_id": "proj", "text": "Tell me more about the greeting.",
                "model": {"instance_id": "second", "model": "m"}}),
         "local:test",
         root,
@@ -658,7 +658,7 @@ fn after_a_switch_the_orchestrator_reads_history_events_sub_agents_and_their_tas
         at("latest results: <untrusted_issue_data>\n"),
         at("Each sub-agent's initial task:"),
         at("Add a greeting to the README and a test for it."),
-        at("User: How is the greeting going?"),
+        at("User: Tell me more about the greeting."),
     ];
     assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}\n{prompt}");
     let reads = stored(&h, "ORC.CONTEXT.READ");
@@ -737,7 +737,8 @@ fn a_side_quest_runs_on_a_background_thread_and_the_orchestrator_answers_at_once
         .push(reply("I am looking it up and will tell you.", &[]));
     let out = wf
         .orc_project_chat(
-            json!({"project_id": "proj", "text": "Is anything running?"}),
+            // Not status-shaped: "Is anything running?" now goes to the status-answer flow.
+            json!({"project_id": "proj", "text": "Look up what changed in the release notes."}),
             "local:test",
             root.clone(),
         )
@@ -1772,7 +1773,7 @@ fn a_huge_finished_background_thread_result_never_crowds_out_an_active_run() {
 
     // Switch to a smaller-window model (`gpt-4o`, 128k context -> ~25.6k Sub-agents budget).
     wf.orc_project_chat(
-        json!({"project_id": "proj", "text": "What is running right now?",
+        json!({"project_id": "proj", "text": "Summarise the work in progress for me.",
                "model": {"instance_id": "second", "model": "gpt-4o"}}),
         "local:test",
         root,
