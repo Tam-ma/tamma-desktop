@@ -117,16 +117,12 @@ fn with_no_reviewer_left_the_review_fails_saying_so() {
             .fail_next_turn(ProviderError::new(ErrorKind::Unknown, UNAVAILABLE));
     }
     let error = agent.run(&plan_review()).unwrap_err();
-    assert!(
-        error
-            .message
-            .starts_with("No reviewer is left to take the review"),
-        "reason {:?}",
-        error.reason
-    );
+    assert!(error
+        .message
+        .starts_with("No reviewer is left to take the review"));
     assert!(error.message.contains(&format!("codex: {UNAVAILABLE}")));
     assert!(error.message.contains(&format!("claude: {UNAVAILABLE}")));
-    assert!(!error.retryable, "reason {:?}", error.reason);
+    assert!(!error.retryable);
 }
 
 #[test]
@@ -139,12 +135,7 @@ fn a_request_refused_as_invalid_fails_at_once_without_trying_another_reviewer() 
     ));
     let error = agent.run(&plan_review()).unwrap_err();
     // Its own reason, not `unknown`: nothing continues the run on its own over a bad request.
-    assert_eq!(
-        error.reason.as_deref(),
-        Some("invalid_request"),
-        "reason {:?}",
-        error.reason
-    );
-    assert!(!error.retryable, "reason {:?}", error.reason);
+    assert_eq!(error.reason.as_deref(), Some("invalid_request"));
+    assert!(!error.retryable);
     assert_eq!(factory.account("claude").counters().turns, 0);
 }

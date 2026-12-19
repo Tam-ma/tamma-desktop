@@ -144,13 +144,8 @@ fn request() -> AgentRequest {
 }
 
 fn assert_stopping(e: &PortError) {
-    assert_eq!(
-        e.reason.as_deref(),
-        Some(DAEMON_STOPPING),
-        "reason {:?}",
-        e.reason
-    );
-    assert!(!e.retryable, "reason {:?}", e.reason);
+    assert_eq!(e.reason.as_deref(), Some(DAEMON_STOPPING));
+    assert!(!e.retryable);
 }
 
 #[test]
@@ -179,18 +174,8 @@ fn a_tool_that_cancels_its_own_coding_turn_is_a_failed_turn() {
         "the tool reported the turn as cancelled",
     ));
     let e = r.agent.turn(&dev_turn()).unwrap_err();
-    assert_ne!(
-        e.reason.as_deref(),
-        Some(TURN_CANCELLED),
-        "reason {:?}",
-        e.reason
-    );
-    assert_ne!(
-        e.reason.as_deref(),
-        Some(DAEMON_STOPPING),
-        "reason {:?}",
-        e.reason
-    );
+    assert_ne!(e.reason.as_deref(), Some(TURN_CANCELLED));
+    assert_ne!(e.reason.as_deref(), Some(DAEMON_STOPPING));
 }
 
 fn choose_stage(r: &Rig, stage: &str, role: &str) {
