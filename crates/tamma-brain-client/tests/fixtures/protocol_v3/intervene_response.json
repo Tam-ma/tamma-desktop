@@ -1,0 +1,52 @@
+{
+  "protocol_version": "v3",
+  "run_token": "v1.tok4",
+  "decision": {
+    "kind": "await_human",
+    "body": {
+      "wait_id": "wait-1",
+      "step_seq": 0,
+      "stage_id": "preflight",
+      "kind": "question",
+      "reason_code": "preflight.test_command",
+      "question": "Which command runs the tests?",
+      "options": [
+        {
+          "id": "npm-test",
+          "label": "npm test"
+        },
+        {
+          "id": "stop",
+          "label": "Stop"
+        }
+      ],
+      "expires_at_ms": 0,
+      "allow_auto_answer": true,
+      "answer_stays_local": true,
+      "insistence": {
+        "level": "critical",
+        "why": "Without tests the change cannot be verified.",
+        "risk_summary": "Broken code could be delivered.",
+        "is_follow_up": true
+      },
+      "narration": {
+        "label": "Repository hygiene",
+        "message": "Checking what the repository tracks.",
+        "why": "Secrets must never be pushed.",
+        "importance": "important"
+      },
+      "poll_interval_ms": 5000
+    }
+  },
+  "narration": {
+    "label": "Queued",
+    "message": "Waiting for a free slot.",
+    "importance": "normal"
+  },
+  "remaining_stages": [
+    {
+      "stage_id": "push",
+      "label": "Push"
+    }
+  ]
+}

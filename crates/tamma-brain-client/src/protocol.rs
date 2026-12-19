@@ -11,6 +11,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::protocol_v3::*;
+
 /// Protocol version string echoed in every response.
 pub const PROTOCOL_VERSION: &str = "v1";
 /// Protocol v2 adds the non-terminal `await_human` decision, the delivery stages (`push`,
@@ -51,6 +53,12 @@ pub mod paths {
     /// Ends a root run the seat owns (`halt: cancelled`). Full Brain only.
     pub const CANCEL: &str = "/v1/workflows/cancel";
     pub const HEALTHZ: &str = "/healthz";
+    /// v3, full Brain only: a fact-only trigger (project added, repo pulled, ...).
+    pub const TRIGGERS_FIRE: &str = "/v1/triggers/fire";
+    /// v3, full Brain only: work Brain promoted since the last poll.
+    pub const TRIGGERS_PENDING: &str = "/v1/triggers/pending";
+    /// v3, full Brain only: steer, skip or redirect a running or paused run.
+    pub const INTERVENE: &str = "/v1/workflows/intervene";
 }
 
 /// Input bounds enforced server-side (used for client-side pre-validation).
@@ -238,7 +246,8 @@ pub struct RevokeDeviceResponse {
 
 /// Start a run of a **server-side** playbook. Only `workflow_id` selects the workflow;
 /// user-authored workflow definitions are not accepted (unknown fields are rejected).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `PartialEq` without `Eq`: v3 `client_facts` carries `f32` cost weights.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StartRunRequest {
     pub workflow_id: String,
@@ -259,15 +268,31 @@ pub struct StartRunRequest {
     /// that run's `follow_up.run_id` as `client_request_id`, so a second start replays the first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow_up_of: Option<FollowUpOf>,
+    /// v3: closed facts measured on this computer (never paths or text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_facts: Option<ClientStartFacts>,
 }
 
 /// The client runs the `file_issue` step: it files (or reuses, by exact title) a tracker issue
 /// for review findings deferred as a known issue or tech debt (Tamma #745).
 pub const CAPABILITY_FILE_ISSUE: &str = "file_issue";
 
-/// The capabilities a start declares: `file_issue` on v2 runs only (a v1 run never gets it).
+/// The capabilities a start declares: `file_issue` on v2 and v3 runs (a v1 run never gets it),
+/// and on v3 also `full_v3`, the master activation flag v3 is only negotiated with.
 pub fn capabilities_for(protocol_version: Option<&str>) -> Option<Vec<String>> {
-    (protocol_version == Some(PROTOCOL_VERSION_V2)).then(|| vec![CAPABILITY_FILE_ISSUE.to_owned()])
+    match protocol_version {
+        Some(PROTOCOL_VERSION_V2) => Some(vec![CAPABILITY_FILE_ISSUE.to_owned()]),
+        Some(PROTOCOL_VERSION_V3) => Some(vec![
+            CAPABILITY_FILE_ISSUE.to_owned(),
+            capabilities::FULL_V3.to_owned(),
+        ]),
+        _ => None,
+    }
+}
+
+/// Whether `version` is v2 or later (`run_context`, waits, delivery stages).
+pub fn is_v2_or_higher(version: Option<&str>) -> bool {
+    matches!(version, Some(PROTOCOL_VERSION_V2 | PROTOCOL_VERSION_V3))
 }
 
 /// A start's link to the run whose deferred issue it fixes.
@@ -319,10 +344,47 @@ impl RunContext {
 pub struct StartRunResponse {
     pub protocol_version: String,
     pub run_id: String,
+    /// v3: the workflow Brain resolved (never `"auto"`); sealed in the run token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<String>,
     pub pack_version: String,
     pub workflow_version: String,
     pub run_token: String,
-    pub directive: StepDirective,
+    /// Always on v1/v2; on v3 only when `decision` is `execute`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directive: Option<StepDirective>,
+    /// v3: the first decision (`execute`, a preflight `await_human`, `halt` or `complete`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<Decision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narration: Option<NarrationCue>,
+}
+
+impl StartRunResponse {
+    /// The run's first decision: v3's `decision`, else v1/v2's `directive` to execute. `None`
+    /// when the server sent neither (a malformed start).
+    pub fn first_decision(&self) -> Option<Decision> {
+        match (&self.decision, &self.directive) {
+            (Some(d), _) => Some(d.clone()),
+            (None, Some(directive)) => Some(Decision::Execute(directive.clone())),
+            (None, None) => None,
+        }
+    }
+
+    /// The workflow to record for the run: the resolved v3 `workflow_id`, else the requested one.
+    pub fn resolved_workflow_id<'a>(&'a self, requested: &'a str) -> &'a str {
+        self.workflow_id.as_deref().unwrap_or(requested)
+    }
+
+    /// The stage and step the run starts at (empty and `0` for a start that ends the run).
+    pub fn first_position(&self) -> (&str, u32) {
+        match (&self.decision, &self.directive) {
+            (Some(Decision::Execute(d)), _) | (None, Some(d)) => (&d.stage_id, d.step_seq),
+            (Some(Decision::AwaitHuman(w)), _) => (&w.stage_id, w.step_seq),
+            (Some(Decision::SpawnSubWorkflows(s)), _) => (&s.stage_id, s.step_seq),
+            _ => ("", 0),
+        }
+    }
 }
 
 /// A single, disposable, task-specific work order.
@@ -347,6 +409,9 @@ pub struct StepDirective {
     pub directive_hash: String,
     pub expires_at_ms: u64,
     pub watermark_id: String,
+    /// v3 fields (`step_kind`, `narration`, `timeout_ms`, ...), omitted when unset.
+    #[serde(flatten)]
+    pub v3: DirectiveV3,
 }
 
 impl std::fmt::Debug for StepDirective {
@@ -358,6 +423,7 @@ impl std::fmt::Debug for StepDirective {
             .field("role", &self.role)
             .field("recommended_tier", &self.recommended_tier)
             .field("exact_calls", &self.exact_calls.len())
+            .field("step_kind", &self.v3.step_kind)
             .finish_non_exhaustive()
     }
 }
@@ -371,13 +437,23 @@ pub enum ExactCall {
         tier: ModelTier,
         allowed_tools: Vec<String>,
         max_turns: u16,
+        /// v3: wall-clock budget of the turn.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     VerifyGate {
         gate_id: String,
         required_checks: Vec<String>,
+        /// v3: where each check comes from and whether it is required.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        checks: Vec<CheckSpec>,
     },
     GitAction {
         action_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_detached: Option<bool>,
     },
     McpTool {
         server: String,
@@ -386,6 +462,27 @@ pub enum ExactCall {
     },
     /// File (or reuse, by exact title) a tracker issue for deferred review findings (#745).
     FileIssue(FileIssueCall),
+    /// v3: measure closed project, git, check or hygiene facts.
+    ProjectProbe { probes: Vec<ProjectProbeKind> },
+    /// v3: one repo-hygiene operation.
+    HygieneAction { action: HygieneOp },
+    /// v3: measure the completion gates before Brain decides `complete`.
+    DoneFacts { checks: Vec<String> },
+    /// v3: one closed tracker action (e.g. `close_issue`).
+    TrackerAction { action: String },
+}
+
+impl ExactCall {
+    /// Whether this call exists only in protocol v3 (a v1/v2 run never receives it).
+    pub const fn is_v3_only(&self) -> bool {
+        matches!(
+            self,
+            ExactCall::ProjectProbe { .. }
+                | ExactCall::HygieneAction { .. }
+                | ExactCall::DoneFacts { .. }
+                | ExactCall::TrackerAction { .. }
+        )
+    }
 }
 
 /// The `file_issue` exact call. Every text in it is untrusted: the body is posted as given,
@@ -549,6 +646,10 @@ impl ExactCall {
             ExactCall::GitAction { .. } => "git_action",
             ExactCall::McpTool { .. } => "mcp_tool",
             ExactCall::FileIssue(_) => "file_issue",
+            ExactCall::ProjectProbe { .. } => "project_probe",
+            ExactCall::HygieneAction { .. } => "hygiene_action",
+            ExactCall::DoneFacts { .. } => "done_facts",
+            ExactCall::TrackerAction { .. } => "tracker_action",
         }
     }
 }
@@ -597,7 +698,8 @@ fn unknown_document_label(label: &str) -> bool {
     )
 }
 
-pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
+/// The allowlisted reason or outcome code `value`, or `None` (only these reach the wire).
+pub fn receipt_reason(value: &str) -> Option<&str> {
     match value {
         "cancelled"
         | "review.missing_verdict"
@@ -630,7 +732,10 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         | "file_issue.failed"
         | "file_issue.no_permission"
         | "file_issue.no_token"
-        | "file_issue.invalid_call" => Some(value),
+        | "file_issue.invalid_call"
+        // v3: a verify gate refused to run (never bypassed at any dial).
+        | "verify_gate.pin_broken"
+        | "verify_gate.confinement_failed" => Some(value),
         // The `git-commit-push` / `repo-hygiene` step and run outcomes (REPO-HYGIENE-CONTRACT).
         v if is_hygiene_outcome(v) => Some(value),
         _ => None,
@@ -689,7 +794,11 @@ pub const HYGIENE_STEPS: &[(&str, &str, &[&str])] = &[
         "approve",
         &["not-needed", "waiting-approval", "approved", "declined"],
     ),
-    ("repo-hygiene", "apply", &["applied", "skipped", "failed"]),
+    (
+        "repo-hygiene",
+        "apply",
+        &["applied", "skipped", "proposal-changed", "failed"],
+    ),
     ("repo-hygiene", "report", &["reported"]),
 ];
 
@@ -719,9 +828,18 @@ fn is_hygiene_outcome(value: &str) -> bool {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HygieneCounts {
-    pub secret: u64,
-    pub generated: u64,
-    pub local: u64,
+    pub secret: u32,
+    pub generated: u32,
+    pub local: u32,
+}
+
+impl HygieneCounts {
+    /// Whether any count is over [`MAX_HYGIENE_COUNT`].
+    pub fn out_of_range(&self) -> bool {
+        [self.secret, self.generated, self.local]
+            .iter()
+            .any(|n| *n > MAX_HYGIENE_COUNT)
+    }
 }
 
 /// A `git-commit-push` / `repo-hygiene` step receipt: the contract's only shape. Categories,
@@ -731,13 +849,19 @@ pub struct HygieneCounts {
 #[serde(deny_unknown_fields)]
 pub struct HygieneReceipt {
     pub workflow_id: String,
-    /// The Desktop run id (`wf-<uuid v7>`), the only id Brain holds.
+    /// The Desktop run id (`wf-<uuid v7>`), the only id Brain holds. On the wire it is the
+    /// bare 36-character UUID v7 (TammaBrain `RepoRunId`): the `wf-` prefix is dropped.
+    #[serde(serialize_with = "bare_run_id")]
     pub run_id: String,
     pub step_id: String,
     pub outcome: String,
     pub counts: HygieneCounts,
-    pub rules_added: u64,
-    pub files_untracked: u64,
+    pub rules_added: u32,
+    pub files_untracked: u32,
+}
+
+fn bare_run_id<S: serde::Serializer>(v: &str, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(v.strip_prefix("wf-").unwrap_or(v))
 }
 
 impl HygieneReceipt {
@@ -757,6 +881,13 @@ impl HygieneReceipt {
     /// Parses and sanitizes one receipt (unknown fields and unknown strings are refused).
     pub fn from_value(v: serde_json::Value) -> Option<Self> {
         serde_json::from_value::<Self>(v).ok()?.sanitize()
+    }
+
+    /// Whether any of the five counts is over [`MAX_HYGIENE_COUNT`].
+    pub fn count_out_of_range(&self) -> bool {
+        self.counts.out_of_range()
+            || self.rules_added > MAX_HYGIENE_COUNT
+            || self.files_untracked > MAX_HYGIENE_COUNT
     }
 }
 
@@ -864,6 +995,49 @@ pub struct StepReceipt {
     /// `file_issue` stage: the issue filed or reused (with `action_outcome: done`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filed_issue: Option<FiledIssue>,
+    /// v3 facts (project, checks, done gates, hygiene, the dial, ...), omitted when unset.
+    #[serde(flatten)]
+    pub v3: ReceiptV3,
+}
+
+impl StepReceipt {
+    /// A receipt with only `status` (every other field unset).
+    pub fn status_only(status: ReceiptStatus) -> Self {
+        StepReceipt {
+            status,
+            documents: Vec::new(),
+            tests_passed: None,
+            lint_passed: None,
+            review_approved: None,
+            changed: None,
+            notes: None,
+            child_summaries: Vec::new(),
+            triage: None,
+            action_outcome: None,
+            action_key: None,
+            requirements: None,
+            debug: None,
+            coding: None,
+            review_issues: None,
+            filed_issue: None,
+            v3: ReceiptV3::default(),
+        }
+    }
+
+    /// The receipt to send when a hygiene count is over [`MAX_HYGIENE_COUNT`]: a plain
+    /// `failed` with no notes and no hygiene fields. The count is never clamped, and
+    /// [`HYGIENE_COUNT_OUT_OF_RANGE`] goes only to the local log, never on the wire. Any other
+    /// receipt is returned unchanged.
+    pub fn bound_hygiene(self) -> Self {
+        if !self.v3.hygiene_count_out_of_range() {
+            return self;
+        }
+        tracing::warn!(
+            code = HYGIENE_COUNT_OUT_OF_RANGE,
+            "hygiene receipt not sent"
+        );
+        StepReceipt::status_only(ReceiptStatus::Failed)
+    }
 }
 
 /// One review finding on the wire: the cell's `ReviewIssueRef` (`id`, `severity`, `category`).
@@ -949,6 +1123,14 @@ pub struct NextStepResponse {
     pub protocol_version: String,
     pub run_token: String,
     pub decision: Decision,
+    /// v3 (also on `/respond`): stages still to run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remaining_stages: Vec<StageRef>,
+    /// v3: the stage the preceding `/respond` or `/intervene` skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_stage: Option<StageRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narration: Option<NarrationCue>,
 }
 
 /// What the client must do next.
@@ -1004,6 +1186,9 @@ pub struct AwaitHumanDirective {
     /// Questions to answer in one go (`desktop-requirements`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<WaitQuestion>,
+    /// v3 fields (`answer_stays_local`, `insistence`, `narration`, ...), omitted when unset.
+    #[serde(flatten)]
+    pub v3: WaitV3,
 }
 
 /// Who answered a paused run (audit only; the workflow treats both the same).
@@ -1104,6 +1289,12 @@ pub mod event_kind {
     pub const RUN_RESUMED: &str = "run.resumed";
     pub const RUN_HUMAN_WAIT_EXPIRED: &str = "run.human_wait_expired";
     pub const RUN_FINISHED: &str = "run.finished";
+    /// v3 event kinds.
+    pub const NARRATION: &str = "narration";
+    pub const INTERVENTION_APPLIED: &str = "intervention.applied";
+    pub const INSIST_ACKNOWLEDGED: &str = "insist.acknowledged";
+    pub const RUN_INTERRUPTED: &str = "run.interrupted";
+    pub const STEP_SKIPPED: &str = "step.skipped";
 }
 
 /// `POST /v1/workflows/events`: events with `seq > after_seq` of a run this seat owns.
@@ -1179,6 +1370,12 @@ pub struct RunSummary {
     /// Review findings its child runs deferred, carried up at fan-in (follow-ups on the root).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub child_deferrals: Vec<Deferral>,
+    /// v3: why the run went ahead on an assumption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumption_reason: Option<String>,
+    /// v3: Brain's closing narration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narration: Option<NarrationCue>,
 }
 
 impl RunSummary {
@@ -1249,6 +1446,9 @@ impl HaltCode {
 pub struct HaltReason {
     pub code: HaltCode,
     pub message: String,
+    /// v3: the stages left undone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remaining_stages: Vec<StageRef>,
 }
 
 /// `POST /v1/workflows/active`: the seat's unfinished root runs; the filters only narrow it.
@@ -1331,6 +1531,9 @@ pub struct ActiveRunsResponse {
 #[serde(deny_unknown_fields)]
 pub struct CancelRunRequest {
     pub run_token: String,
+    /// v3: the checkout's hygiene sequence when a `repo-hygiene` / `new-project` run stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_hygiene_seq: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1490,7 +1693,12 @@ mod hygiene_receipt_tests {
     #[test]
     fn only_the_contract_shape_and_strings_are_accepted() {
         let r = HygieneReceipt::from_value(good()).unwrap();
-        assert_eq!(serde_json::to_value(&r).unwrap(), good_with(&r.run_id));
+        // On the wire the run id is the bare UUID v7 (TammaBrain `RepoRunId`): no `wf-`.
+        let bare = r
+            .run_id
+            .strip_prefix("wf-")
+            .expect("the local id keeps its prefix");
+        assert_eq!(serde_json::to_value(&r).unwrap(), good_with(bare));
         // Any extra field (a path, a message, a digest) is refused.
         for extra in ["path", "paths", "message", "digest", "glob"] {
             let mut v = good();
@@ -1624,6 +1832,7 @@ mod tests {
         let d = Decision::Halt(HaltReason {
             code: HaltCode::RunExpired,
             message: "m".into(),
+            remaining_stages: Vec::new(),
         });
         let v = serde_json::to_value(&d).unwrap();
         assert_eq!(v["kind"], "halt");
@@ -1633,6 +1842,8 @@ mod tests {
         }))
         .unwrap_or(ExactCall::GitAction {
             action_key: String::new(),
+            allow_detached: None,
+            base_ref: None,
         });
         assert_eq!(call.kind(), "git_action");
     }
@@ -1735,6 +1946,7 @@ mod tests {
             directive_hash: "h".into(),
             expires_at_ms: 0,
             watermark_id: "WM-MARKER".into(),
+            v3: Default::default(),
         };
         let shown = format!("{d:?}");
         assert!(!shown.contains("MARKER"), "{shown}");

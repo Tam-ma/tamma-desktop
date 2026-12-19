@@ -1,0 +1,12 @@
+{
+  "kind": "attach_existing",
+  "body": {
+    "run_id": "run-4",
+    "workflow_id": "new-project",
+    "narration": {
+      "label": "Queued",
+      "message": "Waiting for a free slot.",
+      "importance": "normal"
+    }
+  }
+}

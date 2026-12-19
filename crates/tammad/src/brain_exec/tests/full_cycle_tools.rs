@@ -29,11 +29,13 @@ fn plan_directive() -> StepDirective {
             tier: ModelTier::Frontier,
             allowed_tools: tools(&["read", "grep", "glob"]),
             max_turns: 24,
+            timeout_ms: None,
         }],
         max_retries: 2,
         directive_hash: "0".repeat(64),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        v3: Default::default(),
     }
 }
 

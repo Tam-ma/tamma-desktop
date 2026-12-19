@@ -655,8 +655,8 @@ async fn requirements_question_is_answered_on_the_wait_that_produced_it() {
         .svc
         .requirements_next_step(&NextStepRequest {
             run_token: started.run_token,
-            step_seq: started.directive.step_seq,
-            stage_id: started.directive.stage_id,
+            step_seq: started.directive.as_ref().unwrap().step_seq,
+            stage_id: started.directive.as_ref().unwrap().stage_id.clone(),
             receipt: serde_json::from_value(json!({"status":"succeeded","requirements":{}}))
                 .unwrap(),
         })
@@ -745,7 +745,7 @@ async fn approving_requirements_hands_the_same_document_to_the_next_workflow() {
         .requirements_start(context(), "publish-approval")
         .await
         .unwrap();
-    let assessed=s.svc.requirements_next_step(&NextStepRequest{run_token:started.run_token,step_seq:started.directive.step_seq,stage_id:started.directive.stage_id,receipt:serde_json::from_value(json!({"status":"succeeded","requirements":{"verdict":"proceed","cause_unknown":true}})).unwrap()}).await.unwrap();
+    let assessed=s.svc.requirements_next_step(&NextStepRequest{run_token:started.run_token,step_seq:started.directive.as_ref().unwrap().step_seq,stage_id:started.directive.as_ref().unwrap().stage_id.clone(),receipt:serde_json::from_value(json!({"status":"succeeded","requirements":{"verdict":"proceed","cause_unknown":true}})).unwrap()}).await.unwrap();
     let Decision::Execute(write) = assessed.decision else {
         panic!("write step missing")
     };
@@ -807,8 +807,8 @@ async fn mock_brain_records_user_skipped_only_when_user_chooses_proceed() {
             .svc
             .requirements_next_step(&NextStepRequest {
                 run_token: started.run_token,
-                step_seq: started.directive.step_seq,
-                stage_id: started.directive.stage_id,
+                step_seq: started.directive.as_ref().unwrap().step_seq,
+                stage_id: started.directive.as_ref().unwrap().stage_id.clone(),
                 receipt: serde_json::from_value(
                     json!({"status":"succeeded","requirements":{"verdict":"clarify"}}),
                 )

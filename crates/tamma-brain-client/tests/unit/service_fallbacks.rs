@@ -41,6 +41,7 @@ fn interrupted_configuration_uses_volatile_issuer_storage_and_refuses_steps() ->
     let call = ExactCall::VerifyGate {
         gate_id: "test".into(),
         required_checks: vec![],
+        checks: Vec::new(),
     };
     let outcome = svc.executor().execute(&context, &call);
     assert!(outcome.note.as_deref() == Some("verify_gate.no_executor"));

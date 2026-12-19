@@ -36,6 +36,7 @@ pub fn start_request(context: RunContext, client_request_id: &str) -> StartRunRe
         // Requirements runs defer no review findings, so they file no issues.
         capabilities: None,
         follow_up_of: None,
+        client_facts: None,
     }
 }
 
@@ -134,6 +135,7 @@ impl BrainService {
         self.client()?
             .cancel_run(&CancelRunRequest {
                 run_token: run_token.to_owned(),
+                stopped_hygiene_seq: None,
             })
             .await
     }

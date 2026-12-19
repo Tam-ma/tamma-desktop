@@ -74,6 +74,7 @@ pub fn start_request(
         run_context: Some(context),
         capabilities: crate::protocol::capabilities_for(Some(PROTOCOL_VERSION_V2)),
         follow_up_of: None,
+        client_facts: None,
     }
 }
 
@@ -460,6 +461,7 @@ impl BrainService {
         self.client()?
             .cancel_run(&CancelRunRequest {
                 run_token: run_token.to_owned(),
+                stopped_hygiene_seq: None,
             })
             .await
     }

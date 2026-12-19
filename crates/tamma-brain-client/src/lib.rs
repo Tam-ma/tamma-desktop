@@ -41,6 +41,7 @@ pub mod mock_auth;
 pub mod mock_issuer;
 pub mod oidc;
 pub mod protocol;
+mod protocol_v3;
 pub mod requirements;
 pub mod scrub;
 pub mod seat_refresh;

@@ -1,0 +1,70 @@
+{
+  "status": "succeeded",
+  "tests_passed": true,
+  "project_facts": {
+    "project_type": "code_single",
+    "is_git_repo": true,
+    "has_remote": true,
+    "default_branch_present": true,
+    "head_detached": false,
+    "has_agent_instructions": true,
+    "instruction_kinds": [
+      "agents_md"
+    ],
+    "languages": [
+      "rust",
+      "typescript"
+    ]
+  },
+  "check_facts": {
+    "has_confirmed_test": false,
+    "test_candidate_count": 1,
+    "test_unambiguous": true,
+    "test_pin_eligible": true,
+    "has_confirmed_lint": true,
+    "lint_candidate_count": 1,
+    "lint_unambiguous": true,
+    "lint_pin_eligible": true,
+    "pin_intact": true
+  },
+  "check_results": [
+    {
+      "check_id": "tests",
+      "status": "passed",
+      "duration_ms": 41210,
+      "timed_out": false
+    },
+    {
+      "check_id": "lint",
+      "status": "timed_out",
+      "duration_ms": 600000,
+      "timed_out": true
+    }
+  ],
+  "done_checks": [
+    {
+      "gate_id": "tests",
+      "status": "passed"
+    },
+    {
+      "gate_id": "docs",
+      "status": "not_applicable",
+      "reason_code": "no_docs"
+    }
+  ],
+  "premerge_facts": {
+    "checked_tree_matches": true,
+    "secret_scan_clean": true,
+    "base_current": false,
+    "remote_exists": true,
+    "head_detached": false
+  },
+  "review_verdict": "needs_discussion",
+  "unsupported_tools": [
+    "browser"
+  ],
+  "interrupted": false,
+  "timed_out": false,
+  "attempts_used": 2,
+  "autonomy_dial": 100
+}

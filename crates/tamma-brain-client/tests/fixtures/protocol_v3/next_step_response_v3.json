@@ -1,0 +1,40 @@
+{
+  "protocol_version": "v3",
+  "run_token": "v1.tok3",
+  "decision": {
+    "kind": "halt",
+    "body": {
+      "code": "cancelled",
+      "message": "Stopped by you.",
+      "remaining_stages": [
+        {
+          "stage_id": "review",
+          "label": "Review"
+        },
+        {
+          "stage_id": "push",
+          "label": "Push"
+        }
+      ]
+    }
+  },
+  "remaining_stages": [
+    {
+      "stage_id": "review",
+      "label": "Review"
+    },
+    {
+      "stage_id": "push",
+      "label": "Push"
+    }
+  ],
+  "skipped_stage": {
+    "stage_id": "lint",
+    "label": "Lint"
+  },
+  "narration": {
+    "label": "Queued",
+    "message": "Waiting for a free slot.",
+    "importance": "normal"
+  }
+}

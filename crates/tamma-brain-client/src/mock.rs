@@ -983,6 +983,7 @@ fn directive(
         directive_hash: "0".repeat(64),
         expires_at_ms: now_ms() + 600_000,
         watermark_id: format!("wm-{marker}"),
+        v3: Default::default(),
     }
 }
 
@@ -1056,6 +1057,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             "run_context",
             "capabilities",
             "follow_up_of",
+            "client_facts",
         ]
     };
     if body
@@ -1067,7 +1069,9 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
     let Some(workflow) = body["workflow_id"].as_str() else {
         return err(400, ErrorCode::BadRequest, "workflow_id");
     };
-    let v2_body = body["protocol_version"] == PROTOCOL_VERSION_V2;
+    // v3 (full Brain, `full_v3`) keeps every v2 feature.
+    let v3_body = body["protocol_version"] == crate::protocol::PROTOCOL_VERSION_V3 && !st.v1_only;
+    let v2_body = body["protocol_version"] == PROTOCOL_VERSION_V2 || v3_body;
     if body.get("run_context").is_some() && !v2_body {
         return err(400, ErrorCode::BadRequest, "run_context needs v2");
     }
@@ -1144,6 +1148,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             tier: ModelTier::Balanced,
             allowed_tools: vec!["read".into()],
             max_turns: 3,
+            timeout_ms: None,
         }]
     } else if full {
         vec![
@@ -1152,13 +1157,17 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
                 tier: ModelTier::Balanced,
                 allowed_tools: vec!["read".into()],
                 max_turns: 4,
+                timeout_ms: None,
             },
             ExactCall::VerifyGate {
                 gate_id: "g1".into(),
                 required_checks: vec!["tests".into(), "lint".into()],
+                checks: Vec::new(),
             },
             ExactCall::GitAction {
                 action_key: "commit".into(),
+                allow_detached: None,
+                base_ref: None,
             },
             ExactCall::McpTool {
                 server: "tamma".into(),
@@ -1172,6 +1181,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             tier: ModelTier::Balanced,
             allowed_tools: vec![],
             max_turns: 2,
+            timeout_ms: None,
         }]
     } else if workflow == "provider_turn.v1" {
         vec![ExactCall::ProviderTurn {
@@ -1179,11 +1189,15 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             tier: ModelTier::Balanced,
             allowed_tools: vec!["read".into()],
             max_turns: 3,
+            timeout_ms: None,
         }]
     } else {
         Vec::new()
     };
     let d = first.unwrap_or_else(|| directive(&ctx.marker, 1, "plan", Role::Planner, calls));
+    if v3_body {
+        return v3_start(ctx, st, &run_id, workflow, token, d);
+    }
     (
         200,
         json!({
@@ -1191,6 +1205,71 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             "workflow_version": d.workflow_version, "run_token": token, "directive": d,
         }),
     )
+}
+
+/// The workflow the mock resolves `auto` to on a v3 start.
+pub const V3_AUTO_RESOLVED: &str = "desktop-issue-cycle";
+
+/// A v3 start: the resolved `workflow_id`, and `auto` opens on a preflight `await_human`
+/// (`wait-1`, no directive) as the cell does when it needs an answer before step 1.
+fn v3_start(
+    ctx: &Ctx,
+    st: &mut State,
+    run_id: &str,
+    workflow: &str,
+    token: String,
+    d: StepDirective,
+) -> (u16, Value) {
+    let resolved = if workflow == "auto" {
+        V3_AUTO_RESOLVED
+    } else {
+        workflow
+    };
+    let mut body = json!({
+        "protocol_version": crate::protocol::PROTOCOL_VERSION_V3, "run_id": run_id,
+        "workflow_id": resolved, "pack_version": d.pack_version,
+        "workflow_version": d.workflow_version, "run_token": token,
+    });
+    if workflow != "auto" {
+        body["directive"] = json!(d);
+        body["decision"] = json!(Decision::Execute(d));
+        return (200, body);
+    }
+    let wait_id = "wait-1".to_owned();
+    let expires_at_ms = now_ms() + 600_000;
+    if let Some(r) = st.runs.get_mut(run_id) {
+        r.waiting = Some((wait_id.clone(), expires_at_ms));
+        r.event(json!({"kind": "run.awaiting_human", "stage_id": "preflight", "wait_id": wait_id}));
+    }
+    let wait = AwaitHumanDirective {
+        wait_id,
+        step_seq: 0,
+        stage_id: "preflight".into(),
+        kind: HumanWaitKind::Question,
+        reason_code: Some("preflight.test_command".into()),
+        question: format!("Which test command? {}", ctx.marker),
+        options: vec![
+            WaitOption {
+                id: "approve".into(),
+                label: "Use it".into(),
+            },
+            WaitOption {
+                id: "reject".into(),
+                label: "Stop".into(),
+            },
+        ],
+        action_key: None,
+        assumed: None,
+        assumption_reason: None,
+        expires_at_ms,
+        questions: Vec::new(),
+        v3: crate::protocol::WaitV3 {
+            answer_stays_local: true,
+            ..Default::default()
+        },
+    };
+    body["decision"] = json!(Decision::AwaitHuman(wait));
+    (200, body)
 }
 
 fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
@@ -1287,6 +1366,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         assumption_reason: None,
                         expires_at_ms,
                         questions: Vec::new(),
+                        v3: Default::default(),
                     });
                     return (
                         200,
@@ -1337,6 +1417,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         assumption_reason: None,
                         expires_at_ms,
                         questions: Vec::new(),
+                        v3: Default::default(),
                     });
                     return (
                         200,
@@ -1386,6 +1467,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 assumption_reason: None,
                 expires_at_ms,
                 questions: Vec::new(),
+                v3: Default::default(),
             });
             return (
                 200,
@@ -1414,6 +1496,8 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             fix: None,
             regression_test: None,
             coding: None,
+            assumption_reason: None,
+            narration: None,
         });
         if let Some(r) = st.runs.get_mut(run_id) {
             r.ended = serde_json::to_value(&d).ok();
@@ -1446,9 +1530,12 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                                     "run_tests".into(),
                                 ],
                                 max_turns: 40,
+                                timeout_ms: None,
                             },
                             ExactCall::GitAction {
                                 action_key: "commit".into(),
+                                allow_detached: None,
+                                base_ref: None,
                             },
                         ],
                     );
@@ -1633,6 +1720,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                             tier: ModelTier::Fast,
                             allowed_tools: vec![],
                             max_turns: 2,
+                            timeout_ms: None,
                         }],
                     ),
                 });
@@ -1727,6 +1815,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         tier: ModelTier::Balanced,
                         allowed_tools: vec!["read".into()],
                         max_turns: 2,
+                        timeout_ms: None,
                     }],
                 ));
                 return (
@@ -2159,6 +2248,8 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
                 fix: None,
                 regression_test: None,
                 coding: None,
+                assumption_reason: None,
+                narration: None,
             });
             r.ended = Some(json!(d));
             req_ok(token, json!(d))

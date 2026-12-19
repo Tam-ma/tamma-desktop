@@ -223,7 +223,12 @@ async fn a_debug_run_starts_with_a_fixed_title_and_sends_only_closed_values() {
         .devrun_start(DESKTOP_DEBUG_WORKFLOW_ID, context(), &labels, "req-1")
         .await
         .unwrap();
-    assert!(started.directive.compiled_brief.contains(MARKER));
+    assert!(started
+        .directive
+        .as_ref()
+        .unwrap()
+        .compiled_brief
+        .contains(MARKER));
     let (_, body) = mock
         .requests()
         .into_iter()

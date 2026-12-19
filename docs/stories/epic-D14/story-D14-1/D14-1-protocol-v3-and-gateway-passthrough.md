@@ -1,6 +1,6 @@
 # Story D14-1: Protocol v3 Plumbing, Token Claims & Gateway Mapping
 
-**Status:** drafted · **Priority:** P0 · **Audit Rows:** Foundation (enables rows 1–49) · **Est. Effort:** 5–7 days
+**Status:** in-progress · **Priority:** P0 · **Audit Rows:** Foundation (enables rows 1–49) · **Est. Effort:** 5–7 days
 
 ## User Story
 
@@ -60,3 +60,24 @@ Follow [Architecture §2](../../../architecture/FULL-MODE-BRAIN-DRIVEN.md#2-prot
 ## Dependencies
 
 - None (first story in Epic D14).
+
+## Implementation Status (2026-12-19)
+
+| Part | Where | State |
+|---|---|---|
+| Desktop: v3 DTOs, routes, capabilities, receipt reasons, event kinds (`tamma-brain-client/src/protocol_v3.rs`, `protocol.rs`) | Desktop PR (this story) | done |
+| Desktop: strict `autonomy_dial` (`ClientStartFacts.validate`, `client::validate_receipt`), `FireTriggerRequest.validate`, scrubbed `InterveneRequest.instruction` | Desktop PR | done |
+| Desktop: hygiene counts `u32` bounded by `MAX_HYGIENE_COUNT`; over the bound → status-only `failed`, `hygiene.count_out_of_range` logged locally only; nested `HygieneReceipt.run_id` sent without `wf-` | Desktop PR | done |
+| Desktop: `client.rs` accepts `run_context` on v2 and v3; v3 + `full_v3` negotiated only on the full Brain behind the off-by-default rollout gate (`TAMMA_BRAIN_FULL_V3=1` / `BrainConfig.full_v3`); Lite stays on v2 | Desktop PR | done |
+| Desktop: `driver.rs` persists the resolved `workflow_id` and drives any first decision (preflight `await_human` pauses with no dummy step) | Desktop PR | done |
+| Shared wire fixtures (`crates/tamma-brain-client/tests/fixtures/protocol_v3/`, valid + `invalid/`) | Desktop PR; copied to Elsa and TammaBrain | done (Desktop); Elsa/TammaBrain parity tests in their PRs |
+| Elsa: `BrainCellDtos.cs`, `BrainCellProtocolVersion`, policies, signed v3 routes, `EnableFullV3` | Tamma PR #763 | open |
+| Gateway: v3 DTOs, run token, negotiation, resolved `workflow_id` sealing, preflight `await_human`, trigger/intervene forwarding | TammaBrain (`feat/d14-1-d15-protocol-v3-roles`, commit `d1a23cf`) | not yet in a PR |
+
+**Run-token version.** TammaBrain `main` already uses plaintext `v5` for `optional_max_turns`, so the
+`flags_ext` extension this story calls "v5" is sealed as plaintext **v6** (v1..v5 still decode with
+`flags_ext = 0`).
+
+**Not in D14-1.** The v3 typed exact calls (`project_probe`, `hygiene_action`, `done_facts`,
+`tracker_action`) are parsed but answered `blocked: unsupported` by `tammad` until D14-6; Desktop
+client calls for `/v1/triggers/*` and `/v1/workflows/intervene` come with D14-5 and D14-3.

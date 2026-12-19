@@ -184,6 +184,7 @@ pub(crate) fn wire_receipt(r: &ReqReceipt) -> StepReceipt {
         debug: None,
         coding: None,
         review_issues: None,
+        v3: Default::default(),
     }
 }
 
@@ -346,13 +347,15 @@ impl RequirementsBackend for BrainRequirements {
         let started = self
             .block(self.service.requirements_start(ctx, run_id))
             .map_err(remote_error)?;
+        // v1/v2 starts carry the first directive; a v3 start may open on any decision.
+        let first = started.first_decision().ok_or_else(|| {
+            remote_error(BrainClientError::Protocol(
+                "start without a decision".into(),
+            ))
+        })?;
         Ok(Advance {
             token: started.run_token,
-            decision: ReqDecision::Execute {
-                stage_id: started.directive.stage_id.clone(),
-                step_seq: started.directive.step_seq,
-                brain_role: Some(started.directive.role.as_str().to_owned()),
-            },
+            decision: decision(first),
             remote_run_id: Some(started.run_id),
         })
     }

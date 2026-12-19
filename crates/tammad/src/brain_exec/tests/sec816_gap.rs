@@ -230,6 +230,7 @@ fn verify(run: &Run) -> (CallOutcome, bool) {
         directive_hash: "0".repeat(64),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        v3: Default::default(),
     };
     let cancel = CancellationToken::new();
     let ctx = StepContext {
@@ -241,6 +242,7 @@ fn verify(run: &Run) -> (CallOutcome, bool) {
     let call = ExactCall::VerifyGate {
         gate_id: "verify".into(),
         required_checks: vec!["test".into()],
+        checks: Vec::new(),
     };
     tokio::task::block_in_place(|| {
         watching_gates_running_checks(&run.w.wf, &run.row.workflow_id, &cancel, || {
@@ -938,6 +940,7 @@ print(json.dumps({
             directive_hash: "0".repeat(64),
             expires_at_ms: 0,
             watermark_id: String::new(),
+            v3: Default::default(),
         };
         let mut delivery = Delivery::default();
         let (outcome, gated) = tokio::task::block_in_place(|| {

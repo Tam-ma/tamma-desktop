@@ -246,9 +246,15 @@ impl DevBackend for BrainDev {
                     .devrun_start(self.workflow_id(), ctx, &spec.labels, run_id),
             )
             .map_err(remote_error)?;
+        // v1/v2 starts carry the first directive; a v3 start may open on any decision.
+        let first = started.first_decision().ok_or_else(|| {
+            remote_error(BrainClientError::Protocol(
+                "start without a decision".into(),
+            ))
+        })?;
         Ok(DevAdvance {
             token: started.run_token,
-            decision: decision(Decision::Execute(started.directive)),
+            decision: decision(first),
             remote_run_id: Some(started.run_id),
             stale: false,
         })

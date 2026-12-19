@@ -1440,7 +1440,9 @@ impl ExactCallExecutor for DaemonExecutor {
             ExactCall::VerifyGate {
                 required_checks, ..
             } => self.verify_gate(ctx, required_checks, &mut delivery),
-            ExactCall::GitAction { action_key } => self.git_action(ctx, action_key, &mut delivery),
+            ExactCall::GitAction { action_key, .. } => {
+                self.git_action(ctx, action_key, &mut delivery)
+            }
             ExactCall::McpTool { server, tool, .. }
                 if server == "github" && tool == "get_pull_request_diff" =>
             {
@@ -1459,6 +1461,12 @@ impl ExactCallExecutor for DaemonExecutor {
             }
             ExactCall::McpTool { .. } => CallOutcome::blocked("mcp_tool.not_approved"),
             ExactCall::FileIssue(f) => return self.file_issue(ctx, f),
+            // v3 typed steps (D14-6) are not executed yet. They are only sent on a v3 run,
+            // which stays behind the off-by-default `full_v3` rollout gate.
+            ExactCall::ProjectProbe { .. }
+            | ExactCall::HygieneAction { .. }
+            | ExactCall::DoneFacts { .. }
+            | ExactCall::TrackerAction { .. } => return CallOutcome::blocked("unsupported"),
         };
         // A delivery action reported `denied` leaves the review standing: the run's fallback
         // (the local merge) delivers that same reviewed change.
@@ -3637,6 +3645,7 @@ mod tests {
             directive_hash: "0".repeat(64),
             expires_at_ms: 0,
             watermark_id: String::new(),
+            v3: Default::default(),
         };
         let ctx = StepContext {
             run_id: "run-1",
@@ -3648,6 +3657,8 @@ mod tests {
             &ctx,
             &ExactCall::GitAction {
                 action_key: "sync".into(),
+                allow_detached: None,
+                base_ref: None,
             },
         );
         assert_eq!(outcome.status, CallStatus::Blocked);
@@ -3664,6 +3675,8 @@ mod tests {
         assert!(!exec.takes_child(tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID));
         let status = ExactCall::GitAction {
             action_key: "status".into(),
+            allow_detached: None,
+            base_ref: None,
         };
         assert_eq!(
             exec.execute(&ctx, &status).note.as_deref(),
@@ -3680,7 +3693,9 @@ mod tests {
                 exec.execute(
                     &ctx,
                     &ExactCall::GitAction {
-                        action_key: key.into()
+                        action_key: key.into(),
+                        allow_detached: None,
+                        base_ref: None,
                     }
                 )
                 .status,
@@ -3705,6 +3720,7 @@ mod tests {
             directive_hash: "0".repeat(64),
             expires_at_ms: 0,
             watermark_id: String::new(),
+            v3: Default::default(),
         }
     }
 
@@ -3734,6 +3750,7 @@ mod tests {
             assumption_reason: None,
             expires_at_ms: 0,
             questions: vec![],
+            v3: Default::default(),
         };
         let cancel = tokio_util::sync::CancellationToken::new();
         for key in ["push", "merge", "open_pull_request"] {
@@ -3763,6 +3780,8 @@ mod tests {
                 &ctx,
                 &ExactCall::GitAction {
                     action_key: key.into(),
+                    allow_detached: None,
+                    base_ref: None,
                 },
             );
             assert_eq!(exec.wait_note(&wait("done_checks_failed")), None, "{key}");
@@ -3795,6 +3814,7 @@ mod tests {
             &ExactCall::VerifyGate {
                 gate_id: "g1".into(),
                 required_checks: vec!["tests".into()],
+                checks: Vec::new(),
             },
         );
         assert_eq!(outcome.status, CallStatus::Blocked);
@@ -3961,6 +3981,7 @@ mod tests {
             directive_hash: "0".repeat(64),
             expires_at_ms: 0,
             watermark_id: String::new(),
+            v3: Default::default(),
         };
         let ctx = StepContext {
             run_id: "run-1",
@@ -3970,6 +3991,8 @@ mod tests {
         };
         let call = |key: &str| ExactCall::GitAction {
             action_key: key.into(),
+            allow_detached: None,
+            base_ref: None,
         };
         let repo_json = |p: &Path| serde_json::json!(p.to_str().unwrap());
 

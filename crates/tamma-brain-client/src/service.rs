@@ -80,6 +80,9 @@ pub struct BrainConfig {
     /// Where the seat sign-in and the device private key are kept: the OS keychain in tammad
     /// ([`crate::seat_vault`]). Never a file.
     pub vault: Arc<dyn SeatVault>,
+    /// Rollout gate of protocol v3 (`TAMMA_BRAIN_FULL_V3=1`): full-Brain starts that would
+    /// use v2 ask for v3 with the `full_v3` capability. Off by default; Lite stays on v2.
+    pub full_v3: bool,
 }
 
 impl BrainConfig {
@@ -98,6 +101,7 @@ impl BrainConfig {
             event_poll: DEFAULT_EVENT_POLL,
             borrowed_seat: false,
             refresh_backoff: crate::seat_refresh::DEFAULT_REFRESH_BACKOFF.to_vec(),
+            full_v3: false,
         }
     }
 
@@ -114,6 +118,7 @@ impl BrainConfig {
         cfg.url_override = env(BRAIN_URL_ENV);
         cfg.auth_url_override = env(AUTH_URL_ENV);
         cfg.borrowed_seat = borrowed_seat_value(std::env::var(BORROWED_SEAT_ENV).ok().as_deref());
+        cfg.full_v3 = crate::driver::full_v3_rollout_enabled();
         cfg
     }
 }
@@ -1513,6 +1518,7 @@ impl BrainService {
             run_context: context,
             capabilities: None,
             follow_up_of: None,
+            client_facts: None,
         };
         let req = StartRunRequest {
             capabilities: crate::protocol::capabilities_for(req.protocol_version.as_deref()),
@@ -1523,7 +1529,8 @@ impl BrainService {
         let driver = RemoteRunDriver::new(self.client()?, self.store.clone(), exec, cancel.clone())
             .with_retry(self.cfg.retry)
             .with_human_waits(self.waits.clone())
-            .with_event_poll(self.cfg.event_poll);
+            .with_event_poll(self.cfg.event_poll)
+            .with_full_v3(self.cfg.full_v3);
         let (started, inserted, route) = match pinned {
             Some(route) => driver
                 .start_on(route, &req)
@@ -1541,6 +1548,11 @@ impl BrainService {
                 run_id: started.run_id,
             });
         }
+        // v1/v2: the first directive; v3: the first decision (a preflight wait included).
+        // `start_on` already refused a start with neither.
+        let first = started.first_decision().ok_or_else(|| {
+            BrainClientError::Protocol("start response carries no directive or decision".into())
+        })?;
         let run_id = started.run_id.clone();
         let (pack_version, workflow_version) = (
             started.pack_version.clone(),
@@ -1553,7 +1565,7 @@ impl BrainService {
         let id = run_id.clone();
         let handle = self.tasks.spawn(async move {
             let outcome = driver
-                .drive(id.clone(), started.run_token, started.directive, 0)
+                .drive_from(id.clone(), started.run_token, first, 0)
                 .await;
             if let Some(observer) = observer {
                 observer(&id, outcome.status());

@@ -1,0 +1,45 @@
+[
+  {
+    "type": "provider_turn",
+    "role": "reviewer",
+    "tier": "frontier",
+    "allowed_tools": [
+      "read"
+    ],
+    "max_turns": 8,
+    "timeout_ms": 1200000
+  },
+  {
+    "type": "git_action",
+    "action_key": "create_worktree",
+    "base_ref": "origin/main",
+    "allow_detached": false
+  },
+  {
+    "type": "project_probe",
+    "probes": [
+      "git_status",
+      "git_remote",
+      "project_type",
+      "agent_instructions",
+      "check_discovery",
+      "hygiene_scan"
+    ]
+  },
+  {
+    "type": "hygiene_action",
+    "action": "propose"
+  },
+  {
+    "type": "done_facts",
+    "checks": [
+      "tests",
+      "lint",
+      "docs"
+    ]
+  },
+  {
+    "type": "tracker_action",
+    "action": "close_issue"
+  }
+]

@@ -162,6 +162,28 @@ pub struct ChildRun {
     pub completion_proof: String,
 }
 
+/// A start response the driver can run: a first decision, and on v3 a resolved workflow id
+/// (never `auto`, never blank). The server's text is never echoed into the error.
+pub fn check_start_response(resp: &StartRunResponse) -> BrainResult<()> {
+    if resp.first_decision().is_none() {
+        return Err(BrainClientError::Protocol(
+            "start response carries no directive or decision".into(),
+        ));
+    }
+    if let Some(id) = resp.workflow_id.as_deref() {
+        let ok = !id.is_empty()
+            && id != "auto"
+            && id.len() <= crate::protocol::limits::MAX_ID_CHARS
+            && !id.chars().any(char::is_control);
+        if !ok {
+            return Err(BrainClientError::Protocol(
+                "start response carries an unresolved workflow_id".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The call executed when a directive carries no `exact_calls`: one role turn.
 pub fn default_turn(d: &StepDirective) -> ExactCall {
     ExactCall::ProviderTurn {
@@ -169,6 +191,7 @@ pub fn default_turn(d: &StepDirective) -> ExactCall {
         tier: d.recommended_tier,
         allowed_tools: Vec::new(),
         max_turns: 1,
+        timeout_ms: None,
     }
 }
 
@@ -283,6 +306,7 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
         coding: None,
         review_issues: None,
         filed_issue,
+        v3: Default::default(),
     }
 }
 
@@ -610,6 +634,39 @@ pub struct RemoteRunDriver {
     retry: RetryPolicy,
     waits: HumanWaits,
     event_poll: Duration,
+    /// Rollout gate of protocol v3 (`full_v3`): off by default, so every start stays on v2.
+    full_v3: bool,
+}
+
+/// The environment switch of the v3 rollout gate (`1` turns it on). Off by default: v3 starts
+/// wait until both the Desktop executor and the Elsa policies are ready (D14-7).
+pub const FULL_V3_ROLLOUT_ENV: &str = "TAMMA_BRAIN_FULL_V3";
+
+/// Whether the v3 rollout gate is on in this process ([`FULL_V3_ROLLOUT_ENV`] is `1`).
+pub fn full_v3_rollout_enabled() -> bool {
+    std::env::var(FULL_V3_ROLLOUT_ENV).is_ok_and(|v| v == "1")
+}
+
+/// The start body to send on `route`: a v2 start on the full Brain is upgraded to v3 with the
+/// `full_v3` capability when the rollout gate is on. Lite routes, v1 starts and a closed gate
+/// keep the request unchanged (Lite never speaks v3).
+pub fn negotiate_start(
+    route: crate::engine::Route,
+    full_v3: bool,
+    req: &StartRunRequest,
+) -> std::borrow::Cow<'_, StartRunRequest> {
+    if !full_v3
+        || route != crate::engine::Route::Full
+        || req.protocol_version.as_deref() != Some(crate::protocol::PROTOCOL_VERSION_V2)
+    {
+        return std::borrow::Cow::Borrowed(req);
+    }
+    let v3 = crate::protocol::PROTOCOL_VERSION_V3;
+    std::borrow::Cow::Owned(StartRunRequest {
+        protocol_version: Some(v3.to_owned()),
+        capabilities: crate::protocol::capabilities_for(Some(v3)),
+        ..req.clone()
+    })
 }
 
 impl std::fmt::Debug for RemoteRunDriver {
@@ -635,7 +692,14 @@ impl RemoteRunDriver {
             retry: RetryPolicy::default(),
             waits: HumanWaits::default(),
             event_poll: DEFAULT_EVENT_POLL,
+            full_v3: false,
         }
+    }
+
+    /// Turns the v3 rollout gate on or off for this driver's starts.
+    pub fn with_full_v3(mut self, on: bool) -> Self {
+        self.full_v3 = on;
+        self
     }
 
     /// Shares the registry the daemon reads pending questions from and answers them through.
@@ -682,18 +746,22 @@ impl RemoteRunDriver {
         route: crate::engine::Route,
         req: &StartRunRequest,
     ) -> BrainResult<(StartRunResponse, bool)> {
+        let req = negotiate_start(route, self.full_v3, req);
         let resp = self
-            .with_retries(|| self.brain.start_run_on(route, req))
+            .with_retries(|| self.brain.start_run_on(route, &req))
             .await?;
+        check_start_response(&resp)?;
+        let (stage_id, step_seq) = resp.first_position();
         let inserted = self.store.insert_run(&NewRun {
             run_id: &resp.run_id,
             parent_run_id: None,
             depth: 0,
-            workflow_id: &req.workflow_id,
+            // v3: the workflow Brain resolved (`auto` never reaches the store).
+            workflow_id: resp.resolved_workflow_id(&req.workflow_id),
             pack_version: &resp.pack_version,
             workflow_version: &resp.workflow_version,
-            stage_id: &resp.directive.stage_id,
-            step_seq: resp.directive.step_seq,
+            stage_id,
+            step_seq,
             run_token: &resp.run_token,
         })?;
         Ok((resp, inserted))
@@ -707,8 +775,20 @@ impl RemoteRunDriver {
         directive: StepDirective,
         depth: u8,
     ) -> BoxFut<'_, RunOutcome> {
+        self.drive_from(run_id, run_token, Decision::Execute(directive), depth)
+    }
+
+    /// [`Self::drive`] from any first decision: a v3 start may open on a preflight
+    /// `await_human` (the run waits at once, with no dummy step), a `halt` or a `complete`.
+    pub fn drive_from(
+        &self,
+        run_id: String,
+        run_token: String,
+        first: Decision,
+        depth: u8,
+    ) -> BoxFut<'_, RunOutcome> {
         Box::pin(async move {
-            let result = self.drive_inner(&run_id, run_token, directive, depth).await;
+            let result = self.drive_inner(&run_id, run_token, first, depth).await;
             match result {
                 Ok(outcome) => outcome,
                 Err(e) => {
@@ -737,14 +817,14 @@ impl RemoteRunDriver {
         &self,
         run_id: &str,
         mut run_token: String,
-        first: StepDirective,
+        first: Decision,
         depth: u8,
     ) -> BrainResult<RunOutcome> {
         let is_triage = self
             .store
             .run(run_id)?
             .is_some_and(|r| r.workflow_id == DESKTOP_TRIAGE_WORKFLOW_ID);
-        let mut decision = Decision::Execute(first);
+        let mut decision = first;
         loop {
             if self.cancel.is_cancelled() {
                 return Err(BrainClientError::Cancelled);
@@ -829,6 +909,7 @@ impl RemoteRunDriver {
                         None => Decision::Halt(HaltReason {
                             code: HaltCode::WaitExpired,
                             message: "Nobody answered before the wait expired.".into(),
+                            remaining_stages: Vec::new(),
                         }),
                     }
                 }
@@ -1007,6 +1088,7 @@ impl RemoteRunDriver {
             coding: None,
             review_issues: None,
             filed_issue: None,
+            v3: Default::default(),
         })
     }
 
@@ -1052,7 +1134,7 @@ impl RemoteRunDriver {
                 // One delivery action per stage: a `git_action` naming it, or an executor that
                 // reported an outcome on a stage named after it.
                 let key = match call {
-                    ExactCall::GitAction { action_key } if is_delivery_action(action_key) => {
+                    ExactCall::GitAction { action_key, .. } if is_delivery_action(action_key) => {
                         Some(action_key.as_str())
                     }
                     _ if o.action_outcome.is_some() && is_delivery_action(&stage_id) => {
@@ -1402,6 +1484,7 @@ mod tests {
             assumption_reason: None,
             expires_at_ms: 0,
             questions: Vec::new(),
+            v3: Default::default(),
         };
         let pending = PendingHuman::from_directive("run-1", wait())
             .with_local_note(Some("Failed checks:\n- acceptance\u{7}"));
@@ -1455,6 +1538,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 1,
                 questions: Vec::new(),
+                v3: Default::default(),
             },
         );
         assert_eq!(pending.question, "Merge?");
@@ -1560,6 +1644,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 0,
                 questions: Vec::new(),
+                v3: Default::default(),
             },
         );
         let timed = PendingHuman::from_directive(
@@ -1580,6 +1665,7 @@ mod tests {
                 assumption_reason: None,
                 expires_at_ms: 1_900_000_000_000,
                 questions: Vec::new(),
+                v3: Default::default(),
             },
         );
         assert_eq!(no_deadline.expires_at_ms, 0);

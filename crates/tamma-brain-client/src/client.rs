@@ -375,6 +375,7 @@ impl RemoteWorkflowBrain {
                 run_context: req.run_context.clone(),
                 capabilities: req.capabilities.clone(),
                 follow_up_of: None,
+                client_facts: None,
             };
             validate_start(&safe)?;
             return self.post(path, &safe, None).await;
@@ -388,6 +389,15 @@ impl RemoteWorkflowBrain {
     /// For `desktop-triage` stages, receipts are filtered through the field and label allowlist
     /// as defense in depth before leaving this machine.
     pub async fn next_step(&self, req: &NextStepRequest) -> BrainResult<NextStepResponse> {
+        validate_receipt(&req.receipt)?;
+        if req.receipt.v3.hygiene_count_out_of_range() {
+            // Never clamped: the step reports a plain `failed` and the reason stays local.
+            let safe = NextStepRequest {
+                receipt: req.receipt.clone().bound_hygiene(),
+                ..req.clone()
+            };
+            return self.post(paths::NEXT_STEP, &safe, None).await;
+        }
         if crate::triage::is_desktop_triage_stage(&req.stage_id) {
             let safe = NextStepRequest {
                 run_token: req.run_token.clone(),
@@ -522,8 +532,8 @@ impl RemoteWorkflowBrain {
         }
         if path == paths::START || path == paths::LITE_START {
             // Ask for protocol v2 in the header only: a v1-only server ignores it (Lite serves
-            // v2 only).
-            req = req.header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2);
+            // v2 only). A v3 start body (full Brain, rollout gate on) asks for v3 here too.
+            req = req.header(PROTOCOL_VERSION_HEADER, start_header_version(payload));
         }
         let resp = req
             .send()
@@ -839,13 +849,43 @@ pub fn validate_start(req: &StartRunRequest) -> BrainResult<()> {
                 limits::MAX_RUN_CONTEXT_FIELD_CHARS
             )));
         }
-        if req.protocol_version.as_deref() != Some(PROTOCOL_VERSION_V2) {
+        if !crate::protocol::is_v2_or_higher(req.protocol_version.as_deref()) {
             return Err(BrainClientError::Invalid(
-                "a run_context needs protocol_version v2".into(),
+                "a run_context needs protocol_version v2 or v3".into(),
             ));
         }
     }
+    crate::protocol::check_capabilities(req.capabilities.as_deref())
+        .map_err(|e| BrainClientError::Invalid(e.into()))?;
+    if let Some(facts) = &req.client_facts {
+        facts
+            .validate()
+            .map_err(|e| BrainClientError::Invalid(e.into()))?;
+    }
     Ok(())
+}
+
+/// The version a start asks for in [`PROTOCOL_VERSION_HEADER`]: v3 when the body negotiates
+/// v3, else v2.
+fn start_header_version(payload: &[u8]) -> &'static str {
+    #[derive(serde::Deserialize)]
+    struct Version<'a> {
+        #[serde(borrow, default)]
+        protocol_version: Option<&'a str>,
+    }
+    match serde_json::from_slice::<Version<'_>>(payload) {
+        Ok(Version {
+            protocol_version: Some(crate::protocol::PROTOCOL_VERSION_V3),
+        }) => crate::protocol::PROTOCOL_VERSION_V3,
+        _ => PROTOCOL_VERSION_V2,
+    }
+}
+
+/// The checks the gateway runs on a receipt's v3 facts: `autonomy_dial` is `0..=100` and is
+/// never clamped (a dial over 100 is an error, not a 100).
+pub fn validate_receipt(receipt: &crate::protocol::StepReceipt) -> BrainResult<()> {
+    crate::protocol::check_autonomy_dial(receipt.v3.autonomy_dial)
+        .map_err(|e| BrainClientError::Invalid(e.into()))
 }
 
 #[cfg(test)]

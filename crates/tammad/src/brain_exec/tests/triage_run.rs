@@ -484,6 +484,7 @@ fn step(exec: &DaemonExecutor, run_id: &str, stage: &str, role: Role) -> CallOut
         directive_hash: "0".repeat(64),
         expires_at_ms: 0,
         watermark_id: String::new(),
+        v3: Default::default(),
     };
     let cancel = tokio_util::sync::CancellationToken::new();
     let ctx = StepContext {
