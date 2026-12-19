@@ -817,7 +817,8 @@ pub const HYGIENE_RUN_OUTCOMES: &[&str] = &[
     "secret-tracked-rotate",
 ];
 
-fn is_hygiene_outcome(value: &str) -> bool {
+/// Whether `value` is one of the hygiene contract's closed outcomes.
+pub(crate) fn is_hygiene_outcome(value: &str) -> bool {
     HYGIENE_RUN_OUTCOMES.contains(&value)
         || HYGIENE_STEPS
             .iter()
@@ -879,7 +880,30 @@ impl HygieneReceipt {
     }
 
     /// Parses and sanitizes one receipt (unknown fields and unknown strings are refused).
-    pub fn from_value(v: serde_json::Value) -> Option<Self> {
+    ///
+    /// A count too large for `u32` is read as `u32::MAX`, so it takes the same out-of-range
+    /// path as any count over [`MAX_HYGIENE_COUNT`] ([`StepReceipt::bound_hygiene`]) instead
+    /// of dropping the receipt. A negative or fractional count is still refused.
+    pub fn from_value(mut v: serde_json::Value) -> Option<Self> {
+        fn saturate(n: Option<&mut serde_json::Value>) {
+            let Some(n) = n else { return };
+            let huge = match n.as_u64() {
+                Some(u) => u > u64::from(u32::MAX),
+                None => n
+                    .as_f64()
+                    .is_some_and(|f| f.fract() == 0.0 && f > f64::from(u32::MAX)),
+            };
+            if huge {
+                *n = serde_json::Value::from(u32::MAX);
+            }
+        }
+        saturate(v.get_mut("rules_added"));
+        saturate(v.get_mut("files_untracked"));
+        if let Some(c) = v.get_mut("counts") {
+            for k in ["secret", "generated", "local"] {
+                saturate(c.get_mut(k));
+            }
+        }
         serde_json::from_value::<Self>(v).ok()?.sanitize()
     }
 

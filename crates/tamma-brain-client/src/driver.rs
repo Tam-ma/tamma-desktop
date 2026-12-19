@@ -1212,6 +1212,8 @@ impl RemoteRunDriver {
             ));
         }
         let note = self.exec.wait_note(&wait);
+        // v3: the person's free text stays on this machine; only the choice is sent.
+        let answer_stays_local = wait.v3.answer_stays_local;
         let pending = PendingHuman::from_directive(run_id, wait).with_local_note(note.as_deref());
         let wait_id = pending.wait_id.clone();
         // `expires_at_ms == 0` means no deadline; human waits never expire locally.
@@ -1232,7 +1234,7 @@ impl RemoteRunDriver {
                     let Ok((answer, delivered)) = got else {
                         return Err(BrainClientError::Local("the wait was closed".into()));
                     };
-                    let res = self.send_answer(run_id, run_token, answer).await;
+                    let res = self.send_answer(run_id, run_token, answer, answer_stays_local).await;
                     let _ = delivered.send(res.as_ref().map(|_| ()).map_err(Clone::clone));
                     return res.map(Some);
                 }
@@ -1246,11 +1248,13 @@ impl RemoteRunDriver {
     }
 
     /// `POST /v1/workflows/respond` with the answer; its text is wiped from memory afterwards.
+    /// When the wait says `answer_stays_local`, the free text is never put on the wire.
     async fn send_answer(
         &self,
         run_id: &str,
         run_token: &str,
         answer: HumanAnswer,
+        answer_stays_local: bool,
     ) -> BrainResult<NextStepResponse> {
         // Retries of the same answer replay instead of answering twice.
         let cid = sha256_hex(format!("respond\0{run_id}\0{}", answer.wait_id).as_bytes());
@@ -1258,7 +1262,11 @@ impl RemoteRunDriver {
             run_token: run_token.to_owned(),
             wait_id: Some(answer.wait_id.clone()),
             choice: Some(answer.choice.clone()),
-            answer: answer.answer.as_ref().map(|a| a.as_str().to_owned()),
+            answer: if answer_stays_local {
+                None
+            } else {
+                answer.answer.as_ref().map(|a| a.as_str().to_owned())
+            },
             answered_by: Some(answer.answered_by),
             resume_state: None,
             client_request_id: Some(format!("respond-{}", &cid[..32])),

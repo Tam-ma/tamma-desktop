@@ -2,8 +2,9 @@
 //! fact structs refuse unknown fields, `autonomy_dial` is never clamped, `fire` needs its id and
 //! the right `pull_facts`, hygiene counts are bounded and the intervention text never leaks.
 //!
-//! The fixtures in `tests/fixtures/protocol_v3/` are shared byte-for-byte with TammaBrain
-//! (`tamma-brain-protocol`) and Elsa (`BrainCellDtos.cs`).
+//! The fixtures in `tests/fixtures/protocol_v3/` are shared byte-for-byte with Elsa
+//! (`BrainCellDtos.cs`, `BrainCellV3FixtureParityTests`) and are to be shared with TammaBrain
+//! (`tamma-brain-protocol`), which has no parity test yet.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
@@ -15,11 +16,12 @@ use tamma_brain_client::client::{validate_receipt, validate_start};
 use tamma_brain_client::driver::{check_start_response, negotiate_start};
 use tamma_brain_client::engine::Route;
 use tamma_brain_client::protocol::{
-    capabilities, check_autonomy_dial, receipt_reason, CancelRunRequest, ClientStartFacts,
-    Decision, ExactCall, FireTriggerRequest, HygieneCounts, HygieneReceipt, ImportanceLevel,
-    InterveneRequest, InterveneResponse, NarrationCue, NextStepResponse, PendingTriggersRequest,
-    PendingTriggersResponse, ReceiptStatus, StartRunRequest, StartRunResponse, StepReceipt,
-    TriggerDecision, MAX_HYGIENE_COUNT, PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3,
+    capabilities, check_autonomy_dial, receipt_reason, v3_limits, CancelRunRequest,
+    ClientStartFacts, Decision, ExactCall, FireTriggerRequest, HygieneCounts, HygieneReceipt,
+    ImportanceLevel, InterveneRequest, InterveneResponse, NarrationCue, NextStepResponse,
+    PendingTriggersRequest, PendingTriggersResponse, ReceiptStatus, StartRunRequest,
+    StartRunResponse, StepReceipt, TriggerDecision, MAX_HYGIENE_COUNT, PROTOCOL_VERSION_V2,
+    PROTOCOL_VERSION_V3,
 };
 
 fn dir() -> PathBuf {
@@ -87,8 +89,13 @@ fn valid_fixtures_pass_the_gateway_checks() {
         let fire: FireTriggerRequest = serde_json::from_value(load(name)).unwrap();
         fire.validate().unwrap();
     }
-    let receipt: StepReceipt = serde_json::from_value(load("step_receipt_v3_facts.json")).unwrap();
-    validate_receipt(&receipt).unwrap();
+    for name in ["step_receipt_v3_facts.json", "step_receipt_v3_hygiene.json"] {
+        let receipt: StepReceipt = serde_json::from_value(load(name)).unwrap();
+        validate_receipt(&receipt).unwrap();
+    }
+    let pending: PendingTriggersRequest =
+        serde_json::from_value(load("pending_triggers_request.json")).unwrap();
+    pending.validate().unwrap();
     for name in [
         "start_run_response_v3_execute.json",
         "start_run_response_v3_preflight_wait.json",
@@ -447,5 +454,136 @@ fn a_start_response_needs_a_decision_and_a_resolved_workflow() {
             ..exec.clone()
         };
         assert!(check_start_response(&r).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn free_string_receipt_facts_are_closed_or_bounded() {
+    let base: StepReceipt = serde_json::from_value(load("step_receipt_v3_facts.json")).unwrap();
+    validate_receipt(&base).unwrap();
+    let refused = |edit: &dyn Fn(&mut StepReceipt), what: &str| {
+        let mut r = base.clone();
+        edit(&mut r);
+        assert!(validate_receipt(&r).is_err(), "{what} was accepted");
+    };
+    // `outcome` is one of the hygiene contract's closed outcomes.
+    refused(
+        &|r| r.v3.outcome = Some("shipped it".into()),
+        "free outcome",
+    );
+    refused(&|r| r.v3.outcome = Some(String::new()), "empty outcome");
+    let mut ok = base.clone();
+    ok.v3.outcome = Some("proposal-changed".into());
+    validate_receipt(&ok).unwrap();
+    // Ids, reason codes and tool names are wire tokens: no path, sentence or file name.
+    let path = "src/secret.env";
+    let long = "x".repeat(tamma_brain_client::protocol::limits::MAX_ID_CHARS + 1);
+    for bad in [path, "two words", "", long.as_str(), "a\nb"] {
+        refused(
+            &|r| r.v3.check_results.as_mut().unwrap()[0].check_id = bad.into(),
+            "check_id",
+        );
+        refused(
+            &|r| r.v3.done_checks.as_mut().unwrap()[0].gate_id = bad.into(),
+            "gate_id",
+        );
+        refused(
+            &|r| r.v3.done_checks.as_mut().unwrap()[0].reason_code = Some(bad.into()),
+            "reason_code",
+        );
+        refused(
+            &|r| r.v3.unsupported_tools = Some(vec![bad.into()]),
+            "unsupported tool",
+        );
+    }
+    // Lists stay within the gateway's limits.
+    refused(
+        &|r| {
+            let first = r.v3.check_results.as_ref().unwrap()[0].clone();
+            r.v3.check_results = Some(vec![first; v3_limits::MAX_CHECK_RESULTS + 1]);
+        },
+        "too many check results",
+    );
+    refused(
+        &|r| {
+            let first = r.v3.done_checks.as_ref().unwrap()[0].clone();
+            r.v3.done_checks = Some(vec![first; v3_limits::MAX_DONE_CHECKS + 1]);
+        },
+        "too many done checks",
+    );
+    refused(
+        &|r| r.v3.unsupported_tools = Some(vec!["Bash".into(); v3_limits::MAX_SUPPORTED_TOOLS + 1]),
+        "too many unsupported tools",
+    );
+    let mut ok = base.clone();
+    ok.v3.unsupported_tools = Some(vec!["mcp__linear__save_issue".into()]);
+    validate_receipt(&ok).unwrap();
+}
+
+#[test]
+fn pending_triggers_stay_within_the_gateway_limits() {
+    let ok = |ids: Vec<String>| PendingTriggersRequest {
+        device_id: "dev-1".into(),
+        project_ids: ids,
+    };
+    ok(vec![]).validate().unwrap();
+    ok(vec!["p-1".into(); v3_limits::MAX_PROJECT_IDS])
+        .validate()
+        .unwrap();
+    assert!(ok(vec!["p-1".into(); v3_limits::MAX_PROJECT_IDS + 1])
+        .validate()
+        .is_err());
+    let too_long =
+        "p".repeat(tamma_brain_client::protocol::limits::MAX_RUN_CONTEXT_FIELD_CHARS + 1);
+    for bad in ["", "  ", "p\n1", too_long.as_str()] {
+        assert!(
+            ok(vec![bad.into()]).validate().is_err(),
+            "project id accepted"
+        );
+    }
+    let mut no_device = ok(vec!["p-1".into()]);
+    no_device.device_id = String::new();
+    assert!(no_device.validate().is_err());
+}
+
+#[test]
+fn a_hygiene_count_too_large_for_u32_takes_the_out_of_range_path() {
+    let id = uuid::Uuid::now_v7().to_string();
+    let body = |field: &str, n: Value| {
+        let mut v = json!({
+            "workflow_id": "repo-hygiene", "run_id": id, "step_id": "apply",
+            "outcome": "proposal-changed", "counts": {"secret": 0, "generated": 0, "local": 0},
+            "rules_added": 0, "files_untracked": 0,
+        });
+        match field {
+            "rules_added" | "files_untracked" => v[field] = n,
+            k => v["counts"][k] = n,
+        }
+        v
+    };
+    for field in [
+        "secret",
+        "generated",
+        "local",
+        "rules_added",
+        "files_untracked",
+    ] {
+        for n in [json!(u64::from(u32::MAX) + 1), json!(u64::MAX), json!(1e20)] {
+            let h = HygieneReceipt::from_value(body(field, n)).expect("read, not dropped");
+            assert!(h.count_out_of_range(), "{field}");
+            let mut r = StepReceipt::status_only(ReceiptStatus::Succeeded);
+            r.v3.hygiene = Some(h);
+            assert_eq!(
+                serde_json::to_value(r.bound_hygiene()).unwrap(),
+                json!({"status": "failed"})
+            );
+        }
+        // Negative and fractional counts are still refused.
+        for n in [json!(-1), json!(1.5)] {
+            assert!(
+                HygieneReceipt::from_value(body(field, n)).is_none(),
+                "{field}"
+            );
+        }
     }
 }

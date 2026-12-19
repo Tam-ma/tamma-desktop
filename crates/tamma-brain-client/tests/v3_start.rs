@@ -196,3 +196,46 @@ async fn with_the_gate_off_a_full_brain_start_stays_on_v2() {
     let record = s.svc.store().run(run_id).unwrap().expect("a run row");
     assert_eq!(record.workflow_id, "feature.v1");
 }
+
+#[tokio::test]
+async fn free_text_on_a_wait_that_keeps_answers_local_never_reaches_brain() {
+    const TYPED: &str = "LOCAL-ONLY-NOTE-7f3a";
+    let s = seat(true).await;
+    let v = s
+        .svc
+        .run_in_context(start("auto"), context(), Arc::new(Counting::default()))
+        .await
+        .unwrap();
+    let run_id = v["run_id"].as_str().unwrap().to_owned();
+    first_wait(&s.svc, &run_id).await;
+
+    // The preflight wait says `answer_stays_local`; the person still types a note.
+    let answer: RunRespondParams = serde_json::from_value(json!({
+        "run_id": run_id, "wait_id": "wait-1", "choice": "approve", "answer": TYPED,
+    }))
+    .unwrap();
+    s.svc.run_respond(answer).await.unwrap();
+    let done = finished(&s.svc, &run_id).await;
+    assert_eq!(done["status"], "completed", "{done}");
+
+    let responds: Vec<_> = s
+        .mock
+        .requests()
+        .into_iter()
+        .filter(|(p, _)| p == "/v1/workflows/respond")
+        .map(|(_, b)| b)
+        .collect();
+    assert_eq!(responds.len(), 1);
+    assert_eq!(responds[0]["choice"], "approve");
+    assert!(
+        responds[0].get("answer").is_none(),
+        "the answer left the device"
+    );
+    assert!(
+        !s.mock
+            .request_bodies()
+            .iter()
+            .any(|b| b.to_string().contains(TYPED)),
+        "the typed note reached Brain"
+    );
+}

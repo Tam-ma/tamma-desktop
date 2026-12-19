@@ -884,7 +884,9 @@ fn start_header_version(payload: &[u8]) -> &'static str {
 /// The checks the gateway runs on a receipt's v3 facts: `autonomy_dial` is `0..=100` and is
 /// never clamped (a dial over 100 is an error, not a 100).
 pub fn validate_receipt(receipt: &crate::protocol::StepReceipt) -> BrainResult<()> {
-    crate::protocol::check_autonomy_dial(receipt.v3.autonomy_dial)
+    receipt
+        .v3
+        .validate()
         .map_err(|e| BrainClientError::Invalid(e.into()))
 }
 

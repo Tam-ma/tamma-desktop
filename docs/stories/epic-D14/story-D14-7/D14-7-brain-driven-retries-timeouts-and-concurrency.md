@@ -35,6 +35,7 @@ So that Full-mode execution has zero hidden Desktop flow loops or local dial ove
   - Report `autonomy_dial` (explicitly validated `0..=100`, rejecting `101..=255`, never clamping) in `ClientStartFacts` (and `StepReceipt.autonomy_dial` when changed mid-run) with **zero local dial check and no local floor** on Brain steps or Full-mode Orchestrator tool calls. Keep only hard execution-safety limits (sandbox confinement, pin integrity, secret-push refusal) reported as structured refusal receipts.
 - **Capability gate activation & 3-repo E2E harness:**
   - Flip Desktop's `capabilities::FULL_V3` flag on for Full mode once the 3-repo E2E test passes.
+  - **Deploy order:** the gateway (and Elsa) must serve v3 in production before Desktop's rollout gate (`TAMMA_BRAIN_FULL_V3` / `BrainConfig.full_v3`, added in D14-1) is flipped on. Desktop does not fall back to v2 when a v3 start is refused (HTTP 400): the start just fails, so a gate flipped early breaks every Full-mode run.
 
 ## Architectural Context
 

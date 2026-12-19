@@ -1,8 +1,9 @@
 # Protocol v3 wire fixtures (D14-1)
 
-One JSON body per v3 DTO, shared byte-for-byte by Desktop (`tamma-brain-client`),
-TammaBrain (`tamma-brain-protocol`) and Elsa (`BrainCellDtos.cs`). Each side parses every
-file in this folder and writes it back; the result must equal the file (as JSON values).
+One JSON body per v3 DTO, shared byte-for-byte by Desktop (`tamma-brain-client`) and Elsa
+(`BrainCellDtos.cs`), and to be shared with TammaBrain (`tamma-brain-protocol`), which has no
+parity test yet. Each side parses every file in this folder and writes it back; the result
+must equal the file (as JSON values).
 
 `invalid/` holds bodies every side must refuse: an `autonomy_dial` of 101 or 255 (never
 clamped), a `fire` without a `client_request_id` or with `pull_facts` on the wrong trigger,

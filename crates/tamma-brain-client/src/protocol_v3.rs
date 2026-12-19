@@ -56,6 +56,8 @@ pub mod v3_limits {
     pub const MAX_LANGUAGES: usize = 32;
     pub const MAX_INSTRUCTION_KINDS: usize = 32;
     pub const MAX_PROJECT_IDS: usize = 128;
+    pub const MAX_CHECK_RESULTS: usize = 32;
+    pub const MAX_DONE_CHECKS: usize = 32;
     pub const MAX_INTERVENTION_INSTRUCTION_CHARS: usize = 4_000;
 }
 
@@ -160,6 +162,16 @@ fn bounded(s: &str) -> bool {
 /// [`bounded`], not blank and with no control character.
 fn id_ok(s: &str) -> bool {
     !s.trim().is_empty() && s.len() <= limits::MAX_ID_CHARS && !s.chars().any(char::is_control)
+}
+
+/// A closed wire token (the gateway's `is_valid_id`): non-empty, within
+/// [`limits::MAX_ID_CHARS`] bytes, and only ASCII letters, digits, `-`, `_`, `.` and `:`. No
+/// path, sentence or file name fits.
+pub fn is_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= limits::MAX_ID_CHARS
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
 /// `capabilities`, when present, within [`v3_limits::MAX_CAPABILITIES`] items of at most
@@ -555,6 +567,41 @@ pub struct ReceiptV3 {
 }
 
 impl ReceiptV3 {
+    /// The free-string facts are closed or bounded before they leave the device: `outcome` is
+    /// one of the hygiene contract's outcomes, ids, reason codes and tool names are wire
+    /// tokens ([`is_token`]), and every list is within the gateway's limit.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self
+            .outcome
+            .as_deref()
+            .is_some_and(|o| !crate::protocol::is_hygiene_outcome(o))
+        {
+            return Err("receipt outcome is not a hygiene outcome");
+        }
+        if let Some(results) = &self.check_results {
+            if results.len() > v3_limits::MAX_CHECK_RESULTS
+                || results.iter().any(|r| !is_token(&r.check_id))
+            {
+                return Err("invalid check_results");
+            }
+        }
+        if let Some(done) = &self.done_checks {
+            if done.len() > v3_limits::MAX_DONE_CHECKS
+                || done.iter().any(|d| {
+                    !is_token(&d.gate_id) || d.reason_code.as_deref().is_some_and(|r| !is_token(r))
+                })
+            {
+                return Err("invalid done_checks");
+            }
+        }
+        if let Some(tools) = &self.unsupported_tools {
+            if tools.len() > v3_limits::MAX_SUPPORTED_TOOLS || tools.iter().any(|t| !is_token(t)) {
+                return Err("invalid unsupported_tools");
+            }
+        }
+        check_autonomy_dial(self.autonomy_dial)
+    }
+
     /// Whether any top-level or nested hygiene count is over [`MAX_HYGIENE_COUNT`].
     pub fn hygiene_count_out_of_range(&self) -> bool {
         let over = |n: u32| n > MAX_HYGIENE_COUNT;
@@ -699,6 +746,27 @@ pub enum TriggerDecision {
 pub struct PendingTriggersRequest {
     pub device_id: String,
     pub project_ids: Vec<String>,
+}
+
+impl PendingTriggersRequest {
+    /// The gateway's rules: a wire `device_id`, at most [`v3_limits::MAX_PROJECT_IDS`] project
+    /// ids, each non-empty, within [`limits::MAX_RUN_CONTEXT_FIELD_CHARS`] and with no control
+    /// character.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !id_ok(&self.device_id) {
+            return Err("invalid device_id");
+        }
+        if self.project_ids.len() > v3_limits::MAX_PROJECT_IDS
+            || self.project_ids.iter().any(|p| {
+                p.trim().is_empty()
+                    || p.len() > limits::MAX_RUN_CONTEXT_FIELD_CHARS
+                    || p.chars().any(char::is_control)
+            })
+        {
+            return Err("invalid project_ids");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
