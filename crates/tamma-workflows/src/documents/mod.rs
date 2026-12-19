@@ -940,7 +940,16 @@ fn type_advice(key: DocumentTypeKey) -> &'static [&'static str] {
 }
 
 /// How a plan marks a guard: only an entry the plan marks is one, nothing infers it.
-pub(crate) const PLAN_CONSTRAINT_RULE: &str = "An acceptanceTests entry whose criterion holds before the change as well (existing files left unchanged, a lint or the whole suite passing) carries `\"constraint\": true`, for example {\"criterion\": \"AC-9\", \"test\": \"ac9_existing_tests_unchanged\", \"constraint\": true}. Its test is a guard: red does not make it fail, and it must pass after green. Every entry without the mark is a test red writes failing.";
+pub(crate) const PLAN_CONSTRAINT_RULE: &str = "\
+Before planning changes, check each asked item and acceptance criterion against the current code. \
+Where it already meets the request, preserve that behaviour without changing the code or spec: \
+when the whole criterion already holds (including unchanged files or passing checks), mark its \
+`acceptanceTests` entry `\"constraint\": true`, for example \
+{\"criterion\": \"AC-9\", \"test\": \"ac9_existing_tests_unchanged\", \"constraint\": true}. \
+Otherwise (where only part of a criterion already holds, or an asked item has no separate guard), \
+assert that part inside the test that fails for missing behaviour; do not plan a separate passing \
+test for it. This guard must pass before and after the change. An unmarked test must fail for \
+missing behaviour even when it also checks existing behaviour.";
 
 fn render_shape(s: &shape::Shape, depth: usize, out: &mut String) {
     use shape::Shape;

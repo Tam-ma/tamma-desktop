@@ -64,6 +64,11 @@ pub enum Command {
     Cost(CostArgs),
     /// What Tamma keeps on this computer and how much room each part takes.
     Storage(StorageArgs),
+    /// Search, recall, and reindex Tamma's local multi-provider context store (Store B).
+    Context {
+        #[command(subcommand)]
+        action: ContextAction,
+    },
     /// Workflows and the durable thread tree.
     #[command(visible_alias = "thread")]
     Threads(ThreadsArgs),
@@ -1220,6 +1225,51 @@ impl Cli {
             _ => false,
         }
     }
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum ContextAction {
+    /// Full-text search across stored provider turns, tool calls, and decisions.
+    Search {
+        /// Free-text search query.
+        query: String,
+        /// Restrict to one project id (defaults to active project unless --all-projects is set).
+        #[arg(long)]
+        project: Option<String>,
+        /// Search across every project in the local context store.
+        #[arg(long)]
+        all_projects: bool,
+        /// Maximum number of hits to show (1-100).
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Recover structured context (working state, files touched, decisions, parent chain).
+    Recall {
+        /// Project id to recall context from.
+        #[arg(long, default_value = "default")]
+        project: String,
+        /// Optional specific thread key (`t:<id>` or `w:<workflow_id>`).
+        #[arg(long)]
+        thread: Option<String>,
+        /// Skip ancestor/previous session chain.
+        #[arg(long)]
+        no_parent: bool,
+    },
+    /// Rebuild the SQLite FTS5 search index from immutable on-disk context segments.
+    Reindex {
+        /// Rebuild only one project id (omit to rebuild all projects).
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// List recorded context threads for a project.
+    Threads {
+        /// Project id to list threads for.
+        #[arg(long, default_value = "default")]
+        project: String,
+        /// Maximum number of threads to list.
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
 }
 
 #[cfg(test)]
