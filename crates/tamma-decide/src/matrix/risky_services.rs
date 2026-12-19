@@ -1133,6 +1133,7 @@ pub(crate) fn is_managed_scratch_root_under_state_root(
 /// strictly inside `state_root`:
 /// - `<state_root>/workflows/runs/<run_id>/evidence`, or
 /// - `<state_root>/workflows/attachments/<project_id>`.
+///
 /// Used exclusively for read-only command-map forms (`allow_read_roots == true`), never writes,
 /// deletes, or Unix sockets.
 pub(crate) fn is_managed_evidence_read_root_under_state_root(
