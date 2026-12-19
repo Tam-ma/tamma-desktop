@@ -23,6 +23,9 @@ pub struct GhPr {
     pub merge_sha: Option<String>,
     pub updated_at: String,
     pub merge_attempts: u32,
+    pub labels: Vec<String>,
+    /// How many PATCH requests reached it (for idempotency tests).
+    pub patches: u32,
 }
 
 /// A fake check run (a GitHub Actions job when `actions`).
@@ -94,6 +97,7 @@ fn pr_json(repo: &str, p: &GhPr) -> Value {
         "base": {"ref": p.base_ref},
         "html_url": format!("https://github.com/{repo}/pull/{}", p.number),
         "updated_at": p.updated_at,
+        "labels": p.labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
     })
 }
 
@@ -176,6 +180,33 @@ impl GitHub {
             .filter(|(r, c)| r == repo && c.head_sha == sha)
             .map(|(_, c)| c.clone())
             .collect()
+    }
+
+    pub(super) fn set_pr_text(&mut self, repo: &str, number: u64, body: &str, labels: &[&str]) {
+        let p = self
+            .repos
+            .entry(repo.to_owned())
+            .or_default()
+            .prs
+            .entry(number)
+            .or_insert_with(|| GhPr {
+                number,
+                title: format!("PR {number}"),
+                body: String::new(),
+                open: true,
+                draft: false,
+                head_ref: format!("pr-{number}"),
+                head_sha: fake_sha(&format!("{repo}#{number}")),
+                base_ref: "main".into(),
+                merged: false,
+                merge_sha: None,
+                updated_at: String::new(),
+                merge_attempts: 0,
+                labels: Vec::new(),
+                patches: 0,
+            });
+        body.clone_into(&mut p.body);
+        p.labels = labels.iter().map(|l| (*l).to_owned()).collect();
     }
 
     pub(super) fn set_pr_merge_sha(&mut self, repo: &str, number: u64, sha: &str) {
@@ -391,6 +422,8 @@ pub(super) fn handle_rest(
                 merge_sha: None,
                 updated_at: now.to_owned(),
                 merge_attempts: 0,
+                labels: Vec::new(),
+                patches: 0,
             };
             let v = pr_json(&repo, &pr);
             r.prs.insert(number, pr);
@@ -405,6 +438,7 @@ pub(super) fn handle_rest(
                 return err_resp(404, "Not Found");
             };
             if m == "PATCH" {
+                p.patches += 1;
                 if let Some(t) = body["title"].as_str() {
                     p.title = t.to_owned();
                 }
@@ -555,7 +589,17 @@ pub(super) fn handle_rest(
             let Some(r) = gh.repos.get_mut(&repo) else {
                 return err_resp(404, "Not Found");
             };
-            if let Some(p) = r.prs.get(&n) {
+            if let Some(p) = r.prs.get_mut(&n) {
+                if m == "PATCH" {
+                    if let Some(l) = body["labels"].as_array() {
+                        p.labels = l
+                            .iter()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect();
+                    }
+                    p.patches += 1;
+                    p.updated_at = now.to_owned();
+                }
                 let mut v = pr_json(&repo, p);
                 v["pull_request"] = json!({"url": "pr"});
                 return json_resp(200, &v);

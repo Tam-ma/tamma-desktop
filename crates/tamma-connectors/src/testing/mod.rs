@@ -221,6 +221,12 @@ impl FakeProviders {
         self.lock().gh.set_pr_merge_sha(repo, number, sha);
     }
 
+    /// Sets a pull request's description and labels, as another author would (adds an open
+    /// pull request when there is none).
+    pub fn gh_set_pr_text(&self, repo: &str, number: u64, body: &str, labels: &[&str]) {
+        self.lock().gh.set_pr_text(repo, number, body, labels);
+    }
+
     /// A snapshot of one pull request.
     pub fn gh_pr(&self, repo: &str, number: u64) -> Option<GhPr> {
         self.lock().gh.pr(repo, number)

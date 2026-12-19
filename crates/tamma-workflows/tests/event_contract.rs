@@ -1118,8 +1118,13 @@ fn every_emitted_event_appends_to_a_real_store() {
                         "WORKFLOW.STAGE.RETRIED",
                         // Recorded only when status-answer finds a stale document to flag; the
                         // public API gives no way to seed one. Produced by the same status_answer
-                        // unit test.
+                        // unit test, and by the status_fix_stale unit tests.
                         "STATUS.STALE.FLAGGED",
+                        // Recorded only when status-answer's fix-stale step edits a stale PR
+                        // description or label; the public API gives no way to seed one. Produced
+                        // by the status_fix_stale unit tests
+                        // (an_edit_under_the_dial_runs_at_once_without_asking).
+                        "STATUS.STALE.UPDATED",
                     ]
                     .contains(&ty.as_str())
                 {
