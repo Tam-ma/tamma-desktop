@@ -47,6 +47,7 @@ it("remembers the original focus across both invocations of the autonomy dial sh
 
 it("badges incoming changes only when the corresponding inspector is out of view", () => {
   const ui = new UiStore(null);
+  ui.setShowDiffPrTab(true);
   ui.openRight("diff");
   ui.setAutoOpen(false);
   ui.attention("diff");

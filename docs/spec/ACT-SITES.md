@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 455 | 429 |
+| fs_write | 458 | 432 |
 | network | 115 | 115 |
 | durable_state | 690 | 283 |
-| **all** | **1263** | **827** |
+| **all** | **1266** | **830** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -214,7 +214,7 @@ acts **Tamma itself** performs outside a turn.
 | `issue_sources.rs` | `alert_triage_mark`: 1 durable_state | none |
 | `lifecycle.rs` | `call_agent`: 1 durable_state; `op_annotate`: 1 durable_state; `op_complete`: 1 durable_state; `op_dispatch`: 1 durable_state; `run_stage`: 1 durable_state; `save_run`: 1 durable_state; `settle_chat`: 1 durable_state | (event via helper), LIFECYCLE.PROVIDER.FAILED, SUBTHREAD.STATUS.CHANGED, WORKFLOW.LIFECYCLE.STEP_RERUN, WORKFLOW.STAGE.FAILED [DOCUMENT.ACCEPT.RECORDED, DOCUMENT.ACCEPT.REJECTED, DOCUMENT.LIFECYCLE.ESCALATED, DOCUMENT.PRODUCE.RECORDED, DOCUMENT.REVIEW.APPROVED, DOCUMENT.REVIEW.RECORDED, …] |
 | `net_hosts.rs` | `governance_hosts_clear`: 1 durable_state; `governance_hosts_grant`: 1 durable_state; `governance_hosts_revoke`: 1 durable_state; `open`: 1 durable_state; `record_caller_ask`: 3 durable_state | NET.CALLER_INFO.ASKED, NET.CALLER_INFO.CLEARED, NET.HOST.GRANTED, NET.HOST.REVOKED |
-| `orc.rs` | `begin_boot`: 1 durable_state; `ensure_orc`: 1 durable_state; `orc_approve_start`: 3 durable_state; `orc_boot`: 2 durable_state; `orc_chat_work`: 1 durable_state; `orc_dismiss_start`: 1 durable_state; `orc_project_chat_from`: 2 durable_state; `orc_steer_mirror`: 1 durable_state; `orc_tool`: 1 durable_state; `orc_turn`: 2 durable_state; `orc_wake`: 4 durable_state; `record_message`: 1 durable_state; `run_completed`: 1 durable_state; `run_not_done`: 1 durable_state; `start_replacing_cards`: 2 durable_state | (event via helper), ORC.MESSAGE.APPENDED, ORC.MESSAGE.SUBMITTED, ORC.MIGRATION.COMPLETED, ORC.PROJECT.RESTORED, ORC.START.DISMISSED, ORC.TOOL.APPROVAL_REQUIRED, ORC.TOOL.COMPLETED, ORC.TOOL.DENIED, ORC.TOOL.FAILED, SUBTHREAD.STEER.SUBMITTED [LIFECYCLE.PROVIDER.FAILED, ORC.START.BAD_ARGUMENTS, ORC.START.NO_FOLDER, ORC.TRIGGER.RECEIVED, ORC.WORK.NOT_STARTED, WORKFLOW.START.REQUIREMENTS_OPEN, …] |
+| `orc.rs` | `begin_boot`: 1 durable_state; `ensure_orc`: 1 durable_state; `orc_approve_start`: 3 durable_state; `orc_boot`: 2 durable_state; `orc_chat_work`: 1 durable_state; `orc_dismiss_start`: 1 durable_state; `orc_project_chat_from`: 2 durable_state; `orc_steer_mirror`: 1 durable_state; `orc_tool`: 1 durable_state; `orc_turn`: 2 durable_state; `orc_wake`: 4 durable_state; `record_message`: 1 durable_state; `remove_saved_chat_attachments`: 1 fs_write; `run_completed`: 1 durable_state; `run_not_done`: 1 durable_state; `save_chat_attachments`: 1 fs_write; `start_replacing_cards`: 2 durable_state; `write_private_attachment_file`: 1 fs_write | (event via helper), ORC.MESSAGE.APPENDED, ORC.MESSAGE.SUBMITTED, ORC.MIGRATION.COMPLETED, ORC.PROJECT.RESTORED, ORC.START.DISMISSED, ORC.TOOL.APPROVAL_REQUIRED, ORC.TOOL.COMPLETED, ORC.TOOL.DENIED, ORC.TOOL.FAILED, SUBTHREAD.STEER.SUBMITTED [LIFECYCLE.PROVIDER.FAILED, ORC.START.BAD_ARGUMENTS, ORC.START.NO_FOLDER, ORC.TRIGGER.RECEIVED, ORC.WORK.NOT_STARTED, WORKFLOW.START.REQUIREMENTS_OPEN, …] |
 | `orc/agent.rs` | `record`: 1 durable_state | none |
 | `orc/asks.rs` | `answer_escalation`: 1 durable_state | LAWH.DECISION.LOCKED, TASK.GATE.RESOLVED |
 | `orc/peer.rs` | `dispatch_outbound_peer`: 1 durable_state; `orc_peer_receive`: 1 durable_state; `orc_peer_send`: 2 durable_state; `record_and_deliver_reply`: 1 durable_state; `save_inbound`: 1 durable_state; `save_outbound`: 1 durable_state | (event via helper) [ORC.PEER.APPROVAL_REQUIRED, ORC.PEER.QUEUED, ORC.PEER.RECEIVED, ORC.PEER.REJECTED, ORC.PEER.REPLIED, ORC.PEER.SENT, …] |

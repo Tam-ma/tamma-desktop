@@ -1017,7 +1017,7 @@ fn unescape(title: &str) -> String {
 }
 
 /// The name a failing test has in its file: after the last `::`, ` › ` or ` > `.
-fn leaf_of(name: &str) -> &str {
+pub(crate) fn leaf_of(name: &str) -> &str {
     [" › ", " > ", "::"]
         .iter()
         .fold(name, |n, sep| n.rsplit(sep).next().unwrap_or(n))
@@ -2131,7 +2131,7 @@ fn lf_only(bytes: &[u8]) -> Vec<u8> {
 
 /// The part of a file that holds its tests: all of a test file; in another file, its
 /// [`test_code`], or the whole file when it has none.
-fn test_part(path: &str, bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn test_part(path: &str, bytes: &[u8]) -> Vec<u8> {
     if is_test_path(path) {
         return bytes.to_vec();
     }
@@ -2225,6 +2225,145 @@ fn without_shebang(text: &str) -> &str {
     } else {
         text
     }
+}
+
+/// Clean Rust source text of every test item in `text` (without frame headers or NUL separators),
+/// or `None` when `text` has no Rust test items (or cannot be parsed). Used for test-level
+/// diffing of inline Rust tests without touching production code above `#[cfg(test)]`.
+pub(crate) fn rust_inline_test_source(text: &str) -> Option<String> {
+    std::thread::scope(|scope| {
+        let nesting = std::thread::Builder::new()
+            .name("rust-test-nesting-src".into())
+            .spawn_scoped(scope, || nesting(without_shebang(text)))
+            .ok()?
+            .join()
+            .ok()??;
+        if nesting.cost > MAX_NESTING_COST || nesting.depth > MAX_BRACKET_DEPTH {
+            return None;
+        }
+        std::thread::Builder::new()
+            .name("rust-test-src".into())
+            .stack_size(BASE_STACK + nesting.cost * STACK_PER_NESTING)
+            .spawn_scoped(scope, || parsed_inline_test_source(text))
+            .ok()?
+            .join()
+            .ok()?
+    })
+}
+
+fn parsed_inline_test_source(text: &str) -> Option<String> {
+    let file = syn::parse_file(text).ok()?;
+    if file.attrs.iter().any(names_test) {
+        return Some(text.to_owned());
+    }
+    let mut found = TestSpans::default();
+    found.within("file", "", &file.attrs, |found| {
+        syn::visit::Visit::visit_file(found, &file);
+    });
+    if !found.tests {
+        return None;
+    }
+    let skipped = if text.starts_with('\u{feff}') { 3 } else { 0 }
+        + file.shebang.as_ref().map_or(0, String::len);
+    let mut out = String::new();
+    for (_, r) in &found.pieces {
+        if let Some(slice) = text.get(skipped + r.start..skipped + r.end) {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(slice);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Replaces ONLY the inline test spans in `base_rs` with the inline test spans from `now_rs`,
+/// keeping every production item in `base_rs` intact. Used during base-implementation verification
+/// so editing both a Rust function and its inline `#[test]` tests the new test against the BASE
+/// implementation rather than copying the new implementation into scratch.
+pub(crate) fn overlay_rust_inline_tests(base_rs: &str, now_rs: &str) -> Option<String> {
+    let now_tests = rust_inline_test_source(now_rs)?;
+    overlay_rust_inline_test_text(base_rs, &now_tests)
+}
+
+/// Replaces the inline test spans of `base_rs` with `replacement_tests`, keeping every
+/// non-test production item of `base_rs` verbatim.
+pub(crate) fn overlay_rust_inline_test_text(
+    base_rs: &str,
+    replacement_tests: &str,
+) -> Option<String> {
+    std::thread::scope(|scope| {
+        let nesting = std::thread::Builder::new()
+            .name("rust-test-overlay-nest".into())
+            .spawn_scoped(scope, || nesting(without_shebang(base_rs)))
+            .ok()?
+            .join()
+            .ok()??;
+        if nesting.cost > MAX_NESTING_COST || nesting.depth > MAX_BRACKET_DEPTH {
+            return None;
+        }
+        std::thread::Builder::new()
+            .name("rust-test-overlay".into())
+            .stack_size(BASE_STACK + nesting.cost * STACK_PER_NESTING)
+            .spawn_scoped(scope, || {
+                let file = syn::parse_file(base_rs).ok()?;
+                if file.attrs.iter().any(names_test) {
+                    return Some(replacement_tests.to_owned());
+                }
+                let mut found = TestSpans::default();
+                found.within("file", "", &file.attrs, |found| {
+                    syn::visit::Visit::visit_file(found, &file);
+                });
+                let skipped = if base_rs.starts_with('\u{feff}') {
+                    3
+                } else {
+                    0
+                } + file.shebang.as_ref().map_or(0, String::len);
+                let mut ranges: Vec<(usize, usize)> = found
+                    .pieces
+                    .iter()
+                    .filter_map(|(_, r)| {
+                        let s = skipped + r.start;
+                        let e = skipped + r.end;
+                        (s <= e && e <= base_rs.len()).then_some((s, e))
+                    })
+                    .collect();
+                ranges.sort_by_key(|(s, e)| (*s, *e));
+                // Merge overlapping/nested spans so we never splice twice.
+                let mut merged: Vec<(usize, usize)> = Vec::new();
+                for (s, e) in ranges {
+                    if let Some((_, last_e)) = merged.last_mut() {
+                        if s <= *last_e {
+                            *last_e = (*last_e).max(e);
+                            continue;
+                        }
+                    }
+                    merged.push((s, e));
+                }
+                let mut out = String::with_capacity(base_rs.len() + replacement_tests.len() + 2);
+                let mut cursor = 0usize;
+                for (s, e) in merged {
+                    if cursor < s {
+                        out.push_str(&base_rs[cursor..s]);
+                    }
+                    cursor = cursor.max(e);
+                }
+                if cursor < base_rs.len() {
+                    out.push_str(&base_rs[cursor..]);
+                }
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(replacement_tests);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                Some(out)
+            })
+            .ok()?
+            .join()
+            .ok()?
+    })
 }
 
 /// [`rust_test_code`] on the thread that reads it.
@@ -2818,6 +2957,16 @@ const SOURCE_EXTENSIONS: &[&str] = &[
     "rs", "py", "js", "jsx", "mjs", "cjs", "ts", "tsx", "go", "cs", "java", "kt", "swift", "rb",
     "php", "ex", "exs",
 ];
+
+/// Whether `bytes` of a file at `path` holds tests (same rule as [`holds_tests`], operating on
+/// in-memory bytes such as a git base blob or pre-run snapshot).
+pub(crate) fn holds_tests_bytes(path: &str, bytes: &[u8]) -> bool {
+    let source = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SOURCE_EXTENSIONS.contains(&e));
+    is_test_path(path) || (source && test_code(path, bytes).is_some())
+}
 
 /// Whether the file at `path` in `root` holds tests: [`is_test_path`] names it, or it is a
 /// source file with [`test_code`] in it (a test line, a test module whatever attribute its
