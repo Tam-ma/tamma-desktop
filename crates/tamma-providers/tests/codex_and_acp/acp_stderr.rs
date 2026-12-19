@@ -27,7 +27,9 @@ Or, paste the authorization code here and press Enter:\n\
 Error: authentication timed out.\n\
 error: authentication failed or timed out\n";
 
-/// Each CLI's refusals, as it prints them, and what Tamma reads them as.
+/// Each CLI's refusals, as it prints them, and what Tamma reads them as. Lowercase `error:`
+/// counts only in the real sign-in sentences above: no billing refusal was ever seen in it, so
+/// the `r9_*` billing wordings are read in the shared `Error:` shape.
 fn refusals() -> Vec<(&'static str, DriverKind, &'static str, ReasonCode)> {
     let kimi = || DriverKind::AcpRegistry("kimi-code".into());
     let agy = || DriverKind::Antigravity;
@@ -42,19 +44,19 @@ fn refusals() -> Vec<(&'static str, DriverKind, &'static str, ReasonCode)> {
         (
             "kimi membership expired",
             kimi(),
-            "error: Your membership has expired. Renew to continue.",
+            "Error: Your membership has expired. Renew to continue.",
             ReasonCode::SubscriptionUnusable,
         ),
         (
             "kimi payment declined",
             kimi(),
-            "error: Payment was declined.",
+            "Error: Payment was declined.",
             ReasonCode::BillingPastDue,
         ),
         (
             "kimi subscription inactive",
             kimi(),
-            "error: Your subscription is inactive.",
+            "Error: Your subscription is inactive.",
             ReasonCode::SubscriptionUnusable,
         ),
         // The slug the registry's older entry used.
@@ -93,6 +95,38 @@ fn refusals() -> Vec<(&'static str, DriverKind, &'static str, ReasonCode)> {
             "agy not eligible",
             agy(),
             "Error: Your current account is not eligible for Gemini Code Assist.",
+            ReasonCode::SubscriptionUnusable,
+        ),
+    ]
+}
+
+/// Refusals that are the agent's whole stderr, a plain sentence (the `r9_*` wordings): they
+/// count alone, never among other output.
+fn bare_refusals() -> Vec<(&'static str, DriverKind, &'static str, ReasonCode)> {
+    let kimi = || DriverKind::AcpRegistry("kimi-code".into());
+    vec![
+        (
+            "kimi membership expired, bare",
+            kimi(),
+            "Your membership has expired. Renew to continue.",
+            ReasonCode::SubscriptionUnusable,
+        ),
+        (
+            "kimi payment declined, bare",
+            kimi(),
+            "Payment was declined.",
+            ReasonCode::BillingPastDue,
+        ),
+        (
+            "kimi subscription inactive, bare",
+            kimi(),
+            "Your subscription is inactive.",
+            ReasonCode::SubscriptionUnusable,
+        ),
+        (
+            "agy subscription cancelled, bare",
+            DriverKind::Antigravity,
+            "Your Google AI subscription was cancelled.",
             ReasonCode::SubscriptionUnusable,
         ),
     ]
@@ -139,6 +173,49 @@ const TEST_OUTPUT: &[(&str, &str)] = &[
     (
         "node stack",
         "Error: Your payment is past due\n    at Billing.check (src/billing.js:12:11)\n    at Object.<anonymous> (src/billing.test.js:8:5)",
+    ),
+    (
+        "cargo, quota words",
+        "error: test failed: quota module",
+    ),
+    // Other tools' lowercase `error:` (Review of #904): only the CLI's own sign-in sentences
+    // are its errors.
+    ("lowercase past due", "error: payment is past due"),
+    (
+        "lowercase subscription expired",
+        "error: your subscription has expired",
+    ),
+    (
+        "git pathspec",
+        "error: pathspec 'subscription expired' did not match any file(s) known to git",
+    ),
+    (
+        "gh not logged in",
+        "error: you are not logged in to any hosts",
+    ),
+    (
+        "git push auth",
+        "error: authentication required to push",
+    ),
+    (
+        "publish token expired",
+        "error: failed to publish: token has expired",
+    ),
+    (
+        "lowercase membership expired",
+        "error: Your membership has expired. Renew to continue.",
+    ),
+    // A tool's "Authentication required" is not agy's sign-in prompt.
+    (
+        "npm registry auth",
+        "Authentication required for registry https://registry.npmjs.org/",
+    ),
+    ("bare auth required", "Authentication required"),
+    // Trade-off, pinned: a refusal thrown with its stack is read as code that ran, so a
+    // Node CLI that throws on a refusal is no longer set aside on its stderr alone.
+    (
+        "thrown refusal",
+        "Error: Your subscription has expired\n    at Client.request (src/client.js:4:2)",
     ),
     (
         "node stack, sign-in words",
@@ -217,15 +294,25 @@ fn assert_refusal(label: &str, e: &ProviderError, code: ReasonCode) {
 
 fn assert_no_refusal(label: &str, e: &ProviderError) {
     assert_eq!(e.code, None, "{label}");
+    // Nothing of the account's at all: not signed out, not set aside, not a spent plan.
     assert!(
-        !matches!(e.kind, ErrorKind::CannotRun | ErrorKind::AuthExpired),
-        "{label}"
+        matches!(e.kind, ErrorKind::Unknown | ErrorKind::Unavailable),
+        "{label}: {:?}",
+        e.kind
     );
 }
 
 #[test]
 fn kimi_and_agy_refusals_on_stderr_set_the_account_aside() {
     for (label, kind, text, code) in refusals() {
+        assert_refusal(label, &mid_turn(&kind, text), code);
+        assert_refusal(label, &at_setup(&kind, text), code);
+    }
+}
+
+#[test]
+fn kimi_and_agy_bare_refusals_count_alone() {
+    for (label, kind, text, code) in bare_refusals() {
         assert_refusal(label, &mid_turn(&kind, text), code);
         assert_refusal(label, &at_setup(&kind, text), code);
     }
