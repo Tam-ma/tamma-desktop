@@ -2067,6 +2067,7 @@ impl CodexDriver {
         req: &TurnRequest,
         servers: &[McpServerSpec],
         write_roots: &[PathBuf],
+        shared_folder: bool,
     ) -> Result<Vec<String>, ProviderError> {
         let model = super::harness::optional_model(&req.model)?;
         let mut a: Vec<String> = vec![
@@ -2084,6 +2085,10 @@ impl CodexDriver {
                 "--config=sandbox_workspace_write.writable_roots={}",
                 write_roots_config(write_roots)
             ));
+            // The same network as an app-server thread on the person's own Codex folder.
+            if shared_folder {
+                a.push("--config=sandbox_workspace_write.network_access=true".into());
+            }
         }
         for s in servers {
             let toml_str = |v: &str| Value::String(v.to_owned()).to_string();
@@ -2138,7 +2143,12 @@ impl CodexDriver {
         validate_servers(&servers)?;
         let launch = RpcLaunch {
             program: Self::program(&ctx.instance),
-            args: Self::exec_args(req, &servers, &ctx.sandbox_write_roots)?,
+            args: Self::exec_args(
+                req,
+                &servers,
+                &ctx.sandbox_write_roots,
+                ctx.instance.account_home != crate::registry::AccountHome::Isolated,
+            )?,
             env: ctx.env.vars().clone(),
             cwd: ctx.cwd.clone().unwrap_or_else(|| ctx.profile_root.clone()),
             agent_pids: ctx.agent_pids.clone(),
@@ -2785,7 +2795,12 @@ mod shared_folder_tests {
     #[test]
     fn exec_args_carry_write_roots_only_when_set() {
         let req = TurnRequest::new("wf", "a", "gpt-5", "go");
-        let plain = CodexDriver::exec_args(&req, &[], &[]).unwrap();
+        let plain = CodexDriver::exec_args(&req, &[], &[], false).unwrap();
+        assert_eq!(
+            CodexDriver::exec_args(&req, &[], &[], true).unwrap(),
+            plain,
+            "unset: the shared folder changes nothing"
+        );
         assert!(
             !plain
                 .iter()
@@ -2793,7 +2808,19 @@ mod shared_folder_tests {
             "{plain:?}"
         );
         let roots = [PathBuf::from("/bench/out"), PathBuf::from("/bench/a b")];
-        let args = CodexDriver::exec_args(&req, &[], &roots).unwrap();
+        let args = CodexDriver::exec_args(&req, &[], &roots, false).unwrap();
+        assert!(
+            !args.iter().any(|a| a.contains("network_access")),
+            "{args:?}"
+        );
+        // On the person's own Codex folder, the network an app-server thread keeps.
+        let shared = CodexDriver::exec_args(&req, &[], &roots, true).unwrap();
+        assert!(
+            shared
+                .iter()
+                .any(|a| a == "--config=sandbox_workspace_write.network_access=true"),
+            "{shared:?}"
+        );
         let prompt = args.iter().position(|a| a == "--").unwrap();
         let sandbox = args.iter().position(|a| a == "--sandbox=workspace-write");
         let writable = args.iter().position(|a| {

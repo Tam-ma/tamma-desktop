@@ -9117,7 +9117,20 @@ impl ProviderHub {
                 // `TAMMA_SANDBOX_WRITE_ROOTS`, read for each attempt. A value that names a
                 // folder that is not absolute or not there refuses the turn (fail closed).
                 match tamma_core::sandbox_write_roots::from_env() {
-                    Ok(roots) => ctx.sandbox_write_roots = roots.unwrap_or_default(),
+                    Ok(roots) => {
+                        ctx.sandbox_write_roots = roots.unwrap_or_default();
+                        // Only Claude Code (its shell commands, on macOS) and Codex take the
+                        // roots; say so when another driver runs a turn with them set.
+                        if !ctx.sandbox_write_roots.is_empty()
+                            && !matches!(inst.driver, DriverKind::ClaudeAgent | DriverKind::Codex)
+                        {
+                            tracing::warn!(
+                                instance_id = inst.instance_id.as_str(),
+                                driver = ?inst.driver,
+                                "TAMMA_SANDBOX_WRITE_ROOTS is set but this driver cannot cap writes; the turn runs without the cap"
+                            );
+                        }
+                    }
                     Err(err) => {
                         let _ = inner.attempts.finish(&fence);
                         inner.state.cost.release(&fence.attempt_id);

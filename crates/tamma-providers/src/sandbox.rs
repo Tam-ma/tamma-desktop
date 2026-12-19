@@ -2478,6 +2478,8 @@ fn write_private_file(
 mod tests {
     use super::*;
 
+    // The launcher config's marker identity is `(dev, ino)`, a Unix-only shape.
+    #[cfg(unix)]
     fn launcher_config(write_roots: Option<Vec<PathBuf>>) -> LauncherConfig {
         LauncherConfig {
             probe: "/p/tammad".into(),
@@ -2501,6 +2503,7 @@ mod tests {
 
     /// `TAMMA_SANDBOX_WRITE_ROOTS` unset: the launcher's config file is what it was before the
     /// variable existed, byte for byte. Set: the launcher reads the roots back.
+    #[cfg(unix)]
     #[test]
     fn launcher_config_carries_write_roots_only_when_set() {
         let unset = serde_json::to_string(&launcher_config(None)).unwrap();
