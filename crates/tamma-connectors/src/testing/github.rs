@@ -26,6 +26,8 @@ pub struct GhPr {
     pub labels: Vec<String>,
     /// How many PATCH requests reached it (for idempotency tests).
     pub patches: u32,
+    /// Someone else edits the description once this many more reads have been served.
+    pub edited_after_reads: Option<u32>,
 }
 
 /// A fake check run (a GitHub Actions job when `actions`).
@@ -68,6 +70,8 @@ struct Repo {
     /// Open Dependabot alert numbers with their update times.
     alerts: BTreeMap<u64, String>,
     next_comment: u64,
+    /// The repository's labels. GitHub creates a missing one when it is put on an issue.
+    labels: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -182,6 +186,20 @@ impl GitHub {
             .collect()
     }
 
+    pub(super) fn add_repo_label(&mut self, repo: &str, name: &str) {
+        let r = self.repos.entry(repo.to_owned()).or_default();
+        if !r.labels.iter().any(|l| l.eq_ignore_ascii_case(name)) {
+            r.labels.push(name.to_owned());
+        }
+    }
+
+    pub(super) fn repo_labels(&self, repo: &str) -> Vec<String> {
+        self.repos
+            .get(repo)
+            .map(|r| r.labels.clone())
+            .unwrap_or_default()
+    }
+
     pub(super) fn set_pr_text(&mut self, repo: &str, number: u64, body: &str, labels: &[&str]) {
         let p = self
             .repos
@@ -204,9 +222,20 @@ impl GitHub {
                 merge_attempts: 0,
                 labels: Vec::new(),
                 patches: 0,
+                edited_after_reads: None,
             });
         body.clone_into(&mut p.body);
         p.labels = labels.iter().map(|l| (*l).to_owned()).collect();
+    }
+
+    pub(super) fn edit_pr_after_reads(&mut self, repo: &str, number: u64, reads: u32) {
+        if let Some(p) = self
+            .repos
+            .get_mut(repo)
+            .and_then(|r| r.prs.get_mut(&number))
+        {
+            p.edited_after_reads = Some(reads);
+        }
     }
 
     pub(super) fn set_pr_merge_sha(&mut self, repo: &str, number: u64, sha: &str) {
@@ -424,6 +453,7 @@ pub(super) fn handle_rest(
                 merge_attempts: 0,
                 labels: Vec::new(),
                 patches: 0,
+                edited_after_reads: None,
             };
             let v = pr_json(&repo, &pr);
             r.prs.insert(number, pr);
@@ -437,6 +467,17 @@ pub(super) fn handle_rest(
             else {
                 return err_resp(404, "Not Found");
             };
+            if m == "GET" {
+                match p.edited_after_reads {
+                    Some(0) => {
+                        p.body.push_str("\nedited by someone else");
+                        p.updated_at = now.to_owned();
+                        p.edited_after_reads = None;
+                    }
+                    Some(k) => p.edited_after_reads = Some(k - 1),
+                    None => {}
+                }
+            }
             if m == "PATCH" {
                 p.patches += 1;
                 if let Some(t) = body["title"].as_str() {
@@ -581,6 +622,59 @@ pub(super) fn handle_rest(
                     .collect();
             }
             json_resp(200, &Value::Array(items))
+        }
+        ("GET", ["labels", name]) => {
+            let name = percent_decode(name);
+            match gh
+                .repos
+                .get(&repo)
+                .and_then(|r| r.labels.iter().find(|l| l.eq_ignore_ascii_case(&name)))
+            {
+                Some(l) => json_resp(200, &json!({"name": l})),
+                None => err_resp(404, "Not Found"),
+            }
+        }
+        (m @ ("POST" | "DELETE"), ["issues", n, "labels", rest @ ..]) => {
+            let Some(r) = gh.repos.get_mut(&repo) else {
+                return err_resp(404, "Not Found");
+            };
+            let Ok(n) = n.parse::<u64>() else {
+                return err_resp(404, "Not Found");
+            };
+            let labels = match (r.prs.get_mut(&n), r.issues.get_mut(&n)) {
+                (Some(p), _) => {
+                    p.patches += 1;
+                    &mut p.labels
+                }
+                (None, Some(i)) => {
+                    i.patches += 1;
+                    &mut i.labels
+                }
+                (None, None) => return err_resp(404, "Not Found"),
+            };
+            if m == "POST" {
+                for l in body["labels"].as_array().into_iter().flatten() {
+                    let Some(l) = l.as_str() else { continue };
+                    if !labels.iter().any(|x| x.eq_ignore_ascii_case(l)) {
+                        labels.push(l.to_owned());
+                    }
+                    if !r.labels.iter().any(|x| x.eq_ignore_ascii_case(l)) {
+                        r.labels.push(l.to_owned());
+                    }
+                }
+            } else {
+                let [name] = rest else {
+                    return err_resp(404, "Not Found");
+                };
+                let name = percent_decode(name);
+                let had = labels.len();
+                labels.retain(|x| !x.eq_ignore_ascii_case(&name));
+                if labels.len() == had {
+                    return err_resp(404, "Label does not exist");
+                }
+            }
+            let out: Vec<Value> = labels.iter().map(|l| json!({"name": l})).collect();
+            json_resp(200, &Value::Array(out))
         }
         (m, ["issues", n]) => {
             let Ok(n) = n.parse::<u64>() else {

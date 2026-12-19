@@ -20,7 +20,9 @@
 //!    action gate: under the dial it runs at once, above it the person is asked in the inbox,
 //!    and a denied or declined edit is flagged instead. A stale doc, or an item with no safe
 //!    edit, is flagged. Each edit records `STATUS.STALE.UPDATED`, each flag
-//!    `STATUS.STALE.FLAGGED` (see [`crate::status_fix_stale`]).
+//!    `STATUS.STALE.FLAGGED` (see [`crate::status_fix_stale`]). Today's `gather` sets no edit
+//!    target (it never reads PR descriptions or labels live), so every stale item is still
+//!    flagged until a live PR reader feeds this path.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -162,9 +164,6 @@ pub enum StaleTarget {
         number: u64,
         /// The line as read, exactly.
         line: String,
-        /// Tamma opened this pull request (only then does `forge.pr.edit` cover it).
-        #[serde(default)]
-        opened_by_tamma: bool,
     },
     /// A label on a pull request.
     PrLabel {

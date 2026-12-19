@@ -235,13 +235,27 @@ pub trait ForgeConnector: Send + Sync + std::fmt::Debug {
     fn pr_labels(&self, _api: &Api<'_>, _repo: &str, _number: u64) -> Result<Vec<String>> {
         Err(unsupported(self.kind(), "pull request labels"))
     }
-    /// Sets a pull request's labels to exactly `labels`; returns them as the provider has them.
-    fn set_pr_labels(
+    /// Whether the repository has a label named `name` (a label is never created here).
+    fn repo_label_exists(&self, _api: &Api<'_>, _repo: &str, _name: &str) -> Result<bool> {
+        Err(unsupported(self.kind(), "pull request labels"))
+    }
+    /// Puts existing labels on a pull request, keeping its others; returns its labels after.
+    fn add_pr_labels(
         &self,
         _api: &Api<'_>,
         _repo: &str,
         _number: u64,
         _labels: &[String],
+    ) -> Result<Vec<String>> {
+        Err(unsupported(self.kind(), "pull request labels"))
+    }
+    /// Takes one label off a pull request, keeping its others; returns its labels after.
+    fn remove_pr_label(
+        &self,
+        _api: &Api<'_>,
+        _repo: &str,
+        _number: u64,
+        _name: &str,
     ) -> Result<Vec<String>> {
         Err(unsupported(self.kind(), "pull request labels"))
     }

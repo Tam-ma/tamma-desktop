@@ -221,10 +221,26 @@ impl FakeProviders {
         self.lock().gh.set_pr_merge_sha(repo, number, sha);
     }
 
+    /// Adds a label to a repository.
+    pub fn gh_add_repo_label(&self, repo: &str, name: &str) {
+        self.lock().gh.add_repo_label(repo, name);
+    }
+
+    /// A repository's labels.
+    pub fn gh_repo_labels(&self, repo: &str) -> Vec<String> {
+        self.lock().gh.repo_labels(repo)
+    }
+
     /// Sets a pull request's description and labels, as another author would (adds an open
     /// pull request when there is none).
     pub fn gh_set_pr_text(&self, repo: &str, number: u64, body: &str, labels: &[&str]) {
         self.lock().gh.set_pr_text(repo, number, body, labels);
+    }
+
+    /// Someone else edits the pull request's description once `reads` more reads of it have
+    /// been served (the next read after those sees the edit).
+    pub fn gh_edit_pr_after_reads(&self, repo: &str, number: u64, reads: u32) {
+        self.lock().gh.edit_pr_after_reads(repo, number, reads);
     }
 
     /// A snapshot of one pull request.

@@ -2,36 +2,50 @@
 //!
 //! `reconcile` lists every doc, PR description and label that a live source contradicts. This
 //! step updates each one it can update safely, at the edit's own action level, and flags the
-//! rest:
+//! rest.
+//!
+//! **Not fed in production yet.** Only a stale item that names where it lives
+//! ([`StaleTarget`]) can be edited, and today's `gather` sets no target: it reads pull requests
+//! from this computer's linked records only, never their descriptions or labels. Until a live
+//! reader sets targets, every stale item is flagged (`no_safe_edit`), as before. The edit path
+//! below is what that reader will feed.
 //!
 //! | stale item | what happens | action |
 //! |---|---|---|
-//! | a line of a PR description, PR opened by Tamma | the state word in that one line is replaced (a done item's `- [ ]` is ticked) | `forge.pr.edit` |
-//! | a line of a PR description, PR opened by someone else | flagged (`not_tammas_pr`): no action lets Tamma rewrite another author's description | none |
-//! | a PR label, the project's label for the live state known | the stale label is taken off and the live one put on | `forge.pr.label` |
+//! | one line of the description of a PR Tamma opened | the state word in that line is replaced once (a done item's `- [ ]` is ticked) | `forge.pr.edit` |
+//! | one line of another author's PR description | flagged (`not_tammas_pr`): the matrix's `pr.author` fact is not `run`, so no action covers it | none |
+//! | a PR label, the project's label for the live state known | the stale label is taken off and the live one put on (an existing label only) | `forge.pr.label` |
 //! | a PR label, no live label known | flagged (`no_safe_edit`) | none |
 //! | a document in the repository | flagged (`doc_needs_review`): changing a tracked file needs a commit and a review, not a bookkeeping edit | none |
-//! | anything with no recorded location, or a line the state word cannot be found in | flagged (`no_safe_edit`) | none |
+//! | anything with no recorded location, or a line with no single safe state word | flagged (`no_safe_edit`) | none |
 //!
-//! Every edit goes through [`Workflows::action_gate_at_revision`], the same gate every other
-//! step uses: under the dial it runs at once; above it the person is asked through the normal
-//! inbox card (this step never asks anyone itself); denied by policy (`denied`) or declined by
-//! the person (`declined`), the item is flagged instead. An edit the forge refuses is flagged
-//! (`edit_failed`).
+//! Each edit is classified against the shipped action matrix with its facts (`pr.author`,
+//! read from the forge connector's own record of the pull requests it opened), then goes
+//! through [`Workflows::action_gate_at_revision`], the same gate every other step uses: under
+//! the dial it runs at once; above it the person is asked through the normal inbox card (this
+//! step never asks anyone itself); denied (`denied`, by the gate or by the connector's
+//! governance) or declined by the person (`declined`), the item is flagged instead. The forge
+//! connector checks authorship again at the write.
+//!
+//! An edit the forge refuses is flagged (`edit_failed`, `label_missing`, `not_tammas_pr`). An
+//! edit whose outcome is unknown (`edit_uncertain`) or whose pull request moved between the
+//! read and the write (`changed_meanwhile`) is recorded and left open: the next pass of the
+//! step checks the pull request again with a new effect key.
 //!
 //! Edits are idempotent. Each item's outcome is saved in the step's output, so a step that runs
-//! again (after an answer, or a restart) never redoes one; the forge call carries a stable
-//! effect key; and the forge reads the pull request first, so an edit it already holds changes
-//! nothing (`changed: false`).
+//! again (after an answer, or a restart) never redoes a finished one; the forge call carries a
+//! stable effect key; and the forge reads the pull request first, so an edit it already holds
+//! changes nothing (`changed: false`).
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tamma_decide::matrix::{classify_call, shipped_matrix, MatchContext, ToolCall};
 
 use crate::engine::{load_workflow, Step, WorkflowRow};
 use crate::error::Result;
 use crate::events::ev;
 use crate::governance::Decision;
-use crate::ports::{StaleEdit, StaleEditRequest};
+use crate::ports::{PortError, StaleEdit, StaleEditRequest};
 use crate::status_answer::{
     StaleSourceFinding, StaleTarget, STALE_FLAGGED_EVENT, STALE_UPDATED_EVENT,
 };
@@ -39,13 +53,20 @@ use crate::Workflows;
 
 const STAGE_ID: &str = "fix-stale";
 
-/// Longest description line this step rewrites.
+/// Longest description line this step reads or writes.
 const MAX_LINE: usize = 300;
+
+/// Longest state word this step puts in a line.
+const MAX_STATE: usize = 64;
+
+/// The matrix `stage(...)` names of the two edits.
+const PR_EDIT_STAGE: &str = "status_fix_stale.pr_edit";
+const PR_LABEL_STAGE: &str = "status_fix_stale.pr_label";
 
 /// What `fix-stale` does with one stale item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StaleFix {
-    /// Make `edit`, gated as `action_id`.
+    /// Make `edit`, which the matrix must classify as `action_id`.
     Edit {
         action_id: &'static str,
         edit: StaleEdit,
@@ -60,15 +81,7 @@ pub fn plan_fix(item: &StaleSourceFinding) -> StaleFix {
     match &item.target {
         None => flag("no_safe_edit"),
         Some(StaleTarget::Doc { .. }) => flag("doc_needs_review"),
-        Some(StaleTarget::PrBody {
-            repo,
-            number,
-            line,
-            opened_by_tamma,
-        }) => {
-            if !opened_by_tamma {
-                return flag("not_tammas_pr");
-            }
+        Some(StaleTarget::PrBody { repo, number, line }) => {
             match updated_line(line, &item.stale_state, &item.live_state) {
                 Some(to) => StaleFix::Edit {
                     action_id: "forge.pr.edit",
@@ -90,7 +103,7 @@ pub fn plan_fix(item: &StaleSourceFinding) -> StaleFix {
         }) => match live_label
             .as_deref()
             .map(str::trim)
-            .filter(|l| !l.is_empty() && *l != label.trim())
+            .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case(label.trim()))
         {
             Some(live) if !label.trim().is_empty() => StaleFix::Edit {
                 action_id: "forge.pr.label",
@@ -106,30 +119,108 @@ pub fn plan_fix(item: &StaleSourceFinding) -> StaleFix {
     }
 }
 
-/// `line` with the stale state word replaced by the live one (`_` read as a space too), and a
-/// done item's open checkbox ticked. `None` when nothing in the line names the stale state, or
-/// the line is not a single short line.
-pub fn updated_line(line: &str, stale_state: &str, live_state: &str) -> Option<String> {
-    if line.trim().is_empty() || line.contains('\n') || line.len() > MAX_LINE {
-        return None;
+/// A state word this step will match or write: letters, digits, spaces, `_` and `-`.
+fn plain_state(s: &str) -> bool {
+    let s = s.trim();
+    !s.is_empty()
+        && s.len() <= MAX_STATE
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-'))
+}
+
+/// Byte ranges of `line` that are links: a markdown link target `](…)`, an autolink `<…>`,
+/// and any word containing `://`. A state word inside one is never replaced.
+fn link_spans(line: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut from = 0;
+    while let Some(i) = line[from..].find("](") {
+        let start = from + i;
+        let end = line[start..]
+            .find(')')
+            .map_or(line.len(), |j| start + j + 1);
+        spans.push((start, end));
+        from = end;
     }
-    let stale = stale_state.trim();
-    let live = live_state.trim().replace('_', " ");
-    if stale.is_empty() || live.is_empty() {
-        return None;
-    }
-    let spaced = stale.replace('_', " ");
-    let mut out = None;
-    for needle in [stale, spaced.as_str()] {
-        if let Some(replaced) = replace_word(line, needle, &live) {
-            out = Some(replaced);
+    let mut from = 0;
+    while let Some(i) = line[from..].find('<') {
+        let start = from + i;
+        let Some(j) = line[start..].find('>') else {
             break;
+        };
+        spans.push((start, start + j + 1));
+        from = start + j + 1;
+    }
+    let mut start = 0;
+    for (i, c) in line.char_indices().chain([(line.len(), ' ')]) {
+        if c.is_whitespace() {
+            if line[start..i].contains("://") {
+                spans.push((start, i));
+            }
+            start = i + c.len_utf8();
         }
     }
-    let mut out = out?;
+    spans
+}
+
+/// `line` with one occurrence of the stale state word replaced by the live one (`_` in the
+/// stale state also read as a space), and a done item's open checkbox ticked.
+///
+/// The word must stand alone (letters, digits, `_` and `-` bound it, so `pending` is not found
+/// in `pending-approval`) and never inside a link. When it is found more than once, the one
+/// after the line's last `:` is used if it is the only one there; otherwise nothing is
+/// changed. `None` when no single safe occurrence exists, when either state holds anything but
+/// letters, digits, spaces, `_` and `-`, or when the line (before or after) is not one line of
+/// at most 300 bytes.
+pub fn updated_line(line: &str, stale_state: &str, live_state: &str) -> Option<String> {
+    if line.trim().is_empty() || line.contains(['\n', '\r']) || line.len() > MAX_LINE {
+        return None;
+    }
+    if !plain_state(stale_state) || !plain_state(live_state) {
+        return None;
+    }
+    let stale = stale_state.trim().to_ascii_lowercase();
+    let live = live_state.trim().replace('_', " ");
+    let lower = line.to_ascii_lowercase();
+    let links = link_spans(line);
+    let in_link = |i: usize| links.iter().any(|&(a, b)| i >= a && i < b);
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
+
+    let mut hits: Vec<(usize, usize)> = Vec::new();
+    for needle in [stale.clone(), stale.replace('_', " ")] {
+        let mut from = 0;
+        while let Some(off) = lower[from..].find(&needle) {
+            let start = from + off;
+            let end = start + needle.len();
+            if !word(line[..start].chars().next_back())
+                && !word(line[end..].chars().next())
+                && !in_link(start)
+                && !hits.contains(&(start, end))
+            {
+                hits.push((start, end));
+            }
+            from = end;
+        }
+    }
+    let chosen = match hits.as_slice() {
+        [one] => *one,
+        [] => return None,
+        _ => {
+            let colon = line
+                .char_indices()
+                .filter(|&(i, c)| c == ':' && !in_link(i))
+                .map(|(i, _)| i)
+                .next_back()?;
+            let after: Vec<_> = hits.iter().filter(|&&(s, _)| s > colon).collect();
+            match after.as_slice() {
+                [one] => **one,
+                _ => return None,
+            }
+        }
+    };
+    let mut out = format!("{}{live}{}", &line[..chosen.0], &line[chosen.1..]);
     let done = matches!(
         live_state.trim().to_ascii_lowercase().as_str(),
-        "done" | "completed" | "merged" | "decided" | "closed"
+        "done" | "completed" | "merged" | "decided"
     );
     if done {
         if let Some(i) = out.find("[ ]") {
@@ -143,33 +234,24 @@ pub fn updated_line(line: &str, stale_state: &str, live_state: &str) -> Option<S
             }
         }
     }
-    (out != line).then_some(out)
+    (out != line && out.len() <= MAX_LINE).then_some(out)
 }
 
-/// Replaces every whole-word, ASCII-case-insensitive `needle` in `hay` with `with`.
-fn replace_word(hay: &str, needle: &str, with: &str) -> Option<String> {
-    let lower = hay.to_ascii_lowercase();
-    let n = needle.to_ascii_lowercase();
-    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
-    let mut out = String::with_capacity(hay.len());
-    let mut last = 0;
-    let mut found = false;
-    let mut from = 0;
-    while let Some(off) = lower[from..].find(&n) {
-        let start = from + off;
-        let end = start + n.len();
-        if !word(hay[..start].chars().next_back()) && !word(hay[end..].chars().next()) {
-            out.push_str(&hay[last..start]);
-            out.push_str(with);
-            last = end;
-            found = true;
-        }
-        from = end;
+/// The action the shipped matrix classifies a fix-stale edit as, with its facts. `pr_author`
+/// is the `pr.author` fact (`run` when Tamma opened the pull request).
+fn matrix_action(stage: &str, pr_author: Option<&str>) -> String {
+    let mut ctx = MatchContext::default();
+    if let Some(author) = pr_author {
+        ctx = ctx.with_fact("pr.author", author);
     }
-    found.then(|| {
-        out.push_str(&hay[last..]);
-        out
-    })
+    classify_call(
+        shipped_matrix(),
+        &ctx,
+        &ToolCall::Stage {
+            name: stage.to_owned(),
+        },
+    )
+    .action_id
 }
 
 /// A stable id for `item` and the fix planned for it: the same stale item with the same fix
@@ -231,9 +313,59 @@ enum Outcome {
         reason: &'static str,
         gated: Option<Gated>,
     },
+    /// Not known to be done: the next pass checks the pull request again.
+    Retry {
+        reason: &'static str,
+        gated: Option<Gated>,
+    },
     Waiting {
         bookmark_id: String,
     },
+}
+
+/// What a forge error means for the item. The error's message can name an account, so only
+/// its stable code is read.
+fn port_outcome(e: &PortError, gated: Option<Gated>) -> Outcome {
+    match e.reason.as_deref() {
+        Some("GOVERNANCE.DENIED") => Outcome::Flagged {
+            reason: "denied",
+            gated: gated.map(|g| Gated {
+                decision: "denied",
+                ..g
+            }),
+        },
+        Some("FORGE.NOT_OWN_PR") => Outcome::Flagged {
+            reason: "not_tammas_pr",
+            gated,
+        },
+        Some("FORGE.LABEL_MISSING") => Outcome::Flagged {
+            reason: "label_missing",
+            gated,
+        },
+        Some("FORGE.PR_CHANGED") => Outcome::Retry {
+            reason: "changed_meanwhile",
+            gated,
+        },
+        Some("CONNECTOR.UNCERTAIN") => Outcome::Retry {
+            reason: "edit_uncertain",
+            gated,
+        },
+        _ if e.outcome_unknown => Outcome::Retry {
+            reason: "edit_uncertain",
+            gated,
+        },
+        _ => Outcome::Flagged {
+            reason: "edit_failed",
+            gated,
+        },
+    }
+}
+
+/// An item whose saved outcome is final for this run.
+fn finished(record: Option<&Value>) -> bool {
+    record
+        .and_then(|v| v["outcome"].as_str())
+        .is_some_and(|o| !matches!(o, "waiting" | "uncertain"))
 }
 
 impl Workflows {
@@ -257,36 +389,49 @@ impl Workflows {
         for item in &stale_items {
             let fix = plan_fix(item);
             let fp = fingerprint(item, &fix);
-            if items
-                .get(&fp)
-                .and_then(|v| v["outcome"].as_str())
-                .is_some_and(|o| o != "waiting")
-            {
+            let earlier = items.get(&fp).cloned();
+            if finished(earlier.as_ref()) {
                 continue;
             }
-            let asked_before = items.get(&fp).is_some_and(|v| v["outcome"] == "waiting");
+            let asked_before = earlier
+                .as_ref()
+                .is_some_and(|v| v["asked"] == true || v["outcome"] == "waiting");
+            // A retry after an unknown outcome needs a new effect key: the connector never
+            // re-sends a command whose outcome it does not know.
+            let attempt = earlier
+                .as_ref()
+                .and_then(|v| v["attempt"].as_u64())
+                .unwrap_or(0)
+                + u64::from(
+                    earlier
+                        .as_ref()
+                        .is_some_and(|v| v["outcome"] == "uncertain"),
+                );
             let outcome = match &fix {
                 StaleFix::Flag { reason } => Outcome::Flagged {
                     reason,
                     gated: None,
                 },
                 StaleFix::Edit { action_id, edit } => {
-                    self.fix_stale_edit(wf, item, &fp, action_id, edit, asked_before)?
+                    self.fix_stale_edit(wf, item, &fp, action_id, edit, asked_before, attempt)?
                 }
             };
-            let record = match &outcome {
+            let mut record = match &outcome {
                 Outcome::Waiting { bookmark_id } => {
                     waiting_on.get_or_insert_with(|| bookmark_id.clone());
-                    json!({"entity_key": item.entity_key, "outcome": "waiting", "bookmark_id": bookmark_id})
+                    json!({"outcome": "waiting", "bookmark_id": bookmark_id})
                 }
                 Outcome::Updated { gated, changed } => json!({
-                    "entity_key": item.entity_key,
                     "outcome": if *changed { "updated" } else { "already_current" },
                     "action_id": gated.action_id,
                     "decision": gated.decision,
                 }),
-                Outcome::Flagged { reason, gated } => {
-                    let mut v = json!({"entity_key": item.entity_key, "outcome": "flagged", "reason": reason});
+                Outcome::Flagged { reason, gated } | Outcome::Retry { reason, gated } => {
+                    let final_ = matches!(outcome, Outcome::Flagged { .. });
+                    let mut v = json!({
+                        "outcome": if final_ { "flagged" } else { "uncertain" },
+                        "reason": reason,
+                    });
                     if let Some(g) = gated {
                         v["action_id"] = json!(g.action_id);
                         v["decision"] = json!(g.decision);
@@ -294,6 +439,9 @@ impl Workflows {
                     v
                 }
             };
+            record["entity_key"] = json!(item.entity_key);
+            record["attempt"] = json!(attempt);
+            record["asked"] = json!(asked_before || matches!(outcome, Outcome::Waiting { .. }));
             items.insert(fp, record);
             // The event and the saved outcome commit together, so a pass that runs again
             // neither records an item twice nor loses one.
@@ -311,9 +459,13 @@ impl Workflows {
                             .tag("workflowId", &wf.workflow_id)
                             .emit(tx)?;
                     }
-                    Outcome::Flagged { reason, gated } => {
+                    Outcome::Flagged { reason, gated } | Outcome::Retry { reason, gated } => {
                         let mut p = base_payload(wf, item);
                         p.insert("reason".into(), json!(reason));
+                        p.insert(
+                            "final".into(),
+                            json!(matches!(outcome, Outcome::Flagged { .. })),
+                        );
                         p.insert("suggestedAction".into(), json!(item.suggested_action));
                         if let Some(g) = gated {
                             g.insert_into(&mut p);
@@ -343,13 +495,19 @@ impl Workflows {
         }
 
         let count = |o: &str| items.values().filter(|v| v["outcome"] == o).count();
-        let (updated, current, flagged) =
-            (count("updated"), count("already_current"), count("flagged"));
+        let (updated, current, flagged, uncertain) = (
+            count("updated"),
+            count("already_current"),
+            count("flagged"),
+            count("uncertain"),
+        );
         let follow_ups: Vec<&StaleSourceFinding> = stale_items
             .iter()
             .filter(|item| {
                 let fp = fingerprint(item, &plan_fix(item));
-                items.get(&fp).is_some_and(|v| v["outcome"] == "flagged")
+                items
+                    .get(&fp)
+                    .is_some_and(|v| matches!(v["outcome"].as_str(), Some("flagged" | "uncertain")))
             })
             .collect();
         Ok(Step::Done {
@@ -358,19 +516,22 @@ impl Workflows {
                 "bookkeeping": true,
                 "updated": updated,
                 "flagged": flagged,
+                "uncertain": uncertain,
             })),
             document_id: None,
             output: Some(json!({
                 "updated_count": updated,
                 "already_current_count": current,
                 "flagged_count": flagged,
+                "uncertain_count": uncertain,
                 "follow_ups": follow_ups,
                 "items": items,
             })),
         })
     }
 
-    /// Gates and, when allowed, makes one edit.
+    /// Classifies, gates and, when allowed, makes one edit.
+    #[allow(clippy::too_many_arguments)]
     fn fix_stale_edit(
         &self,
         wf: &WorkflowRow,
@@ -379,7 +540,41 @@ impl Workflows {
         action_id: &'static str,
         edit: &StaleEdit,
         asked_before: bool,
+        attempt: u64,
     ) -> Result<Outcome> {
+        let req = StaleEditRequest {
+            effect_key: match attempt {
+                0 => format!("{}:{STAGE_ID}:{fp}", wf.workflow_id),
+                n => format!("{}:{STAGE_ID}:{fp}:{n}", wf.workflow_id),
+            },
+            project_id: wf.project_id.clone(),
+            workflow_id: wf.workflow_id.clone(),
+            repo_path: wf.params["repo_path"]
+                .as_str()
+                .map(std::path::PathBuf::from),
+            edit: edit.clone(),
+        };
+        // The matrix decides which action this is, from its facts: a description edit is
+        // `forge.pr.edit` only on a pull request Tamma opened (`pr.author = run`).
+        let classified = match edit {
+            StaleEdit::PrBody { .. } => match self.cfg.ports.forge.pr_opened_by_tamma(&req) {
+                Ok(by_tamma) => {
+                    matrix_action(PR_EDIT_STAGE, Some(if by_tamma { "run" } else { "other" }))
+                }
+                Err(e) => return Ok(port_outcome(&e, None)),
+            },
+            StaleEdit::PrLabel { .. } => matrix_action(PR_LABEL_STAGE, None),
+        };
+        if classified != action_id {
+            return Ok(Outcome::Flagged {
+                reason: match edit {
+                    StaleEdit::PrBody { .. } => "not_tammas_pr",
+                    StaleEdit::PrLabel { .. } => "no_safe_edit",
+                },
+                gated: None,
+            });
+        }
+
         let resolved = self.read(|c| crate::policy::decide(c, action_id))?;
         let level = resolved.min_autonomy;
         let (repo, number) = edit.pull_request();
@@ -434,31 +629,19 @@ impl Workflows {
                 } else {
                     "auto"
                 };
-                let req = StaleEditRequest {
-                    effect_key: format!("{}:{STAGE_ID}:{fp}", wf.workflow_id),
-                    project_id: wf.project_id.clone(),
-                    workflow_id: wf.workflow_id.clone(),
-                    repo_path: wf.params["repo_path"]
-                        .as_str()
-                        .map(std::path::PathBuf::from),
-                    edit: edit.clone(),
-                };
                 match self.cfg.ports.forge.edit_stale(&req) {
                     Ok(v) => Ok(Outcome::Updated {
                         gated: gated(decision),
                         changed: v["changed"].as_bool().unwrap_or(true),
                     }),
-                    Err(_) => {
-                        // The forge's message can name an account: it stays out of the log.
+                    Err(e) => {
                         tracing::warn!(
                             workflow_id = %wf.workflow_id,
                             action_id,
-                            "status-answer: a stale item could not be edited; flagged instead"
+                            code = e.reason.as_deref().unwrap_or("none"),
+                            "status-answer: a stale item was not edited"
                         );
-                        Ok(Outcome::Flagged {
-                            reason: "edit_failed",
-                            gated: Some(gated(decision)),
-                        })
+                        Ok(port_outcome(&e, Some(gated(decision))))
                     }
                 }
             }
@@ -493,7 +676,10 @@ mod tests {
             894,
             &format!("Summary\n\n{PENDING_LINE}\n"),
             &["status: in progress"],
+            true,
         );
+        // Opened by someone else.
+        forge.seed_pr(REPO, 77, &format!("{PENDING_LINE}\n"), &[], false);
         let mut cfg = WorkflowsConfig::new(
             dir.path().to_path_buf(),
             tamma_core::agent_pids::AgentPidRegistry::new(),
@@ -545,7 +731,7 @@ mod tests {
     }
 
     fn pr_body_target() -> Value {
-        json!({"kind": "pr_body", "repo": REPO, "number": 894, "line": PENDING_LINE, "opened_by_tamma": true})
+        json!({"kind": "pr_body", "repo": REPO, "number": 894, "line": PENDING_LINE})
     }
 
     fn label_target() -> Value {
@@ -708,12 +894,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_edit_the_policy_denies_is_flagged() {
-        let f = fx(100);
-        let (id, _) = run(&f, vec![live()]);
-        let wf = row(&f, &id);
-        let item = StaleSourceFinding {
+    fn finding(target: Option<StaleTarget>) -> StaleSourceFinding {
+        StaleSourceFinding {
             entity_key: "issue:D15-26".into(),
             stale_source_id: "pr-894-body".into(),
             stale_link: format!("https://github.com/{REPO}/pull/894"),
@@ -723,30 +905,181 @@ mod tests {
             live_state: "done".into(),
             suggested_action: String::new(),
             stale_state: "pending".into(),
-            target: None,
-        };
-        let edit = StaleEdit::PrBody {
+            target,
+        }
+    }
+
+    fn denied() -> PortError {
+        PortError {
+            reason: Some("GOVERNANCE.DENIED".into()),
+            ..PortError::fatal("`forge.pr.edit` is disabled by the autonomy policy")
+        }
+    }
+
+    #[test]
+    fn edits_the_policy_denies_are_flagged() {
+        // The workflow policy never denies a known matrix action (every one can be asked
+        // about); the denial that reaches these edits is the forge connector's governance,
+        // which refuses with GOVERNANCE.DENIED. Both real actions fall back to a flag.
+        let f = fx(100);
+        f.forge.fail_next_stale_edit(denied());
+        f.forge.fail_next_stale_edit(denied());
+        let (id, status) = run(
+            &f,
+            vec![
+                live(),
+                stale("pr-894-body", pr_body_target()),
+                stale("pr-894-label", label_target()),
+            ],
+        );
+        assert_eq!(status, "completed");
+        let pr = f.forge.pr(REPO, 894).unwrap();
+        assert!(pr.0.contains(PENDING_LINE));
+        assert_eq!(pr.1, ["status: in progress"]);
+        let mut flagged: Vec<(String, String, String)> = events(&f, &id, STALE_FLAGGED_EVENT)
+            .iter()
+            .map(|e| {
+                (
+                    e["actionId"].as_str().unwrap().to_owned(),
+                    e["reason"].as_str().unwrap().to_owned(),
+                    e["decision"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        flagged.sort();
+        assert_eq!(
+            flagged,
+            [
+                ("forge.pr.edit".into(), "denied".into(), "denied".into()),
+                ("forge.pr.label".into(), "denied".into(), "denied".into()),
+            ]
+        );
+        assert!(events(&f, &id, STALE_UPDATED_EVENT).is_empty());
+    }
+
+    #[test]
+    fn an_edit_the_matrix_classifies_as_another_action_is_flagged() {
+        // The matrix, with the edit's facts, decides the action; an edit it does not classify
+        // as the planned action is flagged before any gate or write.
+        let f = fx(100);
+        let (id, _) = run(&f, vec![live()]);
+        let wf = row(&f, &id);
+        let edit = StaleEdit::PrLabel {
             repo: REPO.into(),
             number: 894,
-            from: PENDING_LINE.into(),
-            to: DONE_LINE.into(),
+            remove: "status: in progress".into(),
+            add: Some("status: done".into()),
         };
-        // An action the policy does not know is denied by the gate itself.
         let out = f
             .wfs
-            .fix_stale_edit(&wf, &item, "fp", "forge.pr.no_such_action", &edit, false)
+            .fix_stale_edit(&wf, &finding(None), "fp", "forge.pr.label", &edit, false, 0)
             .unwrap();
+        assert!(
+            matches!(out, Outcome::Updated { .. }),
+            "the real action runs"
+        );
+        let out = f
+            .wfs
+            .fix_stale_edit(
+                &wf,
+                &finding(None),
+                "fp2",
+                "forge.pr.no_such_action",
+                &edit,
+                false,
+                0,
+            )
+            .unwrap();
+        // The matrix classifies the edit as `forge.pr.label`, not the asked id: flagged
+        // before any gate or write.
         assert!(matches!(
             out,
             Outcome::Flagged {
-                reason: "denied",
-                gated: Some(Gated {
-                    decision: "denied",
-                    ..
-                })
+                reason: "no_safe_edit",
+                gated: None
             }
         ));
+        assert_eq!(f.forge.stale_edits().len(), 1);
+    }
+
+    #[test]
+    fn another_authors_pull_request_is_flagged_without_asking_or_writing() {
+        // Dial 0: an edit would ask. Another author's description is never asked about.
+        let f = fx(0);
+        let target = json!({"kind": "pr_body", "repo": REPO, "number": 77, "line": PENDING_LINE});
+        let (id, status) = run(&f, vec![live(), stale("pr-77-body", target)]);
+        assert_eq!(status, "completed");
+        assert!(tasks(&f, &id).is_empty());
         assert!(f.forge.stale_edits().is_empty());
+        assert_eq!(f.forge.pr(REPO, 77).unwrap().0, format!("{PENDING_LINE}\n"));
+        let flagged = events(&f, &id, STALE_FLAGGED_EVENT);
+        assert_eq!(flagged.len(), 1);
+        assert_eq!(flagged[0]["reason"], "not_tammas_pr");
+        // And the matrix agrees: with `pr.author = other` no rule makes it `forge.pr.edit`.
+        assert_eq!(matrix_action(PR_EDIT_STAGE, Some("run")), "forge.pr.edit");
+        assert_ne!(matrix_action(PR_EDIT_STAGE, Some("other")), "forge.pr.edit");
+        assert_eq!(matrix_action(PR_LABEL_STAGE, None), "forge.pr.label");
+    }
+
+    #[test]
+    fn an_unknown_outcome_is_checked_again_on_the_next_pass() {
+        let f = fx(100);
+        f.forge.fail_next_stale_edit(PortError {
+            reason: Some("CONNECTOR.UNCERTAIN".into()),
+            outcome_unknown: true,
+            ..PortError::fatal("unknown")
+        });
+        let (id, status) = run(&f, vec![live(), stale("pr-894-body", pr_body_target())]);
+        assert_eq!(status, "completed");
+        let first = events(&f, &id, STALE_FLAGGED_EVENT);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["reason"], "edit_uncertain");
+        assert_eq!(first[0]["final"], false);
+        let out = &row(&f, &id).outputs[STAGE_ID];
+        assert_eq!(out["uncertain_count"], 1);
+        assert_eq!(out["flagged_count"], 0);
+        assert!(body(&f).contains(PENDING_LINE));
+
+        // The next pass checks again, with a new effect key, and makes the edit.
+        let wf = row(&f, &id);
+        assert!(matches!(
+            f.wfs.status_fix_stale(&wf).unwrap(),
+            Step::Done { .. }
+        ));
+        assert_eq!(body(&f), format!("Summary\n\n{DONE_LINE}\n"));
+        let edits = f.forge.stale_edits();
+        assert_eq!(edits.len(), 1);
+        assert!(edits[0].0.effect_key.ends_with(":1"));
+        assert_eq!(events(&f, &id, STALE_UPDATED_EVENT).len(), 1);
+    }
+
+    #[test]
+    fn forge_refusals_map_to_closed_reasons() {
+        let refusal = |code: &str| PortError {
+            reason: Some(code.into()),
+            ..PortError::fatal("refused")
+        };
+        let reason = |o: Outcome| match o {
+            Outcome::Flagged { reason, .. } => ("flagged", reason),
+            Outcome::Retry { reason, .. } => ("retry", reason),
+            _ => ("other", ""),
+        };
+        assert_eq!(
+            reason(port_outcome(&refusal("FORGE.LABEL_MISSING"), None)),
+            ("flagged", "label_missing")
+        );
+        assert_eq!(
+            reason(port_outcome(&refusal("FORGE.NOT_OWN_PR"), None)),
+            ("flagged", "not_tammas_pr")
+        );
+        assert_eq!(
+            reason(port_outcome(&refusal("FORGE.PR_CHANGED"), None)),
+            ("retry", "changed_meanwhile")
+        );
+        assert_eq!(
+            reason(port_outcome(&refusal("CONNECTOR.REMOTE_ERROR"), None)),
+            ("flagged", "edit_failed")
+        );
     }
 
     #[test]
@@ -801,7 +1134,7 @@ mod tests {
     #[test]
     fn docs_other_authors_prs_and_unknown_locations_are_only_flagged() {
         let f = fx(100);
-        let not_ours = json!({"kind": "pr_body", "repo": REPO, "number": 894, "line": PENDING_LINE, "opened_by_tamma": false});
+        let not_ours = json!({"kind": "pr_body", "repo": REPO, "number": 77, "line": PENDING_LINE});
         let mut doc = stale(
             "story-doc",
             json!({"kind": "doc", "path": "docs/stories/epic-D15/story-D15-26/D15-26-status-answer-and-right-pane-overview.md"}),
@@ -828,7 +1161,7 @@ mod tests {
     }
 
     #[test]
-    fn the_state_word_is_replaced_as_a_whole_word_only() {
+    fn the_state_word_is_replaced_once_as_a_whole_word_outside_links() {
         assert_eq!(
             updated_line("- [ ] D15-26: pending", "pending", "done").as_deref(),
             Some("- [x] D15-26: done")
@@ -842,14 +1175,51 @@ mod tests {
             .as_deref(),
             Some("Status: decided")
         );
-        // "pending" inside another word is not the state.
+        // Not inside another word, and `-` binds a word.
         assert_eq!(updated_line("Status: unpending", "pending", "done"), None);
+        assert_eq!(
+            updated_line("Status: pending-approval", "pending", "done"),
+            None
+        );
         assert_eq!(updated_line("no state here", "pending", "done"), None);
         assert_eq!(updated_line("two\nlines pending", "pending", "done"), None);
-        // A running item's checkbox stays open.
+        // Never inside a link.
+        assert_eq!(
+            updated_line(
+                "- [ ] [pending](https://x.dev/pending): pending",
+                "pending",
+                "done"
+            )
+            .as_deref(),
+            Some("- [x] [pending](https://x.dev/pending): done"),
+        );
+        assert_eq!(
+            updated_line("See https://x.dev/pending for it", "pending", "done"),
+            None
+        );
+        // Twice: only the single one after the last `:` is replaced; else nothing.
+        assert_eq!(
+            updated_line("pending work for D15: pending", "pending", "done").as_deref(),
+            Some("pending work for D15: done")
+        );
+        assert_eq!(updated_line("pending and pending", "pending", "done"), None);
+        // A running item's checkbox stays open; so does a closed (unmerged) one.
         assert_eq!(
             updated_line("- [ ] D15: pending", "pending", "running").as_deref(),
             Some("- [ ] D15: running")
         );
+        assert_eq!(
+            updated_line("- [ ] D15: pending", "pending", "closed").as_deref(),
+            Some("- [ ] D15: closed")
+        );
+        // Only plain states; and the new line stays short.
+        assert_eq!(updated_line("D15: pending", "pending", "done](x)"), None);
+        assert_eq!(updated_line("D15: pending", "pend.ing", "done"), None);
+        assert_eq!(
+            updated_line("D15: pending", "pending", &"d".repeat(65)),
+            None
+        );
+        let long = format!("{}: pending", "x".repeat(290));
+        assert_eq!(updated_line(&long, "pending", &"d".repeat(60)), None);
     }
 }
