@@ -1,7 +1,8 @@
 /**
  * The Overview's status, per project, as the `status-answer` flow last answered it
  * (tammad `workflow.status_answer`). Asked when the Overview opens with no answer or a stale
- * one, and again when the project's own records change; never on a timer.
+ * one, again when the project's own records change, and again after a failed ask once its
+ * back-off ends; never on a timer while the last answer is good.
  */
 import { toTransportError } from "../ipc/transport";
 import type { DaemonOp } from "../ipc/daemon-ops";
@@ -31,8 +32,6 @@ export interface ProjectStatusAnswer {
   receivedAt: number | null;
   loading: boolean;
   error: StatusAnswerError | null;
-  /** The project records the last good answer is for. */
-  fingerprint: string | null;
   /** The project records the last ask (good or failed) was for. */
   asked: string | null;
   /** Failed asks in a row; reset by a good answer. */
@@ -66,7 +65,6 @@ export class StatusAnswerStore {
     const kept = {
       answer: prev?.answer ?? null,
       receivedAt: prev?.receivedAt ?? null,
-      fingerprint: prev?.fingerprint ?? null,
       failures: prev?.failures ?? 0,
       retryAt: prev?.retryAt ?? null,
     };
@@ -81,7 +79,6 @@ export class StatusAnswerStore {
           receivedAt: clock(),
           loading: false,
           error: null,
-          fingerprint,
           asked: fingerprint,
           failures: 0,
           retryAt: null,
@@ -107,8 +104,9 @@ export class StatusAnswerStore {
   /**
    * How long to wait before asking about these records on its own, or null not to ask.
    * Never while an ask is out: its settling plans again, so changes made meanwhile are kept.
-   * Changed records wait for the debounce, and after failures for the back-off too; unchanged
-   * ones are asked again only when nothing has been asked yet or the answer went stale.
+   * Changed records wait for the debounce, and after failures for the back-off too. Unchanged
+   * ones are asked again when the last ask failed or the answer went stale, once the back-off
+   * (a floor, not a stop) has passed; the caller arms a timer for that wait.
    */
   nextAsk(projectId: string, fingerprint: string, now: number = Date.now()): number | null {
     const cur = this.byProject[projectId];
@@ -116,7 +114,7 @@ export class StatusAnswerStore {
     if (cur.loading) return null;
     const wait = Math.max(0, (cur.retryAt ?? 0) - now);
     if (fingerprint !== cur.asked) return Math.max(STATUS_RECHECK_DELAY_MS, wait);
-    if (wait === 0 && this.isStale(projectId, now)) return 0;
+    if (cur.failures > 0 || this.isStale(projectId, now)) return wait;
     return null;
   }
 

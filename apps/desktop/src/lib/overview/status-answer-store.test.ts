@@ -33,7 +33,7 @@ describe("StatusAnswerStore", () => {
     await first;
     const entry = store.get("p1")!;
     expect(entry.answer?.workflowId).toBe("wf-new");
-    expect(entry.fingerprint).toBe("fp-2");
+    expect(entry.asked).toBe("fp-2");
     expect(entry.loading).toBe(false);
   });
 
@@ -60,8 +60,6 @@ describe("StatusAnswerStore", () => {
     const entry = store.get("p1")!;
     expect(entry.answer?.workflowId).toBe("wf-good");
     expect(entry.error).toEqual({ kind: "incomplete", workflowId: "wf-bad" });
-    // The good answer keeps its own records; the failed ask is remembered apart from it.
-    expect(entry.fingerprint).toBe("fp-1");
     expect(entry.asked).toBe("fp-2");
   });
 
@@ -114,14 +112,15 @@ describe("StatusAnswerStore", () => {
       expect(store.nextAsk("p1", "fp-1", T0 + STATUS_STALE_AFTER_MS)).toBe(0);
     });
 
-    it("after a failure, keeps the debounce, backs off, and does not re-ask the same records on its own", async () => {
+    it("after a failure, keeps the debounce, and retries the same records once the back-off ends", async () => {
       const store = new StatusAnswerStore();
       const fail = async () => {
         throw { code: "DAEMON.UNAVAILABLE", message: "down" };
       };
       await store.refresh("p1", fail, "fp-1", T0);
-      // Same records: no ask until the back-off has passed (then a reopen may ask again).
-      expect(store.nextAsk("p1", "fp-1", T0)).toBeNull();
+      // Same records: retried when the back-off ends, not before (the back-off is a floor, not a stop).
+      expect(store.nextAsk("p1", "fp-1", T0)).toBe(STATUS_BACKOFF_MS);
+      expect(store.nextAsk("p1", "fp-1", T0 + STATUS_BACKOFF_MS - 100)).toBe(100);
       expect(store.nextAsk("p1", "fp-1", T0 + STATUS_BACKOFF_MS)).toBe(0);
       // Changed records: never sooner than the debounce, nor before the back-off ends.
       expect(store.nextAsk("p1", "fp-2", T0)).toBe(STATUS_BACKOFF_MS);

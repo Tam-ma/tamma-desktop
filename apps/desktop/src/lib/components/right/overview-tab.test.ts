@@ -861,6 +861,40 @@ describe("Overview status from status-answer, tasks by person and role (D15-26 g
     expect(screen.getByTestId("overview-status-failed-run")).toBeTruthy();
   });
 
+  it("a check that failed because Tamma dropped is retried once its back-off ends, after a quick reconnect", async () => {
+    vi.useFakeTimers();
+    try {
+      project();
+      daemon.state.workflowRuns = { "wf-work": run("wf-work", "adl.feature") };
+      let fail = true;
+      const call = answerStatus(async () => {
+        if (fail) throw { code: "DAEMON.NOT_CONNECTED", message: "Tamma isn't connected" };
+        return statusAnswer("p1", []);
+      });
+      render(RightPane);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(call).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("overview-status-error")).toBeTruthy();
+
+      // Tamma drops and comes back within the back-off; nothing else changes.
+      daemon.connection.phase = "connecting";
+      await vi.advanceTimersByTimeAsync(2_000);
+      fail = false;
+      daemon.connection.phase = "connected";
+      await vi.advanceTimersByTimeAsync(0);
+      expect(call).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(STATUS_BACKOFF_MS - 2_000);
+      expect(call).toHaveBeenCalledTimes(2);
+      expect(screen.queryByTestId("overview-status-error")).toBeNull();
+      // A good answer: no more asks with nothing changing.
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(call).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("records that change during the first check are asked about once it answers", async () => {
     vi.useFakeTimers();
     try {
@@ -907,12 +941,20 @@ describe("Overview status from status-answer, tasks by person and role (D15-26 g
       }
       // No ask per change: the first failure's back-off still holds.
       expect(call).toHaveBeenCalledTimes(1);
-      // One ask once it ends, for all five changes.
-      await vi.advanceTimersByTimeAsync(STATUS_BACKOFF_MS);
+      // One ask once it ends (ten seconds after the first failure), for all five changes.
+      await vi.advanceTimersByTimeAsync(STATUS_BACKOFF_MS - 5_000 - 1);
+      expect(call).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
       expect(call).toHaveBeenCalledTimes(2);
-      // The second failure doubles the wait; the records have not changed since, so no ask.
-      await vi.advanceTimersByTimeAsync(4 * STATUS_BACKOFF_MS);
+      // With nothing changing, it is retried after a back-off that doubles with each failure.
+      await vi.advanceTimersByTimeAsync(2 * STATUS_BACKOFF_MS - 1);
       expect(call).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(call).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(4 * STATUS_BACKOFF_MS - 1);
+      expect(call).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(call).toHaveBeenCalledTimes(4);
     } finally {
       vi.useRealTimers();
     }
