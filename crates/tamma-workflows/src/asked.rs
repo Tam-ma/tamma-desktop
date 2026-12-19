@@ -1730,7 +1730,9 @@ pub fn unchecked_quotes(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Keep the Unicode property in sync with the regex crate's character data.
+/// Whether `c` is a non-ASCII default-ignorable character: a string with one of these
+/// characters is not the string without it. Keep the Unicode property in sync with the
+/// regex crate's character data.
 fn invisible(c: char) -> bool {
     use std::sync::LazyLock;
     static IGNORABLE: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -1993,7 +1995,7 @@ fn has_case_instruction(sentence: &str) -> bool {
         .expect("case stems and flags")
     });
     static NOUN: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"\b(?:test|edge|use)\s+case(?:$|[\s.,;:])|\bin\s+case(\P{L})")
+        regex::Regex::new(r"\b(?:test|edge|use)\s+cases?(?:$|[\s.,;:])|\bin\s+case(\P{L})")
             .expect("fixed nouns and in case followed by a non-letter")
     });
     static QUALIFIER: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -2876,7 +2878,9 @@ pub fn exact_changes(
             let wrong = changed_form(exact, &masked)
                 || (about(line)
                     && ((spaced && says(&lower, OTHER_SPACE)) || (tests && loosens(&lower))))
-                || (tests && whole(&lower, &folded) && loose_case_comparison(line, exact, &exacts));
+                || (tests
+                    && (whole(&lower, &folded) || about(line))
+                    && loose_case_comparison(line, exact, &exacts));
             if wrong {
                 out.push((exact.clone(), origin.clone(), (*line).to_owned()));
             }
@@ -5048,5 +5052,18 @@ mod tests {
             let flagged = !exact_changes(&given, text, true).is_empty();
             assert_eq!(flagged, must_flag, "probe {row}: {text}");
         }
+    }
+
+    #[test]
+    fn lines_about_an_exact_string_without_repeating_it_still_flag_loose_case() {
+        let given = vec![("€50.00 → $54.25".to_owned(), "AC-5".to_owned())];
+        for loose in [
+            "TC-5 compares the → label case-insensitively.",
+            "TC-5 compares the euro amount case-insensitively.",
+        ] {
+            assert_eq!(exact_changes(&given, loose, true).len(), 1, "{loose}");
+        }
+        let formula = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        assert!(exact_changes(&formula, "All test cases pass with `=B2*C2`.", true).is_empty());
     }
 }
