@@ -1,28 +1,24 @@
 //! Keep Codex credentials and per-account model cache private in the account folder while
-//! sharing resumable sessions, SQLite thread state, extensions and lock directories with the
-//! normal Codex home.
+//! sharing resumable sessions, extensions, and thread-writer locks with the normal Codex home.
 use crate::error::HubError;
 use std::{fs, io, path::Path};
 
-const SHARED: [&str; 9] = [
+const SHARED: [&str; 6] = [
     "sessions",
     "archived_sessions",
-    "sqlite",
     "shell_snapshots",
-    "worktrees",
     "skills",
     "plugins",
-    "mcp-oauth-locks",
     "thread-writer-locks",
 ];
 
 /// Account-private files that must never be symlinked or hard-linked across Codex accounts.
-const PRIVATE_FILES: [&str; 3] = ["auth.json", "auth.lock", "models_cache.json"];
+const PRIVATE_FILES: [&str; 4] = ["auth.json", "auth.lock", "auth.json.lock", "models_cache.json"];
 
 /// Shared runtime lock directories: if an isolated Codex home created an empty local directory
 /// here before overlay setup ran, replace it with the shared link so accounts coordinate locks
-/// over the shared `sessions`/`sqlite` state.
-const REPLACEABLE_LOCK_DIRS: [&str; 2] = ["mcp-oauth-locks", "thread-writer-locks"];
+/// over the shared `sessions`/`archived_sessions` state.
+const REPLACEABLE_LOCK_DIRS: [&str; 1] = ["thread-writer-locks"];
 
 #[cfg(windows)]
 fn link_directory(target: &Path, link: &Path) -> io::Result<()> {
@@ -350,9 +346,6 @@ mod tests {
         let shared = tmp.path().join("normal");
         let account = tmp.path().join("work");
         fs::create_dir_all(account.join("thread-writer-locks")).unwrap();
-        fs::create_dir_all(account.join("mcp-oauth-locks")).unwrap();
-        // A non-empty local lock dir is preserved rather than deleted.
-        fs::write(account.join("mcp-oauth-locks").join("busy.lock"), b"held").unwrap();
 
         prepare(&shared, &account).unwrap();
 
@@ -360,20 +353,27 @@ mod tests {
             fs::canonicalize(account.join("thread-writer-locks")).unwrap(),
             fs::canonicalize(shared.join("thread-writer-locks")).unwrap()
         );
-        assert!(account.join("mcp-oauth-locks").join("busy.lock").is_file());
-        assert_eq!(
-            fs::canonicalize(account.join("sqlite")).unwrap(),
-            fs::canonicalize(shared.join("sqlite")).unwrap()
-        );
         assert_eq!(
             fs::canonicalize(account.join("archived_sessions")).unwrap(),
             fs::canonicalize(shared.join("archived_sessions")).unwrap()
         );
+        // `sqlite` and `mcp-oauth-locks` stay private to each account (not linked).
+        assert!(!account.join("sqlite").exists());
+        assert!(!account.join("mcp-oauth-locks").exists());
 
-        // Symlinked `models_cache.json` is rejected so accounts never share model lists.
-        let other = tmp.path().join("other");
-        fs::create_dir(&other).unwrap();
-        link_directory(&shared, &other.join("models_cache.json")).unwrap();
-        assert!(prepare(&shared, &other).is_err());
+        // A non-empty local lock dir is preserved rather than deleted.
+        let busy = tmp.path().join("busy");
+        fs::create_dir_all(busy.join("thread-writer-locks")).unwrap();
+        fs::write(busy.join("thread-writer-locks").join("busy.lock"), b"held").unwrap();
+        prepare(&shared, &busy).unwrap();
+        assert!(busy.join("thread-writer-locks").join("busy.lock").is_file());
+
+        // Symlinked `models_cache.json` and `auth.json.lock` are rejected so accounts never share them.
+        for private in ["models_cache.json", "auth.json.lock"] {
+            let other = tmp.path().join(format!("other-{private}"));
+            fs::create_dir(&other).unwrap();
+            link_directory(&shared, &other.join(private)).unwrap();
+            assert!(prepare(&shared, &other).is_err(), "{private} must be rejected");
+        }
     }
 }
