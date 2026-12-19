@@ -34,6 +34,7 @@ pub mod shell;
 pub mod stages;
 pub(crate) mod store;
 pub mod test_report;
+pub(crate) mod tracked_guard;
 pub mod trusted;
 
 use serde::{Deserialize, Serialize};
