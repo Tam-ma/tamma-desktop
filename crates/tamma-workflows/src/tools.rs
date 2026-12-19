@@ -1187,54 +1187,56 @@ impl Workflows {
             })?;
         }
         // Enrich provider-switch handoff with structured Store B recall (working state, files
-        // touched, failed attempts to avoid) whenever available for this project/workflow.
+        // touched, failed attempts to avoid) whenever a specific thread or workflow is in scope.
         if let Some(ctx_src) = self.context_source() {
             let thread_key = args
                 .thread_id
                 .as_deref()
                 .map(|id| format!("t:{id}"))
                 .or_else(|| args.workflow_id.as_deref().map(|id| format!("w:{id}")));
-            if let Ok(recall) = ctx_src.recall(project, thread_key.as_deref(), true, "json") {
-                let md = recall.get("markdown").and_then(Value::as_str);
-                let mut files: Vec<String> = Vec::new();
-                let mut failed: Vec<String> = Vec::new();
-                if let Some(first) = recall
-                    .get("chain")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                {
-                    if let Some(fm) = first
-                        .pointer("/snapshot/files_modified")
+            if let Some(thread_key) = thread_key.as_deref() {
+                if let Ok(recall) = ctx_src.recall(project, Some(thread_key), true, "json") {
+                    let md = recall.get("markdown").and_then(Value::as_str);
+                    let mut files: Vec<String> = Vec::new();
+                    let mut failed: Vec<String> = Vec::new();
+                    if let Some(first) = recall
+                        .get("chain")
                         .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
                     {
-                        for f in fm.iter().take(25) {
-                            if let Some(p) = f.get("path").and_then(Value::as_str) {
-                                files.push(p.to_owned());
+                        if let Some(fm) = first
+                            .pointer("/snapshot/files_modified")
+                            .and_then(Value::as_array)
+                        {
+                            for f in fm.iter().take(25) {
+                                if let Some(p) = f.get("path").and_then(Value::as_str) {
+                                    files.push(p.to_owned());
+                                }
                             }
                         }
-                    }
-                    if let Some(groups) =
-                        first.pointer("/decisions/groups").and_then(Value::as_array)
-                    {
-                        for g in groups {
-                            if g.get("all_succeeded").and_then(Value::as_bool) == Some(false) {
-                                let p = g.get("prompt").and_then(Value::as_str).unwrap_or("");
-                                let o = g
-                                    .get("outcome_summary")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
-                                if !p.is_empty() || !o.is_empty() {
-                                    failed.push(format!("{p}: {o}"));
+                        if let Some(groups) =
+                            first.pointer("/decisions/groups").and_then(Value::as_array)
+                        {
+                            for g in groups {
+                                if g.get("all_succeeded").and_then(Value::as_bool) == Some(false) {
+                                    let p = g.get("prompt").and_then(Value::as_str).unwrap_or("");
+                                    let o = g
+                                        .get("outcome_summary")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if !p.is_empty() || !o.is_empty() {
+                                        failed.push(format!("{p}: {o}"));
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                if md.is_some_and(|s| !s.contains("No stored context found"))
-                    || !files.is_empty()
-                    || !failed.is_empty()
-                {
-                    context = context.with_recall_snapshot(md, &files, &failed);
+                    if md.is_some_and(|s| !s.contains("No stored context found"))
+                        || !files.is_empty()
+                        || !failed.is_empty()
+                    {
+                        context = context.with_recall_snapshot(md, &files, &failed);
+                    }
                 }
             }
         }

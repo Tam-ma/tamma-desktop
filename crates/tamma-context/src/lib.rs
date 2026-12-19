@@ -54,7 +54,7 @@ pub use search::{ReindexReport, SearchHit, SearchQuery, ThreadSummary};
 
 use perms::Owner;
 use project::{now_ms, Project};
-use writer::{Control, Draft, Msg, Writer};
+use writer::{run_search_worker, Control, Draft, Msg, SearchMsg, Writer};
 
 /// Store B's limits. The defaults are the design's; tests shrink them.
 #[derive(Debug, Clone)]
@@ -102,6 +102,8 @@ const STOPPED: &str = "the context writer has stopped";
 pub struct ContextStore {
     tx: SyncSender<Msg>,
     writer: Mutex<Option<JoinHandle<()>>>,
+    search_tx: SyncSender<SearchMsg>,
+    search_worker: Mutex<Option<JoinHandle<()>>>,
     /// Bytes of content queued and not yet taken by the writer.
     queued: Arc<AtomicUsize>,
     queue_bytes: usize,
@@ -183,9 +185,16 @@ impl ContextStore {
                 let _lock = lock;
                 writer.run(rx);
             })?;
+        let (search_tx, search_rx) = sync_channel(64);
+        let search_dir = dir.to_path_buf();
+        let search_handle = std::thread::Builder::new()
+            .name("tamma-context-search".into())
+            .spawn(move || run_search_worker(search_dir, search_rx))?;
         Ok(ContextStore {
             tx,
             writer: Mutex::new(Some(handle)),
+            search_tx,
+            search_worker: Mutex::new(Some(search_handle)),
             queued: Arc::new(AtomicUsize::new(0)),
             queue_bytes: config.queue_bytes,
         })
@@ -274,11 +283,27 @@ impl ContextStore {
     }
 
     /// Full-text FTS5 search across one project (or all projects when `project_id` is `None`).
+    ///
+    /// Runs on the dedicated read-only search worker via SQLite WAL so searches never block
+    /// turn writes or handoff recalls on the writer thread.
     pub fn search(
         &self,
         query: SearchQuery,
     ) -> impl Future<Output = Result<Vec<SearchHit>>> + Send + 'static {
-        self.request(move |reply| Ok(Msg::Control(Control::Search(query, reply))))
+        let (reply, answer) = oneshot::channel();
+        let queued = self
+            .search_tx
+            .try_send(SearchMsg::Query(query, reply))
+            .map_err(|e| match e {
+                TrySendError::Full(_) => ContextError::Busy,
+                TrySendError::Disconnected(_) => ContextError::Unavailable(STOPPED.into()),
+            });
+        async move {
+            queued?;
+            answer
+                .await
+                .unwrap_or_else(|_| Err(ContextError::Unavailable(STOPPED.into())))
+        }
     }
 
     /// Rebuilds the SQLite FTS5 search index directly from Store B's immutable segment files.
@@ -335,6 +360,15 @@ impl ContextStore {
     /// Stops the writer once the batch in hand is written, and releases `context/.lock`. Later
     /// calls answer [`ContextError::Unavailable`].
     pub fn shutdown(&self) {
+        let _ = self.search_tx.send(SearchMsg::Shutdown);
+        let search_worker = self
+            .search_worker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(worker) = search_worker {
+            let _ = worker.join();
+        }
         let _ = self.tx.send(Msg::Control(Control::Shutdown));
         let writer = self.writer.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(writer) = writer {

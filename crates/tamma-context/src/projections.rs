@@ -275,6 +275,8 @@ pub struct SummaryProjection {
     pub project_id: String,
     pub thread_key: String,
     pub workflow_id: Option<String>,
+    #[serde(default)]
+    pub parent_thread_key: Option<String>,
     pub record_count: u64,
     pub providers_used: Vec<String>,
     pub models_used: Vec<String>,
@@ -622,6 +624,13 @@ fn fold_summary(state: &mut SummaryProjection, records: &[Record], now_ms: i64) 
         if state.workflow_id.is_none() {
             state.workflow_id = rec.workflow_id.clone();
         }
+        if state.parent_thread_key.is_none() {
+            state.parent_thread_key = rec
+                .data
+                .get("parent_thread_key")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
         if let Some(p) = &rec.provider_instance_id {
             if !state.providers_used.contains(p) {
                 state.providers_used.push(p.clone());
@@ -753,6 +762,10 @@ pub fn format_recall_markdown(project_id: &str, chain: &[RecallChainEntry]) -> S
 }
 
 /// Checks cycle-safe traversal for parent/previous thread keys.
+///
+/// Follows an explicit `parent_hint` first; otherwise only walks earlier stage threads
+/// belonging to the same workflow (`w:<workflow_id>...`), never jumping across unrelated
+/// workflows or threads.
 pub(crate) fn next_chain_key(
     current: &str,
     parent_hint: Option<&str>,
@@ -764,11 +777,22 @@ pub(crate) fn next_chain_key(
             return Some(p.to_owned());
         }
     }
+    let wf_prefix = workflow_prefix(current)?;
     let pos = ordered_threads.iter().position(|k| k == current)?;
     ordered_threads[pos + 1..]
         .iter()
-        .find(|k| !visited.contains(*k))
+        .find(|k| !visited.contains(*k) && workflow_prefix(k) == Some(wf_prefix))
         .cloned()
+}
+
+fn workflow_prefix(thread_key: &str) -> Option<&str> {
+    let rest = thread_key.strip_prefix("w:")?;
+    let wf = rest.split_once(':').map_or(rest, |(w, _)| w);
+    if wf.is_empty() {
+        None
+    } else {
+        Some(wf)
+    }
 }
 
 fn value_text(v: &Value) -> Option<String> {

@@ -1751,6 +1751,30 @@
       "site": "std::fs::rename(tmp, dir.join(name))?;"
     },
     {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "backfill_search_if_needed",
+      "kind": "durable_state",
+      "site": "self.conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "clear_search_index",
+      "kind": "durable_state",
+      "site": "tx.execute(\"DELETE FROM search_fts\", [])?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "clear_search_index",
+      "kind": "durable_state",
+      "site": "tx.execute(\"DELETE FROM search_meta\", [])?;"
+    },
+    {
       "count": 5,
       "events": [],
       "file": "crates/tamma-context/src/project.rs",
@@ -1914,22 +1938,6 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-context/src/project.rs",
-      "function": "reindex_search",
-      "kind": "durable_state",
-      "site": "tx.execute(\"DELETE FROM search_fts\", [])?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-context/src/project.rs",
-      "function": "reindex_search",
-      "kind": "durable_state",
-      "site": "tx.execute(\"DELETE FROM search_meta\", [])?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-context/src/project.rs",
       "function": "seal",
       "kind": "durable_state",
       "site": "self.conn.execute("
@@ -1954,7 +1962,7 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-context/src/project.rs",
-      "function": "search_readonly",
+      "function": "search_readonly_ranked",
       "kind": "durable_state",
       "site": "let conn = Connection::open_with_flags(&index, flags)?;"
     },

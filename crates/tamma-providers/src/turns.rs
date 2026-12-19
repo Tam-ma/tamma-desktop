@@ -619,7 +619,7 @@ pub struct FinishedTurnSnapshot {
     pub result: Value,
 }
 
-/// Optional host hook invoked once per finished turn with its redacted snapshot.
+/// Optional host hook invoked once per finished turn with its raw snapshot (redacted downstream by Store B).
 pub type TurnFinishedHook = Arc<dyn Fn(FinishedTurnSnapshot) + Send + Sync>;
 type TurnFinishedSlot = Arc<Mutex<Option<TurnFinishedHook>>>;
 

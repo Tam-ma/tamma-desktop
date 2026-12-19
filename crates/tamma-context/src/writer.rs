@@ -5,14 +5,15 @@
 //! answers, then seals full and idle segments. Reads go through the same thread, after the
 //! writes queued before them.
 
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
 use crate::error::{ContextError, Result};
-use crate::names::{project_dir_name, ContextRef, ThreadKey};
+use crate::names::{self, project_dir_name, ContextRef, ThreadKey};
 use crate::perms::Owner;
 use crate::project::{now_ms, Project, SegCache};
 use crate::projections::{ProjectionKind, RecallQuery, RecallResult};
@@ -42,7 +43,6 @@ pub(crate) enum Msg {
 pub(crate) enum Control {
     Read(ContextRef, Reply<Record>),
     Blob(String, String, Reply<Vec<u8>>),
-    Search(SearchQuery, Reply<Vec<SearchHit>>),
     Reindex(Option<String>, Reply<ReindexReport>),
     ListThreads(String, usize, Reply<Vec<ThreadSummary>>),
     Project {
@@ -65,6 +65,87 @@ pub(crate) enum Control {
 /// When nothing is idle-pending, how long the writer sleeps between looks.
 const NO_DEADLINE: Duration = Duration::from_secs(3600);
 
+/// Maximum records reindexed per writer loop slice so incoming turn writes and handoff
+/// recalls interleave without waiting for a full-store reindex to finish.
+const REINDEX_CHUNK_RECORDS: usize = 256;
+
+#[derive(Debug)]
+enum ReindexTarget {
+    ById(String),
+    ByDir(PathBuf),
+}
+
+#[derive(Debug)]
+struct ActiveProjectReindex {
+    project_id: String,
+    keys: Vec<(String, u64)>,
+    cursor: usize,
+}
+
+#[derive(Debug)]
+struct PendingReindex {
+    single: bool,
+    targets: VecDeque<ReindexTarget>,
+    active: Option<ActiveProjectReindex>,
+    report: ReindexReport,
+    reply: Reply<ReindexReport>,
+}
+
+/// Request sent to the dedicated read-only search worker thread so searches never block the
+/// context writer thread.
+#[derive(Debug)]
+pub(crate) enum SearchMsg {
+    Query(SearchQuery, Reply<Vec<SearchHit>>),
+    Shutdown,
+}
+
+/// Dedicated read-only search loop running concurrently with [`Writer`] via SQLite WAL.
+pub(crate) fn run_search_worker(context_dir: PathBuf, rx: Receiver<SearchMsg>) {
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            SearchMsg::Query(query, reply) => {
+                let res = execute_readonly_search(&context_dir, &query);
+                let _ = reply.send(res);
+            }
+            SearchMsg::Shutdown => return,
+        }
+    }
+}
+
+fn execute_readonly_search(context_dir: &Path, query: &SearchQuery) -> Result<Vec<SearchHit>> {
+    let limit = query.limit.clamp(1, 100);
+    if let Some(pid) = query.project_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        let valid = names::project_id(Some(pid))?;
+        let dir = context_dir.join(project_dir_name(&valid));
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let ranked = Project::search_readonly_ranked(&dir, &query.query, limit)?;
+        return Ok(ranked.into_iter().map(|(_, hit)| hit).collect());
+    }
+    let Ok(rd) = std::fs::read_dir(context_dir) else {
+        return Ok(Vec::new());
+    };
+    let mut ranked_hits: Vec<(f64, SearchHit)> = Vec::new();
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        if let Ok(hits) = Project::search_readonly_ranked(&dir, &query.query, limit) {
+            ranked_hits.extend(hits);
+        }
+    }
+    // Preserve FTS5 bm25 relevance across projects (lower/more negative bm25 is more relevant),
+    // tie-breaking by most recent timestamp.
+    ranked_hits.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| b.1.at_ms.cmp(&a.1.at_ms))
+    });
+    ranked_hits.truncate(limit);
+    Ok(ranked_hits.into_iter().map(|(_, hit)| hit).collect())
+}
+
 #[derive(Debug)]
 pub(crate) struct Writer {
     context: PathBuf,
@@ -73,6 +154,7 @@ pub(crate) struct Writer {
     /// Open projects, most recently used first; at most `max_open_projects`.
     projects: Vec<Project>,
     cache: SegCache,
+    pending_reindexes: VecDeque<PendingReindex>,
 }
 
 impl Writer {
@@ -83,6 +165,7 @@ impl Writer {
             owner,
             projects: Vec::new(),
             cache: None,
+            pending_reindexes: VecDeque::new(),
         }
     }
 
@@ -160,28 +243,41 @@ impl Writer {
 
     pub(crate) fn run(mut self, rx: Receiver<Msg>) {
         loop {
-            let first = match rx.recv_timeout(self.next_wake()) {
-                Ok(msg) => msg,
-                Err(RecvTimeoutError::Timeout) => {
-                    self.seal_idle();
-                    continue;
+            let first = if self.pending_reindexes.is_empty() {
+                match rx.recv_timeout(self.next_wake()) {
+                    Ok(msg) => Some(msg),
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.seal_idle();
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
-                Err(RecvTimeoutError::Disconnected) => return,
-            };
-            let mut batch = vec![first];
-            let started = Instant::now();
-            while batch.len() < self.config.max_batch
-                && started.elapsed() < self.config.batch_window
-            {
+            } else {
                 match rx.try_recv() {
-                    Ok(msg) => batch.push(msg),
-                    Err(_) => break,
+                    Ok(msg) => Some(msg),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
                 }
-            }
-            let stop = self.process(batch);
-            self.seal_idle();
-            if stop {
-                return;
+            };
+            if let Some(first) = first {
+                let mut batch = vec![first];
+                let started = Instant::now();
+                while batch.len() < self.config.max_batch
+                    && started.elapsed() < self.config.batch_window
+                {
+                    match rx.try_recv() {
+                        Ok(msg) => batch.push(msg),
+                        Err(_) => break,
+                    }
+                }
+                let stop = self.process(batch);
+                self.seal_idle();
+                if stop {
+                    return;
+                }
+            } else {
+                self.step_reindex();
+                self.seal_idle();
             }
         }
     }
@@ -212,13 +308,8 @@ impl Writer {
                     let res = self.project(&project, false).and_then(|p| p.blob(&hash));
                     let _ = reply.send(res);
                 }
-                Control::Search(query, reply) => {
-                    let res = self.handle_search(&query);
-                    let _ = reply.send(res);
-                }
                 Control::Reindex(project_id, reply) => {
-                    let res = self.handle_reindex(project_id.as_deref());
-                    let _ = reply.send(res);
+                    self.enqueue_reindex(project_id, reply);
                 }
                 Control::ListThreads(project_id, limit, reply) => {
                     let res = match self.project(&project_id, false) {
@@ -319,80 +410,123 @@ impl Writer {
             .collect()
     }
 
-    fn handle_search(&mut self, query: &SearchQuery) -> Result<Vec<SearchHit>> {
-        let limit = query.limit.clamp(1, 100);
-        if let Some(pid) = query.project_id.as_deref().filter(|s| !s.is_empty()) {
-            return match self.project(pid, false) {
-                Ok(p) => p.search(&query.query, limit),
-                Err(ContextError::NotFound) => Ok(Vec::new()),
-                Err(e) => Err(e),
-            };
-        }
-        let mut all_hits = Vec::new();
-        let mut visited_dirs = std::collections::HashSet::new();
-        for p in &self.projects {
-            visited_dirs.insert(project_dir_name(&p.id));
-            if let Ok(hits) = p.search(&query.query, limit) {
-                all_hits.extend(hits);
+    fn enqueue_reindex(&mut self, project_id: Option<String>, reply: Reply<ReindexReport>) {
+        let mut targets = VecDeque::new();
+        let single = if let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) {
+            targets.push_back(ReindexTarget::ById(pid));
+            true
+        } else {
+            let mut visited_dirs = std::collections::HashSet::new();
+            for p in &self.projects {
+                visited_dirs.insert(project_dir_name(&p.id));
+                targets.push_back(ReindexTarget::ById(p.id.clone()));
             }
-        }
-        for dir in self.all_project_dirs() {
-            let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if visited_dirs.contains(name) {
-                continue;
+            for dir in self.all_project_dirs() {
+                let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if visited_dirs.insert(name.to_owned()) {
+                    targets.push_back(ReindexTarget::ByDir(dir));
+                }
             }
-            // Read-only query on closed projects: avoids running full segment recovery on
-            // every debounced Command Palette keystroke.
-            if let Ok(hits) = Project::search_readonly(&dir, &query.query, limit) {
-                all_hits.extend(hits);
-            }
-        }
-        all_hits.sort_by_key(|a| std::cmp::Reverse(a.at_ms));
-        all_hits.truncate(limit);
-        Ok(all_hits)
+            false
+        };
+        self.pending_reindexes.push_back(PendingReindex {
+            single,
+            targets,
+            active: None,
+            report: ReindexReport::default(),
+            reply,
+        });
     }
 
-    fn handle_reindex(&mut self, project_id: Option<&str>) -> Result<ReindexReport> {
-        let mut cache = self.cache.take();
-        let mut report = ReindexReport::default();
-        if let Some(pid) = project_id.filter(|s| !s.is_empty()) {
-            let res = match self.project(pid, false) {
-                Ok(p) => p.reindex_search(&mut cache).map(|n| {
-                    report.projects = 1;
-                    report.records_indexed = n;
-                    report
-                }),
-                Err(ContextError::NotFound) => Ok(report),
-                Err(e) => Err(e),
-            };
-            self.cache = cache;
-            return res;
-        }
-        let mut visited_dirs = std::collections::HashSet::new();
-        for p in &mut self.projects {
-            visited_dirs.insert(project_dir_name(&p.id));
-            if let Ok(n) = p.reindex_search(&mut cache) {
-                report.projects += 1;
-                report.records_indexed += n;
-            }
-        }
-        for dir in self.all_project_dirs() {
-            let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if visited_dirs.contains(name) {
-                continue;
-            }
-            if let Ok(Some(mut p)) = Project::open_existing(dir, self.owner) {
-                if let Ok(n) = p.reindex_search(&mut cache) {
-                    report.projects += 1;
-                    report.records_indexed += n;
+    /// Processes at most one chunk (`REINDEX_CHUNK_RECORDS`) of the queued reindex job so the
+    /// writer thread returns to incoming turn writes and recalls promptly between chunks.
+    fn step_reindex(&mut self) {
+        let Some(mut job) = self.pending_reindexes.pop_front() else {
+            return;
+        };
+        if job.active.is_none() {
+            while let Some(target) = job.targets.pop_front() {
+                let opened = match target {
+                    ReindexTarget::ById(pid) => match self.project(&pid, false) {
+                        Ok(p) => Ok(Some(p.id.clone())),
+                        Err(ContextError::NotFound) => Ok(None),
+                        Err(e) => Err(e),
+                    },
+                    ReindexTarget::ByDir(dir) => match Project::open_existing(dir, self.owner) {
+                        Ok(Some(p)) => {
+                            let id = p.id.clone();
+                            self.adopt(p);
+                            Ok(Some(id))
+                        }
+                        Ok(None) => Ok(None),
+                        Err(e) => Err(e),
+                    },
+                };
+                match opened {
+                    Ok(Some(pid)) => {
+                        let prep = self.project(&pid, false).and_then(|p| {
+                            let keys = p.list_record_keys()?;
+                            p.clear_search_index()?;
+                            Ok(keys)
+                        });
+                        match prep {
+                            Ok(keys) => {
+                                job.report.projects += 1;
+                                if !keys.is_empty() {
+                                    job.active = Some(ActiveProjectReindex {
+                                        project_id: pid,
+                                        keys,
+                                        cursor: 0,
+                                    });
+                                    break;
+                                }
+                            }
+                            Err(e) if job.single => {
+                                let _ = job.reply.send(Err(e));
+                                return;
+                            }
+                            Err(_) => continue,
+                        }
+                    }
+                    Ok(None) => continue,
+                    Err(e) if job.single => {
+                        let _ = job.reply.send(Err(e));
+                        return;
+                    }
+                    Err(_) => continue,
                 }
             }
         }
-        self.cache = cache;
-        Ok(report)
+
+        if let Some(mut active) = job.active.take() {
+            let end = (active.cursor + REINDEX_CHUNK_RECORDS).min(active.keys.len());
+            let mut cache = self.cache.take();
+            let res = self
+                .project(&active.project_id, false)
+                .and_then(|p| p.index_record_batch(&active.keys[active.cursor..end], &mut cache));
+            self.cache = cache;
+            match res {
+                Ok(n) => {
+                    job.report.records_indexed += n;
+                    active.cursor = end;
+                    if active.cursor < active.keys.len() {
+                        job.active = Some(active);
+                    }
+                }
+                Err(e) if job.single => {
+                    let _ = job.reply.send(Err(e));
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
+
+        if job.active.is_some() || !job.targets.is_empty() {
+            self.pending_reindexes.push_front(job);
+        } else {
+            let _ = job.reply.send(Ok(job.report));
+        }
     }
 }

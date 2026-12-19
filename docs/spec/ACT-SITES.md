@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 455 | 429 |
 | network | 115 | 115 |
-| durable_state | 684 | 277 |
-| **all** | **1257** | **821** |
+| durable_state | 685 | 278 |
+| **all** | **1258** | **822** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -166,7 +166,7 @@ acts **Tamma itself** performs outside a turn.
 | File | Function: sites | Event today |
 |---|---|---|
 | `perms.rs` | `private_options`: 1 fs_write; `tighten`: 1 fs_write; `write_atomic`: 2 fs_write | none |
-| `project.rs` | `commit`: 5 durable_state; `delete_from`: 2 durable_state; `drop_segment_rows`: 1 durable_state; `index_frames`: 6 durable_state; `invalidate_projections`: 1 fs_write; `keep_named`: 2 fs_write; `open`: 1 durable_state; `open_index`: 3 durable_state; `put_blob`: 1 fs_write; `quarantine`: 2 fs_write; `recount`: 1 durable_state; `recover`: 1 durable_state, 1 fs_write; `recover_segment`: 3 fs_write; `reindex_search`: 2 durable_state; `seal`: 1 durable_state, 2 fs_write; `search_readonly`: 1 durable_state | none |
+| `project.rs` | `backfill_search_if_needed`: 1 durable_state; `clear_search_index`: 2 durable_state; `commit`: 5 durable_state; `delete_from`: 2 durable_state; `drop_segment_rows`: 1 durable_state; `index_frames`: 6 durable_state; `invalidate_projections`: 1 fs_write; `keep_named`: 2 fs_write; `open`: 1 durable_state; `open_index`: 3 durable_state; `put_blob`: 1 fs_write; `quarantine`: 2 fs_write; `recount`: 1 durable_state; `recover`: 1 durable_state, 1 fs_write; `recover_segment`: 3 fs_write; `seal`: 1 durable_state, 2 fs_write; `search_readonly_ranked`: 1 durable_state | none |
 | `projections.rs` | `save_cached`: 1 fs_write | none |
 | `search.rs` | `delete_search_for_segment`: 2 durable_state; `index_record`: 4 durable_state | none |
 

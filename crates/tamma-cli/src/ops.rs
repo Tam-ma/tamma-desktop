@@ -1924,12 +1924,17 @@ pub async fn context(ctx: &Ctx, action: &ContextAction) -> Result<Outcome, CliEr
             all_projects,
             limit,
         } => {
+            let project_id = if *all_projects {
+                Value::Null
+            } else {
+                json!(crate::chat::resolve_project(&mut s, project.as_deref()).await?)
+            };
             let v = s
                 .client
                 .call(
                     "context.search",
                     json!({
-                        "project_id": if *all_projects { Value::Null } else { json!(project) },
+                        "project_id": project_id,
                         "query": query,
                         "all_projects": all_projects,
                         "limit": limit,

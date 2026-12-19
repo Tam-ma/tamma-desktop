@@ -266,8 +266,13 @@ impl Project {
         Self::finish(dir, id.to_owned(), conn, owner)
     }
 
-    /// Searches a closed project's `index.sqlite` read-only without running recovery.
-    pub(crate) fn search_readonly(dir: &Path, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+    /// Searches a project's `index.sqlite` read-only without running recovery, returning
+    /// `(bm25_score, hit)` pairs for relevance-preserving cross-project merging.
+    pub(crate) fn search_readonly_ranked(
+        dir: &Path,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<(f64, SearchHit)>> {
         let index = dir.join(INDEX);
         if !index.is_file() {
             return Ok(Vec::new());
@@ -295,7 +300,7 @@ impl Project {
         if !has_fts {
             return Ok(Vec::new());
         }
-        search::search_project(&conn, &id, query, limit)
+        search::search_project_ranked(&conn, &id, query, limit)
     }
 
     fn invalidate_projections(&self, dir: &str) {
@@ -332,6 +337,7 @@ impl Project {
         };
         project.recover()?;
         project.load()?;
+        project.backfill_search_if_needed()?;
         Ok(project)
     }
 
@@ -1107,35 +1113,91 @@ impl Project {
 
     // ---- search, reindex, projections & recall -----------------------------------------
 
-    pub(crate) fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
-        search::search_project(&self.conn, &self.id, query, limit)
+    /// One-time FTS5 backfill for projects created before `search_meta`/`search_fts` existed.
+    fn backfill_search_if_needed(&mut self) -> Result<()> {
+        let done: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'fts_backfilled'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if done.as_deref() == Some("1") {
+            return Ok(());
+        }
+        let has_records: bool = self
+            .conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM records LIMIT 1)", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(false);
+        let has_indexed: bool = self
+            .conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM search_meta LIMIT 1)", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(false);
+        if has_records && !has_indexed {
+            let mut cache = None;
+            let _ = self.reindex_search(&mut cache)?;
+        }
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('fts_backfilled', '1')",
+            [],
+        )?;
+        Ok(())
     }
 
-    /// Rebuilds the entire FTS5 search index for this project directly from its on-disk
-    /// live and sealed segment files (source of truth).
-    pub(crate) fn reindex_search(&mut self, cache: &mut SegCache) -> Result<usize> {
-        let keys_seqs: Vec<(String, u64)> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT thread_key, seq FROM records ORDER BY thread_key ASC, seq ASC")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let mut loaded = Vec::with_capacity(keys_seqs.len());
-        for (raw_key, seq) in keys_seqs {
-            let key = ThreadKey::from_stored(raw_key);
-            if let Ok(rec) = self.read(&key, seq, cache) {
-                loaded.push(rec);
-            }
-        }
+    pub(crate) fn clear_search_index(&mut self) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM search_fts", [])?;
         tx.execute("DELETE FROM search_meta", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn list_record_keys(&self) -> Result<Vec<(String, u64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT thread_key, seq FROM records ORDER BY thread_key ASC, seq ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub(crate) fn index_record_batch(
+        &mut self,
+        batch: &[(String, u64)],
+        cache: &mut SegCache,
+    ) -> Result<usize> {
+        let mut loaded = Vec::with_capacity(batch.len());
+        for (raw_key, seq) in batch {
+            let key = ThreadKey::from_stored(raw_key.clone());
+            if let Ok(rec) = self.read(&key, *seq, cache) {
+                loaded.push(rec);
+            }
+        }
+        if loaded.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
         for rec in &loaded {
             search::index_record(&tx, rec)?;
         }
         tx.commit()?;
         Ok(loaded.len())
+    }
+
+    /// Rebuilds the entire FTS5 search index for this project directly from its on-disk
+    /// live and sealed segment files (source of truth).
+    pub(crate) fn reindex_search(&mut self, cache: &mut SegCache) -> Result<usize> {
+        let keys_seqs = self.list_record_keys()?;
+        self.clear_search_index()?;
+        let mut total = 0usize;
+        for chunk in keys_seqs.chunks(256) {
+            total += self.index_record_batch(chunk, cache)?;
+        }
+        Ok(total)
     }
 
     pub(crate) fn list_threads(&self, limit: usize) -> Result<Vec<ThreadSummary>> {
@@ -1334,6 +1396,7 @@ impl Project {
             } else {
                 let sum_val = self.build_projection(&key, ProjectionKind::Summary, false, cache)?;
                 let sum: SummaryProjection = serde_json::from_value(sum_val)?;
+                let parent_hint = sum.parent_thread_key.clone();
                 chain.push(RecallChainEntry {
                     depth,
                     detail: if depth == 1 { "compact" } else { "oneliner" }.to_owned(),
@@ -1343,7 +1406,12 @@ impl Project {
                     summary: Some(sum),
                 });
                 if include_parent {
-                    current = projections::next_chain_key(&key_str, None, &ordered, &visited);
+                    current = projections::next_chain_key(
+                        &key_str,
+                        parent_hint.as_deref(),
+                        &ordered,
+                        &visited,
+                    );
                 }
             }
             depth += 1;

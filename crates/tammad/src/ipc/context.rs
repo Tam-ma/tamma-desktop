@@ -122,7 +122,18 @@ pub(crate) async fn dispatch(
             let project_id = if p.all_projects {
                 None
             } else {
-                p.project_id.filter(|s| !s.trim().is_empty())
+                let pid = p
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        RpcError::new(
+                            ErrorCode::InvalidParams,
+                            "project_id is required unless all_projects is true",
+                        )
+                    })?;
+                Some(pid.to_owned())
             };
             let hits = ctx
                 .search(SearchQuery {

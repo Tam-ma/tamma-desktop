@@ -357,3 +357,114 @@ async fn incremental_projections_track_provider_switches_files_decisions_and_rec
     assert_eq!(wf_recall.chain.len(), 1);
     assert_eq!(wf_recall.chain[0].thread_key, "w:wf-42:implement");
 }
+
+#[tokio::test]
+async fn recall_follows_same_workflow_and_explicit_parent_without_leaking_unrelated_workflows() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ContextStore::open(&dir.path().join("context")).unwrap();
+
+    // Unrelated workflow written earlier.
+    let mut other = TurnOutput::new(
+        Some("proj-iso"),
+        ThreadKey::stage("wf-other", "implement"),
+        json!({"prompt": "Unrelated workflow secret task", "output": "Done."}),
+    );
+    other.workflow_id = Some("wf-other".into());
+    other.stage_id = Some("implement".into());
+    store.submit_turn_output(other).await.unwrap();
+
+    // Same workflow stage 1 (plan) then stage 2 (implement).
+    let mut plan = TurnOutput::new(
+        Some("proj-iso"),
+        ThreadKey::stage("wf-main", "plan"),
+        json!({"prompt": "Plan main workflow", "output": "Plan ready."}),
+    );
+    plan.workflow_id = Some("wf-main".into());
+    plan.stage_id = Some("plan".into());
+    store.submit_turn_output(plan).await.unwrap();
+
+    let mut impl_turn = TurnOutput::new(
+        Some("proj-iso"),
+        ThreadKey::stage("wf-main", "implement"),
+        json!({"prompt": "Implement main workflow", "output": "Implemented."}),
+    );
+    impl_turn.workflow_id = Some("wf-main".into());
+    impl_turn.stage_id = Some("implement".into());
+    store.submit_turn_output(impl_turn).await.unwrap();
+
+    let recall = store
+        .recall(RecallQuery {
+            project_id: "proj-iso".into(),
+            thread_key: Some("w:wf-main".into()),
+            include_parent: true,
+            format: "markdown".into(),
+        })
+        .await
+        .unwrap();
+    let keys: Vec<&str> = recall.chain.iter().map(|e| e.thread_key.as_str()).collect();
+    assert_eq!(keys, vec!["w:wf-main:implement", "w:wf-main:plan"]);
+    assert!(!recall.markdown.contains("wf-other"));
+}
+
+#[tokio::test]
+async fn search_merges_across_projects_by_bm25_and_backfills_pre_fts_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx_dir = dir.path().join("context");
+    {
+        let store = ContextStore::open(&ctx_dir).unwrap();
+        // Older project with strong multi-occurrence BM25 match.
+        store
+            .submit_turn_output(TurnOutput::new(
+                Some("proj-strong"),
+                ThreadKey::thread("t-strong"),
+                json!({"prompt": "quasar quasar quasar calibration", "output": "quasar ok"}),
+            ))
+            .await
+            .unwrap();
+        // Newer project with weak match buried in filler text.
+        store
+            .submit_turn_output(TurnOutput::new(
+                Some("proj-weak"),
+                ThreadKey::thread("t-weak"),
+                json!({"prompt": "general maintenance notes and unrelated filler text ".repeat(10), "output": "mentioned quasar once"}),
+            ))
+            .await
+            .unwrap();
+
+        let hits = store
+            .search(SearchQuery {
+                project_id: None,
+                query: "quasar".into(),
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].project_id, "proj-strong");
+    }
+
+    // Simulate a pre-FTS5 project by clearing search tables and removing the backfill marker.
+    let idx = ctx_dir
+        .join(project_dir_name("proj-strong"))
+        .join("index.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&idx).unwrap();
+        conn.execute("DELETE FROM search_fts", []).unwrap();
+        conn.execute("DELETE FROM search_meta", []).unwrap();
+        conn.execute("DELETE FROM meta WHERE key = 'fts_backfilled'", [])
+            .unwrap();
+    }
+
+    // Re-opening Store B automatically backfills FTS5 so search finds the pre-existing record.
+    let reopened = ContextStore::open(&ctx_dir).unwrap();
+    let hits = reopened
+        .search(SearchQuery {
+            project_id: Some("proj-strong".into()),
+            query: "calibration".into(),
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].project_id, "proj-strong");
+}

@@ -95,7 +95,9 @@ pub struct ThreadSummary {
 /// Extracts already-redacted searchable text from a Store B [`Record`].
 ///
 /// Covers user prompts/inputs, assistant output text, tool names + inputs + outputs/errors,
-/// blob stub heads, and provider/model/stage metadata.
+/// blob stub heads, and provider/model/stage metadata. Note that large fields exceeding the
+/// 4 KiB blob threshold (`prompt`, `output`, `tool_calls`) are stored as deduplicated blobs
+/// and indexed by their stored `head` preview rather than the full blob payload.
 pub(crate) fn extract_searchable_content(rec: &Record) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut total_bytes = 0usize;
@@ -284,20 +286,21 @@ pub(crate) fn delete_search_for_segment(
     Ok(())
 }
 
-/// Runs a full-text search against one project's `index.sqlite`.
-pub(crate) fn search_project(
+/// Runs a full-text search against one project's `index.sqlite`, returning `(bm25_score, hit)`
+/// ordered by relevance (`bm25` ascending; more negative is more relevant) then recency.
+pub(crate) fn search_project_ranked(
     conn: &Connection,
     project_id: &str,
     query: &str,
     limit: usize,
-) -> Result<Vec<SearchHit>> {
+) -> Result<Vec<(f64, SearchHit)>> {
     let Some(fts_query) = fts5_safe_query(query) else {
         return Ok(Vec::new());
     };
     let limit = limit.clamp(1, 100) as i64;
     let mut stmt = conn.prepare(
         "SELECT m.thread_key, m.seq, m.kind, m.at_ms, m.turn_id, m.workflow_id, m.stage_id,
-                m.provider_instance_id, m.model, m.snippet
+                m.provider_instance_id, m.model, m.snippet, bm25(search_fts)
          FROM search_fts f
          JOIN search_meta m ON m.rowid = f.rowid
          WHERE search_fts MATCH ?1
@@ -307,28 +310,46 @@ pub(crate) fn search_project(
     let rows = stmt.query_map(params![fts_query, limit], |r| {
         let thread_key: String = r.get(0)?;
         let seq: u64 = r.get(1)?;
+        let rank: f64 = r.get(10)?;
         let ctx_ref = ContextRef {
             project_id: project_id.to_owned(),
             thread_key: ThreadKey::from_stored(thread_key.clone()),
             seq,
         }
         .to_string();
-        Ok(SearchHit {
-            project_id: project_id.to_owned(),
-            thread_key,
-            seq,
-            kind: r.get(2)?,
-            at_ms: r.get(3)?,
-            turn_id: r.get(4)?,
-            workflow_id: r.get(5)?,
-            stage_id: r.get(6)?,
-            provider_instance_id: r.get(7)?,
-            model: r.get(8)?,
-            snippet: r.get(9)?,
-            context_ref: ctx_ref,
-        })
+        Ok((
+            rank,
+            SearchHit {
+                project_id: project_id.to_owned(),
+                thread_key,
+                seq,
+                kind: r.get(2)?,
+                at_ms: r.get(3)?,
+                turn_id: r.get(4)?,
+                workflow_id: r.get(5)?,
+                stage_id: r.get(6)?,
+                provider_instance_id: r.get(7)?,
+                model: r.get(8)?,
+                snippet: r.get(9)?,
+                context_ref: ctx_ref,
+            },
+        ))
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Runs a full-text search against one project's `index.sqlite`.
+#[allow(dead_code)]
+pub(crate) fn search_project(
+    conn: &Connection,
+    project_id: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>> {
+    Ok(search_project_ranked(conn, project_id, query, limit)?
+        .into_iter()
+        .map(|(_, hit)| hit)
+        .collect())
 }
 
 fn cut_bytes(text: &str, max_bytes: usize) -> &str {
