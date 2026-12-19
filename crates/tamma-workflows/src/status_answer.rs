@@ -488,7 +488,19 @@ pub fn is_status_question(text: &str) -> bool {
     let state = (1..w.len()).rev().find_map(|k| {
         ASKS_STATE.iter().find_map(|s| {
             let s: Vec<&str> = s.split(' ').collect();
-            (w[k..].starts_with(&s) && tail_is_about_the_work(&w[k + s.len()..])).then_some(k)
+            if !w[k..].starts_with(&s) {
+                return None;
+            }
+            let tail = &w[k + s.len()..];
+            // "Is D15 running?" asks about the work; "what is the build running on?" asks what
+            // it runs on, so after "running" only fillers may follow.
+            // "What is CI running?" asks what it runs, not whether it is.
+            let tail_ok = if s == ["running"] {
+                opening != "what" && tail.iter().all(|x| FILLERS.contains(x))
+            } else {
+                tail_is_about_the_work(tail)
+            };
+            tail_ok.then_some(k)
         })
     });
     let Some(k) = state else {
@@ -731,6 +743,17 @@ fn is_work_word(w: &[&str], i: usize) -> bool {
 /// ("on me", "for D15", "into the release branch"). Anything else ("on port 8080", "in rust",
 /// "to compile") makes it a question about something else.
 fn tail_is_about_the_work(tail: &[&str]) -> bool {
+    // "to" leads to the work ("merged to main", "assigned to me", "to the release branch"), never
+    // to a verb: "how is the build going to run?" asks about a design, not the work's status.
+    let infinitive = (0..tail.len()).any(|i| {
+        tail[i] == "to"
+            && tail.get(i + 1).is_some_and(|next| {
+                !FILLERS.contains(next) && !DETERMINERS.contains(next) && !has_work_ref(next)
+            })
+    });
+    if infinitive {
+        return false;
+    }
     (0..tail.len()).all(|i| {
         let x = tail[i];
         FILLERS.contains(&x)
@@ -807,7 +830,7 @@ fn is_arabic_status_question(lower: &str) -> bool {
         "هل انتهت",
     ];
     const NEED_WORK: [&str; 5] = ["ما حالة", "ما هي حالة", "ما التالي", "هل تم", "ماذا بعد"];
-    const WORK: [&str; 23] = [
+    const WORK: [&str; 22] = [
         "المشروع",
         "العمل",
         "المهمة",
@@ -816,7 +839,6 @@ fn is_arabic_status_question(lower: &str) -> bool {
         "البناء",
         "القصة",
         "القصص",
-        "الطلب",
         "المراجعة",
         "القرار",
         "القرارات",
@@ -918,10 +940,15 @@ fn is_arabic_status_question(lower: &str) -> bool {
         "قائمة",
     ];
 
-    // Arabic diacritics (fatha … sukun, shadda) and the tatweel do not change the word.
+    // Arabic diacritics (fatha … sukun, shadda), the tatweel and invisible direction or joiner
+    // marks do not change the word.
     let plain: String = lower
         .chars()
-        .filter(|c| !('\u{064B}'..='\u{0652}').contains(c) && *c != '\u{0640}')
+        .filter(|c| {
+            !('\u{064B}'..='\u{0652}').contains(c)
+                && *c != '\u{0640}'
+                && !matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+        })
         .collect();
     let words: Vec<&str> = plain
         .split(|c: char| {
@@ -956,6 +983,8 @@ fn is_arabic_status_question(lower: &str) -> bool {
         in_set(w, &WORK)
             || has_work_ref(w)
             || (w.chars().all(|c| c.is_ascii_digit()) && i > 0 && in_set(tail[i - 1], &WORK))
+            // "الطلب" alone is any request or order; after "دمج"/"سحب" it is the pull request.
+            || (in_set(w, &["الطلب"]) && i > 0 && in_set(tail[i - 1], &["دمج", "سحب"]))
     };
     let tail_ok =
         |tail: &[&str]| (0..tail.len()).all(|i| FILLERS.contains(&tail[i]) || is_work(i, tail));
@@ -3739,6 +3768,36 @@ mod tests {
         ev.seq = 99;
         let rec = reconcile_sources(&[ev, row], vec!["workflow runs".into()]);
         assert_eq!(rec.claims[0].source_id, "run:wf-9");
+    }
+
+    #[test]
+    fn round5_routing_probes() {
+        for q in [
+            "How's D15 going?",
+            "how is the project going?",
+            "Is D15 merged to main?",
+            "Is D15 merged into the release branch?",
+            "What's waiting on me?",
+            "Is D15 running?",
+            "Is anything running?",
+            "ما حالة \u{200F}المشروع\u{200F}؟",
+            "ما حالة D15؟",
+        ] {
+            assert!(is_status_question(q), "should route: {q}");
+        }
+        for q in [
+            "how is the project going to work?",
+            "how is the build going to run?",
+            "how's the agent going to work?",
+            "how is the agent going to plan the work?",
+            "what is the build running on?",
+            "what is ci running?",
+            "what's the pipeline running?",
+            "ما حالة الطلب؟",
+            "هل انتهى الطلب؟",
+        ] {
+            assert!(!is_status_question(q), "should not route: {q}");
+        }
     }
 
     #[test]

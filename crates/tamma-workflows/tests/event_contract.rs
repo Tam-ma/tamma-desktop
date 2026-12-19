@@ -1083,6 +1083,7 @@ fn every_emitted_event_appends_to_a_real_store() {
                     "SCHEDULE.OCCURRENCE",
                     "SCHEDULE.DEFINITION",
                     "REPO.",
+                    "STATUS.",
                 ]
                 .iter()
                 .any(|p| ty.starts_with(p))
@@ -1115,6 +1116,10 @@ fn every_emitted_event_appends_to_a_real_store() {
                         // make a claim unsourced. Produced by the status_answer unit test
                         // workflow_loops_back_to_gather_on_unsourced_claim_and_flags_stale_docs.
                         "WORKFLOW.STAGE.RETRIED",
+                        // Recorded only when status-answer finds a stale document to flag; the
+                        // public API gives no way to seed one. Produced by the same status_answer
+                        // unit test.
+                        "STATUS.STALE.FLAGGED",
                     ]
                     .contains(&ty.as_str())
                 {
