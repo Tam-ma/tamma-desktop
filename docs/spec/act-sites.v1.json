@@ -4286,31 +4286,9 @@
     },
     {
       "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/persist.rs",
-      "function": "write_atomic",
-      "kind": "fs_write",
-      "site": "if let Err(e) = std::fs::rename(&tmp, path) {"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/persist.rs",
-      "function": "write_atomic",
-      "kind": "fs_write",
-      "site": "let _ = std::fs::remove_file(&tmp);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/persist.rs",
-      "function": "write_atomic",
-      "kind": "fs_write",
-      "site": "let mut opts = std::fs::OpenOptions::new();"
-    },
-    {
-      "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-providers/src/persist.rs",
       "function": "write_atomic",
       "kind": "fs_write",
@@ -4318,11 +4296,43 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-providers/src/persist.rs",
-      "function": "write_atomic",
+      "function": "write_bytes_atomic",
+      "kind": "fs_write",
+      "site": "let mut opts = std::fs::OpenOptions::new();"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-providers/src/persist.rs",
+      "function": "write_bytes_atomic",
       "kind": "fs_write",
       "site": "std::fs::create_dir_all(dir)?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-providers/src/persist.rs",
+      "function": "write_bytes_atomic",
+      "kind": "fs_write",
+      "site": "|a, b| std::fs::rename(a, b),"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-providers/src/persist.rs",
+      "function": "write_bytes_atomic",
+      "kind": "fs_write",
+      "site": "|t| std::fs::remove_file(t),"
     },
     {
       "count": 1,

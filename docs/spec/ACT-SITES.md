@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 476 | 450 |
+| fs_write | 476 | 445 |
 | network | 122 | 122 |
 | durable_state | 690 | 281 |
-| **all** | **1291** | **853** |
+| **all** | **1291** | **848** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -113,7 +113,7 @@ acts **Tamma itself** performs outside a turn.
 | `hub.rs` | `load_identity_salt`: 3 fs_write; `save`: 1 fs_write | none |
 | `lease.rs` | `collect`: 1 fs_write; `install_and_promote`: 4 fs_write; `open`: 1 fs_write; `save`: 1 fs_write | none |
 | `mcp_config.rs` | `drop`: 1 fs_write; `write_with_internal_tamma_env`: 2 fs_write | none |
-| `persist.rs` | `write_atomic`: 5 fs_write | none |
+| `persist.rs` | `write_atomic`: 1 fs_write; `write_bytes_atomic`: 4 fs_write | (event via helper) |
 | `plan_sources.rs` | `https_get`: 5 network; `kimi_plan`: 1 network; `zai_quota_url`: 1 network | none |
 | `profiles.rs` | `prune_secrets`: 1 fs_write; `purge`: 1 fs_write; `secure_dir`: 2 fs_write; `stage_secret`: 3 fs_write | none |
 | `setup.rs` | `extract_verification_uri`: 1 network | none |
