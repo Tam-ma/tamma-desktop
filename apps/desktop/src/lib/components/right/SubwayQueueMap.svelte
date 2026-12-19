@@ -9,6 +9,7 @@
   - Auto-scrolls to keep "You are here" in view and flows right-to-left in Arabic (`dir="rtl"`).
 -->
 <script lang="ts">
+  import { isolate } from "../../i18n/bidi";
   import { i18n } from "../../i18n/i18n.svelte";
   import {
     STATUS_META,
@@ -156,7 +157,7 @@
     </div>
   {:else}
     <div class="flex items-center justify-between gap-2 text-2xs text-muted">
-      <span class="truncate font-medium text-fg" title={map.lineTitle}>{map.lineTitle}</span>
+      <span class="truncate font-medium text-fg" title={isolate(map.lineTitle)}><bdi>{map.lineTitle}</bdi></span>
       <span class="shrink-0 font-mono tabular-nums">
         {map.stations.filter((s) => s.status === "done").length}/{map.stations.length}
       </span>
@@ -292,7 +293,7 @@
             onblur={() => { if (hoveredId === st.id) hoveredId = null; }}
             onclick={() => onSelect(st.title, st.target)}
           >
-            <span class="block truncate text-[11px] leading-4 font-medium text-fg" title={st.title}><bdi>{st.title}</bdi></span>
+            <span class="block truncate text-[11px] leading-4 font-medium text-fg" title={isolate(st.title)}><bdi>{st.title}</bdi></span>
             <span class="inline-flex max-w-full items-center justify-center gap-0.5 text-[10px] leading-4 {isAlert ? (st.status === 'blocked' ? 'text-danger' : 'text-warn') : st.isCurrent ? 'text-accent' : st.status === 'done' ? 'text-ok' : 'text-muted'}">
               <Icon name={meta.icon} size={10} />
               <span class="truncate">{i18n.t(meta.labelKey)}</span>

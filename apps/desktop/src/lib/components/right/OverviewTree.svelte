@@ -5,6 +5,7 @@
   and opens the clicked node's spec, plan, run, or thread.
 -->
 <script lang="ts">
+  import { isolate } from "../../i18n/bidi";
   import { i18n } from "../../i18n/i18n.svelte";
   import { STATUS_META, type OverviewNodeTarget, type OverviewTreeNode } from "../../overview/model";
   import Icon from "../primitives/Icon.svelte";
@@ -69,7 +70,7 @@
 
       {#snippet nodeBody()}
         <div class="flex flex-wrap items-center gap-1.5">
-          <span class="min-w-0 flex-1 truncate text-xs font-medium text-fg" title={node.title}>
+          <span class="min-w-0 flex-1 truncate text-xs font-medium text-fg" title={isolate(node.title)}>
             <bdi>{node.title}</bdi>
           </span>
           <span
@@ -112,9 +113,9 @@
             </span>
           </div>
         {:else if node.reason}
-          <p class="mt-0.5 truncate text-[11px] text-muted" title={node.reason}>{node.reason}</p>
+          <p class="mt-0.5 truncate text-[11px] text-muted" title={isolate(node.reason)}><bdi>{node.reason}</bdi></p>
         {:else if node.subtitle}
-          <p class="mt-0.5 truncate text-[11px] text-faint">{node.subtitle}</p>
+          <p class="mt-0.5 truncate text-[11px] text-faint"><bdi>{node.subtitle}</bdi></p>
         {/if}
       {/snippet}
       <!-- A node with nothing to open is plain text, not a button that does nothing. -->

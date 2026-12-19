@@ -109,6 +109,8 @@ export type DaemonOp =
   | { op: "orc_peer_retry_offline"; force?: boolean }
   | { op: "workflow_status"; workflow_id: string }
   | { op: "workflow_timing"; workflow_id: string }
+  // The Overview's status: runs `status-answer` and returns its sourced claims (never posts to the chat).
+  | { op: "workflow_status_answer"; project_id: string }
   | { op: "workflow_resume"; workflow_id: string; force_retest?: boolean; wait?: boolean }
   | { op: "thread_send"; thread_id: string; text: string }
   | { op: "orc_steer_mirror"; project_id: string; sub_thread_id: string; text: string; source_message_id?: string }
