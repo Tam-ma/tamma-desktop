@@ -8,6 +8,24 @@ use super::triage_run::{reply, world};
 use super::*;
 use tamma_brain_client::protocol::{ModelTier, StepDirective};
 
+/// Gate context for a test that ASSERTS an auto-approval through the deadline-enforced rules
+/// path. The product enforces `tool_allowlist::GATE_BUDGET` (100 ms) on every OS, and this
+/// changes nothing there. But the automated decision needs one durable `synchronous = FULL`
+/// SQLite commit, which on Windows CI (`FlushFileBuffers` under parallel nextest load) costs
+/// about 30-60 ms p50 and up to about 250 ms p99, so a positive assertion gets a Windows-only
+/// 500 ms budget, as the p99 latency tests do. Negative assertions (a slow write rolls back
+/// and never auto-approves) keep the product's own 100 ms gate. macOS and Linux keep 100 ms.
+fn auto_approve_gate_ctx() -> tamma_providers::tool_allowlist::AllowlistGateContext {
+    let mut ctx = tamma_providers::tool_allowlist::AllowlistGateContext::start();
+    if cfg!(windows) {
+        ctx.deadline = ctx.started_at + std::time::Duration::from_millis(AUTO_APPROVE_BUDGET_MS);
+    }
+    ctx
+}
+
+/// The deadline [`auto_approve_gate_ctx`] gives, in milliseconds.
+const AUTO_APPROVE_BUDGET_MS: u64 = if cfg!(windows) { 500 } else { 100 };
+
 fn tools(names: &[&str]) -> Vec<String> {
     names.iter().map(|s| (*s).to_owned()).collect()
 }
@@ -598,7 +616,13 @@ async fn held_edit_preserves_matrix_action_and_strictest_level_across_targets() 
     let _ = handler
         .policy
         .classify("", "", handler.scope.as_deref(), &src_req);
-    let (dec_src, _) = handler.decide_outside_allowlist(&src_req, &violation, &ApprovalGate::new());
+    // Asserts an auto-approval: Windows-only budget (see `auto_approve_gate_ctx`).
+    let (dec_src, _) = handler.decide_outside_allowlist_with_gate_ctx(
+        &src_req,
+        &violation,
+        &ApprovalGate::new(),
+        &auto_approve_gate_ctx(),
+    );
     assert!(
         dec_src.is_allow(),
         "src edit at 25 <= dial 50 should allow on writing step: {dec_src:?}"
@@ -1237,17 +1261,23 @@ async fn held_tool_call_slow_audit_insert_rolls_back_and_never_auto_approves() {
         suggestions: None,
         tool_set: Some(ToolSet::Claude),
     };
-    let dec_ok = tool_allowlist::decide(
-        &exec,
-        Some(&empty_allowlist),
-        Some(&repo_root),
+    // Asserts an auto-approval: the same held path `tool_allowlist::decide` takes for a `Read`
+    // outside an empty allowlist, under a Windows-only budget (see `auto_approve_gate_ctx`).
+    // Case 1 above keeps the product's 100 ms gate.
+    let dec_ok = exec.decide_outside_allowlist_with_gate_ctx(
         &read_req_ok,
+        &tool_allowlist::AllowlistViolation {
+            tool_name: "Read".into(),
+            category: tool_allowlist::ToolCategory::Read,
+            allowed_tools: empty_allowlist.clone(),
+        },
+        &auto_approve_gate_ctx(),
     );
     conn.execute_batch("DROP TRIGGER slow_audit_insert_ok_test;")
         .unwrap();
     assert!(
         dec_ok.is_allow(),
-        "30 ms audit write under 100 ms deadline should auto-approve: {dec_ok:?}"
+        "30 ms audit write under {AUTO_APPROVE_BUDGET_MS} ms deadline should auto-approve: {dec_ok:?}"
     );
     let audits_after = held_audit_payloads(&w);
     let last = audits_after.last().unwrap();
@@ -1255,7 +1285,7 @@ async fn held_tool_call_slow_audit_insert_rolls_back_and_never_auto_approves() {
     assert_eq!(last["deadlineExceeded"], false);
     let ok_ms = last["decisionMs"].as_u64().unwrap();
     assert!(
-        (15..=100).contains(&ok_ms),
+        (15..=AUTO_APPROVE_BUDGET_MS).contains(&ok_ms),
         "happy-path commit-time decisionMs should reflect the ~30 ms audit write, got {ok_ms}"
     );
 }
