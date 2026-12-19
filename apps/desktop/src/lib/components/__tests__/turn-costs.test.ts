@@ -114,6 +114,42 @@ describe("models without a published price", () => {
     render(RunCompletionCard, { props: { completion } });
     expect(await screen.findByTestId("run-cost-unpriced")).toBeTruthy();
   });
+
+  it("renders unknown (never $0.00) for a known model with no reported tokens or cost", async () => {
+    const knownNoTokens = {
+      ...row("claude-sonnet-4-5", 1, 0, { input: 0, output: 0, input_not_reported: 1, output_not_reported: 1 }),
+      list_price_turns: 0,
+      not_reported_turns: 1,
+      price_unknown_turns: 0,
+      incomplete_pricing_turns: 0,
+      cost_known_turns: 0,
+    };
+    const partialKnown = {
+      ...row("claude-haiku-4-5", 2, 500_000, { input: 1_000, output: 100, input_not_reported: 1, output_not_reported: 1 }),
+      list_price_turns: 1,
+      not_reported_turns: 1,
+      price_unknown_turns: 0,
+      incomplete_pricing_turns: 0,
+      cost_known_turns: 1,
+    };
+    vi.spyOn(daemon, "request").mockResolvedValue({
+      price_table_version: "2026-12-01.1",
+      total: knownNoTokens,
+      groups: {
+        role: [knownNoTokens, partialKnown],
+      },
+    } as never);
+    render(TurnCostsSection, { props: { since: null } });
+    const totalEl = await screen.findByTestId("turn-costs-total");
+    expect(totalEl.textContent).toContain("unknown");
+    expect(totalEl.textContent).not.toContain("$0.00");
+    const rows = screen.getAllByTestId("turn-costs-row");
+    const noTokRow = rows.find((r) => r.getAttribute("data-key") === "claude-sonnet-4-5")!;
+    expect(noTokRow.textContent).toContain("unknown");
+    expect(noTokRow.textContent).not.toContain("$0.00");
+    const partialRow = rows.find((r) => r.getAttribute("data-key") === "claude-haiku-4-5")!;
+    expect(partialRow.textContent).toContain("≥ $0.50, some unknown");
+  });
 });
 
 describe("Usage page breakdown", () => {

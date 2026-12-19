@@ -188,6 +188,7 @@ impl State {
             stage => ReqDecision::Execute {
                 stage_id: stage.to_owned(),
                 step_seq: self.steps + 1,
+                brain_role: None,
             },
         }
     }

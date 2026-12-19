@@ -319,6 +319,12 @@ pub struct WorkflowState {
     /// The step briefs of debug and coding runs on Tamma AI, by run id: RAM only (a server
     /// directive's brief is never stored); after a restart the local policy's brief stands in.
     pub(crate) dev_briefs: Mutex<HashMap<String, String>>,
+    /// The Brain step's original raw role per debug/coding run id (RAM only, like the brief).
+    pub(crate) dev_brain_roles: Mutex<HashMap<String, String>>,
+    /// The Brain step's original raw role per requirements run id (RAM only).
+    pub(crate) req_brain_roles: Mutex<HashMap<String, String>>,
+    /// A `file_issue` step's call per run (memory only, like the brief).
+    pub(crate) dev_file_issues: Mutex<HashMap<String, crate::deferred_issue::DeferredIssue>>,
     /// What Tamma AI steps measured, for the runs' evidence folders: RAM only.
     pub(crate) live_evidence: crate::evidence::LiveEvidence,
     /// One optional read per run, shared by diff review and the premerge decision.
@@ -332,6 +338,10 @@ pub struct WorkflowState {
     /// Test harnesses only (`test-fixtures`): a caller's test command counts as the person's
     /// own on an engine with no test command card. Never set in the daemon or Desktop.
     caller_test_command_confirmed: std::sync::atomic::AtomicBool,
+    /// Test harnesses only: actions the policy denies outright, so a test can reach a branch
+    /// the shipped levels never take. Not in a shipped build.
+    #[cfg(feature = "test-fixtures")]
+    blocked_actions_for_tests: Mutex<std::collections::HashSet<String>>,
     pub(crate) project_folder: Mutex<Option<ProjectFolder>>,
     /// The folder of a project that is still registered (no fallback to past runs).
     pub(crate) registered_project: Mutex<Option<ProjectFolder>>,
@@ -425,11 +435,16 @@ impl Workflows {
             drive_done: Condvar::new(),
             devrun_wake_on_exit: Mutex::new(HashMap::new()),
             dev_briefs: Mutex::new(HashMap::new()),
+            dev_brain_roles: Mutex::new(HashMap::new()),
+            req_brain_roles: Mutex::new(HashMap::new()),
+            dev_file_issues: Mutex::new(HashMap::new()),
             live_evidence: Mutex::new(Vec::new()),
             review_asks: Mutex::new(HashMap::new()),
             checkout_cleanups: Mutex::new(HashMap::new()),
             live_children: Mutex::new(HashMap::new()),
             caller_test_command_confirmed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "test-fixtures")]
+            blocked_actions_for_tests: Mutex::new(std::collections::HashSet::new()),
             project_config: Mutex::new(None),
             test_command_store: Mutex::new(None),
             role_prompts: Mutex::new(None),
@@ -655,6 +670,35 @@ impl Workflows {
     pub fn confirm_caller_test_commands_for_tests(&self) {
         self.caller_test_command_confirmed
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test harnesses only: the policy denies `action_key` from now on (see
+    /// [`Self::action_decision`]).
+    #[cfg(feature = "test-fixtures")]
+    pub fn block_action_for_tests(&self, action_key: &str) {
+        lock(&self.blocked_actions_for_tests).insert(action_key.to_owned());
+    }
+
+    /// Test harnesses only: answer a run's wait as the Orchestrator does through
+    /// `workflow.answer`, with its authority checks.
+    #[cfg(feature = "test-fixtures")]
+    pub fn devruns_answer_as_orchestrator_for_tests(
+        &self,
+        raw: serde_json::Value,
+    ) -> crate::error::Result<serde_json::Value> {
+        self.devruns_answer(raw, "orchestrator:test", crate::orc::asks::BY)
+    }
+
+    /// The policy's decision for `action_key` (a test harness may have blocked it).
+    pub(crate) fn action_decision(
+        &self,
+        action_key: &str,
+    ) -> crate::error::Result<crate::governance::Decision> {
+        #[cfg(feature = "test-fixtures")]
+        if lock(&self.blocked_actions_for_tests).contains(action_key) {
+            return Ok(crate::governance::Decision::Denied);
+        }
+        self.read(|c| Ok(crate::policy::decide(c, action_key)?.decision))
     }
 
     /// Whether a test command passed to `workflow.start` is confirmed by being passed: only on

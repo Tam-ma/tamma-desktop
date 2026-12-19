@@ -128,6 +128,8 @@ struct RunState {
     child_human: u8,
     /// `coding-child.v1`: the fan-out is one `desktop-coding` child with these labels.
     coding_child: Option<Vec<String>>,
+    /// Run a `review` (`Role::Reviewer`) step after `fan-in` completes before finishing.
+    review_after_fan_in: bool,
     /// The run's terminal decision once it ended (completed, cancelled, or escalated). A
     /// later cancel answers with it.
     ended: Option<Value>,
@@ -168,6 +170,9 @@ struct State {
     /// The policy behind `desktop-debug` and `desktop-coding` (see [`DevPolicy`]).
     dev_policy: Option<Arc<dyn DevPolicy>>,
     dev_runs: HashMap<String, DevRun>,
+    /// Workflows configured to spawn a `desktop-coding` child after `plan` and run `review`
+    /// (`Role::Reviewer`) after `fan-in`.
+    coding_child_workflows: HashSet<String>,
 }
 
 /// How the cell's compiled workflow leaves the playbook's straight path, as far as the mock
@@ -307,6 +312,16 @@ impl MockBrain {
             .expect("mock state")
             .routes
             .insert(id.into(), routes);
+    }
+
+    /// Mark a workflow id (such as `"issue-to-pr"`) as spawning a `desktop-coding` child after
+    /// its initial `plan` step, then running a `review` (`Role::Reviewer`) step after fan-in.
+    pub fn enable_coding_child_with_review(&self, workflow_id: &str) {
+        self.state
+            .lock()
+            .expect("mock state")
+            .coding_child_workflows
+            .insert(workflow_id.into());
     }
 
     pub fn request_count(&self) -> usize {
@@ -1039,6 +1054,8 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             "client_request_id",
             "protocol_version",
             "run_context",
+            "capabilities",
+            "follow_up_of",
         ]
     };
     if body
@@ -1069,7 +1086,8 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
         "await-human-child-expire.v1" => 2,
         _ => 0,
     };
-    let coding_child = (workflow == "coding-child.v1").then(|| {
+    let coding_child_with_review = st.coding_child_workflows.contains(workflow);
+    let coding_child = (workflow == "coding-child.v1" || coding_child_with_review).then(|| {
         body["issue"]["labels"]
             .as_array()
             .into_iter()
@@ -1109,6 +1127,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
             },
             child_human,
             coding_child: coding_child.clone(),
+            review_after_fan_in: coding_child_with_review,
             ..Default::default()
         },
     );
@@ -1375,6 +1394,8 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             r.event(json!({"kind": "run.finished", "outcome": "succeeded"}));
         }
         let d = Decision::Complete(RunSummary {
+            child_deferrals: Vec::new(),
+            deferral: None,
             run_id: run_id.to_owned(),
             parent_run_id: parent,
             steps_executed: 2,
@@ -1684,8 +1705,34 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 return err(400, ErrorCode::BadRequest, "invalid completion proof");
             }
             st.fan_in_verified = true;
+            let review_after = st.runs.get(&run_id).is_some_and(|r| r.review_after_fan_in);
             if let Some(r) = st.runs.get_mut(&run_id) {
                 r.phase = 2;
+            }
+            if review_after {
+                let token = mint(st, &run_id);
+                let d = Decision::Execute(directive(
+                    &ctx.marker,
+                    3,
+                    "review",
+                    Role::Reviewer,
+                    vec![ExactCall::ProviderTurn {
+                        role: Role::Reviewer,
+                        tier: ModelTier::Balanced,
+                        allowed_tools: vec!["read".into()],
+                        max_turns: 2,
+                    }],
+                ));
+                return (
+                    200,
+                    json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
+                );
+            }
+            complete(st, &run_id)
+        }
+        2 if st.runs.get(&run_id).is_some_and(|r| r.review_after_fan_in) => {
+            if let Some(r) = st.runs.get_mut(&run_id) {
+                r.phase = 3;
             }
             complete(st, &run_id)
         }
@@ -2052,6 +2099,8 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
             r.finished = true;
             let token = req_mint(r, &run_id);
             let d = Decision::Complete(RunSummary {
+                child_deferrals: Vec::new(),
+                deferral: None,
                 run_id: run_id.clone(),
                 parent_run_id: None,
                 steps_executed: r.step_seq,
@@ -2289,7 +2338,20 @@ fn dev_wire(ctx: &Ctx, r: &mut DevRun, run_id: &str, d: Value) -> Value {
                 .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or(1);
             let stage = d["stage_id"].as_str().unwrap_or_default();
-            let mut dir = directive(&ctx.marker, seq, stage, Role::Implementer, vec![]);
+            let role = match d["role"].as_str() {
+                Some("planner") => Role::Planner,
+                Some("tester") => Role::Tester,
+                Some("repairer") => Role::Repairer,
+                Some("reviewer") => Role::Reviewer,
+                Some("orchestrator") => Role::Orchestrator,
+                Some("implementer") => Role::Implementer,
+                _ => match stage {
+                    "design" | "red_review" | "self_review" | "verify" => Role::Planner,
+                    "red" => Role::Tester,
+                    _ => Role::Implementer,
+                },
+            };
+            let mut dir = directive(&ctx.marker, seq, stage, role, vec![]);
             dir.compiled_brief = format!(
                 "{}\n(brief {})",
                 d["brief"].as_str().unwrap_or_default(),

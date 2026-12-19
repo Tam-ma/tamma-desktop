@@ -196,3 +196,46 @@ impl AskPolicy for ReaderPolicy {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn wrapped_data_heredoc_is_not_governance_change() {
+        let wt = PathBuf::from("/home/u/.tamma/worktrees/hash/wf-1");
+        let policy = ReaderPolicy {
+            folders: Folders {
+                cwd: Some(wt.clone()),
+                run_root: Some(wt),
+                scratch_root: None,
+                home_dir: Some(PathBuf::from("/home/u")),
+            },
+            dial: 75,
+        };
+        // Both relative imports (`../src/app.js`) and `node:test` + `policy`/`approve` inside a
+        // `/bin/zsh -lc` data heredoc body must classify as `fs.write`, never `governance.change`.
+        let cmd = concat!(
+            "/bin/zsh -lc \"mkdir -p test-support\n",
+            "cat > test-support/http.js <<'EOF'\n",
+            "import test from 'node:test';\n",
+            "import { createApp } from '../src/app.js';\n",
+            "const config = { policy: 'strict', approve: true };\n",
+            "EOF\"",
+        );
+        let (cls, _) = policy.classify("Bash", &json!({ "command": cmd }));
+        assert_ne!(cls.action_id, "governance.change", "{cls:?}");
+        assert_eq!(cls.action_id, "fs.write", "{cls:?}");
+
+        // Real governance commands and interpreter heredocs with governance words stay 101.
+        for gov in [
+            "/bin/zsh -lc \"cat > notes.txt <<'EOF'\ntamma dial 100\nEOF\"",
+            "/bin/zsh -lc \"python3 - <<'PY'\nconfig = 1\nPY\"",
+            "python3 - <<'PY'\nconfig = 1\nPY",
+        ] {
+            let (cls, _) = policy.classify("Bash", &json!({ "command": gov }));
+            assert_eq!(cls.action_id, "governance.change", "{gov} -> {cls:?}");
+        }
+    }
+}

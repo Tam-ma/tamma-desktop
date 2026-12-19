@@ -170,7 +170,7 @@ describe("how the time went", () => {
     expect(within(review as HTMLElement).getByTestId("run-timing-requested").textContent).toContain("sonnet");
     expect(within(review as HTMLElement).getByTestId("run-timing-actual").textContent).toContain("claude-sonnet-5-5");
     expect(review.textContent).toContain("claude · claude");
-    expect(review.textContent).toContain("reviewer/reviewer via reviewer_cross");
+    expect(review.textContent).toContain("reviewer via reviewer_cross");
     expect(review.textContent).toContain("New");
     expect(review.textContent).toContain("$0.141507");
     const req4 = turns.querySelector('[data-turn="4"]')!;
@@ -284,6 +284,34 @@ describe("how the time went", () => {
     expect(cli(5).textContent!.trim()).toBe("no CLI");
     expect(cli(5).querySelector(".text-warn")).toBeNull();
     expect(cli(6).textContent!.replace(/\s+/g, " ").trim()).toBe("claude (Agent SDK's own)");
+  });
+
+  it("shows the recorded owner role with Brain's raw role in parentheses when different", async () => {
+    const designTurn = {
+      ...timing.turns[0],
+      index: 1,
+      turn_id: "t-design",
+      phase: "implement",
+      step: "design",
+      role: "architect",
+      brain_role: "planner",
+      work_role: null,
+      routing_role: null,
+      inputs_role: "architect",
+      role_flag: null,
+    };
+    const parsed = parseRunTiming({ ...timing, turns: [designTurn] });
+    expect(parsed.turns[0]!.role).toBe("architect");
+    expect(parsed.turns[0]!.brainRole).toBe("planner");
+    expect(parsed.turns[0]!.workRole).toBeNull();
+    expect(parsed.turns[0]!.routingRole).toBeNull();
+    vi.spyOn(daemon, "request").mockResolvedValue({ ...timing, turns: [designTurn] } as never);
+    render(RunTimingPanel, { props: { runId: "wf-42" } });
+    await userEvent.click(screen.getByText("How the time went"));
+    const row = (await screen.findByTestId("run-timing-turns")).querySelector('[data-turn="1"]') as HTMLElement;
+    expect(row.textContent).toContain("architect");
+    expect(row.textContent).toContain("(planner)");
+    expect(row.textContent).not.toContain("developer");
   });
 
   it("says so when the timing can't be read", async () => {

@@ -211,13 +211,7 @@ pub(crate) async fn dispatch(
                     .recorded_brain_completion(id)
                     .map_err(|e| RpcError::new(e.code, e.message))?
                 {
-                    // The server said completed, Tamma's own check did not pass: the run is
-                    // reported as not done, never as completed.
-                    if run["status"] == "completed" && check["verdict"] != "all_done" {
-                        run["server_status"] = json!("completed");
-                        run["status"] = json!("not_done");
-                    }
-                    run["completion_check"] = check;
+                    apply_brain_completion_verdict(run, check);
                 }
             }
             Ok(())
@@ -448,4 +442,51 @@ async fn github(
         }
     };
     r.map_err(rpc_error)
+}
+
+/// Annotate a cloud run payload with Tamma's recorded completion check.
+/// Both `all_done` and `done_with_outside_checks` keep a completed run `completed`;
+/// any non-completed verdict turns a server-completed run into `not_done`.
+fn apply_brain_completion_verdict(run: &mut Value, check: Value) {
+    let completed_verdict = matches!(
+        check["verdict"].as_str(),
+        Some("all_done" | "done_with_outside_checks")
+    );
+    if run["status"] == "completed" && !completed_verdict {
+        run["server_status"] = json!("completed");
+        run["status"] = json!("not_done");
+    }
+    run["completion_check"] = check;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brain_completion_verdict_treats_done_with_outside_checks_as_completed() {
+        let mut outside_run = json!({"run_id": "r1", "status": "completed"});
+        let outside_check = json!({
+            "verdict": "done_with_outside_checks",
+            "cannot_check_here": [{
+                "text": "Verify an in-place refresh in a subscribed calendar",
+                "dependency": "subscribed calendar",
+                "limitation": "not_installed",
+                "reason": "Requires a real third-party calendar app"
+            }]
+        });
+        apply_brain_completion_verdict(&mut outside_run, outside_check.clone());
+        assert_eq!(outside_run["status"], "completed", "{outside_run}");
+        assert!(outside_run.get("server_status").is_none());
+        assert_eq!(outside_run["completion_check"], outside_check);
+
+        let mut all_done_run = json!({"run_id": "r2", "status": "completed"});
+        apply_brain_completion_verdict(&mut all_done_run, json!({"verdict": "all_done"}));
+        assert_eq!(all_done_run["status"], "completed", "{all_done_run}");
+
+        let mut unfinished_run = json!({"run_id": "r3", "status": "completed"});
+        apply_brain_completion_verdict(&mut unfinished_run, json!({"verdict": "not_finished"}));
+        assert_eq!(unfinished_run["status"], "not_done", "{unfinished_run}");
+        assert_eq!(unfinished_run["server_status"], "completed");
+    }
 }

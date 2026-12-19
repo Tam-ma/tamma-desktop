@@ -54,11 +54,13 @@ fn headless_artifacts_and_failed_capture_follow_the_same_session() {
                 "https://alice:pw@fixture.invalid/missing.js?token=sec-1&v=2#access_token=sec-2"
                     .into(),
             ),
+            request_id: None,
         },
         tamma_computer_use::browser::backend::ConsoleEntry {
             level: "warning".into(),
             text: "plain warning".into(),
             url: None,
+            request_id: None,
         },
     ]);
     assert_eq!(

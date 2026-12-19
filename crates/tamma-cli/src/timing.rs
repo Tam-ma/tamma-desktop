@@ -292,8 +292,16 @@ pub fn human(v: &Value) -> String {
                 Some(s) => format!("{} ({})", text(t, "agent"), format::clean(s)),
                 None => text(t, "agent"),
             };
-            let mut role = format!("{}/{}", text(t, "role"), text(t, "work_role"));
-            if let Some(routing) = t["routing_role"].as_str() {
+            let mut role = text(t, "role");
+            if let Some(work) = t["work_role"]
+                .as_str()
+                .filter(|w| Some(*w) != t["role"].as_str())
+            {
+                let _ = write!(role, "/{}", format::clean(work));
+            }
+            if let Some(brain) = t["brain_role"].as_str() {
+                let _ = write!(role, " (brain: {})", format::clean(brain));
+            } else if let Some(routing) = t["routing_role"].as_str() {
                 let _ = write!(role, " via {}", format::clean(routing));
             }
             if let Some(flag) = t["role_flag"].as_str() {
@@ -352,9 +360,21 @@ pub fn human(v: &Value) -> String {
                 tokens(&tk["cache_read"]),
                 tokens(&tk["cache_write"]),
                 tokens(&tk["output"]),
-                t["cost_usd"]
-                    .as_str()
-                    .map_or("-".into(), |c| format!("${}", format::clean(c))),
+                match t["cost_usd"].as_str() {
+                    Some(c) if t["incomplete_pricing"].as_bool() == Some(true) => {
+                        format!("~${} (incomplete)", format::clean(c))
+                    }
+                    Some(c) if t["cost_basis"].as_str() == Some("estimated") => {
+                        format!("~${} (est)", format::clean(c))
+                    }
+                    Some(c) => format!("${}", format::clean(c)),
+                    None if t["cost_source"].as_str() == Some("unpriced")
+                        || t["incomplete_pricing"].as_bool() == Some(true) =>
+                    {
+                        "unknown (unpriced)".into()
+                    }
+                    None => "-".into(),
+                },
                 dur(ms(t, "ms")),
                 t["repair"]
                     .as_str()
@@ -638,6 +658,26 @@ mod tests {
             .find(|l| l.contains("claude-sonnet-5-5"))
             .unwrap();
         assert!(review.contains(" unknown "), "{review}");
+    }
+
+    #[test]
+    fn timing_table_renders_estimated_incomplete_and_unpriced_costs() {
+        let v = json!({"turns": [
+            {"index": 1, "actual_model": "m1", "cost_usd": "0.420000", "cost_basis": "list_price", "cost_source": "provider_reported"},
+            {"index": 2, "actual_model": "m2", "cost_usd": "0.005150", "cost_basis": "estimated", "cost_source": "model_priced"},
+            {"index": 3, "actual_model": "m3", "cost_usd": "0.000150", "cost_basis": "estimated", "incomplete_pricing": true},
+            {"index": 4, "actual_model": "m4", "cost_usd": null, "cost_source": "unpriced"},
+        ]});
+        let out = human(&v);
+        let row = |i: &str| out.lines().find(|l| l.starts_with(i)).unwrap().to_owned();
+        assert!(row("1 ").contains("$0.420000") && !row("1 ").contains("~$"));
+        assert!(row("2 ").contains("~$0.005150 (est)"), "{}", row("2 "));
+        assert!(
+            row("3 ").contains("~$0.000150 (incomplete)"),
+            "{}",
+            row("3 ")
+        );
+        assert!(row("4 ").contains("unknown (unpriced)"), "{}", row("4 "));
     }
 
     #[test]

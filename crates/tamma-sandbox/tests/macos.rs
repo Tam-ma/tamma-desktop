@@ -995,3 +995,27 @@ fn kill_reaches_only_the_commands_own_processes() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(out, "status 143\n", "{err}");
 }
+
+#[test]
+fn zsh_heredoc_uses_scratch_tmpprefix_inside_sandbox() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let mut cmd = sb
+        .command(
+            &p,
+            Path::new("/bin/zsh"),
+            ["-c", "cat <<'EOF'\nhello from zsh heredoc\nEOF"],
+        )
+        .expect("prepare zsh");
+    cmd.stderr(Stdio::piped());
+    let child = cmd.spawn().expect("spawn zsh");
+    let out = child.wait_with_output().expect("wait zsh");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "zsh heredoc failed inside Seatbelt sandbox (TMPPREFIX must stay inside scratch): stderr={stderr}"
+    );
+    assert_eq!(stdout, "hello from zsh heredoc\n");
+}

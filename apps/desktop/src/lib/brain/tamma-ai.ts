@@ -70,6 +70,8 @@ export interface BrainStatus {
 /** One question or approval a paused Tamma AI run waits on (`brain.run.pending`). */
 export interface BrainWait {
   runId: string;
+  /** Root run id when this wait belongs to a child sub-workflow. */
+  rootRunId?: string | null;
   waitId: string;
   stageId: string;
   kind: "question" | "plan_decision" | "action_approval" | "escalation";
@@ -77,6 +79,11 @@ export interface BrainWait {
   options: { id: string; label: string }[];
   actionKey: string | null;
   expiresAtMs: number | null;
+}
+
+/** Open waits belonging to `brainRunId` itself or any of its child sub-workflows. */
+export function waitsForBrainRun(waits: readonly BrainWait[], brainRunId: string): BrainWait[] {
+  return waits.filter((w) => w.runId === brainRunId || w.rootRunId === brainRunId);
 }
 
 const WAIT_KINDS = new Set(["question", "plan_decision", "action_approval", "escalation"]);
@@ -88,10 +95,13 @@ export function normalizeBrainWaits(v: unknown): BrainWait[] {
     const runId = s(o["run_id"]);
     const waitId = s(o["wait_id"]);
     if (!WORKFLOW_ID_RE.test(runId) || !WORKFLOW_ID_RE.test(waitId)) return [];
+    const rawRoot = sOrNull(o["root_run_id"]);
+    const rootRunId = rawRoot && WORKFLOW_ID_RE.test(rawRoot) && rawRoot !== runId ? rawRoot : null;
     const kind = s(o["kind"]);
     return [
       {
         runId,
+        ...(rootRunId ? { rootRunId } : {}),
         waitId,
         stageId: s(o["stage_id"]),
         kind: (WAIT_KINDS.has(kind) ? kind : "question") as BrainWait["kind"],

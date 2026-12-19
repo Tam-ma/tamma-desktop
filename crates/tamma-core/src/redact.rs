@@ -897,6 +897,18 @@ pub fn sanitize_history_text(input: &str, budget: usize) -> String {
     truncate_to_budget(&cleaned, budget).into_owned()
 }
 
+/// Text Tamma posts where other people read it (an issue it files): credentials ([`redact`]
+/// and [`redact_known_tokens`]), personal details and home folders ([`redact_personal`]), other
+/// local absolute paths ([`redact_local_paths`]), and control and BiDi characters (keeping `\n`
+/// and `\t`). Scrubbing the result again changes nothing, so a preview built from it is
+/// exactly what is posted.
+pub fn scrub_for_posting(input: &str) -> String {
+    let secrets = redact_known_tokens(&redact(input));
+    let personal = redact_personal(&secrets);
+    let paths = redact_local_paths(&personal);
+    strip_control_and_bidi(&paths)
+}
+
 /// Recursively scrubs a JSON value for history outputs: strips control/BiDi characters from
 /// object keys, redacts values under credential-shaped keys (replacing them with [`REDACTED`]),
 /// and applies [`sanitize_history_text`] to every string value.
@@ -1468,4 +1480,22 @@ fn a_hint_too_large_to_compile_still_scrubs_every_line() {
     assert!(!out.contains("someone@example.org"), "{out}");
     assert!(!out.contains("alice-example"), "{out}");
     assert!(out.contains(EMAIL_REDACTED), "{out}");
+}
+
+#[cfg(test)]
+#[test]
+fn text_scrubbed_for_posting_has_no_token_home_or_local_path_and_is_stable() {
+    let token = format!("ghp_{}", "x1".repeat(18));
+    let home = format!("/Users/{}/projects/app/.env", "pat-example");
+    let input = format!(
+        "Seen with {token} in {home}\nand /var/lib/app/data.db\tagain\u{202E}x\nsrc/app.rs stays"
+    );
+    let out = scrub_for_posting(&input);
+    assert!(!out.contains(&token), "{out}");
+    assert!(!out.contains("pat-example"), "{out}");
+    assert!(!out.contains("/var/lib/app"), "{out}");
+    assert!(!out.contains('\u{202E}'), "{out}");
+    assert!(out.contains("src/app.rs stays"), "{out}");
+    assert!(out.contains('\n') && out.contains('\t'), "{out}");
+    assert_eq!(scrub_for_posting(&out), out);
 }

@@ -173,7 +173,7 @@ impl Hint {
         let baseline = selected.model.clone();
         let mut payload = json!({
             "baseline_model":baseline, "model":baseline,"instanceId":selected.instance_id,
-            "role":self.context.request.role, "workflowId":episode.workflow_id,
+            "role": crate::roles::recorded_role(self.context.request.role.as_deref()), "workflowId":episode.workflow_id,
             "chainId":episode.chain_id,"chainRevision":episode.chain_revision,"operation_id":self.operation,
         });
         let Some(candidate) = &self.choice else {

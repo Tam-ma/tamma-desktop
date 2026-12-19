@@ -258,7 +258,7 @@ impl Workflows {
         Ok(true)
     }
 
-    fn triage_ctx(&self, project_id: &str) -> Result<IssueContext> {
+    pub(crate) fn triage_ctx(&self, project_id: &str) -> Result<IssueContext> {
         stable_id("project_id", project_id)?;
         Ok(IssueContext {
             project_id: project_id.to_owned(),

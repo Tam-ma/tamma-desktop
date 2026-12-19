@@ -32,6 +32,8 @@ export interface DecisionPointPolicyWire {
 export type DaemonOp =
   | { op: "governance_dial_get" }
   | { op: "governance_dial_set"; value: number; surface?: string }
+  | { op: "governance_action_override_list" }
+  | { op: "governance_action_override_set"; action_id: string; level: number | null; acknowledged?: string }
   // Settings → Automation → Environments: labels for the environment access floor.
   | { op: "governance_environments_list" }
   | {
@@ -323,7 +325,7 @@ export type DaemonOp =
       op: "devruns_respond";
       run_id: string;
       wait_id: string;
-      choice: "answer" | "proceed" | "more_info" | "no_repro" | "escalate" | "retry" | "abort";
+      choice: "answer" | "proceed" | "more_info" | "no_repro" | "escalate" | "retry" | "abort" | "known_issue" | "known_issue_fix_next" | "tech_debt" | "tech_debt_fix_next" | "approve" | "skip";
       answers?: { question_id: string; answer: string }[];
       note?: string;
       command_id?: string;
