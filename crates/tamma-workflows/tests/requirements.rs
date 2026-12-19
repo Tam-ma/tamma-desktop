@@ -5331,99 +5331,111 @@ fn chat_ask_and_direct_requirements_wait_flip_stage_subthread_to_waiting_on_pers
 
 #[test]
 fn orc_resolve_ambiguity_asks_person_by_default_at_dial_75_and_dial_100() {
-    for dial in [75_u8, 100_u8] {
-        let h = Harness::new();
-        let model = Model::new();
-        let wf = open(&h, &model, None, 3);
-        let woken: Arc<Mutex<Vec<String>>> = Arc::default();
-        let sink = woken.clone();
-        wf.set_waker(Arc::new(move |_project: String, message: String| {
-            sink.lock().unwrap().push(message);
-        }));
-        set_dial(&wf, dial);
-        model.push("assess", vague());
-        model.push(
-            "ask",
-            json!({"phase": "questions", "questions": [
-                {"text": "Who can export invoices?", "options": ["Admins", "Everyone"]},
-                {"text": "Which format?", "options": ["CSV", "PDF"]},
-            ]}),
-        );
-        let (work, run) = start(&wf, "Let people export invoices");
-
-        // Shipped level is 101 (always ask): goes straight to the person, never held for
-        // the Orchestrator, even at dial 100.
-        let r = get(&wf, &run);
-        assert_eq!(r["stage"], "ask", "dial={dial}: {r}");
-        assert_eq!(r["waiting_for_you"], true, "dial={dial}: {r}");
-        assert!(r["held_for"].is_null(), "dial={dial}: {r}");
-        assert!(ask_wakes(&h).is_empty(), "dial={dial}: must not wake orc");
-        assert!(
-            h.events_of("ORC.MESSAGE.APPENDED").iter().any(|e| e["text"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("questions before planning")),
-            "dial={dial}: person must receive thread note"
-        );
-        let waiting = events(&h, "REQUIREMENTS.RUN.WAITING");
-        let ask_ev = waiting
-            .iter()
-            .find(|e| e.payload["kind"] == "question")
-            .expect("REQUIREMENTS.RUN.WAITING recorded for ask stage");
-        assert_eq!(ask_ev.payload["actionKey"], "orc.resolve.ambiguity");
-        assert_eq!(ask_ev.payload["decision"], "human");
-        assert!(ask_ev.payload.get("heldFor").is_none());
-
-        // The Orchestrator attempting workflow.answer (choice=answer or choice=proceed) is refused.
-        let qid = r["wait"]["questions"][0]["id"].as_str().unwrap().to_owned();
-        for (choice, extra) in [
-            (
-                "answer",
-                json!({"answers": [{"question_id": qid, "answer": "Admins"}]}),
-            ),
-            ("proceed", json!({})),
-        ] {
-            let mut args = json!({"workflow_id": work, "choice": choice});
-            if let Some(obj) = extra.as_object() {
-                for (k, v) in obj {
-                    args[k] = v.clone();
-                }
-            }
-            // Send a separate work request that is held, then route it as a new request so the
-            // Orchestrator runs a turn while the ask-stage wait is open.
-            let held = person_says(&wf, "Work on issue #99");
-            let msg_id = held["message_id"].as_str().unwrap().to_owned();
-            tamma_says(
-                &h,
-                "Trying to answer.",
-                vec![ToolCall {
-                    tool: "workflow.answer".into(),
-                    args,
-                }],
+    for with_brain in [false, true] {
+        for dial in [75_u8, 100_u8] {
+            let h = Harness::new();
+            let model = Model::new();
+            let brain = with_brain.then(FakeBrain::new);
+            let wf = open(&h, &model, brain.as_ref(), 3);
+            let woken: Arc<Mutex<Vec<String>>> = Arc::default();
+            let sink = woken.clone();
+            wf.set_waker(Arc::new(move |_project: String, message: String| {
+                sink.lock().unwrap().push(message);
+            }));
+            set_dial(&wf, dial);
+            model.push("assess", vague());
+            model.push(
+                "ask",
+                json!({"phase": "questions", "questions": [
+                    {"text": "Who can export invoices?", "options": ["Admins", "Everyone"]},
+                    {"text": "Which format?", "options": ["CSV", "PDF"]},
+                ]}),
             );
-            tamma_says(&h, "Only you can answer these.", vec![]);
-            let out = wf
-                .requirements_route(
-                    json!({"run_id": run, "message_id": msg_id, "route": "new_request"}),
-                    "local:test",
-                )
-                .unwrap();
-            let res = &out["turn"]["tool_results"][0];
+            let (work, run) = start(&wf, "Let people export invoices");
+
+            // Shipped level is 101 (always ask): goes straight to the person, never held for
+            // the Orchestrator, even at dial 100, for both Local and Brain runs.
+            let r = get(&wf, &run);
+            assert_eq!(r["stage"], "ask", "with_brain={with_brain} dial={dial}: {r}");
             assert_eq!(
-                res["tool"], "workflow.answer",
-                "dial={dial} choice={choice}: {out}"
+                r["waiting_for_you"], true,
+                "with_brain={with_brain} dial={dial}: {r}"
             );
-            assert_ne!(
-                res["status"], "completed",
-                "dial={dial} choice={choice}: {out}"
+            assert!(
+                r["held_for"].is_null(),
+                "with_brain={with_brain} dial={dial}: {r}"
+            );
+            assert!(
+                ask_wakes(&h).is_empty(),
+                "with_brain={with_brain} dial={dial}: must not wake orc"
+            );
+            assert!(
+                h.events_of("ORC.MESSAGE.APPENDED").iter().any(|e| e["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("questions before planning")),
+                "with_brain={with_brain} dial={dial}: person must receive thread note"
+            );
+            let waiting = events(&h, "REQUIREMENTS.RUN.WAITING");
+            let ask_ev = waiting
+                .iter()
+                .find(|e| e.payload["kind"] == "question")
+                .expect("REQUIREMENTS.RUN.WAITING recorded for ask stage");
+            assert_eq!(ask_ev.payload["actionKey"], "orc.resolve.ambiguity");
+            assert_eq!(ask_ev.payload["decision"], "human");
+            assert!(ask_ev.payload.get("heldFor").is_none());
+
+            // The Orchestrator attempting workflow.answer (choice=answer or choice=proceed) is refused.
+            let qid = r["wait"]["questions"][0]["id"].as_str().unwrap().to_owned();
+            for (choice, extra) in [
+                (
+                    "answer",
+                    json!({"answers": [{"question_id": qid, "answer": "Admins"}]}),
+                ),
+                ("proceed", json!({})),
+            ] {
+                let mut args = json!({"workflow_id": work, "choice": choice});
+                if let Some(obj) = extra.as_object() {
+                    for (k, v) in obj {
+                        args[k] = v.clone();
+                    }
+                }
+                // Send a separate work request that is held, then route it as a new request so the
+                // Orchestrator runs a turn while the ask-stage wait is open.
+                let held = person_says(&wf, "Work on issue #99");
+                let msg_id = held["message_id"].as_str().unwrap().to_owned();
+                tamma_says(
+                    &h,
+                    "Trying to answer.",
+                    vec![ToolCall {
+                        tool: "workflow.answer".into(),
+                        args,
+                    }],
+                );
+                tamma_says(&h, "Only you can answer these.", vec![]);
+                let out = wf
+                    .requirements_route(
+                        json!({"run_id": run, "message_id": msg_id, "route": "new_request"}),
+                        "local:test",
+                    )
+                    .unwrap();
+                let res = &out["turn"]["tool_results"][0];
+                assert_eq!(
+                    res["tool"], "workflow.answer",
+                    "with_brain={with_brain} dial={dial} choice={choice}: {out}"
+                );
+                assert_ne!(
+                    res["status"], "completed",
+                    "with_brain={with_brain} dial={dial} choice={choice}: {out}"
+                );
+            }
+            assert!(
+                h.events_of("REQUIREMENTS.RUN.ANSWERED")
+                    .iter()
+                    .all(|e| e["answeredBy"] != "orchestrator"),
+                "with_brain={with_brain} dial={dial}: orchestrator must not answer ask-stage questions"
             );
         }
-        assert!(
-            h.events_of("REQUIREMENTS.RUN.ANSWERED")
-                .iter()
-                .all(|e| e["answeredBy"] != "orchestrator"),
-            "dial={dial}: orchestrator must not answer ask-stage questions"
-        );
     }
 }
 

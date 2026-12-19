@@ -1688,8 +1688,7 @@ impl Workflows {
                         0
                     };
                     let late = unwritten && late_used < u64::from(MAX_LATE_CHANGES);
-                    let ask_decision = if row.engine == "local"
-                        && row.stage == ASK
+                    let ask_decision = if row.stage == ASK
                         && questions > 0
                         && w.options.iter().any(|o| o.id == policy::CHOICE_ANSWER)
                     {
