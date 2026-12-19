@@ -24,7 +24,7 @@ Depends on `D13-5` (`ProviderHub` wired to `ModelRoutingConfig`, with `canonical
 - **Recovered-sibling `advance` scoping (`crates/tamma-providers/src/hub.rs:3510–3524`):**
   - Restrict `sibling(d)` and `advance` in `hub.rs:3506–3524` to candidates sharing the **same canonical model** as `cur.position`, so a later sibling offering model #2 never excludes a recovered sibling offering model #1.
 - **Model sizing interaction (`crates/tamma-providers/src/hub/model_size.rs:187–198`):**
-  - Update `Hint::apply` so Jev P3 model sizing respects canonical model identity and role model-order precedence (following the owner's Lawh decision: recommended default allows switching only to a model also ranked in the role's model list on the same account, never to an unranked model).
+  - Update `Hint::apply` so Jev P3 model sizing respects canonical model identity and role model-order precedence (switching only to a model also ranked in the role's model list on the same account, never to an unranked model).
 - **Context-window checks & standing (`crates/tamma-providers/src/hub.rs:1439, 3310`, `roles.rs:656`):**
   - Keep `StateOracle.chosen` limited to explicit per-turn picks/pins (`manual` at `hub.rs:3317`) on derived chains so `context_needed` still checks derived entries.
   - Mark auto-prefilled derived entries non-named in `roles::standing` so weak-model guards stay active.
@@ -48,7 +48,7 @@ Depends on `D13-5` (`ProviderHub` wired to `ModelRoutingConfig`, with `canonical
 2. **D13-6.AC2 · `ContextTooSmall` and recovered-sibling `advance` scoped to same model (`hub.rs:3444–3458, 3510–3524`).**
    - When `claude-1` (Opus) fails `ContextTooSmall` and `claude-2` (Opus) has a larger context window while `claude-1` (Sonnet, model #2) also fits, failover selects `claude-2` (Opus) — not `claude-1` (Sonnet).
    - When `claude-2` (Opus) hits quota, `claude-1` (Opus) has recovered at an earlier position, and `claude-3` appears later offering model #2 (Sonnet), failover selects recovered `claude-1` (Opus) — not `claude-3` (Sonnet) or third-party.
-3. **D13-6.AC3 · Model sizing obeys role precedence (`hub/model_size.rs:187–198`).** With Jev P3 in `DecisionMode::Act`, `Hint::apply` cannot replace the selected model with a model absent from the role's model list (and follows the confirmed Lawh precedence rule).
+3. **D13-6.AC3 · Model sizing obeys role precedence (`hub/model_size.rs:187–198`).** With Jev P3 in `DecisionMode::Act`, `Hint::apply` cannot replace the selected model with a model absent from the role's model list.
 4. **D13-6.AC4 · Context-window checks enforced on derived entries (`hub.rs:1439, 3310`).** A large prompt exceeding a derived third-party entry's `context_tokens` excludes that entry with `Exclusion::ContextTooSmall` instead of bypassing the check.
 5. **D13-6.AC5 · Canonical reviewer independence (`roles.rs:606–619, 801–841`).** Work authored on `claude` (`claude-opus-5-5`) reviewed on `antigravity` (`claude-opus-5-5-high`) or `opencode` (`opencode/claude-opus-5-5`) records `FreshSession` (never `CrossProvider`); `claude-fable-5-2` records `CrossModel`; `gemini-4-neon` or `gpt-6.2-astra` records `CrossProvider`. `reviewer_order` never injects unranked models.
 6. **D13-6.AC6 · Entry-attached metadata, per-attempt effort resolution & verified fallback.** Reordering (`reviewer_order`, `fallback_order`) and pin insertion (`hub.rs:3255`) preserve each entry's own `canonical_model` and `effort`. Effective effort resolves per attempt **before** `chains::evaluate` and `check_turn_options` (`hub.rs:8776`):

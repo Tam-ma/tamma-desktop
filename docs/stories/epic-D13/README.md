@@ -37,4 +37,4 @@ The app discovers verified models per account, derives bounded `ProviderChain`s,
 
 - Builds on [Epic D3](../epic-D3/README.md) (`ProviderHub`, `chains.rs`, `roles.rs`, `suggestions.rs`, `pricing.rs`, `hub/model_size.rs`, and `drivers/*`).
 - Every story depends only on earlier stories in the table above.
-- Open design choices await owner confirmation in Lawh before implementation begins (see [Architecture §10](../../architecture/MODEL-ROUTING.md#10-open-design-choices-for-owner-decision-lawh)).
+- Owner design choices are confirmed in Lawh (`tamma/model-routing`; see [Architecture §10](../../architecture/MODEL-ROUTING.md#10-confirmed-owner-decisions-lawh-tammamodel-routing)).

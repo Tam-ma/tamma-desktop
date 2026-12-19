@@ -1,6 +1,6 @@
 # Model Routing — Product Specification
 
-**Status:** Draft (pending owner review)  
+**Status:** Confirmed (owner Lawh decisions recorded)  
 **Owner:** Epic D13  
 **Related:** [Architecture & design](../architecture/MODEL-ROUTING.md) · [Multi-account providers & failover](../architecture/MULTI-ACCOUNT-PROVIDERS-AND-FAILOVER.md) · [Epic D13 plan](../stories/epic-D13/README.md)
 
@@ -18,7 +18,7 @@ Each work role (`Chat / Orchestrator`, `Developer`, `Tester`, `Architect`, `Revi
 
 - No accounts appear in the editable role list (for example: `Opus 5.5` → `Gemini 4 Neon` → `GPT 6.2 Sol`).
 - Each model row can optionally set a **reasoning effort level** (for example: `Opus 5.5 · High`, `Gemini 4 Neon · Medium`, or `Default`). Each provider applies it natively when supported, or falls back to the **highest supported level at or below the request** (else the lowest supported level, logged; or provider default if the model has no effort control) without failing the turn.
-- Users can add, remove, and reorder models with drag-and-drop or keyboard arrows (`Up` / `Down` / `Home` / `End`).
+- Users can add, remove, and reorder models with drag-and-drop or keyboard arrows (`Up` / `Down` / `Home` / `End`). Every role must keep at least one model: removing the last model or saving an empty role is blocked.
 - Under each model, the app shows the read-only **computed account order** that will serve it (for example: `claude → claude-msd → claude-Hamza → antigravity → opencode`).
 - Models keep their cost marks (`$` / `$$` / `$$$`). Per-role allow/deny rules stay editable.
 - If no enabled account offers a model in a role, the row stays visible with a clear warning badge and is skipped at runtime.
@@ -27,7 +27,7 @@ Each work role (`Chat / Orchestrator`, `Developer`, `Tester`, `Architect`, `Revi
 
 Accounts are grouped by their native company (Claude / Anthropic, Codex / OpenAI, Antigravity & Gemini / Google, Kimi / Moonshot, GLM / Zhipu, Local).
 
-- Each company group lists its accounts in the user's preferred order (for example, Claude: `claude` → `claude-msd` → `claude-Hamza`).
+- Each company group lists its accounts in the user's preferred order (for example, Claude: `claude` → `claude-msd` → `claude-Hamza`). By default, subscriptions come before paid API key accounts.
 - Users can reorder accounts inside each company group.
 - Reordering updates every model owned by that company immediately.
 
@@ -42,7 +42,7 @@ Providers that serve another company's models appear in a **Third-party provider
 
 The app computes every model's account list automatically:
 
-1. **Native company accounts first**, in company order — only enabled, active accounts that offer the model.
+1. **Native company accounts first**, in company order (defaulting to subscriptions before paid API keys) — only enabled, active accounts that offer the model.
 2. **Third-party providers next**, in third-party provider order (and each provider's internal account order) — only enabled, active accounts that offer the model, never repeating an account already listed as native.
 
 Example:
@@ -53,7 +53,7 @@ At runtime, failover tries every eligible account for the first model (native ac
 
 ### 2.5 Pre-Fill and Automatic Updates
 
-- **Pre-fill:** When a user has no saved role orders yet, Tamma pre-fills each role from models verified on active, signed-in accounts (using the shipped role suitability table). Unoffered, unauthenticated, and weak models are never pre-filled.
+- **Pre-fill:** When a user has no saved role orders yet, Tamma pre-fills each role from models verified on active, signed-in subscription accounts and active paid API key accounts (ordering paid API keys after subscriptions, using the shipped role suitability table; project-restricted accounts are excluded from global pre-fill). Unoffered, unauthenticated, and weak models are never pre-filled. The user confirms once (**Accept suggested order**) before the first run starts.
 - **Provider added or signed in:** Tamma discovers the account's models, adds the account to its company/provider list, and recomputes every model's serving account list. Uncustomized roles update automatically; customized roles are never overwritten.
 - **Provider removed or disabled:** Computed model chains update immediately. Newly unserved models stay in the role list with a visible warning.
 - **Model catalog changes:** When a refresh adds or drops models on an account, computed chains and warnings update immediately.
@@ -71,7 +71,7 @@ At runtime, failover tries every eligible account for the first model (native ac
 ### 2.7 Warnings
 
 1. **Unserved model in a role:** Shown inline on the model row ("No enabled account offers Opus 5.5") and skipped at runtime.
-2. **Role with zero serving accounts:** Shown clearly on the role card. A configured role whose models currently have no serving account is distinct from an unconfigured role: runs suspend with an actionable message naming the unserved models (preserving the role's switching policy and rules) instead of asking to set up roles from scratch.
+2. **Role with zero serving accounts:** Saving an empty role is blocked, so a configured role always lists at least one model. When none of a configured role's models currently has a serving account (for example, after an account is removed or disabled), the role card shows a clear warning and runs suspend with an actionable message naming the unserved models (`ROLES.UNSERVED`, preserving the role's switching policy and rules) instead of asking to set up roles from scratch.
 3. **Discovery failure:** Shown on the account card and summarized as a non-blocking banner on Roles.
 4. **One-time migration notice:** Shown after upgrading from flat chains, linking to Roles and Accounts.
 
@@ -80,7 +80,7 @@ At runtime, failover tries every eligible account for the first model (native ac
 1. **Discovery (P0):** Every live-discovery driver has fixture tests covering valid, empty, auth-error, and malformed output. Built-in drivers (Claude Code) and explicitly unsupported drivers (Cursor CLI, Gemini CLI) have fixture tests confirming their documented `builtin` / `unsupported` outcomes (never silent empty lists). Discovery runs on add, login, startup, and schedule, and records failures loudly.
 2. **Canonical identity & effort mapping:** Different provider IDs for the same model map to one canonical model without merging distinct priced models or colliding local models with hosted models. Per-role effort levels map natively per provider when verified (Antigravity `-low`/`-medium`/`-high` IDs, Claude `--effort`, Codex `model_reasoning_effort`, OpenAI API `reasoning_effort`, and OpenCode `--variant` only when per-model variant support is verified) and fall back deterministically to the highest supported level at or below the request (else the lowest supported level, logged, or provider default) without failing the turn.
 3. **Pure resolver & failover:** Derived chains place native accounts before third-party providers (ordered by provider, then account). Runtime failover tries every remaining account for the current model — including across per-model quotas and recovered same-company siblings — before moving to the next model.
-4. **Pre-fill & updates:** Fresh setups pre-fill only from active, signed-in accounts' verified catalogs (plus Claude's explicit built-in list). Adding, removing, disabling, or refreshing a provider updates computed chains and warnings immediately.
+4. **Pre-fill & updates:** Fresh setups pre-fill from active, signed-in accounts' verified catalogs (plus Claude's explicit built-in list), placing paid API keys after subscriptions, and require a one-time **Accept suggested order** confirmation before the first run. Adding, removing, disabling, or refreshing a provider updates computed chains and warnings immediately.
 5. **Reviewer independence:** Independence compares the canonical model and model vendor, so Claude Opus and Antigravity Opus are treated as the same model (`fresh_session`), never cross-provider.
 6. **Migration:** Existing saved flat chains (primary and secondary), switching policies, and role/entry restrictions migrate cleanly once on startup; all flat-ranking writers use the new model-routing API.
 7. **Desktop UI:** Roles edits models (and optional effort level per model) only and displays read-only account trails and warnings. Accounts groups native accounts by company and shows an ordered third-party provider list. Vitest and TypeScript typecheck pass.

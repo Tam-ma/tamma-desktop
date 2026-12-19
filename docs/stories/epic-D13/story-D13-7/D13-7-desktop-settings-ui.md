@@ -17,13 +17,13 @@ Follow existing Svelte 5 runes (`$state`, `$derived`, `$effect`), `SettingsView`
 
 - **Roles page (`RolesPanel.svelte` + `lib/settings/roles.ts`):**
   - Read and write via `provider.routing.get` / `provider.routing.set`.
-  - Edit **models only** per role (no accounts in the editable list), with an optional **Effort** selector per model row (`Default`, `Minimal`, `Low`, `Medium`, `High`, `Extra high`, `Max`), drag-and-drop, and keyboard reordering (`ArrowUp`, `ArrowDown`, `Home`, `End`) + screen-reader announcements.
+  - Edit **models only** per role (no accounts in the editable list), with an optional **Effort** selector per model row (`Default`, `Minimal`, `Low`, `Medium`, `High`, `Extra high`, `Max`), drag-and-drop, and keyboard reordering (`ArrowUp`, `ArrowDown`, `Home`, `End`) + screen-reader announcements. Block removing the last model / saving an empty role with inline validation (`empty-role: block`).
   - Model picker populated from verified canonical models across active accounts (with cost marks `$` / `$$` / `$$$`).
   - Read-only **computed account trail** under each model (`claude → claude-msd → claude-Hamza → antigravity → opencode`).
-  - Inline warning badge for any unserved model; clear warning if a role has zero served models; non-blocking top banners for account discovery failures and the dismissible migration notice.
-  - Keep per-role allow/deny rules and "Use" / "Use all suggestions".
+  - Inline warning badge for any unserved model; clear warning if a non-empty configured role currently has zero served models (`ROLES.UNSERVED`); non-blocking top banners for account discovery failures and the dismissible migration notice.
+  - Keep per-role allow/deny rules and one-time **Accept suggested order** confirmation before the first run (`confirm-first`).
 - **Accounts page (`ProvidersSettingsPanel.svelte` + `providers/`):**
-  - Group native accounts by company (`Claude`, `Codex`, `Antigravity & Gemini`, `Kimi`, `GLM`, `Local`) with per-company account drag/keyboard ordering.
+  - Group native accounts by company (`Claude`, `Codex`, `Antigravity & Gemini`, `Kimi`, `GLM`, `Local`) with per-company account drag/keyboard ordering (defaulting to subscriptions before paid API keys per `paid-after-subs`).
   - Render a **Third-party providers** section ordered by **provider** (e.g., `Antigravity`, `OpenCode`, `OpenRouter`), with internal account ordering inside any third-party provider that has multiple accounts.
   - Save company and third-party order via `provider.routing.set` with CAS conflict handling.
   - Display per-account catalog status badge (`Live`, `Built-in`, `Stale`, `Unsupported`, `Discovery failed`) with **Refresh models** and **Refresh all** buttons.
@@ -41,7 +41,7 @@ Follow existing Svelte 5 runes (`$state`, `$derived`, `$effect`), `SettingsView`
 ## Tests
 
 - Vitest component & logic tests in `apps/desktop/src/lib/components/settings/`:
-  - `RolesPanel` tests: model-only add/remove/reorder (drag + keyboard), per-model effort dropdown saving & readback, read-only account trail rendering, unserved model warning, empty-role warning, migration notice dismiss, CAS conflict reload.
+  - `RolesPanel` tests: model-only add/remove/reorder (drag + keyboard), per-model effort dropdown saving & readback, read-only account trail rendering, empty-role save blocked with inline validation, unserved model & zero-serving-accounts role warnings, "Accept suggested order" first-run confirmation, migration notice dismiss, CAS conflict reload.
   - `ProvidersSettingsPanel` tests: native company grouping + reorder, third-party provider reorder + nested multi-account reorder, catalog status badges (`Live` / `Built-in` / `Stale` / `Unsupported` / `Failed`), and Refresh all.
   - Reactive event test: `PROVIDER.ACCOUNT.MODELS_REFRESHED` updates displayed models and trails when clean, and preserves dirty drafts.
 - Full `pnpm exec vitest run` and `pnpm run typecheck` clean.
