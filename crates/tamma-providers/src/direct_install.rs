@@ -26,10 +26,14 @@ pub const DIRECT_INSTALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_METADATA_BYTES: u64 = 256 * 1024;
-const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
+/// Compressed download cap (observed live releases: agy Windows `.exe` ~310 MiB, Codex `.tar.gz` ~198 MiB).
+const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Unpacked archive cap (observed live releases: Codex Windows x64 unpacks to ~567 MiB,
+/// Windows ARM64 / Linux musl ~488 MiB, macOS ~458 MiB, agy macOS ~287 MiB; archive integrity
+/// is verified by SHA-256/SHA-512 before extraction).
+const MAX_EXTRACTED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Extra slack on the decompressed tar stream for tar headers and zero-block padding.
-const TAR_HEADER_SLACK: u64 = 32 * 1024 * 1024;
+const TAR_HEADER_SLACK: u64 = 64 * 1024 * 1024;
 const MAX_TAR_ENTRIES: usize = 4096;
 const MAX_REDIRECTS: usize = 5;
 const USER_AGENT: &str = "Tamma";
@@ -608,15 +612,23 @@ fn find_extracted_agy_binary(root: &Path, is_windows: bool) -> Option<PathBuf> {
     } else {
         &["agy", "antigravity"]
     };
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    // Prefer a direct top-level binary in deterministic name order before walking subdirs.
+    for cand in names {
+        let top = root.join(cand);
+        if top.is_file() {
+            return Some(top);
+        }
+    }
+    let mut queue = std::collections::VecDeque::from([root.to_path_buf()]);
+    while let Some(dir) = queue.pop_front() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
             if path.is_dir() {
-                stack.push(path);
+                queue.push_back(path);
             } else if path.is_file()
                 && path
                     .file_name()
@@ -1203,5 +1215,16 @@ mod tests {
         assert!(install_root.join("codex-path/rg").is_file());
         #[cfg(unix)]
         assert!(bin_dir.join("codex").exists());
+    }
+
+    #[test]
+    fn size_caps_leave_headroom_for_observed_official_releases() {
+        const MIB: u64 = 1024 * 1024;
+        // Observed live releases (Codex 0.179.0 / Antigravity 1.6.1):
+        // - agy Windows x64 `.exe`: ~310 MiB compressed download
+        // - Codex Windows x64 `.tar.gz`: ~198 MiB compressed, ~567 MiB unpacked
+        assert!(MAX_ARCHIVE_BYTES >= 512 * MIB);
+        assert!(MAX_EXTRACTED_BYTES >= 1536 * MIB);
+        assert!(MAX_EXTRACTED_BYTES.saturating_add(TAR_HEADER_SLACK) > MAX_EXTRACTED_BYTES);
     }
 }
