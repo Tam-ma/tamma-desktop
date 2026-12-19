@@ -777,6 +777,19 @@ impl BrowserBroker {
             .unwrap_or(false)
     }
 
+    /// Resolves a snapshot reference (e.g. `r1e3`) to its underlying backend DOM node id (e.g. `n3`).
+    pub fn resolve_ref_node_id(
+        &self,
+        thread_id: &str,
+        session_id: &str,
+        reference: &str,
+    ) -> Option<String> {
+        let st = lock(&self.state);
+        owned(&st.sessions, thread_id, session_id)
+            .ok()
+            .and_then(|s| s.refs.get(reference).map(|(node_id, _)| node_id.clone()))
+    }
+
     pub fn select(
         &self,
         thread_id: &str,
@@ -873,6 +886,20 @@ impl BrowserBroker {
             session_id,
             super::visual_audit::VISUAL_AUDIT_SCRIPT,
         )?;
+        super::visual_audit::parse_page_audit(val)
+    }
+
+    /// Runs the visual audit (layout, broken images, static link syntax/anchors, WCAG AA
+    /// contrast) WITHOUT firing HTTP GET link probes. Used on follow-up interactive flow turns
+    /// after the initial page load already probed same-origin links, avoiding repeated
+    /// authenticated GETs to endpoints like `/logout` or `/reset`.
+    pub fn visual_audit_without_link_probes(
+        &self,
+        thread_id: &str,
+        session_id: &str,
+    ) -> Result<super::visual_audit::PageVisualAudit> {
+        let script = super::visual_audit::visual_audit_script(false);
+        let val = self.evaluate_headless_json(thread_id, session_id, &script)?;
         super::visual_audit::parse_page_audit(val)
     }
 
