@@ -82,7 +82,7 @@ At runtime, failover tries every eligible account for the first model (native ac
 3. **Pure resolver & failover:** Derived chains place native accounts before third-party providers (ordered by provider, then account). Runtime failover tries every remaining account for the current model — including across per-model quotas and recovered same-company siblings — before moving to the next model.
 4. **Pre-fill & updates:** Fresh setups pre-fill from active, signed-in accounts' verified catalogs (plus Claude's explicit built-in list), placing paid API keys after subscriptions, and require a one-time **Accept suggested order** confirmation before the first run. Adding, removing, disabling, or refreshing a provider updates computed chains and warnings immediately.
 5. **Reviewer independence:** Independence compares the canonical model and model vendor, so Claude Opus and Antigravity Opus are treated as the same model (`fresh_session`), never cross-provider.
-6. **Migration:** Existing saved flat chains (primary and secondary), switching policies, and role/entry restrictions migrate cleanly once on startup; all flat-ranking writers use the new model-routing API.
+6. **Migration:** Existing saved flat chains (primary and secondary), switching policies, and model-level / per-routing-role restrictions migrate cleanly once on startup; all flat-ranking writers use the new model-routing API.
 7. **Desktop UI:** Roles edits models (and optional effort level per model) only and displays read-only account trails and warnings. Accounts groups native accounts by company and shows an ordered third-party provider list. Vitest and TypeScript typecheck pass.
 
 ## 4. Out of Scope

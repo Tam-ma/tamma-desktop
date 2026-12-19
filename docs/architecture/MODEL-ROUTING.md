@@ -274,7 +274,9 @@ pub struct ModelRoutingConfig {
     /// Updated atomically alongside ChainConfig on `provider.routing.switching.set`.
     #[serde(default)]
     pub role_policies: BTreeMap<String, SwitchPolicy>,
-    /// Roles explicitly edited/accepted by the user (never auto-modified on later refreshes).
+    /// Roles explicitly edited by the user (never auto-modified on later refreshes). Clicking
+    /// "Accept suggested order" sets `accepted = true` without adding roles here, so unedited
+    /// roles continue auto-updating as catalogs refresh.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub customized_roles: BTreeSet<String>,
     /// List 2: account order inside each native company AND inside each multi-account third-party provider.
@@ -432,7 +434,7 @@ Never fail a turn or skip an eligible account because it does not offer the exac
 ### 6.1 Pre-Fill (Verified, Active, Signed-In Only)
 
 1. Collect eligible accounts: enabled, `InstanceState::Active`, and either signed-in subscriptions (`known_signed_in`) OR active paid API key accounts (excluding project-restricted accounts from global pre-fill).
-2. Collect each eligible account's verified canonical models (`Live` / `CachedStale`, plus `Builtin` for signed-in Claude Code). Exclude weak models (`suggestions::weak_model`) and `Failed`/`Unsupported` accounts.
+2. Collect each eligible account's verified canonical models (`Live` / `CachedStale`, plus `Builtin` for signed-in Claude Code). Exclude weak and local models (`suggestions::weak_model`, `vendor == "local"`) and `Failed`/`Unsupported` accounts.
 3. Filter `roles/suggestions.json` (`SuggestionTable::shipped()`) per role to models present in that verified set.
 4. For `reviewer`, place a verified model from a different vendor than `developer`'s #1 model first when available.
 5. Seed `provider_accounts` and `third_party_providers` from configured accounts with **subscriptions first and paid API keys after** (registration order within each tier). Pre-fill leaves `routing.accepted = false` until the user confirms once ("Accept suggested order") or edits/saves a role.
@@ -461,7 +463,7 @@ Never fail a turn or skip an eligible account because it does not offer the exac
 3. **Derive `role_models`, migrate unambiguous effort & preserve model-level/role-policy rules:**
    - For each `WorkRole`, deduplicate entries by `canonical_model` (preserving first-seen order) into `role_models[work_role]` so no duplicate canonical model ever generates duplicate `(instance_id, model)` pairs (`chains.rs:353–358`). If a legacy entry has an empty `model: ""`, resolve via `account.default_model` if set; otherwise skip it cleanly.
    - **Migrate unambiguous effort suffixes:** If all migrated entries for `(work_role, canonical_model)` that carry an effort suffix agree on one level (for example, Antigravity `claude-opus-5-5-high`), set `RoleModelEntry.effort = Some(High)`. If multiple conflicting effort variants existed on the same account (e.g., Antigravity `claude-opus-5-5-low` and `claude-opus-5-5-high`), pick the first-seen effort for `RoleModelEntry.effort` and record the conflict in `migration_notice`.
-   - **Preserve model-level `RoleModelEntry` metadata:** Carry `tier`, `allow_roles`, and `deny_roles` on `RoleModelEntry` (no per-account or per-variant `legacy_entry_overrides` table).
+   - **Preserve model-level `RoleModelEntry` metadata:** Carry `tier`, `allow_roles`, and `deny_roles` on `RoleModelEntry`.
    - **Preserve distinct per-routing-role policies (`roles.rs:295–305`):** Copy each routing role's saved `SwitchPolicy` (including its `role_models` allow/deny rules) into `routing.role_policies[routing_role]` independently (so `security` keeps its own policy separate from `reviewer`, and `planner` separate from `architect`).
    - When secondary routing roles differ from the primary role in model order, unify the model order into the primary work role while keeping distinct per-routing-role policies in `routing.role_policies[routing_role]` and listing adjusted roles in `migration_notice` (per owner decision in chat; see §10).
 4. **Preserve project/task/phase chains:** Any chain with `scope.project.is_some()`, `scope.task_type.is_some()`, or `scope.phase.is_some()` remains untouched in `ChainConfig.chains` and keeps winning via `ChainScope::specificity()`.
@@ -486,7 +488,7 @@ Never fail a turn or skip an eligible account because it does not offer the exac
 
 - **New RPC methods (`crates/tammad/src/ipc/providers.rs`) and production Tauri wiring (`apps/desktop/src-tauri/src/daemon_ops.rs` `DaemonOp` enum at line 254 + `plan()` dispatch at line 2341, plus `apps/desktop/src/lib/ipc/daemon-ops.ts` and test coverage in `daemon_op_cases.rs`):**
   - **`provider.routing.get`** (`provider_routing_get`): Returns `revision`, `role_models`, `role_policies`, `customized_roles`, `provider_accounts`, `third_party_providers`, per-role `resolved` (`model_accounts`, `warnings`), `available_models`, and `migration_notice`.
-  - **`provider.routing.set`** (`provider_routing_set`, CAS on `expected_revision`): Updates `role_models` (rejecting any role with an empty model list — `empty-role: block`), `provider_accounts`, `third_party_providers`, `role_policies`/`rules`, or `accept_suggested: true`; marks `routing.accepted = true` and recomputes derived chains atomically.
+  - **`provider.routing.set`** (`provider_routing_set`, CAS on `expected_revision`): Updates `role_models` (rejecting any role with an empty model list — `empty-role: block`), `provider_accounts`, `third_party_providers`, `role_policies`/`rules`, or `accept_suggested: true`; marks `routing.accepted = true` **only** when `accept_suggested: true` or `role_models` is written (reordering accounts/providers alone leaves `accepted == false` per `confirm-first`), and recomputes derived chains atomically.
   - **`provider.routing.migration.dismiss`** (`provider_routing_migration_dismiss`): Clears `migration_notice`.
   - **`provider.accounts.models.refresh_all`** (`provider_accounts_models_refresh_all`): Triggers immediate discovery for all enabled accounts.
 - **Desktop-only gate (`governance.rs:324–328`):** Add `"provider.routing.set"` and `"provider.routing.migration.dismiss"` to the Desktop-session-only list alongside `"provider.roles.set" | "provider.routing.chain.set" | "provider.routing.chain.remove"`.
@@ -536,7 +538,7 @@ Keep the existing two pages under **Settings → AI accounts**:
 3. **Role model order vs reviewer independence (`reviewer-precedence: within-ranked`):** Stay strictly within Reviewer's ranked models, preferring the most independent model (`CrossProvider → CrossModel → FreshSession`) by canonical model/vendor without injecting unranked models.
 4. **Catalog trust (`catalog-trust: live-stale-builtin`):** Allow `Live`, `CachedStale`, and signed-in Claude `Builtin` lists (with visible badges), while excluding `Failed` and `Unsupported` accounts unless explicit custom/default models are configured.
 5. **Legacy chain migration UX (`migration: auto-notice`):** Automatic one-time migration on startup, keeping rules intact, with a dismissible notice of what changed.
-6. **Model-sizing precedence (`jev-sizing`: withdrawn):** Jev P3 `small`/`large` sizing only switches to a model also ranked in the role's model list on the same account, never to an unranked model.
+6. **Model-sizing precedence (`jev-sizing` withdrawn on Lawh — engineering default):** Jev P3 `small`/`large` sizing only switches to a model also ranked in the role's model list on the same account, never to an unranked model (until Epic D15 removes Jev P3 model sizing unconditionally).
 7. **Secondary routing roles (`secondary-roles`: answered in chat):** Unify secondary model order into the primary work role while preserving distinct per-routing-role `SwitchPolicy` rules in `routing.role_policies[routing_role]` and noting adjusted roles in `migration_notice`.
 8. **First-run pre-fill acceptance (`accept-prefill: confirm-first`):** Confirm once (**Accept suggested order**) before the first run — `role_readiness` returns `Unconfigured` (`ROLES.NEEDS_RANKING`) until `routing.accepted == true`.
 9. **Per-account legacy capability overrides (`account-limits`: dropped per owner):** Do not build per-account/per-variant `LegacyEntryOverride` / `legacy_entry_overrides` / `excluded` intersection machinery.
