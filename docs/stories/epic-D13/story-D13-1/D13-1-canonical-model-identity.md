@@ -1,6 +1,6 @@
 # Story D13-1: Canonical Model Identity & Normalization Table
 
-**Status:** drafted  
+**Status:** done  
 **Priority:** P0  
 **PR:** PR A — Discovery  
 **Architecture:** [MODEL-ROUTING.md §2](../../../architecture/MODEL-ROUTING.md#2-canonical-model-identity-and-mapping-table)
