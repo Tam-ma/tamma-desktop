@@ -11856,9 +11856,9 @@ fn dependency_copies(dir: &Path, skip: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
-/// Each dependency file's identity: its size, its modified time and (on Unix) its inode. A file
-/// rewritten, moved away and back, or replaced by a copy changes it.
-fn dependency_identity(nm: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime, u64)> {
+/// Each dependency file's identity: its size, its modified time and (on Unix) its inode and
+/// change time. A file rewritten, replaced by a copy or (on Unix) renamed away and back changes it.
+fn dependency_identity(nm: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime, (u64, i64))> {
     let mut out = Vec::new();
     let mut dirs: Vec<_> = std::fs::read_dir(nm).unwrap().flatten().collect();
     dirs.sort_by_key(|e| e.file_name());
@@ -11866,9 +11866,12 @@ fn dependency_identity(nm: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime, u
         let file = pkg.path().join("index.js");
         let meta = std::fs::symlink_metadata(&file).unwrap();
         #[cfg(unix)]
-        let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+        let ino = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.ino(), meta.ctime() * 1_000_000_000 + meta.ctime_nsec())
+        };
         #[cfg(not(unix))]
-        let ino = 0;
+        let ino = (0, 0);
         out.push((file, meta.len(), meta.modified().unwrap(), ino));
     }
     out
@@ -11876,9 +11879,10 @@ fn dependency_identity(nm: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime, u
 
 /// Round-6 Finding 2 (High): in-place base verification does NOT copy `node_modules` at all, and
 /// a persisted `BaseVerifyJournal` left behind by a crash is replayed cleanly on the next drive.
-/// The test checks the behaviour (no copy of the dependency tree anywhere, every dependency file
-/// left as it was); the time limit is only a generous backstop, since a slow runner can take
-/// several seconds for the rest of the run.
+/// The test checks the behaviour, not the clock: the dependency the tests load records where it
+/// was loaded from, and every load must come from the real `node_modules` (a copy made, used and
+/// removed during the run is caught this way); no copy is left behind anywhere; and every
+/// dependency file is left as it was. The time limit is only a generous backstop.
 #[test]
 fn base_verification_in_place_is_fast_with_large_dependency_tree_and_recovers_journal() {
     const BASE_SRC: &str = "exports.ics = (s) => s;\n";
@@ -11904,10 +11908,21 @@ fn base_verification_in_place_is_fast_with_large_dependency_tree_and_recovers_jo
     git(&repo, &["commit", "-q", "--no-verify", "-m", "base"]);
 
     let nm = repo.join("node_modules");
+    // `pkg-0000` (the one the tests load) appends the folder it was loaded from to this log.
+    let dep_hits = h.base.join("dep-hits.log");
+    let canary = format!(
+        "exports.ok = true;\nrequire('fs').appendFileSync({}, __dirname + '\\n');\n",
+        serde_json::to_string(&dep_hits.to_string_lossy()).unwrap()
+    );
     for i in 0..3000 {
         let pkg = nm.join(format!("pkg-{i:04}"));
         std::fs::create_dir_all(&pkg).unwrap();
-        std::fs::write(pkg.join("index.js"), "exports.ok = true;\n").unwrap();
+        let body = if i == 0 {
+            canary.as_str()
+        } else {
+            "exports.ok = true;\n"
+        };
+        std::fs::write(pkg.join("index.js"), body).unwrap();
     }
 
     let wf = h.open();
@@ -11979,8 +11994,22 @@ fn base_verification_in_place_is_fast_with_large_dependency_tree_and_recovers_jo
     let elapsed = started.elapsed();
 
     assert_eq!(get(&wf, &id)["status"], "completed");
-    // The behaviour: no copy of the dependency tree anywhere under the test's folder (the repo,
-    // Tamma's state and its worktrees), and every dependency file is the same file as before.
+    // The behaviour: every test run loaded the dependency from the real `node_modules` (a scratch,
+    // temp, hard-linked or worktree copy would show its own folder here, even if removed after).
+    let real_pkg = tamma_core::paths::canonicalize(nm.join("pkg-0000")).unwrap();
+    let hits = std::fs::read_to_string(&dep_hits).unwrap_or_default();
+    let loads: Vec<&str> = hits.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(!loads.is_empty(), "the tests never loaded pkg-0000");
+    for load in &loads {
+        let loaded_from = tamma_core::paths::canonicalize(load.trim())
+            .unwrap_or_else(|_| PathBuf::from(load.trim()));
+        assert_eq!(
+            loaded_from, real_pkg,
+            "base verification ran the tests against a copy of node_modules: {loads:?}"
+        );
+    }
+    // No copy of the dependency tree left anywhere under the test's folder (the repo, Tamma's
+    // state and its worktrees), and every dependency file is the same file as before.
     let mut copies = Vec::new();
     dependency_copies(&h.base, &nm, &mut copies);
     assert!(
