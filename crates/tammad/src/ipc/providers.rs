@@ -570,8 +570,7 @@ fn call(
         // as (CT-2), and says which tier that is.
         "provider.roles.get" => {
             let mut spec = params::<RolesGetSpec>(raw)?;
-            let tier = crate::flow_roles::active_tier(state.brain.as_deref())
-                .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+            let tier = crate::flow_roles::active_tier(state.brain.as_deref());
             spec.visible = Some(crate::flow_roles::settings_roles(tier));
             let mut view = hub.roles(spec);
             view["tier"] = json!(tier);

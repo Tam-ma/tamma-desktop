@@ -270,6 +270,16 @@
         {i18n.t("roles.setupBanner", { roles: view.setupNotice.map((id) => i18n.t(roleNameKey(id))).join(" · ") })}
       </p>
     {/if}
+    {#each view.merged as merged (`${merged.role}@${merged.project ?? ""}`)}
+      <div class="card p-3 text-xs text-muted" data-testid="roles-merged-notice" role="status">
+        <p>{i18n.t(merged.project ? "roles.mergedBannerProject" : "roles.mergedBanner", { count: merged.orders.length, role: roleName(merged.role), project: merged.project ?? "" })}</p>
+        <ul class="mt-1 list-inside list-disc">
+          {#each merged.orders as order, i (i)}
+            <li>{i18n.t("roles.mergedOrder", { step: order.from, order: order.entries.map((e) => account(e)).join(" → ") })}</li>
+          {/each}
+        </ul>
+      </div>
+    {/each}
     {#if view.unusedProjectOrders.length}
       <p class="card p-3 text-xs text-muted" data-testid="roles-unused-project-orders" role="status">
         {i18n.t("roles.unusedProjectsBanner", { projects: view.unusedProjectOrders.join(" · ") })}

@@ -106,6 +106,16 @@ describe("The note after an upgrade set up new roles", () => {
     expect(again.ui.notice).toBeNull();
   });
 
+  it("says once that older steps' orders were merged into one role, pointing to Roles", async () => {
+    const merged = { ...view(true), merged: [{ role: "developer", project: null, orders: [{ from: "implementer", entries: [entry] }, { from: "debugger", entries: [entry] }] }] };
+    const { ui, prompt, store } = announcer(merged);
+    await prompt.announceSetup();
+    expect(ui.notice).toEqual({ level: "info", message: "We merged older steps' orders into one ranking for: Developer. Check them in Roles." });
+    const again = announcer(merged, store);
+    await again.prompt.announceSetup();
+    expect(again.ui.notice).toBeNull();
+  });
+
   it("says once that a project's own order is no longer used when no role was set up", async () => {
     const { ui, prompt, store } = announcer({ ...view(true), setup_unused_projects: ["shop"] });
     await prompt.announceSetup();

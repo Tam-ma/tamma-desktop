@@ -21,7 +21,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::chains::{ChainConfig, ChainEntry, ProviderChain, RoutingRequest};
+use crate::chains::{
+    ChainConfig, ChainEntry, ChainScope, MergedOrder, ProviderChain, RolesMerged, RoutingRequest,
+    SwitchPolicy,
+};
 use crate::registry::{ProviderInstance, Registry};
 
 pub use tamma_core::roles::{is_legacy, legacy_roles, routing_role, CanonicalRole, Tier};
@@ -193,6 +196,98 @@ fn scope_as(scope: &crate::chains::ChainScope, role: &str) -> crate::chains::Cha
     }
 }
 
+/// Whether rule `narrow` permits no more than rule `wide`: the same rule, or a model of the
+/// provider `wide` names (`anthropic/claude-opus-5-5` under `anthropic`).
+fn within(narrow: &str, wide: &str) -> bool {
+    narrow.eq_ignore_ascii_case(wide)
+        || narrow
+            .get(..wide.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(wide))
+            && narrow[wide.len()..].starts_with('/')
+}
+
+/// Joins two allow / deny rule pairs that both apply now, never loosening either: everything
+/// either denies stays denied, and when both name what they allow (an empty allow list allows
+/// everything) only what both allow stays allowed. Two allow lists with nothing in common
+/// allow nothing: each of `allow`'s rules is then denied too.
+fn tighten(
+    allow: &mut Vec<String>,
+    deny: &mut Vec<String>,
+    more_allow: &[String],
+    more_deny: &[String],
+) {
+    for d in more_deny {
+        if !deny.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+            deny.push(d.clone());
+        }
+    }
+    if more_allow.is_empty() {
+        return;
+    }
+    if allow.is_empty() {
+        allow.extend(more_allow.iter().cloned());
+        return;
+    }
+    let mut both: Vec<String> = Vec::new();
+    for (mine, theirs) in [(&allow[..], more_allow), (more_allow, &allow[..])] {
+        for rule in mine {
+            if theirs.iter().any(|w| within(rule, w))
+                && !both.iter().any(|x| x.eq_ignore_ascii_case(rule))
+            {
+                both.push(rule.clone());
+            }
+        }
+    }
+    // Keep only the narrowest: a provider rule both allow is dropped for its model rule.
+    let narrowest: Vec<String> = both
+        .iter()
+        .filter(|r| {
+            !both
+                .iter()
+                .any(|n| !n.eq_ignore_ascii_case(r) && within(n, r))
+        })
+        .cloned()
+        .collect();
+    if narrowest.is_empty() {
+        for rule in allow.clone() {
+            if !deny.iter().any(|x| x.eq_ignore_ascii_case(&rule)) {
+                deny.push(rule);
+            }
+        }
+    } else {
+        *allow = narrowest;
+    }
+}
+
+/// Merges a later older order into the ranking an earlier one (or a canonical one) became for
+/// the same scope. The ranking's order is kept and the later order's other entries follow;
+/// an entry both ranked and the ranking's model rules only ever tighten ([`tighten`]), so a
+/// restriction someone set on any older step still holds.
+fn merge_into(existing: &mut ProviderChain, entries: Vec<ChainEntry>, policy: &SwitchPolicy) {
+    for e in entries {
+        match existing
+            .entries
+            .iter_mut()
+            .find(|x| x.instance_id.eq_ignore_ascii_case(&e.instance_id) && x.model == e.model)
+        {
+            Some(x) => tighten(
+                &mut x.allow_roles,
+                &mut x.deny_roles,
+                &e.allow_roles,
+                &e.deny_roles,
+            ),
+            None => existing.entries.push(e),
+        }
+    }
+    if let Some(more) = &policy.role_models {
+        let models = existing
+            .policy
+            .role_models
+            .get_or_insert_with(Default::default);
+        tighten(&mut models.allow, &mut models.deny, &more.allow, &more.deny);
+    }
+}
+
 /// A chain id for a role's chain moved from `from` (an older role name) to `to`: the saved
 /// ranking `desktop-<from>[@project]` becomes `desktop-<to>[@project]`; any other id keeps its
 /// name, with the role appended when one older chain becomes several.
@@ -263,6 +358,9 @@ pub fn migrate_legacy_roles(cfg: &mut ChainConfig) -> bool {
     for old in &legacy {
         cfg.chains.remove(&old.id);
     }
+    // Each scope's older orders, in the order they were moved: a scope with more than one
+    // is reported to the person as merged.
+    let mut sources: Vec<(ChainScope, Vec<MergedOrder>)> = Vec::new();
     for old in legacy {
         let from = old.scope.role.clone().unwrap_or_default();
         let targets = legacy_roles(&from);
@@ -272,16 +370,25 @@ pub fn migrate_legacy_roles(cfg: &mut ChainConfig) -> bool {
             for e in &mut entries {
                 canonical_rules(e);
             }
-            match cfg.chains.values_mut().find(|c| c.scope == scope) {
-                Some(existing) => {
-                    for e in entries {
-                        if !existing.entries.iter().any(|x| {
-                            x.instance_id.eq_ignore_ascii_case(&e.instance_id) && x.model == e.model
-                        }) {
-                            existing.entries.push(e);
-                        }
-                    }
+            let existing = cfg.chains.values_mut().find(|c| c.scope == scope);
+            let orders = match sources.iter_mut().find(|(s, _)| *s == scope) {
+                Some((_, orders)) => orders,
+                None => {
+                    // A ranking already saved under the canonical role is the first order.
+                    let first = existing.as_ref().map(|c| MergedOrder {
+                        from: target.as_str().to_owned(),
+                        entries: c.entries.clone(),
+                    });
+                    sources.push((scope.clone(), first.into_iter().collect()));
+                    &mut sources.last_mut().expect("just pushed").1
                 }
+            };
+            orders.push(MergedOrder {
+                from: from.clone(),
+                entries: entries.clone(),
+            });
+            match existing {
+                Some(existing) => merge_into(existing, entries, &old.policy),
                 None => {
                     let mut id = moved_chain_id(&old.id, &from, target.as_str(), targets.len() > 1);
                     while cfg.chains.contains_key(&id) {
@@ -340,6 +447,11 @@ pub fn migrate_legacy_roles(cfg: &mut ChainConfig) -> bool {
                 },
             );
             changed = true;
+        }
+    }
+    for (scope, orders) in sources {
+        if orders.len() > 1 {
+            cfg.roles_merged.push(RolesMerged { scope, orders });
         }
     }
     let ids = |list: &[String]| -> Vec<String> {
@@ -1094,7 +1206,7 @@ mod tests {
         chain
     }
 
-    fn accounts(cfg: &ChainConfig, id: &str) -> Vec<String> {
+    fn ranked_ids(cfg: &ChainConfig, id: &str) -> Vec<String> {
         cfg.chains
             .get(id)
             .unwrap_or_else(|| panic!("{id} missing: {:?}", cfg.chains.keys()))
@@ -1156,18 +1268,18 @@ mod tests {
             let role = c.scope.role.as_deref().unwrap();
             assert!(CanonicalRole::parse(role).is_some(), "{role} in {}", c.id);
         }
-        assert_eq!(accounts(&cfg, "desktop-developer"), ["a", "b", "c"]);
-        assert_eq!(accounts(&cfg, "desktop-devops"), ["a", "b"]);
-        assert_eq!(accounts(&cfg, "desktop-architect"), ["q", "p"]);
-        assert_eq!(accounts(&cfg, "desktop-pentester"), ["s"]);
-        assert_eq!(accounts(&cfg, "desktop-reviewer"), ["r"]);
-        assert_eq!(accounts(&cfg, "desktop-product_owner"), ["t", "x"]);
-        assert_eq!(accounts(&cfg, "desktop-researcher"), ["t"]);
-        assert_eq!(accounts(&cfg, "desktop-product_owner@shop"), ["l"]);
-        assert_eq!(accounts(&cfg, "desktop-researcher@shop"), ["l"]);
-        assert_eq!(accounts(&cfg, "desktop-tech_writer"), ["w"]);
-        assert_eq!(accounts(&cfg, "desktop-ux_designer"), ["u"]);
-        assert_eq!(accounts(&cfg, "desktop-orchestrator"), ["o"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-developer"), ["a", "b", "c"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-devops"), ["a", "b"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-architect"), ["q", "p"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-pentester"), ["s"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-reviewer"), ["r"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-product_owner"), ["t", "x"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-researcher"), ["t"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-product_owner@shop"), ["l"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-researcher@shop"), ["l"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-tech_writer"), ["w"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-ux_designer"), ["u"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-orchestrator"), ["o"]);
         // Entry rules name canonical roles (`lead` both of its roles).
         let dev = &cfg.chains["desktop-developer"];
         assert_eq!(dev.entries[0].deny_roles, ["developer"]);
@@ -1186,9 +1298,8 @@ mod tests {
                 for e in &old.entries {
                     assert!(
                         moved.entries.iter().any(|m| m.instance_id == e.instance_id),
-                        "{} lost {} moving to {}",
+                        "{} lost an entry moving to {}",
                         old.id,
-                        e.instance_id,
                         moved.id
                     );
                 }
@@ -1213,9 +1324,104 @@ mod tests {
             ["orchestrator", "developer", "devops"]
         );
 
-        // `triager` is gone, and running it again changes nothing.
-        let wire = serde_json::to_string(&cfg).unwrap();
+        // `triager` is gone: no ranking, rule, offer or notice names it. Only the note of the
+        // older orders merged into the product owner's says where one came from.
+        let mut rest = cfg.clone();
+        let merged = std::mem::take(&mut rest.roles_merged);
+        let wire = serde_json::to_string(&rest).unwrap();
         assert!(!wire.contains("triager"), "{wire}");
+        for m in &merged {
+            for order in &m.orders {
+                let mut order = order.clone();
+                order.from.clear();
+                assert!(!serde_json::to_string(&order).unwrap().contains("triager"));
+            }
+        }
+        assert!(merged
+            .iter()
+            .any(|m| m.scope.role.as_deref() == Some("product_owner")
+                && m.orders.iter().any(|o| o.from == "triager")));
+        let again = cfg.clone();
+        assert!(!migrate_legacy_roles(&mut cfg));
+        assert_eq!(cfg, again);
+    }
+
+    /// Older steps that become one canonical role merge without loosening anything: the
+    /// first step's order is kept, an entry both steps ranked keeps every role either denied
+    /// and only the roles both allowed, the ranking keeps every model either step denied and
+    /// only the models both allowed, and each older order is kept for the person to check.
+    #[test]
+    fn merged_older_orders_never_loosen_a_rule_and_are_kept_to_check() {
+        use crate::chains::{MergedOrder, RoleModels};
+        let mut implementer = ranked("desktop-implementer", None, "implementer", &["a", "b", "c"]);
+        implementer.entries[1].allow_roles = vec!["tester".into(), "reviewer".into()];
+        implementer.entries[2].allow_roles = vec!["tester".into()];
+        implementer.policy.role_models = Some(RoleModels {
+            allow: vec!["anthropic".into()],
+            deny: vec![],
+        });
+        let mut debugger = ranked("desktop-debugger", None, "debugger", &["b", "a"]);
+        debugger.entries[1].deny_roles = vec!["debugger".into()];
+        debugger.entries[0].allow_roles = vec!["tester".into()];
+        debugger.policy.role_models = Some(RoleModels {
+            allow: vec!["anthropic/claude-opus-5-5".into(), "openai".into()],
+            deny: vec!["anthropic/claude-haiku-5-5".into()],
+        });
+        let mut repairer = ranked("desktop-repairer", None, "repairer", &["c"]);
+        repairer.entries[0].allow_roles = vec!["reviewer".into()];
+        let saved = [implementer, debugger, repairer];
+        let mut cfg = config(saved.to_vec());
+        assert!(migrate_legacy_roles(&mut cfg));
+
+        // The order the grouped page showed first (the implementer's) is kept.
+        assert_eq!(ranked_ids(&cfg, "desktop-developer"), ["a", "b", "c"]);
+        let dev = &cfg.chains["desktop-developer"];
+        // `a`: the debugger's step denied it its own work, so the developer's is denied.
+        assert_eq!(dev.entries[0].deny_roles, ["developer"]);
+        assert!(dev.entries[0].allow_roles.is_empty());
+        // `b`: only the roles both steps allowed.
+        assert_eq!(dev.entries[1].allow_roles, ["tester"]);
+        // `c`: the two steps allowed no role in common, so it serves none.
+        let c = &dev.entries[2];
+        for role in ["tester", "reviewer", "developer"] {
+            let allowed = c.allow_roles.is_empty() || c.allow_roles.iter().any(|r| r == role);
+            let denied = c.deny_roles.iter().any(|r| r == role);
+            assert!(!allowed || denied, "c may serve {role}: {c:?}");
+        }
+        // Models: the narrower allow rule of each pair, and every denied model.
+        let models = dev.policy.role_models.clone().unwrap();
+        assert_eq!(models.allow, ["anthropic/claude-opus-5-5"]);
+        assert_eq!(models.deny, ["anthropic/claude-haiku-5-5"]);
+
+        // Every older order is kept, as saved, for the one ranking it became.
+        assert_eq!(cfg.roles_merged.len(), 1, "{:?}", cfg.roles_merged);
+        let merged = &cfg.roles_merged[0];
+        assert_eq!(merged.scope, scope_as(&saved[0].scope, "developer"));
+        let orders: Vec<(&str, Vec<&str>)> = merged
+            .orders
+            .iter()
+            .map(|MergedOrder { from, entries }| {
+                (
+                    from.as_str(),
+                    entries.iter().map(|e| e.instance_id.as_str()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            orders,
+            [
+                ("implementer", vec!["a", "b", "c"]),
+                ("debugger", vec!["b", "a"]),
+                ("repairer", vec!["c"]),
+            ]
+        );
+        assert_eq!(merged.orders[1].entries[1].deny_roles, ["developer"]);
+
+        // A role that only moved (one older order) is not reported as merged.
+        let mut single = config(vec![ranked("desktop-planner", None, "planner", &["p"])]);
+        migrate_legacy_roles(&mut single);
+        assert!(single.roles_merged.is_empty());
+        // Running it again changes nothing.
         let again = cfg.clone();
         assert!(!migrate_legacy_roles(&mut cfg));
         assert_eq!(cfg, again);
@@ -1237,9 +1443,9 @@ mod tests {
             ),
         ]);
         migrate_legacy_roles(&mut cfg);
-        assert_eq!(accounts(&cfg, "desktop-devops"), ["dev"]);
-        assert_eq!(accounts(&cfg, "desktop-pentester"), ["rev"]);
-        assert_eq!(accounts(&cfg, "desktop-product_owner@shop"), ["lead"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-devops"), ["dev"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-pentester"), ["rev"]);
+        assert_eq!(ranked_ids(&cfg, "desktop-product_owner@shop"), ["lead"]);
         assert!(!cfg.chains.contains_key("desktop-product_owner"));
     }
 
@@ -1274,7 +1480,7 @@ mod tests {
         let ids: Vec<&str> = added.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["desktop-ux_designer"]);
         assert_eq!(account_for(&added, "desktop-ux_designer"), "work");
-        assert_eq!(accounts(&moved, "desktop-pentester"), ["spare"]);
+        assert_eq!(ranked_ids(&moved, "desktop-pentester"), ["spare"]);
         for unranked in ["sre", "dba", "scrum_master", "support"] {
             assert!(
                 !moved.chains.contains_key(&chain_id(unranked)),

@@ -235,6 +235,27 @@ pub struct ChainConfig {
     /// Recent appends (newest last, a few kept) for the app's one-time notice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roles_appended: Vec<RolesAppended>,
+    /// Rankings that older steps merged into when they moved to one canonical role (the
+    /// developer's from the implementer's, debugger's and repairer's, ...): each older order
+    /// as it was saved, until the person saves their roles, so they can check the merged one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles_merged: Vec<RolesMerged>,
+}
+
+/// Several older orders that became one canonical role's ranking for one scope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RolesMerged {
+    /// The canonical role and scope of the ranking they became.
+    pub scope: ChainScope,
+    /// Each older order, the one the ranking kept first.
+    pub orders: Vec<MergedOrder>,
+}
+
+/// One older order as it was saved: the step (role name) it ranked and its entries in order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MergedOrder {
+    pub from: String,
+    pub entries: Vec<ChainEntry>,
 }
 
 /// An account appended as the last fallback of some roles.

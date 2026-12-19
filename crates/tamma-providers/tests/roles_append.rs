@@ -709,11 +709,11 @@ fn opening_rankings_saved_under_older_role_names_moves_them_to_canonical_roles()
     }
     let path = dir.path().join("providers/state.json");
     let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let chain = |role: &str, accounts: &[&str]| {
+    let chain = |role: &str, ids: &[&str]| {
         json!({
             "id": format!("desktop-{role}"),
             "scope": {"role": role},
-            "entries": accounts.iter().map(|a| json!({
+            "entries": ids.iter().map(|a| json!({
                 "instance_id": a, "model": if *a == "claude" { "opus" } else { "gpt-5" }
             })).collect::<Vec<_>>(),
             "policy": {}
@@ -721,7 +721,7 @@ fn opening_rankings_saved_under_older_role_names_moves_them_to_canonical_roles()
     };
     let older = [
         ("implementer", vec!["codex", "claude"]),
-        ("debugger", vec!["codex", "claude"]),
+        ("debugger", vec!["claude", "codex"]),
         ("planner", vec!["claude"]),
         ("security", vec!["codex"]),
         ("triager", vec!["claude", "codex"]),
@@ -733,7 +733,7 @@ fn opening_rankings_saved_under_older_role_names_moves_them_to_canonical_roles()
         "chains".into(),
         older
             .iter()
-            .map(|(role, accounts)| (format!("desktop-{role}"), chain(role, accounts)))
+            .map(|(role, ids)| (format!("desktop-{role}"), chain(role, ids)))
             .collect::<serde_json::Map<_, _>>()
             .into(),
     );
@@ -744,23 +744,44 @@ fn opening_rankings_saved_under_older_role_names_moves_them_to_canonical_roles()
         json!({"chat": ["claude", "codex"], "developer": ["claude", "codex"], "lead": ["claude", "codex"], "architect": ["claude", "codex"], "reviewer": ["claude", "codex"]}),
     );
     chains.remove("roles_canonical");
-    std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let older_state = serde_json::to_vec(&state).unwrap();
+    std::fs::write(&path, &older_state).unwrap();
 
     let (hub, _) = open_with(dir.path(), factory.clone());
     let view = hub.roles(spec(json!({})));
-    let accounts =
+    let order_of =
         |role: &str| -> Vec<String> { ranking(&view, role).into_iter().map(|(a, _)| a).collect() };
-    assert_eq!(accounts("developer"), ["codex", "claude"]);
+    assert_eq!(order_of("developer"), ["codex", "claude"]);
     assert_eq!(
-        accounts("devops"),
+        order_of("devops"),
         ["codex", "claude"],
         "shared the developer's"
     );
-    assert_eq!(accounts("architect"), ["claude"]);
-    assert_eq!(accounts("pentester"), ["codex"]);
-    assert_eq!(accounts("product_owner"), ["claude", "codex"]);
-    assert_eq!(accounts("researcher"), ["claude"]);
-    assert_eq!(accounts("orchestrator"), ["claude"]);
+    assert_eq!(order_of("architect"), ["claude"]);
+    assert_eq!(order_of("pentester"), ["codex"]);
+    assert_eq!(order_of("product_owner"), ["claude", "codex"]);
+    assert_eq!(order_of("researcher"), ["claude"]);
+    assert_eq!(order_of("orchestrator"), ["claude"]);
+    // The implementer's and the debugger's orders became the developer's: the app shows both
+    // as they were saved until the person saves their roles.
+    let merged = view["merged"].as_array().unwrap();
+    assert_eq!(merged.len(), 1, "{view}");
+    assert_eq!(merged[0]["role"], "developer");
+    let froms: Vec<&str> = merged[0]["orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["from"].as_str().unwrap())
+        .collect();
+    assert_eq!(froms, ["implementer", "debugger"]);
+    assert_eq!(
+        merged[0]["orders"][1]["entries"][0]["instance_id"],
+        "claude"
+    );
+    // The state as the older version saved it is kept beside it, once, so that version can
+    // be restored.
+    let backup = dir.path().join("providers/state.pre-roles-canonical.json");
+    assert_eq!(std::fs::read(&backup).unwrap(), older_state);
     assert!(view["roles"]
         .as_array()
         .unwrap()
@@ -769,5 +790,25 @@ fn opening_rankings_saved_under_older_role_names_moves_them_to_canonical_roles()
     settle(hub);
     let saved = std::fs::read_to_string(&path).unwrap();
     assert!(!saved.contains("triager"), "{saved}");
-    assert!(!saved.contains("\"implementer\""), "{saved}");
+    // Every saved ranking names a canonical role; an older name stays only in the merged
+    // orders the app shows.
+    let saved: Value = serde_json::from_str(&saved).unwrap();
+    for c in saved["chains"]["chains"].as_object().unwrap().values() {
+        let role = c["scope"]["role"].as_str().unwrap();
+        assert!(
+            tamma_core::roles::CanonicalRole::parse(role).is_some(),
+            "{role}"
+        );
+    }
+    // Opening again neither moves anything nor replaces the older version's copy.
+    let (hub, _) = open_with(dir.path(), factory.clone());
+    assert_eq!(
+        hub.roles(spec(json!({})))["merged"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    settle(hub);
+    assert_eq!(std::fs::read(&backup).unwrap(), older_state);
 }

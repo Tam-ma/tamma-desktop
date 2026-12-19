@@ -105,6 +105,46 @@ describe("Settings → AI accounts → Roles", () => {
     ]);
   });
 
+  it("shows each older step's order an upgrade merged into one role, until they save", async () => {
+    const ranked = Object.fromEntries(ROLE_IDS.map((id) => [id, [claude, codex]]));
+    const merged = [
+      {
+        role: "developer",
+        project: null,
+        orders: [
+          { from: "implementer", entries: [claude, codex] },
+          { from: "debugger", entries: [codex, claude] },
+        ],
+      },
+    ];
+    const ops = serve({ ...rolesView(ranked), needs_ranking: false, merged });
+    render(RolesPanel);
+    const note = await screen.findByTestId("roles-merged-notice");
+    expect(note).toHaveTextContent("We merged 2 step orders into Developer.");
+    expect(note).toHaveTextContent("a limit set on any of them still holds");
+    expect(note).toHaveTextContent("Before, implementer: Claude (work) → Codex (home)");
+    expect(note).toHaveTextContent("Before, debugger: Codex (home) → Claude (work)");
+    // Saving keeps the merged ranking (which retires the note).
+    const save = screen.getByTestId("roles-save");
+    expect(save).toBeEnabled();
+    await fireEvent.click(save);
+    await vi.waitFor(() => expect(ops.some((o) => o.op === "roles_set")).toBe(true));
+    const set = ops.find((o) => o.op === "roles_set") as Extract<DaemonOp, { op: "roles_set" }>;
+    expect(set.roles).toEqual([{ role: "developer", entries: [claude, codex] }]);
+  });
+
+  it("names the project of a merged ranking, in Arabic too", async () => {
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    const ranked = Object.fromEntries(ROLE_IDS.map((id) => [id, [claude]]));
+    const merged = [{ role: "developer", project: "shop", orders: [{ from: "implementer", entries: [claude] }, { from: "repairer", entries: [claude] }] }];
+    serve({ ...rolesView(ranked), needs_ranking: false, merged });
+    render(RolesPanel);
+    const note = await screen.findByTestId("roles-merged-notice");
+    expect(note).toHaveTextContent("دمجنا 2 ترتيبات خطوات");
+    expect(note).toHaveTextContent("shop");
+  });
+
   it("notes the projects whose own order the upgrade left unused, until they save", async () => {
     const ranked = Object.fromEntries(ROLE_IDS.map((id) => [id, [claude]]));
     const ops = serve({ ...rolesView(ranked), setup_unused_projects: ["shop", "blog"] });

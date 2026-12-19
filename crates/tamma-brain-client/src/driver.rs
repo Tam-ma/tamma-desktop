@@ -104,7 +104,9 @@ pub struct CallOutcome {
     /// `file_issue`: the issue filed or reused.
     pub filed_issue: Option<crate::protocol::FiledIssue>,
     /// A provider turn: the role the hub admitted it as (see
-    /// [`crate::protocol::StepReceipt::executed_role`]). `None` for every other call.
+    /// [`crate::protocol::StepReceipt::executed_role`]). `None` for every other call, and for
+    /// a turn no account ran: refused before admission, or every ranked account failed or ran
+    /// out, so no role was admitted.
     pub executed_role: Option<crate::protocol::CanonicalRole>,
 }
 

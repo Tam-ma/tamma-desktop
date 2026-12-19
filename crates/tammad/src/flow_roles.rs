@@ -17,7 +17,8 @@
 //! role here.
 //!
 //! Until the shared `flow-catalog.v1.json` (D15-4) lands, this registry is the catalog on this
-//! computer. D15-2 replaces `desktop-triage`'s roles with its triage team.
+//! computer. Until then every tier lists the same roles: the flows that add a role only on Lite
+//! or Full arrive with D15-4 and later stories.
 //!
 //! [`local_only`]: tamma_workflows::engine::WorkflowDefinition::local_only
 
@@ -90,18 +91,19 @@ pub fn implemented_flows() -> Vec<ImplementedFlow> {
             tamma_workflows::requirements::stages::ROUTING_ROLE,
         ],
     ));
-    // `devruns::stages::routing_role`: a debug step edits as the implementer or diagnoses as
-    // the debugger; a coding step edits as the implementer or plans as the planner.
-    flows.push(ImplementedFlow::new(
-        "desktop-debug",
-        FULL,
-        ["orchestrator", "implementer", "debugger"],
-    ));
-    flows.push(ImplementedFlow::new(
-        "desktop-coding",
-        FULL,
-        ["orchestrator", "implementer", "planner"],
-    ));
+    // Each stage's turn runs as `devruns::stages::routing_role`, and the orchestrator judges
+    // review findings when it has the authority (`coding::BY_ORCHESTRATOR`).
+    for (id, kind, stages) in dev_flows() {
+        flows.push(ImplementedFlow::new(
+            id,
+            FULL,
+            std::iter::once(tamma_workflows::devruns::coding::BY_ORCHESTRATOR).chain(
+                stages
+                    .iter()
+                    .map(|s| tamma_workflows::devruns::stages::routing_role(kind, s)),
+            ),
+        ));
+    }
     flows.push(ImplementedFlow::new(
         tamma_brain_client::triage::DESKTOP_TRIAGE_WORKFLOW_ID,
         FULL,
@@ -110,6 +112,19 @@ pub fn implemented_flows() -> Vec<ImplementedFlow> {
             .copied(),
     ));
     flows
+}
+
+/// The Brain-directed debugging and coding flows: their ids, kinds and stages.
+fn dev_flows() -> [(
+    &'static str,
+    tamma_workflows::devruns::Kind,
+    &'static [&'static str],
+); 2] {
+    use tamma_workflows::devruns::{coding, debug, Kind};
+    [
+        (debug::WORKFLOW_ID, Kind::Debug, &debug::STAGE_IDS),
+        (coding::WORKFLOW_ID, Kind::Coding, &coding::STAGE_IDS),
+    ]
 }
 
 /// The roles Settings lists for `tier`: every role an AI turn of a flow implemented for that
@@ -126,20 +141,31 @@ pub fn settings_roles(tier: Tier) -> Vec<CanonicalRole> {
         .collect()
 }
 
-/// The tier this computer runs flows on now: Local while Tamma AI is off (or its state could
-/// not be opened), else the engine new runs use.
-pub(crate) fn active_tier(
-    brain: Option<&tamma_brain_client::service::BrainService>,
-) -> tamma_brain_client::error::BrainResult<Tier> {
+/// The tier this computer runs flows on now: Local while Tamma AI is off, else the engine new
+/// runs use. When Tamma AI's state cannot be read, Local (with a warning): the page then lists
+/// the roles this computer's own flows need rather than failing.
+pub(crate) fn active_tier(brain: Option<&tamma_brain_client::service::BrainService>) -> Tier {
+    tier_of(brain.map(|b| b.active_engine()))
+}
+
+fn tier_of(
+    engine: Option<
+        tamma_brain_client::error::BrainResult<Option<tamma_brain_client::engine::Engine>>,
+    >,
+) -> Tier {
     use tamma_brain_client::engine::Engine;
-    let Some(brain) = brain else {
-        return Ok(Tier::Local);
-    };
-    Ok(match brain.active_engine()? {
-        None => Tier::Local,
-        Some(Engine::Lite) => Tier::Lite,
-        Some(Engine::Full) => Tier::Full,
-    })
+    match engine {
+        None | Some(Ok(None)) => Tier::Local,
+        Some(Ok(Some(Engine::Lite))) => Tier::Lite,
+        Some(Ok(Some(Engine::Full))) => Tier::Full,
+        Some(Err(e)) => {
+            tracing::warn!(
+                code = %e.stable_code(),
+                "could not read which Tamma AI engine is on; listing the local tier's roles"
+            );
+            Tier::Local
+        }
+    }
 }
 
 #[cfg(test)]
@@ -167,13 +193,17 @@ mod tests {
                 }
             }
             if tier == Tier::Full {
-                for r in [
+                expected.extend(routing_role(
                     tamma_workflows::requirements::stages::ROUTING_ROLE,
-                    "implementer",
-                    "debugger",
-                    "planner",
+                ));
+                use tamma_workflows::devruns::{coding, debug, stages, Kind};
+                for (kind, ids) in [
+                    (Kind::Debug, &debug::STAGE_IDS[..]),
+                    (Kind::Coding, &coding::STAGE_IDS[..]),
                 ] {
-                    expected.extend(routing_role(r));
+                    for stage in ids {
+                        expected.extend(routing_role(stages::routing_role(kind, stage)));
+                    }
                 }
             }
             let shown: BTreeSet<CanonicalRole> = settings_roles(tier).into_iter().collect();
@@ -233,5 +263,38 @@ mod tests {
                 f.ai_turn_roles
             );
         }
+    }
+
+    /// Every debugging stage the flow's stage list names has its own AI turn, so the roles
+    /// read from the list are the roles its turns run as.
+    #[test]
+    fn the_dev_flows_stage_lists_name_stages_that_run_a_turn() {
+        use tamma_workflows::devruns::debug;
+        for stage in debug::STAGE_IDS {
+            assert!(debug::stage_prompt(stage).is_some(), "{stage}");
+        }
+        let flows = implemented_flows();
+        let debug_flow = flows.iter().find(|f| f.id == debug::WORKFLOW_ID).unwrap();
+        assert_eq!(
+            debug_flow.ai_turn_roles,
+            [CanonicalRole::Orchestrator, CanonicalRole::Developer]
+                .into_iter()
+                .collect()
+        );
+    }
+
+    /// Tamma AI off, or its state unreadable: the local tier (an error only warns).
+    #[test]
+    fn the_tier_is_local_when_tamma_ai_is_off_or_cannot_be_read() {
+        use tamma_brain_client::engine::Engine;
+        use tamma_brain_client::error::BrainClientError;
+        assert_eq!(tier_of(None), Tier::Local);
+        assert_eq!(tier_of(Some(Ok(None))), Tier::Local);
+        assert_eq!(tier_of(Some(Ok(Some(Engine::Lite)))), Tier::Lite);
+        assert_eq!(tier_of(Some(Ok(Some(Engine::Full)))), Tier::Full);
+        assert_eq!(
+            tier_of(Some(Err(BrainClientError::Local("unreadable".into())))),
+            Tier::Local
+        );
     }
 }

@@ -78,6 +78,15 @@ export interface RolesView {
   unusedProjectOrders: string[];
   /** Signed-in accounts recently appended as the last fallback of saved roles (newest last). */
   appended: { instanceId: string; account: string; workRoles: RoleId[]; revision: number }[];
+  /** Roles whose ranking the upgrade merged from several older steps' orders, each as saved, until they save. */
+  merged: MergedRanking[];
+}
+
+/** Several older steps' orders (`from`: the older step's name) that became one role's ranking. */
+export interface MergedRanking {
+  role: RoleId;
+  project: string | null;
+  orders: { from: string; entries: SettingsEntry[] }[];
 }
 
 const entry = (v: unknown): SettingsEntry | null => {
@@ -123,6 +132,15 @@ export function parseRolesView(raw: unknown): RolesView {
       if (typeof a["instance_id"] !== "string" || typeof a["revision"] !== "number") return [];
       const account = typeof a["account"] === "string" && a["account"] ? a["account"] : a["instance_id"];
       return [{ instanceId: a["instance_id"], account, workRoles: arr(a["work_roles"]).filter(isRole), revision: a["revision"] }];
+    }),
+    merged: arr(o["merged"]).flatMap((raw) => {
+      const m = obj(raw);
+      if (!isRole(m["role"])) return [];
+      const orders = arr(m["orders"]).flatMap((o) => {
+        const order = obj(o);
+        return typeof order["from"] === "string" ? [{ from: order["from"], entries: entries(order["entries"]) }] : [];
+      });
+      return orders.length > 1 ? [{ role: m["role"], project: typeof m["project"] === "string" ? m["project"] : null, orders }] : [];
     }),
   };
 }
@@ -289,9 +307,9 @@ export function changedRoles(
     const list = draft[row.id] ?? [];
     const sameList = list.length === row.entries.length && list.every((e, i) => entryKey(e) === entryKey(row.entries[i]!));
     const rulesChanged = !sameRules(row.rules, rules[row.id]);
-    // A role the upgrade set up (or any role while it notes a project's unused order) is
-    // pending until the person saves: saving keeps them and retires the note.
-    const noted = view.setupNotice.includes(row.id) || view.unusedProjectOrders.length > 0;
+    // A role the upgrade set up or merged (or any role while it notes a project's unused
+    // order) is pending until the person saves: saving keeps them and retires the note.
+    const noted = view.setupNotice.includes(row.id) || view.unusedProjectOrders.length > 0 || view.merged.some((m) => m.role === row.id);
     const pending = !row.saved || (noted && list.length > 0);
     if (!pending && sameList && !rulesChanged) return [];
     // A role with no ranking yet and nothing in its list has nothing to save. (A saved role

@@ -57,6 +57,10 @@ use crate::usage::{PlanLimit, ProbeApply, Unavailability, UsageSample, UsageStat
 /// 2: removing an account frees its id (version 1 kept a tombstone that blocked it forever).
 const STATE_VERSION: u32 = 2;
 
+/// Beside `state.json`: the file as a version from before the 15 canonical roles saved it,
+/// kept once when this version first moves its rankings, so that version can be restored.
+pub const PRE_CANONICAL_BACKUP: &str = "state.pre-roles-canonical.json";
+
 /// Where provider processes inherit their base environment from.
 #[derive(Debug, Clone)]
 pub enum AmbientEnv {
@@ -4635,8 +4639,12 @@ impl ProviderHub {
     ) -> Result<Self, HubError> {
         let layout = ProfileLayout::new(config.providers_dir.clone())?;
         let state_path = config.providers_dir.join("state.json");
+        // The file as an older version saved it, kept once before the roles move to the 15
+        // canonical roles (see below).
+        let mut older_bytes: Option<Vec<u8>> = None;
         let mut state: HubState = match std::fs::read(&state_path) {
             Ok(b) => {
+                older_bytes = Some(b.clone());
                 let mut saved: Value = serde_json::from_slice(&b)?;
                 // Checked before reading the rest: a newer version may have changed its shape.
                 if saved["version"]
@@ -4765,7 +4773,17 @@ impl ProviderHub {
             hub.retry_secret_deletes(&mut inner);
             let mut setup = migrated;
             // Once: rankings saved under older role names move to the canonical roles before
-            // anything reads them as roles.
+            // anything reads them as roles. The older version cannot read what this writes,
+            // so its file is kept first, once, for it to be restored.
+            if !inner.state.chains.roles_canonical {
+                if let Some(bytes) = &older_bytes {
+                    let backup = hub.state_path.with_file_name(PRE_CANONICAL_BACKUP);
+                    if !backup.exists() {
+                        crate::persist::write_bytes_atomic(&backup, bytes)?;
+                    }
+                }
+            }
+            drop(older_bytes);
             crate::roles::migrate_legacy_roles(&mut inner.state.chains);
             setup.extend(Self::set_up_roles(&mut inner.state.chains));
             // Once: what each saved role was already offered, so only accounts in no role yet
@@ -7750,6 +7768,13 @@ impl ProviderHub {
             "setup_unused_projects": chains.roles_setup_unused_projects,
             // Accounts recently appended as the last fallback of saved roles (the app says so once).
             "appended": chains.roles_appended,
+            // Older orders that became one role's ranking on upgrade, each as saved: the app
+            // shows them until the person saves their roles.
+            "merged": chains
+                .roles_merged
+                .iter()
+                .map(|m| json!({"role": m.scope.role, "project": m.scope.project, "orders": m.orders}))
+                .collect::<Vec<_>>(),
         })
     }
 
@@ -8089,6 +8114,7 @@ impl ProviderHub {
                     .collect();
                 config.roles_setup_notice.clear();
                 config.roles_setup_unused_projects.clear();
+                config.roles_merged.clear();
                 for ranking in &spec.roles {
                     let chosen = ranking.entries.iter().filter_map(|e| {
                         ProviderInstanceId::parse(&e.instance_id)
