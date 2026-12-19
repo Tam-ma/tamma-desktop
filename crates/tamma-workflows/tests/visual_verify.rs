@@ -3147,7 +3147,12 @@ struct SiteFixtureState {
     seen_in_visit: Vec<(u64, String)>,
     /// Visits whose request for the retry-delayed path completed (only set with a retry delay).
     delayed_done_in_visit: Vec<u64>,
+    /// Every request in arrival order, with the time it arrived.
+    arrivals: Vec<(String, std::time::Instant)>,
 }
+
+/// Requests in arrival order, with the time each arrived.
+type Arrivals = Vec<(String, std::time::Instant)>;
 
 /// Visit-tagged request history from [`run_headless_site_fixture_with_retry_delay`]:
 /// completed `(visit, path)` pairs in completion order, and the visits whose delayed request
@@ -3172,6 +3177,15 @@ fn run_headless_site_fixture(
     (vv, paths)
 }
 
+/// How the site fixture holds back its answer for one path.
+#[derive(Clone, Copy)]
+enum PathDelay {
+    /// Only once the path was already answered in an earlier visit (a workflow retry).
+    OnRetry(&'static str, Duration),
+    /// Every time the path is requested.
+    Always(&'static str, Duration),
+}
+
 fn run_headless_site_fixture_with_retry_delay(
     start_path: &'static str,
     pages: Vec<(&'static str, String)>,
@@ -3180,6 +3194,25 @@ fn run_headless_site_fixture_with_retry_delay(
     interactions: Option<serde_json::Value>,
     retry_path_delay: Option<(&'static str, Duration)>,
 ) -> (serde_json::Value, Vec<String>, VisitHistory) {
+    let (vv, paths, history, _) = run_headless_site_fixture_with_delay(
+        start_path,
+        pages,
+        issue_id,
+        ok_paths,
+        interactions,
+        retry_path_delay.map(|(path, delay)| PathDelay::OnRetry(path, delay)),
+    );
+    (vv, paths, history)
+}
+
+fn run_headless_site_fixture_with_delay(
+    start_path: &'static str,
+    pages: Vec<(&'static str, String)>,
+    issue_id: &str,
+    ok_paths: &'static [&'static str],
+    interactions: Option<serde_json::Value>,
+    path_delay: Option<PathDelay>,
+) -> (serde_json::Value, Vec<String>, VisitHistory, Arrivals) {
     let tiny_png: &'static [u8] = &[
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
         0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
@@ -3260,12 +3293,19 @@ fn run_headless_site_fixture_with_retry_delay(
                         let (req_visit, should_delay) = {
                             let (lock, cvar) = &*seen_conn;
                             let mut guard = lock.lock().unwrap();
+                            guard
+                                .arrivals
+                                .push((path.clone(), std::time::Instant::now()));
                             if is_html_page {
                                 guard.current_visit += 1;
                                 cvar.notify_all();
                             }
-                            let should_delay = retry_path_delay.and_then(|(dp, dur)| {
-                                (path == dp && guard.seen.iter().any(|p| p == dp)).then_some(dur)
+                            let should_delay = path_delay.and_then(|delay| match delay {
+                                PathDelay::OnRetry(dp, dur) => {
+                                    (path == dp && guard.seen.iter().any(|p| p == dp))
+                                        .then_some(dur)
+                                }
+                                PathDelay::Always(dp, dur) => (path == dp).then_some(dur),
                             });
                             (guard.current_visit, should_delay)
                         };
@@ -3349,7 +3389,7 @@ fn run_headless_site_fixture_with_retry_delay(
         state.seen_in_visit.clone(),
         state.delayed_done_in_visit.clone(),
     );
-    (vv, state.seen.clone(), history)
+    (vv, state.seen.clone(), history, state.arrivals.clone())
 }
 
 fn run_headless_custom_full(
@@ -3682,6 +3722,124 @@ fn headless_replace_state_before_transient_detached_and_late_icon_checks() {
         "late explicit /favicon.ico declaration after initial 404 must block: {vv_late}"
     );
     assert_eq!(vv_late["blocks_completion"], true, "{vv_late}");
+}
+
+/// The site fixture holds back its 404 for this declared icon longer than the backend's 1.5 s
+/// settle cap and well inside its wait for Chrome's first favicon request.
+const SLOW_ICON_404_DELAY: Duration = Duration::from_millis(2500);
+
+#[test]
+fn headless_declared_icon_404_answered_after_the_settle_cap_still_blocks() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    // Chrome fetches a page's icon only after `load`, and the request's answer can come later
+    // than the 80 ms quiet window or the 1.5 s cap that ends the settle wait. visual_verify must
+    // still wait for Chrome's favicon request to finish, so a broken icon's 404 is in the
+    // console it collects. The fixture answers the icon only after SLOW_ICON_404_DELAY.
+    let html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Slow Broken Icon</title><link rel=\"icon\" href=\"/slow-missing-icon.png\"><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Slow Broken Icon</h1><p>Its icon 404 arrives after the settle cap.</p></body></html>".to_owned();
+    let (vv, paths, _, _) = run_headless_site_fixture_with_delay(
+        "/",
+        vec![("/", html)],
+        "UI-SLOW-BROKEN-ICON",
+        &[],
+        None,
+        Some(PathDelay::Always(
+            "/slow-missing-icon.png",
+            SLOW_ICON_404_DELAY,
+        )),
+    );
+    assert!(
+        paths.iter().any(|p| p == "/slow-missing-icon.png"),
+        "Chrome should request the declared icon; seen={paths:?}, vv={vv}"
+    );
+    assert_eq!(
+        vv["passed"], false,
+        "a declared icon's 404 answered after the settle cap must still block: {vv}"
+    );
+    assert_eq!(vv["blocks_completion"], true, "{vv}");
+    assert!(
+        vv["findings"].as_array().unwrap().iter().any(|f| {
+            f["severity"] == "blocking"
+                && f["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("/slow-missing-icon.png")
+        }),
+        "blocking finding must name the slow icon's 404: {vv}"
+    );
+}
+
+/// Chrome sends no favicon request for later documents of an origin whose icon it already
+/// fetched, so a step that waits for one takes at least the backend's 5 s favicon cap. Each
+/// step below also screenshots, audits and reads the console; this limit leaves room for that
+/// on a slow runner and still fails a step that waited out the cap.
+const SAME_ORIGIN_STEP_LIMIT: Duration = Duration::from_millis(4000);
+
+#[test]
+fn headless_same_origin_navigation_and_click_do_not_wait_for_a_remembered_icon() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    let page = |title: &str, body: &str| {
+        format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{title}</title><style>body{{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}}a{{color:#0044cc}}</style></head><body><h1>{title}</h1>{body}</body></html>")
+    };
+    let (vv, paths, _, arrivals) = run_headless_site_fixture_with_delay(
+        "/",
+        vec![
+            (
+                "/",
+                page("Page 1 Loaded", "<p>First document of the origin.</p>"),
+            ),
+            (
+                "/page2",
+                page("Page 2 Loaded", "<a href=\"/page3\">Go Page 3</a>"),
+            ),
+            (
+                "/page3",
+                page("Page 3 Loaded", "<p>Reached by a click.</p>"),
+            ),
+            ("/page4", page("Page 4 Loaded", "<p>Last step.</p>")),
+        ],
+        "UI-SAME-ORIGIN-NO-ICON-WAIT",
+        &[],
+        Some(json!([
+            { "kind": "navigate", "target": "/page2", "expect_text": "Page 2 Loaded", "label": "nav-page2" },
+            { "kind": "click", "target": "Go Page 3", "expect_text": "Page 3 Loaded", "label": "clicked-page3" },
+            { "kind": "navigate", "target": "/page4", "expect_text": "Page 4 Loaded", "label": "nav-page4" }
+        ])),
+        None,
+    );
+    assert!(
+        paths.iter().any(|p| p == "/favicon.ico") && paths.iter().any(|p| p == "/page4"),
+        "the run must probe /favicon.ico on page 1 and reach /page4; seen={paths:?}, vv={vv}"
+    );
+    // The automatic probe's 404 on page 1 is expected and suppressed.
+    assert_eq!(vv["passed"], true, "{vv}");
+    assert_eq!(vv["checks"]["interactions"]["executed_count"], 3, "{vv}");
+
+    // Each step of the last attempt, timed by the server: from one page's request to the next.
+    // The step from /page2 to /page3 holds the navigation to /page2; the one from /page3 to
+    // /page4 holds the click to /page3.
+    let last = |path: &str| {
+        arrivals
+            .iter()
+            .rposition(|(p, _)| p == path)
+            .unwrap_or_else(|| panic!("no request for {path}: {arrivals:?}"))
+    };
+    let (page2, page3, page4) = (last("/page2"), last("/page3"), last("/page4"));
+    assert!(page2 < page3 && page3 < page4, "{arrivals:?}");
+    let navigate_step = arrivals[page3].1 - arrivals[page2].1;
+    let click_step = arrivals[page4].1 - arrivals[page3].1;
+    eprintln!("same-origin steps: navigate {navigate_step:?}, click {click_step:?}");
+    assert!(
+        navigate_step < SAME_ORIGIN_STEP_LIMIT,
+        "navigating to a second document of the origin took {navigate_step:?}"
+    );
+    assert!(
+        click_step < SAME_ORIGIN_STEP_LIMIT,
+        "clicking through to a third document of the origin took {click_step:?}"
+    );
 }
 
 #[test]
