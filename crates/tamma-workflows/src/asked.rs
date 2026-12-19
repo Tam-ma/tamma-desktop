@@ -294,7 +294,7 @@ impl Ledger {
             long
         } else {
             format!(
-                "\nExact strings the person gave: write, show and test each one character for character (the same spaces, quotes and symbols; no non-breaking or other spaces in place of ordinary ones). A test that normalises, trims or loosely matches one of them, or of the strings the acceptance criteria give, hides a difference: reviewing a change, report such a test as a finding. Before merging, Tamma changes each of these strings where the code writes it (its first character, its last character, and one inner space or symbol), one change at a time, and runs the tests: every change must make a test fail. So each one needs a test that checks the program's output against it, written as the expected value, not only fed in as the test's input.\n{}",
+                "\nExact strings the person gave: write, show and test each one character for character (the same spaces, quotes and symbols; no non-breaking or other spaces in place of ordinary ones). A test that normalises, trims or loosely matches one of them, or of the strings the acceptance criteria give, hides a difference: reviewing a change, report such a test as a finding. Before merging, Tamma changes each of these strings where the code writes it (its first character, its last character, and one inner space or symbol), one change at a time, and runs the tests: every change must make a test fail. So each one needs a test that checks the program's output against it, written as the expected value, not only fed in as the test's input. That test, and the setup it shares with its file, must not hold the string as input or data too (a test that moves, copies or sorts a value starts with the destination empty or different, not already holding the expected string): with the string already in the input, changing it in the code proves nothing, and the run stops to ask the person.\n{}",
                 crate::inputs::fenced("tamma-exact-strings", &exact.join("\n"), 8 * 1024)
             ) + &long
         };
@@ -3728,6 +3728,12 @@ mod tests {
             "{brief}"
         );
         assert!(brief.contains("written as the expected value"), "{brief}");
+        // gridcalc fix6: a sort test that already held `=B2*C2` in its destination row
+        // proved nothing, and the run stopped to ask the person before a repair.
+        assert!(
+            brief.contains("must not hold the string as input or data too"),
+            "{brief}"
+        );
     }
 
     /// A quote the person wrapped onto the next line is one string, read as one line: a
