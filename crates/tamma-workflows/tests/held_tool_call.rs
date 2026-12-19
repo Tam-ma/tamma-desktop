@@ -368,6 +368,106 @@ fn held_tool_call_rules_decision_p99_is_under_100ms() {
     }
 }
 
+/// A held call the rules settle automatically under the 100 ms deadline waits for the disk
+/// ONCE. Under `PRAGMA synchronous = FULL` every durable commit is an fsync (`FlushFileBuffers`
+/// on Windows, tens of milliseconds on CI), and a second one, for the non-terminal
+/// `'provisional'` marker, pushed Windows decisions past the 100 ms deadline. Decisions that
+/// refuse stay durable (decided again durably after the not-durable attempt rolls back, with
+/// no audit row left behind), and the writer connection is back at FULL afterwards.
+#[test]
+fn held_tool_call_automated_deadline_decision_commits_durably_once() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let row = start_running_workflow(&h, &wf);
+    // Counted, not timed: a generous deadline keeps this deterministic on any machine.
+    let generous = std::time::Duration::from_secs(30);
+
+    // 1) Automated (`tool:file_write` at 25 <= dial 75): one durable commit, durable `proceed`.
+    let key = "durable-once-auto".to_owned();
+    let before = wf.durable_commits_for_tests();
+    let started = Instant::now();
+    let res = wf
+        .authorize_held_tool_call(
+            Some(&row),
+            &HeldToolCall {
+                step: "plan",
+                tool_call: "Edit",
+                action_key: "tool:file_write",
+                level: None,
+                hard_refusal: None,
+                role_denied: None,
+                title: "Edit file?",
+                card: None,
+                started_at: Some(started),
+                deadline: Some(started + generous),
+                decision_key: Some(&key),
+            },
+            || false,
+        )
+        .unwrap();
+    assert!(matches!(res, HeldToolDecision::Allow { .. }), "{res:?}");
+    assert_eq!(
+        wf.durable_commits_for_tests() - before,
+        1,
+        "an automated deadline-bounded decision must fsync exactly once"
+    );
+    assert_eq!(
+        wf.writer_synchronous_for_tests(),
+        2,
+        "writer must be back at FULL"
+    );
+    assert!(matches!(
+        wf.lookup_held_tool_decision(&key).unwrap(),
+        Some(HeldToolDecision::Allow { .. })
+    ));
+
+    // 2) Level above the dial with no inbox: the not-durable attempt rolls back and the
+    //    denial is committed durably, once, with exactly one (escalate) audit row.
+    let key = "durable-once-refuse".to_owned();
+    let before = wf.durable_commits_for_tests();
+    let started = Instant::now();
+    let res = wf
+        .authorize_held_tool_call(
+            None,
+            &HeldToolCall {
+                step: "plan",
+                tool_call: "Bash",
+                action_key: "shell.run.local",
+                level: Some(85),
+                hard_refusal: None,
+                role_denied: None,
+                title: "Run this project command?",
+                card: None,
+                started_at: Some(started),
+                deadline: Some(started + generous),
+                decision_key: Some(&key),
+            },
+            || false,
+        )
+        .unwrap();
+    assert!(matches!(res, HeldToolDecision::Deny { .. }), "{res:?}");
+    assert_eq!(wf.durable_commits_for_tests() - before, 1);
+    assert_eq!(
+        wf.writer_synchronous_for_tests(),
+        2,
+        "writer must be back at FULL"
+    );
+    assert!(matches!(
+        wf.lookup_held_tool_decision(&key).unwrap(),
+        Some(HeldToolDecision::Deny { .. })
+    ));
+    wf.flush();
+    let audits: Vec<_> = h
+        .events_of(DECISION_MADE_EVENT)
+        .into_iter()
+        .filter(|e| e["outsideAllowlist"] == true && e["actionKey"] == "shell.run.local")
+        .collect();
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    assert_eq!(audits[0]["outcome"], "escalate");
+}
+
 struct EscalatingHeldHandler {
     wf: Arc<tamma_workflows::service::Workflows>,
     row: WorkflowRow,
@@ -524,7 +624,7 @@ fn held_tool_call_timeout_cancels_worker_and_closes_bookmark_preventing_late_acc
 
 #[test]
 fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
-    use std::sync::Barrier;
+    use std::sync::mpsc;
 
     // Part 1: Deterministic barrier test proving the exact race window is closed:
     // the person accepts the task, AND the caller claims timeout BEFORE the worker's single
@@ -536,14 +636,16 @@ fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
             .unwrap();
         let row = start_running_workflow(&h, &wf);
         let gate = Arc::new(tamma_providers::driver::ApprovalGate::new());
-        let entered_commit = Arc::new(Barrier::new(2));
-        let proceed_commit = Arc::new(Barrier::new(2));
+        // Bounded rendezvous (not `Barrier`): a worker that errors or returns before its commit
+        // claim fails this test with its own message instead of hanging it until the runner's
+        // timeout.
+        let rendezvous = std::time::Duration::from_secs(30);
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
 
         let wf_worker = Arc::clone(&wf);
         let row_worker = row.clone();
         let gate_worker = Arc::clone(&gate);
-        let entered_w = Arc::clone(&entered_commit);
-        let proceed_w = Arc::clone(&proceed_commit);
         let worker = std::thread::spawn(move || {
             let call = HeldToolCall {
                 step: "plan",
@@ -566,8 +668,8 @@ fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
                     || {
                         // Signal main thread right inside the commit transaction, wait for main
                         // thread to claim timeout, then try to claim worker commit.
-                        entered_w.wait();
-                        proceed_w.wait();
+                        let _ = entered_tx.send(());
+                        let _ = proceed_rx.recv_timeout(rendezvous);
                         gate_worker.try_claim_worker()
                     },
                 )
@@ -594,10 +696,17 @@ fn held_tool_call_concurrent_accept_vs_timeout_never_disagrees() {
         respond(&wf, &task, "accept", json!({}));
 
         // Worker has now read the accepted bookmark and entered its commit transaction.
-        entered_commit.wait();
+        if entered_rx.recv_timeout(rendezvous).is_err() {
+            let state = if worker.is_finished() {
+                format!("worker ended first: {:?}", worker.join())
+            } else {
+                "worker still running".to_owned()
+            };
+            panic!("worker never reached its commit claim within {rendezvous:?}: {state}");
+        }
         // Caller wins timeout right before `try_claim_worker`.
         assert!(gate.try_claim_timeout());
-        proceed_commit.wait();
+        proceed_tx.send(()).unwrap();
 
         let worker_decision = worker.join().unwrap();
         assert!(

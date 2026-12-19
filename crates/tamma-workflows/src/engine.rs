@@ -7582,11 +7582,20 @@ impl Workflows {
         enum RulesRollback {
             DeadlineExpired,
             CancelledOrTimedOut(u64),
+            /// A not-durable attempt reached an outcome other than the `'provisional'` marker:
+            /// it was rolled back so it can be decided again in a durable transaction.
+            NeedsDurable,
         }
 
-        let run_rules_tx =
-            |forced_deadline_exceeded: bool| -> Result<TxOutcome<RulesStep, RulesRollback>> {
-                self.tx_commit_or_rollback_deferred_flush(|tx| {
+        // `durable == false` runs the rules transaction without an fsync on commit, and keeps
+        // its commit ONLY when it writes nothing but the `'provisional'` marker (which recovery
+        // already reads as "no decision", so losing it to an OS crash is harmless). Any other
+        // outcome (refuse, escalate, a run no longer active) rolls back as `NeedsDurable`.
+        let run_rules_tx = |forced_deadline_exceeded: bool,
+                            durable: bool|
+         -> Result<TxOutcome<RulesStep, RulesRollback>> {
+            let body =
+                |tx: &rusqlite::Transaction<'_>| -> Result<TxOutcome<RulesStep, RulesRollback>> {
                     if cancelled() {
                         return Ok(TxOutcome::Rollback(RulesRollback::CancelledOrTimedOut(
                             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -7686,7 +7695,8 @@ impl Workflows {
 
                     // Phase 1 for deadline-bounded automated rules decisions: commit a
                     // `'provisional'` row ONLY (never `'proceed'` and never claiming
-                    // `ApprovalGate` yet). After `tx.commit()` returns, the outer code measures
+                    // `ApprovalGate` yet), without an fsync (`durable == false`: recovery reads
+                    // `'provisional'` as no decision, so the marker need not survive an OS crash). After `tx.commit()` returns, the outer code measures
                     // real post-commit elapsed time and either finalizes `'proceed'` (<= 100 ms)
                     // or marks `'expired'` and escalates/denies.
                     if call.hard_refusal.is_none()
@@ -8016,8 +8026,20 @@ impl Workflows {
                             }
                         }
                     }
+                };
+            if durable {
+                return self.tx_commit_or_rollback_deferred_flush(body);
+            }
+            self.tx_commit_or_rollback_not_durable(|tx| {
+                Ok(match body(tx)? {
+                    TxOutcome::Commit(step @ RulesStep::ProvisionalAuto(_)) => {
+                        TxOutcome::Commit(step)
+                    }
+                    TxOutcome::Commit(_) => TxOutcome::Rollback(RulesRollback::NeedsDurable),
+                    TxOutcome::Rollback(r) => TxOutcome::Rollback(r),
                 })
-            };
+            })
+        };
 
         let mark_expired_best_effort = |reason: &str, decision_ms: u64, deadline_exceeded: bool| {
             let _ = self.tx_commit_or_rollback_deferred_flush(|tx| {
@@ -8044,8 +8066,16 @@ impl Workflows {
                     decision_ms: ms,
                 });
             }
-            match run_rules_tx(true)? {
+            match run_rules_tx(true, true)? {
                 TxOutcome::Commit(step) => Ok(step),
+                // Only a not-durable attempt rolls back as `NeedsDurable`; this one is durable.
+                TxOutcome::Rollback(RulesRollback::NeedsDurable) => {
+                    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    Ok(RulesStep::Deny {
+                        reason: "Orchestrator denied call after rules deadline expired.".to_owned(),
+                        decision_ms: ms,
+                    })
+                }
                 TxOutcome::Rollback(RulesRollback::CancelledOrTimedOut(decision_ms)) => {
                     mark_expired_best_effort(
                         "approval timed out or step cancelled",
@@ -8072,7 +8102,18 @@ impl Workflows {
             }
         };
 
-        let step_result = match run_rules_tx(false)? {
+        // A call the rules may settle automatically under the 100 ms deadline first tries a
+        // not-durable transaction: its `'provisional'` marker needs no fsync, and the one
+        // durable commit is the `'proceed'` finalization below. Under `synchronous = FULL` each
+        // fsync is a `FlushFileBuffers` on Windows, which alone could push the decision past
+        // the deadline. Anything else the rules decide is redone durably.
+        let may_settle_automatically =
+            call.deadline.is_some() && call.hard_refusal.is_none() && call.role_denied.is_none();
+        let first = match run_rules_tx(false, !may_settle_automatically)? {
+            TxOutcome::Rollback(RulesRollback::NeedsDurable) => run_rules_tx(false, true)?,
+            other => other,
+        };
+        let step_result = match first {
             TxOutcome::Commit(RulesStep::ProvisionalAuto(audit)) => {
                 // Phase 1 (`provisional`) has committed. Re-check cancellation and the 100 ms
                 // deadline AFTER `tx.commit()`! If the commit itself pushed past the deadline,
@@ -8161,9 +8202,9 @@ impl Workflows {
                                 RulesStep::Allow(final_ms)
                             }
                         }
-                        TxOutcome::Rollback(RulesRollback::DeadlineExpired) => {
-                            run_escalation_fallback()?
-                        }
+                        TxOutcome::Rollback(
+                            RulesRollback::DeadlineExpired | RulesRollback::NeedsDurable,
+                        ) => run_escalation_fallback()?,
                         TxOutcome::Rollback(RulesRollback::CancelledOrTimedOut(decision_ms)) => {
                             mark_expired_best_effort(
                                 "approval timed out or step cancelled",
@@ -8179,7 +8220,10 @@ impl Workflows {
                 }
             }
             TxOutcome::Commit(step) => step,
-            TxOutcome::Rollback(RulesRollback::DeadlineExpired) => run_escalation_fallback()?,
+            // The durable retry above never asks for another one; fail closed if it did.
+            TxOutcome::Rollback(RulesRollback::DeadlineExpired | RulesRollback::NeedsDurable) => {
+                run_escalation_fallback()?
+            }
             TxOutcome::Rollback(RulesRollback::CancelledOrTimedOut(decision_ms)) => {
                 RulesStep::Deny {
                     reason: "approval timed out or step cancelled".to_owned(),
