@@ -9,3 +9,11 @@ clamped), a `fire` without a `client_request_id` or with `pull_facts` on the wro
 and closed fact structs with an unknown or missing field.
 
 Edit these files in one place and copy them to the other two repositories unchanged.
+
+Two known differences, both read the same on every side:
+
+- A receipt's empty `documents` list: the gateway and Elsa always write it, Desktop leaves it
+  out. Parity tests treat `"documents": []` as absent.
+- Some bodies exist only on the gateway's public API (`start_run_*`, `next_step_response_v3`,
+  `cancel_run_request_v3`, `intervene_response`: the public decision carries the gateway's
+  `step_seq`). Elsa sees their internal forms, so its parity test skips them by name.
