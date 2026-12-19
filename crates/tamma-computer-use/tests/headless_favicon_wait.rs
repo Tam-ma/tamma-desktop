@@ -22,8 +22,9 @@ use tamma_computer_use::browser::{
 };
 
 /// The backend's longest favicon wait is 5 s. A step that waited for an icon request that never
-/// comes takes at least that long; one that did not wait takes a fraction of it.
-const STEP_LIMIT: Duration = Duration::from_secs(2);
+/// comes takes at least that long. One that did not wait can still take two 1.5 s settles when a
+/// click loads a new document, plus `load`.
+const STEP_LIMIT: Duration = Duration::from_millis(4000);
 
 const PNG_1X1: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
@@ -39,6 +40,8 @@ struct Route {
     content_type: &'static str,
     body: Vec<u8>,
     delay: Duration,
+    /// A `Location` header, for redirects.
+    location: Option<&'static str>,
 }
 
 fn page(path: &'static str, head: &str, body: &str) -> Route {
@@ -51,6 +54,7 @@ fn page(path: &'static str, head: &str, body: &str) -> Route {
         )
         .into_bytes(),
         delay: Duration::ZERO,
+        location: None,
     }
 }
 
@@ -61,6 +65,7 @@ fn icon(path: &'static str) -> Route {
         content_type: "image/png",
         body: PNG_1X1.to_vec(),
         delay: Duration::ZERO,
+        location: None,
     }
 }
 
@@ -137,18 +142,29 @@ fn serve(mut stream: TcpStream, routes: &[Route], answered: &Mutex<Vec<String>>)
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or("/")
         .to_owned();
-    let (status, content_type, body, delay) = match routes.iter().find(|r| r.path == path) {
-        Some(r) => (r.status, r.content_type, r.body.as_slice(), r.delay),
+    let (status, content_type, body, delay, location) = match routes.iter().find(|r| r.path == path)
+    {
+        Some(r) => (
+            r.status,
+            r.content_type,
+            r.body.as_slice(),
+            r.delay,
+            r.location,
+        ),
         None => (
             "404 Not Found",
             "text/plain",
             b"not found".as_slice(),
             Duration::ZERO,
+            None,
         ),
     };
     std::thread::sleep(delay);
+    let location = location
+        .map(|to| format!("Location: {to}\r\n"))
+        .unwrap_or_default();
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{location}Connection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes());
@@ -288,6 +304,7 @@ fn a_click_navigation_that_commits_after_the_settle_still_waits_for_its_icon() {
         content_type: "text/plain",
         body: b"not found".to_vec(),
         delay: Duration::from_millis(1500),
+        location: None,
     };
     let slow_script = Route {
         path: "/slow.js",
@@ -295,6 +312,7 @@ fn a_click_navigation_that_commits_after_the_settle_still_waits_for_its_icon() {
         content_type: "text/javascript",
         body: b"window.slowScriptRan = true;".to_vec(),
         delay: Duration::from_millis(1000),
+        location: None,
     };
     let site = Site::start(vec![
         page("/", "", "<h1>Start</h1><a href=\"/slow\">Go slow</a>"),
@@ -319,6 +337,151 @@ fn a_click_navigation_that_commits_after_the_settle_still_waits_for_its_icon() {
         icon_logged,
         "the click must wait for the new document's icon 404: {:?}",
         backend.network(&tab).unwrap()
+    );
+    backend.close_tab(&tab);
+}
+
+/// Longer than the 1.5 s settle cap, so only the favicon wait can see these icons' 404s.
+const LATE_ICON_DELAY: Duration = Duration::from_millis(2500);
+
+fn not_found_after(path: &'static str, delay: Duration) -> Route {
+    Route {
+        path,
+        status: "404 Not Found",
+        content_type: "text/plain",
+        body: b"not found".to_vec(),
+        delay,
+        location: None,
+    }
+}
+
+fn icon_404_logged(backend: &HeadlessChromiumBackend, tab: &str, path: &str) -> bool {
+    backend
+        .network(tab)
+        .unwrap()
+        .iter()
+        .any(|n| n.url.ends_with(path) && n.status == 404)
+}
+
+#[test]
+fn documents_whose_only_icon_is_a_data_url_do_not_wait_for_an_icon_request() {
+    let Some((backend, tab, _dir)) = browser() else {
+        return;
+    };
+    // Chrome reads a `data:` icon without a network request, and does not probe
+    // `/favicon.ico` while an icon is declared.
+    let data_icon = "<link rel=\"icon\" href=\"data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%2F%3E\">";
+    let site = Site::start(vec![
+        page("/one", data_icon, "<h1>One</h1>"),
+        page("/two", data_icon, "<h1>Two</h1>"),
+    ]);
+    for path in ["/one", "/two"] {
+        let (res, step) = timed(|| backend.navigate(&tab, &site.url(path)));
+        res.unwrap();
+        assert!(
+            step < STEP_LIMIT,
+            "navigating to {path}, whose only icon is a data: URL, took {step:?}"
+        );
+    }
+    assert_eq!(site.answered("/favicon.ico"), 0);
+    backend.close_tab(&tab);
+}
+
+#[test]
+fn a_redirected_favicon_is_remembered_under_the_url_chrome_requested() {
+    let Some((backend, tab, _dir)) = browser() else {
+        return;
+    };
+    let site = Site::start(vec![
+        page("/", "", "<h1>One</h1>"),
+        page("/page2", "", "<h1>Two</h1>"),
+        Route {
+            path: "/favicon.ico",
+            status: "301 Moved Permanently",
+            content_type: "text/plain",
+            body: Vec::new(),
+            delay: Duration::ZERO,
+            location: Some("/real.png"),
+        },
+        icon("/real.png"),
+    ]);
+    backend.navigate(&tab, &site.url("/")).unwrap();
+    assert_eq!(
+        site.answered("/real.png"),
+        1,
+        "the probe must follow the redirect"
+    );
+    let (res, step) = timed(|| backend.navigate(&tab, &site.url("/page2")));
+    res.unwrap();
+    assert!(
+        step < STEP_LIMIT,
+        "a second document after a redirected /favicon.ico probe took {step:?}"
+    );
+    backend.close_tab(&tab);
+}
+
+#[test]
+fn an_icon_a_later_document_adds_in_its_load_handler_is_waited_for() {
+    let Some((backend, tab, _dir)) = browser() else {
+        return;
+    };
+    let site = Site::start(vec![
+        page("/", "", "<h1>One</h1>"),
+        page(
+            "/late",
+            "<script>addEventListener('load', () => { const l = document.createElement('link'); l.rel = 'icon'; l.href = '/late-icon.png'; document.head.append(l); });</script>",
+            "<h1>Late icon</h1>",
+        ),
+        not_found_after("/late-icon.png", LATE_ICON_DELAY),
+        page(
+            "/late-task",
+            "<script>addEventListener('load', () => setTimeout(() => { const l = document.createElement('link'); l.rel = 'icon'; l.href = '/late-task-icon.png'; document.head.append(l); }, 0));</script>",
+            "<h1>Late icon from a task</h1>",
+        ),
+        not_found_after("/late-task-icon.png", LATE_ICON_DELAY),
+    ]);
+    // The first document's probe is fetched, so the origin's /favicon.ico is remembered.
+    backend.navigate(&tab, &site.url("/")).unwrap();
+    backend.navigate(&tab, &site.url("/late")).unwrap();
+    assert!(
+        icon_404_logged(&backend, &tab, "/late-icon.png"),
+        "navigate must wait for the icon the load handler declared: {:?}",
+        backend.network(&tab).unwrap()
+    );
+    // The same, when the load handler declares the icon from a task it queues.
+    backend.navigate(&tab, &site.url("/late-task")).unwrap();
+    assert!(
+        icon_404_logged(&backend, &tab, "/late-task-icon.png"),
+        "navigate must wait for the icon the load handler's task declared: {:?}",
+        backend.network(&tab).unwrap()
+    );
+    backend.close_tab(&tab);
+}
+
+#[test]
+fn a_page_that_never_finishes_loading_does_not_stall_later_clicks() {
+    let Some((backend, tab, _dir)) = browser() else {
+        return;
+    };
+    let site = Site::start(vec![
+        page("/", "", "<h1>Start</h1><a href=\"/hung\">Go hung</a>"),
+        // The image never arrives, so the document never stops loading.
+        page(
+            "/hung",
+            "",
+            "<h1>Hung</h1><img src=\"/hang.png\" alt=\"\"><button onclick=\"void 0\">Do nothing</button>",
+        ),
+        not_found_after("/hang.png", Duration::from_secs(120)),
+    ]);
+    backend.navigate(&tab, &site.url("/")).unwrap();
+    click_link(&backend, &tab, "Go hung");
+    assert_eq!(pathname(&backend, &tab), "/hung");
+    // A click that navigates nowhere: the settle runs into its 1.5 s cap (the image is still in
+    // flight), but nothing may wait for a commit that is not coming.
+    let step = click_link(&backend, &tab, "Do nothing");
+    assert!(
+        step < Duration::from_secs(8),
+        "a click on a page that is still loading took {step:?}"
     );
     backend.close_tab(&tab);
 }
