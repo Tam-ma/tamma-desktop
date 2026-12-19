@@ -3102,10 +3102,31 @@ const SAME_TURN_ICON_SPIN_JS: &str =
 ///   `hold_until`. It then fetches `hold_until` once more after the scenario. That request
 ///   returns at once when the path was already answered, so the page is not quiet in the turn
 ///   where the scenario changes its icons.
+///
+/// Neither wait is unbounded: the backend's 1.5 s settle cap still bounds the whole chain. On a
+/// slow enough runner the `wait_for` fetch can return after that cap, so the check runs before
+/// the scenario has. A test that expects no findings would then pass without testing anything,
+/// so the script ends the scenario with a request for [`SCENARIO_DONE_PATH`], and such tests call
+/// [`assert_scenario_ran`].
 fn icon_scenario_script(wait_for: &str, scenario_js: &str, hold_until: &str) -> String {
     format!(
-        "<script>window.addEventListener('load', () => {{ fetch('/__wait_path?p={hold_until}'); fetch('/__wait_path?p={wait_for}').then(() => {{ {scenario_js} fetch('/__wait_path?p={hold_until}'); }}); }});</script>"
+        "<script>window.addEventListener('load', () => {{ fetch('/__wait_path?p={hold_until}'); fetch('/__wait_path?p={wait_for}').then(() => {{ {scenario_js} fetch('{SCENARIO_DONE_PATH}'); fetch('/__wait_path?p={hold_until}'); }}); }});</script>"
     )
+}
+
+/// The marker [`icon_scenario_script`] requests once its scenario has run. The site fixture
+/// answers it with `204 No Content` and records it like any other path.
+const SCENARIO_DONE_PATH: &str = "/__scenario_done";
+
+/// Fails unless the page's scenario ran: the site fixture must have seen [`SCENARIO_DONE_PATH`].
+/// Without it a "no findings" result proves nothing, because the check ran before the scenario.
+fn assert_scenario_ran(paths: &[String], case: &str, vv: &serde_json::Value) {
+    assert!(
+        paths.iter().any(|p| p == SCENARIO_DONE_PATH),
+        "{case}: the page's scenario never ran (the server never saw {SCENARIO_DONE_PATH}), so \
+         visual_verify checked the page before the scenario and its result proves nothing; \
+         seen={paths:?}, vv={vv}"
+    );
 }
 
 /// Inserts `script` just before the page's `</body>`.
@@ -3254,6 +3275,8 @@ fn run_headless_site_fixture_with_retry_delay(
                         let (status, ct, body): (&str, &str, &[u8]) =
                             if let Some((_, b)) = pages_conn.iter().find(|(p, _)| *p == path) {
                                 ("200 OK", "text/html; charset=utf-8", b.as_slice())
+                            } else if path == SCENARIO_DONE_PATH {
+                                ("204 No Content", "text/plain; charset=utf-8", b"")
                             } else if ok_paths.contains(&path.as_str()) {
                                 ("200 OK", "image/png", tiny_png)
                             } else {
@@ -3432,6 +3455,7 @@ fn headless_same_turn_rel_and_href_mutation_blocks_and_base_change_before_link_p
         paths_data.iter().any(|p| p == "/favicon.ico"),
         "Chrome should auto-probe /favicon.ico before data: icon injection; seen={paths_data:?}, vv={vv_data}"
     );
+    assert_scenario_ran(&paths_data, "large_data", &vv_data);
     assert_eq!(
         vv_data["passed"], true,
         "large valid inline data: icon must not overflow observer cap: {vv_data}"
@@ -3529,6 +3553,7 @@ fn headless_detached_container_and_cloned_head_icon_checks() {
         paths_detached.iter().any(|p| p == "/favicon.ico"),
         "Chrome should auto-probe /favicon.ico; seen={paths_detached:?}, vv={vv_detached}"
     );
+    assert_scenario_ran(&paths_detached, "detached_append", &vv_detached);
     assert_eq!(
         vv_detached["passed"], true,
         "appending icon to an already-removed container must not false-positive on automatic /favicon.ico 404: {vv_detached}"
@@ -3606,6 +3631,7 @@ fn headless_replace_state_before_transient_detached_and_late_icon_checks() {
         paths_trans.iter().any(|p| p == "/favicon.ico"),
         "Chrome should auto-probe /favicon.ico; seen={paths_trans:?}, vv={vv_trans}"
     );
+    assert_scenario_ran(&paths_trans, "transient_detached", &vv_trans);
     assert_eq!(
         vv_trans["passed"], true,
         "transient detached-subtree icon append/remove must not false-positive on automatic /favicon.ico 404: {vv_trans}"
@@ -3628,6 +3654,7 @@ fn headless_replace_state_before_transient_detached_and_late_icon_checks() {
         paths_non_icon.iter().any(|p| p == "/favicon.ico"),
         "Chrome should auto-probe /favicon.ico; seen={paths_non_icon:?}, vv={vv_non_icon}"
     );
+    assert_scenario_ran(&paths_non_icon, "non_icon_reorder", &vv_non_icon);
     assert_eq!(
         vv_non_icon["passed"], true,
         "removing non-icon rel=alternate during base reorder must not false-positive on automatic /favicon.ico 404: {vv_non_icon}"
@@ -3638,10 +3665,10 @@ fn headless_replace_state_before_transient_detached_and_late_icon_checks() {
         "expected zero findings for non-icon base reorder: {vv_non_icon}"
     );
 
-    // Case 11: Late explicit `<link rel="icon" href="/favicon.ico">` appended 150 ms after load
-    // (after Chrome's initial `/favicon.ico` 404, with no retry by Chrome) MUST still block.
+    // Case 11: Late explicit `<link rel="icon" href="/favicon.ico">` appended once the server has
+    // answered Chrome's automatic `/favicon.ico` probe (after Chrome's initial `/favicon.ico` 404, with no retry by Chrome) MUST still block.
     let late_explicit_html = with_script(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Late Explicit Icon</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Late Explicit Icon</h1><p>Appends explicit /favicon.ico 150 ms after load.</p></body></html>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Late Explicit Icon</title><style>body{margin:0;padding:24px;background:#fff;color:#111;font-family:sans-serif}</style></head><body><h1>Late Explicit Icon</h1><p>Appends explicit /favicon.ico after the automatic probe.</p></body></html>",
         &icon_scenario_script("/favicon.ico", "const el = document.createElement('link'); el.rel = 'icon'; el.href = '/favicon.ico'; document.head.append(el);", "/favicon.ico"),
     );
     let (vv_late, paths_late) =
@@ -3766,6 +3793,7 @@ fn headless_navigate_listener_and_click_icon_checks() {
             paths_nav_l.iter().any(|p| p == "/favicon.ico"),
             "Chrome should auto-probe /favicon.ico ({method}); seen={paths_nav_l:?}, vv={vv_nav_l}"
         );
+        assert_scenario_ran(&paths_nav_l, &format!("nav_listener ({method})"), &vv_nav_l);
         assert_eq!(
             vv_nav_l["passed"], true,
             "icon mutated inside navigate listener ({method}) from /app/ to / must resolve only against /app/: {vv_nav_l}"

@@ -595,6 +595,7 @@ mod tests {
             account: named(id),
             enabled: true,
             issue,
+            code: None,
             resets_at_ms: issue.map(|_| 1_000),
             fallback: issue.map(|_| named("claude-msd")),
         }

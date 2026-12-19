@@ -117,9 +117,16 @@ impl ProviderNotice {
                     },
                     Some(HealthIssue::SignIn) => format!("{name} needs sign-in"),
                     Some(HealthIssue::Unreachable) => format!("{name} isn't responding"),
-                    Some(HealthIssue::CannotRun) => {
-                        format!("{name} can't run with the installed tool")
-                    }
+                    Some(HealthIssue::CannotRun) => match h.code.as_deref() {
+                        // Its own tool refused the turn for the account's billing.
+                        Some("billing_past_due") => {
+                            format!("{name} can't run: a payment is past due")
+                        }
+                        Some("subscription_unusable") => {
+                            format!("{name} can't use its subscription")
+                        }
+                        _ => format!("{name} can't run with the installed tool"),
+                    },
                     // Told above.
                     Some(HealthIssue::ToolsHidden) | None => format!("{name} is ready"),
                 };
@@ -184,6 +191,7 @@ impl ProviderNotice {
             ProviderNotice::Issue(h) => json!({
                 "event": h.issue.map_or("ok", HealthIssue::as_str),
                 "account": h.account,
+                "code": h.code,
                 "resetsAt": h.resets_at_ms,
                 "fallback": h.fallback,
             }),
@@ -342,6 +350,7 @@ mod tests {
             account: named("kimi", "kimi", "kimi-code"),
             enabled: true,
             issue: Some(issue),
+            code: None,
             resets_at_ms: resets,
             fallback,
         })
@@ -375,6 +384,19 @@ mod tests {
         assert!(issue(HealthIssue::SignIn, None, None)
             .text()
             .contains("work waits until you sign in again"));
+        // An account its own tool refused for billing says so, with the code for the Desktop.
+        let ProviderNotice::Issue(mut refused) =
+            issue(HealthIssue::CannotRun, None, claude.clone())
+        else {
+            unreachable!()
+        };
+        refused.code = Some("billing_past_due".into());
+        let refused = ProviderNotice::Issue(refused);
+        assert_eq!(
+            refused.text(),
+            "kimi-code can't run: a payment is past due; I'll use claude-msd meanwhile."
+        );
+        assert_eq!(refused.payload()["code"], "billing_past_due");
         let kimi = named("kimi", "kimi", "kimi-code");
         assert_eq!(
             ProviderNotice::Back {
