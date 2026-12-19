@@ -44,6 +44,8 @@ already done.
 
 Write each authorship test against the fake forge's real author and branches,
 and revert each check alone to see which test catches it.
+A retry path needs a test of its second pass too: the fake refuses N times,
+and the test shows the retry ends in a final flag with no third attempt.
 
 ## Open
 
