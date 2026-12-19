@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "../../i18n/i18n.svelte";
 import { lawhAccess } from "../../lawh/access.svelte";
 import { buildOverviewModel, classifyDocType, overviewStatusFingerprint, rollupStatuses } from "../../overview/model";
-import { statusAnswers } from "../../overview/status-answer.svelte";
+import { STATUS_STALE_AFTER_MS, statusAnswers } from "../../overview/status-answer.svelte";
 import type { DaemonOp } from "../../ipc/daemon-ops";
 import { applyWorkflowRoute } from "../../shell/actions";
 import { daemon } from "../../stores/daemon.svelte";
@@ -28,6 +28,7 @@ function resetState(): void {
   daemon.secretRequests = [];
   daemon.failedSecretRequests = [];
   statusAnswers.reset();
+  daemon.connection.phase = "connected";
 }
 
 /** `workflow.status_answer` as tammad answers it; every other daemon call answers nothing. */
@@ -761,5 +762,129 @@ describe("Overview status from status-answer, tasks by person and role (D15-26 g
     const mixed = titled.filter((t) => t.includes("خطة"));
     expect(mixed.length).toBeGreaterThan(0);
     for (const t of mixed) expect(t.startsWith("\u2068") && t.endsWith("\u2069")).toBe(true);
+  });
+
+  it("asks only once Tamma is connected, and retries a failed ask when the records change", async () => {
+    vi.useFakeTimers();
+    try {
+      project();
+      daemon.connection.phase = "connecting";
+      daemon.state.workflowRuns = { "wf-work": run("wf-work", "adl.feature") };
+      let fail = true;
+      const call = answerStatus(async () => {
+        if (fail) throw { code: "DAEMON.UNAVAILABLE", message: "Tamma isn't running" };
+        return statusAnswer("p1", [claim("next", "I-wf-work — running", "run:wf-work", "tamma://workflow/wf-work")]);
+      });
+      render(RightPane);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(call).not.toHaveBeenCalled();
+
+      daemon.connection.phase = "connected";
+      await vi.advanceTimersByTimeAsync(0);
+      expect(call).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("overview-status-error")).toBeTruthy();
+
+      fail = false;
+      daemon.state.workflowRuns = { ...daemon.state.workflowRuns, "wf-work": run("wf-work", "adl.feature", "completed") };
+      await vi.advanceTimersByTimeAsync(0);
+      expect(call).toHaveBeenCalledTimes(2);
+      expect(screen.queryByTestId("overview-status-error")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reopening the Overview asks again once its answer is stale, not before", async () => {
+    vi.useFakeTimers();
+    try {
+      project();
+      const call = answerStatus(statusAnswer("p1", [claim("done", "I-1 — completed", "run:wf-1", "tamma://workflow/wf-1")]));
+      render(RightPane);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(call).toHaveBeenCalledTimes(1);
+      cleanup();
+
+      await vi.advanceTimersByTimeAsync(STATUS_STALE_AFTER_MS - 60_000);
+      render(RightPane);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(call).toHaveBeenCalledTimes(1);
+      cleanup();
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      render(RightPane);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(call).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a check that did not finish keeps the last good answer and says so, never 'no live work'", async () => {
+    project();
+    const good = statusAnswer("p1", [claim("waiting", "Approve plan — pending", "task:t-1", "tamma://workflow/wf-card", "You")]);
+    const call = answerStatus(good);
+    render(RightPane);
+    await vi.waitFor(() => expect(screen.getByTestId("overview-status-waiting")).toBeTruthy());
+
+    call.mockImplementation(async () => ({ ...good, workflow_id: "wf-failed", status: "failed", claims: [] }) as never);
+    await fireEvent.click(screen.getByTestId("overview-status-refresh"));
+    await vi.waitFor(() => expect(screen.getByTestId("overview-status-error")).toHaveTextContent("The last status check didn't finish."));
+    expect(screen.getByTestId("overview-status-waiting")).toHaveTextContent("Approve plan — pending");
+    expect(screen.queryByTestId("overview-status-empty")).toBeNull();
+    // The unfinished run can be opened.
+    expect(screen.getByTestId("overview-status-failed-run")).toBeTruthy();
+
+    call.mockImplementation(async () => {
+      throw { code: "STATUS_ANSWER.INCOMPLETE", message: "x" };
+    });
+    await fireEvent.click(screen.getByTestId("overview-status-refresh"));
+    await vi.waitFor(() => expect(screen.getByTestId("overview-status-error")).toHaveTextContent("The last status check didn't finish."));
+    expect(screen.getByTestId("overview-status-waiting")).toBeTruthy();
+  });
+
+  it("names the sources it checked in the reader's language", async () => {
+    project();
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    answerStatus(statusAnswer("p1", [claim("done", "I-1 — completed", "run:wf-1", "tamma://workflow/wf-1")]));
+    render(RightPane);
+    await vi.waitFor(() => expect(screen.getByTestId("overview-status-provenance")).toHaveTextContent("سجل الأحداث"));
+    expect(screen.getByTestId("overview-status-provenance")).not.toHaveTextContent("event store");
+  });
+
+  it("one role is one group however its name is written", () => {
+    project();
+    const sub = (id: string, agent: string) => ({ id, workflowId: "wf-x", projectId: "p1", agent, title: `Work ${id}`, status: "running" as const, lines: [] });
+    daemon.state.subThreads = [sub("a", "UX Designer"), sub("b", "ux_designer"), sub("c", "ux-designer"), sub("d", "Researcher"), sub("e", "researcher")];
+    const model = buildOverviewModel({ state: daemon.state, approvals: [], lawhEnabled: false });
+    expect(model.byRole.map((g) => [g.actor, g.tasks.length])).toEqual([
+      ["Researcher", 2],
+      [i18n.t("roles.ux_designer"), 3],
+    ]);
+  });
+
+  it("a tracker task is never dropped for sharing a title with a thread", () => {
+    project();
+    daemon.state.subThreads = [{ id: "s1", workflowId: "wf-x", projectId: "p1", agent: "developer", title: "Fix login", status: "running", lines: [] }];
+    const task = (id: string) => ({ id, title: "Fix login", status: "in_progress" as const, priority: "medium" as const, milestoneId: null, projectId: "p1", source: "linear" as const, url: "", assignee: "Developer", labels: [] });
+    daemon.state.tasks = [task("T-1"), task("T-2")];
+    const model = buildOverviewModel({ state: daemon.state, approvals: [], lawhEnabled: false });
+    const ids = model.byUser.find((g) => g.actor === "Tamma")!.tasks.map((t) => t.id);
+    // The thread and the tracker task both show; a second tracker task of the same title is one row.
+    expect(ids).toEqual(["u-sub-s1", "u-task-T-1"]);
+  });
+
+  it("truncated titles are their own bidi paragraph, so an English title loses its end, not its start, in Arabic", async () => {
+    project();
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    daemon.state.workflowRuns = { "wf-work": run("wf-work", "adl.feature") };
+    daemon.state.subThreads = [{ id: "s1", workflowId: "wf-work", projectId: "p1", agent: "developer", title: "A long English thread title", status: "running", lines: [] }];
+    answerStatus(statusAnswer("p1", []));
+    render(RightPane);
+    const truncated = Array.from(document.querySelectorAll('[data-testid="overview-tab"] .truncate'));
+    const titled = truncated.filter((el) => el.hasAttribute("title"));
+    expect(titled.length).toBeGreaterThan(0);
+    for (const el of titled) expect(el.getAttribute("dir")).toBe("auto");
   });
 });

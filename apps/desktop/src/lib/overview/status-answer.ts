@@ -7,6 +7,7 @@
  * Pure decoding and mapping only: the store (`status-answer.svelte.ts`) asks tammad.
  */
 import { arr, b, obj, s } from "../ipc/daemon-ops";
+import type { MessageKey } from "../i18n/catalog.en";
 import type { OverviewStatusLine, OverviewTranslator, SourceLink, SourceLinkKind } from "./model";
 
 export type ClaimBucket = "done" | "waiting" | "next" | "other";
@@ -50,7 +51,8 @@ export interface StatusAnswer {
 
 /** Where a source link leads. Only the routes Desktop opens itself and http(s) pages. */
 export type ParsedLink =
-  | { kind: "run"; workflowId: string; cursor?: number }
+  /** The run; Desktop has no view that lands on one of its events, so a `?cursor=` is dropped. */
+  | { kind: "run"; workflowId: string }
   | { kind: "inbox" }
   | { kind: "url"; url: string; prNumber?: number }
   | { kind: "none" };
@@ -126,16 +128,14 @@ export function parseSourceLink(link: string): ParsedLink {
   if (trimmed === "tamma://inbox") return { kind: "inbox" };
   if (trimmed.startsWith("tamma://workflow/")) {
     const rest = trimmed.slice("tamma://workflow/".length);
-    const [rawId = "", query = ""] = rest.split("?", 2);
+    const [rawId = ""] = rest.split("?", 1);
     let workflowId: string;
     try {
       workflowId = decodeURIComponent(rawId);
     } catch {
       return { kind: "none" };
     }
-    if (!workflowId) return { kind: "none" };
-    const cursor = Number(new URLSearchParams(query).get("cursor"));
-    return query && Number.isInteger(cursor) && cursor > 0 ? { kind: "run", workflowId, cursor } : { kind: "run", workflowId };
+    return workflowId ? { kind: "run", workflowId } : { kind: "none" };
   }
   let url: URL;
   try {
@@ -143,9 +143,27 @@ export function parseSourceLink(link: string): ParsedLink {
   } catch {
     return { kind: "none" };
   }
-  if (url.protocol !== "https:" && url.protocol !== "http:") return { kind: "none" };
+  if (url.protocol !== "https:") return { kind: "none" };
   const pr = PR_PATH.exec(url.pathname);
   return pr ? { kind: "url", url: trimmed, prNumber: Number(pr[1]) } : { kind: "url", url: trimmed };
+}
+
+/** tammad's source names (`LiveSourceKind::label`, `LOCAL_LINKS_LABEL`) and their catalog keys. */
+const SOURCE_NAME_KEYS: Record<string, MessageKey> = {
+  "event store": "overview.sourceKind.eventStore",
+  "decision board": "overview.sourceKind.decisionBoard",
+  "workflow runs": "overview.sourceKind.workflowRuns",
+  "thread history": "overview.sourceKind.threadHistory",
+  "PRs & checks": "overview.sourceKind.pullRequests",
+  "tracker issues": "overview.sourceKind.trackerIssues",
+  approvals: "overview.sourceKind.approvals",
+  "linked issues & PRs (local records)": "overview.sourceKind.localLinks",
+};
+
+/** A source name tammad read from, in the reader's language (an unknown one is shown as is). */
+export function localizeSourceName(name: string, t: OverviewTranslator): string {
+  const key = SOURCE_NAME_KEYS[name];
+  return key ? t(key) : name;
 }
 
 /** The source family a claim was read from, by its `source_id` prefix (`run:`, `task:`, `event:`…). */

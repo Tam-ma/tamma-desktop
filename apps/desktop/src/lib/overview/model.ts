@@ -25,13 +25,9 @@ import { isWorkRole, roleNameKey } from "../settings/roles";
 import type { DaemonState } from "../stores/reducer";
 import type { PendingApproval } from "../usage/provider-setup";
 import type { ParsedLink } from "./status-answer";
+import { isStatusAnswerRun } from "../workflows/status-answer-run";
 
-/** The `status-answer` flow's definition id (tammad `status_answer::DEFINITION_ID` and its alias). */
-export const STATUS_ANSWER_DEFINITIONS: readonly string[] = ["status-answer", "adl.status-answer"];
-
-export function isStatusAnswerRun(run: Pick<WorkflowRunState, "definitionId">): boolean {
-  return run.definitionId !== null && STATUS_ANSWER_DEFINITIONS.includes(run.definitionId);
-}
+export { isStatusAnswerRun, STATUS_ANSWER_DEFINITIONS } from "../workflows/status-answer-run";
 
 export type OverviewApproval = PendingApproval & { projectId?: string; subThreadId?: string | null };
 
@@ -504,9 +500,17 @@ interface AssignedTask {
   role: { id: string; label: string; kind: "person" | "agent" };
 }
 
+/** One id per role however it is written: "UX Designer", "ux_designer" and "ux-designer" are one. */
+function roleId(role: string): string {
+  return role.trim().toLowerCase().replace(/[\s_-]+/g, "_");
+}
+
 function roleLabel(role: string, t: OverviewTranslator): string {
-  const id = role.trim().toLowerCase().replace(/[\s-]+/g, "_");
-  return isWorkRole(id) ? t(roleNameKey(id)) : role.trim();
+  const id = roleId(role);
+  if (isWorkRole(id)) return t(roleNameKey(id));
+  // An unknown role is shown as written the first time, with its first letter raised.
+  const plain = role.trim().replace(/[_-]+/g, " ");
+  return plain.charAt(0).toLocaleUpperCase() + plain.slice(1);
 }
 
 function collectAssignedTasks(args: {
@@ -521,7 +525,7 @@ function collectAssignedTasks(args: {
   const you = { id: "person:you", label: t("overview.actor.you"), kind: "person" as const };
   const tamma = { id: "agent:tamma", label: t("overview.actor.tamma"), kind: "agent" as const };
   const approver = { id: "role:approver", label: t("overview.role.approver"), kind: "person" as const };
-  const role = (name: string) => ({ id: `role:${name.trim().toLowerCase()}`, label: roleLabel(name, t), kind: "agent" as const });
+  const role = (name: string) => ({ id: `role:${roleId(name)}`, label: roleLabel(name, t), kind: "agent" as const });
   const out: AssignedTask[] = [];
 
   // The person's waiting items first.
@@ -597,15 +601,15 @@ function collectAssignedTasks(args: {
   for (const task of args.tasks) {
     if (task.status === "done" || task.status === "todo" || task.status === "backlog") continue;
     const assignee = task.assignee?.trim() ?? "";
-    const roleId = assignee.toLowerCase().replace(/[\s-]+/g, "_");
+    const assigneeRole = roleId(assignee);
     let person: AssignedTask["person"];
     let taskRole: AssignedTask["role"];
     if (assignee.toLowerCase() === "you") {
       person = you;
       taskRole = { id: "role:assignee", label: t("overview.role.assignee"), kind: "person" };
-    } else if (isWorkRole(roleId)) {
+    } else if (isWorkRole(assigneeRole)) {
       person = tamma;
-      taskRole = role(roleId);
+      taskRole = role(assigneeRole);
     } else if (assignee) {
       person = { id: `person:${assignee.toLowerCase()}`, label: assignee, kind: "person" };
       taskRole = { id: "role:assignee", label: t("overview.role.assignee"), kind: "person" };
@@ -613,7 +617,9 @@ function collectAssignedTasks(args: {
       person = { id: "person:unassigned", label: t("overview.actor.unassigned"), kind: "person" };
       taskRole = { id: "role:unassigned", label: t("overview.actor.unassigned"), kind: "person" };
     }
-    if (out.some((x) => x.person.id === person.id && x.task.title === task.title)) continue;
+    // The tracker may list one task twice (two boards): one row per holder. A thread or run of
+    // the same title is other work and stays.
+    if (out.some((x) => x.task.id.startsWith("u-task-") && x.person.id === person.id && x.task.title === task.title)) continue;
     out.push({
       person,
       role: taskRole,

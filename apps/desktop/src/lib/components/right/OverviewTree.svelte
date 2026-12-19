@@ -70,9 +70,8 @@
 
       {#snippet nodeBody()}
         <div class="flex flex-wrap items-center gap-1.5">
-          <span class="min-w-0 flex-1 truncate text-xs font-medium text-fg" title={isolate(node.title)}>
-            <bdi>{node.title}</bdi>
-          </span>
+          <!-- Its own bidi paragraph: an English title in Arabic loses its end to the ellipsis, not its start. -->
+          <span dir="auto" class="min-w-24 flex-1 truncate text-xs font-medium text-fg rtl:text-right" title={isolate(node.title)}>{node.title}</span>
           <span
             class="inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] leading-none font-medium {meta.badgeClass}"
             data-testid="overview-tree-status"
@@ -113,9 +112,9 @@
             </span>
           </div>
         {:else if node.reason}
-          <p class="mt-0.5 truncate text-[11px] text-muted" title={isolate(node.reason)}><bdi>{node.reason}</bdi></p>
+          <p class="mt-0.5 truncate text-[11px] text-muted rtl:text-right" title={isolate(node.reason)} dir="auto">{node.reason}</p>
         {:else if node.subtitle}
-          <p class="mt-0.5 truncate text-[11px] text-faint"><bdi>{node.subtitle}</bdi></p>
+          <p dir="auto" class="mt-0.5 truncate text-[11px] text-faint rtl:text-right">{node.subtitle}</p>
         {/if}
       {/snippet}
       <!-- A node with nothing to open is plain text, not a button that does nothing. -->

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { decodeStatusAnswer, parseSourceLink, statusLinesFromAnswer } from "./status-answer";
+import { decodeStatusAnswer, localizeSourceName, parseSourceLink, statusLinesFromAnswer } from "./status-answer";
 
 /** `workflow.status_answer` as tammad answers it (status-answer's reconciled, sourced output). */
 const RAW = {
@@ -103,11 +103,14 @@ describe("status-answer output in the Overview (D15-26)", () => {
   });
 
   it("parses each source link into somewhere the Overview can open", () => {
-    expect(parseSourceLink("tamma://workflow/wf%2F1?cursor=42")).toEqual({ kind: "run", workflowId: "wf/1", cursor: 42 });
+    // The run opens; Desktop has no view that lands on one event, so the cursor is not kept.
+    expect(parseSourceLink("tamma://workflow/wf%2F1?cursor=42")).toEqual({ kind: "run", workflowId: "wf/1" });
     expect(parseSourceLink("tamma://workflow/wf-plan")).toEqual({ kind: "run", workflowId: "wf-plan" });
     expect(parseSourceLink("tamma://inbox")).toEqual({ kind: "inbox" });
     expect(parseSourceLink("https://github.com/o/r/pull/855")).toEqual({ kind: "url", url: "https://github.com/o/r/pull/855", prNumber: 855 });
     expect(parseSourceLink("https://lawh.tamma.dev/x")).toEqual({ kind: "url", url: "https://lawh.tamma.dev/x" });
+    // Only https pages open outside the app.
+    expect(parseSourceLink("http://example.com/pull/1")).toEqual({ kind: "none" });
     expect(parseSourceLink("javascript:alert(1)")).toEqual({ kind: "none" });
     expect(parseSourceLink("event:#42")).toEqual({ kind: "none" });
   });
@@ -141,5 +144,12 @@ describe("status-answer output in the Overview (D15-26)", () => {
     // Line ids are unique even when two claims share a source.
     const ids = [...lines.done, ...lines.waiting, ...lines.next, ...lines.other, ...lines.staleFlags].map((l) => l.id);
     expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it("names tammad's sources in the reader's language, and leaves a name it does not know as is", () => {
+    expect(localizeSourceName("event store", t)).toBe("overview.sourceKind.eventStore");
+    expect(localizeSourceName("PRs & checks", t)).toBe("overview.sourceKind.pullRequests");
+    expect(localizeSourceName("linked issues & PRs (local records)", t)).toBe("overview.sourceKind.localLinks");
+    expect(localizeSourceName("a new source", t)).toBe("a new source");
   });
 });

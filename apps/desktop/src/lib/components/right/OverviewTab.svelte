@@ -25,7 +25,7 @@
     type OverviewTreeNode,
     type SourceLink,
   } from "../../overview/model";
-  import { parseSourceLink, statusLinesFromAnswer, type ParsedLink } from "../../overview/status-answer";
+  import { localizeSourceName, parseSourceLink, statusLinesFromAnswer, type ParsedLink } from "../../overview/status-answer";
   import { statusAnswers } from "../../overview/status-answer.svelte";
   import { openExternal } from "../../shell/open-external";
   import { daemon } from "../../stores/daemon.svelte";
@@ -52,29 +52,45 @@
   /** Re-asks this long after the project's records stop changing (a run streams many events). */
   const RECHECK_DELAY_MS = 1500;
 
+  const connected = $derived(daemon.connection.phase === "connected");
+
   $effect(() => {
     const pid = projectId;
     const fp = fingerprint;
-    if (!pid || fp === null) return;
-    const ask = () => untrack(() => void statusAnswers.refreshIfChanged(pid, fp, (op) => daemon.call(op)));
-    // The first ask for a project goes at once; later changes wait for the records to settle.
-    if (!untrack(() => statusAnswers.get(pid))) {
-      ask();
+    // Nothing to ask before Tamma answers; connecting runs this again.
+    if (!pid || fp === null || !connected) return;
+    const call = (op: Parameters<typeof daemon.call>[0]) => daemon.call(op);
+    const entry = untrack(() => statusAnswers.get(pid));
+    // No good answer yet, a failed last ask, or one gone stale while the Overview was closed:
+    // ask at once.
+    if (!entry || entry.fingerprint === null || untrack(() => statusAnswers.isStale(pid))) {
+      if (!entry?.loading) untrack(() => void statusAnswers.refresh(pid, call, fp));
       return;
     }
-    const timer = setTimeout(ask, RECHECK_DELAY_MS);
+    if (entry.fingerprint === fp) return;
+    // Later changes wait for the records to settle (a run streams many events).
+    const timer = setTimeout(() => untrack(() => void statusAnswers.refreshIfChanged(pid, fp, call)), RECHECK_DELAY_MS);
     return () => clearTimeout(timer);
   });
 
   function recheck(): void {
-    if (projectId) void statusAnswers.refresh(projectId, (op) => daemon.call(op), fingerprint);
+    if (projectId && connected) void statusAnswers.refresh(projectId, (op) => daemon.call(op), fingerprint);
   }
+
+  const errorText = $derived.by(() => {
+    const error = statusEntry?.error;
+    if (!error) return null;
+    if (error.kind === "incomplete") return i18n.t("overview.status.incomplete");
+    if (error.kind === "invalid") return i18n.t("overview.status.invalid");
+    return i18n.t("overview.status.error", { error: isolate(error.message) });
+  });
 
   const checkedLabel = $derived.by(() => {
     const answer = statusEntry?.answer;
     if (!answer) return null;
     const time = answer.answeredAt === null ? "" : new Date(answer.answeredAt).toLocaleTimeString(i18n.locale, { hour: "2-digit", minute: "2-digit" });
-    const sources = answer.sourcesChecked.join(i18n.locale === "ar" ? "، " : ", ");
+    const t = (k: Parameters<typeof i18n.t>[0], p?: Parameters<typeof i18n.t>[1]) => i18n.t(k, p);
+    const sources = answer.sourcesChecked.map((name) => localizeSourceName(name, t)).join(i18n.locale === "ar" ? "، " : ", ");
     return i18n.t("overview.status.checkedAt", { time: isolate(time), sources: isolate(sources) });
   });
 
@@ -356,7 +372,7 @@
           {#if selectedDoc.docType}
             <span class="chip !h-4 text-[10px] uppercase">{docTypeLabel(selectedDoc.docType)}</span>
           {/if}
-          <h3 class="mt-1 truncate text-xs font-semibold text-fg">{selectedDoc.title}</h3>
+          <h3 dir="auto" class="mt-1 truncate text-xs font-semibold text-fg rtl:text-right" title={isolate(selectedDoc.title)}>{selectedDoc.title}</h3>
         </div>
         <button
           type="button"
@@ -409,7 +425,7 @@
         class="icon-btn !size-6 shrink-0"
         aria-label={i18n.t("overview.status.refresh")}
         title={i18n.t("overview.status.refresh")}
-        disabled={!projectId || statusEntry?.loading}
+        disabled={!projectId || !connected || statusEntry?.loading}
         onclick={recheck}
         data-testid="overview-status-refresh"
       >
@@ -433,7 +449,9 @@
       </p>
       {#if statusEntry.answer.sourcesUnread.length > 0}
         <p class="text-[10px] text-warn" data-testid="overview-status-unread">
-          {i18n.t("overview.status.unread", { sources: isolate(statusEntry.answer.sourcesUnread.join(", ")) })}
+          {i18n.t("overview.status.unread", {
+            sources: isolate(statusEntry.answer.sourcesUnread.map((name) => localizeSourceName(name, (k, p) => i18n.t(k, p))).join(i18n.locale === "ar" ? "، " : ", ")),
+          })}
         </p>
       {/if}
       {#each statusEntry.answer.notes as note (note)}
@@ -443,8 +461,16 @@
 
     {#if statusEntry?.error}
       <div class="flex items-center justify-between gap-2 rounded-md border border-danger/40 bg-danger/10 px-2.5 py-1.5 text-2xs text-danger" role="alert" data-testid="overview-status-error">
-        <span class="min-w-0">{i18n.t("overview.status.error", { error: isolate(statusEntry.error) })}</span>
-        <button type="button" class="btn btn-sm shrink-0" onclick={recheck}>{i18n.t("overview.status.refresh")}</button>
+        <span class="min-w-0">{errorText}</span>
+        <span class="flex shrink-0 items-center gap-1.5">
+          {#if statusEntry.error.kind === "incomplete" && statusEntry.error.workflowId}
+            {@const failedRun = statusEntry.error.workflowId}
+            <button type="button" class="underline-offset-2 hover:underline" onclick={() => openRun(failedRun)} data-testid="overview-status-failed-run">
+              {i18n.t("overview.status.openFailedRun")}
+            </button>
+          {/if}
+          <button type="button" class="btn btn-sm" disabled={!connected} onclick={recheck}>{i18n.t("overview.status.refresh")}</button>
+        </span>
       </div>
     {/if}
 
@@ -548,7 +574,7 @@
             <div class="flex items-center justify-between gap-2">
               <span class="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-fg">
                 <Icon name={group.kind === "person" ? "target" : "cpu"} size={12} class="shrink-0 text-muted" />
-                <bdi class="truncate">{group.actor}</bdi>
+                <span dir="auto" class="truncate rtl:text-right" title={isolate(group.actor)}>{group.actor}</span>
               </span>
               <span class="font-mono text-[10px] text-muted tabular-nums">{group.tasks.length}</span>
             </div>
@@ -557,9 +583,9 @@
                 {@const meta = STATUS_META[task.status]}
                 <li>
                   {#snippet row()}
-                    <span class="min-w-0 flex-1 truncate text-fg" title={isolate(task.title)}><bdi>{task.title}</bdi></span>
+                    <span dir="auto" class="min-w-0 flex-1 truncate text-fg rtl:text-right" title={isolate(task.title)}>{task.title}</span>
                     {#if task.tag}
-                      <span class="shrink-0 truncate text-[10px] text-muted" data-testid="overview-task-tag"><bdi>{task.tag}</bdi></span>
+                      <span dir="auto" class="shrink-0 text-[10px] text-muted" data-testid="overview-task-tag">{task.tag}</span>
                     {/if}
                     <span class="inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] leading-none {meta.badgeClass}">
                       <Icon name={meta.icon} size={9} />
@@ -646,8 +672,8 @@
                   </span>
                 {/if}
               </div>
-              <p class="mt-0.5 truncate text-xs font-medium text-fg" title={isolate(doc.title)}><bdi>{doc.title}</bdi></p>
-              <p class="mt-0.5 truncate text-2xs text-muted" title={isolate(doc.summary)}><bdi>{doc.summary}</bdi></p>
+              <p dir="auto" class="mt-0.5 truncate text-xs font-medium text-fg rtl:text-right" title={isolate(doc.title)}>{doc.title}</p>
+              <p dir="auto" class="mt-0.5 truncate text-2xs text-muted rtl:text-right" title={isolate(doc.summary)}>{doc.summary}</p>
             </div>
             <span class="shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-medium {badge.cls}">
               {i18n.t(badge.key)}

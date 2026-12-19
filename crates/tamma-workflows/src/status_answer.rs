@@ -74,6 +74,9 @@ pub const ANSWERED_EVENT: &str = "STATUS.ANSWER.COMPLETED";
 pub const MAX_GATHER_LOOPS: u32 = 3;
 /// The broad question Tamma Desktop's Overview asks: every part of the answer, no subject.
 pub const OVERVIEW_QUESTION: &str = "What's the status?";
+/// `workflow.status_answer` when its run did not finish: the answer would be empty, not "nothing
+/// recorded", so the caller keeps its last good answer and offers to check again.
+pub const STATUS_INCOMPLETE_CODE: &str = "STATUS_ANSWER.INCOMPLETE";
 
 /// Live source families that `gather` can read in a turn (read-only, level 0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -2606,23 +2609,52 @@ impl Workflows {
             .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
             .ok_or_else(|| crate::error::WorkflowError::invalid("project_id is required"))?
             .to_owned();
+        // Starting drives the run to its end. Its issue id is ours, so a run that started but
+        // failed on the way is still found and reported as unfinished (with its id).
+        let issue_id = format!("status-overview-{}", uuid::Uuid::now_v7());
         let started = self.workflow_start(
             json!({
                 "definition_id": DEFINITION_ID,
                 "project_id": project_id,
-                "issue_id": format!("status-overview-{}", self.now_ms()),
+                "issue_id": issue_id,
                 "input": { "question": OVERVIEW_QUESTION },
             }),
             principal,
-        )?;
-        let workflow_id = started["workflow_id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        if let Err(e) = self.drive(&workflow_id) {
-            tracing::warn!(error = %e, workflow_id, "overview status-answer run failed");
-        }
+        );
+        let workflow_id = match started {
+            Ok(started) => started["workflow_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            Err(e) => {
+                let found: Option<String> = self.read(|c| {
+                    Ok(c.query_row(
+                        "SELECT workflow_id FROM workflows WHERE issue_id = ?1 AND definition_id = ?2",
+                        params![issue_id, DEFINITION_ID],
+                        |r| r.get(0),
+                    )
+                    .ok())
+                })?;
+                let Some(id) = found else { return Err(e) };
+                tracing::warn!(error = %e, workflow_id = id, "overview status-answer run failed");
+                id
+            }
+        };
         let wf = self.read(|c| crate::engine::load_workflow(c, &workflow_id))?;
+        if wf.status != "completed" {
+            return Err(crate::error::WorkflowError::new(
+                tamma_core::ErrorCode::Internal,
+                format!(
+                    "The status check did not finish (the run is {}).",
+                    wf.status
+                ),
+            )
+            .with_data(json!({
+                "code": STATUS_INCOMPLETE_CODE,
+                "workflow_id": workflow_id,
+                "status": wf.status,
+            })));
+        }
         let answer = wf.outputs.get("answer").cloned().unwrap_or(Value::Null);
         let list = |key: &str| match &answer[key] {
             Value::Array(items) => Value::Array(items.clone()),
@@ -3154,6 +3186,31 @@ mod tests {
             .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM orc_messages", [], |r| r.get(0))?))
             .unwrap();
         assert_eq!(chat, 0);
+    }
+
+    #[test]
+    fn an_unfinished_overview_status_check_is_an_error_not_an_empty_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = WorkflowsConfig::new(
+            dir.path().to_path_buf(),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let faults = cfg.faults.clone();
+        let wfs = Workflows::open(cfg, null_sink()).unwrap();
+        faults.arm("workflow.stage.after_commit", 1);
+        let err = wfs
+            .workflow_status_answer(json!({"project_id": "proj-1"}), "local:desktop")
+            .unwrap_err();
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some(STATUS_INCOMPLETE_CODE)
+        );
+        // The run it started is named, so the person can open it.
+        assert!(err
+            .data
+            .as_ref()
+            .and_then(|d| d["workflow_id"].as_str())
+            .is_some_and(|id| !id.is_empty()));
     }
 
     #[test]

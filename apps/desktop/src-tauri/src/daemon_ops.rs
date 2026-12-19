@@ -5086,7 +5086,7 @@ where
 
 /// Daemon error families surfaced to the UI for account, connector, governance, pairing and
 /// role-ranking guidance.
-const SURFACED_CODE_FAMILIES: [&str; 15] = [
+const SURFACED_CODE_FAMILIES: [&str; 16] = [
     // A folder's refusal (inside a repository, a hidden folder, …), shown in the UI's language.
     "PROJECT.",
     "ROLES.",
@@ -5107,6 +5107,8 @@ const SURFACED_CODE_FAMILIES: [&str; 15] = [
     "STORAGE.",
     // Settings → Decisions on the web: export / delete outcomes (e.g. nothing on the web yet).
     "LAWH.HOSTED.",
+    // The Overview's status check did not finish: it keeps its last answer and offers a retry.
+    "STATUS_ANSWER.",
 ];
 
 fn surfaced_code(e: &ClientError) -> Option<String> {
@@ -6863,6 +6865,17 @@ mod tests {
             data: Some(json!({"code": "PAIRING.SAS_MISMATCH"})),
         }));
         assert_eq!(err.code, "PAIRING.SAS_MISMATCH");
+    }
+
+    #[test]
+    fn an_unfinished_status_check_keeps_its_code() {
+        use crate::daemon_client::RpcError;
+        let err = client_error(ClientError::Rpc(RpcError {
+            code: -32603,
+            message: "the run is running".into(),
+            data: Some(json!({"code": "STATUS_ANSWER.INCOMPLETE", "workflow_id": "wf-1"})),
+        }));
+        assert_eq!(err.code, "STATUS_ANSWER.INCOMPLETE");
     }
 
     #[test]
