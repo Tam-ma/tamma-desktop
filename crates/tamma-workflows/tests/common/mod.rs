@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use tamma_providers::clock::ManualClock;
 use tamma_workflows::ports::{
-    EffectRequest, Forge, PortError, RecordingForge, ScriptedAgent, ScriptedChat,
-    ScriptedImplementer, ScriptedRunner,
+    ChatModel, ChatReply, ChatRequest, EffectRequest, Forge, PortError, RecordingForge,
+    ScriptedAgent, ScriptedChat, ScriptedImplementer, ScriptedRunner,
 };
 use tamma_workflows::{Faults, Ports, WorkflowEvent, Workflows, WorkflowsConfig};
 
@@ -51,6 +51,101 @@ impl Forge for LocalMergeForge {
             .unwrap();
         git(repo, &["merge", "--ff-only", head]);
         Ok(json!({"mode": "local", "merged": true, "base": "main", "head": head}))
+    }
+}
+
+/// Wraps [`ScriptedChat`] in the integration test harness so `visual_verify` interactive flow
+/// turns get valid JSON flow instructions that click a real interactive control on the page
+/// (then report `done: true, passed: true`), without consuming queued orchestrator chat replies or
+/// faking passes on pages that have no interactive controls.
+#[derive(Debug)]
+struct FlowAwareHarnessChat {
+    inner: Arc<ScriptedChat>,
+}
+
+impl FlowAwareHarnessChat {
+    fn visual_flow_reply(req: &ChatRequest) -> Option<String> {
+        if !req.text.starts_with("Visual flow check (turn ") {
+            return None;
+        }
+        let state_line = req.prompt.split_once("\n\nState:\n")?.1.lines().next()?;
+        let state: Value = serde_json::from_str(state_line).ok()?;
+        let has_succeeded_action = state["history"].as_array().is_some_and(|turns| {
+            turns.iter().any(|t| {
+                t["outcomes"].as_array().is_some_and(|outcomes| {
+                    outcomes.iter().any(|o| {
+                        o["ok"] == true
+                            && matches!(o["kind"].as_str(), Some("click" | "type" | "select"))
+                    })
+                })
+            })
+        });
+        if has_succeeded_action {
+            return Some(
+                json!({
+                    "done": true,
+                    "passed": true,
+                    "summary": "Clicked primary button and verified interactive flow."
+                })
+                .to_string(),
+            );
+        }
+        let controls = state["page"]["controls"].as_array()?;
+        let control = controls
+            .iter()
+            .find(|c| c["role"].as_str() == Some("button"))
+            .or_else(|| {
+                controls.iter().find(|c| {
+                    c["ref"].as_str().is_some_and(|s| !s.is_empty())
+                        || c["name"].as_str().is_some_and(|s| !s.is_empty())
+                })
+            })?;
+        let mut action = json!({"kind": "click"});
+        if let Some(r) = control["ref"].as_str().filter(|s| !s.is_empty()) {
+            action["ref"] = json!(r);
+        }
+        if let Some(name) = control["name"].as_str().filter(|s| !s.is_empty()) {
+            action["target"] = json!(name);
+        }
+        Some(
+            json!({
+                "done": false,
+                "label": "click-primary-button",
+                "actions": [action],
+            })
+            .to_string(),
+        )
+    }
+}
+
+impl ChatModel for FlowAwareHarnessChat {
+    fn next_model(&self, req: &ChatRequest) -> Option<tamma_providers::hub::ModelPin> {
+        self.inner.next_model(req)
+    }
+
+    fn forget_turn(&self, req: &ChatRequest) {
+        self.inner.forget_turn(req);
+    }
+
+    fn cancel_turn(&self, req: &ChatRequest) {
+        self.inner.cancel_turn(req);
+    }
+
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        if let Some(text) = Self::visual_flow_reply(req) {
+            let instance = req
+                .model
+                .as_ref()
+                .map_or_else(|| "scripted".to_owned(), |p| p.instance_id.clone());
+            return Ok(ChatReply {
+                models: Default::default(),
+                text,
+                tool_calls: Vec::new(),
+                provider_instance_id: Some(instance),
+                output_tokens: 16,
+            });
+        }
+        self.inner.reply(req)
     }
 }
 
@@ -127,7 +222,9 @@ impl Harness {
                 .clone()
                 .unwrap_or_else(|| self.runner.clone()),
             forge: self.forge.clone(),
-            chat: self.chat.clone(),
+            chat: Arc::new(FlowAwareHarnessChat {
+                inner: self.chat.clone(),
+            }),
             workspace: self.workspace.clone(),
             hub: None,
             native: self.native.clone(),

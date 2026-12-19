@@ -3725,6 +3725,7 @@ version = "0.1.66"
 dependencies = [
  "flate2",
  "hex",
+ "junction",
  "nix 0.28.0",
  "serde",
  "serde_json",
