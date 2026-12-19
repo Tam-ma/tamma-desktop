@@ -600,8 +600,16 @@ mod tests {
             json!({"command": "cat README.md"}),
         );
         let cat_kind = classify(&cat, Some(tmp.path()));
-        assert_eq!(cat_kind, ToolCategory::Read);
-        assert!(permits(&read_only, "shell", &cat_kind));
+        // On Windows Codex runs `shell` lines in PowerShell, whose quoting, aliases and
+        // redirection the POSIX classifier cannot read (`approvals::posix_shell`), so no line is
+        // ever proven a pure read there: it stays `Shell` and a read-only step declines it.
+        if cfg!(windows) {
+            assert_eq!(cat_kind, ToolCategory::Shell);
+            assert!(!permits(&read_only, "shell", &cat_kind));
+        } else {
+            assert_eq!(cat_kind, ToolCategory::Read);
+            assert!(permits(&read_only, "shell", &cat_kind));
+        }
         // Empty allowlist still blocks even pure reads.
         assert!(!permits(&[], "shell", &cat_kind));
 

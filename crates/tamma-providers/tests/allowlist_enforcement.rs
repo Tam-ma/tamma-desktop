@@ -431,6 +431,8 @@ fn codex_read_only_step_uses_read_only_sandbox_denies_write_and_shell_and_allows
             assert_eq!(exec_resp["result"]["decision"], "decline");
 
             // 3) Pure read-only inspection (`cat src.rs`) is permitted on a read-only step.
+            // On Windows Codex runs the line in PowerShell, which the POSIX classifier never
+            // splits (`approvals::posix_shell`), so it cannot be proven a read and is declined.
             let read_resp = a.request(
                 13,
                 "item/commandExecution/requestApproval",
@@ -441,7 +443,8 @@ fn codex_read_only_step_uses_read_only_sandbox_denies_write_and_shell_and_allows
                     "command": "cat src.rs"
                 }),
             );
-            assert_eq!(read_resp["result"]["decision"], "accept");
+            let expected_read = if cfg!(windows) { "decline" } else { "accept" };
+            assert_eq!(read_resp["result"]["decision"], expected_read);
 
             a.notify(
                 "item/completed",
@@ -2126,15 +2129,23 @@ fn http_api_tool_loop_enforces_single_total_deadline_across_rounds() {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
 
-    // Each request returns quickly (~55 ms, well under the 260 ms total deadline), always asking
-    // for another tool call. With `max_turns: None`, rounds are unlimited inside the window,
-    // and the single absolute loop deadline must stop the turn once total elapsed > 260 ms.
+    // Each round answers after a short delay and always asks for another tool call. With
+    // `max_turns: None`, rounds are unlimited, so only one deadline over the whole loop can end
+    // the turn. The test does not count on a fast machine: it checks that every round took far
+    // less than the deadline (so a per-round deadline of the same length would never fire), that
+    // more than one round ran, and that the turn ended with a timeout only once the whole
+    // deadline had passed.
+    const TOTAL: Duration = Duration::from_millis(1500);
+    const ROUND_DELAY: Duration = Duration::from_millis(40);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let count = Arc::new(AtomicUsize::new(0));
     let count_srv = count.clone();
+    let arrivals: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
+    let arrivals_srv = arrivals.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
+            arrivals_srv.lock().unwrap().push(Instant::now());
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut content_len = 0usize;
             loop {
@@ -2150,7 +2161,7 @@ fn http_api_tool_loop_enforces_single_total_deadline_across_rounds() {
                 let mut body = vec![0u8; content_len];
                 let _ = std::io::Read::read_exact(&mut reader, &mut body);
             }
-            std::thread::sleep(Duration::from_millis(55));
+            std::thread::sleep(ROUND_DELAY);
             let n = count_srv.fetch_add(1, Ordering::SeqCst);
             let sse = format!(
                 "data: {}\n\ndata: [DONE]\n\n",
@@ -2175,7 +2186,7 @@ fn http_api_tool_loop_enforces_single_total_deadline_across_rounds() {
                 sse
             );
             let _ = stream.write_all(resp.as_bytes());
-            if n >= 30 {
+            if n >= 1000 {
                 break;
             }
         }
@@ -2195,7 +2206,7 @@ fn http_api_tool_loop_enforces_single_total_deadline_across_rounds() {
     ctx.env = LaunchEnv::build(&ctx.instance, &profile, &[], Some("sk-test"));
     let driver = HttpApiDriver::new(HttpApi::OpenAi)
         .with_limits(HttpLimits {
-            turn_timeout: Duration::from_millis(260),
+            turn_timeout: TOTAL,
             idle_timeout: Duration::from_secs(5),
             ..HttpLimits::default()
         })
@@ -2214,13 +2225,30 @@ fn http_api_tool_loop_enforces_single_total_deadline_across_rounds() {
         "expected timeout error, got {err:?}"
     );
     let rounds_made = count.load(Ordering::SeqCst);
+    let arrivals = arrivals.lock().unwrap().clone();
+    // Round k lasts from request k reaching the server to request k + 1 reaching it.
+    let longest_round = arrivals
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .max()
+        .unwrap_or_default();
     assert!(
-        (2..15).contains(&rounds_made),
-        "expected multiple quick rounds stopped by one total deadline (rounds={rounds_made}, elapsed={elapsed:?})"
+        rounds_made >= 2 && arrivals.len() >= 3,
+        "expected several rounds inside one total deadline (rounds={rounds_made}, requests={}, elapsed={elapsed:?})",
+        arrivals.len()
     );
     assert!(
-        elapsed < Duration::from_secs(2),
-        "loop deadline should fire promptly around 260 ms, took {elapsed:?}"
+        longest_round < TOTAL / 2,
+        "each round must stay well inside the deadline, so only a total one can end the turn \
+         (longest round {longest_round:?}, deadline {TOTAL:?})"
+    );
+    assert!(
+        elapsed >= TOTAL,
+        "the turn ended before its total deadline ({elapsed:?} < {TOTAL:?}): {err:?}"
+    );
+    assert!(
+        elapsed < TOTAL + Duration::from_secs(3),
+        "the total deadline should end the loop promptly, took {elapsed:?}"
     );
 }
 
