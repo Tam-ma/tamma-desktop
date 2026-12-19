@@ -2439,3 +2439,64 @@ fn a_billing_refusal_outlasts_a_usage_read_until_the_account_signs_in_again() {
     assert_eq!(rig.agent_turn("wf-plan")["selected"]["instance_id"], "b");
     assert_eq!(rig.turns("a"), 1);
 }
+
+/// Review of #897: a billing refusal is not forever. Paying the bill must bring the account
+/// back: after [`tamma_providers::usage::BILLING_RECHECK_MS`] one turn goes to it again (and a
+/// new refusal sets it aside for another while, never a tight loop of retries).
+#[test]
+fn a_billing_refusal_expires_and_the_account_is_tried_again_once() {
+    let rig = Rig::new();
+    rig.factory.account("a").fail_next_turn(past_due());
+    assert_eq!(rig.agent_turn("wf-1")["selected"]["instance_id"], "b");
+    // Before the recheck time: still set aside, however many turns come.
+    rig.clock
+        .set(T0 + tamma_providers::usage::BILLING_RECHECK_MS - 1);
+    for wf in ["wf-2", "wf-3", "wf-4"] {
+        assert_eq!(rig.agent_turn(wf)["selected"]["instance_id"], "b", "{wf}");
+    }
+    assert_eq!(rig.turns("a"), 1, "not retried before the recheck time");
+    // Still refused at the recheck: one turn tried it, then set aside again for a while.
+    rig.clock
+        .set(T0 + tamma_providers::usage::BILLING_RECHECK_MS);
+    rig.factory.account("a").fail_next_turn(past_due());
+    let r = rig.agent_turn("wf-5");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    assert_eq!(rig.turns("a"), 2, "one turn at the recheck");
+    for wf in ["wf-6", "wf-7"] {
+        assert_eq!(rig.agent_turn(wf)["selected"]["instance_id"], "b", "{wf}");
+    }
+    assert_eq!(rig.turns("a"), 2, "no tight loop after a second refusal");
+    // Paid: the next recheck lets the account run, and it stays back.
+    rig.clock
+        .set(T0 + 2 * tamma_providers::usage::BILLING_RECHECK_MS);
+    assert_eq!(rig.agent_turn("wf-8")["selected"]["instance_id"], "a");
+    let a = &rig.hub.quota_snapshot(Some("a")).unwrap()["accounts"][0];
+    assert_ne!(a["status"], "cannot_run", "{a}");
+    assert_eq!(rig.agent_turn("wf-9")["selected"]["instance_id"], "a");
+}
+
+/// Pressing Continue (or "check again") lifts a billing refusal at once: the person says they
+/// paid, so the next turn tries the account.
+#[test]
+fn checking_again_lifts_a_billing_refusal_at_once() {
+    let rig = Rig::new();
+    rig.factory.account("a").fail_next_turn(past_due());
+    assert_eq!(rig.agent_turn("wf-1")["selected"]["instance_id"], "b");
+    assert_eq!(rig.hub.recheck_refused_accounts(), vec!["a".to_owned()]);
+    assert_eq!(rig.agent_turn("wf-2")["selected"]["instance_id"], "a");
+    // Nothing left to lift.
+    assert!(rig.hub.recheck_refused_accounts().is_empty());
+}
+
+/// The chat's account is refused for its billing and a second account of the same tool
+/// (both Claude Code) answers in the same turn.
+#[test]
+fn a_second_account_of_the_same_tool_answers_the_chat_after_a_refusal() {
+    let rig = Rig::new();
+    rig.factory.account("a").fail_next_turn(past_due());
+    let r = rig.auto_chat_turn();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    assert_eq!(rig.turns("a"), 1);
+    assert_eq!(rig.turns("b"), 1);
+}

@@ -395,7 +395,8 @@ fn every_account_out_or_refused_is_listed_in_the_reply() {
     assert_eq!(
         e.reason.as_deref(),
         Some(tamma_workflows::ports::QUOTA_EXHAUSTED),
-        "{e:?}"
+        "{:?}",
+        e.reason
     );
     assert_eq!(
         states(&e),
@@ -404,12 +405,17 @@ fn every_account_out_or_refused_is_listed_in_the_reply() {
             ("second".to_owned(), "billing_past_due".to_owned()),
         ]
     );
-    assert!(e.message.contains("Claude: "), "{}", e.message);
-    assert!(e.message.contains("(payment past due)"), "{}", e.message);
+    assert!(e.message.contains("Claude: "), "{:?}", e.reason);
+    assert!(e.message.contains("(payment past due)"), "{:?}", e.reason);
     // The refused account is not asked again on the next message: the reply comes at once.
     let e = chat.reply(&request(None)).unwrap_err();
-    assert_eq!(factory.account("second").counters().turns, 1, "{e:?}");
-    assert_eq!(states(&e).len(), 2, "{e:?}");
+    assert_eq!(
+        factory.account("second").counters().turns,
+        1,
+        "{:?}",
+        e.reason
+    );
+    assert_eq!(states(&e).len(), 2, "{:?}", e.reason);
 }
 
 /// No account is out of usage, but each one's tool refused (billing, sign-in): the reply says
@@ -425,9 +431,10 @@ fn accounts_refused_for_billing_and_sign_in_are_listed_not_blamed_on_the_connect
     assert_eq!(
         e.reason.as_deref(),
         Some(tamma_workflows::ports::PROVIDERS_UNAVAILABLE),
-        "{e:?}"
+        "{:?}",
+        e.reason
     );
-    assert!(!e.retryable, "{e:?}");
+    assert!(!e.retryable, "{:?}", e.reason);
     assert_eq!(
         states(&e),
         [
@@ -435,5 +442,5 @@ fn accounts_refused_for_billing_and_sign_in_are_listed_not_blamed_on_the_connect
             ("second".to_owned(), "sign_in".to_owned()),
         ]
     );
-    assert!(e.message.contains("needs sign-in"), "{}", e.message);
+    assert!(e.message.contains("needs sign-in"), "{:?}", e.reason);
 }

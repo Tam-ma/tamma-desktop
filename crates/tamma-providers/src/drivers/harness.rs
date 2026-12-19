@@ -678,6 +678,7 @@ pub fn account_refusal(text: &str) -> Option<ReasonCode> {
             r"|\bexpired (?:oauth |access |auth )?token\b",
             r"|\b(?:sign-in|login|credentials?) (?:has |have )?expired\b",
             r"|\bcould not be refreshed\b|\brefresh_token_reused\b|\binvalid_grant\b",
+            r"|\btoken has been invalidated\b",
             r"|\b(?:sign|log) (?:out and (?:sign|log) )?in again\b|\bre-?authenticate\b",
         ))
         .expect("valid pattern")
@@ -689,6 +690,7 @@ pub fn account_refusal(text: &str) -> Option<ReasonCode> {
             r"|\bplease (?:run /login|log ?in|sign ?in)\b|\brun /login\b",
             r"|\bno (?:auth(?:entication)? )?credentials (?:found|configured)\b",
             r"|\binvalid api key\b|\bproviderautherror\b",
+            r"|\bmissing bearer (?:or basic )?authentication\b",
         ))
         .expect("valid pattern")
     });
@@ -715,6 +717,91 @@ pub fn classify_text(text: &str) -> ProviderError {
             return ProviderError::refused(code, text);
         }
     }
+    classify_plain(text)
+}
+
+/// Lines another tool printed through the CLI's stderr ("gh: not logged in", "fatal:
+/// Authentication failed", "npm ERR! E401"): their sign-in or billing words are that tool's,
+/// never the account's.
+fn other_tool_line(line: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "gh:",
+        "git:",
+        "fatal:",
+        "remote:",
+        "error: failed to push",
+        "hint:",
+        "warning:",
+        "npm err!",
+        "npm error",
+        "npm warn",
+        "yarn ",
+        "pnpm ",
+        "docker:",
+        "aws:",
+        "gcloud",
+        "kubectl",
+        "ssh:",
+        "curl:",
+        "pip:",
+        "cargo:",
+        "stripe",
+        "heroku",
+        "vercel",
+        "netlify",
+        "+ ",
+        "$ ",
+    ];
+    let l = line.trim_start().to_ascii_lowercase();
+    PREFIXES.iter().any(|p| l.starts_with(p))
+}
+
+/// The CLI's own words for a billing or sign-in refusal, which no other tool prints. On bare
+/// stderr only these count ([`classify_stderr`]).
+fn cli_refusal_phrase(lc: &str) -> bool {
+    static OWN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    OWN.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"can(?:'|\x{2019}|no)?t use your claude subscription|\brun /login\b",
+            r"|\boauth token has expired\b|\brefresh token was already used\b",
+            r"|\brefresh_token_reused\b|\btoken has been invalidated\b",
+            r"|\bmissing bearer (?:or basic )?authentication\b",
+            r"|\bdeactivated_workspace\b|\boauth_not_allowed_for_organization\b",
+            r"|\bto use codex with your chatgpt plan\b|\bproviderautherror\b",
+            r"|\bnot eligible for gemini code assist\b",
+        ))
+        .expect("valid pattern")
+    })
+    .is_match(lc)
+}
+
+/// [`classify_text`] for a CLI's bare stderr, which also carries what its tools printed.
+/// Lines from other tools are left out ([`other_tool_line`]), and a billing or sign-in
+/// refusal counts only in the CLI's own words ([`cli_refusal_phrase`]): "payment declined"
+/// from a test run or "not logged in" from `gh` never sets the account aside.
+pub fn classify_stderr(stderr: &str) -> ProviderError {
+    let own: Vec<&str> = stderr
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !other_tool_line(l))
+        .collect();
+    if own.is_empty() {
+        return ProviderError::new(ErrorKind::Unknown, stderr);
+    }
+    let own = own.join("\n");
+    if !tamma_core::disk_full::mentions_no_space(&own)
+        && cli_refusal_phrase(&own.to_ascii_lowercase())
+    {
+        if let Some(code) = account_refusal(&own) {
+            return ProviderError::refused(code, stderr);
+        }
+    }
+    let mut e = classify_plain(&own);
+    e.message = stderr.to_owned();
+    e
+}
+
+/// [`classify_text`] without the account refusals.
+fn classify_plain(text: &str) -> ProviderError {
     let t = text.to_ascii_lowercase();
     let hit_your_limit = t.contains("hit your") && t.contains("limit") && !t.contains("rate limit");
     let plan_limit = hit_your_limit || t.contains("usage limit");
@@ -1528,7 +1615,7 @@ impl ProviderDriver for HarnessDriver {
                     && e.kind == ErrorKind::Unknown
                     && !captured.stderr.is_empty() =>
             {
-                let mut c = classify_text(&captured.stderr);
+                let mut c = classify_stderr(&captured.stderr);
                 c.outcome_uncertain = c.kind == ErrorKind::Unknown;
                 Err(c)
             }
@@ -2819,6 +2906,61 @@ mod r9_account_refusals {
             // Not a failure another try on the same account would fix, and the work moves on.
             assert!(!e.kind.is_transient(), "{cli}: {text}");
         }
+    }
+
+    /// Review of #897: Codex's own words for a revoked sign-in and a missing one.
+    #[test]
+    fn r9_codex_invalidated_and_missing_bearer_are_sign_in_refusals() {
+        for (text, code) in [
+            (
+                "Your authentication token has been invalidated. Please try signing in again.",
+                ReasonCode::SignInExpired,
+            ),
+            (
+                "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header",
+                ReasonCode::NotSignedIn,
+            ),
+        ] {
+            for e in [classify_text(text), classify_stderr(text)] {
+                assert_eq!(e.code, Some(code), "{text}");
+                assert_eq!(e.kind, ErrorKind::AuthExpired, "{text}");
+            }
+        }
+    }
+
+    /// Review of #897: a CLI's bare stderr also carries what its tools printed. Another tool's
+    /// sign-in or billing words never set the account aside or sign it out.
+    #[test]
+    fn r9_other_tools_sign_in_and_billing_words_on_stderr_are_not_refusals() {
+        let tool_lines = [
+            "gh: not logged in to any GitHub hosts. Run gh auth login to authenticate.",
+            "fatal: Authentication failed for 'https://github.com/acme/shop.git/'",
+            "git: login failed",
+            "npm ERR! code E401\nnpm ERR! Unable to authenticate, your authentication token seems to be invalid.",
+            "stripe: Your card was declined. payment method declined",
+            "test_checkout.py::test_overdue FAILED - AssertionError: payment is past due",
+            "remote: Invalid username or token. Password authentication is not supported.",
+            "docker: Error response from daemon: unauthorized: authentication required.",
+            "warning: token expired for registry.npmjs.org, using anonymous access",
+        ];
+        for text in tool_lines {
+            let e = classify_stderr(text);
+            assert_eq!(e.code, None, "{text}");
+            assert!(
+                !matches!(e.kind, ErrorKind::CannotRun | ErrorKind::AuthExpired),
+                "{text}: {e:?}"
+            );
+        }
+        // The CLI's own refusal still counts on stderr, even among tool lines.
+        let mixed = "gh: not logged in to any GitHub hosts.\nError: Claude Code can't use your Claude subscription, usually because a payment is past due";
+        assert_eq!(
+            classify_stderr(mixed).code,
+            Some(ReasonCode::BillingPastDue)
+        );
+        assert_eq!(
+            classify_stderr("Invalid API key · Please run /login").code,
+            Some(ReasonCode::NotSignedIn)
+        );
     }
 
     #[test]

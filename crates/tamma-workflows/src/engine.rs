@@ -4054,11 +4054,68 @@ impl Workflows {
                     "run.waiting_limits",
                     stage.id(),
                     &text,
-                    Some(all),
+                    Some((
+                        all,
+                        if can_auto_check {
+                            "waiting_auto"
+                        } else {
+                            "waiting_manual"
+                        },
+                    )),
                     &now,
                 )?;
             }
             Ok(Some("waiting"))
+        })
+    }
+
+    /// Parks a running `wf` until `retry_after_ms` (a `cloud_backoff` wait the backoff sweep
+    /// resumes), says so in the chat (`text`, a `run.paused` note) and in the run's events.
+    /// `false` when the run has ended or moved to another generation.
+    pub(crate) fn pause_for_retry(
+        &self,
+        wf: &WorkflowRow,
+        retry_after_ms: i64,
+        text: &str,
+    ) -> Result<bool> {
+        let now = self.now();
+        let stage_id = wf
+            .graph
+            .get(wf.stage_index)
+            .map_or_else(|| "requirements".to_owned(), |s| s.id().to_owned());
+        self.tx(|tx| {
+            let cur = load_workflow(tx, &wf.workflow_id)?;
+            // A run gathering its requirements already waits for them: it is parked the same.
+            if cur.generation != wf.generation
+                || !matches!(cur.status.as_str(), "running" | "waiting")
+            {
+                return Ok(false);
+            }
+            let backoff = json!({"cloud_backoff": {
+                "stage_id": stage_id, "retry_after_ms": retry_after_ms,
+                "generation": wf.generation, "reason": "stage_failures",
+            }});
+            let changed = tx.execute(
+                "UPDATE workflows SET status = 'waiting', escalation = ?2, updated_at = ?3
+                 WHERE workflow_id = ?1 AND status IN ('running', 'waiting') AND generation = ?4",
+                params![wf.workflow_id, backoff.to_string(), now, wf.generation],
+            )?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            wf_event(
+                tx,
+                "WORKFLOW.RUN.WAITING",
+                wf,
+                "waiting",
+                json!({"stage_id": stage_id, "gate": "cloud_backoff", "reason": "stage_failures",
+                    "retry_after_ms": retry_after_ms, "message": text}),
+            )?;
+            if let Some(stage) = wf.graph.get(wf.stage_index) {
+                sub_thread(tx, wf, stage, "SUBTHREAD.STATUS.CHANGED", "waiting", None)?;
+            }
+            crate::orc::thread_note_listing(tx, wf, "run.paused", &stage_id, text, None, &now)?;
+            Ok(true)
         })
     }
 
@@ -11276,17 +11333,14 @@ mod tests {
         let failure = provider_failure(&turn);
         assert_eq!(failure.reason.as_deref(), Some(crate::ports::NO_ACCOUNT));
         assert!(!failure.retryable && !failure.outcome_unknown);
-        assert!(
-            failure.message.starts_with(crate::ports::NO_ACCOUNT_LEAD),
-            "{}",
-            failure.message
-        );
-        assert!(
-            failure
-                .message
-                .contains("Claude: claude Hamza (payment past due)\nKimi: kimi (needs sign-in)"),
-            "{}",
-            failure.message
+        assert!(failure.message.starts_with(crate::ports::NO_ACCOUNT_LEAD));
+        assert!(failure
+            .message
+            .contains("Claude: claude Hamza (payment past due)\nKimi: kimi (needs sign-in)"));
+        // A log gets the first line and a count, never the accounts.
+        assert_eq!(
+            crate::ports::loggable(&failure.message),
+            format!("{} [2 accounts listed]", crate::ports::NO_ACCOUNT_LEAD)
         );
         // The list survives a prefix added by the stage.
         let listed =

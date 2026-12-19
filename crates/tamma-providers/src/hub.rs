@@ -3055,7 +3055,7 @@ impl HubState {
             .filter(|e| !e.instance_id.eq_ignore_ascii_case(me))
             .filter_map(|e| self.registry.live(&e.instance_id).ok())
             .find(|other| {
-                account_can_run(self, other)
+                account_can_run(self, other, now)
                     && !self
                         .health_issue(other, now)
                         .is_some_and(crate::health::HealthIssue::blocks_work)
@@ -3065,7 +3065,7 @@ impl HubState {
 
     fn account_status(&self, inst: &ProviderInstance, now: i64) -> &'static str {
         let u = self.usage.get(&inst.instance_id.fold_key());
-        if u.is_some_and(|u| u.cannot_run.is_some()) {
+        if u.is_some_and(|u| u.cannot_run_at(now).is_some()) {
             "cannot_run"
         } else if u.is_some_and(|u| u.hard_block.is_some()) {
             "exhausted"
@@ -6378,7 +6378,7 @@ impl ProviderHub {
             "renewal": u.renewal,
             // An account that cannot run says so (and why) instead of any older reason; a
             // signed-out account says it needs sign-in even before a usage check noticed.
-            "unavailable": match &u.cannot_run {
+            "unavailable": match u.cannot_run_at(now) {
                 Some(code) => json!({"reason": "cannot_run", "code": code}),
                 None if inst.state == InstanceState::AuthRequired => {
                     json!(Unavailability::AuthRequired)
@@ -6450,7 +6450,7 @@ impl ProviderHub {
             .then(|| {
                 st.usage
                     .get(&inst.instance_id.fold_key())
-                    .and_then(|u| u.cannot_run.clone())
+                    .and_then(|u| u.cannot_run_at(now).map(str::to_owned))
             })
             .flatten();
         Some(crate::health::AccountHealth {
@@ -6492,7 +6492,7 @@ impl ProviderHub {
                     "provider": inst.driver.display_provider(),
                     "driver": inst.driver.wire(),
                     "inFallbackList": in_fallback_list,
-                    "canRun": account_can_run(&inner.state, inst),
+                    "canRun": account_can_run(&inner.state, inst, now),
                     "state": s.state,
                     "usedPct": s.used_pct.map(f64::round),
                     "window": s.window,
@@ -6596,7 +6596,7 @@ impl ProviderHub {
                     "account": account_label(inst),
                     "provider": inst.driver.display_provider(),
                     "driver": inst.driver.wire(),
-                    "canRun": account_can_run(&inner.state, inst),
+                    "canRun": account_can_run(&inner.state, inst, self.now()),
                     "inFallbackList": in_fallback_list,
                     "models": models,
                     "defaultModel": inst.default_model.as_deref().filter(|m| safe_model_metadata(m)),
@@ -7023,10 +7023,13 @@ impl ProviderHub {
                 ErrorKind::CannotRun => {
                     let usage = inner.state.usage_mut(&current);
                     usage.last_checked_ms = Some(now);
-                    usage.cannot_run = Some(
-                        e.code
-                            .map_or("cannot_run", crate::driver::ReasonCode::as_str)
-                            .to_owned(),
+                    usage.set_cannot_run(
+                        Some(
+                            e.code
+                                .map_or("cannot_run", crate::driver::ReasonCode::as_str)
+                                .to_owned(),
+                        ),
+                        now,
                     );
                 }
                 ErrorKind::AuthExpired => {
@@ -10497,10 +10500,13 @@ impl ProviderHub {
                 }
                 // Set aside (not signed out): the next account takes the work.
                 ErrorKind::CannotRun => {
-                    inner.state.usage_mut(&inst).cannot_run = Some(
-                        err.code
-                            .map_or("cannot_run", crate::driver::ReasonCode::as_str)
-                            .to_owned(),
+                    inner.state.usage_mut(&inst).set_cannot_run(
+                        Some(
+                            err.code
+                                .map_or("cannot_run", crate::driver::ReasonCode::as_str)
+                                .to_owned(),
+                        ),
+                        now,
                     );
                     true
                 }
@@ -11572,12 +11578,50 @@ impl ProviderHub {
         {
             return;
         }
-        usage.cannot_run = code;
+        usage.set_cannot_run(code, now);
         let event = inner
             .state
             .account_event(ev::QUOTA_UPDATED, &current, now, json!({}));
         drop(inner);
         self.emit(vec![event]);
+    }
+
+    /// The person pressed Continue or "check again": every account its own tool refused for
+    /// billing ([`crate::driver::is_billing_refusal`]) is tried again on the next turn (they
+    /// may have paid). A new refusal sets it aside again. Returns the accounts lifted.
+    pub fn recheck_refused_accounts(&self) -> Vec<String> {
+        let now = self.now();
+        let mut inner = self.lock();
+        let refused: Vec<ProviderInstance> = inner
+            .state
+            .registry
+            .list(false)
+            .into_iter()
+            .filter(|inst| {
+                inner
+                    .state
+                    .usage
+                    .get(&inst.instance_id.fold_key())
+                    .and_then(|u| u.cannot_run.as_deref())
+                    .is_some_and(crate::driver::is_billing_refusal)
+            })
+            .cloned()
+            .collect();
+        let mut events = Vec::new();
+        for inst in &refused {
+            inner.state.usage_mut(inst).set_cannot_run(None, now);
+            events.push(
+                inner
+                    .state
+                    .account_event(ev::QUOTA_UPDATED, inst, now, json!({})),
+            );
+        }
+        drop(inner);
+        self.emit(events);
+        refused
+            .into_iter()
+            .map(|i| i.instance_id.to_string())
+            .collect()
     }
 
     fn observe_cli_auth(
@@ -12077,13 +12121,13 @@ fn account_visibility(
     }
 }
 
-fn account_can_run(state: &HubState, inst: &ProviderInstance) -> bool {
+fn account_can_run(state: &HubState, inst: &ProviderInstance, now: i64) -> bool {
     inst.enabled
         && inst.state == InstanceState::Active
         && state
             .usage
             .get(&inst.instance_id.fold_key())
-            .is_none_or(|u| u.cannot_run.is_none())
+            .is_none_or(|u| u.cannot_run_at(now).is_none())
 }
 
 fn named_account(inst: &ProviderInstance) -> crate::health::NamedAccount {

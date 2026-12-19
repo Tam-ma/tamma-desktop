@@ -350,6 +350,9 @@ impl StoreExecutor {
                         .ok_or_else(|| failed("object expected".into()))?;
                     obj.insert("command_id".into(), json!(c.command_id));
                 }
+                if method == "workflow.resume" {
+                    super::workflows::lift_billing_refusals(&state);
+                }
                 let mut out = super::workflows::call(
                     state.workflows.as_ref().ok_or_else(unavailable)?,
                     principal,

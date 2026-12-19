@@ -547,15 +547,21 @@ fn thread_note(
     thread_note_listing(tx, wf, kind, stage, text, None, now)
 }
 
+/// What happens next for a run's note that lists accounts, for the Desktop's own words under
+/// the list (`quota.hint`): `stopped` (press Continue), `waiting_auto` (goes on by itself) or
+/// `waiting_manual` (press Try again).
+pub(crate) type AccountsHint = &'static str;
+
 /// [`thread_note`] that lists every account and why it can't run (`accounts`: the hub's
-/// per-account list), so the Desktop shows it per provider in the person's language.
+/// per-account list, and what happens next: [`AccountsHint`]), so the Desktop shows it per
+/// provider in the person's language.
 pub(crate) fn thread_note_listing(
     tx: &Connection,
     wf: &crate::engine::WorkflowRow,
     kind: &str,
     stage: &str,
     text: &str,
-    accounts: Option<&[Value]>,
+    accounts: Option<(&[Value], AccountsHint)>,
     now: &str,
 ) -> Result<()> {
     let note = record_message(
@@ -573,9 +579,9 @@ pub(crate) fn thread_note_listing(
     )?;
     let mut payload = json!({"projectId": wf.project_id, "text": text, "author": "orc",
         "messageId": note, "kind": kind, "workflowId": wf.workflow_id});
-    if let Some(accounts) = accounts.filter(|a| !a.is_empty()) {
+    if let Some((accounts, hint)) = accounts.filter(|(a, _)| !a.is_empty()) {
         payload["failure"] = json!(crate::ports::PROVIDERS_UNAVAILABLE);
-        payload["quota"] = json!({"accounts": accounts});
+        payload["quota"] = json!({"accounts": accounts, "hint": hint});
     }
     ev("ORC.MESSAGE.APPENDED", payload)
         .tag("projectId", &wf.project_id)
@@ -633,7 +639,15 @@ pub(crate) fn run_failed(
                 "No account can run the {stage} step, so Tamma stopped the run.\n{}\nWhen an account is back or signed in again, press Continue.",
                 tamma_providers::health::accounts_lines(&accounts)
             );
-            thread_note_listing(tx, wf, "run.stopped", stage, &stopped, Some(&accounts), now)?;
+            thread_note_listing(
+                tx,
+                wf,
+                "run.stopped",
+                stage,
+                &stopped,
+                Some((&accounts, "stopped")),
+                now,
+            )?;
             return stop_told(
                 tx,
                 wf,

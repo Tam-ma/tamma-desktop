@@ -3618,14 +3618,6 @@
       "file": "crates/tamma-providers/src/codex_overlay.rs",
       "function": "prepare",
       "kind": "fs_write",
-      "site": "Action::ReplaceEmptyDir => fs::remove_dir(&link)?,"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/codex_overlay.rs",
-      "function": "prepare",
-      "kind": "fs_write",
       "site": "fs::create_dir_all(&target)?;"
     },
     {

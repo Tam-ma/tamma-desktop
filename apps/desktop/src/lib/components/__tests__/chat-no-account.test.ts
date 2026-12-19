@@ -96,6 +96,43 @@ describe("no account can answer the chat", () => {
     expect(i18n.t("chat.accounts.billing_past_due")).not.toBe("payment past due");
   });
 
+  it("keeps a stopped or waiting run's own next step under the list, in English and Arabic", () => {
+    const note = (kind: string, hint: string): MessageItem => {
+      const s = initialDaemonState();
+      applyStoredEvents(
+        s,
+        [stored("ORC.MESSAGE.APPENDED", { projectId: "roombook", text: TEXT, author: "orc", kind, failure: "providers_unavailable", quota: { accounts: [ACCOUNTS[2]], hint } })],
+        true,
+        [] as Effect[],
+      );
+      return s.threads["roombook"]!.find((r) => r.kind === "message") as MessageItem;
+    };
+    const cases: [string, string, RegExp][] = [
+      ["run.stopped", "stopped", /press Continue/],
+      ["run.waiting_limits", "waiting_auto", /goes on by itself/],
+      ["run.waiting_limits", "waiting_manual", /press Try again/],
+    ];
+    for (const [kind, hint, says] of cases) {
+      render(OrcRow, { props: { item: note(kind, hint) } });
+      const list = screen.getByTestId("provider-status-list");
+      expect(list).toHaveTextContent(says);
+      // Not the chat reply's hint: nothing was "saved" for a run note.
+      expect(list).not.toHaveTextContent(/Your message was saved/);
+      cleanup();
+    }
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    render(OrcRow, { props: { item: note("run.stopped", "stopped") } });
+    expect(screen.getByTestId("provider-status-list")).toHaveTextContent(i18n.t("chat.accounts.hintStopped"));
+    expect(i18n.t("chat.accounts.hintStopped")).not.toMatch(/Continue/);
+  });
+
+  it("keeps the saved-message hint for a chat reply no account could answer", () => {
+    const row = reply("providers_unavailable", { accounts: [ACCOUNTS[2]] });
+    render(OrcRow, { props: { item: row } });
+    expect(screen.getByTestId("provider-status-list")).toHaveTextContent(/Your message was saved/);
+  });
+
   it("keeps the plain reason for a stop that lists no accounts", () => {
     const row = reply("quota_exhausted", { workflow_id: "orc-roombook", account_id: "opencode" });
     expect(row.accounts ?? []).toEqual([]);

@@ -1,29 +1,8 @@
-//! Keep Codex credentials and per-account model cache private in the account folder while
-//! sharing resumable sessions, extensions, and thread-writer locks with the normal Codex home.
+//! Keep Codex credentials in the account folder and share resumable sessions and extensions.
 use crate::error::HubError;
 use std::{fs, io, path::Path};
 
-const SHARED: [&str; 6] = [
-    "sessions",
-    "archived_sessions",
-    "shell_snapshots",
-    "skills",
-    "plugins",
-    "thread-writer-locks",
-];
-
-/// Account-private files that must never be symlinked or hard-linked across Codex accounts.
-const PRIVATE_FILES: [&str; 4] = [
-    "auth.json",
-    "auth.lock",
-    "auth.json.lock",
-    "models_cache.json",
-];
-
-/// Shared runtime lock directories: if an isolated Codex home created an empty local directory
-/// here before overlay setup ran, replace it with the shared link so accounts coordinate locks
-/// over the shared `sessions`/`archived_sessions` state.
-const REPLACEABLE_LOCK_DIRS: [&str; 1] = ["thread-writer-locks"];
+const SHARED: [&str; 3] = ["sessions", "skills", "plugins"];
 
 #[cfg(windows)]
 fn link_directory(target: &Path, link: &Path) -> io::Result<()> {
@@ -99,7 +78,7 @@ pub(crate) fn prepare(shared: &Path, account: &Path) -> Result<(), HubError> {
             "Choose separate, non-nested Codex folders",
         ));
     }
-    for name in PRIVATE_FILES {
+    for name in ["auth.json", "auth.lock"] {
         match fs::symlink_metadata(account.join(name)) {
             Ok(meta) if meta.is_file() => {
                 #[cfg(unix)]
@@ -123,43 +102,30 @@ pub(crate) fn prepare(shared: &Path, account: &Path) -> Result<(), HubError> {
     }
 
     // Older managed accounts can already contain real session or extension directories.
-    // Leave non-lock directories private, and only set up sharing for missing entries, empty
-    // local lock directories, and our own links.
-    enum Action {
-        Link,
-        RepointLink,
-        ReplaceEmptyDir,
-    }
+    // Leave these private, and only set up sharing for missing entries and our own links.
     let mut links = Vec::new();
     for name in SHARED {
         let target = shared.join(name);
         let link = account.join(name);
-        let action = match fs::symlink_metadata(&link) {
-            Ok(meta) if meta.is_dir() && !is_directory_link(&meta) => {
-                if REPLACEABLE_LOCK_DIRS.contains(&name)
-                    && fs::read_dir(&link).is_ok_and(|mut it| it.next().is_none())
-                {
-                    Action::ReplaceEmptyDir
-                } else {
-                    continue;
-                }
-            }
-            Ok(_) if points_to(&link, &target) => Action::Link,
+        let mut repoint = false;
+        match fs::symlink_metadata(&link) {
+            Ok(meta) if meta.is_dir() && !is_directory_link(&meta) => continue,
+            Ok(_) if points_to(&link, &target) => {}
             // A link of ours to an older normal Codex home (for example one Tamma inherited from
             // CODEX_HOME before it stopped doing so). Repoint only the link; the old folder and
             // everything in it stay where they are.
             // Nothing changes until every entry has been checked.
             Ok(meta) if is_removable_dir_link(&meta) && is_shared_link_shape(&link, name) => {
-                Action::RepointLink
+                repoint = true;
             }
             Ok(_) => {
                 return Err(HubError::conflict(format!(
                     "The selected Codex folder already contains a different {name} entry"
                 )))
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Action::Link,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
-        };
+        }
         match fs::symlink_metadata(&target) {
             Ok(meta) if meta.is_dir() && tamma_core::paths::canonicalize(&target)? == target => {}
             Ok(_) => {
@@ -170,14 +136,12 @@ pub(crate) fn prepare(shared: &Path, account: &Path) -> Result<(), HubError> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        links.push((name, link, target, action));
+        links.push((name, link, target, repoint));
     }
-    for (name, link, target, action) in links {
+    for (name, link, target, repoint) in links {
         fs::create_dir_all(&target)?;
-        match action {
-            Action::Link => {}
-            Action::RepointLink => remove_link(&link)?,
-            Action::ReplaceEmptyDir => fs::remove_dir(&link)?,
+        if repoint {
+            remove_link(&link)?;
         }
         if let Err(e) = link_directory(&target, &link) {
             if e.kind() != io::ErrorKind::AlreadyExists {
@@ -343,45 +307,5 @@ mod tests {
             fs::canonicalize(&elsewhere).unwrap()
         );
         assert!(!normal.join("sessions").exists());
-    }
-
-    #[test]
-    fn replaces_empty_local_lock_dirs_and_keeps_models_cache_private() {
-        let tmp = tempfile::tempdir().unwrap();
-        let shared = tmp.path().join("normal");
-        let account = tmp.path().join("work");
-        fs::create_dir_all(account.join("thread-writer-locks")).unwrap();
-
-        prepare(&shared, &account).unwrap();
-
-        assert_eq!(
-            fs::canonicalize(account.join("thread-writer-locks")).unwrap(),
-            fs::canonicalize(shared.join("thread-writer-locks")).unwrap()
-        );
-        assert_eq!(
-            fs::canonicalize(account.join("archived_sessions")).unwrap(),
-            fs::canonicalize(shared.join("archived_sessions")).unwrap()
-        );
-        // `sqlite` and `mcp-oauth-locks` stay private to each account (not linked).
-        assert!(!account.join("sqlite").exists());
-        assert!(!account.join("mcp-oauth-locks").exists());
-
-        // A non-empty local lock dir is preserved rather than deleted.
-        let busy = tmp.path().join("busy");
-        fs::create_dir_all(busy.join("thread-writer-locks")).unwrap();
-        fs::write(busy.join("thread-writer-locks").join("busy.lock"), b"held").unwrap();
-        prepare(&shared, &busy).unwrap();
-        assert!(busy.join("thread-writer-locks").join("busy.lock").is_file());
-
-        // Symlinked `models_cache.json` and `auth.json.lock` are rejected so accounts never share them.
-        for private in ["models_cache.json", "auth.json.lock"] {
-            let other = tmp.path().join(format!("other-{private}"));
-            fs::create_dir(&other).unwrap();
-            link_directory(&shared, &other.join(private)).unwrap();
-            assert!(
-                prepare(&shared, &other).is_err(),
-                "{private} must be rejected"
-            );
-        }
     }
 }

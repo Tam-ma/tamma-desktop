@@ -178,7 +178,7 @@
   <article class="group thread-col pt-2" aria-label="{item.author === "orc" ? i18n.t("chat.assistant") : item.author} message" data-role={item.role}>
     {#if item.failure && item.accounts && item.accounts.length > 0}
       <!-- No account could answer: every account per provider, why, and when it resets. -->
-      <ProviderStatusList accounts={item.accounts} />
+      <ProviderStatusList accounts={item.accounts} hint={item.accountsHint ?? null} />
     {:else if item.failure === "quota_exhausted"}
       <!-- Out of usage with no other account left: the real reason and reset time. The chat
            moves to another ranked account on its own when one has usage, so nothing is offered. -->

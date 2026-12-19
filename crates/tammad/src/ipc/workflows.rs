@@ -678,6 +678,18 @@ fn workflow_status_call_with(
     Ok(status)
 }
 
+/// The person pressed Continue on a stopped run: an account its own tool refused for billing
+/// is tried again (they may have paid), instead of waiting out the recheck time. A new
+/// refusal sets it aside again ([`tamma_providers::ProviderHub::recheck_refused_accounts`]).
+pub(crate) fn lift_billing_refusals(state: &ServerState) {
+    if let Some(hub) = state.providers.as_ref() {
+        let lifted = hub.recheck_refused_accounts();
+        if !lifted.is_empty() {
+            tracing::info!(accounts = ?lifted, "continue: trying accounts refused for billing again");
+        }
+    }
+}
+
 pub(crate) async fn dispatch(
     state: &Arc<ServerState>,
     peer: &Peer,
@@ -699,6 +711,9 @@ pub(crate) async fn dispatch(
     let raw = raw.unwrap_or(Value::Null);
     let desktop = peer.user_session == super::UserSessionKind::DesktopCapability;
     let is_agent = super::governance::peer_is_agent(state, peer).await;
+    if method == "workflow.resume" {
+        lift_billing_refusals(state);
+    }
     if method == "orc.start_proposal" {
         if is_agent {
             return Err(RpcError::new(

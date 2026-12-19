@@ -274,6 +274,14 @@ fn event(
 }
 
 /// A fixed-text Tamma message in the project's thread (never request text or answers).
+/// Failed stages in a row before the work run pauses ([`STAGE_RETRY_MS`]) and says so.
+const MAX_STAGE_FAILURES: u32 = 3;
+/// Replies sent back for revision in a row before the same pause: a model that never gives a
+/// usable reply must not loop without end.
+const MAX_STAGE_REVISIONS: u32 = 8;
+/// How long a paused requirements step waits before it is tried again by itself.
+pub(crate) const STAGE_RETRY_MS: i64 = 5 * 60 * 1000;
+
 fn thread_note(tx: &Connection, row: &RequirementsRunRow, text: &str, now: &str) -> Result<()> {
     if row.thread_id != project_thread(&row.project_id) {
         return Ok(());
@@ -1094,6 +1102,7 @@ impl Workflows {
 
     fn requirements_pass(&self, run_id: &str) -> Result<String> {
         let mut consecutive_stage_failures = 0u32;
+        let mut consecutive_revisions = 0u32;
         let mut write_reruns = 0u32;
         loop {
             let row = self.read(|c| store::load(c, run_id))?;
@@ -1110,6 +1119,7 @@ impl Workflows {
             let now_ms = self.now_ms();
             let token = row.bookmark_token.clone().unwrap_or_default();
             let mut stage_failed = false;
+            let mut stage_revised = false;
             let call = match row.phase.as_str() {
                 phase::START => {
                     let ctx = self.read(|c| wire_context(c, &row))?;
@@ -1149,10 +1159,10 @@ impl Workflows {
                             Err(e) => return Err(e),
                         },
                     };
-                    stage_failed = matches!(
-                        receipt.status,
-                        super::ReceiptStatus::Failed | super::ReceiptStatus::NeedsRevision
-                    );
+                    // Only a failed stage counts: a reply sent back for revision is the normal
+                    // review-and-revise cycle (with its own, larger cap below).
+                    stage_failed = receipt.status == super::ReceiptStatus::Failed;
+                    stage_revised = receipt.status == super::ReceiptStatus::NeedsRevision;
                     backend.next_step(&token, row.step_seq, &row.stage, &receipt, now_ms)
                 }
                 phase::RESPOND => {
@@ -1178,25 +1188,43 @@ impl Workflows {
             match call {
                 Ok(advance) => {
                     self.requirements_apply(run_id, advance)?;
-                    if stage_failed {
-                        consecutive_stage_failures = consecutive_stage_failures.saturating_add(1);
-                        if consecutive_stage_failures >= 3 {
-                            let e = WorkflowError::internal(
-                                "Requirements stage failed repeatedly; pausing before retrying.",
-                            );
-                            self.requirements_error(&row, &e)?;
-                            // Never a silent pause: the work run stops with the failure, so
-                            // the Orchestrator and the person hear about it.
-                            self.stop_work_run(&row, &e)?;
-                            return Ok(status::ACTIVE.into());
-                        }
-                        if consecutive_stage_failures >= 2 {
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                100 * u64::from(consecutive_stage_failures),
-                            ));
-                        }
+                    consecutive_stage_failures = if stage_failed {
+                        consecutive_stage_failures.saturating_add(1)
                     } else {
-                        consecutive_stage_failures = 0;
+                        0
+                    };
+                    consecutive_revisions = if stage_revised {
+                        consecutive_revisions.saturating_add(1)
+                    } else {
+                        0
+                    };
+                    let paused = if consecutive_stage_failures >= MAX_STAGE_FAILURES {
+                        Some(format!(
+                            "The requirements {} step failed {MAX_STAGE_FAILURES} times in a row",
+                            row.stage
+                        ))
+                    } else if consecutive_revisions >= MAX_STAGE_REVISIONS {
+                        Some(format!(
+                            "The requirements {} step was sent back {MAX_STAGE_REVISIONS} times in a row without a usable reply",
+                            row.stage
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(why) = paused {
+                        let e = WorkflowError::internal(format!(
+                            "Requirements stage failed repeatedly: {why}; pausing before retrying."
+                        ));
+                        self.requirements_error(&row, &e)?;
+                        // Never a silent pause: the work run waits a while, says so in the
+                        // chat, and tries the step again by itself.
+                        self.pause_work_run(&row, &why)?;
+                        return Ok(status::ACTIVE.into());
+                    }
+                    if consecutive_stage_failures >= 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            100 * u64::from(consecutive_stage_failures),
+                        ));
                     }
                 }
                 Err(e) => {
@@ -1211,17 +1239,72 @@ impl Workflows {
     /// the Orchestrator is told): its step would otherwise sit at "Working" with nothing
     /// running.
     fn stop_work_run(&self, row: &RequirementsRunRow, e: &WorkflowError) -> Result<()> {
-        let Some(work_id) = &row.work_workflow_id else {
-            return Ok(());
-        };
-        if let Ok(wf) = self.read(|c| crate::engine::load_workflow(c, work_id)) {
-            self.fail_workflow(&wf, e)?;
+        match self.work_run_of(row) {
+            Some(wf) => {
+                self.fail_workflow(&wf, e)?;
+            }
+            // No work run to stop: the chat still hears why.
+            None => {
+                let text = match crate::ports::accounts_of(&e.message) {
+                    Some(accounts) => format!(
+                        "No account can run the requirements {} step, so Tamma stopped.\n{}\nWhen an account is back or signed in again, press Continue.",
+                        row.stage,
+                        tamma_providers::health::accounts_lines(&accounts)
+                    ),
+                    None => format!(
+                        "The requirements {} step stopped: {}",
+                        row.stage,
+                        tamma_core::redact::sanitize(crate::ports::without_accounts(&e.message), 300)
+                    ),
+                };
+                let now = self.now();
+                self.tx(|tx| thread_note(tx, row, &text, &now))?;
+            }
         }
         Ok(())
     }
 
+    /// Parks the work run this requirements run belongs to for [`STAGE_RETRY_MS`] and says so
+    /// in the chat (`why`); the backoff sweep then resumes it, which drives the step again.
+    fn pause_work_run(&self, row: &RequirementsRunRow, why: &str) -> Result<()> {
+        let minutes = STAGE_RETRY_MS / 60_000;
+        let text =
+            format!("{why}, so Tamma paused it. It tries again by itself in {minutes} minutes.");
+        let retry_after_ms = self.now_ms().saturating_add(STAGE_RETRY_MS);
+        if let Some(wf) = self.work_run_of(row) {
+            if self.pause_for_retry(&wf, retry_after_ms, &text)? {
+                return Ok(());
+            }
+        }
+        // No work run to park (or it is no longer running): the chat still hears it.
+        let now = self.now();
+        self.tx(|tx| thread_note(tx, row, &text, &now))
+    }
+
+    /// The work run this requirements run belongs to, when there is one and it loads.
+    fn work_run_of(&self, row: &RequirementsRunRow) -> Option<crate::engine::WorkflowRow> {
+        let Some(work_id) = &row.work_workflow_id else {
+            tracing::warn!(run_id = %row.run_id, "requirements run has no work run to tell");
+            return None;
+        };
+        match self.read(|c| crate::engine::load_workflow(c, work_id)) {
+            Ok(wf) => Some(wf),
+            Err(e) => {
+                tracing::warn!(run_id = %row.run_id, work_id, error = %e, "work run did not load");
+                None
+            }
+        }
+    }
+
     fn requirements_error(&self, row: &RequirementsRunRow, e: &WorkflowError) -> Result<()> {
-        tracing::warn!(run_id = %row.run_id, error = %e, "requirements call failed");
+        // A step no account can run carries every account in its message: the log gets only
+        // its first line and a count ([`crate::ports::loggable`]).
+        tracing::warn!(
+            run_id = %row.run_id,
+            code = e.stable_code().unwrap_or_default(),
+            error = %crate::ports::loggable(&e.message),
+            "requirements call failed"
+        );
         let message = tamma_core::redact::sanitize(&e.message, 300);
         let now_ms = self.now_ms();
         self.tx(|tx| {

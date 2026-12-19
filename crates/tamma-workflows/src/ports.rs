@@ -69,6 +69,19 @@ pub fn accounts_of(message: &str) -> Option<Vec<Value>> {
         .filter(|a| !a.is_empty())
 }
 
+/// `message` as a log may carry it: a message with the per-account list ([`accounts_of`]) is
+/// logged as its first line and how many accounts it lists, never the accounts' names or
+/// states, which stay in the thread and the run's own record.
+pub fn loggable(message: &str) -> std::borrow::Cow<'_, str> {
+    match accounts_of(message) {
+        Some(accounts) => {
+            let head = without_accounts(message).lines().next().unwrap_or_default();
+            std::borrow::Cow::Owned(format!("{head} [{} accounts listed]", accounts.len()))
+        }
+        None => std::borrow::Cow::Borrowed(message),
+    }
+}
+
 /// `message` without the per-account list [`accounts_of`] reads.
 pub fn without_accounts(message: &str) -> &str {
     message

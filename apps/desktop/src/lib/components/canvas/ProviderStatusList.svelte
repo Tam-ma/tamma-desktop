@@ -6,10 +6,17 @@
 <script lang="ts">
   import { i18n } from "../../i18n/i18n.svelte";
   import type { MessageKey } from "../../i18n/catalog.en";
-  import type { ProviderStatusEntry } from "../../ipc/types";
+  import type { ProviderStatusEntry, ProviderStatusHint } from "../../ipc/types";
   import { formatResetTime } from "../../usage/limits";
 
-  let { accounts }: { accounts: ProviderStatusEntry[] } = $props();
+  // `hint`: what happens next for a run's note (its Continue or Try again); none for a chat reply.
+  let { accounts, hint = null }: { accounts: ProviderStatusEntry[]; hint?: ProviderStatusHint | null } = $props();
+
+  const HINTS: Record<ProviderStatusHint, MessageKey> = {
+    stopped: "chat.accounts.hintStopped",
+    waiting_auto: "chat.accounts.hintWaitingAuto",
+    waiting_manual: "chat.accounts.hintWaitingManual",
+  };
 
   /** Providers in ranking order, each with its accounts. */
   const groups = $derived.by(() => {
@@ -45,5 +52,5 @@
       </li>
     {/each}
   </ul>
-  <p class="mt-1 text-muted">{i18n.t("chat.accounts.hint")}</p>
+  <p class="mt-1 text-muted">{i18n.t(hint ? HINTS[hint] : "chat.accounts.hint")}</p>
 </div>
