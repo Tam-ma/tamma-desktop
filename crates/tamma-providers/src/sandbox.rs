@@ -1175,6 +1175,16 @@ fn is_exact_mode_0600(_meta: &std::fs::Metadata) -> bool {
     true
 }
 
+/// The per-turn launcher config, written to `<state_root>/sandbox/launchers/<id>.json`.
+///
+/// **External contract.** The test-platform benchmark kit (Tam-ma/test-platform) reads this file
+/// during a Claude turn and re-runs `tammad tamma-sandbox-exec` with its own copy of it, to prove
+/// the write roots hold. It relies on the file's location and on the fields `probe`, `run_root`,
+/// `scratch`, `write_roots`, `failure_marker`, `failure_marker_id`, `seen_marker`,
+/// `seen_marker_id`, `seen_nonce` and `pgids_dir`, plus the `tamma-sandbox-exec` arguments
+/// ([`parse_exec_args`]). `tests::test_platform_kit_contract_is_unchanged` pins all of it. If
+/// that test has to change, tell the test-platform thread too: otherwise the benchmark quietly
+/// records every Claude result as "unproven".
 #[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(not(unix), allow(dead_code))]
 struct LauncherConfig {
@@ -1311,6 +1321,9 @@ type ParseExecErr = (Option<PathBuf>, Option<MarkerIdentity>);
 /// Parses `tamma-sandbox-exec --config <abs> --failure-marker <abs> [--failure-marker-dev <u64> --failure-marker-ino <u64>] -- <cmd...>`.
 /// On Unix, `--failure-marker-dev` and `--failure-marker-ino` are required so `open_failure_marker`
 /// enforces exact `(dev, ino)` identity before reading config JSON.
+///
+/// External contract: the test-platform benchmark kit calls this command directly (see
+/// [`LauncherConfig`]); `tests::test_platform_kit_contract_is_unchanged` pins the arguments.
 fn parse_exec_args(args: &[OsString]) -> Result<ParsedExecArgs, ParseExecErr> {
     let mut it = args.iter();
     if it.next().is_none_or(|a| a != EXEC_MARKER) {
@@ -2499,6 +2512,78 @@ mod tests {
             mcp_bypass: None,
             network: CommandNetwork::Off,
         }
+    }
+
+    /// The test-platform benchmark kit's view of the launcher (see [`LauncherConfig`]): where the
+    /// config file lives, the fields it reads and copies, and the `tamma-sandbox-exec` arguments
+    /// it passes. A failure here is deliberate: change the kit in Tam-ma/test-platform in step,
+    /// and tell its thread, before changing this test.
+    #[cfg(unix)]
+    #[test]
+    fn test_platform_kit_contract_is_unchanged() {
+        // Where the kit finds the config: `<state_root>/sandbox/launchers/<id>.json`.
+        assert_eq!(LAUNCHERS_DIR, "launchers");
+        assert_eq!(EXEC_MARKER, "tamma-sandbox-exec");
+
+        // The fields the kit reads, with their JSON shapes.
+        let cfg = launcher_config(Some(vec![PathBuf::from("/bench/out")]));
+        let v = serde_json::to_value(&cfg).unwrap();
+        for key in [
+            "probe",
+            "run_root",
+            "scratch",
+            "failure_marker",
+            "seen_marker",
+            "seen_nonce",
+            "pgids_dir",
+        ] {
+            assert!(v[key].is_string(), "{key} must stay a string: {v}");
+        }
+        assert_eq!(v["write_roots"], serde_json::json!(["/bench/out"]));
+        for key in ["failure_marker_id", "seen_marker_id"] {
+            assert!(
+                v[key]["dev"].is_u64() && v[key]["ino"].is_u64(),
+                "{key} must stay {{dev, ino}}: {v}"
+            );
+        }
+
+        // A copy the kit writes back, with its own markers, must still load.
+        let kit_copy = r#"{"probe":"/p/tammad","state_root":"/s","home":"/h","run_root":"/s/run","scratch":"/s/tmp","write_roots":["/bench/out"],"read_only":[],"failure_marker":"/kit/1.failed","failure_marker_id":{"dev":7,"ino":8},"seen_marker":"/kit/1.seen","seen_marker_id":{"dev":7,"ino":9},"seen_nonce":"kit","pgids_dir":"/kit/1.pgids","claude_tmpdir":null,"mcp_bypass":null,"network":"off"}"#;
+        let back: LauncherConfig = serde_json::from_str(kit_copy).unwrap();
+        assert_eq!(back.write_roots, Some(vec![PathBuf::from("/bench/out")]));
+        assert_eq!(back.failure_marker, PathBuf::from("/kit/1.failed"));
+        assert_eq!(back.pgids_dir, PathBuf::from("/kit/1.pgids"));
+
+        // The arguments the kit passes.
+        let args: Vec<OsString> = [
+            "tamma-sandbox-exec",
+            "--config",
+            "/kit/1.json",
+            "--failure-marker",
+            "/kit/1.failed",
+            "--failure-marker-dev",
+            "7",
+            "--failure-marker-ino",
+            "8",
+            "--",
+            "sh",
+            "-c",
+            "true",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        let parsed = parse_exec_args(&args).unwrap_or_else(|_| panic!("kit arguments refused"));
+        assert_eq!(parsed.config_path, PathBuf::from("/kit/1.json"));
+        assert_eq!(parsed.failure_marker, PathBuf::from("/kit/1.failed"));
+        assert_eq!(
+            parsed.failure_marker_id,
+            Some(MarkerIdentity { dev: 7, ino: 8 })
+        );
+        assert_eq!(
+            parsed.cmd_args,
+            vec![OsString::from("sh"), "-c".into(), "true".into()]
+        );
     }
 
     /// `TAMMA_SANDBOX_WRITE_ROOTS` unset: the launcher's config file is what it was before the
