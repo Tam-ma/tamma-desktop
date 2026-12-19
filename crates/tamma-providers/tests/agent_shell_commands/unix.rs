@@ -43,6 +43,8 @@ pub fn main() {
         a_background_child_never_holds_up_its_command(&servers);
     }
     a_fifo_in_a_hidden_folder_as_stderr_or_stdin_is_relayed(&turn);
+    #[cfg(target_os = "macos")]
+    write_roots_hold_through_the_launcher();
     review_tamma_own_ports_stay_out_of_reach();
     if std::env::var_os("TAMMA_E2E_CLAUDE").is_some() {
         a_real_claude_turn_runs_a_shell_command(&turn);
@@ -1400,4 +1402,69 @@ fn rev580r4_what_a_command_can_read_of_another_programs_arguments(turn: &Turn) {
             "a command read another program's arguments: {out}"
         );
     }
+}
+
+/// `TAMMA_SANDBOX_WRITE_ROOTS` through the real launcher (`tamma-sandbox-exec`): the turn's
+/// commands write only inside the roots and `TMPDIR`; the run folder and everything else are
+/// read only. (Linux bwrap refuses such a policy: `tamma-sandbox`'s Linux tests.)
+#[cfg(target_os = "macos")]
+fn write_roots_hold_through_the_launcher() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let home = base.join("home");
+    let state = home.join(".tamma");
+    let run = home.join("project");
+    let scratch = state.join("scratch");
+    let root = base.join("bench-out");
+    let elsewhere = base.join("elsewhere");
+    for d in [&run, &scratch, &root, &elsewhere] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(run.join("README"), "readme").unwrap();
+    let sandbox = CommandSandbox::start(SandboxConfig {
+        probe: std::env::current_exe().unwrap().canonicalize().unwrap(),
+        state_root: state.clone(),
+        home: home.clone(),
+    })
+    .unwrap();
+    let (policy, read_only) = sandbox
+        .build_turn_policy(&run, &scratch, Some(std::slice::from_ref(&root)))
+        .unwrap();
+    assert_eq!(policy.write_roots(), Some(&[root.clone()][..]));
+    sandbox.verify_turn(&policy).unwrap();
+    let launcher = sandbox
+        .prepare_launcher(&policy, &read_only, None, false)
+        .unwrap();
+    let shell = |command: &str| {
+        let out = Command::new(launcher.script_path())
+            .arg(command)
+            .current_dir(&run)
+            .env("SHELL", "/bin/zsh")
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let (code, out, err) = shell(&format!(
+        "cat README && echo in > '{}/a.txt' && echo t > \"$TMPDIR/t\" && cat \"$TMPDIR/t\"",
+        root.display()
+    ));
+    assert_eq!((code, out.as_str()), (0, "readmet\n"), "{err}");
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "in\n");
+
+    for target in [
+        run.join("new.txt"),
+        elsewhere.join("x"),
+        home.join("x"),
+        PathBuf::from("/private/tmp").join(format!("tamma-launcher-roots-{}", std::process::id())),
+    ] {
+        let (code, _, _) = shell(&format!("echo x > '{}'", target.display()));
+        assert_ne!(code, 0, "write allowed: {}", target.display());
+        assert!(!target.exists(), "{}", target.display());
+    }
+    println!("agent_shell_commands: write roots hold through the launcher: ok");
 }

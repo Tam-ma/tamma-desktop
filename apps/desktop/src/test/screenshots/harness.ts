@@ -26,7 +26,10 @@ const theme = (query.get("theme") ?? "dark") as ThemePref;
 localStorage.clear();
 ui.load();
 ui.setTheme(theme);
-if (query.get("lang") === "ar") i18n.setLocale("ar");
+if (query.get("lang") === "ar") {
+  i18n.setExperimental(["arabic"]);
+  i18n.setLocale("ar");
+}
 
 const target = document.getElementById("app");
 if (!target) throw new Error("#app mount point missing");
@@ -46,7 +49,10 @@ function previewWindow(platform: ChromePlatform): WindowController {
 }
 
 const chrome = query.get("chrome") as ChromePlatform | null;
-const transport = new DemoTransport({ replyDelayMs: 0 });
+const transport = new DemoTransport({
+  replyDelayMs: 0,
+  ...(query.get("lang") === "ar" ? { experimental: ["arabic"] } : {}),
+});
 mount(App, {
   target,
   props: { transport, ...(chrome ? { chrome: previewWindow(chrome) } : {}) },
@@ -145,6 +151,40 @@ function applyScene(): void {
   else if (scene === "inbox") ui.openView("inbox");
   else if (scene === "quit") ui.quitCount = 3;
   else if (scene === "right") ui.openRight("lawh");
+  else if (scene === "overview") {
+    const pid = daemon.state.activeProjectId ?? daemon.state.projects[0]?.id ?? "demo";
+    daemon.state.milestones = [
+      { id: "ms-d15", name: "Epic D15: Flow Catalog & Overview", projectId: pid, targetDate: "2026-12-30", progress: 0.6 },
+    ];
+    daemon.state.tasks = [
+      { id: "D15-1", title: "15 canonical roles & tiered Settings", status: "done", priority: "high", milestoneId: "ms-d15", projectId: pid, source: "linear", url: "", assignee: "Developer", labels: [] },
+      { id: "D15-26", title: "Live status-answer & right-pane overview", status: "in_progress", priority: "urgent", milestoneId: "ms-d15", projectId: pid, source: "linear", url: "", assignee: "Developer", labels: [] },
+      { id: "D15-27", title: "Wave 7 real-run evidence review", status: "todo", priority: "medium", milestoneId: "ms-d15", projectId: pid, source: "linear", url: "", assignee: null, labels: [] },
+    ];
+    daemon.state.workflowRuns = {
+      "wf-overview": {
+        workflowId: "wf-overview",
+        projectId: pid,
+        definitionId: "adl.feature",
+        issueId: "D15-26",
+        source: "local",
+        status: "running",
+        currentStageId: "implement",
+        stages: {
+          plan: { stageId: "plan", title: "Plan", status: "done", documentId: "doc-plan-d15" },
+          implement: { stageId: "implement", title: "Implement", status: "running" },
+          review: { stageId: "review", title: "Review", status: "waiting", failure: { code: "WAIT", message: "Awaiting reviewer sign-off", details: null } },
+          merge: { stageId: "merge", title: "Merge", status: "waiting" },
+        },
+        updatedAt: Date.now(),
+      },
+    };
+    daemon.state.subThreads = [
+      { id: "sub-tree", workflowId: "wf-overview", projectId: pid, agent: "developer", title: "Status tree", status: "running", lines: [] },
+      { id: "sub-map", workflowId: "wf-overview", projectId: pid, agent: "tester", title: "RTL & a11y", status: "waiting", lines: [] },
+    ];
+    ui.openRight("overview");
+  }
   else if (scene === "empty" && daemon.scratch) daemon.selectProject(daemon.scratch.id);
   else if (scene === "zen") ui.toggleZen();
   else if (scene === "provider-health") providerHealthScene("issues");

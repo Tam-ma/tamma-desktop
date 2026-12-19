@@ -19,8 +19,10 @@ import { escalationTitle, readEscalation } from "../lawh/escalation";
 import {
   DEFAULT_AGENT_MESSAGING_SETTINGS,
   type AccountStatus,
+  type AskQuestionItem,
   type ChatQuotaOffer,
   type ProviderStatusEntry,
+  type ProviderStatusHint,
   type CompletionAskedItem,
   type CompletionCannotCheckHereItem,
   type CompletionCheck,
@@ -32,6 +34,7 @@ import {
   type FailoverEntry,
   type FailoverReason,
   type LawhDecision,
+  type MessageAttachment,
   type OrcItem,
   type PeerMessageItem,
   type PeerMessageStatus,
@@ -291,6 +294,12 @@ export function parseProviderStatus(v: unknown): ProviderStatusEntry[] {
     if (!accountId || !state) return [];
     return [{ accountId, provider: str(a, "provider") ?? "", name: str(a, "name") ?? accountId, state, code: str(a, "code"), resetsAt: num(a, "resets_at_ms") }];
   });
+}
+
+/** What happens next for a run's note that lists accounts (`quota.hint`); `null` for a chat reply. */
+export function providerStatusHint(v: unknown): ProviderStatusHint | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  return oneOf((v as Payload)["hint"], ["stopped", "waiting_auto", "waiting_manual"] as const);
 }
 
 export function parseQuotaOffer(v: unknown): ChatQuotaOffer | null {
@@ -801,7 +810,7 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
   const runningRun = runs.find((r) => r.status === "running" || coding(r));
   const waitingSub = activeSubs.some((s) => s.status === "waiting");
 
-  if (waitingRun || proj.pendingDecisions > 0 || waitingSub) {
+  if (proj.pendingQuestion || waitingRun || proj.pendingDecisions > 0 || waitingSub) {
     proj.status = "waiting_decision";
   } else if (runningRun || activeSubs.some((s) => s.status === "running")) {
     proj.status = "running";
@@ -820,6 +829,16 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
   } else if (!activeRun && runs.length > 0 && activeSubs.length === 0) {
     proj.currentTask = "";
   }
+}
+
+/** A card and a chat question can outlast each other. Recheck the project when its card count changes. */
+export function syncProjectDecisions(state: DaemonState, projectId: string): void {
+  const project = state.projects.find((p) => p.id === projectId);
+  if (!project) return;
+  const count = state.decisions.filter((d) => d.projectId === projectId && d.status === "pending").length;
+  if (project.pendingDecisions === count) return;
+  project.pendingDecisions = count;
+  syncProjectWorkflowStatus(state, projectId);
 }
 
 const RUN_ORIGINS: readonly RunOrigin[] = ["schedule", "project_added", "project_opened", "agent", "orchestrator", "direct"];
@@ -1068,6 +1087,99 @@ export function pushThread(state: DaemonState, projectId: string, item: OrcItem)
   const i = thread.findIndex((x) => x.id === item.id);
   if (i >= 0) thread[i] = item;
   else placeNewRow(thread, item);
+}
+
+function parseAskOptions(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim().slice(0, 256);
+    if (!trimmed || out.includes(trimmed)) continue;
+    out.push(trimmed);
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
+function parseAskQuestions(raw: unknown): AskQuestionItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AskQuestionItem[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const q = item as Payload;
+    const text = typeof q["text"] === "string" ? q["text"].trim().slice(0, 2000) : "";
+    if (!text) continue;
+    const rawId = typeof q["id"] === "string" ? q["id"].trim().slice(0, 64) : "";
+    let id = rawId && !seen.has(rawId) ? rawId : "";
+    if (!id) {
+      let n = out.length + 1;
+      while (seen.has(`q${n}`)) n++;
+      id = `q${n}`;
+    }
+    seen.add(id);
+    out.push({ id, text, options: parseAskOptions(q["options"]) });
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+/**
+ * Pairs a user's reply with the latest open unanswered `asks: true` question card in the
+ * project thread so both the question and the answer display on that same card.
+ */
+export function attachOpenAskAnswer(
+  state: DaemonState,
+  projectId: string,
+  messageId: string,
+  text: string,
+  answeredAt: number,
+  knownAskId?: string | null,
+): string | null {
+  const thread = state.threads[projectId];
+  if (!thread) return null;
+  if (knownAskId) {
+    const idx = thread.findIndex(
+      (row) => row.kind === "message" && row.role === "orc" && row.asks && row.id === knownAskId,
+    );
+    if (idx >= 0) {
+      const ask = thread[idx];
+      if (ask && ask.kind === "message") {
+        thread[idx] = { ...ask, answeredText: text, answeredAt };
+        return ask.id;
+      }
+    }
+  }
+  for (let i = thread.length - 1; i >= 0; i--) {
+    const row = thread[i];
+    if (!row || row.id === messageId) continue;
+    if (row.kind !== "message") continue;
+    if (row.role === "orc" && row.asks) {
+      if (row.answeredText) return null;
+      thread[i] = { ...row, answeredText: text, answeredAt };
+      return row.id;
+    }
+    // Skip non-ask orchestrator messages (e.g. a trailing note after `chat.ask`) so the user's
+    // reply still attaches to the open question card; stop once we reach an earlier user turn.
+    if (row.role === "user") return null;
+  }
+  return null;
+}
+
+/** Rolls back an optimistic answer attachment when sending fails. */
+export function detachOpenAskAnswer(state: DaemonState, projectId: string, askId: string): void {
+  const thread = state.threads[projectId];
+  if (!thread) return;
+  const idx = thread.findIndex(
+    (row) => row.kind === "message" && row.role === "orc" && row.asks && row.id === askId,
+  );
+  if (idx >= 0) {
+    const ask = thread[idx];
+    if (ask && ask.kind === "message") {
+      thread[idx] = { ...ask, answeredText: null, answeredAt: null };
+    }
+  }
 }
 
 /**
@@ -1466,25 +1578,72 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     }
     case "ORC.MESSAGE.SUBMITTED":
     case "ORC.MESSAGE.APPENDED": {
-      const projectId = str(p, "projectId");
+      const projectId = p["projectId"];
+      if (typeof projectId !== "string") return;
       const orc = ev.type === "ORC.MESSAGE.APPENDED";
       const id = (!orc && str(p, "commandId")) || ev.event_id;
+      const timestamp = at(ev);
+      const submittedText = str(p, "text");
+      // Mirror open_questions in crates/tamma-cli/src/chat.rs. Each project keeps its
+      // latest chat.ask until a later submission, even when either event omits text.
+      if (ev.type === "ORC.MESSAGE.SUBMITTED") {
+        const project = state.projects.find((proj) => proj.id === projectId);
+        if (project?.pendingQuestion) {
+          delete project.pendingQuestion;
+          syncProjectWorkflowStatus(state, projectId);
+        }
+      } else if (p["asks"] === true) {
+        ensureProject(state, projectId).pendingQuestion = { id, text: submittedText ?? "", at: timestamp };
+        syncProjectWorkflowStatus(state, projectId);
+      }
       // A message to a thread gathering requirements may omit its text in events; when present
       // render the typed text, otherwise preserve any local echo for the same commandId before
       // falling back to the placeholder.
       const answered = ev.type === "ORC.MESSAGE.SUBMITTED" && str(p, "requirementsRunId") !== null;
-      const submittedText = str(p, "text");
-      const existing = projectId ? state.threads[projectId]?.find((row) => row.id === id) : undefined;
+      const existing = state.threads[projectId]?.find((row) => row.id === id);
       const existingText = existing?.kind === "message" && existing.text.trim() ? existing.text : null;
+      const existingAttachments = existing?.kind === "message" ? existing.attachments : undefined;
+      const parsedAttachments: MessageAttachment[] | undefined = !orc && Array.isArray(p["attachments"])
+        ? p["attachments"].flatMap((raw, idx): MessageAttachment[] => {
+            if (!raw || typeof raw !== "object") return [];
+            const r = raw as Payload;
+            const name = str(r, "name");
+            if (!name) return [];
+            const attId = str(r, "id") ?? `${id}-att-${idx + 1}`;
+            const sizeBytes = typeof r["sizeBytes"] === "number" && Number.isFinite(r["sizeBytes"]) ? Math.max(0, r["sizeBytes"]) : 0;
+            const lineCount = typeof r["lineCount"] === "number" && Number.isFinite(r["lineCount"]) ? Math.max(0, r["lineCount"]) : 0;
+            const preview = str(r, "preview");
+            const localMatch = existingAttachments?.[idx]?.name === name ? existingAttachments[idx] : existingAttachments?.find((a) => a.name === name);
+            return [{
+              id: attId,
+              name,
+              sizeBytes,
+              lineCount,
+              ...(preview !== null ? { preview } : {}),
+              ...(localMatch?.content ? { content: localMatch.content } : {}),
+            }];
+          })
+        : undefined;
+      const attachments = parsedAttachments && parsedAttachments.length > 0 ? parsedAttachments : (!orc ? existingAttachments : undefined);
+      const hasAttachments = Boolean(attachments && attachments.length > 0);
       const text = submittedText?.trim()
         ? submittedText
         : answered
           ? (existingText ?? i18n.t("requirements.thread.sentAnswer"))
-          : null;
-      if (projectId && answered) effects.push({ type: "requirements.refresh", projectId });
-      if (!projectId || !text) return;
+          : hasAttachments
+            ? ""
+            : null;
+      if (answered) effects.push({ type: "requirements.refresh", projectId });
+      if (text === null && !hasAttachments) return;
       // A provider notice from the Orchestrator reads in the person's language.
       const health = orc ? providerHealthText(p["providerHealth"]) : null;
+      const asks = orc && p["asks"] === true;
+      const askOptions = asks ? parseAskOptions(p["options"]) : [];
+      const askQuestions = asks ? parseAskQuestions(p["questions"]) : [];
+      const existingMsg = existing?.kind === "message" ? existing : null;
+      const replyToAskId = !orc
+        ? attachOpenAskAnswer(state, projectId, id, text ?? "", timestamp, existingMsg?.replyToAskId)
+        : null;
       // A Tamma AI run paused on a question: the thread answers it under this note.
       const brainRunId = orc && str(p, "kind") === "tamma_ai.waiting" ? str(p, "runId") : null;
       pushThread(state, projectId, {
@@ -1493,12 +1652,25 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         failure: str(p, "failure"),
         ...(orc && p["quota"] ? { quota: parseQuotaOffer(p["quota"]) } : {}),
         ...(orc && parseProviderStatus(p["quota"]).length > 0 ? { accounts: parseProviderStatus(p["quota"]) } : {}),
+        ...(orc && providerStatusHint(p["quota"]) ? { accountsHint: providerStatusHint(p["quota"]) } : {}),
+        ...(asks
+          ? {
+              asks: true,
+              ...(askOptions.length ? { askOptions } : {}),
+              ...(askQuestions.length ? { askQuestions } : {}),
+              ...(existingMsg?.answeredText
+                ? { answeredText: existingMsg.answeredText, answeredAt: existingMsg.answeredAt ?? null }
+                : {}),
+            }
+          : {}),
+        ...(replyToAskId ? { replyToAskId } : {}),
         ...(brainRunId ? { brainRunId } : {}),
         role: orc ? "orc" : "user",
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),
         ...(orc && p["kind"] === "run.fixing" && !health ? { repairNotice: true } : {}),
-        text: health ?? text,
-        at: at(ev),
+        text: health ?? text ?? "",
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
+        at: timestamp,
         streaming: false,
       });
       return;
@@ -1958,9 +2130,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       };
       if (existing) Object.assign(existing, d);
       else state.decisions.push(d);
-      const proj = ensureProject(state, projectId);
-      proj.pendingDecisions = state.decisions.filter((x) => x.projectId === projectId && x.status === "pending").length;
       pushThread(state, projectId, { kind: "decision", id: `dc-${id}`, decisionId: id, title: normalizedTitle, severity: d.severity, at: d.at });
+      syncProjectDecisions(state, projectId);
       if (d.status === "pending") effects.push({ type: "attention", tab: "lawh" });
       return;
     }
@@ -1970,8 +2141,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!d || !optionId || !d.options.some((o) => o.id === optionId)) return;
       d.lockedOption = optionId;
       d.status = "decided";
-      const proj = state.projects.find((x) => x.id === d.projectId);
-      if (proj) proj.pendingDecisions = state.decisions.filter((x) => x.projectId === proj.id && x.status === "pending").length;
+      syncProjectDecisions(state, d.projectId);
       return;
     }
     case "TASK.GATE.CANCELLED": {
@@ -1979,8 +2149,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!d) return;
       d.lawhStatus = "withdrawn";
       d.status = "decided";
-      const proj = state.projects.find((x) => x.id === d.projectId);
-      if (proj) proj.pendingDecisions = state.decisions.filter((x) => x.projectId === proj.id && x.status === "pending").length;
+      syncProjectDecisions(state, d.projectId);
       return;
     }
     case "READING_ROOM.DECISION.REVISED": {
@@ -1998,6 +2167,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             d.status = "pending";
             d.lockedOption = null;
           }
+          syncProjectDecisions(state, d.projectId);
         }
       }
       effects.push({ type: "lawh.refresh" });
@@ -2042,6 +2212,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         d.lockedOption = optionId;
         d.status = "decided";
         d.lawhStatus = "answered";
+        syncProjectDecisions(state, d.projectId);
       }
       return;
     }
@@ -2974,6 +3145,7 @@ export function applyStoredEvents(
   const clarificationCards = new Set<string>();
   const hookCards = new Set<string>();
   const escalationCards = new Set<string>();
+  const chatQuestions = new Set<string>();
   const eventEffects: Effect[] = suppressTransients ? [] : effects;
   for (const ev of events) {
     if (typeof ev?.seq !== "string" || typeof ev.type !== "string") continue;
@@ -2981,6 +3153,9 @@ export function applyStoredEvents(
     state.lastSeq = ev.seq;
     state.dcb.push(ev);
     projectStoredEvent(state, ev, eventEffects);
+    if (!suppressTransients && ev.type === "ORC.MESSAGE.APPENDED" && ev.payload?.["asks"] === true) {
+      chatQuestions.add(ev.event_id);
+    }
     if (ev.type === "LAWH.DECISION.PUBLISHED" && ev.payload && typeof ev.payload === "object" && (ev.payload as Payload)["taskKind"] === "test_command") {
       const id = str(ev.payload as Payload, "decisionId");
       if (id) testCommandCards.add(id);
@@ -3027,6 +3202,10 @@ export function applyStoredEvents(
       effects.push({ type: "brain.waits.refresh" });
     }
     if (!suppressTransients && limitsChanged && !effects.some((e) => e.type === "limits.read")) effects.push({type: "limits.read"});
+  }
+  // Open Lawh only for a new live question that still needs an answer after the batch.
+  if (chatQuestions.size && state.projects.some((p) => p.pendingQuestion && chatQuestions.has(p.pendingQuestion.id))) {
+    effects.push({ type: "attention", tab: "lawh" });
   }
   if (suppressTransients) {
     // Replayed history hydrates state and background fetches, never transient toast notifications.

@@ -5,6 +5,7 @@
 import type { DaemonStore } from "../stores/daemon.svelte";
 import type { UiStore } from "../stores/ui.svelte";
 import { ui as uiStore } from "../stores/ui.svelte";
+import { i18n } from "../i18n/i18n.svelte";
 import type { DeepLinkRoute } from "../ipc/types";
 import { attachCommand, copyText, isHandoffId, placementFor, type HandoffTab } from "./handoff";
 
@@ -42,10 +43,22 @@ export function applyWorkflowRoute(route: Extract<DeepLinkRoute, { route: "workf
   ui.closeView();
   const tab: HandoffTab = route.tab ?? (route.view === "pr" ? "pr" : "thread");
   const place = placementFor(tab);
-  if (place.right) ui.openRight(place.right);
+  if (place.right === "diff" && !ui.showDiffPrTab) {
+    ui.openRight("overview");
+    ui.notice = {
+      level: "info",
+      message: i18n.t("overview.diffHiddenNotice"),
+      action: {
+        label: i18n.t("overview.diffHiddenAction"),
+        run: () => ui.showSettings("appearance", "window"),
+      },
+    };
+  } else if (place.right) {
+    ui.openRight(place.right);
+  }
   if (place.dock) ui.setDockPanel(place.dock);
   ui.handoff = { workflowId: project.id, cursor: route.cursor ?? null, tab, at: now };
-  if (route.cursor !== undefined) {
+  if (route.cursor !== undefined && !(place.right === "diff" && !ui.showDiffPrTab)) {
     ui.notice = { level: "info", message: `Continuing ${project.name} from the terminal (after event ${route.cursor}).` };
   }
   return true;

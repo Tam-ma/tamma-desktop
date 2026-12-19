@@ -8,7 +8,8 @@
   one click while keeping an inline confirm/feedback step for destructive or
   revision choices. Multi-voter decisions (quorum > 1) keep radio selection
   plus explicit vote/lock submission.
-  Always-escalate decisions need an explicit acknowledgement. A lost CAS race
+  Always-escalate decisions need an explicit acknowledgement. For "Accept as is"
+  that checkbox confirms the upfront override warning. A lost CAS race
   refreshes from the daemon and renders an honest conflict alert (role=alert).
   Pin / snooze / archive are reversible (8 s undo + history) and never touch
   the pending-decision badge.
@@ -42,6 +43,7 @@
   let draft = $state<string | null>(null);
   let pendingOption = $state<string | null>(null);
   let feedback = $state("");
+  let overrideNote = $state("");
   let error = $state<string | null>(null);
   let conflict = $state<string | null>(null);
   let ack = $state(false);
@@ -123,6 +125,10 @@
   const reviewIssueCount = $derived(Array.isArray(decision.documentBody?.["issues"]) ? decision.documentBody["issues"].length : 0);
   const hasRecommendedNonAccept = $derived(decision.options.some((o) => o.id !== "accept" && o.recommended === true));
   const acceptOption = $derived(decision.options.find((o) => o.id === "accept") ?? null);
+  const offersOverride = $derived(
+    Boolean(!isMultiVoter && decision.notDone && acceptOption && (decision.notDoneAcceptAsIs || acceptOption.label === "Accept as is")),
+  );
+  const overrideWarningId = $props.id();
   const UNRESOLVED_ESCALATION_CODES = new Set([
     "ReviewUndecidable",
     "RoundsExhausted",
@@ -146,7 +152,8 @@
   const leading = $derived(decision.options.reduce((m, o) => Math.max(m, o.votes), 0));
   const selectedOption = $derived(decision.options.find((o) => o.id === selected) ?? null);
   const pendingChoice = $derived(decision.options.find((o) => o.id === pendingOption) ?? null);
-  const ackSatisfied = $derived(decision.severity !== "always_escalate" || ack);
+  const requiresAck = $derived(decision.severity === "always_escalate" || offersOverride);
+  const ackSatisfied = $derived(!requiresAck || ack);
   const blockedByCliDaemon = $derived(decision.taskKind === "governance_change" && daemon.needsDesktopRestart);
   const willSettle = $derived(
     isTask ? true : quorum <= 1 || (selectedOption !== null && selectedOption.votes + (selected === decision.myVote ? 0 : 1) >= quorum),
@@ -175,15 +182,25 @@
     return /^(reject|deny|cancel|abort|delete|discard)/i.test(o.id) || /^reject\b/i.test(o.label.trim());
   }
 
-  function isNotDoneOverrideOption(o: DecisionOption): boolean {
-    return Boolean(decision.notDone) && o.id === "accept" && (decision.notDoneAcceptAsIs === true || o.label === "Accept as is");
-  }
-
   function needsTwoStep(o: DecisionOption): boolean {
     if (o.id === "accept" && isRequestChangesReview) return true;
-    if (isNotDoneOverrideOption(o)) return true;
     return o.id === "request_revision" || isDestructiveOption(o);
   }
+
+  function isPrimaryOption(o: DecisionOption): boolean {
+    if (isRequestChangesReview) return o.id === "request_revision";
+    if (o.id === "accept" && (offersOverride || escalationDisallowsAcceptPrimary)) return false;
+    if (decision.notDone && o.recommended && !isDestructiveOption(o)) return true;
+    return !needsTwoStep(o) && (o.recommended || (o.id === "accept" && !hasRecommendedNonAccept));
+  }
+
+  // Inbox refreshes replace the object. Only a different decision or revision needs fresh consent.
+  const decisionVersion = $derived(`${decision.id}:${decision.taskRevision ?? decision.revision}`);
+  $effect(() => {
+    void decisionVersion;
+    ack = false;
+    overrideNote = "";
+  });
 
   let lastClarificationFetchId: string | null = null;
   let lastClarificationFetchLive: typeof daemon.state.live = null;
@@ -256,7 +273,8 @@
   $effect(() => {
     if (locked) {
       error = null;
-      conflict = null;
+      // The conflict refresh can lock the card with someone else's answer.
+      if (!offersOverride) conflict = null;
       draft = null;
       pendingOption = null;
       feedback = "";
@@ -298,7 +316,8 @@
     error = null;
     conflict = null;
     try {
-      const trimmedFeedback = feedback.trim();
+      const isNotDoneOverride = optionId === "accept" && offersOverride;
+      const trimmedFeedback = isNotDoneOverride ? overrideNote.trim() : feedback.trim();
       const soleClarificationReply =
         isClarification &&
         decision.subjectKind === "requirements" &&
@@ -306,11 +325,6 @@
         questions.length === 1 &&
         trimmedFeedback.length > 0;
       const effectiveOptionId = soleClarificationReply ? "accept" : optionId;
-      const isNotDoneOverride =
-        optionId === "accept" &&
-        Boolean(decision.notDone) &&
-        (decision.notDoneAcceptAsIs === true ||
-          decision.options.some((o) => o.id === "accept" && o.label === "Accept as is"));
       const notes = soleClarificationReply
         ? ""
         : isTestCommand && optionId === "accept"
@@ -329,10 +343,13 @@
       const r = decision.escalated
         ? await resumeEscalatedRun({ kind: "local", decisionId: decision.id, optionId: effectiveOptionId, ...(notes ? { notes } : {}), ...withAnswers })
         : await daemon.answerDecision(decision.id, effectiveOptionId, { ...(notes ? { notes } : {}), ...withAnswers, ...(lint !== undefined ? { lintCommand: lint } : {}) });
-      if (r.state === "committed") {
+      if (isNotDoneOverride && r.state === "committed" && r.settled === false) {
+        error = i18n.t("decision.notRecorded", { state: i18n.t("decision.pending") });
+      } else if (r.state === "committed") {
         draft = null;
         pendingOption = null;
         feedback = "";
+        overrideNote = "";
         answers = {};
         command = null;
         lintCommand = null;
@@ -351,10 +368,11 @@
         error =
           r.code === "TEST_COMMAND.LINT_INVALID"
             ? i18n.t("decision.testCommandLintInvalid")
-            : (r.reason ?? i18n.t("decision.notRecorded", { state: r.state }));
+            : (r.reason?.trim() || i18n.t("decision.notRecorded", { state: r.state }));
       }
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      const message = e instanceof Error ? e.message : String(e);
+      error = message.trim() || i18n.t("decision.notRecorded", { state: "unknown" });
     } finally {
       busy = false;
       submittingId = null;
@@ -560,8 +578,11 @@
     </details>
   {/if}
 
-  {#if !locked && conflict}<p class="mt-2 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-danger" role="alert" data-testid="decision-conflict">{conflict}</p>{/if}
-  {#if !locked && error}<p class="mt-2 text-danger" role="alert" data-testid="decision-error">{error}</p>{/if}
+  {#snippet responseAlerts()}
+    {#if conflict}<p class="mt-2 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-danger" role="alert" data-testid="decision-conflict">{conflict}</p>{/if}
+    {#if !locked && error}<p class="mt-2 text-danger" role="alert" data-testid="decision-error">{error}</p>{/if}
+  {/snippet}
+  {#if locked || !offersOverride}{@render responseAlerts()}{/if}
 
   {#if isMultiVoter}
     <div class="mt-3" data-testid="agreement">
@@ -677,9 +698,32 @@
             </button>
           </div>
         {/if}
-        {#if decision.severity === "always_escalate"}
+        {#if offersOverride}
+          <!-- The checkbox confirms the warning. Accept as is sends the answer without
+               growing the chat row to reveal another confirmation below the buttons. -->
+          <p class="text-xs text-warn" id={overrideWarningId} data-testid="decision-not-done-override-warning">
+            {i18n.t("decision.notDoneAcceptAsIsWarning")}
+          </p>
+          <label class="mt-2 flex flex-col gap-1 text-2xs text-muted">
+            <span>{i18n.t("decision.notDoneAcceptAsIsNoteLabel")}</span>
+            <textarea {...plainText}
+              rows="1"
+              class="field h-auto w-full resize-y py-1.5 text-xs"
+              placeholder={i18n.t("decision.notDoneAcceptAsIsNotePlaceholder")}
+              bind:value={overrideNote}
+              disabled={busy}
+            ></textarea>
+          </label>
+        {/if}
+        {#if requiresAck}
           <label class="mt-3 flex items-start gap-2 text-2xs text-muted">
-            <input type="checkbox" class="mt-0.5 accent-[var(--color-danger)]" bind:checked={ack} disabled={blockedByCliDaemon} />
+            <input
+              type="checkbox"
+              class="mt-0.5 accent-[var(--color-danger)]"
+              bind:checked={ack}
+              disabled={busy || blockedByCliDaemon}
+              aria-describedby={offersOverride ? overrideWarningId : undefined}
+            />
             {i18n.t("decision.ack")}
           </label>
         {/if}
@@ -801,19 +845,14 @@
             </div>
           </form>
         {/if}
+        {#if offersOverride}{@render responseAlerts()}{/if}
         {#if visibleOptions.length}
           <div class="flex flex-wrap items-center gap-2" role="group" aria-label={i18n.t("decision.options", { title: displayTitle })} data-testid="decision-actions">
             {#each visibleOptions as o (o.id)}
-              {@const primary = isRequestChangesReview
-                ? o.id === "request_revision"
-                : (Boolean(decision.notDone) && o.recommended === true && !isDestructiveOption(o)) ||
-                  (!needsTwoStep(o) &&
-                    (o.recommended || (o.id === "accept" && !hasRecommendedNonAccept)) &&
-                    !(o.id === "accept" && escalationDisallowsAcceptPrimary))}
               {@const activePending = pendingOption === o.id}
               <button
                 type="button"
-                class="btn btn-sm {primary ? 'btn-primary' : activePending ? 'border-accent bg-active' : ''}"
+                class="btn btn-sm {isPrimaryOption(o) ? 'btn-primary' : activePending ? 'border-accent bg-active' : ''}"
                 disabled={busy || !ackSatisfied || blockedByCliDaemon || testCommandLoading}
                 title={blockedByCliDaemon ? "Restart Tamma to manage settings." : o.detail}
                 data-testid="decision-option-{o.id}"
@@ -848,21 +887,6 @@
                   data-testid="decision-feedback"
                 ></textarea>
               </label>
-            {:else if isNotDoneOverrideOption(pendingChoice)}
-              <p class="text-xs text-warn" data-testid="decision-not-done-override-warning">
-                {i18n.t("decision.notDoneAcceptAsIsWarning")}
-              </p>
-              <label class="mt-2 flex flex-col gap-1 text-2xs text-muted">
-                <span>{i18n.t("decision.notDoneAcceptAsIsNoteLabel")}</span>
-                <textarea {...plainText}
-                  rows="2"
-                  class="field h-auto w-full resize-y py-1.5 text-xs"
-                  placeholder={i18n.t("decision.notDoneAcceptAsIsNotePlaceholder")}
-                  bind:value={feedback}
-                  disabled={busy}
-                  data-testid="decision-feedback"
-                ></textarea>
-              </label>
             {:else if pendingChoice.id === "accept" && isRequestChangesReview}
               <p class="text-xs text-warn" data-testid="decision-request-changes-warning">
                 {reviewIssueCount === 1
@@ -889,7 +913,7 @@
               </button>
               <button
                 type="button"
-                class="btn btn-sm {isDestructiveOption(pendingChoice) || (pendingChoice.id === 'accept' && isRequestChangesReview) || isNotDoneOverrideOption(pendingChoice) ? 'btn-danger' : 'btn-primary'}"
+                class="btn btn-sm {isDestructiveOption(pendingChoice) || (pendingChoice.id === 'accept' && isRequestChangesReview) ? 'btn-danger' : 'btn-primary'}"
                 disabled={!canConfirmPending}
                 data-testid="decision-confirm-submit"
                 onclick={() => void submit(pendingChoice.id)}

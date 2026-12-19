@@ -146,6 +146,9 @@ cases! {
     OrcSteerMirror "orc_steer_mirror" => "orc.steer_mirror", r#"{"project_id":"p","sub_thread_id":"t","text":"hi"}"#
         => r#"{"project_id":"p","sub_thread_id":"t","text":"hi","command_id":"<uuid>"}"#;
     ProviderTurnList "provider_turn_list" => "provider.turn.list", "{}";
+    ContextSearch "context_search" => "context.search", r#"{"project_id":"p1","query":"fts5","all_projects":false,"limit":10}"#;
+    ContextRecall "context_recall" => "context.recall", r#"{"project_id":"p1","thread_key":"t:sub-1","include_parent":true,"format":"markdown"}"#;
+    ContextReindex "context_reindex" => "context.reindex", r#"{"project_id":"p1"}"#;
     DaemonHealthCheck "daemon_health_check" => "daemon.health.check", "{}" => r#"{"quiet":true}"#;
     ActivityList "activity_list" => "activity.list", r#"{"project_id":"p"}"#;
     ActivityUpdates "activity_updates" => "activity.updates", r#"{"project_id":"p","after_seq":"0"}"#;
@@ -196,6 +199,7 @@ cases! {
     ProviderAgyUpdate "provider_agy_update" => "provider.account.agy.update", r#"{"instance_id":"a"}"#;
     ProviderCliInstallPlan "provider_cli_install_plan" => "provider.cli.install.plan", r#"{"driver":"acpRegistry:kimi-code"}"#;
     ProviderCliInstall "provider_cli_install" => "provider.cli.install", r#"{"driver":"claudeAgent","rows":24,"cols":88}"# => r#"{"driver":"claudeAgent","confirmed":false,"allow_elevation":false,"rows":24,"cols":88}"#;
+    ProviderCliInstallDirect "provider_cli_install_direct" => "provider.cli.install.direct", r#"{"driver":"antigravity"}"# => r#"{"driver":"antigravity","confirmed":false,"allow_elevation":false}"#;
     ProviderModelsRefresh "provider_models_refresh" => "provider.account.models.refresh", r#"{"instance_id":"a"}"#;
     ProviderTurnStart "provider_turn_start" => "provider.turn.start", r#"{"workflow_id":"wf","input":"go"}"#;
     ProviderTurnSteer "provider_turn_steer" => "provider.turn.steer", r#"{"turn_id":"t","input":"faster"}"#;
