@@ -68,6 +68,12 @@ pub enum LocalOp {
     CommitReport,
     /// The spec flow writes its accepted documents as files (see [`crate::spec_docs`]).
     WriteDocs,
+    /// `status-answer` live-source status flow (see [`crate::status_answer`]).
+    StatusClassify,
+    StatusGather,
+    StatusReconcile,
+    StatusAnswer,
+    StatusFixStale,
 }
 
 impl LocalOp {
@@ -86,6 +92,11 @@ impl LocalOp {
             LocalOp::CommitApprove | LocalOp::CommitRun => cp::COMMIT_KEY,
             LocalOp::CommitPush => cp::PUSH_KEY,
             LocalOp::WriteDocs => crate::spec_docs::ACTION_KEY,
+            LocalOp::StatusClassify
+            | LocalOp::StatusGather
+            | LocalOp::StatusReconcile
+            | LocalOp::StatusAnswer
+            | LocalOp::StatusFixStale => "fs.read",
             _ => cp::CHECK_KEY,
         }
     }
@@ -187,6 +198,11 @@ impl Workflows {
             LocalOp::HygieneApply => self.hygiene_apply(wf),
             LocalOp::HygieneReport => self.hygiene_report(wf, stage_id),
             LocalOp::WriteDocs => self.write_docs(wf, stage_id),
+            LocalOp::StatusClassify
+            | LocalOp::StatusGather
+            | LocalOp::StatusReconcile
+            | LocalOp::StatusAnswer
+            | LocalOp::StatusFixStale => self.run_status_answer(wf, stage_id, op),
             _ => self.run_commit_push(wf, stage_id, op),
         }
     }

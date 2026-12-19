@@ -3357,6 +3357,20 @@ impl Workflows {
                 normalized: &normalized,
             });
         }
+        // D15-26 flow-selection rule: status-shaped questions ALWAYS route through `status-answer`
+        // (live sources read in this turn, deterministic claim-source check, stale-doc flagging)
+        // rather than a direct orchestrator answer from memory or stale PR bodies.
+        if crate::status_answer::is_status_question(&text) {
+            return self.orc_chat_status_answer(
+                &project,
+                &orc_id,
+                &message_id,
+                &text,
+                principal,
+                p.command_id.as_deref(),
+                &normalized,
+            );
+        }
         let out = self.orc_turn(OrcTurn {
             project: &project,
             orc_id: &orc_id,
