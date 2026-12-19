@@ -1312,6 +1312,8 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                             },
                         ],
                         action_key: None,
+                        assumed: None,
+                        assumption_reason: None,
                         expires_at_ms,
                         questions: Vec::new(),
                     });
@@ -1360,6 +1362,8 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                             },
                         ],
                         action_key: req.receipt.action_key.clone(),
+                        assumed: None,
+                        assumption_reason: None,
                         expires_at_ms,
                         questions: Vec::new(),
                     });
@@ -1407,6 +1411,8 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                     },
                 ],
                 action_key: None,
+                assumed: None,
+                assumption_reason: None,
                 expires_at_ms,
                 questions: Vec::new(),
             });
@@ -1882,6 +1888,7 @@ struct ReqRun {
     step_seq: u32,
     round: u32,
     assumed: bool,
+    assumption_reason: Option<String>,
     /// What the last `incorporate` reported (`new_questions`).
     new_questions: bool,
     /// When the open wait expires.
@@ -1964,13 +1971,26 @@ fn req_wait(r: &mut ReqRun, run_id: &str, stage: &str, questions: Vec<Value>) ->
     r.waiting = Some((wait_id.clone(), stage.to_owned(), questions.clone()));
     r.wait_expires_at_ms = now_ms() + 86_400_000;
     let token = req_mint(r, run_id);
-    req_ok(
-        token,
-        json!({"kind": "await_human", "body": {
-            "wait_id": wait_id, "step_seq": r.step_seq + 1, "stage_id": stage, "kind": kind,
-            "question": question, "options": options, "questions": questions,
-            "expires_at_ms": r.wait_expires_at_ms}}),
-    )
+    let mut body = json!({
+        "wait_id": wait_id,
+        "step_seq": r.step_seq + 1,
+        "stage_id": stage,
+        "kind": kind,
+        "question": question,
+        "options": options,
+        "questions": questions,
+        "expires_at_ms": r.wait_expires_at_ms,
+    });
+    if stage == "approve" {
+        body["action_key"] = json!("doc.accept.acceptance_criteria");
+        if r.assumed {
+            body["assumed"] = json!(true);
+            if let Some(reason) = &r.assumption_reason {
+                body["assumption_reason"] = json!(reason);
+            }
+        }
+    }
+    req_ok(token, json!({"kind": "await_human", "body": body}))
 }
 
 fn requirements_start(ctx: &Ctx, st: &mut State, body: &Value, v2: bool) -> (u16, Value) {
@@ -2058,8 +2078,16 @@ fn requirements_next(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 r.ended = Some(json!(d));
                 req_ok(token, json!(d))
             }
-            _ if r.round >= REQUIREMENTS_MAX_ROUNDS || (r.round > 0 && !r.new_questions) => {
+            _ if r.round >= REQUIREMENTS_MAX_ROUNDS => {
                 r.assumed = true;
+                r.assumption_reason
+                    .get_or_insert_with(|| "round_cap".into());
+                req_execute(ctx, r, &run_id, "write")
+            }
+            _ if r.round > 0 && !r.new_questions => {
+                r.assumed = true;
+                r.assumption_reason
+                    .get_or_insert_with(|| "no_new_questions".into());
                 req_execute(ctx, r, &run_id, "write")
             }
             _ => req_execute(ctx, r, &run_id, "ask"),
@@ -2079,6 +2107,8 @@ fn requirements_next(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 .collect();
             if questions.is_empty() {
                 r.assumed = true;
+                r.assumption_reason
+                    .get_or_insert_with(|| "no_new_questions".into());
                 return req_execute(ctx, r, &run_id, "write");
             }
             req_wait(r, &run_id, "ask", questions)
@@ -2121,6 +2151,12 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
         ("ask", "answer") => req_execute(ctx, r, &run_id, "incorporate"),
         ("ask", "proceed") => {
             r.assumed = true;
+            let reason = if req.answered_by == Some(crate::protocol::AnsweredBy::User) {
+                "user_skipped"
+            } else {
+                "skipped_not_by_person"
+            };
+            r.assumption_reason.get_or_insert_with(|| reason.into());
             req_execute(ctx, r, &run_id, "write")
         }
         ("approve", "change") => req_execute(ctx, r, &run_id, "incorporate"),
@@ -2199,9 +2235,25 @@ fn requirements_active(st: &State, body: &Value) -> (u16, Value) {
         .map(|(id, r)| {
             let wait = r.waiting.as_ref().map(|(wait_id, stage, questions)| {
                 let (kind, question, options) = req_wait_shape(stage);
-                json!({"wait_id": wait_id, "stage_id": stage, "kind": kind,
-                       "question": question, "options": options, "questions": questions,
-                       "expires_at_ms": r.wait_expires_at_ms})
+                let mut w = json!({
+                    "wait_id": wait_id,
+                    "stage_id": stage,
+                    "kind": kind,
+                    "question": question,
+                    "options": options,
+                    "questions": questions,
+                    "expires_at_ms": r.wait_expires_at_ms,
+                });
+                if stage == "approve" {
+                    w["action_key"] = json!("doc.accept.acceptance_criteria");
+                    if r.assumed {
+                        w["assumed"] = json!(true);
+                        if let Some(reason) = &r.assumption_reason {
+                            w["assumption_reason"] = json!(reason);
+                        }
+                    }
+                }
+                w
             });
             json!({"run_id": id, "workflow_id": REQUIREMENTS_WORKFLOW, "workflow_version": "1",
                    "stage_id": r.stage, "stage_label": r.stage,

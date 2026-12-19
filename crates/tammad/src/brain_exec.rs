@@ -4381,6 +4381,8 @@ mod tests {
             question: "?".into(),
             options: vec![],
             action_key: None,
+            assumed: None,
+            assumption_reason: None,
             expires_at_ms: 0,
             questions: vec![],
         };
