@@ -721,23 +721,79 @@ pub fn classify_text(text: &str) -> ProviderError {
     classify_plain(text)
 }
 
+/// Whose bare stderr is read: CLIs with error shapes of their own besides the shared ones
+/// ([`cli_error_lines`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StderrCli {
+    /// Every CLI with no shapes of its own (Claude Code, Codex, Gemini, OpenCode, Cursor, ...).
+    #[default]
+    Shared,
+    /// Kimi Code: a lowercase `error: ...` (`error: failed to run prompt: No model configured.
+    /// Run \`kimi\` and use /login to sign in, ...`, signed out, 2.6.3).
+    Kimi,
+    /// Antigravity (`agy`): `Authentication required. Please visit the URL to log in:`, then
+    /// `Error: authentication timed out.` and a lowercase `error: authentication failed or
+    /// timed out` (signed out, 1.6.1).
+    Antigravity,
+}
+
+impl StderrCli {
+    /// The shapes for a driver's CLI: Kimi Code's registry agent, Antigravity, or the shared.
+    pub fn of(kind: &DriverKind) -> Self {
+        match kind {
+            DriverKind::Antigravity => StderrCli::Antigravity,
+            DriverKind::AcpRegistry(slug) if matches!(slug.as_str(), "kimi-code" | "kimi") => {
+                StderrCli::Kimi
+            }
+            _ => StderrCli::Shared,
+        }
+    }
+
+    /// A line that opens with an error lead only this CLI prints.
+    fn own_lead(self, l: &str) -> bool {
+        match self {
+            StderrCli::Shared => false,
+            StderrCli::Kimi => l.starts_with("error: "),
+            StderrCli::Antigravity => {
+                l.starts_with("error: ") || l.starts_with("Authentication required")
+            }
+        }
+    }
+
+    /// One of the CLI's own lines that says it is not signed in, in words the shared sign-in
+    /// patterns ([`account_refusal`]) don't know.
+    fn signed_out(self, l: &str) -> bool {
+        match self {
+            StderrCli::Shared => false,
+            StderrCli::Kimi => l.starts_with("error: ") && l.contains("use /login to sign in"),
+            StderrCli::Antigravity => matches!(
+                l.trim_end(),
+                "Error: authentication timed out."
+                    | "Error: authentication timed out"
+                    | "error: authentication failed or timed out"
+            ),
+        }
+    }
+}
+
 /// The lines of a CLI's bare stderr that are the CLI's own error, as an allowlist of the
 /// CLIs' error shapes. Stderr also carries what the CLI's tools and test runs printed ("gh: not
 /// logged in", a Jest "\u{2715} shows a banner when payment is past due", a diff's `-
-/// "message": ...`, Rust's `left: "..."`): their billing or sign-in words are never the
-/// account's. A line counts when, unindented, it
+/// "message": ...`, Rust's `left: "..."`, a thrown `Error: ...` and its `at ...` frames): their
+/// billing or sign-in words are never the account's. A line counts when, unindented, it
 /// - opens with an error lead the CLIs print: `Error:`, `Error 403:`/`Error 402 ...`,
 ///   `ERROR:`, `API Error`, `Received an error:`, Codex's `unexpected status 401 ...`, or a
-///   log line's timestamp then `ERROR`;
+///   log line's timestamp then `ERROR`, or one of `cli`'s own ([`StderrCli`]), and is not
+///   the head of a stack trace (an indented `at ...` frame next);
 /// - or is the whole stderr (up to three such lines, a Node runtime's warnings aside), each
 ///   a plain sentence: it starts with a capital letter and carries no test framing (`::`,
 ///   check or cross marks, `expect(`, `assert`).
 ///
-/// Lowercase `error: ...` is no lead. Signed out, codex prints `Error: Not logged in`, gemini
-/// a plain "Please set an Auth method ..." and claude its refusal on stdout, while cargo,
-/// git and test runners print `error: ...` ("error: test failed, to rerun pass ..."). Kimi's
-/// and Antigravity's lowercase errors come over ACP, which does not read stderr here.
-fn cli_error_lines(stderr: &str) -> Vec<&str> {
+/// Lowercase `error: ...` is a lead only for Kimi Code and Antigravity, which print their
+/// own errors that way. Signed out, codex prints `Error: Not logged in`, gemini a plain
+/// "Please set an Auth method ..." and claude its refusal on stdout, while cargo, git and
+/// test runners print `error: ...` ("error: test failed, to rerun pass ...").
+fn cli_error_lines(stderr: &str, cli: StderrCli) -> Vec<&str> {
     static LOG_ERROR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let log_error = LOG_ERROR.get_or_init(|| {
         regex::Regex::new(r"^\[?\d{4}-\d{2}-\d{2}[T ][\d:.]+Z?\]?\s+ERROR\b")
@@ -755,6 +811,7 @@ fn cli_error_lines(stderr: &str) -> Vec<&str> {
             || l.starts_with("Received an error:")
             || codex_status.is_match(l)
             || log_error.is_match(l)
+            || cli.own_lead(l)
     };
     let plain_sentence = |l: &str| {
         const FRAMING: &[&str] = &[
@@ -773,11 +830,19 @@ fn cli_error_lines(stderr: &str) -> Vec<&str> {
         .filter(|l| !l.trim().is_empty() && !runtime_warning(l))
         .collect();
     let unindented = |l: &&str| !l.starts_with(char::is_whitespace);
+    // A thrown error's first line ("Error: Your payment is past due" over "    at
+    // Billing.check (...)"): code that ran threw it, a test's or a tool's, not the CLI's
+    // refusal, which it prints as a message.
+    let stack_head = |i: usize| {
+        lines
+            .get(i + 1)
+            .is_some_and(|next| !unindented(next) && next.trim_start().starts_with("at "))
+    };
     let leads: Vec<&str> = lines
         .iter()
-        .copied()
-        .filter(unindented)
-        .filter(|l| lead(l))
+        .enumerate()
+        .filter(|(i, l)| unindented(l) && lead(l) && !stack_head(*i))
+        .map(|(_, l)| *l)
         .collect();
     if !leads.is_empty() {
         return leads;
@@ -793,7 +858,12 @@ fn cli_error_lines(stderr: &str) -> Vec<&str> {
 /// refusal ([`account_refusal`]). A sign-in failure counts only in the CLI's own sign-in
 /// words (that same pattern set): a bare "401" or "login" never signs the account out.
 pub fn classify_stderr(stderr: &str) -> ProviderError {
-    let own = cli_error_lines(stderr);
+    classify_cli_stderr(StderrCli::Shared, stderr)
+}
+
+/// [`classify_stderr`] with `cli`'s own error shapes ([`StderrCli`]) besides the shared ones.
+pub fn classify_cli_stderr(cli: StderrCli, stderr: &str) -> ProviderError {
+    let own = cli_error_lines(stderr, cli);
     if own.is_empty() {
         // No line is the CLI's own: only what is never the account's plan or sign-in reads
         // through (a rate limit, a prompt too long, a full disk). Quota, usage, plan, model
@@ -804,10 +874,14 @@ pub fn classify_stderr(stderr: &str) -> ProviderError {
             _ => ProviderError::new(ErrorKind::Unknown, stderr),
         };
     }
+    let signed_out = own.iter().any(|l| cli.signed_out(l));
     let own = own.join("\n");
     if !tamma_core::disk_full::mentions_no_space(&own) {
         if let Some(code) = account_refusal(&own) {
             return ProviderError::refused(code, stderr);
+        }
+        if signed_out {
+            return ProviderError::refused(ReasonCode::NotSignedIn, stderr);
         }
     }
     let mut e = classify_plain(&own);
@@ -3063,6 +3137,37 @@ mod r9_account_refusals {
         }
         let all = R10_TEST_OUTPUT.join("\n");
         assert_eq!(classify_stderr(&all).code, None);
+    }
+
+    /// A thrown error's first line, over its `at ...` frames, is code that ran (a test's or a
+    /// tool's), not the CLI's refusal; the same words as the CLI's own message still are.
+    #[test]
+    fn a_thrown_errors_stack_is_never_a_refusal() {
+        let stack =
+            "Error: Your payment is past due\n    at Billing.check (src/billing.js:12:11)\n    at Object.<anonymous> (src/billing.test.js:8:5)";
+        for cli in [StderrCli::Shared, StderrCli::Kimi, StderrCli::Antigravity] {
+            assert_eq!(classify_cli_stderr(cli, stack).code, None, "{cli:?}");
+        }
+        assert_eq!(
+            classify_stderr("Error: Your payment is past due").code,
+            Some(ReasonCode::BillingPastDue)
+        );
+    }
+
+    /// Lowercase `error:` is a lead only for the CLIs that print it (Kimi Code, Antigravity):
+    /// elsewhere it is cargo's, git's or a test runner's.
+    #[test]
+    fn lowercase_error_is_kimis_and_agys_lead_only() {
+        let text =
+            "  \u{2715} renders the banner\nerror: Your membership has expired. Renew to continue.";
+        assert_eq!(classify_stderr(text).code, None);
+        for cli in [StderrCli::Kimi, StderrCli::Antigravity] {
+            assert_eq!(
+                classify_cli_stderr(cli, text).code,
+                Some(ReasonCode::SubscriptionUnusable),
+                "{cli:?}"
+            );
+        }
     }
 
     /// Review of #897 (round 4): stderr with no line of the CLI's own is never read as the
