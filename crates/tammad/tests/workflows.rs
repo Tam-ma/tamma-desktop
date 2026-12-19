@@ -2737,3 +2737,42 @@ mod watch_tools;
 
 #[path = "workflows/acceptance_answers.rs"]
 mod acceptance_answers;
+
+/// D15-26: Desktop's Overview reads its status from the `status-answer` flow, over RPC, without
+/// a chat message and without asking a model.
+#[tokio::test]
+async fn the_overview_status_comes_from_a_status_answer_run_and_never_touches_the_chat() {
+    let fx = Fx::new();
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    let out = call(
+        &mut c,
+        "workflow.status_answer",
+        json!({"project_id": "example"}),
+    )
+    .await;
+    assert_eq!(out["status"], "completed", "{out}");
+    assert_eq!(out["project_id"], "example");
+    assert!(out["claims"].is_array(), "{out}");
+    assert!(out["stale_items"].is_array(), "{out}");
+    assert_eq!(out["computed_check_ok"], true, "{out}");
+    let run = call(
+        &mut c,
+        "workflow.status",
+        json!({"workflow_id": out["workflow_id"]}),
+    )
+    .await;
+    assert_eq!(run["definition_id"], "status-answer", "{run}");
+    let types = store_types(&mut c).await;
+    assert!(
+        types.iter().any(|t| t == "STATUS.ANSWER.COMPLETED"),
+        "{types:?}"
+    );
+    assert!(
+        !types.iter().any(|t| t == "ORC.MESSAGE.APPENDED"),
+        "{types:?}"
+    );
+    let err = call_err(&mut c, "workflow.status_answer", json!({})).await;
+    assert!(err.message.contains("project_id"), "{}", err.message);
+    daemon.shutdown().await;
+}

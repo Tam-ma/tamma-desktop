@@ -291,6 +291,10 @@ pub enum DaemonOp {
     WorkflowStatus {
         workflow_id: String,
     },
+    /// The Overview's status: a `status-answer` run's sourced claims (`workflow.status_answer`).
+    WorkflowStatusAnswer {
+        project_id: String,
+    },
     /// Where a run's time went, from the event store (`workflow.timing`).
     WorkflowTiming {
         workflow_id: String,
@@ -2460,6 +2464,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::WorkflowStatus { workflow_id } => {
             m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
             "workflow.status"
+        }
+        DaemonOp::WorkflowStatusAnswer { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "workflow.status_answer"
         }
         DaemonOp::WorkflowTiming { workflow_id } => {
             m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));

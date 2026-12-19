@@ -21,10 +21,44 @@ import type {
   TaskItem,
   WorkflowRunState,
 } from "../ipc/types";
+import { isWorkRole, roleNameKey } from "../settings/roles";
 import type { DaemonState } from "../stores/reducer";
 import type { PendingApproval } from "../usage/provider-setup";
+import type { ParsedLink } from "./status-answer";
+
+/** The `status-answer` flow's definition id (tammad `status_answer::DEFINITION_ID` and its alias). */
+export const STATUS_ANSWER_DEFINITIONS: readonly string[] = ["status-answer", "adl.status-answer"];
+
+export function isStatusAnswerRun(run: Pick<WorkflowRunState, "definitionId">): boolean {
+  return run.definitionId !== null && STATUS_ANSWER_DEFINITIONS.includes(run.definitionId);
+}
 
 export type OverviewApproval = PendingApproval & { projectId?: string; subThreadId?: string | null };
+
+/**
+ * What the Overview's status is read from, for one project: when this changes, the status
+ * is asked again. A status check's own run is left out, so asking never makes it ask again.
+ */
+export function overviewStatusFingerprint(
+  state: Pick<DaemonState, "workflowRuns" | "decisions" | "tasks" | "completions" | "subThreads" | "projects">,
+  approvals: readonly OverviewApproval[],
+  projectId: string,
+): string {
+  const parts: string[] = [];
+  for (const r of Object.values(state.workflowRuns)) {
+    if (r.projectId !== projectId || isStatusAnswerRun(r)) continue;
+    const stages = Object.values(r.stages).map((st) => `${st.stageId}=${st.status}`).join(",");
+    parts.push(`r|${r.workflowId}|${r.status}|${r.currentStageId ?? ""}|${stages}`);
+  }
+  for (const d of state.decisions) if (!d.projectId || d.projectId === projectId) parts.push(`d|${d.id}|${d.status}|${d.lawhStatus ?? ""}`);
+  for (const t of state.tasks) if (!t.projectId || t.projectId === projectId) parts.push(`t|${t.id}|${t.status}`);
+  for (const c of Object.values(state.completions)) if (!c.projectId || c.projectId === projectId) parts.push(`c|${c.id}|${c.verdict}|${c.closed ? 1 : 0}`);
+  for (const s of state.subThreads) if (s.projectId === projectId) parts.push(`s|${s.id}|${s.status}`);
+  for (const a of approvals) if (!a.projectId || a.projectId === projectId) parts.push(`a|${a.turnId}|${a.requestId}`);
+  const pr = state.projects.find((p) => p.id === projectId)?.pr;
+  if (pr) parts.push(`p|${pr.number}|${pr.state}|${pr.checks}`);
+  return parts.sort().join("\n");
+}
 
 export type WorkStatus =
   | "planned"
@@ -110,6 +144,8 @@ export interface SourceLink {
   label: string;
   id?: string | undefined;
   url?: string | undefined;
+  /** The source's own link as status-answer read it (`tamma://workflow/<id>`, `https://…`). */
+  link?: string | undefined;
 }
 
 export interface OverviewStatusLine {
@@ -119,13 +155,8 @@ export interface OverviewStatusLine {
   source: SourceLink;
   stale?: boolean | undefined;
   staleNote?: string | undefined;
-}
-
-export interface OverviewStatusSummary {
-  done: OverviewStatusLine[];
-  waiting: OverviewStatusLine[];
-  next: OverviewStatusLine[];
-  staleFlags: OverviewStatusLine[];
+  /** For a stale flag: the live source that disagrees with it. */
+  live?: ParsedLink | undefined;
 }
 
 export interface OverviewUserTask {
@@ -133,6 +164,8 @@ export interface OverviewUserTask {
   title: string;
   status: WorkStatus;
   detail?: string | undefined;
+  /** The other grouping's label: the role in the by-person view, the holder in the by-role view. */
+  tag?: string | undefined;
   target: OverviewNodeTarget;
 }
 
@@ -224,8 +257,10 @@ export interface OverviewDocItem {
 export interface OverviewModel {
   project: Project | null;
   offlineNote: boolean;
-  status: OverviewStatusSummary;
+  /** Current tasks grouped by who holds them: you, other people, Tamma's agents. */
   byUser: OverviewUserGroup[];
+  /** The same tasks grouped by the role doing them. */
+  byRole: OverviewUserGroup[];
   tree: OverviewTreeNode | null;
   subway: OverviewSubwayMap;
   docs: OverviewDocItem[];
@@ -349,15 +384,6 @@ function stageWorkStatus(run: WorkflowRunState, stage: WorkflowRunState["stages"
   return runSt === "blocked" || runSt === "waiting_on_person" ? runSt : st;
 }
 
-/** The most recently updated run for the same issue (or the run itself when it has none). */
-function newestRunFor(runs: readonly WorkflowRunState[], run: WorkflowRunState): WorkflowRunState {
-  if (!run.issueId) return run;
-  // Ties break on the workflow id, so exactly one run per issue counts as newest.
-  const newer = (a: WorkflowRunState, b: WorkflowRunState): boolean =>
-    b.updatedAt > a.updatedAt || (b.updatedAt === a.updatedAt && b.workflowId > a.workflowId);
-  return runs.filter((r) => r.issueId === run.issueId).reduce((a, b) => (newer(a, b) ? b : a), run);
-}
-
 export type OverviewTranslator = (key: MessageKey, params?: Params) => string;
 
 const MAX_DONE_TASK_STATIONS = 4;
@@ -403,8 +429,9 @@ export function buildOverviewModel({ state, approvals, lawhEnabled, subThreads, 
 
   const projectId = project?.id ?? null;
   const projectRuns = Object.values(state.workflowRuns)
-    .filter((r) => !projectId || r.projectId === projectId)
-    // Newest first; ties break on the workflow id, the same order `newestRunFor` uses.
+    // A status check (`status-answer`) is how the Overview reads status, not work to show.
+    .filter((r) => (!projectId || r.projectId === projectId) && !isStatusAnswerRun(r))
+    // Newest first; ties break on the workflow id.
     .sort((a, b) => b.updatedAt - a.updatedAt || (b.workflowId > a.workflowId ? 1 : b.workflowId < a.workflowId ? -1 : 0));
 
   const projectTasks = state.tasks.filter((t) => !projectId || !t.projectId || t.projectId === projectId);
@@ -420,20 +447,8 @@ export function buildOverviewModel({ state, approvals, lawhEnabled, subThreads, 
   const projectCompletions: RunCompletionItem[] = Object.values(state.completions).filter(
     (c) => !projectId || !c.projectId || c.projectId === projectId,
   );
-  const projectThreadItems: OrcItem[] = projectId ? (state.threads[projectId] ?? []) : [];
 
-  const status = buildStatusSummary({
-    project,
-    runs: projectRuns,
-    tasks: projectTasks,
-    decisions: projectDecisions,
-    approvals: projectApprovals,
-    completions: projectCompletions,
-    threadItems: projectThreadItems,
-    t,
-  });
-
-  const byUser = buildUserGroups({
+  const assigned = collectAssignedTasks({
     runs: projectRuns,
     tasks: projectTasks,
     subThreads: projectSubThreads,
@@ -441,6 +456,8 @@ export function buildOverviewModel({ state, approvals, lawhEnabled, subThreads, 
     approvals: projectApprovals,
     t,
   });
+  const byUser = groupAssigned(assigned, "person");
+  const byRole = groupAssigned(assigned, "role");
 
   const tree = project
     ? buildStatusTree({
@@ -472,256 +489,89 @@ export function buildOverviewModel({ state, approvals, lawhEnabled, subThreads, 
   return {
     project,
     offlineNote: !lawhEnabled,
-    status,
     byUser,
+    byRole,
     tree,
     subway,
     docs,
   };
 }
 
-function buildStatusSummary(args: {
-  project: Project | null;
-  runs: WorkflowRunState[];
-  tasks: TaskItem[];
-  decisions: LawhDecision[];
-  approvals: OverviewApproval[];
-  completions: RunCompletionItem[];
-  threadItems: OrcItem[];
-  t: OverviewTranslator;
-}): OverviewStatusSummary {
-  const { t } = args;
-  const done: OverviewStatusLine[] = [];
-  const waiting: OverviewStatusLine[] = [];
-  const next: OverviewStatusLine[] = [];
-  const staleFlags: OverviewStatusLine[] = [];
-  const youLabel = t("overview.actor.you");
-
-  // 1. Live decisions (decided -> done; pending -> waiting on you; stale -> flagged).
-  for (const d of args.decisions) {
-    if (d.lawhStatus === "stale") {
-      staleFlags.push({
-        id: `stale-dec-${d.id}`,
-        text: d.title,
-        stale: true,
-        staleNote: t("overview.reason.stale"),
-        source: { kind: "decision", label: t("overview.source.decision"), id: d.id, url: d.url || undefined },
-      });
-    }
-    if (d.status === "decided") {
-      const choice = d.options.find((o) => o.id === d.lockedOption)?.label ?? d.lockedOption ?? t("overview.reason.decided");
-      done.push({
-        id: `done-dec-${d.id}`,
-        text: `${d.title}: ${choice}`,
-        source: { kind: "decision", label: t("overview.source.decision"), id: d.id, url: d.url || undefined },
-      });
-    } else {
-      waiting.push({
-        id: `wait-dec-${d.id}`,
-        text: d.title,
-        waitingOn: youLabel,
-        source: {
-          kind: "decision",
-          label: d.source === "task" ? t("overview.source.taskGate") : t("overview.source.decision"),
-          id: d.id,
-          url: d.url || undefined,
-        },
-      });
-    }
-  }
-
-  // 2. Pending tool/action approvals.
-  for (const a of args.approvals) {
-    waiting.push({
-      id: `wait-appr-${a.turnId}-${a.requestId}`,
-      text: a.summary || a.toolName,
-      waitingOn: youLabel,
-      source: { kind: "inbox", label: t("overview.source.approval"), id: a.requestId },
-    });
-  }
-
-  // 3. Workflow runs (done, waiting, active/next).
-  for (const run of args.runs) {
-    const label = run.issueId || run.definitionId || t("overview.source.run");
-    const wStatus = runStatusToWorkStatus(run);
-    if (wStatus === "done") {
-      done.push({
-        id: `done-run-${run.workflowId}`,
-        text: t("overview.reason.runCompleted", { label }),
-        source: { kind: "run", label: t("overview.source.run"), id: run.workflowId },
-      });
-    } else if (
-      run.status === "cancelled" ||
-      (wStatus === "blocked" && !runIsLive(run) && !run.codingStalled && run !== newestRunFor(args.runs, run))
-    ) {
-      // A cancelled run, or an older failed run that a newer run of the same work replaced,
-      // is history: it waits on nobody.
-      continue;
-    } else if (wStatus === "waiting_on_person" || wStatus === "blocked") {
-      const reason = runWaitingReason(run, t) ?? t(STATUS_META[wStatus].labelKey);
-      waiting.push({
-        id: `wait-run-${run.workflowId}`,
-        text: t("overview.reason.runWaiting", { label, reason }),
-        waitingOn: wStatus === "waiting_on_person" ? youLabel : undefined,
-        source: { kind: "run", label: t("overview.source.run"), id: run.workflowId },
-      });
-    } else {
-      const stage = run.currentStageId ? run.stages[run.currentStageId] : undefined;
-      next.push({
-        id: `next-run-${run.workflowId}`,
-        text: stage
-          ? t("overview.reason.runStage", { label, stage: stage.title || stage.stageId })
-          : t("overview.reason.runStage", { label, stage: t("overview.status.inProgress") }),
-        source: { kind: "run", label: t("overview.source.run"), id: run.workflowId },
-      });
-    }
-  }
-
-  // 4. Completions & explicit next steps.
-  for (const comp of args.completions) {
-    if (comp.verdict === "all_done" || comp.verdict === "ready_to_merge") {
-      done.push({
-        id: `done-comp-${comp.id}`,
-        text: comp.summary || t("overview.status.done"),
-        source: { kind: "run", label: t("overview.source.completion"), id: comp.workflowId },
-      });
-    }
-    if (comp.nextStep && !comp.closed) {
-      next.push({
-        id: `next-comp-${comp.id}`,
-        text: comp.nextStep.label,
-        source: { kind: "run", label: t("overview.source.run"), id: comp.workflowId },
-      });
-    }
-  }
-
-  // 5. PR status & stale-PR check.
-  if (args.project?.pr) {
-    const pr = args.project.pr;
-    const prLabel = t("overview.source.pr", { number: pr.number });
-    if (pr.state === "merged") {
-      done.push({
-        id: `done-pr-${pr.number}`,
-        text: t("overview.reason.runCompleted", { label: prLabel }),
-        source: { kind: "pr", label: prLabel, url: pr.url },
-      });
-    } else if (pr.checks === "failing") {
-      waiting.push({
-        id: `wait-pr-${pr.number}`,
-        text: t("overview.reason.prChecksFailing", { number: pr.number }),
-        waitingOn: t("overview.actor.ci"),
-        source: { kind: "pr", label: prLabel, url: pr.url },
-      });
-    } else {
-      next.push({
-        id: `next-pr-${pr.number}`,
-        text: t("overview.reason.prSummary", { number: pr.number, state: t("overview.status.inReview") }),
-        source: { kind: "pr", label: prLabel, url: pr.url },
-      });
-    }
-  }
-
-  // 6. Pending start proposals in the thread.
-  for (const item of args.threadItems) {
-    if (item.kind === "activity" && item.proposalId) {
-      waiting.push({
-        id: `wait-prop-${item.proposalId}`,
-        text: item.label,
-        waitingOn: youLabel,
-        source: { kind: "inbox", label: t("overview.source.startApproval"), id: item.proposalId },
-      });
-    }
-  }
-
-  // 7. Queued / done tracker tasks if no runs filled them yet.
-  for (const task of args.tasks) {
-    if (task.status === "done" && done.length < 6) {
-      done.push({
-        id: `done-task-${task.id}`,
-        text: task.title,
-        source: { kind: "event", label: task.id || t("overview.source.task"), url: task.url || undefined },
-      });
-    } else if ((task.status === "todo" || task.status === "backlog") && next.length < 6) {
-      next.push({
-        id: `next-task-${task.id}`,
-        text: task.title,
-        source: { kind: "event", label: task.id || t("overview.source.task"), url: task.url || undefined },
-      });
-    }
-  }
-
-  return {
-    done: done.slice(0, 6),
-    waiting: waiting.slice(0, 6),
-    next: next.slice(0, 6),
-    staleFlags: staleFlags.slice(0, 4),
-  };
+/** One current task, with who holds it (a person, or Tamma's agents) and the role doing it. */
+interface AssignedTask {
+  task: OverviewUserTask;
+  person: { id: string; label: string; kind: "person" | "agent" };
+  role: { id: string; label: string; kind: "person" | "agent" };
 }
 
-function buildUserGroups(args: {
+function roleLabel(role: string, t: OverviewTranslator): string {
+  const id = role.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  return isWorkRole(id) ? t(roleNameKey(id)) : role.trim();
+}
+
+function collectAssignedTasks(args: {
   runs: WorkflowRunState[];
   tasks: TaskItem[];
   subThreads: SubThread[];
   decisions: LawhDecision[];
   approvals: OverviewApproval[];
   t: OverviewTranslator;
-}): OverviewUserGroup[] {
+}): AssignedTask[] {
   const { t } = args;
-  const youLabel = t("overview.actor.you");
-  const tammaLabel = t("overview.actor.tamma");
-  const unassignedLabel = t("overview.actor.unassigned");
-  const groups = new Map<string, OverviewUserGroup>();
-  const ensure = (id: string, actor: string, kind: "person" | "agent"): OverviewUserGroup => {
-    let g = groups.get(id);
-    if (!g) {
-      g = { id, actor, kind, tasks: [] };
-      groups.set(id, g);
-    }
-    return g;
-  };
+  const you = { id: "person:you", label: t("overview.actor.you"), kind: "person" as const };
+  const tamma = { id: "agent:tamma", label: t("overview.actor.tamma"), kind: "agent" as const };
+  const approver = { id: "role:approver", label: t("overview.role.approver"), kind: "person" as const };
+  const role = (name: string) => ({ id: `role:${name.trim().toLowerCase()}`, label: roleLabel(name, t), kind: "agent" as const });
+  const out: AssignedTask[] = [];
 
-  // Person's waiting items first.
+  // The person's waiting items first.
   for (const d of args.decisions.filter((x) => x.status === "pending")) {
-    ensure("person:you", youLabel, "person").tasks.push({
-      id: `u-dec-${d.id}`,
-      title: d.title,
-      status: "waiting_on_person",
-      detail: d.source === "task" ? t("overview.reason.workflowGate") : t("overview.source.decision"),
-      target: { kind: "decision", decisionId: d.id },
+    out.push({
+      person: you,
+      role: approver,
+      task: {
+        id: `u-dec-${d.id}`,
+        title: d.title,
+        status: "waiting_on_person",
+        detail: d.source === "task" ? t("overview.reason.workflowGate") : t("overview.source.decision"),
+        target: { kind: "decision", decisionId: d.id },
+      },
     });
   }
   for (const a of args.approvals) {
-    ensure("person:you", youLabel, "person").tasks.push({
-      id: `u-appr-${a.turnId}-${a.requestId}`,
-      title: a.summary || a.toolName,
-      status: "waiting_on_person",
-      detail: t("overview.reason.approvalRequested"),
-      target: { kind: "inbox" },
+    out.push({
+      person: you,
+      role: approver,
+      task: {
+        id: `u-appr-${a.turnId}-${a.requestId}`,
+        title: a.summary || a.toolName,
+        status: "waiting_on_person",
+        detail: t("overview.reason.approvalRequested"),
+        target: { kind: "inbox" },
+      },
     });
   }
 
-  // Active sub-threads grouped by agent/role.
+  // Active sub-threads: Tamma's agents, each in its role.
   for (const sub of args.subThreads) {
     if (sub.status === "done") continue;
-    const role = sub.agent || t("overview.actor.agent");
+    const name = sub.agent || t("overview.actor.agent");
     const status: WorkStatus =
       sub.status === "error"
         ? "blocked"
         : sub.status === "waiting"
           ? "waiting_on_person"
-          : /\breview/i.test(role) || /\breview/i.test(sub.title)
+          : /\breview/i.test(name) || /\breview/i.test(sub.title)
             ? "in_review"
             : "in_progress";
-    ensure(`agent:${role.toLowerCase()}`, role, "agent").tasks.push({
-      id: `u-sub-${sub.id}`,
-      title: sub.title,
-      status,
-      detail: sub.failure?.message,
-      target: { kind: "thread", threadId: sub.id },
+    out.push({
+      person: tamma,
+      role: role(name),
+      task: { id: `u-sub-${sub.id}`, title: sub.title, status, detail: sub.failure?.message, target: { kind: "thread", threadId: sub.id } },
     });
   }
 
-  // Active workflow runs without sub-threads belong to Tamma or the person waiting.
+  // Active workflow runs without sub-threads belong to Tamma's Orchestrator, or to the person they wait on.
   for (const run of args.runs) {
     const wStatus = runStatusToWorkStatus(run);
     if (wStatus === "done") continue;
@@ -729,38 +579,71 @@ function buildUserGroups(args: {
     if (hasSub) continue;
     const stage = run.currentStageId ? run.stages[run.currentStageId] : undefined;
     const isPerson = wStatus === "waiting_on_person";
-    const actor = isPerson ? youLabel : tammaLabel;
-    const kind = isPerson ? "person" : "agent";
-    ensure(isPerson ? "person:you" : "agent:tamma", actor, kind).tasks.push({
-      id: `u-run-${run.workflowId}`,
-      title: stage ? `${run.issueId || t("overview.source.run")} · ${stage.title || stage.stageId}` : (run.issueId || t("overview.source.run")),
-      status: wStatus,
-      detail: runWaitingReason(run, t),
-      target: { kind: "run", workflowId: run.workflowId, stageId: run.currentStageId },
+    out.push({
+      person: isPerson ? you : tamma,
+      role: isPerson ? approver : role("chat"),
+      task: {
+        id: `u-run-${run.workflowId}`,
+        title: stage ? `${run.issueId || t("overview.source.run")} · ${stage.title || stage.stageId}` : (run.issueId || t("overview.source.run")),
+        status: wStatus,
+        detail: runWaitingReason(run, t),
+        target: { kind: "run", workflowId: run.workflowId, stageId: run.currentStageId },
+      },
     });
   }
 
-  // Active tracker tasks with assignees.
+  // Active tracker tasks: a work-role assignee ("Developer") is Tamma's agent in that role;
+  // anyone else is a person on the team.
   for (const task of args.tasks) {
     if (task.status === "done" || task.status === "todo" || task.status === "backlog") continue;
-    const rawAssignee = task.assignee?.trim();
-    const isYou = rawAssignee?.toLowerCase() === "you";
-    const assignee = isYou ? youLabel : (rawAssignee || unassignedLabel);
-    const key = isYou ? "person:you" : `agent:${assignee.toLowerCase()}`;
-    const kind = isYou ? "person" : "agent";
-    const g = ensure(key, assignee, kind);
-    if (!g.tasks.some((existing) => existing.title === task.title)) {
-      g.tasks.push({
+    const assignee = task.assignee?.trim() ?? "";
+    const roleId = assignee.toLowerCase().replace(/[\s-]+/g, "_");
+    let person: AssignedTask["person"];
+    let taskRole: AssignedTask["role"];
+    if (assignee.toLowerCase() === "you") {
+      person = you;
+      taskRole = { id: "role:assignee", label: t("overview.role.assignee"), kind: "person" };
+    } else if (isWorkRole(roleId)) {
+      person = tamma;
+      taskRole = role(roleId);
+    } else if (assignee) {
+      person = { id: `person:${assignee.toLowerCase()}`, label: assignee, kind: "person" };
+      taskRole = { id: "role:assignee", label: t("overview.role.assignee"), kind: "person" };
+    } else {
+      person = { id: "person:unassigned", label: t("overview.actor.unassigned"), kind: "person" };
+      taskRole = { id: "role:unassigned", label: t("overview.actor.unassigned"), kind: "person" };
+    }
+    if (out.some((x) => x.person.id === person.id && x.task.title === task.title)) continue;
+    out.push({
+      person,
+      role: taskRole,
+      task: {
         id: `u-task-${task.id}`,
         title: task.title,
         status: taskStatusToWorkStatus(task.status),
         target: task.url ? { kind: "pr", url: task.url, number: 0 } : { kind: "none" },
-      });
-    }
+      },
+    });
   }
+  return out;
+}
 
+/** Groups the current tasks by who holds them, or by the role doing them. People come first. */
+function groupAssigned(items: readonly AssignedTask[], by: "person" | "role"): OverviewUserGroup[] {
+  const groups = new Map<string, OverviewUserGroup>();
+  for (const item of items) {
+    const key = by === "person" ? item.person : item.role;
+    let g = groups.get(key.id);
+    if (!g) {
+      g = { id: key.id, actor: key.label, kind: key.kind, tasks: [] };
+      groups.set(key.id, g);
+    }
+    g.tasks.push({ ...item.task, tag: by === "person" ? item.role.label : item.person.label });
+  }
   return Array.from(groups.values()).sort((a, b) => {
     if (a.kind !== b.kind) return a.kind === "person" ? -1 : 1;
+    if (a.id === "person:you") return -1;
+    if (b.id === "person:you") return 1;
     return a.actor.localeCompare(b.actor);
   });
 }

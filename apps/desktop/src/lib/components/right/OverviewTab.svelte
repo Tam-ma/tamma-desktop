@@ -1,7 +1,8 @@
 <!--
   Right-Pane default "Overview" tab (D15-26):
-  1. Live status summary (done · waiting & on whom · what's next · stale flags) with source links
-  2. Current tasks grouped by user and active agent/role
+  1. Live status from the `status-answer` flow (tammad `workflow.status_answer`): done · waiting
+     & on whom · what's next · stale flags, each line with the source it was read from
+  2. Current tasks grouped by person or by role
   3. Epics & stories live status tree (expand/collapse, colour + icon/label, branch rollup)
   4. Task queue subway line map (done filled, "You are here", planned, parallel branches & fan-in, RTL)
   5. Active Spec, Design & Plan documents with accepted state (opens inline in the pane)
@@ -9,17 +10,23 @@
   Updates reactively from committed DCB events (never polls) and works offline without a Tamma account.
 -->
 <script lang="ts">
+  import { untrack } from "svelte";
+  import { isolate } from "../../i18n/bidi";
   import { i18n } from "../../i18n/i18n.svelte";
   import { lawhAccess } from "../../lawh/access.svelte";
   import {
     buildOverviewModel,
     formatDocumentBody,
+    overviewStatusFingerprint,
     STATUS_META,
     type OverviewDocItem,
     type OverviewNodeTarget,
+    type OverviewStatusLine,
     type OverviewTreeNode,
     type SourceLink,
   } from "../../overview/model";
+  import { parseSourceLink, statusLinesFromAnswer, type ParsedLink } from "../../overview/status-answer";
+  import { statusAnswers } from "../../overview/status-answer.svelte";
   import { openExternal } from "../../shell/open-external";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
@@ -36,6 +43,43 @@
       t: (k, p) => i18n.t(k, p),
     }),
   );
+
+  // -- Status: the `status-answer` flow's sourced claims --------------------------
+  const projectId = $derived(model.project?.id ?? null);
+  const fingerprint = $derived(projectId ? overviewStatusFingerprint(daemon.state, daemon.approvals, projectId) : null);
+  const statusEntry = $derived(statusAnswers.get(projectId));
+  const lines = $derived(statusEntry?.answer ? statusLinesFromAnswer(statusEntry.answer, (k, p) => i18n.t(k, p)) : null);
+  /** Re-asks this long after the project's records stop changing (a run streams many events). */
+  const RECHECK_DELAY_MS = 1500;
+
+  $effect(() => {
+    const pid = projectId;
+    const fp = fingerprint;
+    if (!pid || fp === null) return;
+    const ask = () => untrack(() => void statusAnswers.refreshIfChanged(pid, fp, (op) => daemon.call(op)));
+    // The first ask for a project goes at once; later changes wait for the records to settle.
+    if (!untrack(() => statusAnswers.get(pid))) {
+      ask();
+      return;
+    }
+    const timer = setTimeout(ask, RECHECK_DELAY_MS);
+    return () => clearTimeout(timer);
+  });
+
+  function recheck(): void {
+    if (projectId) void statusAnswers.refresh(projectId, (op) => daemon.call(op), fingerprint);
+  }
+
+  const checkedLabel = $derived.by(() => {
+    const answer = statusEntry?.answer;
+    if (!answer) return null;
+    const time = answer.answeredAt === null ? "" : new Date(answer.answeredAt).toLocaleTimeString(i18n.locale, { hour: "2-digit", minute: "2-digit" });
+    const sources = answer.sourcesChecked.join(i18n.locale === "ar" ? "، " : ", ");
+    return i18n.t("overview.status.checkedAt", { time: isolate(time), sources: isolate(sources) });
+  });
+
+  let groupBy = $state<"person" | "role">("person");
+  const groups = $derived(groupBy === "person" ? model.byUser : model.byRole);
 
   let selectedDoc = $state<{ title: string; docType?: string; body: string; source?: SourceLink; loading?: boolean } | null>(null);
   let previewEl = $state<HTMLElement | null>(null);
@@ -98,7 +142,31 @@
     ui.openView("lineage");
   }
 
+  function openRun(workflowId: string): void {
+    const sub = daemon.state.subThreads.find((s) => s.workflowId === workflowId);
+    if (sub) openSubThread(sub.id);
+    else ui.openView("activity");
+  }
+
+  function openParsedLink(link: ParsedLink): boolean {
+    if (link.kind === "run") {
+      openRun(link.workflowId);
+      return true;
+    }
+    if (link.kind === "inbox") {
+      ui.openView("inbox");
+      return true;
+    }
+    if (link.kind === "url") {
+      void openExternal(link.url).catch(() => {});
+      return true;
+    }
+    return false;
+  }
+
   function openSource(source: SourceLink): void {
+    // A status-answer line opens the very source it was read from.
+    if (source.link && openParsedLink(parseSourceLink(source.link))) return;
     if (source.kind === "decision" && source.id) {
       if (lawhAccess.on) ui.openDecision(source.id);
       else ui.openView("inbox");
@@ -121,9 +189,7 @@
       return;
     }
     if (source.kind === "run" && source.id) {
-      const sub = daemon.state.subThreads.find((s) => s.workflowId === source.id);
-      if (sub) openSubThread(sub.id);
-      else ui.openView("activity");
+      openRun(source.id);
       return;
     }
     if (source.url) void openExternal(source.url).catch(() => {});
@@ -192,6 +258,7 @@
 
   /** Whether clicking a source does something; otherwise it renders as plain text. */
   function sourceActionable(source: SourceLink): boolean {
+    if (source.link) return parseSourceLink(source.link).kind !== "none";
     if (source.kind === "inbox") return true;
     if (source.kind === "event") return Boolean(source.url);
     return Boolean(source.id || source.url);
@@ -235,11 +302,27 @@
   }
 
   const hasAnyStatus = $derived(
-    model.status.done.length > 0 ||
-      model.status.waiting.length > 0 ||
-      model.status.next.length > 0 ||
-      model.status.staleFlags.length > 0,
+    lines !== null &&
+      (lines.done.length > 0 || lines.waiting.length > 0 || lines.next.length > 0 || lines.other.length > 0 || lines.staleFlags.length > 0),
   );
+
+  const statusGroups = $derived(
+    lines
+      ? [
+          { id: "waiting", items: lines.waiting, heading: i18n.t("overview.status.waitingHeading"), icon: "clock" as const, cls: "text-warn", text: "text-fg" },
+          { id: "next", items: lines.next, heading: i18n.t("overview.status.nextHeading"), icon: "arrowRight" as const, cls: "text-accent", text: "text-fg" },
+          { id: "done", items: lines.done, heading: i18n.t("overview.status.doneHeading"), icon: "checkCircle" as const, cls: "text-ok", text: "text-muted" },
+          { id: "other", items: lines.other, heading: i18n.t("overview.status.otherHeading"), icon: "info" as const, cls: "text-muted", text: "text-muted" },
+        ].filter((g) => g.items.length > 0)
+      : [],
+  );
+
+  function waitingLabel(item: OverviewStatusLine): string | null {
+    if (!item.waitingOn) return null;
+    return item.waitingOn === i18n.t("overview.actor.you")
+      ? i18n.t("overview.status.waitingOnYou")
+      : i18n.t("overview.status.waitingOn", { who: isolate(item.waitingOn) });
+  }
 </script>
 
 <div class="flex flex-col gap-4" data-testid="overview-tab">
@@ -298,157 +381,174 @@
     </section>
   {/if}
 
-  <!-- 1. Status (live status-answer) ----------------------------------------->
-  <section class="flex flex-col gap-2" aria-labelledby="ov-status-heading" data-testid="overview-status-section">
-    <div class="flex items-center gap-1.5">
-      <Icon name="activity" size={14} class="text-accent" />
-      <h2 id="ov-status-heading" class="text-xs font-semibold text-fg">{i18n.t("overview.status.heading")}</h2>
+  {#snippet sourceButton(source: SourceLink)}
+    {#if sourceActionable(source)}
+      <button
+        type="button"
+        class="shrink-0 font-mono text-[10px] text-accent underline-offset-2 hover:underline"
+        onclick={() => openSource(source)}
+        title={source.link ? isolate(source.link) : undefined}
+        data-testid="overview-source-link"
+      >
+        <bdi>{source.label}</bdi>
+      </button>
+    {:else}
+      <span class="shrink-0 font-mono text-[10px] text-muted" data-testid="overview-source-label"><bdi>{source.label}</bdi></span>
+    {/if}
+  {/snippet}
+
+  <!-- 1. Status (the status-answer flow's reconciled, sourced claims) -------->
+  <section class="flex flex-col gap-2" aria-labelledby="ov-status-heading" aria-busy={statusEntry?.loading ?? false} data-testid="overview-status-section">
+    <div class="flex items-center justify-between gap-2">
+      <div class="flex min-w-0 items-center gap-1.5">
+        <Icon name="activity" size={14} class="shrink-0 text-accent" />
+        <h2 id="ov-status-heading" class="text-xs font-semibold text-fg">{i18n.t("overview.status.heading")}</h2>
+      </div>
+      <button
+        type="button"
+        class="icon-btn !size-6 shrink-0"
+        aria-label={i18n.t("overview.status.refresh")}
+        title={i18n.t("overview.status.refresh")}
+        disabled={!projectId || statusEntry?.loading}
+        onclick={recheck}
+        data-testid="overview-status-refresh"
+      >
+        <Icon name="refresh" size={12} class={statusEntry?.loading ? "animate-spin motion-reduce:animate-none" : ""} />
+      </button>
     </div>
 
-    {#if model.status.staleFlags.length > 0}
+    {#if statusEntry?.answer}
+      <p class="flex flex-wrap items-center gap-x-1.5 text-[10px] text-muted" data-testid="overview-status-provenance">
+        <span>{checkedLabel}</span>
+        {#if statusEntry.answer.link}
+          <button
+            type="button"
+            class="text-accent underline-offset-2 hover:underline"
+            onclick={() => openParsedLink(parseSourceLink(statusEntry!.answer!.link))}
+            data-testid="overview-status-run-link"
+          >
+            {i18n.t("overview.status.openRun")}
+          </button>
+        {/if}
+      </p>
+      {#if statusEntry.answer.sourcesUnread.length > 0}
+        <p class="text-[10px] text-warn" data-testid="overview-status-unread">
+          {i18n.t("overview.status.unread", { sources: isolate(statusEntry.answer.sourcesUnread.join(", ")) })}
+        </p>
+      {/if}
+      {#each statusEntry.answer.notes as note (note)}
+        <p dir="auto" class="text-[10px] text-muted rtl:text-right" data-testid="overview-status-note">{note}</p>
+      {/each}
+    {/if}
+
+    {#if statusEntry?.error}
+      <div class="flex items-center justify-between gap-2 rounded-md border border-danger/40 bg-danger/10 px-2.5 py-1.5 text-2xs text-danger" role="alert" data-testid="overview-status-error">
+        <span class="min-w-0">{i18n.t("overview.status.error", { error: isolate(statusEntry.error) })}</span>
+        <button type="button" class="btn btn-sm shrink-0" onclick={recheck}>{i18n.t("overview.status.refresh")}</button>
+      </div>
+    {/if}
+
+    {#if lines && lines.staleFlags.length > 0}
       <div class="flex flex-col gap-1" data-testid="overview-stale-flags">
-        {#each model.status.staleFlags as flag (flag.id)}
-          <div class="flex items-center justify-between gap-2 rounded-md border border-warn/40 bg-warn/10 px-2.5 py-1.5 text-2xs text-warn">
-            <span class="flex min-w-0 items-center gap-1.5">
-              <Icon name="alert" size={12} class="shrink-0" />
-              <span class="truncate font-medium">{i18n.t("overview.status.stalePrefix")}: <bdi>{flag.text}</bdi></span>
-            </span>
-            {#if sourceActionable(flag.source)}
-              <button
-                type="button"
-                class="shrink-0 underline hover:opacity-80"
-                onclick={() => openSource(flag.source)}
-              >
-                {flag.source.label}
-              </button>
-            {:else}
-              <span class="shrink-0">{flag.source.label}</span>
+        {#each lines.staleFlags as flag (flag.id)}
+          <div class="flex flex-col gap-0.5 rounded-md border border-warn/40 bg-warn/10 px-2.5 py-1.5 text-2xs text-warn">
+            <div class="flex items-start justify-between gap-2">
+              <span class="flex min-w-0 items-start gap-1.5">
+                <Icon name="alert" size={12} class="mt-0.5 shrink-0" />
+                <span class="min-w-0 font-medium">
+                  <span>{i18n.t("overview.status.stalePrefix")}:</span>
+                  <p dir="auto" class="break-words rtl:text-right">{flag.text}</p>
+                </span>
+              </span>
+              {@render sourceButton(flag.source)}
+            </div>
+            {#if flag.staleNote || (flag.live && flag.live.kind !== "none")}
+              <div class="flex items-center justify-between gap-2 ps-[18px] text-[10px] text-muted">
+                <p dir="auto" class="min-w-0 break-words rtl:text-right">{flag.staleNote ?? ""}</p>
+                {#if flag.live && flag.live.kind !== "none"}
+                  <button
+                    type="button"
+                    class="shrink-0 text-accent underline-offset-2 hover:underline"
+                    onclick={() => flag.live && openParsedLink(flag.live)}
+                    data-testid="overview-stale-live-link"
+                  >
+                    {i18n.t("overview.status.liveSource")}
+                  </button>
+                {/if}
+              </div>
             {/if}
           </div>
         {/each}
       </div>
     {/if}
 
-    {#if !hasAnyStatus}
+    {#if !lines && statusEntry?.loading}
+      <div class="rounded-md border border-dashed border-line bg-surface-2/60 px-3 py-3 text-xs text-muted" data-testid="overview-status-checking">
+        {i18n.t("overview.status.checking")}
+      </div>
+    {:else if !hasAnyStatus && !statusEntry?.error}
       <div class="rounded-md border border-dashed border-line bg-surface-2/60 px-3 py-3 text-xs text-muted" data-testid="overview-status-empty">
         <p class="font-medium text-fg">{i18n.t("overview.status.emptyTitle")}</p>
         <p class="mt-0.5 text-2xs text-muted">{i18n.t("overview.status.emptyBody")}</p>
       </div>
-    {:else}
+    {:else if statusGroups.length > 0}
       <div class="flex flex-col gap-2 rounded-lg border border-line bg-surface-2/50 p-2.5 text-xs">
-        {#if model.status.waiting.length > 0}
-          <div data-testid="overview-status-waiting">
-            <p class="mb-1 flex items-center gap-1 text-[11px] font-semibold text-warn">
-              <Icon name="clock" size={11} />{i18n.t("overview.status.waitingHeading")}
+        {#each statusGroups as group (group.id)}
+          <div data-testid="overview-status-{group.id}">
+            <p class="mb-1 flex items-center gap-1 text-[11px] font-semibold {group.cls}">
+              <Icon name={group.icon} size={11} class={group.icon === "arrowRight" ? "rtl:-scale-x-100" : ""} />{group.heading}
             </p>
             <ul class="flex flex-col gap-1">
-              {#each model.status.waiting as item (item.id)}
-                <li class="flex items-start justify-between gap-2 text-2xs">
-                  <span class="min-w-0 flex-1 text-fg">
-                    <bdi>{item.text}</bdi>
-                    {#if item.waitingOn}
-                      <span class="ms-1 rounded bg-warn/15 px-1 py-0.5 text-[10px] font-medium text-warn">
-                        {item.waitingOn === i18n.t("overview.actor.you")
-                          ? i18n.t("overview.status.waitingOnYou")
-                          : i18n.t("overview.status.waitingOn", { who: item.waitingOn })}
-                      </span>
+              {#each group.items as item (item.id)}
+                {@const waiting = waitingLabel(item)}
+                <li class="flex items-start justify-between gap-2 text-2xs" data-testid="overview-status-line">
+                  <div class="flex min-w-0 flex-1 flex-col items-start gap-0.5 {group.text}">
+                    <!-- Each statement is its own bidi paragraph: an English line keeps its order when it wraps in Arabic. -->
+                    <p dir="auto" class="w-full break-words rtl:text-right" data-testid="overview-status-text">{item.text}</p>
+                    {#if waiting}
+                      <span class="rounded bg-warn/15 px-1 py-0.5 text-[10px] font-medium whitespace-nowrap text-warn">{waiting}</span>
                     {/if}
-                  </span>
-                  {#if sourceActionable(item.source)}
-                    <button
-                      type="button"
-                      class="shrink-0 font-mono text-[10px] text-accent underline-offset-2 hover:underline"
-                      onclick={() => openSource(item.source)}
-                      data-testid="overview-source-link"
-                    >
-                      {item.source.label}
-                    </button>
-                  {:else}
-                    <span class="shrink-0 font-mono text-[10px] text-muted" data-testid="overview-source-label">{item.source.label}</span>
-                  {/if}
+                  </div>
+                  {@render sourceButton(item.source)}
                 </li>
               {/each}
             </ul>
           </div>
-        {/if}
-
-        {#if model.status.next.length > 0}
-          <div data-testid="overview-status-next">
-            <p class="mb-1 flex items-center gap-1 text-[11px] font-semibold text-accent">
-              <Icon name="arrowRight" size={11} class="rtl:-scale-x-100" />{i18n.t("overview.status.nextHeading")}
-            </p>
-            <ul class="flex flex-col gap-1">
-              {#each model.status.next as item (item.id)}
-                <li class="flex items-start justify-between gap-2 text-2xs">
-                  <span class="min-w-0 flex-1 text-fg"><bdi>{item.text}</bdi></span>
-                  {#if sourceActionable(item.source)}
-                    <button
-                      type="button"
-                      class="shrink-0 font-mono text-[10px] text-accent underline-offset-2 hover:underline"
-                      onclick={() => openSource(item.source)}
-                      data-testid="overview-source-link"
-                    >
-                      {item.source.label}
-                    </button>
-                  {:else}
-                    <span class="shrink-0 font-mono text-[10px] text-muted" data-testid="overview-source-label">{item.source.label}</span>
-                  {/if}
-                </li>
-              {/each}
-            </ul>
-          </div>
-        {/if}
-
-        {#if model.status.done.length > 0}
-          <div data-testid="overview-status-done">
-            <p class="mb-1 flex items-center gap-1 text-[11px] font-semibold text-ok">
-              <Icon name="checkCircle" size={11} />{i18n.t("overview.status.doneHeading")}
-            </p>
-            <ul class="flex flex-col gap-1">
-              {#each model.status.done as item (item.id)}
-                <li class="flex items-start justify-between gap-2 text-2xs">
-                  <span class="min-w-0 flex-1 text-muted"><bdi>{item.text}</bdi></span>
-                  {#if sourceActionable(item.source)}
-                    <button
-                      type="button"
-                      class="shrink-0 font-mono text-[10px] text-accent underline-offset-2 hover:underline"
-                      onclick={() => openSource(item.source)}
-                      data-testid="overview-source-link"
-                    >
-                      {item.source.label}
-                    </button>
-                  {:else}
-                    <span class="shrink-0 font-mono text-[10px] text-muted" data-testid="overview-source-label">{item.source.label}</span>
-                  {/if}
-                </li>
-              {/each}
-            </ul>
-          </div>
-        {/if}
+        {/each}
       </div>
     {/if}
   </section>
 
-  <!-- 2. Current tasks by user / agent --------------------------------------->
+  <!-- 2. Current tasks, by person or by role --------------------------------->
   <section class="flex flex-col gap-2" aria-labelledby="ov-users-heading" data-testid="overview-users-section">
-    <div class="flex items-center gap-1.5">
-      <Icon name="threads" size={14} class="text-accent" />
-      <h2 id="ov-users-heading" class="text-xs font-semibold text-fg">{i18n.t("overview.byUser.heading")}</h2>
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex shrink-0 items-center gap-1.5">
+        <Icon name="threads" size={14} class="shrink-0 text-accent" />
+        <h2 id="ov-users-heading" class="text-xs font-semibold whitespace-nowrap text-fg">{i18n.t("overview.byUser.heading")}</h2>
+      </div>
+      <div class="seg shrink-0" role="radiogroup" aria-label={i18n.t("overview.byUser.groupBy")} data-testid="overview-group-by">
+        <button type="button" role="radio" aria-checked={groupBy === "person"} onclick={() => (groupBy = "person")} data-testid="overview-group-by-person">
+          {i18n.t("overview.byUser.byPerson")}
+        </button>
+        <button type="button" role="radio" aria-checked={groupBy === "role"} onclick={() => (groupBy = "role")} data-testid="overview-group-by-role">
+          {i18n.t("overview.byUser.byRole")}
+        </button>
+      </div>
     </div>
 
-    {#if model.byUser.length === 0}
+    {#if groups.length === 0}
       <div class="rounded-md border border-dashed border-line bg-surface-2/60 px-3 py-3 text-xs text-muted" data-testid="overview-users-empty">
         <p class="font-medium text-fg">{i18n.t("overview.byUser.emptyTitle")}</p>
         <p class="mt-0.5 text-2xs text-muted">{i18n.t("overview.byUser.emptyBody")}</p>
       </div>
     {:else}
       <div class="flex flex-col gap-1.5">
-        {#each model.byUser as group (group.id)}
-          <div class="rounded-md border border-line bg-surface-2/40 px-2.5 py-2" data-testid="overview-user-group" data-actor={group.actor}>
+        {#each groups as group (group.id)}
+          <div class="rounded-md border border-line bg-surface-2/40 px-2.5 py-2" data-testid="overview-user-group" data-group-by={groupBy} data-actor={group.actor}>
             <div class="flex items-center justify-between gap-2">
-              <span class="flex items-center gap-1.5 text-xs font-semibold text-fg">
-                <Icon name={group.kind === "person" ? "target" : "cpu"} size={12} class="text-muted" />
-                {group.actor}
+              <span class="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-fg">
+                <Icon name={group.kind === "person" ? "target" : "cpu"} size={12} class="shrink-0 text-muted" />
+                <bdi class="truncate">{group.actor}</bdi>
               </span>
               <span class="font-mono text-[10px] text-muted tabular-nums">{group.tasks.length}</span>
             </div>
@@ -457,7 +557,10 @@
                 {@const meta = STATUS_META[task.status]}
                 <li>
                   {#snippet row()}
-                    <span class="min-w-0 flex-1 truncate text-fg" title={task.title}><bdi>{task.title}</bdi></span>
+                    <span class="min-w-0 flex-1 truncate text-fg" title={isolate(task.title)}><bdi>{task.title}</bdi></span>
+                    {#if task.tag}
+                      <span class="shrink-0 truncate text-[10px] text-muted" data-testid="overview-task-tag"><bdi>{task.tag}</bdi></span>
+                    {/if}
                     <span class="inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] leading-none {meta.badgeClass}">
                       <Icon name={meta.icon} size={9} />
                       <span>{i18n.t(meta.labelKey)}</span>
@@ -543,8 +646,8 @@
                   </span>
                 {/if}
               </div>
-              <p class="mt-0.5 truncate text-xs font-medium text-fg" title={doc.title}><bdi>{doc.title}</bdi></p>
-              <p class="mt-0.5 truncate text-2xs text-muted" title={doc.summary}><bdi>{doc.summary}</bdi></p>
+              <p class="mt-0.5 truncate text-xs font-medium text-fg" title={isolate(doc.title)}><bdi>{doc.title}</bdi></p>
+              <p class="mt-0.5 truncate text-2xs text-muted" title={isolate(doc.summary)}><bdi>{doc.summary}</bdi></p>
             </div>
             <span class="shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-medium {badge.cls}">
               {i18n.t(badge.key)}
