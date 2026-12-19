@@ -33,6 +33,7 @@ pub mod private_dir;
 pub mod process;
 pub mod protocol;
 pub mod redact;
+pub mod sandbox_write_roots;
 pub mod seq;
 pub mod spawn_retry;
 pub mod tamma_ports;
