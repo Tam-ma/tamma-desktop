@@ -32,6 +32,39 @@ use crate::repo_hygiene::LocalOp;
 use crate::service::{new_id, receipt_lookup, receipt_store};
 use crate::Workflows;
 
+/// Reads a caller-supplied field. `workflow_start` nests the caller's fields under
+/// `params.input`; top-level params (e.g. `brief`, `title`) are the fallback.
+fn input_param<'a>(wf: &'a WorkflowRow, key: &str) -> &'a Value {
+    let nested = &wf.params["input"][key];
+    if nested.is_null() {
+        &wf.params[key]
+    } else {
+        nested
+    }
+}
+
+/// Full Desktop deep link for a local source: `tamma://workflow/<id>[?cursor=<seq>]` when the
+/// source belongs to a run (the route `tamma desktop` and the shell handoff already accept),
+/// else `tamma://inbox`.
+fn desktop_link(workflow_id: Option<&str>, cursor: Option<i64>) -> String {
+    let Some(id) = workflow_id.filter(|id| !id.is_empty()) else {
+        return "tamma://inbox".to_owned();
+    };
+    let encoded: String = id
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    match cursor {
+        Some(seq) => format!("tamma://workflow/{encoded}?cursor={seq}"),
+        None => format!("tamma://workflow/{encoded}"),
+    }
+}
+
 pub const DEFINITION_ID: &str = "status-answer";
 pub const DEFINITION_ALIAS: &str = "adl.status-answer";
 pub const STALE_FLAGGED_EVENT: &str = "STATUS.STALE.FLAGGED";
@@ -343,13 +376,27 @@ pub fn classify_question(question: &str) -> StatusClassification {
     sources.insert(LiveSourceKind::DecisionBoard);
     sources.insert(LiveSourceKind::WorkflowRuns);
     sources.insert(LiveSourceKind::Approvals);
-    if lower.contains("pr") || lower.contains("pull") || lower.contains("ci") || lower.contains("merge") || lower.contains('#') {
+    if lower.contains("pr")
+        || lower.contains("pull")
+        || lower.contains("ci")
+        || lower.contains("merge")
+        || lower.contains('#')
+    {
         sources.insert(LiveSourceKind::PullRequests);
     }
-    if lower.contains("thread") || lower.contains("chat") || lower.contains("message") || lower.contains("agent") {
+    if lower.contains("thread")
+        || lower.contains("chat")
+        || lower.contains("message")
+        || lower.contains("agent")
+    {
         sources.insert(LiveSourceKind::ThreadHistory);
     }
-    if lower.contains("issue") || lower.contains("story") || lower.contains("epic") || lower.contains("ticket") || lower.contains("d1") {
+    if lower.contains("issue")
+        || lower.contains("story")
+        || lower.contains("epic")
+        || lower.contains("ticket")
+        || lower.contains("d1")
+    {
         sources.insert(LiveSourceKind::TrackerIssues);
     }
     // Broad status questions check every source.
@@ -412,7 +459,10 @@ pub fn reconcile_sources(
                         entity_key: entity_key.clone(),
                         stale_source_id: candidate.source_id.clone(),
                         stale_link: candidate.link.clone(),
-                        stale_claim: format!("{}: {} ({})", candidate.title, candidate.summary, candidate.state),
+                        stale_claim: format!(
+                            "{}: {} ({})",
+                            candidate.title, candidate.summary, candidate.state
+                        ),
                         live_source_id: winner.source_id.clone(),
                         live_link: winner.link.clone(),
                         live_state: winner.state.clone(),
@@ -460,11 +510,21 @@ fn states_agree(live: &str, stale: &str) -> bool {
         return true;
     }
     // Canonical equivalence classes.
-    let done_like = |x: &str| matches!(x, "done" | "completed" | "decided" | "approved" | "resolved" | "merged");
+    let done_like = |x: &str| {
+        matches!(
+            x,
+            "done" | "completed" | "decided" | "approved" | "resolved" | "merged"
+        )
+    };
     let wait_like = |x: &str| {
         matches!(
             x,
-            "pending" | "waiting" | "awaiting_approval" | "awaiting_owner_approval" | "escalated" | "open"
+            "pending"
+                | "waiting"
+                | "awaiting_approval"
+                | "awaiting_owner_approval"
+                | "escalated"
+                | "open"
         )
     };
     (done_like(&a) && done_like(&b)) || (wait_like(&a) && wait_like(&b))
@@ -472,10 +532,14 @@ fn states_agree(live: &str, stale: &str) -> bool {
 
 fn state_to_bucket(state: &str) -> ClaimBucket {
     match state.trim().to_ascii_lowercase().as_str() {
-        "done" | "completed" | "decided" | "approved" | "resolved" | "merged" | "dry_run_completed" => {
-            ClaimBucket::Done
-        }
-        "waiting" | "pending" | "escalated" | "blocked" | "failed" | "awaiting_approval"
+        "done" | "completed" | "decided" | "approved" | "resolved" | "merged"
+        | "dry_run_completed" => ClaimBucket::Done,
+        "waiting"
+        | "pending"
+        | "escalated"
+        | "blocked"
+        | "failed"
+        | "awaiting_approval"
         | "awaiting_owner_approval" => ClaimBucket::Waiting,
         _ => ClaimBucket::Next,
     }
@@ -605,10 +669,10 @@ impl Workflows {
     }
 
     fn status_classify(&self, wf: &WorkflowRow) -> Result<Step> {
-        let question = wf.params["question"]
+        let question = input_param(wf, "question")
             .as_str()
-            .or_else(|| wf.params["brief"].as_str())
-            .or_else(|| wf.params["title"].as_str())
+            .or_else(|| input_param(wf, "brief").as_str())
+            .or_else(|| input_param(wf, "title").as_str())
             .unwrap_or("What is the current status?");
         let classification = classify_question(question);
         Ok(Step::Done {
@@ -623,7 +687,9 @@ impl Workflows {
             .outputs
             .get("classify")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_else(|| classify_question(wf.params["question"].as_str().unwrap_or("")));
+            .unwrap_or_else(|| {
+                classify_question(input_param(wf, "question").as_str().unwrap_or(""))
+            });
         let loop_count = wf
             .outputs
             .get("status_gather_loops")
@@ -642,7 +708,7 @@ impl Workflows {
 
         // Allow callers/tests to inject external snapshots (e.g. PR bodies / Lawh board snapshots
         // fetched by read-only tools in this turn) via params.external_sources.
-        if let Some(ext) = wf.params.get("external_sources").and_then(Value::as_array) {
+        if let Some(ext) = Some(input_param(wf, "external_sources")).and_then(Value::as_array) {
             for (idx, item) in ext.iter().enumerate() {
                 if let Ok(mut src) = serde_json::from_value::<GatheredSource>(item.clone()) {
                     if src.read_in_run_id.is_empty() {
@@ -687,7 +753,7 @@ impl Workflows {
                     ))
                 })?;
                 for row in rows {
-                    let (task_id, kind, _wf_id, issue_id, title, summary, state, resolved_by, rev, updated_at) = row?;
+                    let (task_id, kind, task_wf_id, issue_id, title, summary, state, resolved_by, rev, updated_at) = row?;
                     let combined = format!("{task_id} {issue_id} {title} {summary}");
                     if !matches_subject(&classification.subject_tokens, &combined) {
                         continue;
@@ -721,7 +787,7 @@ impl Workflows {
                             summary
                         },
                         waiting_on: (norm_state == "pending").then(|| "You".into()),
-                        link: format!("task:{task_id}"),
+                        link: desktop_link(Some(&task_wf_id), None),
                     });
                 }
             }
@@ -733,7 +799,7 @@ impl Workflows {
             {
                 let mut stmt = c.prepare(
                     "SELECT workflow_id, definition_id, issue_id, status, stage_index, escalation, updated_at
-                     FROM workflows WHERE project_id = ?1 AND workflow_id != ?2
+                     FROM workflows WHERE project_id = ?1 AND workflow_id != ?2 AND definition_id != 'status-answer'
                      ORDER BY updated_at DESC LIMIT 30",
                 )?;
                 let rows = stmt.query_map(params![&project_id, &run_id], |r| {
@@ -775,7 +841,7 @@ impl Workflows {
                         summary,
                         waiting_on: matches!(status.as_str(), "waiting" | "escalated")
                             .then(|| "You".into()),
-                        link: format!("run:{wf_id}"),
+                        link: desktop_link(Some(&wf_id), None),
                     });
                 }
             }
@@ -785,6 +851,15 @@ impl Workflows {
                 .sources_to_read
                 .contains(&LiveSourceKind::EventStore)
             {
+                let status_runs: BTreeSet<String> = {
+                    let mut q = c.prepare(
+                        "SELECT workflow_id FROM workflows WHERE project_id = ?1 AND definition_id = ?2",
+                    )?;
+                    let ids = q
+                        .query_map(params![project_id, DEFINITION_ID], |r| r.get::<_, String>(0))?
+                        .collect::<std::result::Result<_, _>>()?;
+                    ids
+                };
                 let mut stmt = c.prepare(
                     "SELECT id, event_type, payload, created_at FROM outbox
                      WHERE json_extract(payload, '$.projectId') = ?1
@@ -813,7 +888,8 @@ impl Workflows {
                         .or_else(|| payload["issueId"].as_str())
                         .or_else(|| payload["prNumber"].as_str())
                         .unwrap_or("");
-                    if entity_id.is_empty() {
+                    // Never report this status-answer run (or any other) as work in progress.
+                    if entity_id.is_empty() || entity_id == run_id || status_runs.contains(entity_id) {
                         continue;
                     }
                     let combined = format!("{event_type} {entity_id} {payload_str}");
@@ -853,7 +929,12 @@ impl Workflows {
                         title,
                         summary,
                         waiting_on: (state == "waiting" || state == "pending").then(|| "You".into()),
-                        link: format!("event:#{id} ({event_type})"),
+                        link: desktop_link(
+                            payload["workflowId"]
+                                .as_str()
+                                .or_else(|| payload["workflow_id"].as_str()),
+                            Some(id),
+                        ),
                     });
                 }
             }
@@ -901,7 +982,7 @@ impl Workflows {
                         title: format!("{channel} message"),
                         summary: text,
                         waiting_on: None,
-                        link: format!("thread:{msg_id}"),
+                        link: desktop_link(None, None),
                     });
                 }
             }
@@ -1005,23 +1086,22 @@ impl Workflows {
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
 
+        #[cfg_attr(not(test), allow(unused_mut))]
         let mut reconciled = reconcile_sources(&sources, sources_checked);
 
-        // Optional test/caller hook: inject an unverified draft claim on loop 1 so contract tests
+        // Test-only hook: inject an unverified draft claim on loop 1 so contract tests
         // can verify that the deterministic claim-source check catches it and loops back to gather.
-        let loop_num = gather_out
-            .get("loop")
-            .and_then(Value::as_u64)
-            .unwrap_or(1);
+        let loop_num = gather_out.get("loop").and_then(Value::as_u64).unwrap_or(1);
+        #[cfg(test)]
         if loop_num == 1 {
-            if let Some(extra) = wf
-                .params
-                .get("inject_unsourced_claim_on_first_pass")
-                .and_then(|v| serde_json::from_value::<StatusClaim>(v.clone()).ok())
-            {
+            if let Ok(extra) = serde_json::from_value::<StatusClaim>(
+                input_param(wf, "inject_unsourced_claim_on_first_pass").clone(),
+            ) {
                 reconciled.claims.push(extra);
             }
         }
+        #[cfg(not(test))]
+        let _ = loop_num;
 
         Ok(Step::Done {
             capture: Some(json!({
@@ -1040,10 +1120,7 @@ impl Workflows {
             .get("sources")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
-        let loop_num = gather_out
-            .get("loop")
-            .and_then(Value::as_u64)
-            .unwrap_or(1) as u32;
+        let loop_num = gather_out.get("loop").and_then(Value::as_u64).unwrap_or(1) as u32;
         let mut reconciled: ReconciledStatus = wf
             .outputs
             .get("reconcile")
@@ -1084,9 +1161,9 @@ impl Workflows {
                 .retain(|c| valid_ids.contains(c.source_id.as_str()) && !c.source_link.is_empty());
         }
 
-        let question = wf.params["question"]
+        let question = input_param(wf, "question")
             .as_str()
-            .or_else(|| wf.params["brief"].as_str())
+            .or_else(|| input_param(wf, "brief").as_str())
             .unwrap_or("");
         let reply = render_answer(&reconciled, question);
         let final_check =
@@ -1177,6 +1254,7 @@ impl Workflows {
     /// Orchestrator chat entrypoint for status-shaped questions: starts and drives a real
     /// `status-answer` workflow run against live sources, posts the reply to the main chat,
     /// and never invokes the LLM directly from memory or asks the person.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn orc_chat_status_answer(
         &self,
         project: &str,
@@ -1382,7 +1460,10 @@ mod tests {
             },
         ];
 
-        let rec = reconcile_sources(&sources, vec!["decision board".into(), "PRs & checks".into()]);
+        let rec = reconcile_sources(
+            &sources,
+            vec!["decision board".into(), "PRs & checks".into()],
+        );
 
         let dec = rec
             .claims
@@ -1478,6 +1559,21 @@ mod tests {
     }
 
     #[test]
+    fn local_sources_get_full_desktop_links() {
+        assert_eq!(desktop_link(Some("wf-1"), None), "tamma://workflow/wf-1");
+        assert_eq!(
+            desktop_link(Some("wf-1"), Some(9)),
+            "tamma://workflow/wf-1?cursor=9"
+        );
+        assert_eq!(
+            desktop_link(Some("a b/c"), None),
+            "tamma://workflow/a%20b%2Fc"
+        );
+        assert_eq!(desktop_link(None, Some(3)), "tamma://inbox");
+        assert_eq!(desktop_link(Some(""), None), "tamma://inbox");
+    }
+
+    #[test]
     fn workflow_loops_back_to_gather_on_unsourced_claim_and_flags_stale_docs() {
         let dir = tempfile::tempdir().unwrap();
         let wfs = Workflows::open(
@@ -1544,10 +1640,15 @@ mod tests {
         let status = wfs.drive(&wf_id).unwrap();
         assert_eq!(status, "completed");
 
-        let row = wfs.read(|c| crate::engine::load_workflow(c, &wf_id)).unwrap();
+        let row = wfs
+            .read(|c| crate::engine::load_workflow(c, &wf_id))
+            .unwrap();
         // Computed check caught the unsourced claim on pass 1 and looped back to gather (pass 2).
         assert_eq!(row.outputs["answer"]["gather_loops"].as_u64(), Some(2));
-        assert_eq!(row.outputs["answer"]["computed_check"]["ok"].as_bool(), Some(true));
+        assert_eq!(
+            row.outputs["answer"]["computed_check"]["ok"].as_bool(),
+            Some(true)
+        );
         let reply = row.outputs["answer"]["reply"].as_str().unwrap();
         assert!(reply.contains("tamma/model-routing"));
         assert!(reply.contains("https://lawh.tamma.dev/tamma/model-routing"));
@@ -1601,8 +1702,16 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "LLM must not answer status questions directly");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "LLM must not answer status questions directly"
+        );
         assert_eq!(res["definition_id"].as_str(), Some(DEFINITION_ID));
-        assert!(res["reply"].as_str().unwrap().contains("Not found in "));
+        let reply = res["reply"].as_str().unwrap_or_default().to_owned();
+        assert!(
+            reply.contains("Not found in "),
+            "reply: {reply}; res: {res}"
+        );
     }
 }
