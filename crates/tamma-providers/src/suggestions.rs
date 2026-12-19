@@ -413,7 +413,7 @@ pub fn context_tokens(account: &ProviderInstance, model: &str) -> u64 {
 pub const SMALL_MODEL_MAX_BILLIONS: f64 = 14.0;
 
 /// Local inference runtimes, as a model id's provider prefix names them (`ollama/qwen2.5:7b`).
-const LOCAL_PREFIXES: &[&str] = &[
+pub(crate) const LOCAL_PREFIXES: &[&str] = &[
     "ollama/",
     "lmstudio/",
     "lm-studio/",
@@ -449,7 +449,7 @@ const HOSTED_PREFIXES: &[&str] = &[
 
 /// Whether `account` talks to a model server on this computer or its network: a local runtime,
 /// or an API account whose `config.base_url` names a local host.
-fn local_endpoint(account: &ProviderInstance) -> bool {
+pub(crate) fn local_endpoint(account: &ProviderInstance) -> bool {
     if account.driver.family() == crate::ids::DriverFamily::LocalInference {
         return true;
     }
