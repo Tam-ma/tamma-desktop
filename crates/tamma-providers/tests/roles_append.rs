@@ -851,9 +851,9 @@ fn a_hub_that_cannot_keep_the_older_states_copy_does_not_open() {
     // A folder with something in it: no copy can be written over it.
     std::fs::create_dir_all(backup.join("in-the-way")).unwrap();
 
-    let err = try_open(dir.path(), factory.clone(), Arc::new(|_| {}))
-        .err()
-        .expect("opened without keeping the older state's copy");
+    let Err(err) = try_open(dir.path(), factory.clone(), Arc::new(|_| {})) else {
+        panic!("opened without keeping the older state's copy");
+    };
     assert!(
         err.message
             .contains(tamma_providers::hub::PRE_CANONICAL_BACKUP),
