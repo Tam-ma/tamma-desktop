@@ -215,6 +215,24 @@ export interface ChatQuotaOffer {
   switchTo: { offerId: string; instanceId: string; model: string } | null;
 }
 
+/** What happens next for a run's note that lists accounts (`quota.hint`). */
+export type ProviderStatusHint = "stopped" | "waiting_auto" | "waiting_manual";
+
+/**
+ * One account in a stopped turn's per-account list (`quota.accounts`): why it can't run now
+ * and when it resets, if known. `provider` is the product ("Claude"), so the chat groups by it.
+ */
+export interface ProviderStatusEntry {
+  accountId: string;
+  provider: string;
+  name: string;
+  /** `out`, `cannot_run` (with `code`), `sign_in`, `unreachable`, `model_unavailable`, `budget`, `off`, `near` or `unavailable`. */
+  state: string;
+  /** Why a `cannot_run` account can't run (`billing_past_due`, `subscription_unusable`, …). */
+  code: string | null;
+  resetsAt: number | null;
+}
+
 export interface AskQuestionItem {
   id: string;
   text: string;
@@ -241,6 +259,12 @@ export interface MessageItem {
   kind: "message";
   failure?: string | null;
   quota?: ChatQuotaOffer | null;
+  /** No account could answer: every account and why (the hub's per-account list). */
+  accounts?: ProviderStatusEntry[] | null;
+  /** What happens next, for a run's note that lists `accounts` (`quota.hint`): stopped
+   * (press Continue), waiting_auto (goes on by itself) or waiting_manual (press Try again).
+   * Absent for a chat reply. */
+  accountsHint?: ProviderStatusHint | null;
   /** The Tamma AI run whose question this note announces (`tamma_ai.waiting`): the thread
    *  shows that run's open questions under the note, answerable in place. */
   brainRunId?: string | null;

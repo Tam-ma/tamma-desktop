@@ -351,3 +351,96 @@ fn a_chat_with_no_account_left_stops_with_the_reason_and_offers_nothing() {
         .iter()
         .any(|e| e.event_type == "PROVIDER_FAILOVER.QUOTA.SWITCH_OFFERED"));
 }
+
+/// What Claude Code printed for the account the benchmark of 2026-12-19 failed over to.
+const PAST_DUE: &str = "Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly), or use an Anthropic API key instead";
+
+fn refused(text: &str) -> ProviderError {
+    tamma_providers::drivers::harness::classify_text(text)
+}
+
+fn states(e: &tamma_workflows::ports::PortError) -> Vec<(String, String)> {
+    e.data.as_ref().unwrap()["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            (
+                a["account_id"].as_str().unwrap().to_owned(),
+                a["code"]
+                    .as_str()
+                    .or_else(|| a["state"].as_str())
+                    .unwrap()
+                    .to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Benchmark of 2026-12-19: the chat's account ran out and the next one refused for its
+/// billing. The reply says which accounts are out (and until when) and which can't run, per
+/// provider, never "check your provider connection".
+#[test]
+fn every_account_out_or_refused_is_listed_in_the_reply() {
+    let (factory, chat) = chat();
+    factory
+        .account("first")
+        .fail_next_turn(ProviderError::quota(
+            "weekly",
+            WindowKind::Weekly,
+            Some(i64::MAX / 2),
+        ));
+    factory.account("second").fail_next_turn(refused(PAST_DUE));
+    let e = chat.reply(&request(None)).unwrap_err();
+    assert_eq!(
+        e.reason.as_deref(),
+        Some(tamma_workflows::ports::QUOTA_EXHAUSTED),
+        "{:?}",
+        e.reason
+    );
+    assert_eq!(
+        states(&e),
+        [
+            ("first".to_owned(), "out".to_owned()),
+            ("second".to_owned(), "billing_past_due".to_owned()),
+        ]
+    );
+    assert!(e.message.contains("Claude: "), "{:?}", e.reason);
+    assert!(e.message.contains("(payment past due)"), "{:?}", e.reason);
+    // The refused account is not asked again on the next message: the reply comes at once.
+    let e = chat.reply(&request(None)).unwrap_err();
+    assert_eq!(
+        factory.account("second").counters().turns,
+        1,
+        "{:?}",
+        e.reason
+    );
+    assert_eq!(states(&e).len(), 2, "{:?}", e.reason);
+}
+
+/// No account is out of usage, but each one's tool refused (billing, sign-in): the reply says
+/// so for each, instead of a retryable "the provider did not complete the reply".
+#[test]
+fn accounts_refused_for_billing_and_sign_in_are_listed_not_blamed_on_the_connection() {
+    let (factory, chat) = chat();
+    factory.account("first").fail_next_turn(refused(PAST_DUE));
+    factory
+        .account("second")
+        .fail_next_turn(refused("Not logged in · Please run /login"));
+    let e = chat.reply(&request(None)).unwrap_err();
+    assert_eq!(
+        e.reason.as_deref(),
+        Some(tamma_workflows::ports::PROVIDERS_UNAVAILABLE),
+        "{:?}",
+        e.reason
+    );
+    assert!(!e.retryable, "{:?}", e.reason);
+    assert_eq!(
+        states(&e),
+        [
+            ("first".to_owned(), "billing_past_due".to_owned()),
+            ("second".to_owned(), "sign_in".to_owned()),
+        ]
+    );
+    assert!(e.message.contains("needs sign-in"), "{:?}", e.reason);
+}

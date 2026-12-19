@@ -506,7 +506,7 @@ fn request_shaped(message: &str) -> bool {
 }
 
 /// The failure code of a step no account can run.
-const NO_ACCOUNT: &str = "provider_turn.no_ready_provider";
+const NO_ACCOUNT: &str = crate::ports::NO_ACCOUNT;
 
 /// A failed run's failure, as [`run_failed`] reads it.
 #[derive(Debug)]
@@ -544,6 +544,26 @@ fn thread_note(
     text: &str,
     now: &str,
 ) -> Result<()> {
+    thread_note_listing(tx, wf, kind, stage, text, None, now)
+}
+
+/// What happens next for a run's note that lists accounts, for the Desktop's own words under
+/// the list (`quota.hint`): `stopped` (press Continue), `waiting_auto` (goes on by itself) or
+/// `waiting_manual` (press Try again).
+pub(crate) type AccountsHint = &'static str;
+
+/// [`thread_note`] that lists every account and why it can't run (`accounts`: the hub's
+/// per-account list, and what happens next: [`AccountsHint`]), so the Desktop shows it per
+/// provider in the person's language.
+pub(crate) fn thread_note_listing(
+    tx: &Connection,
+    wf: &crate::engine::WorkflowRow,
+    kind: &str,
+    stage: &str,
+    text: &str,
+    accounts: Option<(&[Value], AccountsHint)>,
+    now: &str,
+) -> Result<()> {
     let note = record_message(
         tx,
         &OrcMessage {
@@ -557,14 +577,16 @@ fn thread_note(
         },
         now,
     )?;
-    ev(
-        "ORC.MESSAGE.APPENDED",
-        json!({"projectId": wf.project_id, "text": text, "author": "orc", "messageId": note,
-            "kind": kind, "workflowId": wf.workflow_id}),
-    )
-    .tag("projectId", &wf.project_id)
-    .tag("workflowId", &wf.workflow_id)
-    .emit(tx)
+    let mut payload = json!({"projectId": wf.project_id, "text": text, "author": "orc",
+        "messageId": note, "kind": kind, "workflowId": wf.workflow_id});
+    if let Some((accounts, hint)) = accounts.filter(|(a, _)| !a.is_empty()) {
+        payload["failure"] = json!(crate::ports::PROVIDERS_UNAVAILABLE);
+        payload["quota"] = json!({"accounts": accounts, "hint": hint});
+    }
+    ev("ORC.MESSAGE.APPENDED", payload)
+        .tag("projectId", &wf.project_id)
+        .tag("workflowId", &wf.workflow_id)
+        .emit(tx)
 }
 
 fn stage_of(wf: &crate::engine::WorkflowRow) -> &str {
@@ -611,9 +633,35 @@ pub(crate) fn run_failed(
             tries + 1
         )
     } else if failure.code == Some(NO_ACCOUNT) {
+        // Every account and why it can't run, when the hub listed them: told at once.
+        if let Some(accounts) = crate::ports::accounts_of(failure.message) {
+            let stopped = format!(
+                "No account can run the {stage} step, so Tamma stopped the run.\n{}\nWhen an account is back or signed in again, press Continue.",
+                tamma_providers::health::accounts_lines(&accounts)
+            );
+            thread_note_listing(
+                tx,
+                wf,
+                "run.stopped",
+                stage,
+                &stopped,
+                Some((&accounts, "stopped")),
+                now,
+            )?;
+            return stop_told(
+                tx,
+                wf,
+                &stopped,
+                crate::ports::without_accounts(failure.message),
+                now,
+            );
+        }
         format!(
             "No account can run the {stage} step. Tamma stopped the run. Sign in to an account in Settings → AI accounts, then press Continue."
         )
+    } else if failure.code == Some(crate::ports::REQUIREMENTS_STALLED) {
+        // Its message already says why and how to go on.
+        failure.message.to_owned()
     } else if failure.code == Some(crate::ports::WEAKER_MODEL_ONLY) {
         format!(
             "Only a much weaker model is left for the {stage} step, so Tamma stopped the run instead of handing it over. Wait for a stronger account's limits to reset or sign in to another account, then press Continue. To use the weaker model anyway, rank it for this work by name in Settings → AI accounts → Roles."
@@ -659,6 +707,17 @@ fn stop(
     now: &str,
 ) -> Result<AfterFailure> {
     thread_note(tx, wf, "run.stopped", stage_of(wf), stopped, now)?;
+    stop_told(tx, wf, stopped, message, now)
+}
+
+/// [`stop`] once the thread already says why.
+fn stop_told(
+    tx: &Connection,
+    wf: &crate::engine::WorkflowRow,
+    stopped: &str,
+    message: &str,
+    now: &str,
+) -> Result<AfterFailure> {
     let reason = format!(
         "Tamma stopped continuing this run by itself, and the person was told why in the thread: {stopped} Do not resume or start it again; the person decides how to go on."
     );
@@ -4089,7 +4148,14 @@ impl Workflows {
                 Ok(reply) => reply,
                 // Out of usage: the real reason and reset time, and the account the person
                 // may switch to (account ids only; Desktop shows its own labels).
-                Err(e) if e.reason.as_deref() == Some(crate::ports::QUOTA_EXHAUSTED) => {
+                // Or no account can answer at all: every account and why (billing, sign-in,
+                // out until when), so the chat never blames the connection.
+                Err(e)
+                    if matches!(
+                        e.reason.as_deref(),
+                        Some(crate::ports::QUOTA_EXHAUSTED | crate::ports::PROVIDERS_UNAVAILABLE)
+                    ) =>
+                {
                     break (e.message, e.reason, e.data)
                 }
                 Err(e) => {
