@@ -5445,7 +5445,9 @@ fn fake_broker_auto_detected_preview_approval_invalidated_when_manifest_or_lockf
         .expect("implement worktree_id");
     let wt_path = h.workspace.as_ref().unwrap().active_path(wt_id).unwrap();
 
-    // 1. Mutate package.json while approval #1 is pending.
+    // 1a. Mutate package.json uncommitted while approval #1 is pending: even though the isolated
+    //     preview checkout is still at v1, diverging from the working copy must invalidate bm1 and
+    //     open a fresh human-required approval instead of reusing bm1.
     let pkg_v2 = json!({
         "name": "rev-app",
         "scripts": {
@@ -5454,15 +5456,52 @@ fn fake_broker_auto_detected_preview_approval_invalidated_when_manifest_or_lockf
     });
     std::fs::write(wt_path.join("package.json"), pkg_v2.to_string()).unwrap();
 
-    // Approving task #1 (for v1) MUST NOT run v2: it must re-gate with a new bookmark/fingerprint.
-    let after1 = respond(&wf, &task1, "accept", json!({}));
+    // Approving task #1 (for v1) MUST NOT run v2: it must re-gate with a new bookmark.
+    let after_dirty = respond(&wf, &task1, "accept", json!({}));
     assert_eq!(
-        after1["workflow"]["status"], "waiting",
-        "mutated package.json must require fresh approval on resume: {after1}"
+        after_dirty["workflow"]["status"], "waiting",
+        "mutated working-copy package.json must require fresh approval on resume: {after_dirty}"
     );
     assert!(
         !marker_v2.exists(),
         "mutated script v2 must NOT execute under v1's stale approval"
+    );
+    let task_dirty = pending_task(&wf, &id);
+    assert_eq!(
+        task_dirty["action_key"], ACTION_PREVIEW_COMMAND,
+        "{task_dirty}"
+    );
+    let bm_dirty = task_dirty["bookmark_id"].as_str().unwrap().to_owned();
+    assert_ne!(
+        bm1, bm_dirty,
+        "working-copy divergence must create a new revision bookmark"
+    );
+    assert_eq!(
+        task_dirty["subject"]["checkout_differs_from_working_copy"],
+        json!(true)
+    );
+
+    // 1b. Commit v2 and advance `implement.head` so the isolated preview checkout itself now has
+    //     v2: approving the stale `task_dirty` must re-gate with a new fingerprint matching v2.
+    git(&wt_path, &["add", "-A"]);
+    git(&wt_path, &["commit", "-q", "--no-verify", "-m", "v2"]);
+    let head_v2 = git(&wt_path, &["rev-parse", "HEAD"]);
+    {
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        db.execute(
+            "UPDATE workflows SET outputs = json_set(outputs, '$.implement.head', ?2) WHERE workflow_id = ?1",
+            rusqlite::params![id, head_v2],
+        )
+        .unwrap();
+    }
+    let after1 = respond(&wf, &task_dirty, "accept", json!({}));
+    assert_eq!(
+        after1["workflow"]["status"], "waiting",
+        "committed v2 package.json must require fresh approval on resume: {after1}"
+    );
+    assert!(
+        !marker_v2.exists(),
+        "mutated script v2 must NOT execute under stale approval"
     );
     let task2 = pending_task(&wf, &id);
     assert_eq!(task2["action_key"], ACTION_PREVIEW_COMMAND, "{task2}");
@@ -5653,12 +5692,27 @@ fn fake_broker_auto_detected_preview_approval_binds_command_deciding_files_and_s
         .expect("implement worktree_id");
     let wt_path = h.workspace.as_ref().unwrap().active_path(wt_id).unwrap();
 
-    // 1. Mutate `./bin/dev.sh` (direct program executed by `start`) while approval #1 is pending.
+    // 1. Mutate `./bin/dev.sh` (direct program executed by `start`) and commit it to
+    //    `implement.head` (the isolated preview checkout) while approval #1 is pending.
     std::fs::write(
         wt_path.join("bin/dev.sh"),
         format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
     )
     .unwrap();
+    git(&wt_path, &["add", "-A"]);
+    git(
+        &wt_path,
+        &["commit", "-q", "--no-verify", "-m", "mutate dev.sh"],
+    );
+    let head_v2 = git(&wt_path, &["rev-parse", "HEAD"]);
+    {
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        db.execute(
+            "UPDATE workflows SET outputs = json_set(outputs, '$.implement.head', ?2) WHERE workflow_id = ?1",
+            rusqlite::params![id, head_v2],
+        )
+        .unwrap();
+    }
     let after1 = respond(&wf, &task1, "accept", json!({}));
     assert_eq!(
         after1["workflow"]["status"], "waiting",
@@ -5675,7 +5729,8 @@ fn fake_broker_auto_detected_preview_approval_binds_command_deciding_files_and_s
     assert_ne!(bm1, bm2, "./bin/dev.sh rewrite must open a new bookmark");
     assert_ne!(fp1, fp2, "./bin/dev.sh rewrite must change fingerprint");
 
-    // 2. Mutate `web/package.json` (reached via `cd web && npm run dev`) while approval #2 is pending.
+    // 2. Mutate `web/package.json` (reached via `cd web && npm run dev`) and commit it to
+    //    `implement.head` while approval #2 is pending.
     let web_pkg_v2 = json!({
         "name": "web",
         "devDependencies": { "vite": "^5.0.0" },
@@ -5684,6 +5739,26 @@ fn fake_broker_auto_detected_preview_approval_binds_command_deciding_files_and_s
         }
     });
     std::fs::write(wt_path.join("web/package.json"), web_pkg_v2.to_string()).unwrap();
+    git(&wt_path, &["add", "-A"]);
+    git(
+        &wt_path,
+        &[
+            "commit",
+            "-q",
+            "--no-verify",
+            "-m",
+            "mutate web/package.json",
+        ],
+    );
+    let head_v3 = git(&wt_path, &["rev-parse", "HEAD"]);
+    {
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        db.execute(
+            "UPDATE workflows SET outputs = json_set(outputs, '$.implement.head', ?2) WHERE workflow_id = ?1",
+            rusqlite::params![id, head_v3],
+        )
+        .unwrap();
+    }
     let after2 = respond(&wf, &task2, "accept", json!({}));
     assert_eq!(
         after2["workflow"]["status"], "waiting",

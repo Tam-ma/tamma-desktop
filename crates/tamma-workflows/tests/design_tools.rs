@@ -633,7 +633,11 @@ fn ui_project(repo: &std::path::Path) {
         r#"{"dependencies":{"svelte":"^5.0.0"}}"#,
     )
     .unwrap();
-    std::fs::write(repo.join("index.html"), "<main>Fixture</main>\n").unwrap();
+    std::fs::write(
+        repo.join("index.html"),
+        "<!doctype html><html lang=\"en\"><body><main><h1>Fixture</h1><button type=\"button\">Save</button></main></body></html>\n",
+    )
+    .unwrap();
     std::fs::write(
         repo.join("src/theme.css"),
         ":root { --fixture-accent: #315b7d; }\n",

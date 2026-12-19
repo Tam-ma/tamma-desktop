@@ -1652,12 +1652,15 @@ const SETTLE_JS: &str = r##"(async () => {
 })()"##;
 
 const SNAPSHOT_JS: &str = r##"(() => {
+  for (const prev of document.querySelectorAll('[data-tamma-node]')) {
+    prev.removeAttribute('data-tamma-node');
+  }
   const sel = 'button, a[href], input:not([type="hidden"]), select, textarea, [role="button"], [role="link"], [role="textbox"], [role="combobox"], [role="checkbox"], [role="radio"]';
   const nodes = [];
   let idx = 0;
   for (const el of Array.from(document.querySelectorAll(sel)).slice(0, 200)) {
     const st = window.getComputedStyle(el);
-    if (st.display === 'none') continue;
+    if (st.display === 'none' || st.visibility === 'hidden' || el.getClientRects().length === 0) continue;
     idx += 1;
     const nodeId = 'n' + idx;
     el.setAttribute('data-tamma-node', nodeId);
@@ -1678,14 +1681,22 @@ const SNAPSHOT_JS: &str = r##"(() => {
       const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
       if (lbl) labelText = (lbl.innerText || lbl.textContent || '').trim();
     }
+    if (!labelText) {
+      const wrap = el.closest('label');
+      if (wrap) {
+        const clone = wrap.cloneNode(true);
+        clone.querySelectorAll('select, input, textarea, button').forEach((c) => c.remove());
+        labelText = (clone.innerText || clone.textContent || '').trim();
+      }
+    }
     const name = (
       el.getAttribute('aria-label') ||
       labelText ||
-      el.innerText ||
-      el.textContent ||
+      (tag === 'select' ? '' : (el.innerText || el.textContent)) ||
       el.getAttribute('placeholder') ||
       el.getAttribute('title') ||
       el.getAttribute('name') ||
+      el.id ||
       ''
     ).trim().slice(0, 160);
     const value = (tag === 'input' || tag === 'textarea' || tag === 'select')
@@ -2935,6 +2946,24 @@ mod tests {
             "ERROR:browser_main_loop.cc: segmentation fault"
         ));
         assert!(!is_sandbox_launch_failure("timed out waiting for DevTools"));
+    }
+
+    #[test]
+    fn snapshot_js_clears_stale_node_ids_before_retagging_visible_elements() {
+        let clear_pos = SNAPSHOT_JS
+            .find("removeAttribute('data-tamma-node')")
+            .expect("SNAPSHOT_JS must clear stale data-tamma-node ids");
+        let assign_pos = SNAPSHOT_JS
+            .find("setAttribute('data-tamma-node'")
+            .expect("SNAPSHOT_JS must assign fresh data-tamma-node ids");
+        assert!(
+            clear_pos < assign_pos,
+            "stale data-tamma-node attributes must be cleared before assigning new ids so hidden elements never collide with visible ones"
+        );
+        assert!(
+            SNAPSHOT_JS.contains("document.querySelectorAll('[data-tamma-node]')"),
+            "clearing pass must cover all previously tagged nodes, including hidden ones"
+        );
     }
 }
 
